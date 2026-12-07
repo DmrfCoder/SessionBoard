@@ -238,6 +238,9 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/worktrees/settings', 'global_settings'),
         (f'/api/sessions/{SID}/worktree/merge-preview', True),
         (f'/api/sessions/{SID}/worktree/merge', True),
+        (f'/api/sessions/{SID}/worktree/resolve-conflict', True),
+        (f'/api/sessions/{SID}/worktree/skip-integration', True),
+        (f'/api/sessions/{SID}/worktree/integrator-deploy', True),
         (f'/api/sessions/{SID}/worktree/remove', True),
         (f'/api/sessions/{SID}/worktree/wait-promote', True),
         (f'/api/sessions/{SID}/worktree/wait-cancel', True),
@@ -540,6 +543,24 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
                 any(pred(sample) for pred, _ in server_table),
                 f'Whitelist route {r} sample {sample!r} matches no route in tatai/web/routes.py',
             )
+
+    def test_worktree_write_routes_enforce_method_path_and_json_limits(self):
+        json_headers = [('content-type', 'application/json')]
+        caps = remote_routes.CAPABILITY_DEFAULTS
+        for action in ('merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy'):
+            path = f'/api/sessions/{SID}/worktree/{action}'
+            with self.subTest(action=action):
+                self.assertTrue(web_routes.WORKTREE_POST_PATH_RE.fullmatch(path))
+                self.assertTrue(remote_routes.check_request('POST', path, json_headers, 16 * 1024, caps).allowed)
+                for method, target, headers, length, status in (
+                    ('GET', path, [], 0, 403),
+                    ('POST', path + '/', json_headers, 2, 403),
+                    ('POST', path + '?job_id=anything', json_headers, 2, 400),
+                    ('POST', path, [('content-type', 'text/plain')], 2, 415),
+                    ('POST', path, json_headers, 16 * 1024 + 1, 413),
+                ):
+                    decision = remote_routes.check_request(method, target, headers, length, caps)
+                    self.assertEqual((decision.allowed, decision.status), (False, status), decision)
 
     def test_protocol_doc_section_11_3_mentions_new_whitelist_routes(self):
         doc = (ROOT / 'docs' / 'design' / 'relay-protocol.md').read_text(encoding='utf-8')
@@ -1576,6 +1597,7 @@ if DEPS:
             self.assertEqual(st, 200, raw)
             self.assertEqual(json.loads(raw)['settings'], {
                 'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': False,
+                'enforce_isolated_writes': True,
             })
             st, _, raw = dev.request('GET', '/api/worktrees')
             self.assertEqual(st, 200, raw)

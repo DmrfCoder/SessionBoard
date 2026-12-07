@@ -387,15 +387,116 @@ def checkpoint_sidecar_missing(root_sid, cp, detail):
     return True
 
 
+def _settle_team_board_session(board, sid, *, now, event, error=None, unread=None, stale_only=False):
+    """Release the board's activity flags after the team state has been persisted."""
+    fields = {
+        'status': 'completed',
+        'status_pending': False,
+        'needs_input': False,
+        'desktop_awaiting_question': None,
+        'updated_at': now,
+        'completed_at': now,
+        'last_activity_at': now,
+        'last_event': event,
+        'last_error': error,
+    }
+    if unread is not None:
+        fields['app_unread'] = unread
+    with board.lock:
+        task = board.sessions.get(sid)
+        changed = bool(task and (not stale_only or task.get('status') == 'running' or task.get('status_pending')))
+        if changed:
+            started = task.pop('turn_started_at', None)
+            if isinstance(started, (int, float)):
+                task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+            task.pop('current_turn_tokens', None)
+            task.pop('current_turn_usage', None)
+            task.pop('worker_status', None)
+            task.update(fields)
+        reconcile = getattr(board, 'reconcile_created_team_thread', None)
+        if reconcile is not None:
+            try:
+                changed = reconcile(sid, fields, stale_only=stale_only) or changed
+            except Exception:
+                _LOG.exception('Failed to settle persisted created thread for %s', sid)
+    return changed
+
+
+def _fail_interrupted_team_session(board, sid, reason, *, expected_checkpoint=None, expired=False):
+    """Fail the interrupted turn if it has not been stopped, replaced or resumed."""
+    with board.lock:
+        if is_team_run_active(sid):
+            return False
+        state = (teams.get_team_session(sid) or {}).get('state') or {}
+        if expected_checkpoint is None:
+            if state.get('status') != 'running':
+                return False
+        else:
+            current = state.get('checkpoint') or {}
+            if (state.get('status') != 'paused_checkpoint' or not isinstance(current, dict)
+                    or current.get('kind') != 'service_restart'
+                    or current.get('checkpoint_id') != expected_checkpoint.get('checkpoint_id')
+                    or (expired and _is_auto_resumable(state, time.time()))):
+                return False
+        request_id = (expected_checkpoint or {}).get('workflow_turn_id') or state.get('turn_id')
+        teams.update_team_state(
+            sid, status='failed', last_turn_outcome='failed', last_error=reason,
+            checkpoint=None, inflight_checkpoint=None, turn_read_only=False, turn_id=None,
+            workflow_actor_sid=None, active_role_id=None, active_role_name=None, active_role_host=None,
+            active_role_can_delegate=False, active_role_is_coordinator=False, active_task_brief=None,
+            active_worker_sid=None, active_worker_baseline=0, active_roles=[], active_harness=None,
+            phase_label=None, hold_coordinator_draft=False,
+            final_gate_state=None if (state.get('final_gate_state') or {}).get('status') == 'running'
+            else state.get('final_gate_state'),
+        )
+        now = time.time()
+        _settle_team_board_session(board, sid, now=now, event='team_restart_failed', error=reason)
+        followup = board.followups.get(sid) or {}
+        if followup.get('team_turn') and followup.get('status') in {
+            'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval',
+        }:
+            followup.update(status='failed', error=reason, updated_at=now)
+    if request_id and request_id.startswith('workflow_'):
+        followup_outbox.sync_from_followup(sid, request_id, status='failed', error=reason)
+    return True
+
+
+def _expire_service_restart(board, sid, checkpoint):
+    if checkpoint.get('workspace_blocked'):
+        detail = '工作目录仍不可访问'
+    elif checkpoint.get('required_hosts'):
+        detail = '所需宿主通道未能就绪'
+    else:
+        detail = '执行器未能启动续跑'
+    return _fail_interrupted_team_session(
+        board, sid, f'Tower 重启自动恢复超过时效窗口，{detail}。请点击「重试」继续。',
+        expected_checkpoint=checkpoint, expired=True,
+    )
+
+
+def _publish_team_settlement(board):
+    try:
+        persist_observed(board)
+    except Exception:
+        _LOG.exception('Failed to persist observed sessions after settling a team turn')
+    board.bump_event_seq()
+    from tatai.core.dispatch import wake_worktree_waiters
+    wake_worktree_waiters(board)
+
+
 def _poll_native_resume(board, candidates, previously_ready):
     ready_this_poll = set()
     health = {}
     now = time.time()
     for sid, cp in candidates.items():
-        if now > cp['auto_resume_until'] or is_team_run_active(sid):
+        if is_team_run_active(sid):
             continue
         kind = cp.get('kind')
         if kind == 'service_restart':
+            if not _is_auto_resumable({'status': 'paused_checkpoint', 'checkpoint': cp}, now):
+                if _expire_service_restart(board, sid, cp):
+                    _publish_team_settlement(board)
+                continue
             resume_at = cp.get('auto_resume_at')
             if isinstance(resume_at, (int, float)) and math.isfinite(resume_at) and now < resume_at:
                 continue
@@ -403,7 +504,11 @@ def _poll_native_resume(board, candidates, previously_ready):
             hosts_ready = True
             for host in req_hosts:
                 if host not in health:
-                    health[host] = check_native_harness_ready(board, host)
+                    try:
+                        health[host] = check_native_harness_ready(board, host)
+                    except Exception:
+                        _LOG.exception('Unable to check restart recovery channel for %s', host)
+                        health[host] = False, 'disconnected', {}
                 ready, _, detail = health[host]
                 if not ready or checkpoint_sidecar_missing(sid, cp, detail):
                     hosts_ready = False
@@ -417,8 +522,12 @@ def _poll_native_resume(board, candidates, previously_ready):
                 # Do not start a turn that would hang on the workspace; say why and keep waiting.
                 hint = workspace_access_hint(resume_cwd)
                 if cp.get('reason') != hint:
-                    teams.update_team_state(sid, checkpoint=dict(cp, reason=hint, workspace_blocked=True))
-                    board.bump_event_seq()
+                    with board.lock:
+                        state = (teams.get_team_session(sid) or {}).get('state') or {}
+                        if (state.get('status') == 'paused_checkpoint' and state.get('checkpoint') == cp
+                                and not is_team_run_active(sid)):
+                            teams.update_team_state(sid, checkpoint=dict(cp, reason=hint, workspace_blocked=True))
+                            board.bump_event_seq()
                 continue
             key = sid, cp['checkpoint_id'], cp['auto_resume_until']
             if req_hosts and key not in previously_ready:
@@ -431,8 +540,13 @@ def _poll_native_resume(board, candidates, previously_ready):
                 )
             except TeamBusyError:
                 pass
-            except Exception:
+            except Exception as exc:
                 _LOG.exception('Failed to auto-resume service_restart checkpoint for %s', sid)
+                reason = f'Tower 重启后无法启动自动恢复执行器：{str(exc)[:300] or type(exc).__name__}。请点击「重试」继续。'
+                if _fail_interrupted_team_session(board, sid, reason, expected_checkpoint=cp):
+                    _publish_team_settlement(board)
+            continue
+        if now > cp['auto_resume_until']:
             continue
         host = cp['blocked_host']
         if host not in health:
@@ -480,8 +594,11 @@ def _ensure_native_resume_watcher(board, session_ids):
                         candidates = {}
                         for sid in tuple(pending_ids):
                             state = (teams.get_team_session(sid) or {}).get('state') or {}
-                            if _is_auto_resumable(state, now):
-                                candidates[sid] = state['checkpoint']
+                            cp = state.get('checkpoint') or {}
+                            if (_is_auto_resumable(state, now) or
+                                    (state.get('status') == 'paused_checkpoint' and isinstance(cp, dict)
+                                     and cp.get('kind') == 'service_restart')):
+                                candidates[sid] = cp
                             else:
                                 pending_ids.discard(sid)
                         if not candidates:
@@ -500,11 +617,24 @@ def _ensure_native_resume_watcher(board, session_ids):
         except RuntimeError:
             board._team_native_resume_thread = None
             _LOG.exception('Failed to start native channel checkpoint watcher')
+            failed_ids = tuple(pending_ids)
+            pending_ids.clear()
+        else:
+            return
+    changed = False
+    for sid in failed_ids:
+        cp = ((teams.get_team_session(sid) or {}).get('state') or {}).get('checkpoint') or {}
+        if isinstance(cp, dict) and cp.get('kind') == 'service_restart':
+            reason = 'Tower 重启后无法启动自动恢复监听器。请点击「重试」继续。'
+            changed = _fail_interrupted_team_session(board, sid, reason, expected_checkpoint=cp) or changed
+    if changed:
+        _publish_team_settlement(board)
 
 
 def reconcile_interrupted_team_sessions(board):
     """On service startup, schedule auto-resume for live checkpoints or mark stale `running` team sessions failed."""
     reconciled = 0
+    board_changed = False
     watch_pauses = []
     now = time.time()
     err_msg = 'Tower 服务重启导致上一轮多模型协同中断，请点击「重试」继续。'
@@ -516,6 +646,9 @@ def reconcile_interrupted_team_sessions(board):
         st = (info or {}).get('state') or {}
         if st.get('status') == 'paused_checkpoint' and isinstance(st.get('checkpoint'), dict):
             cp = st['checkpoint']
+            if cp.get('kind') == 'service_restart' and not _is_auto_resumable(st, now):
+                reconciled += _expire_service_restart(board, root_sid, cp)
+                continue
             read_only = bool(st.get('turn_read_only') or cp.get('turn_read_only'))
             if cp.get('kind') == 'harness_unavailable' and 'auto_resume_until' not in cp:
                 for entry in reversed(teams.list_ledger_entries(root_sid)):
@@ -530,15 +663,28 @@ def reconcile_interrupted_team_sessions(board):
                 watch_pauses.append(root_sid)
             if st.get('turn_read_only') != read_only:
                 teams.update_team_state(root_sid, turn_read_only=read_only)
+            board_changed |= _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused', stale_only=True)
             continue
         turn_id = st.get('turn_id')
         if st.get('status') != 'running':
             if st.get('status') == 'stopped' and turn_id and turn_id.startswith('workflow_'):
                 followup_outbox.sync_from_followup(root_sid, turn_id, status='canceled')
             if st.get('turn_read_only') or turn_id or st.get('checkpoint') or st.get('workflow_actor_sid') or st.get('inflight_checkpoint'):
+                fields = {}
+                cp = st.get('checkpoint')
+                if isinstance(cp, dict) and cp.get('kind') == 'service_restart':
+                    fields['phase_label'] = None
                 teams.update_team_state(
                     root_sid, turn_read_only=False, turn_id=None, checkpoint=None,
                     workflow_actor_sid=None, inflight_checkpoint=None,
+                    **fields,
+                )
+            if st.get('status') in {'stopped', 'failed', 'completed'} or (
+                st.get('status') == 'idle' and (st.get('virtual_root') or st.get('last_turn_outcome'))
+            ):
+                event = 'board_stopped' if st.get('status') == 'stopped' else 'team_turn_done'
+                board_changed |= _settle_team_board_session(
+                    board, root_sid, now=now, event=event, error=st.get('last_error'), stale_only=True,
                 )
             continue
 
@@ -639,53 +785,13 @@ def reconcile_interrupted_team_sessions(board):
                 final_gate_state=None if (st.get('final_gate_state') or {}).get('status') == 'running' else st.get('final_gate_state'),
                 last_error=None,
             )
-            with board.lock:
-                task = board.sessions.get(root_sid)
-                if task and task.get('status') == 'running':
-                    task.update(
-                        status='completed',
-                        status_pending=False,
-                        last_error=None,
-                        updated_at=now,
-                        completed_at=now,
-                    )
+            _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused')
             watch_pauses.append(root_sid)
             reconciled += 1
             continue
 
-        if turn_id and turn_id.startswith('workflow_'):
-            followup_outbox.sync_from_followup(root_sid, turn_id, status='failed', error=failure_reason)
-        teams.update_team_state(
-            root_sid,
-            status='failed',
-            turn_read_only=False,
-            turn_id=None,
-            workflow_actor_sid=None,
-            checkpoint=None,
-            inflight_checkpoint=None,
-            active_role_id=None,
-            active_role_name=None,
-            active_role_host=None,
-            active_worker_sid=None,
-            active_roles=[],
-            active_harness=None,
-            phase_label=None,
-            hold_coordinator_draft=False,
-            final_gate_state=None if (st.get('final_gate_state') or {}).get('status') == 'running' else st.get('final_gate_state'),
-            last_error=failure_reason,
-        )
-        with board.lock:
-            task = board.sessions.get(root_sid)
-            if task and task.get('status') == 'running':
-                task.update(
-                    status='completed',
-                    status_pending=False,
-                    last_error=failure_reason,
-                    updated_at=now,
-                    completed_at=now,
-                )
-        reconciled += 1
-    if reconciled:
+        reconciled += _fail_interrupted_team_session(board, root_sid, failure_reason)
+    if reconciled or board_changed:
         try:
             persist_observed(board)
         except Exception:
@@ -8452,9 +8558,12 @@ def start_team_turn(
         if clean_text and not resume_checkpoint:
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
-        teams.update_team_state(root_session_id, **state_updates)
-
         with board.lock:
+            if stop_event.is_set():
+                raise InterruptedError('这条协同任务已在看板上停止')
+            if checkpoint.get('kind') == 'service_restart':
+                state_updates['checkpoint'] = None
+            teams.update_team_state(root_session_id, **state_updates)
             antigravity_stops(board).pop(root_session_id, None)
             claude_stops(board).pop(root_session_id, None)
             task = board.sessions.get(root_session_id)
@@ -8507,14 +8616,16 @@ def start_team_turn(
             )
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
         board.bump_event_seq()
-    except Exception:
-        _abort_team_start(board, root_session_id, req_id, stop_event)
+    except Exception as exc:
+        _abort_team_start(board, root_session_id, req_id, stop_event, exc)
         raise
 
     def _orchestrate():
         outcome = 'completed'
         err_msg = None
         try:
+            if stop_event.is_set():
+                raise InterruptedError('这条协同任务已在看板上停止')
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
@@ -8563,8 +8674,8 @@ def start_team_turn(
                     resume_frame=retry_frame,
                     direct_mention=mentioned_role is not None,
                 )
-            elif resume_checkpoint and isinstance(st.get('checkpoint'), dict):
-                cp = st['checkpoint']
+            elif resume_checkpoint:
+                cp = checkpoint
                 extra = f"\n\n用户补充说明：{clean_text}" if clean_text else ''
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
@@ -8796,8 +8907,15 @@ def start_team_turn(
             err_msg = str(exc) or '已停止'
         except Exception as exc:
             outcome = 'failed'
-            err_msg = str(exc)[:400]
+            err_msg = str(exc)[:400] or type(exc).__name__
         finally:
+            if outcome == 'paused_checkpoint' and checkpoint.get('kind') == 'service_restart':
+                current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                next_checkpoint = current_state.get('checkpoint') or {}
+                if next_checkpoint.get('kind') == 'harness_unavailable':
+                    outcome = 'failed'
+                    detail = next_checkpoint.get('reason') or '宿主通道失联'
+                    err_msg = f'Tower 重启后无法启动自动恢复执行器：{detail}'[:400]
             if stop_event.is_set():
                 outcome = 'stopped'
             gate_warning = None
@@ -8811,11 +8929,13 @@ def start_team_turn(
             claim_workspaces = set()
             # Settle durable team state before updating board.sessions/board.followups so UI polls
             # never observe followup.status == 'failed' while team.status is still 'running'.
-            try:
+            with board.lock:
                 try:
                     if stop_event.is_set():
                         outcome = 'stopped'
                         gate_warning = None
+                    if outcome == 'stopped' and not err_msg:
+                        err_msg = '这条协同任务已在看板上停止'
                     updates = {
                         'status': 'idle' if outcome == 'completed' else outcome,
                         'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
@@ -8834,16 +8954,16 @@ def start_team_turn(
                         'phase_label': None,
                         'hold_coordinator_draft': False,
                         'active_task_brief': None,
-                        'last_error': err_msg if outcome == 'failed' else None,
+                        'last_error': err_msg if outcome in {'failed', 'stopped'} else None,
                     }
                     if outcome == 'paused_checkpoint' and (turn_read_only or req_id.startswith('workflow_')):
                         finished_info = teams.get_team_session(root_session_id)
-                        checkpoint = finished_info['state'].get('checkpoint') if finished_info else None
-                        checkpoint = dict(checkpoint or {}, turn_read_only=turn_read_only)
+                        next_checkpoint = finished_info['state'].get('checkpoint') if finished_info else None
+                        next_checkpoint = dict(next_checkpoint or {}, turn_read_only=turn_read_only)
                         if req_id.startswith('workflow_'):
-                            checkpoint['workflow_turn_id'] = req_id
-                            checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
-                        updates['checkpoint'] = checkpoint
+                            next_checkpoint['workflow_turn_id'] = req_id
+                            next_checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
+                        updates['checkpoint'] = next_checkpoint
                     updates['inflight_checkpoint'] = None
                     if outcome in {'completed', 'stopped'}:
                         updates['restart_recovery_attempts'] = []
@@ -8856,27 +8976,15 @@ def start_team_turn(
                     teams.update_team_state(root_session_id, **updates)
                 except Exception:
                     _LOG.exception('Failed to settle team state for %s', root_session_id)
-                with board.lock:
+                try:
                     task = board.sessions.get(root_session_id)
                     actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
                     claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
-                    if task:
-                        started = task.pop('turn_started_at', None)
-                        task.pop('current_turn_tokens', None)
-                        task.pop('current_turn_usage', None)
-                        task.pop('worker_status', None)
-                        if isinstance(started, (int, float)):
-                            task['last_turn_duration_ms'] = max(0, round((done_at - started) * 1000))
-                        task.update(
-                            status='completed',
-                            status_pending=False,
-                            updated_at=done_at,
-                            completed_at=done_at,
-                            last_activity_at=done_at,
-                            last_event='team_turn_done',
-                            app_unread=(outcome in {'completed', 'paused_checkpoint'}),
-                            last_error=err_msg if outcome == 'failed' else gate_warning,
-                        )
+                    _settle_team_board_session(
+                        board, root_session_id, now=done_at, event='team_turn_done',
+                        error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
+                        unread=outcome in {'completed', 'paused_checkpoint'},
+                    )
                     fstate = board.followups.get(root_session_id)
                     if fstate:
                         fstate.update(
@@ -8885,12 +8993,12 @@ def start_team_turn(
                             error=err_msg,
                             updated_at=done_at,
                         )
-            finally:
-                with _active_runs_lock:
-                    antigravity_stops(board).pop(root_session_id, None)
-                    claude_stops(board).pop(root_session_id, None)
-                    if _active_stop_events.get(root_session_id) is stop_event:
-                        _active_stop_events.pop(root_session_id, None)
+                finally:
+                    with _active_runs_lock:
+                        antigravity_stops(board).pop(root_session_id, None)
+                        claude_stops(board).pop(root_session_id, None)
+                        if _active_stop_events.get(root_session_id) is stop_event:
+                            _active_stop_events.pop(root_session_id, None)
             for claim_cwd in claim_workspaces:
                 ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
             try:
@@ -8920,6 +9028,9 @@ def start_team_turn(
                     pass
             if outcome in {'completed', 'stopped'}:
                 _dispatch_next_team_followup(board, root_session_id)
+            elif outcome == 'failed' and checkpoint.get('kind') == 'service_restart':
+                from tatai.core.dispatch import wake_worktree_waiters
+                wake_worktree_waiters(board)
             if outcome == 'completed' and not gate_warning:
                 try:
                     from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
@@ -8929,27 +9040,37 @@ def start_team_turn(
 
     try:
         threading.Thread(target=_orchestrate, daemon=True, name=f'team-orch-{root_session_id[:8]}').start()
-    except RuntimeError:
-        _abort_team_start(board, root_session_id, req_id, stop_event)
+    except RuntimeError as exc:
+        _abort_team_start(board, root_session_id, req_id, stop_event, exc)
         raise
     return req_id
 
 
-def _abort_team_start(board, root_session_id, req_id, stop_event):
+def _abort_team_start(board, root_session_id, req_id, stop_event, error):
     with board.lock, _active_runs_lock:
         try:
-            task = board.sessions.get(root_session_id)
+            now = time.time()
+            stopped = stop_event.is_set()
+            status = 'stopped' if stopped else 'failed'
+            reason = ('这条协同任务已在看板上停止' if stopped else
+                      f'无法启动协同执行器：{str(error)[:300] or type(error).__name__}')
+            teams.update_team_state(
+                root_session_id, status=status, last_turn_outcome=status, last_error=reason,
+                turn_read_only=False, turn_id=None, checkpoint=None, inflight_checkpoint=None,
+                workflow_actor_sid=None, phase_label=None, active_roles=[],
+            )
+            _settle_team_board_session(board, root_session_id, now=now, event='team_turn_done', error=reason)
             followup = board.followups.get(root_session_id) or {}
             if followup.get('client_request_id') == req_id:
-                if task:
-                    now = time.time()
-                    task.update(status='completed', status_pending=False, updated_at=now, completed_at=now)
-                followup.update(status='failed')
-            teams.update_team_state(root_session_id, status='failed', turn_read_only=False, turn_id=None, checkpoint=None,
-                                    inflight_checkpoint=None, workflow_actor_sid=None, active_roles=[])
+                followup.update(status='failed', stopped=stopped, error=reason, updated_at=now)
         finally:
             if _active_stop_events.get(root_session_id) is stop_event:
                 _active_stop_events.pop(root_session_id, None)
+    if req_id.startswith('workflow_'):
+        followup_outbox.sync_from_followup(
+            root_session_id, req_id, status='canceled' if stopped else 'failed', error=reason,
+        )
+    _publish_team_settlement(board)
 
 
 def _dispatch_next_team_followup(board, root_session_id):
@@ -8965,6 +9086,8 @@ def _dispatch_next_team_followup(board, root_session_id):
 def interrupt_team_session(board, root_session_id, *, force=False):
     """Stop the active Team Orchestrator loop AND interrupt its currently executing host worker(s)."""
     now = time.time()
+    reason = '这条协同任务已在看板上强制结束' if force else '这条协同任务已在看板上停止'
+    request_id = None
     with board.lock, _active_runs_lock:
         ev = _active_stop_events.get(root_session_id)
         info = teams.get_team_session(root_session_id)
@@ -8985,37 +9108,25 @@ def interrupt_team_session(board, root_session_id, *, force=False):
             seen_wsids.add(root_session_id)
         if ev is not None:
             ev.set()
+        checkpoint = state.get('checkpoint')
+        if not isinstance(checkpoint, dict):
+            checkpoint = {}
         if ev is None or force:
-            checkpoint = state.get('checkpoint') or {}
             request_id = checkpoint.get('workflow_turn_id') or state.get('turn_id')
             followup = board.followups.get(root_session_id) or {}
-            if followup and followup.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'}:
+            if followup.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}:
                 followup.update(
                     status='failed',
                     stopped=True,
-                    error='这条协同任务已在看板上强制结束' if force else '这条协同任务已在看板上停止',
+                    error=reason,
                     updated_at=now,
-                )
-            if request_id and str(request_id).startswith('workflow_'):
-                followup_outbox.sync_from_followup(root_session_id, request_id, status='canceled')
-            if isinstance(root_task, dict) and root_task.get('status') == 'running':
-                started = root_task.pop('turn_started_at', None)
-                if isinstance(started, (int, float)):
-                    root_task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                root_task.pop('current_turn_tokens', None)
-                root_task.pop('current_turn_usage', None)
-                root_task.pop('desktop_awaiting_question', None)
-                root_task.update(
-                    status='completed',
-                    status_pending=False,
-                    last_event='board_stopped',
-                    updated_at=now,
-                    completed_at=now,
                 )
             antigravity_stops(board).pop(root_session_id, None)
             claude_stops(board).pop(root_session_id, None)
         updates = {
             'status': 'stopped',
+            'last_turn_outcome': 'stopped',
+            'last_error': reason,
             'active_role_id': None,
             'active_worker_sid': None,
             'active_roles': [],
@@ -9023,6 +9134,8 @@ def interrupt_team_session(board, root_session_id, *, force=False):
             'inflight_checkpoint': None,
             'restart_recovery_attempts': [],
         }
+        if checkpoint.get('kind') == 'service_restart':
+            updates.update(checkpoint=None, phase_label=None)
         if ev is None or force:
             updates.update(
                 turn_read_only=False, turn_id=None, checkpoint=None, workflow_actor_sid=None,
@@ -9031,6 +9144,10 @@ def interrupt_team_session(board, root_session_id, *, force=False):
             if (state.get('final_gate_state') or {}).get('status') == 'running':
                 updates['final_gate_state'] = None
         teams.update_team_state(root_session_id, **updates)
+        if ev is None or force:
+            _settle_team_board_session(board, root_session_id, now=now, event='board_stopped', error=reason)
+    if request_id and str(request_id).startswith('workflow_'):
+        followup_outbox.sync_from_followup(root_session_id, request_id, status='canceled')
     canceled_agy_remote = False
     for worker_sid in worker_sids:
         with board.lock:
@@ -9072,7 +9189,7 @@ def interrupt_team_session(board, root_session_id, *, force=False):
                 interrupt_app_turn(worker_sid, wturn)
             except Exception:
                 pass
-    if force:
+    if force or ev is None:
         try:
             persist_observed(board)
         except Exception:

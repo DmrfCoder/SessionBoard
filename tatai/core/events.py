@@ -21,6 +21,8 @@ from tatai.core.permissions import PermissionSettings
 from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
+from tatai.storage import db_path
+from tatai.storage.wal_keeper import db_and_wal_signature
 
 
 def _raw_host_sources(board, task, *, discover_children=False, continuations=None):
@@ -142,6 +144,22 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
                   deploy_records=None, _visited=frozenset()):
     from tatai.web.handlers import worktree
 
+    if task.get('is_repo_integrator'):
+        info = task['integrator']
+        with board.lock:
+            children = [dict(board.sessions.get(sid) or {}, session_id=sid) for batch in info['batches']
+                        if (sid := batch['run_session_id'])]
+        child_stamps = [
+            (_session_content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
+                                    outbox_stamps=outbox_stamps, team_flags=team_flags),
+             transcript_metrics_version(child))
+            for child in children
+        ]
+        lease = info.get('repo_lease') or {}
+        holder = lease['holder_id'] if lease and lease['expires_at'] > time.time() else None
+        state = {key: value for key, value in info.items() if key != 'repo_lease'}
+        return 'i' + _stamp_digest((state, holder, child_stamps))
+
     stamp = _session_content_stamp(
         board, task, include_outbox=include_outbox, continuations=continuations,
         outbox_stamps=outbox_stamps, team_flags=team_flags,
@@ -174,20 +192,45 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     return f'{stamp}:d{_stamp_digest(deployment)}'
 
 
+def _worktree_signature_inputs(board):
+    """Reuse Worktree data while the commit revision and DB fingerprint stay stable."""
+    from tatai.core import worktree_integrator
+    from tatai.web.handlers import worktree
+
+    store = worktree.worktree_store(board)
+    path = db_path(store.data_dir)
+    fingerprint = (store.write_revision(), db_and_wal_signature(path))
+    key = (path, fingerprint)
+    cached = vars(board).get('_worktree_signature_inputs_cache')
+    if cached is not None and cached[0] == key:
+        return cached[1]
+
+    inputs = (worktree.deployment_records(board), worktree_integrator.hidden_session_ids(board),
+              worktree_integrator.integrator_session_views(board))
+    # Do not cache a mix of rows read across a concurrent commit.
+    if (store.write_revision(), db_and_wal_signature(path)) == fingerprint:
+        board._worktree_signature_inputs_cache = (key, inputs)
+    return inputs
+
+
 def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
     from tatai.web.handlers import worktree
     continuations = cli_continuations.all_continuations()
     outbox_stamps = followup_outbox.unlanded_stamps()
     team_flags = teams.runtime_flags()
     with board.lock:
-        deployments = worktree.deployment_records(board)
-        hidden_deploys = worktree.hidden_deploy_session_ids(board, records=deployments)
+        deployments, integrator_children, integrators = _worktree_signature_inputs(board)
+        hidden_deploys = worktree.hidden_deploy_session_ids(
+            board, records=deployments, integrator_children=integrator_children,
+        )
         custom_titles = getattr(board, 'custom_titles', None) or {}
         read_markers = getattr(board, 'read_markers', None) or {}
         archived_sessions = getattr(board, 'archived_sessions', None) or {}
         tasks = {sid: dict(task) for sid, task in board.sessions.items()}
+        for task in integrators:
+            tasks[task['session_id']] = {**task, **worktree_integrator.integrator_runtime_fields(board, task)}
         rows = [[
             sid,
             task.get('status'),

@@ -218,17 +218,20 @@ class WorktreeCoreTests(GitWorktreeFixture):
     def test_worktree_settings_persist_and_reject_non_boolean_values(self):
         merge = 'auto_merge_on_complete'
         commit = 'auto_commit_main_after_deploy'
-        self.assertEqual(self.store.get_settings(), {merge: True, commit: True})
-        self.assertEqual(self.store.set_settings({merge: False}), {merge: False, commit: True})
-        self.assertEqual(self.store.set_settings({commit: False}), {merge: False, commit: False})
-        self.assertEqual(self.store.set_settings({merge: True, commit: False}), {merge: True, commit: False})
+        isolated = 'enforce_isolated_writes'
+        self.assertEqual(self.store.get_settings(), {merge: True, commit: True, isolated: True})
+        self.assertEqual(self.store.set_settings({merge: False}), {merge: False, commit: True, isolated: True})
+        self.assertEqual(self.store.set_settings({commit: False}), {merge: False, commit: False, isolated: True})
+        self.assertEqual(
+            self.store.set_settings({merge: True, commit: False}), {merge: True, commit: False, isolated: True},
+        )
         for key in (merge, commit):
             for invalid in (None, 0, 1, 'false', [], {}):
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     self.store.set_settings({key: invalid})
         with self.assertRaises(ValueError):
             self.store.set_settings({merge: False, 'unknown': True})
-        self.assertEqual(get_worktree_store(self.data).get_settings(), {merge: True, commit: False})
+        self.assertEqual(get_worktree_store(self.data).get_settings(), {merge: True, commit: False, isolated: True})
 
     def test_auto_merge_no_changes_and_disabled_recheck_do_not_commit(self):
         row, path = self.create()
@@ -624,6 +627,119 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertIn('target_requires_checkout', result['blockers'])
         self.assertEqual(self.snapshot(), before)
         self.assertTrue(path.exists())
+
+    def test_preview_reports_bounded_main_dirty_paths_without_writing_index(self):
+        row, path = self.create()
+        (path / 'isolated.txt').write_text('isolated\n')
+        self.commit(path, 'isolated')
+        (self.repo / 'example.txt').write_text('unstaged\n')
+        (self.repo / 'staged.txt').write_text('staged\n')
+        self.git(self.repo, 'add', 'staged.txt')
+        for i in range(22):
+            (self.repo / f'untracked {i:02d}.txt').write_text('untracked\n')
+        before = self.snapshot()
+
+        self.assertEqual(worktree.dirty_file_summary(self.repo, 3), {
+            'files': ['example.txt', 'staged.txt', 'untracked 00.txt'], 'count': 24,
+        })
+        preview = worktree.preview_merge(row)
+        self.assertEqual(preview['blockers'], ['main_repo_dirty'])
+        self.assertEqual(preview['main_dirty_count'], 24)
+        self.assertEqual(len(preview['main_dirty_files']), 20)
+        self.assertEqual(preview['main_dirty_files'][:3], ['example.txt', 'staged.txt', 'untracked 00.txt'])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_stash_merge_restores_staged_unstaged_and_untracked_changes(self):
+        (self.repo / 'example.txt').write_text('older stash\n')
+        self.git(self.repo, 'stash', 'push', '-m', 'previous user stash')
+        old_stash = self.git(self.repo, 'stash', 'list', '--format=%H').stdout
+        row, path = self.create()
+        (path / 'isolated.txt').write_text('isolated\n')
+        head = self.commit(path, 'isolated')
+        (self.repo / 'example.txt').write_text('user staged\n')
+        self.git(self.repo, 'add', 'example.txt')
+        (self.repo / 'example.txt').write_text('user unstaged\n')
+        (self.repo / 'untracked.txt').write_text('user untracked\n')
+
+        result = worktree.stash_and_merge_worktree(row, cleanup_after=False, store=self.store)
+
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['stash_preserved'])
+        self.assertEqual(result['merged_commit'], head)
+        self.assertEqual(self.git(self.repo, 'show', ':example.txt').stdout, 'user staged\n')
+        self.assertEqual((self.repo / 'example.txt').read_text(), 'user unstaged\n')
+        self.assertEqual((self.repo / 'untracked.txt').read_text(), 'user untracked\n')
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, 'MM example.txt\n?? untracked.txt\n')
+        self.assertEqual(self.git(self.repo, 'stash', 'list', '--format=%H').stdout, old_stash)
+
+    def test_stash_merge_keeps_commit_and_recovery_ref_after_restore_conflict(self):
+        row, path = self.create()
+        (path / 'example.txt').write_text('merged version\n')
+        head = self.commit(path, 'isolated')
+        (self.repo / 'example.txt').write_text('user version\n')
+        (self.repo / 'untracked.txt').write_text('user untracked\n')
+        (self.repo / 'user link').symlink_to('untracked.txt')
+
+        result = worktree.merge_worktree(row, stash_main=True, cleanup_after=False, store=self.store)
+
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['stash_preserved'])
+        self.assertIn('stash_error', result)
+        self.assertEqual(result['merged_commit'], head)
+        self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['merged_commit'], head)
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(), head)
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, '')
+        self.assertEqual((self.repo / 'example.txt').read_text(), 'merged version\n')
+        stash = result['stash_ref']
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'stash@{0}').stdout.strip(), stash)
+        self.assertEqual(self.git(self.repo, 'show', stash + ':example.txt').stdout, 'user version\n')
+        self.assertEqual(self.git(self.repo, 'show', stash + '^3:untracked.txt').stdout, 'user untracked\n')
+        self.assertEqual(self.git(self.repo, 'show', stash + '^3:user link').stdout, 'untracked.txt')
+
+    def test_stash_merge_preserves_stash_when_untracked_path_becomes_tracked(self):
+        row, path = self.create()
+        (path / 'collision.txt').write_text('merged file\n')
+        head = self.commit(path, 'isolated')
+        (self.repo / 'collision.txt').write_text('user file\n')
+        (self.repo / 'example.txt').write_text('user draft\n')
+
+        result = worktree.stash_and_merge_worktree(row, cleanup_after=False, store=self.store)
+
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['stash_preserved'])
+        self.assertIn('collision.txt', result['stash_error'])
+        self.assertEqual(result['merged_commit'], head)
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, '')
+        self.assertEqual((self.repo / 'collision.txt').read_text(), 'merged file\n')
+        self.assertEqual(self.git(self.repo, 'show', result['stash_ref'] + '^3:collision.txt').stdout, 'user file\n')
+
+    def test_stash_merge_failure_rolls_back_and_restores_main_changes(self):
+        row, path = self.create()
+        (path / 'isolated.txt').write_text('isolated\n')
+        self.commit(path, 'isolated')
+        (self.repo / 'example.txt').write_text('user staged\n')
+        self.git(self.repo, 'add', 'example.txt')
+        (self.repo / 'example.txt').write_text('user unstaged\n')
+        (self.repo / 'untracked.txt').write_text('user untracked\n')
+        head = self.git(self.repo, 'rev-parse', 'HEAD').stdout
+        hook = self.repo / '.git' / 'hooks' / 'commit-msg'
+        hook.write_text('#!/bin/sh\necho "test hook rejected commit" >&2\nexit 1\n')
+        hook.chmod(0o700)
+
+        result = worktree.stash_and_merge_worktree(row, mode='merge', store=self.store)
+
+        self.assertFalse(result['ok'], result)
+        self.assertIn('test hook rejected commit', result['error'])
+        self.assertFalse(result['stash_preserved'])
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD').stdout, head)
+        self.assertEqual(self.git(self.repo, 'show', ':example.txt').stdout, 'user staged\n')
+        self.assertEqual((self.repo / 'example.txt').read_text(), 'user unstaged\n')
+        self.assertEqual((self.repo / 'untracked.txt').read_text(), 'user untracked\n')
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, 'MM example.txt\n?? untracked.txt\n')
+        self.assertEqual(self.git(self.repo, 'stash', 'list').stdout, '')
+        self.assertFalse((self.repo / '.git' / 'MERGE_HEAD').exists())
+        self.assertTrue(path.exists())
+        self.assertEqual(self.store.get_worktree(row['session_id'])['status'], 'active')
 
     def test_remove_requires_force_for_dirty_and_unprotected_commits(self):
         row, path = self.create(host='claude')

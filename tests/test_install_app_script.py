@@ -1,5 +1,5 @@
 """Exercise the macOS installer with temporary bundles and real process locks."""
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -328,6 +328,54 @@ class InstallAppScriptTests(unittest.TestCase):
 
     def test_bash_syntax(self):
         subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
+
+    def test_launch_timeout_reports_last_unmet_readiness_condition(self):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+        argv = ['-', *self.args(offline=False)]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+
+        app = SimpleNamespace(pid=123, alive=lambda: True)
+        backend = SimpleNamespace(pid=456, parent=app.pid)
+        executable = self.target / 'Contents/MacOS/Tower'
+        runtime = installer.releases / 'old'
+        launch_command = Mock()
+        namespace.update(
+            processes=lambda: {app.pid: app},
+            executable_path=lambda pid: executable,
+            read_json=lambda path: {'content_hash': 'new', 'version': 'code-new'},
+            subprocess=SimpleNamespace(run=launch_command, TimeoutExpired=subprocess.TimeoutExpired),
+        )
+
+        for recorded, released, final_health, diagnostic in (
+            (None, True, None, '等待 menubar.lock 记录新 App PID'),
+            (app.pid, True, None, '等待新 App PID 123 持有 menubar.lock'),
+            (app.pid, False, None, '等待健康接口 /health?scope=runtime 返回 HTTP 200'),
+            (app.pid, False, {'runtime': {'version': 'code-old'}},
+             f'运行时内容哈希不匹配（期望 new，实际运行时路径 {runtime}）'),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                clock = SimpleNamespace(
+                    monotonic=Mock(side_effect=[0, 0, 0, 74.9, 74.9, 75]),
+                    sleep=Mock(),
+                )
+                namespace.update(time=clock, lock_pid=lambda path: recorded,
+                                 file_lock=lambda path: nullcontext(released))
+                launch_command.reset_mock()
+                with patch.object(installer, 'health', side_effect=[None, final_health]), \
+                     patch.object(installer, 'service_from_health', return_value=(backend, runtime)), \
+                     self.assertRaises(namespace['InstallError']) as error:
+                    installer.launch(executable, (set(), set()), expected_payload=self.target / PAYLOAD)
+
+                launch_command.assert_called_once()
+                self.assertEqual(launch_command.call_args.kwargs['timeout'], 75)
+                self.assertEqual(clock.sleep.call_count, 2)
+                self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.1)
+                self.assertIn('等待新 App 与健康后端超时（75 秒）', str(error.exception))
+                self.assertIn(diagnostic, str(error.exception))
 
     def test_legacy_guard_blocks_and_force_explicitly_allows(self):
         self.set_status(self.legacy, 'running')

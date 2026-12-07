@@ -22,8 +22,10 @@ import session_hosts
 
 from tatai.core import archive_bridge, goal_anchor, hook_bridge, teams as _teams
 from tatai import identity, paths
+from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.dispatch import (
-    dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session, wake_worktree_waiters,
+    dispatch_ready_cli_followups, launch_cli_followup_spec, mark_awaiting_confirmation, resolve_board_session,
+    wake_worktree_waiters,
 )
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
@@ -32,7 +34,7 @@ from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt, with_reply_language
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
-from tatai.core.worktree_guard import evaluate_antigravity_tool_call
+from tatai.core.worktree_guard import evaluate_antigravity_tool_call, evaluate_main_readonly_guard
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch as _bind_app_launch,
@@ -54,7 +56,7 @@ from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.handlers.worktree import (
     WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, check_worktree_deploy_guard,
-    finish_antigravity_launch, observe_main_deploy_hook, worktree_deploy_prompt,
+    finish_antigravity_launch, main_readonly_prompt, main_readonly_root, observe_main_deploy_hook, worktree_deploy_prompt,
     recover_antigravity_launch,
 )
 from tatai.web.limits import MAX_PROMPT_CHARS
@@ -99,6 +101,8 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         had_session = bool(prev_sid and prev_sid in board.sessions)
     sid = _bind_app_launch(board, launch_id, conv_id, authoritative=authoritative)
     if sid and (sid != prev_sid or not had_session or (authoritative and not prev_auth)):
+        if main_readonly_root(board, launch_id):
+            finish_antigravity_launch(board, launch_id, sid=sid)
         _notify_board_changed(board)
     return sid
 
@@ -251,21 +255,17 @@ class AntigravityHandlers:
             _clear_settled_followup(self.server, session_id)
             self.server.record_followup_request(session_id, request_id)
         try:
-            launch_antigravity_followup(
-                self.server,
-                session_id,
-                clean_prompt=clean_reply,
-                cwd=task.get('cwd'),
-                effort=None,
-                image_paths=[],
-                model=None,
-                native=task.get('native_session_id') or session_id,
-                prompt=raw_prompt,
-                read_only=False,
-                request_id=request_id,
-                stage=None,
-                task=task,
-            )
+            if main_readonly_root(self.server, session_id):
+                launch_cli_followup_spec(self.server, session_id, {
+                    'provider': 'antigravity', 'clean_prompt': clean_reply,
+                    'prompt': raw_prompt, 'request_id': request_id,
+                })
+            else:
+                launch_antigravity_followup(
+                    self.server, session_id, clean_prompt=clean_reply, cwd=task.get('cwd'), effort=None,
+                    image_paths=[], model=None, native=task.get('native_session_id') or session_id,
+                    prompt=raw_prompt, read_only=False, request_id=request_id, stage=None, task=task,
+                )
         except Exception as exc:
             with self.server.lock:
                 live_task = self.server.sessions.get(session_id)
@@ -368,7 +368,7 @@ class AntigravityHandlers:
             elif job.get('launch_id'):
                 with self.server.lock:
                     info = antigravity_launches(self.server).get(job['launch_id']) or {}
-                    if info.get('worktree_deploy_source'):
+                    if (info.get('worktree_deploy_source') or info.get('main_readonly')) and info.get('project_id'):
                         job['project_id'] = info['project_id']
         self.send_json(200, {'job': job})
 
@@ -490,19 +490,25 @@ class AntigravityHandlers:
             if root is None:
                 return
             record = launch.record
+        readonly = bool(launch and launch.main_readonly)
         launch_binding = {'worktree_reservation_id': launch_id} if launch and (record or launch.waiter) else {}
+        if readonly:
+            launch_binding['main_readonly'] = True
         if launch and launch.deployment:
             launch_binding['worktree_deploy_source'] = launch.deployment[0]
         if transport_mode == 'app':
             deployment = launch and launch.deployment
-            project_id = resolve_project_id_for_cwd(record['repo_root'] if record else root) if record or deployment else None
-            if (record or deployment) and not project_id:
+            needs_project = bool(record or deployment or readonly)
+            project_id = resolve_project_id_for_cwd(record['repo_root'] if record else root) if needs_project else None
+            if needs_project and not project_id:
                 raise WorktreeRequestError('Antigravity 桌面端未找到主仓的已注册项目', 409)
             try:
                 paths = adopt_draft_images(images, launch_id)
                 prefix = f'请在工作目录 {root} 下处理以下任务：\n\n' if root and root != chat_folder() else ''
                 raw_prompt = prefix + image_prompt(prompt, paths, tool='read_file')
                 raw_prompt = antigravity_worktree_prompt(raw_prompt, record)
+                if readonly:
+                    raw_prompt = main_readonly_prompt(raw_prompt)
                 launch_req_id = 'launch_' + launch_id.replace('-', '')
                 envelope = antigravity_queue.delivery_text(raw_prompt, request_id=launch_req_id)
                 excluded_conv_ids = excluded_launch_conv_ids(launch_id=launch_id, texts=(envelope, prompt))
@@ -520,7 +526,7 @@ class AntigravityHandlers:
                         'launch_req_id': launch_req_id,
                         'transport': 'app_sidecar',
                         'excluded_conv_ids': excluded_conv_ids,
-                        **({'project_id': project_id} if deployment else {}),
+                        **({'project_id': project_id} if deployment or readonly else {}),
                         **launch_binding,
                     }
                     if model:
@@ -621,7 +627,12 @@ class AntigravityHandlers:
             paths = adopt_draft_images(images, launch_id)
             extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
             full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='read_file'), record)
+            if readonly:
+                full_prompt = main_readonly_prompt(full_prompt)
             turn_id = f'agy-new-{launch_id[:8]}'
+
+            def readonly_denial(_sid, _native, tool, tool_input):
+                return evaluate_main_readonly_guard(tool, tool_input, repo_root=root)['reason']
 
             def _bind_new_agy(native_id, active_runner):
                 if not isinstance(native_id, str) or native_id.lower() == launch_id.lower():
@@ -662,6 +673,7 @@ class AntigravityHandlers:
                         'observed_by_board': True,
                         'origin': 'board',
                         'endpoint': 'antigravity_cli',
+                        **({'main_readonly': True} if readonly else {}),
                         **({'model': model} if model else {}),
                         **({'effort': effort} if effort else {}),
                     }
@@ -702,11 +714,12 @@ class AntigravityHandlers:
                     data_dir=tatai.paths.DATA_DIR,
                     on_change=self.server.update_followup,
                     on_session_id=_bind_new_agy,
+                    read_only=readonly,
                 )
             else:
                 perms = board_permissions(self.server)
                 approvals = board_approvals(self.server)
-                acp_tier = perms.effective_tier_for('antigravity_cli')
+                acp_tier = TIER_ASK if readonly else perms.effective_tier_for('antigravity_cli')
                 runner = agy_acp.AcpTurnRunner(
                     root_session_id=None,
                     cwd=root,
@@ -724,6 +737,8 @@ class AntigravityHandlers:
                     on_change=self.server.update_followup,
                     on_session_id=_bind_new_agy,
                     clean_prompt=prompt,
+                    read_only=readonly,
+                    read_only_tool_denial=readonly_denial if readonly else None,
                 )
             with self.server.lock:
                 antigravity_launches(self.server)[launch_id] = {
@@ -957,6 +972,7 @@ class AntigravityHandlers:
         verdict = check_worktree_deploy_guard(
             self.server, root, event.get('tool_name'), event.get('tool_input'),
             launch_id=event.get('launch_id'), native_id=event.get('native_session_id'),
+            related_session_ids=(*session_ids, event.get('session_id'), event.get('root_board_sid')),
         )
         if verdict:
             return antigravity_queue.deny_tool_output(verdict['reason'])

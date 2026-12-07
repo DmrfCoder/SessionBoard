@@ -105,10 +105,13 @@ class WorktreeDeployHiddenTests(GitWorktreeFixture):
         })
         row = handlers._queue_deploy_handoff(self.board, self.store, self.row, 'main', 'next-head')
         self.assertEqual(row['meta']['deploy_handoff']['state'], 'queued')
+        # This test replays the old per-session launch protocol.
+        legacy = dict(row['meta']['deploy_handoff'])
+        legacy.pop('integrator_session_id', None)
         second = str(uuid.uuid4())
         self.launch_id = str(uuid.uuid4())
         self.store.update_worktree_meta(self.parent, {
-            'deploy_handoff': {**row['meta']['deploy_handoff'], 'launch_id': self.launch_id},
+            'deploy_handoff': {**legacy, 'launch_id': self.launch_id},
         })
         self.finish(second)
         entries = self.store.get_worktree(self.parent)['meta']['deploy_session_ids']
@@ -254,3 +257,46 @@ class WorktreeDeployHiddenTests(GitWorktreeFixture):
         projected = routes.serialize_session_by_id(self.board, self.parent)
         self.assertEqual(projected['total_tokens'], 21)
         self.assertEqual(projected['total_usage']['input_tokens'], 18)
+
+
+    def test_stale_hidden_team_activity_does_not_block_main_checkout(self):
+        self.queue()
+        self.finish()
+        teams.enable_team_session(self.child, {'id': 'hidden-deploy-team', 'roles': [
+            {'id': 'lead', 'host': 'codex'},
+        ]}, virtual_root=True)
+        self.board.followups[self.child] = {'status': 'running'}
+        teams.update_team_state(self.child, status='running')
+        self.assertEqual([peer['session_id'] for peer in handlers.active_main_sessions(self.board, str(self.repo))],
+                         [self.child])
+        for status in ('stopped', 'failed', 'completed', 'paused_checkpoint'):
+            with self.subTest(status=status):
+                teams.update_team_state(self.child, status=status, checkpoint={
+                    'kind': 'service_restart', 'checkpoint_id': 'expired', 'auto_resume_until': time.time() - 1,
+                })
+                self.assertFalse(handlers.deployment_turn_active(self.board, self.child))
+                self.assertEqual(handlers.active_main_sessions(self.board, str(self.repo)), [])
+
+    def test_completed_handoff_only_updates_its_own_integration_job(self):
+        self.queue()
+        old, new = [
+            self.store.create_integration_job(
+                turn, repo_root=self.repo, worktree_session_id=self.parent, bound_session_id=self.parent,
+                turn_key=turn, branch_name=self.row['branch_name'], target_branch='main', state='merged',
+                deploy_requested=turn == 'old',
+            )
+            for turn in ('old', 'new')
+        ]
+        current = self.store.get_worktree(self.parent)
+        handoff = {**current['meta']['deploy_handoff'], 'integration_job_id': old['job_id']}
+        self.store.update_worktree_meta(self.parent, {'deploy_handoff': handoff})
+        self.finish()
+        self.child_task['status'] = 'completed'
+        self.store.set_settings({'auto_commit_main_after_deploy': False})
+        handlers.dispatch_ready_worktree_auto_merges(self.board)
+        self.assertEqual(self.store.get_integration_job(old['job_id'])['state'], 'deployed')
+        self.assertEqual(self.store.get_integration_job(new['job_id'])['state'], 'merged')
+        worktree = handlers.public_worktree(self.store.get_worktree(self.parent), store=self.store)
+        self.assertEqual(worktree['latest_integration_job']['job_id'], new['job_id'])
+        self.assertEqual(worktree['integration_stats'],
+                         {'total': 2, 'merged': 1, 'deployed': 1, 'blocked': 0, 'skipped': 0, 'queued': 0})

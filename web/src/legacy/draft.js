@@ -217,7 +217,7 @@ async function createDraftThread(d,body,launch,stillCurrent){
   try{
     return await send(launch)
   }catch(error){
-    if(error.status!==409||!stillCurrent()||!d.worktree)throw error;
+    if(launch?.worktree_mode!=='worktree'||error.status!==409||!stillCurrent()||!d.worktree)throw error;
     const code=worktreeErrorCode(error);
     if(code!=='worktree_disk_confirm_required'||!error.data.preflight)throw error;
     launch=await worktreeLaunchChoice(d.worktree,error.data.preflight);

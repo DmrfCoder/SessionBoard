@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -193,6 +193,65 @@ CREATE TABLE IF NOT EXISTS worktree_repo_prefs (
 );
 '''
 
+SCHEMA_V3_NAME = 'worktree_integration_jobs_and_repo_leases'
+
+SCHEMA_V3_DDL = '''
+CREATE TABLE IF NOT EXISTS worktree_integration_jobs (
+    job_id              TEXT PRIMARY KEY,
+    repo_root           TEXT NOT NULL,
+    worktree_session_id TEXT NOT NULL,
+    bound_session_id    TEXT,
+    turn_key            TEXT NOT NULL,
+    branch_name         TEXT NOT NULL,
+    target_branch       TEXT NOT NULL,
+    head_commit         TEXT,
+    merged_commit       TEXT,
+    deploy_requested    INTEGER NOT NULL DEFAULT 0 CHECK (deploy_requested IN (0, 1)),
+    deploy_summary      TEXT,
+    state               TEXT NOT NULL CHECK (state IN (
+        'pending', 'queued', 'merging', 'conflict_returning', 'merged', 'blocked', 'skipped', 'deployed'
+    )),
+    blocker             TEXT,
+    message             TEXT,
+    conflict_attempts   INTEGER NOT NULL DEFAULT 0,
+    meta_json           TEXT NOT NULL DEFAULT '{}',
+    created_at          REAL NOT NULL,
+    updated_at          REAL NOT NULL,
+    blocked_at          REAL,
+    completed_at        REAL
+);
+CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_repo_state
+    ON worktree_integration_jobs(repo_root, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_session
+    ON worktree_integration_jobs(worktree_session_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wt_int_jobs_turn
+    ON worktree_integration_jobs(worktree_session_id, turn_key);
+
+CREATE TABLE IF NOT EXISTS worktree_repo_leases (
+    repo_root        TEXT PRIMARY KEY,
+    holder_kind      TEXT NOT NULL CHECK (holder_kind IN ('merge', 'deploy', 'post_commit')),
+    holder_id        TEXT NOT NULL,
+    owner_session_id TEXT,
+    acquired_at      REAL NOT NULL,
+    heartbeat_at     REAL NOT NULL,
+    expires_at       REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktree_repo_integrators (
+    repo_root             TEXT PRIMARY KEY,
+    session_id            TEXT NOT NULL UNIQUE,
+    host                  TEXT NOT NULL DEFAULT 'codex',
+    title                 TEXT NOT NULL,
+    active_run_session_id TEXT,
+    active_batch_id       TEXT,
+    status                TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'deploying', 'blocked')),
+    last_deployed_commit  TEXT,
+    meta_json             TEXT NOT NULL DEFAULT '{}',
+    created_at            REAL NOT NULL,
+    updated_at            REAL NOT NULL
+);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -208,9 +267,13 @@ DATA_TABLES = (
     'session_worktrees',
     'worktree_wait_queue',
     'worktree_repo_prefs',
+    'worktree_integration_jobs',
+    'worktree_repo_leases',
+    'worktree_repo_integrators',
 )
 
 MIGRATIONS = (
     (1, SCHEMA_V1_NAME, SCHEMA_V1_DDL),
     (2, SCHEMA_V2_NAME, SCHEMA_V2_DDL),
+    (3, SCHEMA_V3_NAME, SCHEMA_V3_DDL),
 )

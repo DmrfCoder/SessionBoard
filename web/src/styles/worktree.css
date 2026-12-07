@@ -22,6 +22,26 @@
 .worktree-check input { flex: none; margin: 2px 0 0; accent-color: var(--accent-ink); }
 .worktree-create .worktree-check { margin-block: 0 6px; }
 .worktree-create .worktree-check:last-child { margin-bottom: 0; }
+.worktree-mode-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 8px;
+}
+.worktree-mode-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+.worktree-mode-option input { flex: none; margin: 0; accent-color: var(--accent-ink); }
+.worktree-mode-option:has(input:checked) { border-color: var(--accent-ink); font-weight: 600; }
+.worktree-mode-option:has(input:focus-visible) { outline: 2px solid var(--status-run); outline-offset: 2px; }
+.worktree-mode-option:has(input:disabled) { cursor: wait; }
 .worktree-dialog .worktree-deploy-option {
   align-items: center;
   min-height: 44px;
@@ -123,6 +143,14 @@
 }
 .worktree-detail > * + * { margin-top: 6px; }
 .worktree-detail[data-waiting="true"] ~ #composer-area { display: none; }
+.worktree-detail[data-integrator="true"] ~ #composer-area :is(
+  #composer-card:not(:has(#send.stop-mode)), #prompt, #photo-picker, #settings-toggle,
+  #mobile-composer-tools-toggle, .compose-bar-left, .compose-note,
+  #settings-panel, #quote-preview, #pending-photos, #relay-state, #retry-turn-btn, .composer-toolbar-controls
+) { display: none; }
+#shell.mobile-detail.mobile-composer-collapsed .detail:has(.worktree-detail[data-integrator="true"]):not(:has(#send.stop-mode)) #mobile-compose-fab {
+  display: none;
+}
 .worktree-status, .worktree-summary, .worktree-actions {
   display: flex;
   align-items: center;
@@ -156,6 +184,12 @@
 .worktree-auto-merge-toggle input { margin: 0; accent-color: var(--status-run); }
 .worktree-auto-merge-toggle:has(input:disabled) { opacity: .65; cursor: wait; }
 .worktree-detail .worktree-badge { font-size: 11px; }
+.worktree-detail .worktree-main-readonly {
+  padding: 3px 8px;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .worktree-auto-merge-result { white-space: normal; overflow-wrap: anywhere; }
 .worktree-auto-merge-success { border-color: #BBF7D0; background: #ECFDF5; color: #166534; }
 .worktree-alert.worktree-lifecycle-neutral {
@@ -163,21 +197,72 @@
   border-color: var(--border-default);
   color: var(--text-secondary);
 }
-.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff {
+.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff, .worktree-repo-lease {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
 }
-:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > [role] {
+:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff, .worktree-repo-lease) > [role] {
   flex: 1 1 220px;
   min-width: 0;
 }
-.worktree-alert:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
-.worktree-actions .worktree-busy-session-button { min-height: 28px; }
+.worktree-alert:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff, .worktree-repo-lease) > .worktree-actions { margin-top: 0; }
+.worktree-blocked-duration { font-variant-numeric: tabular-nums; }
+.worktree-dirty-files { font-family: var(--font-mono, monospace); }
+.worktree-actions .worktree-busy-session-button, .worktree-integration-actions .subtle-button { min-height: 28px; }
 @media (pointer: coarse) {
-  .worktree-actions .worktree-busy-session-button { min-height: 44px; }
+  .worktree-actions .worktree-busy-session-button, .worktree-integration-actions .subtle-button { min-height: 44px; }
 }
+.task .task-integrator-badge {
+  flex: 0 1 auto;
+  padding: 1px 7px;
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  background: var(--bg-muted);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
+.task-integrator-subtitle {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-integrator-project { flex: none; max-width: 45%; }
+.worktree-integrator-overview {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid var(--accent-ink);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.worktree-integrator-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.worktree-integrator-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+}
+.worktree-integrator-stats dt { color: var(--text-secondary); }
+.worktree-integrator-stats dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.worktree-batch-sources { overflow-wrap: anywhere; }
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }

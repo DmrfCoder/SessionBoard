@@ -43,6 +43,13 @@ const WORKTREE_SETTINGS = [
     description: '全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净；若检测到疑似敏感文件、未忽略临时目录或超大文件将整次阻断提醒，暂不自动执行 git push。',
     note: '不自动推送远端',
   },
+  {
+    key: 'enforce_isolated_writes',
+    section: 'worktree-enforce-isolated-writes',
+    title: '业务改码默认强制隔离分支',
+    label: '业务改码默认强制隔离分支',
+    description: '在支持的 Git 仓库新建会话时，默认使用隔离分支改码，也可选择主仓只读问答。关闭后可自行勾选是否启用 Git Worktree 隔离。',
+  },
 ];
 
 export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {

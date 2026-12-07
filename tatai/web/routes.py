@@ -31,6 +31,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
+from tatai.core import worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -56,6 +57,7 @@ from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences, set_custom_session_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
+from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
     APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
 )
@@ -72,7 +74,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
-WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(merge-preview|merge|remove|wait-promote|wait-cancel|settings)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|remove|wait-promote|wait-cancel|settings)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -396,6 +398,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     antigravity_stop_requests = _board_dict(board_state, 'antigravity_stop_requests')
     visibility = SimpleNamespace(rollout_paths=rollout_paths)
     question_views = []
+    readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     with server.lock:
         deployments = worktree.deployment_records(server)
         hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
@@ -411,15 +414,24 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
             reverse=True,
         )
+        sessions.extend(worktree_integrator.integrator_session_views(server, session_id=session_id))
         summaries = sessions if session_id is None else [
             task for task in sessions if task['session_id'] == session_id
         ]
         if not summaries:
             return []
         for task in summaries:
+            if task.get('is_repo_integrator'):
+                task['content_stamp'] = content_stamp(
+                    server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
+                    team_flags=team_flags, deploy_records=deployments,
+                )
+                continue
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
+            if (readonly.get(sid) or {}).get('main_readonly') is True:
+                task['main_readonly'] = True
             native_sid = single_targets.get(sid) or sid
             question_sids = [native_sid]
             auto_title = task.get('title') or ''
@@ -974,6 +986,8 @@ def get_messages(self, path, match):
         task = self.server.sessions.get(session_id)
         if task is not None:
             task = dict(task)
+    if task is None:
+        task = next(iter(worktree_integrator.integrator_session_views(self.server, session_id=session_id)), None)
     has_history = teams.has_team_history(session_id)
     # The authorization check is scoped to the requested path for share guests.
     if task is None and not has_history and not is_guest and query.get('resolve_alias') == ['1']:
@@ -1021,7 +1035,7 @@ def get_messages(self, path, match):
         )
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
-    if task is not None:
+    if task is not None and not task.get('is_repo_integrator'):
         landed = [m for m in raw_messages if not m.get('worktree_deploy_child')]
         if include_question_cards:
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
@@ -1328,7 +1342,26 @@ def post_antigravity_transport(self, path, match):
 
 
 def post_threads(self, path, match):
-    self.handle_create_thread()
+    try:
+        payload = self.read_browser_json(MAX_PROMPT_BODY)
+        if not isinstance(payload, dict):
+            raise ValueError('payload')
+        mode = payload.get('worktree_mode', 'auto')
+        if mode not in ('direct', 'worktree', 'wait_main', 'auto', 'readonly_main'):
+            raise ValueError('worktree_mode')
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (ValueError, TypeError, AttributeError):
+        self.send_json(400, {'error': '无效的项目或任务内容'})
+        return
+    if mode == 'readonly_main' and (payload.get('newFolder') or payload.get('chat') is True):
+        self.send_json(400, {'error': '请选择已有的 Git 主仓目录'})
+        return
+    if mode == 'direct' and payload.get('worktree_remember_pref') in (None, False):
+        self.launch_thread(payload)
+    else:
+        self.send_json(*worktree.WorktreeLaunch(self.server, payload).run(self))
 
 
 def post_upload(self, path, match):
@@ -1342,6 +1375,9 @@ def post_draft_upload(self, path, match):
 def post_followup(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
+    if worktree_integrator.integrator_row(self.server, sid):
+        self.send_json(409, {'error': '请通过集成与发布总览发起部署'})
+        return
     target = teams.resolve_single_model_target(sid)
     self.handle_followup(sid)
     if target and target != sid:
@@ -1351,6 +1387,31 @@ def post_followup(self, path, match):
 def post_interrupt(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
+    row, batch = worktree_integrator.stop_target(self.server, sid)
+    if row:
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权停止主干部署'})
+            return
+        if not batch or not batch['run_session_id']:
+            self.send_json(409, {'error': '当前没有可停止的部署回合'})
+            return
+        if not worktree_integrator.reserve_stop(self.server, batch):
+            self.send_json(409, {'error': '正在写入部署验收结果，请稍后刷新'})
+            return
+        send = self.send_json
+
+        def send_with_receipt(status, body):
+            if 200 <= status < 300 and body.get('ok') and not body.get('canceled'):
+                worktree_integrator.stopped(self.server, row, batch)
+            send(status, body)
+
+        self.send_json = send_with_receipt
+        try:
+            self.handle_interrupt(batch['run_session_id'])
+        finally:
+            self.send_json = send
+            worktree_integrator.release_stop(self.server, batch)
+        return
     target = teams.resolve_single_model_target(sid)
     self.handle_interrupt(sid)
     if target and target != sid:
@@ -1399,7 +1460,7 @@ def post_read(self, path, match):
             self.send_json(200, {'ok': True, 'title': custom_title or auto_title,
                                  'custom_title': custom_title, 'auto_title': auto_title})
             return
-        known = self.server.mark_read(sid)
+        known = worktree_integrator.mark_read(self.server, sid) or self.server.mark_read(sid)
         if known:
             worktree.mark_deploy_children_read(self.server, sid)
     except PermissionError:
@@ -1424,7 +1485,11 @@ def post_title(self, path, match):
 
 
 def post_session_team(self, path, match):
-    self.handle_session_team_action(match.group(1))
+    sid = match.group(1)
+    if worktree.main_readonly_root(self.server, sid):
+        self.send_json(409, {'error': worktree.worktree_guard.MAIN_READONLY_REASON})
+        return
+    self.handle_session_team_action(sid)
 
 
 def get_teams_catalog(self, path, match):

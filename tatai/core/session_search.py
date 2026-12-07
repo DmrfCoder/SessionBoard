@@ -54,6 +54,7 @@ def is_visible_session(board, task, continuation_ids, hidden_workers, hidden_dep
 
 
 def _visible_sessions(board, include_archived):
+    from tatai.core.worktree_integrator import integrator_session_views
     from tatai.web.handlers.worktree import hidden_deploy_session_ids
 
     continuation_ids = cli_continuations.all_child_ids()
@@ -63,6 +64,7 @@ def _visible_sessions(board, include_archived):
         snapshot = SimpleNamespace(sessions={sid: dict(task) for sid, task in board.sessions.items()})
         candidates = [task for task in snapshot.sessions.values()
                       if is_visible_session(board, task, continuation_ids, hidden_workers, hidden_deploys)]
+        candidates.extend(integrator_session_views(board))
         archives = dict(board.archived_sessions)
     visible = []
     for task in candidates:
@@ -105,7 +107,8 @@ class _Message(NamedTuple):
 def _index_message(message):
     role = message.get('role')
     text = message.get('text')
-    if (role not in _ROLES or not isinstance(text, str) or message.get('tool_only')
+    deployment_event = role == 'event' and message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'}
+    if ((role not in _ROLES and not deployment_event) or not isinstance(text, str) or message.get('tool_only')
             or message.get('kind') in {'compaction', 'system', 'tool', 'tool_call', 'tool_result'}):
         return None
     if role == 'user' and teams.sanitize_team_user_message(text) is None:
@@ -201,6 +204,23 @@ class _SearchCache:
 
 def _session_messages(board, task, cache, deadline):
     sid = task['session_id']
+    if task.get('is_repo_integrator'):
+        from tatai.core.transcripts import read_transcript
+
+        messages = []
+        for row in read_transcript(board, sid).get('messages', []):
+            if time.monotonic() >= deadline:
+                return ()
+            if row.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'}:
+                text = ' '.join(str(value) for value in (
+                    row.get('source_title'), row.get('branch_name'), row.get('target_branch'),
+                    row.get('target_commit') or row.get('merged_commit'), row.get('text'),
+                    *(source['title'] for source in row.get('source_sessions', [])),
+                ) if value)
+                row = {**row, 'role': 'event', 'text': text}
+            if message := _index_message(row):
+                messages.append(message)
+        return messages
     has_history = teams.has_team_history(sid)
     ledger_stamp = teams.ledger_stamp(sid) if has_history else None
     info = teams.get_team_session(sid, allow_migration=False) if has_history else None

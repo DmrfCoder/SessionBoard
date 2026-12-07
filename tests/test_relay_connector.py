@@ -559,6 +559,7 @@ class Harness:
         self.test = test
         self.relay = relay or FakeRelay()
         self.local = local or LocalService()
+        self._owns_data_dir = data_dir is None
         self.data_dir = data_dir or tempfile.mkdtemp(prefix='tatai-connector-')
         self.events = []
         options = dict(data_dir=self.data_dir, enabled=True, relay_url=self.relay.url, local_port=self.local.port,
@@ -580,6 +581,8 @@ class Harness:
         self.service.stop()
         self.relay.stop()
         self.local.stop()
+        if self._owns_data_dir:
+            shutil.rmtree(self.data_dir, ignore_errors=True)
 
     def agent_id(self):
         return agent_id_for(self.service._connector.identity.public_raw)

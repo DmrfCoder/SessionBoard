@@ -279,6 +279,46 @@ vm.runInContext(composerSrc, sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/message-cache.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), 'utf8'), sandbox);
 
+test('service restart recovery appears only for the current paused checkpoint', () => {
+  const ctx = vm.createContext({document: sandbox.document});
+  vm.runInContext(teamsSrc, ctx);
+  const checkpoint = {kind: 'service_restart', checkpoint_id: 'cp-restart', next_role_mention: 'coder'};
+  const item = {
+    text: '正在等待宿主通道就绪',
+    team_meta: {kind: 'checkpoint', checkpoint_kind: 'service_restart', checkpoint_id: 'cp-restart'},
+  };
+  const task = {session_id: 'team-restart', status: 'completed', team: {enabled: true, checkpoint}};
+  ctx.tasks = [task];
+
+  for (const status of ['paused_checkpoint', 'stopped', 'failed', 'completed', 'running']) {
+    task.team.status = status;
+    const card = ctx.renderTeamEventCard(item, task.session_id);
+    const summary = ctx.teamStateSummaryText(task);
+    const flow = ctx.buildTeamFlowModel(task, [item]);
+    if (status === 'paused_checkpoint') {
+      assert.match(card.className, /team-checkpoint-card is-warning/);
+      assert.match(collectText(card), /服务重启自动恢复中/);
+      assert.equal(collectButtons(card)[0]?.textContent, '立即恢复继续');
+      assert.match(summary, /自动从.*续跑/);
+      assert.match(flow.headline, /重启恢复中/);
+      assert.ok(flow.nodes.some((node) => node.subtext === '重启恢复中 · 自动续跑'));
+    } else {
+      assert.equal(card.hidden, true, status);
+      assert.equal(collectText(card), '', status);
+      assert.doesNotMatch(summary, /自动从.*续跑/, status);
+      assert.doesNotMatch(flow.headline, /重启恢复中/, status);
+      assert.ok(!flow.nodes.some((node) => node.subtext === '重启恢复中 · 自动续跑'), status);
+    }
+  }
+
+  task.team.status = 'paused_checkpoint';
+  for (const activeCheckpoint of [null, {...checkpoint, checkpoint_id: 'cp-new'}, {...checkpoint, kind: 'stage_confirm'}]) {
+    task.team.checkpoint = activeCheckpoint;
+    assert.equal(ctx.renderTeamEventCard(item, task.session_id).hidden, true);
+  }
+  assert.equal(ctx.renderTeamEventCard(item, 'hidden-deploy-session').hidden, true);
+});
+
 {
   const task = {session_id: 'team-1', status: 'completed',
     team: {enabled: true, status: 'idle', final_gate_state: {status: 'fuse_warning'}}};

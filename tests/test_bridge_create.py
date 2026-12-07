@@ -1,5 +1,6 @@
 """A new Codex task is created and given its first message by one app-server process."""
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -13,7 +14,9 @@ import app_server_bridge as bridge_module
 class BridgeCreateTests(unittest.TestCase):
     def run_bridge(self, *, proceed=True, start_reply=None):
         calls, changes = [], []
-        bridge = bridge_module.AppServerBridge(None, '', lambda *a, **k: changes.append(k), Path(tempfile.mkdtemp()) / 'log',
+        tmp_dir = tempfile.mkdtemp(prefix='tatai-bridge-')
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        bridge = bridge_module.AppServerBridge(None, '', lambda *a, **k: changes.append(k), Path(tmp_dir) / 'log',
                                                start_params={'projectId': 'p1', 'cwd': '/work'})
 
         def request(method, params, timeout=60):
@@ -59,7 +62,9 @@ class BridgeCreateTests(unittest.TestCase):
 
 
     def test_start_works_before_the_thread_id_exists(self):
-        bridge = bridge_module.AppServerBridge(None, '', lambda *a, **k: None, Path(tempfile.mkdtemp()) / 'log',
+        tmp_dir = tempfile.mkdtemp(prefix='tatai-bridge-')
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        bridge = bridge_module.AppServerBridge(None, '', lambda *a, **k: None, Path(tmp_dir) / 'log',
                                                start_params={'cwd': '/work'})
         with patch.object(bridge, 'run'):
             bridge.start()

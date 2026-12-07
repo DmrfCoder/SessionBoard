@@ -9,6 +9,7 @@ import tempfile
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 from unittest.mock import Mock, patch
 
@@ -20,11 +21,11 @@ import session_hosts
 from scripts import antigravity_app_sidecar
 from scripts import claude_launch as core_claude_launch
 from tatai import paths
-from tatai.core import final_gate, team_orchestrator, teams, worktree
+from tatai.core import final_gate, team_orchestrator, teams, worktree, worktree_integrator
 from tatai.core.board import Board
 from tatai.core.dispatch import dispatch_ready_worktree_waiters, launch_cli_followup_spec
-from tatai.core.worktree_guard import DEPLOY_HANDOFF_TAG, WORKTREE_CONTEXT_MARKER
-from tatai.web import auth
+from tatai.core.worktree_guard import DEPLOY_HANDOFF_TAG, MAIN_READONLY_REASON, WORKTREE_CONTEXT_MARKER
+from tatai.web import auth, routes
 from tatai.web.handler import Handler
 from tatai.web.handlers import antigravity, claude, codex, followups
 from tatai.web.handlers import worktree as worktree_handlers
@@ -58,6 +59,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         fixture.enter_context(patch('tatai.web.routes.codex_project_roots', return_value={str(self.repo): '仓库'}))
         fixture.enter_context(patch('tatai.web.routes._installed_hosts_map', return_value={}))
         fixture.enter_context(patch.object(followups, 'read_enabled', return_value=False))
+        fixture.enter_context(patch.object(worktree_integrator, '_verification_receipt', return_value=True))
         self.board = Board(('127.0.0.1', 0), Handler)
         self.port = self.board.server_address[1]
         fixture.enter_context(patch.object(paths, 'PORT', self.port))
@@ -137,10 +139,14 @@ class WorktreeAPITests(GitWorktreeFixture):
         board = board or self.board
         with patch.object(board.questions, 'get', return_value={'pending': []}):
             dispatch_ready_worktree_waiters(board)
-            for worker in threading.enumerate():
-                if worker.name.startswith(('worktree-auto-merge-', 'worktree-post-deploy-')):
+            while workers := [worker for worker in threading.enumerate()
+                              if worker.name.startswith(('worktree-queue', 'worktree-auto-merge-', 'worktree-post-deploy-'))]:
+                for worker in workers:
                     worker.join(10)
                     self.assertFalse(worker.is_alive())
+
+    def integrator_batch(self):
+        return self.store.get_repo_integrator(str(self.repo))['meta']['batches'][-1]
 
     def finish_deploy_handoff(self, source, deploy_sid):
         launch_id = str(uuid.uuid4())
@@ -257,11 +263,14 @@ class WorktreeAPITests(GitWorktreeFixture):
             public = self.sessions()[sid]['worktree']
             handoff = public['auto_merge']['deploy_handoff']
             commit = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
-            self.assertEqual((handoff['state'], handoff['deployed_commit'], handoff['target_branch']),
+            self.assertEqual((handoff['state'], handoff['target_commit'], handoff['target_branch']),
                              ('started', commit, 'main'))
             self.assertFalse(public['deferred_deploy']['requested'])
-            deploy_sid = handoff['deploy_session_id']
-            self.assertEqual(worktree_handlers._armed_deploy_handoffs(self.board)[record['session_id']], deploy_sid)
+            deploy_sid = self.integrator_batch()['run_session_id']
+            integrator = self.sessions()[handoff['integrator_session_id']]
+            self.assertTrue(integrator['is_repo_integrator'])
+            self.assertEqual(integrator['status'], 'running')
+            self.assertEqual(self.sessions()[sid]['status'], 'completed')
             self.assertEqual(self.board.sessions[deploy_sid]['cwd'], str(self.repo))
             self.assertIsNone(worktree_handlers.bound_worktree(self.board, deploy_sid))
             prompt = self.board.followups[deploy_sid]['bridge'].prompt
@@ -603,7 +612,7 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(handoff['state'], 'blocked' if wrong_branch else 'started')
                 self.assertEqual(launch.call_count, 0 if wrong_branch else 1)
                 if not wrong_branch:
-                    self.board.sessions[handoff['deploy_session_id']]['status'] = 'completed'
+                    self.board.sessions[self.integrator_batch()['run_session_id']]['status'] = 'completed'
                     self.dispatch_auto_merges()
 
     def test_restart_recovers_deployment_after_git_merge_without_a_receipt(self):
@@ -644,14 +653,14 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual((meta['auto_merge']['reason'], meta['merged_target'], meta['merged_commit']),
                                  ('no_changes', 'main', commit))
                 handoff = meta['deploy_handoff']
-                self.assertEqual((handoff['state'], handoff['deployed_commit']), ('started', commit))
+                self.assertEqual((handoff['state'], handoff['target_commit']), ('started', commit))
                 self.assertFalse(meta['deferred_deploy']['requested'])
                 self.assertEqual(launched, [str(self.repo)] * turn)
-                self.assertEqual(board.sessions[handoff['deploy_session_id']]['cwd'], str(self.repo))
+                self.assertEqual(board.sessions[self.integrator_batch()['run_session_id']]['cwd'], str(self.repo))
                 self.dispatch_auto_merges(board)
                 self.assertEqual(len(launched), turn)
-                board.sessions[handoff['deploy_session_id']]['status'] = 'completed'
-                board.followups[handoff['deploy_session_id']]['status'] = 'completed'
+                board.sessions[self.integrator_batch()['run_session_id']]['status'] = 'completed'
+                board.followups[self.integrator_batch()['run_session_id']]['status'] = 'completed'
                 self.dispatch_auto_merges(board)
                 previous_commit = commit
 
@@ -696,14 +705,23 @@ class WorktreeAPITests(GitWorktreeFixture):
         params = job.call_args.args[0]
         self.assertEqual((params['cwd'], params['project_id']), (str(self.repo), 'registered-main-project'))
         pending = self.store.get_worktree(row['session_id'])['meta']['deploy_handoff']
-        self.assertEqual(pending['launch_id'], params['launch_id'])
+        self.assertEqual(pending['state'], 'queued')
+        self.assertEqual(self.integrator_batch()['launch_id'], params['launch_id'])
         deploy_sid = self.session(provider='antigravity')
         worktree_handlers.finish_antigravity_launch(self.board, params['launch_id'], sid=deploy_sid)
         worktree_handlers.finish_antigravity_launch(self.board, params['launch_id'], sid=deploy_sid)
         meta = self.store.get_worktree(row['session_id'])['meta']
-        self.assertEqual((meta['deploy_handoff']['state'], meta['deploy_handoff']['deploy_session_id']),
+        self.assertEqual((meta['deploy_handoff']['state'], self.integrator_batch()['run_session_id']),
                          ('started', deploy_sid))
         self.assertFalse(meta['deferred_deploy']['requested'])
+
+        # A late authoritative UUID replaces a provisional binding without exposing either child.
+        canonical = self.session(provider='antigravity')
+        self.board.antigravity_launches[params['launch_id']]['bound_authoritative'] = True
+        worktree_handlers.finish_antigravity_launch(self.board, params['launch_id'], sid=canonical)
+        self.assertEqual(self.integrator_batch()['run_session_id'], canonical)
+        self.assertTrue({canonical, deploy_sid, params['launch_id']} <= worktree_handlers.hidden_deploy_session_ids(self.board))
+        self.assertFalse({canonical, deploy_sid, params['launch_id']} & self.sessions().keys())
 
     def test_team_deploy_handoff_preserves_team_config_and_uses_main_checkout(self):
         sid = self.session(status='completed')
@@ -722,11 +740,16 @@ class WorktreeAPITests(GitWorktreeFixture):
         meta = self.store.get_worktree(row['session_id'])['meta']
         handoff = meta['deploy_handoff']
         self.assertEqual(handoff['state'], 'started')
-        self.assertEqual(start.call_args.args[1], handoff['deploy_session_id'])
-        self.assertEqual(self.board.sessions[handoff['deploy_session_id']]['cwd'], str(self.repo))
-        self.assertEqual(teams.get_team_session(handoff['deploy_session_id'])['config'], expected)
+        deploy_sid = self.integrator_batch()['run_session_id']
+        self.assertEqual(start.call_args.args[1], deploy_sid)
+        self.assertEqual(self.board.sessions[deploy_sid]['cwd'], str(self.repo))
+        self.assertEqual(teams.get_team_session(deploy_sid)['config'], expected)
 
     def test_conflict_dispatch_in_current_single_and_team_session(self):
+        def start_repair(_board, session_id, **_kwargs):
+            teams.update_team_state(session_id, status='running')
+            return 'internal-task'
+
         for team in (False, True):
             with self.subTest(team=team):
                 sid = self.session(status='completed')
@@ -740,7 +763,7 @@ class WorktreeAPITests(GitWorktreeFixture):
                 (self.repo / 'example.txt').write_text(f'main {team}\n')
                 self.commit(self.repo, 'main edit')
                 worktree_handlers.arm_worktree_auto_merge(self.board, sid)
-                with patch.object(team_orchestrator, 'start_team_turn', return_value='internal-task') as team_turn, \
+                with patch.object(team_orchestrator, 'start_team_turn', side_effect=start_repair) as team_turn, \
                         patch('tatai.core.dispatch.launch_codex_followup') as single_turn:
                     self.dispatch_auto_merges()
                 self.assertEqual(team_turn.call_count, int(team))
@@ -750,7 +773,7 @@ class WorktreeAPITests(GitWorktreeFixture):
                 for value in (str(path), 'main', 'example.txt', '测试', '严禁'):
                     self.assertIn(value, sent.kwargs['prompt'])
                 self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['auto_merge']['state'],
-                                 'resolving_conflict')
+                                 'conflict_returning')
                 self.assertEqual((self.repo / 'example.txt').read_text(), f'main {team}\n')
 
                 self.git(path, 'merge', 'main', check=False)
@@ -759,6 +782,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 with self.board.lock:
                     self.board.sessions[sid]['status'] = 'completed'
                     self.board.followups[sid] = {'status': 'completed'}
+                    if team:
+                        teams.update_team_state(sid, status='completed')
                 self.dispatch_auto_merges()
                 meta = self.store.get_worktree(row['session_id'])['meta']
                 self.assertEqual((meta['auto_merge']['state'], meta['auto_merge_conflict_attempts']), ('merged', 0))
@@ -783,11 +808,182 @@ class WorktreeAPITests(GitWorktreeFixture):
                         self.board.followups[sid] = {'status': 'completed'}
                         self.dispatch_auto_merges()
                     self.dispatch_auto_merges()
-                    self.assertEqual(launch.call_count, 1 if failed else 2)
+                    self.assertEqual(launch.call_count, 1)
                 meta = self.store.get_worktree(row['session_id'])['meta']
                 self.assertEqual(meta['auto_merge']['state'], 'blocked')
-                self.assertEqual(meta['auto_merge_conflict_attempts'], 1 if failed else 2)
+                self.assertEqual(meta['auto_merge']['blocker'], 'turn_failed' if failed else 'conflict_limit_reached')
+                self.assertEqual(meta['auto_merge_conflict_attempts'], 1)
                 self.assertEqual((self.repo / 'example.txt').read_text(), f'main {failed}\n')
+
+    def test_gate_error_reject_pause_and_failure_persist_blocked_job(self):
+        cases = [
+            ('idle', 'completed', 'ERROR', 'gate_timeout'),
+            ('idle', 'completed', 'REJECT', 'gate_rejected'),
+            ('paused_checkpoint', 'paused_checkpoint', None, 'turn_paused'),
+            ('failed', 'failed', None, 'turn_failed'),
+        ]
+        for status, outcome, verdict, blocker in cases:
+            with self.subTest(blocker=blocker):
+                sid = self.session(status='completed')
+                row, checkout = self.create(sid)
+                (checkout / 'gate.txt').write_text('work under review\n')
+                self.board.sessions[sid]['cwd'] = str(checkout)
+                teams.enable_team_session(sid, {'id': 'test-gate', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+                teams.update_team_state(
+                    sid, status=status, last_turn_outcome=outcome,
+                    final_gate_state={'gate_verdict': verdict, 'summary': '终验 180s 超时'} if verdict else None,
+                )
+                worktree_handlers.arm_worktree_auto_merge(self.board, sid)
+                self.dispatch_auto_merges()
+                saved = self.store.get_worktree(row['session_id'])
+                self.assertFalse(saved['meta']['auto_merge_armed'])
+                self.assertEqual(saved['meta']['auto_merge']['blocker'], blocker)
+                code, result = self.call(self.worktree_url(sid, 'status'))
+                self.assertEqual(code, 200, result)
+                job = result['latest_integration_job']
+                self.assertEqual((job['state'], job['blocker']), ('blocked', blocker))
+                self.assertEqual(saved['meta']['auto_merge']['job_id'], job['job_id'])
+                self.assertGreater(job['blocked_at'], 0)
+                self.assertEqual(result['integration_stats']['blocked'], 1)
+                self.assertEqual(self.sessions()[sid]['worktree']['latest_integration_job'], job)
+                self.assertFalse((self.repo / 'gate.txt').exists())
+
+    def test_manual_merge_force_and_stash_restore_main_changes(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid)
+        self.board.sessions[sid]['cwd'] = str(checkout)
+        (checkout / 'feature.txt').write_text('confirmed change\n')
+        self.commit(checkout, 'feature')
+        teams.enable_team_session(sid, {'id': 'test-force', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+        teams.update_team_state(sid, status='idle', last_turn_outcome='completed',
+                                final_gate_state={'gate_verdict': 'ERROR'})
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid)
+        self.dispatch_auto_merges()
+        dirty_file = self.repo / 'local.txt'
+        dirty_file.write_text('preserve main work\n')
+        url = self.worktree_url(sid, 'merge')
+        code, result = self.call(url, {'stash_main': True, 'cleanup_after': False})
+        self.assertEqual((code, result['blockers']), (409, ['gate_timeout']))
+        self.board.followups[sid] = {'status': 'running'}
+        self.assertEqual(self.call(url, {'force': True, 'stash_main': True})[0], 409)
+        self.board.followups[sid] = {'status': 'completed'}
+        with patch.object(self.board.questions, 'get', return_value={'pending': []}):
+            code, result = self.call(url, {'force': True, 'stash_main': True, 'cleanup_after': False})
+        self.assertEqual(code, 200, result)
+        self.assertTrue(result['stash_restored'])
+        self.assertFalse(result['stash_preserved'])
+        self.assertIn('stash_ref', result)
+        self.assertIn('stash_message', result)
+        self.assertEqual(dirty_file.read_text(), 'preserve main work\n')
+        self.assertEqual((self.repo / 'feature.txt').read_text(), 'confirmed change\n')
+        job = self.store.get_latest_integration_job(row['session_id'])
+        self.assertEqual(job['state'], 'merged')
+        self.assertTrue(job['meta']['bypassed_gate'])
+        self.assertFalse(self.store.get_worktree(row['session_id'])['meta']['auto_merge_armed'])
+        self.assertIsNone(self.store.get_repo_lease(self.repo))
+
+    def test_manual_conflict_retry_then_skip_releases_the_current_turn(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid)
+        self.board.sessions[sid]['cwd'] = str(checkout)
+        (checkout / 'example.txt').write_text('isolated\n')
+        self.commit(checkout, 'isolated')
+        (self.repo / 'example.txt').write_text('main\n')
+        self.commit(self.repo, 'main')
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid)
+        with patch('tatai.core.dispatch.dispatch_worktree_conflict_followup') as launch:
+            self.dispatch_auto_merges()
+            self.board.followups[sid] = {'status': 'completed'}
+            self.dispatch_auto_merges()
+            job = self.store.get_latest_integration_job(row['session_id'])
+            self.assertEqual(job['blocker'], 'conflict_limit_reached')
+            url = self.worktree_url(sid, 'resolve-conflict')
+            self.assertEqual(self.call(url, {'job_id': 'stale'})[0], 409)
+            code, result = self.call(url, {'job_id': job['job_id']})
+            self.assertEqual(code, 200, result)
+            self.assertEqual(result['latest_integration_job']['state'], 'conflict_returning')
+            self.assertEqual(result['latest_integration_job']['job_id'], job['job_id'])
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(launch.call_args.args[1], sid)
+        code, result = self.call(self.worktree_url(sid, 'skip-integration'), {'job_id': job['job_id']})
+        self.assertEqual(code, 200, result)
+        skipped = result['latest_integration_job']
+        self.assertEqual((skipped['state'], skipped['blocker'], skipped['message']),
+                         ('skipped', 'user_skipped', '已跳过本轮自动合回'))
+        self.board.followups[sid] = {'status': 'completed'}
+        self.dispatch_auto_merges()
+        self.assertFalse(self.store.get_worktree(row['session_id'])['meta']['auto_merge_armed'])
+        self.assertEqual(self.store.get_latest_integration_job(row['session_id'])['state'], 'skipped')
+        self.assertEqual((self.repo / 'example.txt').read_text(), 'main\n')
+
+    def test_integration_actions_reject_guests_wrong_method_and_oversized_body(self):
+        sid = self.session(status='completed')
+        self.create(sid)
+        headers = {
+            auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            auth.HEADER_REMOTE_PRINCIPAL: auth.SHARE_GUEST_PRINCIPAL_VALUE,
+            auth.HEADER_SHARE_ID: 'A' * 22,
+        }
+        for action in ('merge', 'resolve-conflict', 'skip-integration'):
+            url = self.worktree_url(sid, action)
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+            try:
+                conn.request('GET', url)
+                self.assertEqual(conn.getresponse().status, 404)
+            finally:
+                conn.close()
+            self.assertEqual(self.call(url, {'job_id': 'x' * (16 * 1024)})[0], 400)
+            for mode in ('view', 'chat'):
+                guest = Mock(session_id=sid, mode=mode, tool_policy='readonly')
+                shares = Mock(get_active_by_id_str=Mock(return_value=guest))
+                with patch.object(self.board, 'share_store', return_value=shares):
+                    self.assertEqual(self.call(url, {}, extra_headers=headers)[0], 403)
+        for flag in ('force', 'stash_main'):
+            self.assertEqual(self.call(self.worktree_url(sid, 'merge'), {flag: 'true'})[0], 400)
+
+    def test_integrator_manual_deployment_and_interrupt_forwarding(self):
+        integrator = worktree_integrator.ensure_repo_integrator(self.store, self.repo)
+        sid = integrator['session_id']
+        url = self.worktree_url(sid, 'integrator-deploy')
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        try:
+            conn.request('GET', url)
+            self.assertEqual(conn.getresponse().status, 404)
+        finally:
+            conn.close()
+        with patch.object(Handler, 'current_principal',
+                          return_value=SimpleNamespace(kind='share_guest', authenticated=True)):
+            self.assertEqual(self.call(url, {})[0], 403)
+        self.assertEqual(self.call(url, {'deploy_prompt': 'x' * (16 * 1024)})[0], 400)
+        self.assertEqual(self.call(url + '?batch_id=x', {})[0], 400)
+        with patch.object(worktree_handlers.WorktreeLaunch, 'run', autospec=True,
+                          side_effect=lambda launch, handler: (201, {'threadId': self.session()})) as launch:
+            code, response = self.call(url, {'deploy_prompt': '执行主干验证'})
+            self.assertEqual((code, response['integrator_session_id']), (202, sid))
+            self.dispatch_auto_merges()
+            launch.assert_called_once()
+            self.assertIn('执行主干验证', launch.call_args.args[0].payload['prompt'])
+        batch = self.integrator_batch()
+        child = batch['run_session_id']
+        self.assertNotIn(child, self.sessions())
+        self.assertEqual(self.sessions()[sid]['integrator']['active_batch']['batch_id'], batch['batch_id'])
+        self.assertEqual(routes.serialize_session_by_id(self.board, sid)['title'], '集成与发布')
+
+        def acknowledge_stop(handler, target):
+            self.assertEqual(target, child)
+            handler.send_json(202, {'ok': True, 'status': 'interrupting'})
+
+        with patch.object(Handler, 'handle_interrupt', autospec=True, side_effect=acknowledge_stop) as stop:
+            self.assertEqual(self.call(f'/api/sessions/{sid}/interrupt', {})[0], 202)
+            stop.assert_called_once()
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+        self.assertEqual(self.integrator_batch()['state'], 'blocked')
+        code, transcript = self.call(f'/api/sessions/{sid}/messages')
+        self.assertEqual(code, 200, transcript)
+        self.assertEqual([item['event_state'] for item in transcript['messages']], ['running', 'blocked'])
+        self.assertTrue(self.sessions()[sid]['unread'])
+        self.assertEqual(self.call(f'/api/sessions/{sid}/read', {})[0], 200)
+        self.assertFalse(self.sessions()[sid]['unread'])
 
     def test_idle_gc_preserves_busy_dirty_external_and_follows_up_from_main(self):
         ready = self.session(status='completed')
@@ -827,7 +1023,9 @@ class WorktreeAPITests(GitWorktreeFixture):
 
     def test_global_and_session_settings_api_and_creation_defaults(self):
         self.mock_codex()
-        defaults = {'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True}
+        defaults = {
+            'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
+        }
         self.assertEqual(self.call('/api/worktrees')[1]['settings'], defaults)
         preflight = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]
         self.assertEqual(preflight['settings'], defaults)
@@ -836,11 +1034,12 @@ class WorktreeAPITests(GitWorktreeFixture):
         for invalid in ({}, {'auto_merge_on_complete': None}, {'auto_merge_on_complete': 1},
                         {'auto_merge_on_complete': 'false'}, {'auto_commit_main_after_deploy': None},
                         {'auto_commit_main_after_deploy': 0}, {'auto_commit_main_after_deploy': 'false'},
-                        {'auto_commit_main_after_deploy': False, 'unexpected': True}):
+                        {'auto_commit_main_after_deploy': False, 'unexpected': True},
+                        {'enforce_isolated_writes': 'false'}):
             self.assertEqual(self.call('/api/worktrees/settings', invalid)[0], 400)
         self.assertEqual(self.call('/api/worktrees/settings', {'auto_merge_on_complete': False}),
                          (200, {'ok': True, 'settings': {**defaults, 'auto_merge_on_complete': False}}))
-        disabled = {'auto_merge_on_complete': False, 'auto_commit_main_after_deploy': False}
+        disabled = {**defaults, 'auto_merge_on_complete': False, 'auto_commit_main_after_deploy': False}
         self.assertEqual(self.call('/api/worktrees/settings', {'auto_commit_main_after_deploy': False}),
                          (200, {'ok': True, 'settings': disabled}))
         listing = self.call('/api/worktrees')[1]
@@ -1008,7 +1207,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 teams.update_team_state(sid, status=status)
                 self.dispatch_auto_merges()
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                self.assertEqual(auto and auto['state'], 'merged' if status == 'completed' else None)
+                expected = 'merged' if status == 'completed' else 'blocked' if status != 'idle' else None
+                self.assertEqual(auto and auto['state'], expected)
                 self.assertEqual((self.repo / f'team-{idx}.txt').exists(), status == 'completed')
 
     def test_team_orchestrator_triggers_on_clean_finish_and_preserves_fuse_warning(self):
@@ -1050,7 +1250,9 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(state['status'], 'idle')
                 self.assertEqual(state['last_turn_outcome'], 'fuse_warning' if warned else 'completed')
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                self.assertEqual(auto and auto['state'], None if warned else 'merged')
+                self.assertEqual(auto and auto['state'], 'blocked' if warned else 'merged')
+                if warned:
+                    self.assertEqual(auto['blocker'], 'gate_rejected')
                 self.assertEqual((self.repo / entry).exists(), not warned)
 
     def test_auto_merge_historical_completion_does_not_rearm_after_restart(self):
@@ -1136,6 +1338,10 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.dispatch_auto_merges()
         dirty = self.store.get_worktree(record_id)['meta']['auto_merge']
         self.assertEqual((dirty['state'], dirty['blocker'], dirty['retry_count']), ('queued', 'main_repo_dirty', 0))
+        job = self.store.get_latest_integration_job(record_id)
+        self.assertEqual((job['meta']['dirty_files'], job['meta']['dirty_count']), (['uncommitted.txt'], 1))
+        self.assertGreater(job['blocked_at'], 0)
+        self.assertIsNone(self.store.get_repo_lease(self.repo))
         with patch.object(worktree, 'dirty_files', wraps=worktree.dirty_files) as probe:
             for _ in range(6):
                 self.dispatch_auto_merges()
@@ -1184,9 +1390,10 @@ class WorktreeAPITests(GitWorktreeFixture):
             initial = self.store.get_worktree(record['session_id'])['meta']['deploy_handoff']
             self.assertEqual(initial['state'], 'started')
             self.assertEqual(launched, [str(checkout), str(self.repo)])
-            self.assertNotIn(initial['deploy_session_id'], self.sessions())
-            self.board.sessions[initial['deploy_session_id']]['status'] = 'completed'
-            self.board.followups[initial['deploy_session_id']]['status'] = 'completed'
+            deploy_sid = self.integrator_batch()['run_session_id']
+            self.assertNotIn(deploy_sid, self.sessions())
+            self.board.sessions[deploy_sid]['status'] = 'completed'
+            self.board.followups[deploy_sid]['status'] = 'completed'
             self.dispatch_auto_merges()
             with patch('tatai.core.dispatch.launch_codex_followup'):
                 launch_cli_followup_spec(self.board, sid, {
@@ -1199,7 +1406,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             second = meta['deploy_handoff']
             self.assertEqual((second['state'], second['merged_commit']), ('started', initial['merged_commit']))
             self.assertGreater(second['request_at'], initial['request_at'])
-            self.assertNotEqual(second['deploy_session_id'], initial['deploy_session_id'])
+            self.assertNotEqual(self.integrator_batch()['run_session_id'], deploy_sid)
             self.assertEqual(launched, [str(checkout), str(self.repo), str(self.repo)])
 
     def test_only_the_current_assistant_final_reply_can_declare_handoff(self):
@@ -1290,7 +1497,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertFalse(checkout.exists())
             self.assertEqual(self.call(url, payload)[0], 409)
 
-            self.board.sessions[handoff['deploy_session_id']]['status'] = 'completed'
+            self.board.sessions[self.integrator_batch()['run_session_id']]['status'] = 'completed'
             self.dispatch_auto_merges()
             (self.repo / 'later.txt').write_text('current main head\n')
             later_head = self.commit(self.repo, 'another main change')
@@ -1362,7 +1569,9 @@ class WorktreeAPITests(GitWorktreeFixture):
         preflight = {'cwd': str(self.repo), 'host': 'codex', 'base_ref': 'other'}
         code, empty = self.call('/api/worktrees/preflight', preflight)
         self.assertEqual(code, 200, empty)
-        self.assertFalse(empty['default_enable_worktree'])
+        self.assertTrue(empty['default_enable_worktree'])
+        self.assertTrue(empty['enforce_isolated_writes'])
+        self.assertEqual(empty['main_write_policy'], 'isolated_only')
         self.assertEqual(set(empty['branches']), {'main', 'other'})
         peer = self.session()
         other_peer = self.session()
@@ -1404,6 +1613,206 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(listing['managed_total_bytes'], managed['size_bytes'])
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
+
+    def test_auto_isolates_without_a_peer_and_setting_restores_flexible_mode(self):
+        launched, _ = self.mock_codex()
+        self.store.set_repo_preference(str(self.repo), 'direct_main')
+        code, reply = self.start_codex(worktree_mode='auto')
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(launched, [self.sessions()[reply['threadId']]['worktree']['worktree_path']])
+        self.board.update_followup(reply['threadId'], status='completed')
+        with self.board.lock:
+            self.board.sessions[reply['threadId']]['status'] = 'completed'
+
+        code, reply = self.call('/api/worktrees/settings', {'enforce_isolated_writes': False})
+        self.assertEqual(code, 200, reply)
+        code, pf = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})
+        self.assertEqual(code, 200, pf)
+        self.assertFalse(pf['enforce_isolated_writes'])
+        self.assertEqual(pf['main_write_policy'], 'flexible')
+        self.assertFalse(pf['default_enable_worktree'])
+        code, reply = self.start_codex(worktree_mode='auto')
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(launched[-1], str(self.repo))
+        self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
+        self.store.set_settings({'enforce_isolated_writes': True})
+        code, reply = self.start_codex(worktree_mode='direct')
+        self.assertEqual(code, 201, reply)
+        self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
+
+    def test_readonly_codex_first_turn_skips_disk_preflight_and_survives_restart(self):
+        self.mock_codex()
+        with patch.object(worktree, 'preflight_worktree', side_effect=AssertionError('unexpected disk preflight')):
+            code, reply = self.start_codex(worktree_mode='readonly_main')
+        self.assertEqual(code, 201, reply)
+        sid = reply['threadId']
+        bridge = self.board.followups[sid]['bridge']
+        self.assertTrue(codex.AppServerBridge.call_args.kwargs['read_only'])
+        self.assertEqual(codex.AppServerBridge.call_args.kwargs['start_params']['sandbox'], 'read-only')
+        self.assertIn(MAIN_READONLY_REASON, bridge.prompt)
+        self.assertTrue(self.sessions()[sid]['main_readonly'])
+        self.assertEqual(self.sessions()[sid]['cwd'], str(self.repo))
+        self.assertEqual(self.store.list_worktrees(), [])
+        self.assertIsNone(self.sessions()[sid]['main_concurrency_warning'])
+
+        restored = Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(restored.server_close)
+        restored.sessions[sid].pop('main_readonly', None)
+        self.assertIs(routes.serialize_session_by_id(restored, sid)['main_readonly'], True)
+        denial = worktree_handlers.check_main_readonly_guard(restored, 'Write', {}, sid)
+        self.assertEqual(denial['reason'], MAIN_READONLY_REASON)
+        self.assertIsNone(worktree_handlers.check_main_readonly_guard(restored, 'Bash', {'command': 'git status'}, sid))
+        self.assertEqual(worktree_handlers.active_main_sessions(self.board, str(self.repo)), [])
+        self.assertEqual(self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]['active_main_sessions'], [])
+
+        source = self.session(status='completed')
+        _, checkout = self.create(source)
+        (checkout / 'integrated.txt').write_text('merge while the question is running')
+        self.git(checkout, 'add', 'integrated.txt')
+        self.git(checkout, 'commit', '-m', 'Integration result')
+        code, merged = self.call(self.worktree_url(source, 'merge'), {})
+        self.assertEqual(code, 200, merged)
+        self.assertTrue((self.repo / 'integrated.txt').is_file())
+
+    def test_readonly_pretooluse_blocks_writes_and_allows_queries_in_every_host(self):
+        for host in ('codex', 'claude', 'antigravity'):
+            native = str(uuid.uuid4())
+            sid = native if host == 'codex' else session_hosts.register(host, native, str(self.repo))
+            worktree_handlers._bind_main_readonly(self.board, sid, str(self.repo))
+            for command, expected in (('git status --short', False), ('git reset --hard', True)):
+                with self.subTest(host=host, command=command):
+                    if host == 'antigravity':
+                        route = '/internal/antigravity-hooks'
+                        payload = {'hookEventName': 'PreToolUse', 'conversationId': native, 'cwd': str(self.repo),
+                                   'toolCall': {'name': 'run_command', 'args': {'CommandLine': command}}}
+                    else:
+                        route = f'/internal/{"board" if host == "codex" else "claude"}-hooks'
+                        payload = {'hook_event_name': 'PreToolUse', 'session_id': native, 'cwd': str(self.repo),
+                                   'tool_name': 'Bash', 'tool_input': {'command': command}}
+                    code, response = self.call(route, payload, plugin=True)
+                    self.assertEqual(code, 200, response)
+                    output = response['output'] or {}
+                    detail = output.get('hookSpecificOutput') or output
+                    self.assertEqual(detail.get('permissionDecision', detail.get('decision')) == 'deny', expected)
+                    if expected:
+                        self.assertIn(MAIN_READONLY_REASON, json.dumps(detail, ensure_ascii=False))
+
+    def test_readonly_claude_uses_vetted_stdio_tools_from_its_first_turn(self):
+        request = {'host': 'claude', 'projectId': str(self.repo), 'prompt': '请解释这里的代码',
+                   'worktree_mode': 'readonly_main'}
+        with patch.object(claude.cli_turn_runner, 'CliTurnRunner') as runner:
+            code, reply = self.call('/api/threads', request)
+        self.assertEqual(code, 201, reply)
+        self.assertTrue(self.sessions()[reply['threadId']]['main_readonly'])
+        options = runner.call_args.kwargs
+        self.assertTrue(options['read_only'])
+        self.assertTrue(options['stdio_control'])
+        self.assertIn(MAIN_READONLY_REASON, options['prompt'])
+        decide = options['read_only_tool_denial']
+        self.assertEqual(decide(None, None, 'Write', {}), MAIN_READONLY_REASON)
+        self.assertEqual(decide(None, None, 'Bash', {'command': 'git status'}), '')
+        self.assertEqual(decide(None, None, 'Bash', {'command': 'make test'}), MAIN_READONLY_REASON)
+
+    def test_readonly_claude_followup_vets_stdio_tool_requests(self):
+        with patch.object(claude.cli_turn_runner.claude_launch, 'resolve_claude', return_value='/fixture/claude'), \
+                patch.object(claude.cli_turn_runner.CliTurnRunner, 'start', autospec=True) as start:
+            code, reply = self.call('/api/threads', {
+                'host': 'claude', 'projectId': str(self.repo), 'prompt': '解释这段代码',
+                'worktree_mode': 'readonly_main',
+            })
+            self.assertEqual(code, 201, reply)
+            sid = reply['threadId']
+            self.board.update_followup(sid, status='completed')
+            code, reply = self.call(f'/api/sessions/{sid}/followup', {'prompt': '继续检查代码'})
+        self.assertEqual(code, 202, reply)
+        self.assertFalse(reply['queued'])
+        self.assertEqual(start.call_count, 2)
+        runner = start.call_args.args[0]
+        self.assertTrue(runner.stdio_control)
+        cases = (
+            ('Read', {'file_path': str(self.repo / 'example.txt')}, True),
+            ('Bash', {'command': 'git status --short'}, True),
+            ('Write', {'file_path': str(self.repo / 'example.txt')}, False),
+            ('Bash', {'command': 'git status && git diff'}, False),
+            ('Bash', {'command': 'git status > report.txt'}, False),
+            ('Bash', {'command': 'make test'}, False),
+        )
+        with patch.object(runner, '_send_control_response') as respond:
+            for tool, tool_input, allowed in cases:
+                with self.subTest(tool=tool, tool_input=tool_input):
+                    runner._handle_can_use_tool('query', {'tool_name': tool, 'input': tool_input})
+                    decision = ({'behavior': 'allow', 'updatedInput': tool_input} if allowed
+                                else {'behavior': 'deny', 'message': MAIN_READONLY_REASON})
+                    self.assertEqual(respond.call_args.args, ('query', decision))
+
+    def test_readonly_antigravity_acp_followup_vets_permission_requests(self):
+        native = str(uuid.uuid4())
+
+        def start_acp(runner):
+            if not runner.native_session_id:
+                runner._notify_session_id(native)
+
+        with patch.object(antigravity, 'get_antigravity_transport_mode', return_value='cli'), \
+                patch.object(antigravity.agy_acp.antigravity_launch, 'resolve_agy', return_value='/fixture/agy'), \
+                patch.object(antigravity.agy_acp.AcpTurnRunner, 'start', autospec=True, side_effect=start_acp) as start:
+            code, reply = self.call('/api/threads', {
+                'host': 'antigravity', 'projectId': str(self.repo), 'prompt': '解释这段代码',
+                'worktree_mode': 'readonly_main',
+            })
+            self.assertEqual(code, 201, reply)
+            sid = reply['threadId']
+            self.board.update_followup(sid, status='completed')
+            code, reply = self.call(f'/api/sessions/{sid}/followup', {'prompt': '继续检查代码'})
+        self.assertEqual(code, 202, reply)
+        self.assertFalse(reply['queued'])
+        self.assertEqual(start.call_count, 2)
+        runner = start.call_args.args[0]
+        options = [{'kind': kind, 'optionId': kind} for kind in ('allow_once', 'reject_once')]
+        cases = (
+            ('read', 'read_file', {'path': 'example.txt'}, True),
+            ('execute', 'run_command', {'CommandLine': 'git status --short'}, True),
+            ('execute', 'run_command', {'CommandLine': 'git add example.txt'}, False),
+            ('execute', 'run_command', {'CommandLine': 'git status > report.txt'}, False),
+            ('edit', 'write_file', {'path': 'example.txt'}, False),
+        )
+        with patch.object(runner, '_send_outcome') as respond:
+            for kind, tool, tool_input, allowed in cases:
+                with self.subTest(tool=tool, tool_input=tool_input):
+                    runner._on_permission({'id': 1, 'params': {'options': options, 'toolCall': {
+                        'kind': kind, 'name': tool, 'rawInput': tool_input,
+                    }}})
+                    self.assertEqual(respond.call_args.args, (1, {
+                        'outcome': 'selected', 'optionId': 'allow_once' if allowed else 'reject_once',
+                    }))
+                    self.assertEqual(runner.read_only_tool_denial(sid, native, tool, tool_input),
+                                     '' if allowed else MAIN_READONLY_REASON)
+
+    def test_readonly_antigravity_app_guard_precedes_native_create_response(self):
+        native = str(uuid.uuid4())
+
+        def launch_app(job, **kwargs):
+            self.assertIn(MAIN_READONLY_REASON, job['prompt'])
+            self.assertEqual((job['project_id'], job['cwd']), ('main-app-project', str(self.repo)))
+            code, result = self.call('/internal/antigravity-hooks', {
+                'hookEventName': 'PreToolUse', 'conversationId': native,
+                'lastUserInput': job['prompt'], 'cwd': str(self.repo),
+                'toolCall': {'name': 'write_file', 'args': {'path': 'example.txt'}},
+            }, plugin=True)
+            self.assertEqual(code, 200, result)
+            self.assertEqual(result['output']['decision'], 'deny')
+            self.assertEqual(result['output']['reason'], MAIN_READONLY_REASON)
+            return {'ok': True, 'conversation_id': native}
+
+        with patch.object(antigravity, 'get_antigravity_transport_mode', return_value='app'), \
+             patch.object(antigravity, 'direct_bridge_available', return_value=True), \
+             patch.object(antigravity, 'resolve_project_id_for_cwd', return_value='main-app-project'), \
+             patch.object(antigravity, 'run_direct_agentapi_job', side_effect=launch_app):
+            code, reply = self.call('/api/threads', {
+                'host': 'antigravity', 'projectId': str(self.repo), 'prompt': '读代码', 'worktree_mode': 'readonly_main',
+            })
+        self.assertEqual(code, 201, reply)
+        self.assertTrue(self.sessions()[reply['threadId']]['main_readonly'])
+        self.assertEqual(self.store.list_worktrees(), [])
 
     def test_claude_worktree_is_trusted_automatically_and_rolls_back(self):
         request = {'host': 'claude', 'projectId': str(self.repo), 'prompt': 'Claude 测试', 'worktree_mode': 'worktree'}

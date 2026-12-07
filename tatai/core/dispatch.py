@@ -22,6 +22,7 @@ from tatai.core.followup_state import (
     pop_next_cli_followup, queued_followups_list,
 )
 from tatai.core.prompts import editable_prompt, quoted_followup
+from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.hosts.antigravity.app import (
     direct_bridge_available, dispatch_antigravity_sidecar_followup as dispatch_app_followup,
     expire_stale_sidecar_jobs, start_direct_antigravity_send,
@@ -194,7 +195,7 @@ def resolve_session_confirmation(
 
 def terminal_resume_command(task):
     """Build a shell-safe terminal resume command for the session's active CLI ID."""
-    if not isinstance(task, dict):
+    if not isinstance(task, dict) or task.get('main_readonly'):
         return None
     provider = task.get('provider') or 'codex'
     try:
@@ -264,10 +265,14 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
 
 
 def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
-    from tatai.web.handlers.worktree import antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree
+    from tatai.web.handlers.worktree import (
+        antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root,
+    )
 
     record = bound_worktree(board, session_id)
     if not record:
+        if main_readonly_root(board, session_id):
+            spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt']) or ''
@@ -313,6 +318,107 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     )
 
 
+def launch_codex_main_readonly(launch):
+    """Create the original Codex thread and apply the read-only sandbox before its first turn."""
+    import re
+
+    import folder_picker
+    from tatai.core.ids import UUID_TEXT
+    from tatai.core.permissions import board_approvals, board_permissions
+    from tatai.core.prompts import image_prompt
+    from tatai.core.uploads import adopt_draft_images
+    from tatai.hosts.codex.projects import codex_project_for
+    from tatai.web.handlers import codex
+    from tatai.web.handlers.worktree import WorktreeRequestError, main_readonly_prompt
+    from tatai.web.limits import MAX_PROMPT_CHARS
+    from tatai.web.routes import _notify_board_changed
+
+    board, payload = launch.board, launch.payload
+    prompt = payload.get('prompt', '')
+    model, effort = payload.get('model'), payload.get('effort')
+    if (not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_CHARS
+            or any(value is not None and not isinstance(value, str) for value in (model, effort))):
+        raise WorktreeRequestError('无效的项目或任务内容')
+    model, effort = ((value or '').strip() or None for value in (model, effort))
+    if model or effort:
+        catalog = {item['id']: item for item in board.available_models()}
+        if model and model not in catalog:
+            raise WorktreeRequestError('所选模型当前不可用')
+        entries = [catalog[model]] if model else catalog.values()
+        effort = effort or (catalog[model].get('default_effort') if model else None)
+        if effort and not any(effort in (entry.get('efforts') or ()) for entry in entries):
+            raise WorktreeRequestError('不支持所选思考深度')
+
+    project_id = payload.get('projectId')
+    if payload.get('folderPath') is not None:
+        # This mode opens an existing checkout, including when the picker points at a subfolder.
+        root = folder_picker.target_folder(payload['folderPath'], None)
+        project_name = None
+    else:
+        if not isinstance(project_id, str) or not re.fullmatch(UUID_TEXT, project_id):
+            raise WorktreeRequestError('无效的项目')
+        result = codex.query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
+        if 'error' in result:
+            raise WorktreeRequestError('项目不存在', 404)
+        project = result.get('project') or result
+        root = next((entry['path'] for entry in project.get('roots') or ()
+                     if isinstance(entry, dict) and isinstance(entry.get('path'), str)), None)
+        project_name = project.get('name')
+    if not root or payload.get('newFolder'):
+        raise WorktreeRequestError('请选择已有的 Git 主仓目录')
+    images = launch.images(payload)
+    prompt = prompt.strip()
+    title = prompt[:120] or ('查看图片' if images else '未命名任务')
+    root = launch.prepare(root, 'codex', title)
+    if payload.get('folderPath') is not None:
+        project_id = codex_project_for(root)
+    start_params = {'projectId': project_id, 'cwd': root, 'sandbox': 'read-only', 'approvalPolicy': 'never'}
+    if model:
+        start_params['model'] = model
+
+    bridge = None
+    try:
+        if prompt or images:
+            perms = board_permissions(board)
+            bridge = codex.AppServerBridge(
+                None, '', board.update_followup, paths.DATA_DIR / 'companion.log',
+                model=model, effort=effort, read_only=True, start_params=start_params, cwd=root,
+                approval_store=board_approvals(board), endpoint='codex_cli', ticket_ttl=perms.ttl_for('codex_cli'),
+            )
+            bridge.start()
+            if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+                raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
+            sid = bridge.task_id
+        else:
+            sid = codex.start_named_thread(start_params, title).get('id')
+        if not isinstance(sid, str) or not UUID_TEXT.fullmatch(sid):
+            raise RuntimeError('Codex 未返回有效任务 ID')
+        launch.bind(sid)
+        now = time.time()
+        question = image_prompt(prompt, adopt_draft_images(images, sid))
+        with board.lock:
+            board.sessions[sid] = {
+                'session_id': sid, 'cwd': root, 'title': title, 'project_name': project_name or Path(root).name,
+                'status': 'running' if bridge else 'completed', 'main_readonly': True,
+                'created_at': now, 'updated_at': now, 'last_activity_at': now, 'prompt_at': now,
+                'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True,
+                'status_pending': False, 'origin': 'board', 'endpoint': 'codex_cli',
+                **({'model': model} if model else {}), **({'effort': effort} if effort else {}),
+            }
+            board.save_created_threads()
+            if bridge:
+                bridge.prompt = main_readonly_prompt(question)
+                board.followups[sid] = {'status': 'starting', 'bridge': bridge, 'updated_at': now, 'submitted_at': now}
+        _notify_board_changed(board)
+        if bridge:
+            bridge.proceed.set()
+        launch.respond(201, {'threadId': sid, 'hostId': 'local'})
+    except Exception:
+        if bridge:
+            bridge.interrupt()
+        raise
+
+
 def launch_cli_followup_spec(board, session_id, spec):
     """Launch one Turbo CLI / AppServer continuation turn for Codex, Claude, or Antigravity."""
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
@@ -341,9 +447,21 @@ def _launch_cli_followup_spec(board, session_id, spec):
         task = dict(board.sessions.get(session_id) or {})
     if not task:
         raise RuntimeError('任务未被看板收录')
-    from tatai.web.handlers.worktree import arm_worktree_auto_merge, bound_worktree, worktree_deploy_prompt
+    from tatai.web.handlers.worktree import (
+        arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root, worktree_deploy_prompt,
+    )
+    readonly_root = main_readonly_root(board, session_id, task.get('native_session_id'))
+    vet_main_tools = bool(readonly_root and stage != 'restating')
+    if readonly_root:
+        read_only = True
+        internal = True
+        prompt = main_readonly_prompt(prompt)
+
+    def readonly_denial(_sid, _native, tool, tool_input):
+        return evaluate_main_readonly_guard(tool, tool_input, repo_root=readonly_root)['reason']
+
     record = bound_worktree(board, session_id)
-    cwd = record['worktree_path'] if record else task.get('cwd')
+    cwd = readonly_root or (record['worktree_path'] if record else task.get('cwd'))
     prompt = worktree_deploy_prompt(prompt, record)
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
@@ -367,13 +485,15 @@ def _launch_cli_followup_spec(board, session_id, spec):
         runner = launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
+            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            read_only_shell=vet_main_tools, read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     elif provider == 'antigravity':
         runner = launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
+            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     else:
         raise ValueError(f'unsupported CLI continuation provider: {provider}')

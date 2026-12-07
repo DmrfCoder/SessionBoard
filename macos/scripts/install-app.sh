@@ -40,6 +40,7 @@ PROFILES = {
 }
 PAYLOAD = Path('Contents/Resources/payload')
 HOME_PAGE = 'assets/dashboard.html'
+LAUNCH_READY_TIMEOUT_SECONDS = 75
 VERIFY_FILES = (
     HOME_PAGE,
     'tatai/core/team_orchestrator.py',
@@ -448,6 +449,43 @@ class Installer:
                 time.sleep(min(0.2, delay))
         raise InstallError(f'进程未退出或实例锁未释放：pids={sorted(remaining)} lock={self.instance_lock}')
 
+    def launch_readiness(self, app_executable, prior_pids, expected_manifest):
+        table = processes()
+        recorded = lock_pid(self.instance_lock)
+        app = table.get(recorded)
+        if app is None or app.pid in prior_pids[0] or not app.alive():
+            return None, f'等待 menubar.lock 记录新 App PID（当前 PID={recorded}）'
+        executable = executable_path(app.pid)
+        if executable != app_executable:
+            return None, f'App PID {app.pid} 的可执行路径不匹配（期望 {app_executable}，实际 {executable}）'
+        with file_lock(self.instance_lock) as released:
+            if released or lock_pid(self.instance_lock) != app.pid:
+                return None, f'等待新 App PID {app.pid} 持有 menubar.lock'
+        if self.args.skip_http_verify:
+            print(f'APP_READY pid={app.pid}')
+            return None, None
+
+        health = self.health()
+        if health is None:
+            return None, '等待健康接口 /health?scope=runtime 返回 HTTP 200 和有效 JSON 对象'
+        backend, runtime = self.service_from_health(health, table)
+        if backend is None:
+            return None, '等待健康响应匹配受管后端进程、服务标识和数据目录'
+        if backend.pid in prior_pids[1] or backend.parent != app.pid:
+            return None, f'等待新 App PID {app.pid} 的新后端子进程（当前 PID={backend.pid}，父 PID={backend.parent}）'
+        expected_hash = expected_manifest.get('content_hash')
+        if runtime != self.releases / str(expected_hash):
+            return None, f'运行时内容哈希不匹配（期望 {expected_hash}，实际运行时路径 {runtime}）'
+        locator_root = self.owned_runtime(read_json(self.locator).get('root'))
+        if runtime != locator_root:
+            return None, f'运行时定位不匹配（健康响应 {runtime}，定位文件 {locator_root}）'
+        expected_version = expected_manifest.get('version')
+        runtime_version = health['runtime'].get('version')
+        if not expected_version or runtime_version != expected_version:
+            return None, f'运行时版本不匹配（期望 {expected_version}，实际 {runtime_version}）'
+        print(f'APP_READY pid={app.pid} backend={backend.pid}')
+        return runtime, None
+
     def launch(self, app_executable, prior_pids, *, expected_payload):
         if self.args.skip_relaunch:
             return None
@@ -463,38 +501,20 @@ class Installer:
             'TOWER_INSTALL_TARGET': str(self.target), 'TOWER_INSTALL_DATA_DIR': str(self.data),
             'TOWER_INSTALL_PORT': self.port,
         }
-        deadline = time.monotonic() + 30
-        subprocess.run(command, check=True, timeout=30, env=env)
+        timeout = LAUNCH_READY_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+        try:
+            subprocess.run(command, check=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise InstallError(f'等待新 App 与健康后端超时（{timeout} 秒）：等待启动命令完成') from exc
         expected_manifest = read_json(expected_payload / 'manifest.json') if not self.args.skip_http_verify else {}
+        pending = '等待启动命令返回后首次检查就绪状态'
         while time.monotonic() < deadline:
-            table = processes()
-            recorded = lock_pid(self.instance_lock)
-            app = table.get(recorded)
-            if (app is None or app.pid in prior_pids[0] or executable_path(app.pid) != app_executable
-                    or not app.alive()):
-                app = None
-            if app:
-                with file_lock(self.instance_lock) as released:
-                    if released or lock_pid(self.instance_lock) != app.pid:
-                        app = None
-            if app and self.args.skip_http_verify:
-                print(f'APP_READY pid={app.pid}')
-                return None
-            if app:
-                health = self.health()
-                backend, runtime = self.service_from_health(health, table)
-                locator = read_json(self.locator)
-                if (
-                    backend and backend.pid not in prior_pids[1] and backend.parent == app.pid
-                    and runtime == self.owned_runtime(locator.get('root'))
-                    and runtime == self.releases / str(expected_manifest.get('content_hash'))
-                    and expected_manifest.get('version')
-                    and health['runtime'].get('version') == expected_manifest['version']
-                ):
-                    print(f'APP_READY pid={app.pid} backend={backend.pid}')
-                    return runtime
+            runtime, pending = self.launch_readiness(app_executable, prior_pids, expected_manifest)
+            if pending is None:
+                return runtime
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
-        raise InstallError('等待新 App 与健康后端超时')
+        raise InstallError(f'等待新 App 与健康后端超时（{timeout} 秒）：{pending}')
 
     def verify_files(self, payload, expected):
         for relative, digest in expected.items():

@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -41,11 +42,12 @@ class WorktreeQueueTests(GitWorktreeFixture):
         return row
 
     def dispatch(self, board):
-        outcomes = dispatch_ready_worktree_waiters(board)
-        for worker in threading.enumerate():
-            if worker.name.startswith('worktree-auto-merge-'):
-                worker.join(10)
-                self.assertFalse(worker.is_alive())
+        with patch.object(orchestration, '_latest_deploy_handoff', return_value=None):
+            outcomes = dispatch_ready_worktree_waiters(board)
+            for worker in threading.enumerate():
+                if worker.name.startswith('worktree-auto-merge-'):
+                    worker.join(10)
+                    self.assertFalse(worker.is_alive())
         return outcomes
 
     def test_busy_merges_retry_in_order_before_waiting_new_sessions(self):
@@ -176,6 +178,135 @@ class WorktreeQueueTests(GitWorktreeFixture):
         self.assertEqual((handoff['state'], handoff['merged_commit']), ('queued', merged['merged_commit']))
         orchestration.reconcile_worktree_dispatch(restored, {})
         self.assertEqual(self.store.get_worktree(sid)['meta']['deploy_handoff'], handoff)
+
+    def test_conflict_releases_lease_while_original_session_dispatch_is_waiting(self):
+        board = self.board()
+        first = self.session_checkout(board, 'conflicting')
+        checkout = Path(first['worktree_path'])
+        (checkout / 'example.txt').write_text('original isolated edit\n')
+        self.commit(checkout, 'isolated changes')
+        (self.repo / 'example.txt').write_text('main edit\n')
+        self.commit(self.repo, 'main changes')
+        second = self.session_checkout(board, 'compatible')
+        before = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        entered, release = threading.Event(), threading.Event()
+
+        def repair(_board, sid, prompt, _request_id):
+            self.assertEqual(sid, first['session_id'])
+            self.assertIn(str(checkout), prompt)
+            entered.set()
+            self.assertTrue(release.wait(10))
+
+        with patch('tatai.core.dispatch.dispatch_worktree_conflict_followup', side_effect=repair), \
+                patch.object(orchestration, '_latest_deploy_handoff', return_value=None):
+            orchestration.dispatch_ready_worktree_auto_merges(board)
+            try:
+                self.assertTrue(entered.wait(10))
+                a = self.store.get_latest_integration_job(first['session_id'])
+                self.assertEqual((a['state'], a['conflict_attempts']), ('conflict_returning', 1))
+                self.assertIsNone(self.store.get_repo_lease(self.repo))
+                self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(), before)
+                self.assertEqual(worktree.dirty_files(self.repo), [])
+                orchestration.dispatch_ready_worktree_auto_merges(board)
+                for worker in threading.enumerate():
+                    if worker.name.startswith('worktree-auto-merge-compatib'):
+                        worker.join(10)
+                b = self.store.get_latest_integration_job(second['session_id'])
+                self.assertEqual(b['state'], 'merged')
+                self.assertEqual(self.store.get_integration_job(a['job_id'])['state'], 'conflict_returning')
+            finally:
+                release.set()
+                for worker in threading.enumerate():
+                    if worker.name.startswith('worktree-auto-merge-'):
+                        worker.join(10)
+
+    def test_expired_merge_lease_recovers_job_once_and_keeps_turn_history(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'leased')['session_id']
+        row = self.store.get_worktree(sid)
+        job = orchestration._create_turn_integration(self.store, row)
+        with patch('tatai.storage.stores.time.time', return_value=time.time() - 121):
+            self.store.claim_next_integration_job(self.repo)
+        self.assertIsNone(self.store.get_repo_lease(self.repo))
+        self.assertTrue(self.store.list_repo_leases(include_expired=True))
+
+        orchestration.reconcile_worktree_dispatch(board, {})
+        recovered = self.store.get_integration_job(job['job_id'])
+        self.assertEqual((recovered['state'], recovered['blocker']), ('queued', 'restart_interrupted'))
+        self.assertEqual(recovered['meta']['restart_recoveries'], 1)
+        self.assertEqual(self.store.list_repo_leases(include_expired=True), [])
+        self.dispatch(board)
+        self.assertEqual(self.store.get_integration_job(job['job_id'])['state'], 'merged')
+
+        checkout = Path(row['worktree_path'])
+        (checkout / 'round-two.txt').write_text('second turn\n')
+        orchestration.arm_worktree_auto_merge(board, sid, request_id='round-two')
+        self.dispatch(board)
+        latest = self.store.get_latest_integration_job(sid)
+        self.assertNotEqual(latest['job_id'], job['job_id'])
+        self.assertNotEqual(latest['merged_commit'], self.store.get_integration_job(job['job_id'])['merged_commit'])
+        public = orchestration.public_worktree(self.store.get_worktree(sid), store=self.store)
+        self.assertEqual(public['latest_integration_job']['job_id'], latest['job_id'])
+        self.assertEqual(public['integration_stats'],
+                         {'total': 2, 'merged': 2, 'deployed': 0, 'blocked': 0, 'skipped': 0, 'queued': 0})
+        self.assertIsNone(public['repo_lease'])
+
+    def test_lease_heartbeat_renews_and_release_is_owner_specific(self):
+        root = str(self.repo)
+        lease = self.store.acquire_repo_lease(root, holder_kind='merge', holder_id='job', lease_ttl=2)
+        renewed = threading.Event()
+        renew = self.store.renew_repo_lease
+
+        def heartbeat(*args, **kwargs):
+            result = renew(*args, **kwargs)
+            renewed.set()
+            return result
+
+        with patch.object(orchestration, '_INTEGRATION_LEASE_TTL', 0.3), \
+                patch.object(self.store, 'renew_repo_lease', side_effect=heartbeat):
+            with orchestration._renewing_merge_lease(self.store, lease):
+                self.assertTrue(renewed.wait(5))
+                current = self.store.get_repo_lease(root)
+                self.assertGreater(current['heartbeat_at'], lease['heartbeat_at'])
+                self.assertEqual(current['acquired_at'], lease['acquired_at'])
+                self.assertFalse(self.store.release_repo_lease(
+                    root, holder_kind='merge', holder_id='job', acquired_at=lease['acquired_at'] - 1,
+                ))
+        self.assertIsNone(self.store.get_repo_lease(root))
+
+    def test_observed_native_turn_does_not_reuse_previous_cli_request(self):
+        board = self.board()
+        row, checkout = self.create('native')
+        sid = row['session_id']
+        board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
+        board.followups[sid] = {'status': 'completed', 'client_request_id': 'old-cli-request'}
+        (checkout / 'old.txt').write_text('first turn\n')
+        orchestration.arm_worktree_auto_merge(board, sid, request_id='old-cli-request')
+        self.dispatch(board)
+
+        board.sessions[sid]['status'] = 'running'
+        self.dispatch(board)
+        board.sessions[sid]['status'] = 'completed'
+        (checkout / 'new.txt').write_text('native turn\n')
+        self.dispatch(board)
+
+        jobs = self.store.list_integration_jobs(worktree_session_id=sid)
+        self.assertEqual([job['state'] for job in jobs], ['merged', 'merged'])
+        self.assertEqual(jobs[0]['turn_key'], 'request:old-cli-request')
+        self.assertNotEqual(jobs[0]['turn_key'], jobs[1]['turn_key'])
+
+    def test_repeated_interruption_leaves_explicit_blocked_job(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'interrupted')['session_id']
+        row = self.store.get_worktree(sid)
+        job = orchestration._create_turn_integration(self.store, row)
+        for _ in range(2):
+            with patch('tatai.storage.stores.time.time', return_value=time.time() - 121):
+                self.store.claim_next_integration_job(self.repo)
+            orchestration.reconcile_worktree_dispatch(board, {})
+        saved = self.store.get_integration_job(job['job_id'])
+        self.assertEqual((saved['state'], saved['blocker']), ('blocked', 'restart_interrupted'))
+        self.assertFalse(self.store.get_worktree(sid)['meta']['auto_merge_armed'])
 
     def test_fifo_dirty_handoff_waiting_state_and_persistence(self):
         first, second = [self.enqueue(name) for name in ('older', 'newer')]
@@ -361,17 +492,20 @@ class SchemaMigrationTests(unittest.TestCase):
             store = get_worktree_store(data)
             self.assertEqual(store.list_worktrees(), [])
             with open_db(data, readonly=True) as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
                 self.assertEqual(
                     [tuple(row) for row in conn.execute('SELECT version, applied_at FROM schema_migrations ORDER BY version')][0],
                     (1, 42),
                 )
-                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 2)
+                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 3)
                 self.assertEqual(conn.execute('SELECT metadata_json FROM observed_sessions').fetchone()[0],
                                  '{"existing":true}')
                 self.assertEqual(conn.execute('SELECT value_json FROM runtime_kv').fetchone()[0], '123')
                 tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                self.assertTrue({'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs'} <= tables)
+                self.assertTrue({
+                    'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs',
+                    'worktree_integration_jobs', 'worktree_repo_leases',
+                } <= tables)
 
             store.set_repo_preference('/repo', 'direct_main')
             self.assertEqual(store.get_repo_preference('/repo'), 'direct_main')

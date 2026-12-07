@@ -159,6 +159,12 @@ def dirty_files(cwd):
     return [entry[3:] for entry in _git_paths(status.stdout)]
 
 
+def dirty_file_summary(cwd, limit=20):
+    """Return a bounded path list and the total number of dirty paths."""
+    files = dirty_files(cwd)
+    return {'files': files[:max(0, limit)], 'count': len(files)}
+
+
 def _operation_in_progress(cwd):
     git_dir = Path(_output(cwd, 'rev-parse', '--absolute-git-dir'))
     markers = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')
@@ -742,6 +748,7 @@ def preview_merge(record, *, target_branch=None, mode='auto'):
     result = {
         'can_merge': False, 'can_fast_forward': False, 'blockers': blockers, 'conflict_files': [],
         'target_branch': target_branch, 'target_checked_out_in_main': False, 'mode': mode,
+        'main_dirty_files': [], 'main_dirty_count': 0,
     }
     try:
         checkout = _checkout_from_record(record)
@@ -762,7 +769,9 @@ def preview_merge(record, *, target_branch=None, mode='auto'):
         target_ref = _local_ref(branch)
         in_main = _output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) == target_ref
         result['target_checked_out_in_main'] = in_main
-        if in_main and (dirty_files(root) or _operation_in_progress(root)):
+        main_dirty = dirty_file_summary(root)
+        result.update(main_dirty_files=main_dirty['files'], main_dirty_count=main_dirty['count'])
+        if in_main and (main_dirty['count'] or _operation_in_progress(root)):
             blockers.append('main_repo_dirty')
 
         target, head = _commit(root, target_ref), _commit(checkout, 'HEAD')
@@ -869,9 +878,124 @@ def _execute_merge(record, preview, commit_message):
     return _commit(root, target_ref)
 
 
+def _find_main_stash(root, marker):
+    fields = iter(_output(root, 'stash', 'list', '-z', '--format=%gd%x00%H%x00%gs').split('\0'))
+    for ref, oid, subject in zip(fields, fields, fields):
+        if subject.endswith(f': {marker}'):
+            return ref, oid
+    return None, None
+
+
+def _stash_untracked_candidates(root, stash_oid):
+    """Record stash paths that do not exist before apply, including ignored paths."""
+    tree = _commit(root, f'{stash_oid}^3', check=False)
+    if not tree:
+        return {}
+    candidates = {}
+    for entry in _git_paths(_git(root, 'ls-tree', '-r', '-z', tree).stdout):
+        header, name = entry.split('\t', 1)
+        mode, kind, oid = header.split()
+        path = Path(root) / name
+        if kind != 'blob':
+            continue
+        if (os.path.lexists(path) or path.parent.resolve() != path.parent
+                or any(parent.exists() and not parent.is_dir() for parent in path.parents
+                       if parent.is_relative_to(root))):
+            # Git can restore other paths before reporting this collision, so stop before apply.
+            raise WorktreeError(f'主仓已占用暂存中的未跟踪路径：{name}')
+        candidates[name] = mode, oid
+    return candidates
+
+
+def _remove_partial_stash_untracked(root, candidates):
+    """Remove only new files whose contents match the still-protected stash."""
+    for name, (mode, oid) in candidates.items():
+        path = Path(root) / name
+        if path.parent.resolve() != path.parent or not os.path.lexists(path):
+            continue
+        if mode == '120000':
+            matches = path.is_symlink() and os.fsencode(os.readlink(path)) == _git(root, 'cat-file', 'blob', oid).stdout
+        else:
+            matches = (
+                stat.S_ISREG(path.lstat().st_mode)
+                and _output(root, 'hash-object', f'--path={name}', '--', name) == oid
+            )
+        if matches:
+            path.unlink()
+
+
+def _restore_main_stash(root, marker, stash_oid, *, reset_on_failure):
+    receipt = {'stash_preserved': True, 'stash_ref': stash_oid}
+    try:
+        candidates = _stash_untracked_candidates(root, stash_oid) if reset_on_failure else {}
+        try:
+            _git(root, 'stash', 'apply', '--index', stash_oid, timeout=120)
+        except WorktreeError as exc:
+            if reset_on_failure:
+                try:
+                    _git(root, 'reset', '--merge', 'HEAD', timeout=120)
+                    _remove_partial_stash_untracked(root, candidates)
+                except (OSError, WorktreeError) as reset_exc:
+                    raise WorktreeError(f'{exc}\n主仓暂存还原清理失败：{reset_exc}') from reset_exc
+            raise
+
+        ref, oid = _find_main_stash(root, marker)
+        if oid != stash_oid:
+            raise WorktreeError('暂存已还原，但无法确认可安全删除的 stash 条目')
+        _git(root, 'stash', 'drop', ref)
+    except (OSError, WorktreeError) as exc:
+        return {**receipt, 'stash_error': str(exc)}
+    return {'stash_preserved': False, 'stash_ref': None}
+
+
+def _merge_with_main_stash(record, preview, commit_message):
+    root = record['repo_root']
+    target_ref = _local_ref(preview['target_branch'])
+    if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref
+            or _commit(root, target_ref) != preview['target_commit']):
+        raise WorktreeError('主仓在合并预检后已变化，请重新预检')
+    if _operation_in_progress(root):
+        raise _MainCheckoutDirty(_BLOCKER_MESSAGES['main_repo_dirty'])
+    if not dirty_files(root):
+        return _execute_merge(record, preview, commit_message), {}
+
+    marker = f'Tower worktree integration {uuid.uuid4().hex}'
+    try:
+        _git(root, 'stash', 'push', '--include-untracked', '-m', marker, timeout=120)
+    except WorktreeError as exc:
+        _, stash_oid = _find_main_stash(root, marker)
+        return None, {'error': str(exc), 'stash_preserved': bool(stash_oid), 'stash_ref': stash_oid}
+
+    _, stash_oid = _find_main_stash(root, marker)
+    if not stash_oid:
+        if not dirty_files(root):
+            return _execute_merge(record, preview, commit_message), {}
+        raise _MainCheckoutDirty('Git 未能暂存主仓改动，合回已取消')
+    if dirty_files(root):
+        receipt = _restore_main_stash(root, marker, stash_oid, reset_on_failure=False)
+        return None, {
+            'error': '暂存后主仓仍有改动，合回已取消', 'blockers': ['main_repo_dirty'],
+            **receipt,
+        }
+    try:
+        merged_commit = _execute_merge(record, preview, commit_message)
+    except WorktreeError as exc:
+        if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) == target_ref
+                and _commit(root, target_ref, check=False) == preview['target_commit']
+                and not _operation_in_progress(root) and not dirty_files(root)):
+            receipt = _restore_main_stash(root, marker, stash_oid, reset_on_failure=False)
+        else:
+            receipt = {'stash_preserved': True, 'stash_ref': stash_oid,
+                       'stash_error': '主仓状态已变化，请核对后使用保留的 stash 还原'}
+        return None, {'error': str(exc), **receipt}
+
+    return merged_commit, _restore_main_stash(root, marker, stash_oid, reset_on_failure=True)
+
+
 def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=False,
                    commit_message=None, cleanup_after=True, store=None, data_dir=None,
-                   deferred_deploy=None, skip_deploy=False, active_main_fn=None, ready_fn=None):
+                   deferred_deploy=None, skip_deploy=False, active_main_fn=None, ready_fn=None,
+                   stash_main=False):
     """Confirm repository and branch state, merge, and optionally clean the managed checkout."""
     if mode not in _MERGE_MODES:
         raise ValueError(f'Unsupported merge mode: {mode}')
@@ -888,6 +1012,7 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         cleaned = record['status'] == 'cleaned' and deferred_deploy is not None
         if not cleaned and not _valid_managed_checkout(record, worktrees_root):
             return {'ok': False, 'error': '托管 Worktree 路径或分支与记录不符'}
+        stash_receipt = {}
         try:
             if ready_fn and not ready_fn():
                 return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
@@ -903,7 +1028,7 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
                     blocker = 'target_requires_checkout'
                 elif active_main_fn and active_main_fn(root):
                     blocker = 'main_checkout_busy'
-                elif dirty_files(root) or _operation_in_progress(root):
+                elif _operation_in_progress(root) or ((not stash_main or cleaned) and dirty_files(root)):
                     blocker = 'main_repo_dirty'
                 if blocker:
                     return {'ok': False, 'blockers': [blocker], 'error': _BLOCKER_MESSAGES[blocker]}
@@ -923,7 +1048,11 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
                     _git(checkout, 'add', '-A', '--', '.')
                     _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
                 preview = preview_merge(record, target_branch=target_branch, mode=mode)
-                if not preview['can_merge']:
+                can_stash = (
+                    stash_main and preview['blockers'] == ['main_repo_dirty']
+                    and preview['main_dirty_count'] and not _operation_in_progress(root)
+                )
+                if not preview['can_merge'] and not can_stash:
                     error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
                     return {**preview, 'ok': False, 'error': error}
                 if preview['target_checked_out_in_main'] and active_main_fn and active_main_fn(root):
@@ -932,7 +1061,13 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
                 if ready_fn and not ready_fn():
                     return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
                             'blockers': ['worktree_session_running']}
-                merged_commit = _execute_merge(record, preview, commit_message)
+                if can_stash:
+                    merged_commit, stash_receipt = _merge_with_main_stash(record, preview, commit_message)
+                    if merged_commit is None:
+                        return {**preview, 'ok': False, **stash_receipt}
+                    preview.update(can_merge=True, blockers=[])
+                else:
+                    merged_commit = _execute_merge(record, preview, commit_message)
         except _MainCheckoutDirty as exc:
             return {'ok': False, 'blockers': ['main_repo_dirty'], 'error': str(exc)}
         except WorktreeError as exc:
@@ -958,13 +1093,19 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         merged = store.update_worktree_meta(record['session_id'], merge_meta, status=status) or {
             **record, 'status': status, 'meta': {**record['meta'], **merge_meta},
         }
-        result = {**preview, 'ok': True, 'status': status, 'merged_commit': merged_commit, 'record': merged}
+        result = {**preview, **stash_receipt, 'ok': True, 'status': status,
+                  'merged_commit': merged_commit, 'record': merged}
         if cleanup_after and not cleaned:
             cleanup = _remove_worktree(merged, worktrees_root, force=False, delete_branch=True, store=store)
             result['cleanup'] = cleanup
             if cleanup['ok']:
                 result.update(status='cleaned', record=cleanup['record'])
         return result
+
+
+def stash_and_merge_worktree(record, **kwargs):
+    """Merge with explicit permission to temporarily stash main checkout changes."""
+    return merge_worktree(record, stash_main=True, **kwargs)
 
 
 def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, store=None,

@@ -104,6 +104,10 @@ _read_cache_lock = threading.Lock()
 _write_gen = 0
 _owner_cache = {'fp': None, 'by_sid': {}}
 _pending_native_cache = {'fp': None, 'rows': []}
+_observed_cache = {
+    False: {'fp': None, 'rows': []},
+    True: {'fp': None, 'rows': []},
+}
 
 
 def _bump_read_cache():
@@ -112,6 +116,8 @@ def _bump_read_cache():
         _write_gen += 1
         _owner_cache['fp'] = None
         _pending_native_cache['fp'] = None
+        for entry in _observed_cache.values():
+            entry['fp'] = None
 
 
 def _harden_db_permissions(path):
@@ -142,6 +148,7 @@ def database():
                   session_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
                   native_session_id TEXT NOT NULL, cwd TEXT, updated_at REAL NOT NULL,
                   UNIQUE(provider,native_session_id));
+                CREATE INDEX IF NOT EXISTS idx_session_hosts_updated_at ON session_hosts(updated_at);
                 CREATE TABLE IF NOT EXISTS trae_turns(
                   session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL,
                   open INTEGER NOT NULL, prompt TEXT, updated_at REAL NOT NULL);
@@ -223,26 +230,40 @@ def owner(session_id):
 
 
 
-def observed_sessions():
+def observed_sessions(include_prompt=True):
     """Read registered hosts and their last Hook turn without creating state."""
     path = DB
     _check_safe_db_file(path)
     if not path.is_file():
         return []
+    prompt_flag = bool(include_prompt)
+    with _read_cache_lock:
+        fp = (str(path), _db_and_wal_signature(path), _write_gen, prompt_flag)
+        slot = _observed_cache[prompt_flag]
+        if slot['fp'] == fp:
+            return [dict(row) for row in slot['rows']]
+
+    cols = 'h.session_id,h.provider,h.native_session_id,h.cwd,h.updated_at,t.turn_id,t.open'
+    if prompt_flag:
+        cols += ',t.prompt'
+    sql = f'SELECT {cols} FROM session_hosts h LEFT JOIN trae_turns t ON t.session_id=h.session_id'
 
     def read_database(uri):
         target = path.as_uri()+'?mode=ro' if uri else str(path)
         with closing(sqlite3.connect(target, uri=uri, timeout=3)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
-            rows = db.execute('SELECT h.session_id,h.provider,h.native_session_id,h.cwd,h.updated_at,'
-                              't.turn_id,t.open,t.prompt FROM session_hosts h LEFT JOIN trae_turns t '
-                              'ON t.session_id=h.session_id ORDER BY h.updated_at').fetchall()
+            rows = db.execute(sql).fetchall()
             _ensure_wal_keeper(path, harden_permissions=True)
-            return [dict(row) for row in rows]
+            if prompt_flag:
+                items = [dict(row) for row in rows]
+            else:
+                items = [{**dict(row), 'prompt': None} for row in rows]
+            items.sort(key=lambda r: (0, 0) if r.get('updated_at') is None else (1, r['updated_at']))
+            return items
 
     try:
-        return read_database(True)
+        items = read_database(True)
     except sqlite3.OperationalError as exc:
         # Some SQLite/WAL builds accept the URI connection but defer CANTOPEN
         # until SELECT. Retry only that known opening failure, with SQL writes
@@ -251,7 +272,16 @@ def observed_sessions():
             raise
         if not path.is_file():
             raise sqlite3.OperationalError('Session host DB disappeared during the read') from exc
-        return read_database(False)
+        items = read_database(False)
+
+    with _read_cache_lock:
+        if _write_gen == fp[2]:
+            end_sig = _db_and_wal_signature(path)
+            if end_sig == fp[1]:
+                slot = _observed_cache[prompt_flag]
+                slot['fp'] = (str(path), end_sig, fp[2], prompt_flag)
+                slot['rows'] = items
+    return [dict(row) for row in items]
 
 
 def register(provider, native_id, cwd=None):
@@ -460,6 +490,7 @@ def reserve_native(request_id, eligible):
             db.execute("UPDATE trae_requests SET state='superseded',updated_at=? WHERE request_id=?",
                        (time.time(), request_id))
             db.commit()
+            _bump_read_cache()
             return None
         if db.execute("SELECT 1 FROM trae_requests WHERE session_id=? AND request_id<>? "
                       "AND state IN ('waking','uncertain','delivered','started')",

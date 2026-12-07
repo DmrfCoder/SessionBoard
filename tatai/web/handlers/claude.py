@@ -21,9 +21,12 @@ import session_hosts
 
 from tatai.core import hook_bridge
 from tatai import paths
-from tatai.core.approvals.policy import TURBO as TIER_TURBO
+from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
-from tatai.web.handlers.worktree import check_worktree_deploy_guard, observe_main_deploy_hook, worktree_deploy_prompt
+from tatai.web.handlers.worktree import (
+    check_worktree_deploy_guard, main_readonly_prompt, observe_main_deploy_hook, worktree_deploy_prompt,
+)
+from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
@@ -210,10 +213,17 @@ class ClaudeHandlers:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
             full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='Read'), launch.record if launch else None)
+            readonly = bool(launch and launch.main_readonly)
+            if readonly:
+                full_prompt = main_readonly_prompt(full_prompt)
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
-            tier = perms.effective_tier_for('claude_cli')
+            tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')
             use_stdio = (tier != TIER_TURBO) or perms.configured
+
+            def readonly_denial(_sid, _native, tool, tool_input):
+                return evaluate_main_readonly_guard(tool, tool_input, repo_root=root)['reason']
+
             cmd = cli_turn_runner.build_claude_command(
                 root,
                 full_prompt,
@@ -227,6 +237,8 @@ class ClaudeHandlers:
                 usage_path=tatai.paths.CLAUDE_USAGE_PATH,
                 permission_tier=tier,
                 stdio_control=use_stdio,
+                read_only=readonly,
+                read_only_shell=readonly,
             )
             now = time.time()
             turn_id = f'claude-new-{native[:8]}'
@@ -249,6 +261,8 @@ class ClaudeHandlers:
                 question_waits=claude_waits(self.server),
                 workspace_roots=[root] if root else (),
                 ticket_ttl=perms.ttl_for('claude_cli'),
+                read_only=readonly,
+                read_only_tool_denial=readonly_denial if readonly else None,
             )
             with self.server.lock:
                 self.server.sessions[session_id] = {
@@ -270,6 +284,7 @@ class ClaudeHandlers:
                     'observed_by_board': True,
                     'origin': 'board',
                     'endpoint': 'claude_cli',
+                    **({'main_readonly': True} if readonly else {}),
                     **({'model': model} if model else {}),
                     **({'effort': effort} if effort else {}),
                 }
@@ -502,6 +517,7 @@ class ClaudeHandlers:
                 denial = check_worktree_deploy_guard(
                     self.server, event.get('root_session_id') or root_sid,
                     event.get('tool_name'), event.get('tool_input'), native_id=root_sid,
+                    related_session_ids=(event['session_id'], event.get('native_session_id')),
                 )
                 if denial:
                     self.send_json(200, {'output': claude_queue.deny_tool_output(denial['reason']),

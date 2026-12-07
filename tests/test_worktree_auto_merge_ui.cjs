@@ -65,6 +65,8 @@ class Element {
   }
   contains(element) { return this === element || this.children.some(node => node.contains(element)); }
   fire(event) { return this.listeners[event](); }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.fire('close'); }
   querySelector(selector) { return this.findAll(matchesClass(selector.slice(1)))[0] || null; }
 
   findAll(predicate) {
@@ -84,6 +86,9 @@ const reply = (data, status = 200) => ({ok: status < 400, status, text: async ()
 
 function setup(handleRequest, task) {
   const detail = new Element('div');
+  const diskDialog = new Element('dialog');
+  const diskBody = new Element('div');
+  const elements = {'worktree-detail': detail, 'worktree-disk-confirm-modal': diskDialog, 'worktree-disk-body': diskBody};
   const requests = [];
   const context = vm.createContext({
     document,
@@ -93,7 +98,7 @@ function setup(handleRequest, task) {
       option.value = value;
       return option;
     },
-    $: id => id === 'worktree-detail' ? detail : null,
+    $: id => elements[id] || null,
     fetch: async (url, options) => {
       const request = {url, method: options.method || 'GET', body: options.body && JSON.parse(options.body)};
       requests.push(request);
@@ -107,7 +112,7 @@ function setup(handleRequest, task) {
     renderList: () => {},
   });
   vm.runInContext(['api.js', 'worktree.js', 'draft.js'].map(legacy).join('\n'), context);
-  return {context, detail, requests};
+  return {context, detail, diskDialog, diskBody, requests};
 }
 
 const preflight = {
@@ -118,8 +123,134 @@ const preflight = {
   branches: ['main', 'develop'],
 };
 
-test('new Worktree defaults to on and a manual opt-out survives refresh and reaches POST /api/threads', async () => {
-  let preflightReply = preflight;
+test('enforced Git sessions default to isolated work even without a previous default or with an old direct preference', async () => {
+  const pf = {...preflight, default_enable_worktree: false, repo_preference: 'direct_main', confirm_reasons: ['预计检出体积较大']};
+  const {context, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+  const create = new Element('div');
+  const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
+  await choice.pending;
+  const group = create.findAll(node => node.attributes.role === 'radiogroup')[0];
+  const modes = group.findAll(node => node.type === 'radio');
+  assert.deepEqual(modes.map(input => [input.value, input.checked]), [['worktree', true], ['readonly_main', false]]);
+  assert.equal(group.textContent, '隔离分支改码（默认）主仓只读问答（禁写）');
+  assert.equal(create.findAll(wtControl('enable')).length, 0);
+  assert.equal(create.findAll(wtControl('base'))[0].options.length, 2);
+  assert.equal(create.findAll(wtControl('auto-merge'))[0].checked, true);
+  const launch = await context.worktreeLaunchChoice(choice);
+  await context.createDraftThread({worktree: choice}, {host: 'codex'}, launch, () => true);
+  assert.equal(requests.at(-1).body.worktree_mode, 'worktree');
+  assert.equal(requests.at(-1).body.worktree_base_ref, 'main');
+  assert.equal(requests.at(-1).body.worktree_auto_merge, true);
+});
+
+test('read-only main choice carries from picker to draft and skips stale disk preflight and writer warnings', async () => {
+  const pf = {...preflight, enforce_isolated_writes: true, force_confirm_low_disk: true, main_concurrency_warning: true};
+  const {context, diskDialog, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+  const create = new Element('div');
+  create.id = 'new-task-worktree';
+  const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
+  await choice.pending;
+  const radio = create.findAll(wtControl('readonly_main'))[0];
+  radio.checked = true;
+  radio.fire('change');
+
+  const draft = new Element('div');
+  context.updateWorktreeChoice(draft, choice, {cwd: '/repo', host: 'codex'});
+  assert.equal(draft.findAll(wtControl('readonly_main'))[0].checked, true);
+  assert.equal(draft.findAll(wtControl('worktree'))[0].checked, false);
+  assert.match(draft.textContent, /直接读主仓，免建隔离目录，禁止写文件，不阻塞主干合回与部署/);
+  for (const key of ['base', 'auto-merge', 'risk', 'switch']) assert.equal(draft.findAll(wtControl(key)).length, 0);
+  assert.equal(draft.findAll(matchesClass('worktree-alert')).length, 0);
+  choice.preflightAt = 0;
+  const launch = await context.worktreeLaunchChoice(choice);
+  await context.createDraftThread({worktree: choice}, {host: 'codex'}, launch, () => true);
+  assert.equal(diskDialog.open, undefined);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.at(-1), {
+    url: '/api/threads', method: 'POST', body: {host: 'codex', worktree_mode: 'readonly_main'},
+  });
+});
+
+test('read-only main launch cannot retry as a writable launch after a disk conflict response', async () => {
+  const {context, requests} = setup(() => reply({error: 'worktree_disk_confirm_required', preflight}, 409));
+  await assert.rejects(context.createDraftThread({worktree: {}}, {host: 'codex'}, {worktree_mode: 'readonly_main'}, () => true),
+    /worktree_disk_confirm_required/);
+  assert.equal(requests.length, 1);
+});
+
+test('a host without read-only main support hides the option and submits the fallback Worktree', async () => {
+  let pf = {...preflight, supports_main_readonly: true};
+  const {context, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+  const create = new Element('div');
+  const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'team'});
+  await choice.pending;
+  const radio = create.findAll(wtControl('readonly_main'))[0];
+  radio.checked = true;
+  radio.fire('change');
+
+  pf = {...pf, supports_main_readonly: false};
+  context.refreshWorktreeChoice(choice);
+  const launch = await context.worktreeLaunchChoice(choice);
+  assert.equal(create.findAll(wtControl('readonly_main')).length, 0);
+  assert.equal(create.findAll(wtControl('worktree'))[0].checked, true);
+  assert.equal(choice.readonlyMain, false);
+  await context.createDraftThread({worktree: choice}, {host: 'team'}, launch, () => true);
+  assert.equal(requests.at(-1).url, '/api/threads');
+  assert.equal(requests.at(-1).body.worktree_mode, 'worktree');
+});
+
+test('isolated launch keeps the low-disk confirmation and explicit wait action', async () => {
+  const pf = {...preflight, enforce_isolated_writes: true, force_confirm_low_disk: true, repo_preference: 'direct_main'};
+  const {context, diskDialog, diskBody} = setup(() => reply(pf));
+  const choice = context.updateWorktreeChoice(new Element('div'), null, {cwd: '/repo', host: 'codex'});
+  await choice.pending;
+  const launch = context.worktreeLaunchChoice(choice);
+  assert.equal(diskDialog.open, true);
+  assert.match(diskBody.textContent, /仍需人工确认/);
+  assert.match(diskBody.textContent, /等待现有会话完成后，在本目录执行/);
+  assert.doesNotMatch(diskBody.textContent, /直接在本目录立即并行/);
+  diskBody.findAll(node => node.tagName === 'button' && node.textContent.startsWith('使用 Git Worktree 立即并行'))[0].fire('click');
+  const result = await launch;
+  assert.equal(result.worktree_mode, 'worktree');
+  assert.equal(result.worktree_confirm_disk, true);
+});
+
+test('disabling isolation policy restores the optional Worktree checkbox and direct launch', async () => {
+  const pf = {...preflight, enforce_isolated_writes: false};
+  const {context, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+  const create = new Element('div');
+  const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
+  await choice.pending;
+  assert.match(create.textContent, /启用 Git Worktree 隔离/);
+  assert.equal(create.findAll(node => node.type === 'radio').length, 0);
+  const checkbox = create.findAll(wtControl('enable'))[0];
+  assert.equal(checkbox.type, 'checkbox');
+  assert.equal(checkbox.checked, true);
+  checkbox.checked = false;
+  checkbox.fire('change');
+  const launch = await context.worktreeLaunchChoice(choice);
+  await context.createDraftThread({worktree: choice}, {host: 'codex'}, launch, () => true);
+  assert.deepEqual(requests.at(-1).body, {host: 'codex', worktree_mode: 'direct'});
+});
+
+test('non-Git targets and unsupported hosts keep their existing launch options', async () => {
+  await Promise.all([
+    {host: 'codex', pf: {...preflight, is_git_repo: false}, expected: undefined},
+    {host: 'trae', pf: preflight, expected: 'direct'},
+    {host: 'codex', pf: {...preflight, host_support: {supported: false}}, expected: 'direct'},
+  ].map(async ({host, pf, expected}) => {
+    const {context} = setup(() => reply({...pf, enforce_isolated_writes: true}));
+    const create = new Element('div');
+    const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host});
+    await choice.pending;
+    assert.equal(create.findAll(node => node.type === 'radio').length, 0);
+    assert.equal(create.findAll(wtControl('enable'))[0].disabled, true);
+    assert.equal((await context.worktreeLaunchChoice(choice)).worktree_mode, expected);
+  }));
+});
+
+test('legacy Worktree opt-out survives refresh and reaches POST /api/threads', async () => {
+  let preflightReply = {...preflight, enforce_isolated_writes: false};
   const {context, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? preflightReply : {ok: true}));
   const create = new Element('div');
   create.id = 'new-task-worktree';
@@ -141,7 +272,7 @@ test('new Worktree defaults to on and a manual opt-out survives refresh and reac
   const draftCheckbox = () => draft.findAll(wtControl('auto-merge'))[0];
   draftCheckbox().checked = false;
   draftCheckbox().fire('change');
-  preflightReply = {...preflight, needs_disk_confirm: true, repo_preference: 'wait_main'};
+  preflightReply = {...preflightReply, needs_disk_confirm: true, repo_preference: 'wait_main'};
   const base = draft.findAll(wtControl('base'))[0];
   base.value = 'develop';
   base.fire('change');
@@ -180,6 +311,26 @@ test('wait promotion carries the stored opt-out', async () => {
   delete task.worktree_wait.worktree_auto_merge;
   await context.promoteWorktreeWait(state);
   assert.equal(Object.hasOwn(requests[1].body, 'worktree_auto_merge'), false);
+});
+
+test('main_readonly alone shows the detail badge and clears it when the flag or session changes', () => {
+  const task = {session_id: 'question', main_readonly: true};
+  const {context, detail, requests} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  assert.equal(detail.hidden, false);
+  assert.equal(detail.textContent, '主仓只读问答（禁写）· 不阻塞主干集成');
+  assert.equal(detail.findAll(matchesClass('worktree-main-readonly')).length, 1);
+  assert.equal(detail.findAll(node => node.tagName === 'button').length, 0);
+  assert.deepEqual(requests, []);
+
+  context.renderWorktreeDetail({...task, main_readonly: false});
+  assert.equal(detail.hidden, true);
+  assert.equal(detail.textContent, '');
+  context.renderWorktreeDetail(task);
+  context.selected = 'another';
+  context.renderWorktreeDetail({session_id: 'another'});
+  assert.equal(detail.hidden, true);
+  assert.equal(detail.textContent, '');
 });
 
 test('a running session saves its own switch, disables it in flight, and rolls back failed changes', async () => {
@@ -339,6 +490,176 @@ test('busy auto-merge banners name the first peer and only link to a visible ses
   assert.deepEqual(selections, [[parent.session_id, true], [parent.session_id, true]]);
 });
 
+function blockedIntegration(blocker, fields = {}) {
+  const now = Date.now() / 1000;
+  return {
+    job_id: 'job-current', turn_key: 'turn-current', target_branch: 'main',
+    state: 'blocked', blocker, created_at: now, updated_at: now,
+    blocked_at: now - 12 * 60 - 30, meta: {}, ...fields,
+  };
+}
+
+test('the newest job supersedes old no-changes and merge receipts and allows force merge after a gate failure', async () => {
+  const task = {
+    session_id: 'gate/session', status: 'completed', worktree: {
+      managed_by_tower: true, status: 'merged', meta: {merged_head: 'old-head', merged_commit: 'old-merge'},
+      auto_merge: {state: 'skipped', reason: 'no_changes', merged_commit: 'old-merge'},
+      deferred_deploy: {requested: true}, deploy_handoff: {state: 'started', target_branch: 'old-branch'},
+    },
+  };
+  const {context, detail, requests} = setup(({method}) => {
+    if (method === 'GET') return reply({ok: true});
+    const job = task.worktree.latest_integration_job;
+    return reply({ok: true, record: {...task.worktree, latest_integration_job: {
+      ...job, state: 'merged', blocker: null, updated_at: job.updated_at + 1,
+    }, deploy_handoff: null, deferred_deploy: null}});
+  }, task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  for (const [blocker, reason] of [
+    ['gate_timeout', '终验超时'], ['gate_rejected', '终验未通过'],
+    ['turn_paused', '本轮已暂停'], ['turn_failed', '本轮执行失败'],
+  ]) {
+    task.worktree.latest_integration_job = blockedIntegration(blocker);
+    context.renderWorktreeDetail(task);
+    const banner = detail.findAll(matchesClass('worktree-auto-merge-blocked'))[0];
+    assert.match(banner.textContent, new RegExp(reason));
+    assert.match(banner.textContent, /已阻塞 12 分钟/);
+    assert.doesNotMatch(detail.textContent, /已合回|已合入|本轮合回 .*后将|完成后将自动合回/);
+    assert.equal(button('立即合回主干').disabled, false);
+    assert.equal(button('跳过本轮').disabled, false);
+    assert.equal(button('合回并部署'), undefined);
+  }
+
+  task.worktree.auto_merge = {state: 'merged', target_branch: 'old-branch'};
+  task.worktree.latest_integration_job = blockedIntegration('gate_timeout');
+  task.status = 'running';
+  context.renderWorktreeDetail(task);
+  assert.equal(button('立即合回主干').disabled, true);
+  task.status = 'completed';
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /自动合回 main 受阻。终验超时/);
+  assert.doesNotMatch(detail.textContent, /已合回 old-branch/);
+  await button('立即合回主干').fire('click');
+  assert.deepEqual(requests.find(request => request.method === 'POST'), {
+    url: '/api/sessions/gate%2Fsession/worktree/merge', method: 'POST',
+    body: {force: true, commit_dirty: true, cleanup_after: false, target_branch: 'main'},
+  });
+  assert.match(detail.textContent, /已合回 main/);
+  assert.equal(button('立即合回主干'), undefined);
+  assert.equal(button('合并回主仓'), undefined);
+});
+
+test('a dirty main checkout exposes file count and wait time and acknowledges a preserved stash', async () => {
+  const filename = '<img src=x onerror=alert(1)>.py';
+  const ref = 'abcdef0123456789abcdef0123456789abcdef01';
+  const job = blockedIntegration('main_repo_dirty', {
+    blocked_at: Date.now() / 1000 - 2.25 * 3600,
+    meta: {dirty_count: 12, dirty_files: [filename, 'a.py', 'b.py', 'c.py', 'd.py', 'e.py']},
+  });
+  const task = {session_id: 'dirty-main', worktree: {
+    managed_by_tower: true, status: 'active', latest_integration_job: job,
+  }};
+  let respond;
+  const {context, detail, requests} = setup(({method}) => method === 'POST'
+    ? new Promise(resolve => { respond = resolve; }) : reply({ok: true}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /主干有 12 个未提交文件/);
+  assert.match(detail.textContent, /已阻塞 2 小时/);
+  task.worktree.latest_integration_job = {...job, state: 'queued'};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /主干有 12 个未提交文件/);
+  assert.match(detail.textContent, /已阻塞 2 小时/);
+  assert.deepEqual(detail.findAll(node => node.tagName === 'li').map(node => node.textContent), [
+    filename, 'a.py', 'b.py', 'c.py', 'd.py', '另有 7 个文件',
+  ]);
+  assert.equal(detail.findAll(node => node.tagName === 'img').length, 0);
+  const stash = button('暂存主干改动并合回');
+  const pending = stash.fire('click');
+  assert.match(detail.textContent, /正在暂存主干改动并合回/);
+  assert.equal(button('跳过本轮').disabled, true);
+  await stash.fire('click');
+  assert.deepEqual(requests.filter(request => request.method === 'POST'), [{
+    url: '/api/sessions/dirty-main/worktree/merge', method: 'POST',
+    body: {force: true, commit_dirty: true, cleanup_after: false, target_branch: 'main', stash_main: true},
+  }]);
+  respond(reply({ok: true, stash_preserved: true, stash_ref: ref, record: {
+    ...task.worktree, latest_integration_job: {...job, state: 'merged', blocker: null,
+      meta: {stash_preserved: true, stash_ref: ref}},
+  }}));
+  await pending;
+  assert.equal(detail.textContent.match(/主干改动已安全保存在 git stash（abcdef01）/g).length, 1);
+  assert.doesNotMatch(detail.textContent, new RegExp(ref));
+  assert.equal(button('暂存主干改动并合回'), undefined);
+});
+
+test('conflict actions return work to the original session or skip the current job', async () => {
+  const job = blockedIntegration('conflict_limit_reached', {meta: {conflict_files: ['src/a.py', 'src/b.py']}});
+  const task = {session_id: 'original', worktree: {
+    managed_by_tower: true, status: 'active', latest_integration_job: job,
+  }};
+  const {context, detail, requests} = setup(({url, method}) => {
+    if (method === 'GET') return reply({ok: true});
+    const next = url.endsWith('/resolve-conflict') ? {state: 'conflict_returning'} : {
+      state: 'skipped', blocker: 'user_skipped', message: '已跳过本轮自动合回',
+    };
+    return reply({ok: true, worktree: {...task.worktree, latest_integration_job: {
+      ...task.worktree.latest_integration_job, ...next,
+    }}});
+  }, task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /已达到自动解冲突次数上限/);
+  assert.deepEqual(detail.findAll(node => node.tagName === 'li').map(node => node.textContent), [
+    '冲突文件 src/a.py', '冲突文件 src/b.py',
+  ]);
+  await button('让当前会话解冲突').fire('click');
+  assert.match(detail.textContent, /检测到合并冲突，已退回当前隔离会话解冲突（主干队列未阻塞）/);
+  assert.equal(button('让当前会话解冲突'), undefined);
+  assert.equal(button('跳过本轮'), undefined);
+
+  task.worktree.latest_integration_job = {...job, blocker: 'merge_conflict', updated_at: job.updated_at + 1};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /合并预检发现冲突/);
+  await button('跳过本轮').fire('click');
+  assert.match(detail.textContent, /已跳过本轮自动合回/);
+  assert.doesNotMatch(detail.textContent, /合回 main 受阻/);
+  assert.deepEqual(requests.filter(request => request.method === 'POST'), [
+    {url: '/api/sessions/original/worktree/resolve-conflict', method: 'POST', body: {job_id: job.job_id}},
+    {url: '/api/sessions/original/worktree/skip-integration', method: 'POST', body: {job_id: job.job_id}},
+  ]);
+});
+
+test('status endpoint can supply a newer job and an active lease with a visible owner', async () => {
+  const job = blockedIntegration('gate_rejected');
+  const task = {session_id: 'status-only', worktree: {
+    managed_by_tower: true, status: 'merged', latest_integration_job: {
+      ...job, job_id: 'old-job', state: 'merged', created_at: job.created_at - 600,
+    },
+  }};
+  const owner = {session_id: 'lease-owner', title: '正在发布的会话'};
+  const lease = {holder_kind: 'deploy', holder_id: 'lease', owner_session_id: owner.session_id,
+    expires_at: Date.now() / 1000 + 120};
+  const {context, detail} = setup(() => reply({ok: true, status_detail: {status: 'merged'}, worktree: {
+    latest_integration_job: job, repo_lease: lease,
+  }}), task);
+  const selections = [];
+  context.select = (...args) => selections.push(args);
+  context.tasks.push(owner);
+  context.renderWorktreeDetail(task);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(detail.textContent, /终验未通过/);
+  assert.doesNotMatch(detail.textContent, /已合回/);
+  assert.match(detail.textContent, /主干正在执行部署（占用会话「正在发布的会话」）/);
+  detail.findAll(withText('button', '查看占用会话'))[0].fire('click');
+  assert.deepEqual(selections, [[owner.session_id, true]]);
+
+  task.worktree.latest_integration_job = {...task.worktree.latest_integration_job, updated_at: job.updated_at + 1};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /终验未通过/);
+  assert.doesNotMatch(detail.textContent, /已合回/);
+});
+
 test('deferred deployment is explained before merge and replaced by the handoff result', () => {
   const command = 'make deploy TOKEN=<sensitive>';
   const task = {
@@ -461,6 +782,15 @@ test('a no-changes merge at the recorded HEAD offers redeployment until Git repo
   await render();
   const badge = detail.findAll(matchesClass('worktree-auto-merge-success'))[0];
   assert.equal(badge.textContent, '已合回 release/current');
+  assert.equal(button('合并回主仓'), undefined);
+  assert.ok(matchesClass('subtle-button')(button('基于主分支重新部署')));
+
+  task.worktree.latest_integration_job = blockedIntegration(null, {
+    state: 'skipped', meta: {reason: 'no_changes'}, target_branch: 'release/current',
+    head_commit: 'worktree-head', merged_commit: 'main-head',
+  });
+  await render();
+  assert.equal(detail.findAll(matchesClass('worktree-auto-merge-success'))[0].textContent, '已合回 release/current');
   assert.equal(button('合并回主仓'), undefined);
   assert.ok(matchesClass('subtle-button')(button('基于主分支重新部署')));
 
@@ -960,4 +1290,147 @@ test('post-deploy commit defaults to on, saves independently, and reports a remo
     }
     tab.destroy();
   }
+});
+
+test('host settings save enforced isolation independently and roll back a denied remote change', async () => {
+  const {createHostsTab} = await import('../web/src/settings/hosts-tab.js');
+  for (const isRelay of [false, true]) {
+    const root = new Element('div');
+    const requests = [];
+    const settings = {auto_merge_on_complete: false, auto_commit_main_after_deploy: false};
+    if (isRelay) settings.enforce_isolated_writes = true;
+    const net = {
+      async request(url, options) {
+        requests.push({url, ...options});
+        if (url === '/api/worktrees/settings') {
+          if (isRelay) return reply({ok: false, error: 'remote_cap'}, 403);
+          Object.assign(settings, JSON.parse(options.body));
+        }
+        return reply({ok: true, settings});
+      },
+    };
+    const tab = createHostsTab({net, doc: document, isRelay});
+    await tab.mount(root);
+    const card = () => root.findAll(node => node.dataset.section === 'worktree-enforce-isolated-writes')[0];
+    const button = label => card().findAll(withText('button', label))[0];
+    assert.ok(card().findAll(withText('h4', '业务改码默认强制隔离分支'))[0]);
+    assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
+    await button('关闭').fire('click');
+    assert.equal(requests.at(-1).url, '/api/worktrees/settings');
+    assert.equal(requests.at(-1).method, 'POST');
+    assert.deepEqual(JSON.parse(requests.at(-1).body), {enforce_isolated_writes: false});
+    assert.equal(settings.auto_merge_on_complete, false);
+    assert.equal(settings.auto_commit_main_after_deploy, false);
+    if (isRelay) {
+      assert.match(card().textContent, /当前设备无权修改全局 Worktree 设置/);
+      assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
+    } else {
+      assert.equal(button('关闭').attributes['aria-pressed'], 'true');
+      await button('开启（默认）').fire('click');
+      assert.deepEqual(JSON.parse(requests.at(-1).body), {enforce_isolated_writes: true});
+      assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
+    }
+    tab.destroy();
+  }
+});
+
+test('integrator overview shows repository state and submits deploy and retry through the dedicated endpoint', async () => {
+  const info = {
+    status: 'idle', target_branch: 'main', pending_merge_count: 2, pending_deploy_count: 3,
+    last_deployed_commit: '1234567890abcdef',
+  };
+  const task = {session_id: 'integrator', is_repo_integrator: true, integrator: info};
+  const {context, detail, requests} = setup(() => reply({ok: true}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /集成与发布总览.*目标分支main.*待合回2.*待部署3.*最新已部署提交12345678.*当前租约空闲.*最近批次暂无/);
+  await button('立即部署主干').fire('click');
+  assert.match(detail.textContent, /已提交主干部署请求/);
+  assert.deepEqual(requests, [{
+    url: '/api/sessions/integrator/worktree/integrator-deploy', method: 'POST', body: {},
+  }]);
+
+  info.latest_batch = {batch_id: 'batch-2', batch_seq: 2, state: 'blocked'};
+  info.status = 'blocked';
+  info.repo_lease = {holder_kind: 'merge', expires_at: Date.now() / 1000 + 60};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /当前租约合回占用.*最近批次第 2 批部署受阻/);
+  info.pending = true;
+  context.renderWorktreeDetail(task);
+  assert.equal(button('重试第 2 批部署').disabled, true);
+  info.pending = false;
+  context.renderWorktreeDetail(task);
+  await button('重试第 2 批部署').fire('click');
+  assert.deepEqual(requests[1], {
+    url: '/api/sessions/integrator/worktree/integrator-deploy', method: 'POST', body: {batch_id: 'batch-2'},
+  });
+  info.status = 'deploying';
+  info.active_batch = {batch_id: 'batch-3', batch_seq: 3, state: 'started', batch_size: 3};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /最近批次第 3 批发布中/);
+  assert.equal(detail.findAll(node => node.tagName === 'button').length, 0);
+});
+
+test('business session shows batch progress and keeps the merged badge when deployment is blocked', () => {
+  const handoff = {integrator_session_id: 'integrator', batch_id: 'batch-4', batch_seq: 4, batch_size: 5};
+  const task = {session_id: 'source', worktree: {status: 'merged', managed_by_tower: true, deploy_handoff: handoff}};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  const jumps = [];
+  context.openWorktreeBatch = (...args) => jumps.push(args);
+  for (const [state, label] of [
+    ['queued', '已合回主干 · 等待统一部署'],
+    ['started', '已合回主干 · 正在「集成与发布」第 4 批统一部署（含 5 笔改动）'],
+    ['settled', '已合回并随第 4 批发布上线'],
+    ['blocked', '代码已合回 · 第 4 批主干部署受阻'],
+  ]) {
+    handoff.state = state;
+    context.renderWorktreeDetail(task);
+    assert.ok(detail.textContent.includes(label));
+    assert.ok(matchesClass('worktree-auto-merge-success')(detail.querySelector('.worktree-auto-merge-result')));
+    assert.equal(detail.findAll(withText('button', '重试主干部署')).length, 0);
+    detail.findAll(withText('button', '打开集成与发布'))[0].fire('click');
+  }
+  assert.deepEqual(jumps, Array(4).fill(['integrator', 'batch-4', 4]));
+});
+
+test('integrator timeline keeps merge records and batch milestones visible while folding child steps', () => {
+  const task = {session_id: 'integrator', is_repo_integrator: true};
+  const {context} = setup(() => reply({ok: true}), task);
+  const messages = new Element('div');
+  Object.assign(context, {
+    messages, messageNodes: new Map(), finalOnly: true, selectedProvider: () => 'codex',
+    conversationScroller: {beforeRender() {}, afterRender() {}}, optimisticItems: () => [],
+    navigateToTask: id => { assert.equal(id, 'integrator'); },
+    renderMarkdown: (node, text) => { node.textContent = text; },
+  });
+  vm.runInContext(['i18n.js', 'messages.js', 'conversation.js'].map(legacy).join('\n'), context);
+  const source = {title: '<img src=x>', branch_name: 'tower/fix', merged_commit: '123456789a'};
+  const event = {kind: 'worktree_integration_event', role: 'event', source_title: source.title,
+    branch_name: source.branch_name, merged_commit: source.merged_commit, target_branch: 'main',
+    text: '程序自动合回主干'};
+  const batch = (seq, state) => ({role: 'event', kind: 'worktree_deploy_event',
+    batch_id: 'batch-' + seq, batch_seq: seq, batch_size: 1, source_sessions: [source],
+    target_branch: 'main', target_commit: 'abcdef012345', event_state: state});
+  const child = (seq, text) => ({role: 'assistant', phase: 'commentary', text,
+    worktree_deploy_child: true, worktree_deploy_session_id: 'run-' + seq,
+    batch_id: 'batch-' + seq, batch_seq: seq});
+  context.serverMessages = [
+    event, batch(1, 'settled'), child(1, '第一批构建'), batch(2, 'running'), child(2, '第二批构建'),
+  ];
+  context.renderConversation();
+  const [merge, first, firstProcess, second, secondProcess] = messages.children;
+  assert.match(merge.textContent, /已合回主干.*<img src=x> · tower\/fix → main · 12345678/);
+  assert.match(first.textContent, /第 1 批已发布（含 1 笔改动）.*目标分支 main · abcdef01.*<img src=x> · tower\/fix · 12345678/);
+  assert.match(second.textContent, /第 2 批发布中/);
+  assert.equal(firstProcess.firstChild.textContent, '第 1 批部署过程');
+  assert.equal(firstProcess.open, false);
+  assert.match(firstProcess.textContent, /第一批构建/);
+  assert.equal(secondProcess.firstChild.textContent, '第 2 批部署过程');
+  assert.match(secondProcess.textContent, /第二批构建/);
+  assert.equal(messages.findAll(node => node.tagName === 'img').length, 0);
+  let scrolled = false;
+  first.scrollIntoView = () => { scrolled = true; };
+  context.openWorktreeBatch('integrator', 'batch-1', 1);
+  context.renderConversation();
+  assert.equal(scrolled, true);
 });

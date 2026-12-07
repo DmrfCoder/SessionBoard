@@ -253,6 +253,103 @@ def _decode(value):
     return value
 
 
+MAIN_READONLY_REASON = '当前会话为主仓只读问答模式，禁止修改主仓文件；如需改码请新建隔离分支会话'
+_MAIN_READ_TOOLS = {
+    'read', 'readfile', 'viewfile', 'viewfileoutline', 'viewcodeitem', 'grep', 'grepsearch',
+    'glob', 'findbyname', 'findfiles', 'ls', 'listdir', 'listdirectory', 'commandstatus',
+    'askquestion', 'askuserquestion', 'requestuserinput',
+}
+_MAIN_READ_COMMANDS = {
+    'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'pwd', 'stat',
+    'du', 'df', 'cut', 'nl', 'diff', 'cmp', 'basename', 'dirname', 'realpath', 'readlink',
+}
+_MAIN_GIT_QUERIES = {
+    'status', 'diff', 'log', 'show', 'blame', 'ls-files', 'ls-tree', 'rev-parse', 'describe',
+    'cat-file', 'merge-base', 'rev-list', 'shortlog',
+}
+_MAIN_GIT_BRANCH_FLAGS = {
+    '-a', '-r', '-v', '-vv', '-av', '-va', '--all', '--list', '--remotes', '--show-current', '--verbose',
+}
+_MAIN_GIT_BLOCKED_OPTIONS = {
+    '--output', '--ext-diff', '--textconv', '--show-signature', '--recurse-submodules', '--open-files-in-pager',
+}
+_MAIN_FIND_FLAGS = {
+    '-name', '-iname', '-path', '-ipath', '-type', '-maxdepth', '-mindepth', '-size', '-mtime',
+    '-mmin', '-print', '-print0', '-prune', '-not', '-and', '-or', '-a', '-o', '-xdev', '-depth',
+}
+
+
+def _main_readonly_git(args):
+    while args and args[0] in {'-C', '--no-pager', '-P', '--no-optional-locks'}:
+        args = args[2:] if args[0] == '-C' else args[1:]
+    if not args:
+        return False
+    subcommand, *options = args
+    if subcommand == 'branch':
+        return all(option in _MAIN_GIT_BRANCH_FLAGS for option in options) or (
+            options[:1] == ['--list'] and all(not option.startswith('-') for option in options[1:])
+        )
+    if subcommand == 'grep' and any(
+        option.startswith('-') and not option.startswith('--') and 'O' in option for option in options
+    ):
+        return False
+    return subcommand in _MAIN_GIT_QUERIES and not any(
+        any(blocked.startswith(option.split('=', 1)[0]) for blocked in _MAIN_GIT_BLOCKED_OPTIONS)
+        for option in options if option.startswith('--') and option != '--'
+    )
+
+
+def _main_readonly_command(command):
+    # Reject shell composition and expansions before shlex removes the original quoting.
+    if not isinstance(command, str) or not command.strip() or re.search(r'[\x00-\x1f\x7f]', command.replace('\t', '')):
+        return False
+    words = []
+    for token in _SHELL_TOKEN.finditer(command):
+        if token.lastgroup == 'space':
+            continue
+        raw = token.group()
+        if token.lastgroup != 'word' or re.search(r'[\x60$\\#]', raw):
+            return False
+        words.extend(shlex.split(raw))
+    executable, *args = words
+    directory, name = os.path.split(executable)
+    if directory not in {'', '/bin', '/usr/bin', '/opt/homebrew/bin', '/usr/local/bin'}:
+        return False
+    if name == 'git':
+        return _main_readonly_git(args)
+    if name == 'find':
+        return all(not arg.startswith('-') or arg in _MAIN_FIND_FLAGS for arg in args)
+    if name == 'sed':
+        return (len(args) >= 3 and args[0] == '-n'
+                and bool(re.fullmatch(r'(?:\d+|\$)(?:,(?:\d+|\$))?p', args[1]))
+                and all(not arg.startswith('-') for arg in args[2:]))
+    if name == 'rg':
+        return not any(arg.startswith(('--pre', '--hostname-bin', '--search-zip'))
+                       or (arg.startswith('-') and not arg.startswith('--') and 'z' in arg) for arg in args)
+    return name in _MAIN_READ_COMMANDS
+
+
+def evaluate_main_readonly_guard(tool_name, tool_input, *, repo_root):
+    """Allow data reads and a single recognized query. Unknown tools and shell forms fail closed."""
+    tool = _normalize_key(tool_name)
+    if tool in _MAIN_READ_TOOLS:
+        return _decision('main_readonly')
+    if tool in _SHELL_TOOLS and repo_root:
+        try:
+            decoded = _decode(tool_input)
+            if isinstance(decoded, dict) and any(
+                _normalize_key(key) in {'env', 'environment', 'environmentvariables', 'shell', 'login'}
+                for key in decoded
+            ):
+                return _decision('main_readonly', MAIN_READONLY_REASON)
+            commands = [decoded] if isinstance(decoded, str) else list(_arguments(decoded, _COMMAND_KEYS))
+            if len(commands) == 1 and _main_readonly_command(commands[0]):
+                return _decision('main_readonly')
+        except (ValueError, RecursionError):
+            pass
+    return _decision('main_readonly', MAIN_READONLY_REASON)
+
+
 def _arguments(value, keys, matching=False):
     value = _decode(value)
     if isinstance(value, dict):

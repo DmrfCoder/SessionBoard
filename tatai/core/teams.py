@@ -872,6 +872,7 @@ CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(roo
 '''
 
 _lock = threading.RLock()
+_write_rev = 0
 _default_catalog_cache = None
 _runtime_cache = {
     'db_path': None,
@@ -881,6 +882,17 @@ _runtime_cache = {
     'single_targets': {},
     'hidden_workers': {},  # worker_sid -> root_sid
 }
+_ledger_stamp_cache = {
+    'fingerprint': None,
+    'stamps': {},
+}
+_team_session_cache = {
+    'db_path': None,
+    'fingerprint': None,
+    'seeded_fp': None,
+    'entries': {},
+}
+_EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
 
 
 def _db_file(data_dir=None):
@@ -889,6 +901,7 @@ def _db_file(data_dir=None):
 
 
 def _open_db(data_dir=None, *, write=False):
+    global _write_rev
     db_path = _db_file(data_dir)
     if not write and not db_path.is_file():
         return None
@@ -903,6 +916,8 @@ def _open_db(data_dir=None, *, write=False):
     try:
         conn.row_factory = sqlite3.Row
         if write:
+            with _lock:
+                _write_rev += 1
             if not is_schema_initialized('teams', db_path, conn=conn):
                 harden_db_permissions(db_path)
                 conn.execute('PRAGMA journal_mode=WAL')
@@ -938,29 +953,58 @@ def _open_db(data_dir=None, *, write=False):
 
 
 def _invalidate_cache():
+    global _write_rev
     with _lock:
+        _write_rev += 1
         _runtime_cache['fingerprint'] = None
+        _ledger_stamp_cache['fingerprint'] = None
+        _ledger_stamp_cache['stamps'] = {}
+        _team_session_cache.update(
+            db_path=None,
+            fingerprint=None,
+            seeded_fp=None,
+            entries={},
+        )
+
+
+def _db_fingerprint(db_path):
+    """Return a stat+WAL+in-process-rev fingerprint for ``db_path``, or ``None`` if absent."""
+    with _lock:
+        try:
+            main = db_path.stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(main.st_mode):
+            return None
+        try:
+            wal = db_path.with_name(db_path.name + '-wal').stat()
+            wal_ino, wal_mtime_ns, wal_size = wal.st_ino, wal.st_mtime_ns, wal.st_size
+        except FileNotFoundError:
+            wal_ino, wal_mtime_ns, wal_size = 0, 0, 0
+        except OSError:
+            return None
+        return (
+            str(db_path),
+            main.st_dev,
+            main.st_ino,
+            main.st_mtime_ns,
+            main.st_size,
+            wal_ino,
+            wal_mtime_ns,
+            wal_size,
+            _write_rev,
+        )
 
 
 def _refresh_cache(data_dir=None):
     db_path = _db_file(data_dir)
     with _lock:
-        try:
-            main = db_path.stat()
-        except FileNotFoundError:
-            _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(),
-                                  history_ids=set(), single_targets={}, hidden_workers={})
+        fingerprint = _db_fingerprint(db_path)
+        if fingerprint is None:
+            if not db_path.exists():
+                _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(),
+                                      history_ids=set(), single_targets={}, hidden_workers={})
             return
-        except OSError:
-            return
-        try:
-            wal = db_path.with_name(db_path.name + '-wal').stat()
-            wal_fingerprint = (wal.st_ino, wal.st_mtime_ns, wal.st_size)
-        except FileNotFoundError:
-            wal_fingerprint = (0, 0, 0)
-        except OSError:
-            return
-        fingerprint = (main.st_dev, main.st_ino, main.st_mtime_ns, main.st_size, *wal_fingerprint)
         if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['fingerprint'] == fingerprint:
             return
         conn = None
@@ -1005,8 +1049,9 @@ def _refresh_cache(data_dir=None):
         finally:
             if conn is not None:
                 conn.close()
-        _runtime_cache.update(db_path=str(db_path), fingerprint=fingerprint, team_ids=team_ids,
-                              history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden)
+        if _db_fingerprint(db_path) == fingerprint:
+            _runtime_cache.update(db_path=str(db_path), fingerprint=fingerprint, team_ids=team_ids,
+                                  history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden)
 
 
 def _cached_team_field(field, data_dir):
@@ -2228,10 +2273,32 @@ def root_for_worker_session(worker_sid, data_dir=None):
     return _cached_team_field('hidden_workers', data_dir).get(worker_sid)
 
 
+def _reset_team_session_cache(db_path_str, fp):
+    _team_session_cache.update(
+        db_path=db_path_str,
+        fingerprint=fp,
+        seeded_fp=None,
+        entries={},
+    )
+
+
 def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
     if not isinstance(root_session_id, str) or not root_session_id:
         return None
+    db_path = _db_file(data_dir)
+    db_path_str = str(db_path)
     with _lock:
+        fp = _db_fingerprint(db_path)
+        if fp is None:
+            return None
+        if _team_session_cache['db_path'] == db_path_str and _team_session_cache['fingerprint'] == fp:
+            entries = _team_session_cache['entries']
+            if root_session_id in entries:
+                cached = entries[root_session_id]
+                if cached is None:
+                    return None
+                if not allow_migration or _team_session_cache['seeded_fp'] == (db_path_str, fp):
+                    return copy.deepcopy(cached)
         conn = _open_db(data_dir, write=False)
         if conn is None:
             return None
@@ -2240,24 +2307,37 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
             conn.execute('BEGIN')
             row = conn.execute(session_query, (root_session_id,)).fetchone()
             if not row:
+                if _db_fingerprint(db_path) == fp:
+                    if _team_session_cache['db_path'] != db_path_str or _team_session_cache['fingerprint'] != fp:
+                        _reset_team_session_cache(db_path_str, fp)
+                    _team_session_cache['entries'][root_session_id] = None
                 return None
-            if allow_migration and not _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn):
-                # Release the old read snapshot before migrating and re-read the session and preset together.
-                conn.rollback()
-                try:
-                    ensure_seeded(data_dir)
-                except PermissionError:
-                    pass
-                except sqlite3.DatabaseError as exc:
-                    error_name = getattr(exc, 'sqlite_errorname', '')
-                    if not (error_name.startswith('SQLITE_READONLY')
-                            or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
-                            or str(exc) == 'attempt to write a readonly database'):
-                        raise
-                conn.execute('BEGIN')
-                row = conn.execute(session_query, (root_session_id,)).fetchone()
-                if not row:
-                    return None
+            seeded = False
+            if allow_migration:
+                seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                if not seeded:
+                    # Release the old read snapshot before migrating and re-read the session and preset together.
+                    conn.rollback()
+                    try:
+                        ensure_seeded(data_dir)
+                    except PermissionError:
+                        pass
+                    except sqlite3.DatabaseError as exc:
+                        error_name = getattr(exc, 'sqlite_errorname', '')
+                        if not (error_name.startswith('SQLITE_READONLY')
+                                or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
+                                or str(exc) == 'attempt to write a readonly database'):
+                            raise
+                    fp = _db_fingerprint(db_path)
+                    conn.execute('BEGIN')
+                    row = conn.execute(session_query, (root_session_id,)).fetchone()
+                    if not row:
+                        if fp is not None and _db_fingerprint(db_path) == fp:
+                            if _team_session_cache['db_path'] != db_path_str or _team_session_cache['fingerprint'] != fp:
+                                _reset_team_session_cache(db_path_str, fp)
+                            _team_session_cache['entries'][root_session_id] = None
+                        return None
+                    seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
             workers = {}
             for w in conn.execute(
                 'SELECT * FROM team_workers WHERE root_session_id=?',
@@ -2270,7 +2350,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
             state = json.loads(row['state_json'])
             if state.get('enabled', True) is not True and not state.get('single_model_role_id'):
                 state['single_model_role_id'] = coordinator_role_id(snapshot)
-            return {
+            entry = {
                 'root_session_id': root_session_id,
                 'config': _resolve_session_config(conn, snapshot),
                 'state': state,
@@ -2281,6 +2361,14 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
             return None
         finally:
             conn.close()
+        if fp is not None and _db_fingerprint(db_path) == fp:
+            if _team_session_cache['db_path'] != db_path_str or _team_session_cache['fingerprint'] != fp:
+                _reset_team_session_cache(db_path_str, fp)
+            if seeded:
+                _team_session_cache['seeded_fp'] = (db_path_str, fp)
+            _team_session_cache['entries'][root_session_id] = entry
+            return copy.deepcopy(entry)
+        return entry
 
 
 _ACCEPTANCE_LIST_RE = re.compile(r'^\s*(?:[-*•]|\d+[.、)）])\s*')
@@ -2624,27 +2712,31 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
         )
     if not rows:
         return 0
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        before = conn.total_changes
-        conn.executemany(
-            'INSERT INTO team_acceptance_items '
-            '(root_session_id, item_key, text, source, required, requires_human, origin_turn_seq, updated_by, created_at, updated_at) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
-            "source=CASE WHEN excluded.source='user' THEN 'user' ELSE team_acceptance_items.source END, "
-            'required=MAX(team_acceptance_items.required, excluded.required), '
-            'requires_human=CASE '
-            "WHEN excluded.source='user' THEN excluded.requires_human "
-            'ELSE MAX(team_acceptance_items.requires_human, excluded.requires_human) END, '
-            'origin_turn_seq=MAX(team_acceptance_items.origin_turn_seq, excluded.origin_turn_seq), '
-            'updated_by=excluded.updated_by, updated_at=excluded.updated_at '
-            "WHERE (excluded.source='user' AND (team_acceptance_items.source<>'user' "
-            'OR team_acceptance_items.required < excluded.required '
-            'OR team_acceptance_items.requires_human <> excluded.requires_human)) '
-            'OR (team_acceptance_items.requires_human < excluded.requires_human) '
-            'OR excluded.origin_turn_seq > team_acceptance_items.origin_turn_seq',
-            list(rows.values())[-20:],
-        )
-        return conn.total_changes - before
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            before = conn.total_changes
+            conn.executemany(
+                'INSERT INTO team_acceptance_items '
+                '(root_session_id, item_key, text, source, required, requires_human, origin_turn_seq, updated_by, created_at, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
+                "source=CASE WHEN excluded.source='user' THEN 'user' ELSE team_acceptance_items.source END, "
+                'required=MAX(team_acceptance_items.required, excluded.required), '
+                'requires_human=CASE '
+                "WHEN excluded.source='user' THEN excluded.requires_human "
+                'ELSE MAX(team_acceptance_items.requires_human, excluded.requires_human) END, '
+                'origin_turn_seq=MAX(team_acceptance_items.origin_turn_seq, excluded.origin_turn_seq), '
+                'updated_by=excluded.updated_by, updated_at=excluded.updated_at '
+                "WHERE (excluded.source='user' AND (team_acceptance_items.source<>'user' "
+                'OR team_acceptance_items.required < excluded.required '
+                'OR team_acceptance_items.requires_human <> excluded.requires_human)) '
+                'OR (team_acceptance_items.requires_human < excluded.requires_human) '
+                'OR excluded.origin_turn_seq > team_acceptance_items.origin_turn_seq',
+                list(rows.values())[-20:],
+            )
+            changed = conn.total_changes - before
+        if changed:
+            _invalidate_cache()
+        return changed
 
 
 def last_closed_gate_boundary(root_sid, *, before_seq=None, data_dir=None):
@@ -2725,51 +2817,65 @@ def filter_active_turn_acceptance_items(
 
 def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=None):
     expected = {item['item_key']: item for item in snapshot} if snapshot is not None else None
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        for update in updates:
-            key, status, evidence = update.get('item_key'), update.get('status'), update.get('evidence')
-            if not isinstance(key, str) or status not in ('passed', 'failed'):
-                continue
-            if not isinstance(evidence, str) or not evidence.strip():
-                continue
-            sql = (
-                "UPDATE team_acceptance_items SET status=?, evidence=?, updated_by='final_gate', updated_at=? "
-                "WHERE root_session_id=? AND item_key=? AND status<>'waived'"
-            )
-            params = (status, evidence.strip()[:2400], time.time(), root_sid, key)
-            if expected is not None:
-                prior = expected.get(key)
-                if prior is None:
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            for update in updates:
+                key, status, evidence = update.get('item_key'), update.get('status'), update.get('evidence')
+                if not isinstance(key, str) or status not in ('passed', 'failed'):
                     continue
-                sql += ' AND id=? AND updated_at=?'
-                params += (prior['id'], prior['updated_at'])
-            conn.execute(sql, params)
+                if not isinstance(evidence, str) or not evidence.strip():
+                    continue
+                sql = (
+                    "UPDATE team_acceptance_items SET status=?, evidence=?, updated_by='final_gate', updated_at=? "
+                    "WHERE root_session_id=? AND item_key=? AND status<>'waived'"
+                )
+                params = (status, evidence.strip()[:2400], time.time(), root_sid, key)
+                if expected is not None:
+                    prior = expected.get(key)
+                    if prior is None:
+                        continue
+                    sql += ' AND id=? AND updated_at=?'
+                    params += (prior['id'], prior['updated_at'])
+                conn.execute(sql, params)
+        _invalidate_cache()
 
 
 def waive_acceptance_item(root_sid, item_key, reason='', data_dir=None):
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        return bool(conn.execute(
-            "UPDATE team_acceptance_items SET status='waived', evidence=?, updated_by='user', "
-            'updated_at=? WHERE root_session_id=? AND item_key=?',
-            (reason.strip()[:2400], time.time(), root_sid, item_key),
-        ).rowcount)
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            changed = bool(conn.execute(
+                "UPDATE team_acceptance_items SET status='waived', evidence=?, updated_by='user', "
+                'updated_at=? WHERE root_session_id=? AND item_key=?',
+                (reason.strip()[:2400], time.time(), root_sid, item_key),
+            ).rowcount)
+        if changed:
+            _invalidate_cache()
+        return changed
 
 
 def reopen_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        return bool(conn.execute(
-            "UPDATE team_acceptance_items SET status='pending', evidence='', updated_by='user', "
-            'updated_at=? WHERE root_session_id=? AND item_key=?',
-            (time.time(), root_sid, item_key),
-        ).rowcount)
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            changed = bool(conn.execute(
+                "UPDATE team_acceptance_items SET status='pending', evidence='', updated_by='user', "
+                'updated_at=? WHERE root_session_id=? AND item_key=?',
+                (time.time(), root_sid, item_key),
+            ).rowcount)
+        if changed:
+            _invalidate_cache()
+        return changed
 
 
 def delete_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        return bool(conn.execute(
-            'DELETE FROM team_acceptance_items WHERE root_session_id=? AND item_key=?',
-            (root_sid, item_key),
-        ).rowcount)
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            changed = bool(conn.execute(
+                'DELETE FROM team_acceptance_items WHERE root_session_id=? AND item_key=?',
+                (root_sid, item_key),
+            ).rowcount)
+        if changed:
+            _invalidate_cache()
+        return changed
 
 
 _AUTO_WAIVE_REASON = '系统自动识别为历史方案讨论/提问句，无需作为硬性验收项'
@@ -2805,18 +2911,21 @@ def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
         return []
     now = time.time()
     waived = []
-    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
-        for key in candidates:
-            cur = conn.execute(
-                "UPDATE team_acceptance_items "
-                "SET status='waived', evidence=?, updated_by='system_filter', updated_at=? "
-                "WHERE root_session_id=? AND item_key=? AND source='user' "
-                "AND updated_by IN ('system', 'final_gate') "
-                "AND status IN ('pending', 'failed')",
-                (_AUTO_WAIVE_REASON, now, root_sid, key),
-            )
-            if cur.rowcount:
-                waived.append(key)
+    with _lock:
+        with closing(_open_db(data_dir, write=True)) as conn, conn:
+            for key in candidates:
+                cur = conn.execute(
+                    "UPDATE team_acceptance_items "
+                    "SET status='waived', evidence=?, updated_by='system_filter', updated_at=? "
+                    "WHERE root_session_id=? AND item_key=? AND source='user' "
+                    "AND updated_by IN ('system', 'final_gate') "
+                    "AND status IN ('pending', 'failed')",
+                    (_AUTO_WAIVE_REASON, now, root_sid, key),
+                )
+                if cur.rowcount:
+                    waived.append(key)
+        if waived:
+            _invalidate_cache()
     return waived
 
 
@@ -3112,9 +3221,10 @@ def update_team_state(root_session_id, data_dir=None, **updates):
                     'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
                     (json.dumps(state, ensure_ascii=False), now, root_session_id),
                 )
-            return state
         finally:
             conn.close()
+        _invalidate_cache()
+        return state
 
 
 def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, verified_snapshot=None, data_dir=None):
@@ -3364,6 +3474,7 @@ def record_worker_app_model(worker_session_id, model, *, sent_at, data_dir=None)
                 )
         finally:
             conn.close()
+        _invalidate_cache()
 
 
 def advance_worker_cursor(root_session_id, role_id, cursor_seq, data_dir=None):
@@ -3378,6 +3489,7 @@ def advance_worker_cursor(root_session_id, role_id, cursor_seq, data_dir=None):
                 )
         finally:
             conn.close()
+        _invalidate_cache()
 
 
 def _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta, created_at):
@@ -3396,9 +3508,10 @@ def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, m
             with conn:
                 seq = _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta, now)
                 conn.execute('UPDATE team_sessions SET updated_at=? WHERE root_session_id=?', (now, root_session_id))
-                return seq
         finally:
             conn.close()
+        _invalidate_cache()
+        return seq
 
 
 def _normalize_qa_pairs(answers, questions=None):
@@ -3537,25 +3650,42 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
 
 
 def ledger_stamp(root_session_id, data_dir=None):
+    db_path = _db_file(data_dir)
     with _lock:
+        fp = _db_fingerprint(db_path)
+        if fp is None:
+            return 'team:0'
+        if _ledger_stamp_cache['fingerprint'] == fp:
+            return _ledger_stamp_cache['stamps'].get(root_session_id, _EMPTY_LEDGER_STAMP)
         conn = _open_db(data_dir, write=False)
         if conn is None:
             return 'team:0'
         try:
-            row = conn.execute(
-                'SELECT COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt FROM team_ledger WHERE root_session_id=?',
-                (root_session_id,),
-            ).fetchone()
-            srow = conn.execute(
-                'SELECT updated_at, state_json FROM team_sessions WHERE root_session_id=?',
-                (root_session_id,),
-            ).fetchone()
-            st_part = srow['state_json'] if srow else ''
-            return f"team:{row['max_seq']}:{row['cnt']}:{hash(st_part) & 0xffff:04x}"
+            conn.execute('BEGIN')
+            ledger_by_root = {
+                row['root_session_id']: (row['max_seq'], row['cnt'])
+                for row in conn.execute(
+                    'SELECT root_session_id, COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt '
+                    'FROM team_ledger GROUP BY root_session_id'
+                )
+            }
+            state_by_root = {
+                row['root_session_id']: row['state_json']
+                for row in conn.execute('SELECT root_session_id, state_json FROM team_sessions')
+            }
+            stamps = {}
+            for sid in set(ledger_by_root) | set(state_by_root):
+                max_seq, cnt = ledger_by_root.get(sid, (0, 0))
+                st_part = state_by_root.get(sid, '')
+                stamps[sid] = f"team:{max_seq}:{cnt}:{hash(st_part) & 0xffff:04x}"
         except sqlite3.Error:
             return 'team:0'
         finally:
             conn.close()
+        if _db_fingerprint(db_path) == fp:
+            _ledger_stamp_cache['fingerprint'] = fp
+            _ledger_stamp_cache['stamps'] = stamps
+        return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
 
 
 # ----- Context Sync Builder & Protocol Parsers ---------------------------------------------------------------

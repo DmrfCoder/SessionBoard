@@ -1450,6 +1450,11 @@ function renderTeamEventCard(item, sessionId) {
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     const card = document.createElement('section');
+    if (isServiceRestart && (!isCurrentPause || activeCp?.kind !== cpKind)) {
+      // Keep a DOM node for the conversation cache without rendering a historical recovery card.
+      card.hidden = true;
+      return card;
+    }
     card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';

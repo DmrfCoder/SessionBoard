@@ -6,15 +6,60 @@ import unittest
 
 from tatai.core.worktree_guard import (
     DEPLOY_HANDOFF_TAG,
+    MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
     build_worktree_prompt_context,
     detect_worktree_deploy_intent,
     evaluate_antigravity_tool_call,
+    evaluate_main_readonly_guard,
     evaluate_worktree_deploy_command,
     extract_worktree_deploy_handoff,
     inject_worktree_prompt_context,
     strip_worktree_deploy_handoff_tag,
 )
+
+
+class MainReadonlyGuardTests(unittest.TestCase):
+    def test_allows_only_recognized_reads(self):
+        for tool, payload in (
+            ('Read', {'file_path': '/repo/file'}), ('view_file', {}), ('Grep', {}), ('Glob', {}),
+            ('Bash', {'command': 'git status --short'}), ('run_command', '{"CommandLine":"git log -2"}'),
+            ('Bash', {'command': 'git -C "/Main Repo" diff --name-only'}),
+            ('Bash', {'command': 'git show HEAD:README.md'}), ('Bash', {'command': 'git branch --list "feat/*"'}),
+            ('Bash', {'command': 'ls -la'}), ('Bash', {'command': 'cat "with spaces.txt"'}),
+            ('Bash', {'command': 'rg -n "a|b" src'}), ('Bash', {'command': 'grep -n abc file'}),
+            ('Bash', {'command': 'head -n 5 file'}), ('Bash', {'command': 'tail -n 5 file'}),
+            ('Bash', {'command': 'find . -name "*.py" -print'}), ('Bash', {'command': "sed -n '1,3p' file"}),
+        ):
+            with self.subTest(tool=tool, payload=payload):
+                self.assertTrue(evaluate_main_readonly_guard(tool, payload, repo_root='/repo')['allow'])
+
+    def test_fails_closed_for_unknown_tools_and_possible_shell_writes(self):
+        for tool in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Patch', 'Create', 'Delete',
+                     'mcp__unknown__tool', 'Agent', 'send_command_input'):
+            with self.subTest(tool=tool):
+                self.assertEqual(evaluate_main_readonly_guard(tool, {}, repo_root='/repo')['reason'],
+                                 MAIN_READONLY_REASON)
+        for command in (
+            'cat file > output', 'ls 2>&1', 'ls && cat a', 'cat a | head', 'ls\ncat a', 'ls; touch a',
+            'ls "$(touch a)"', 'ls `touch a`', 'cat <(touch a)', 'ls &', 'echo nope >file',
+            'sed -i "" "s/a/b/" file', 'sed -n "1w outfile" file', 'perl -pi -e s/a/b/ file',
+            'rm a', 'mv a b', 'cp a b', 'mkdir a', 'touch a', 'find . -delete', 'find . -exec touch a {} +',
+            'find . -fprint a', 'rg --pre=./script x', 'rg -nz x', 'make test', 'python -m unittest',
+            'git branch new', 'git branch --list -D new', 'git branch -avM renamed',
+            'git diff --output=result', 'git diff --outp=result', 'git diff --ext-diff',
+            'git grep -O./script pattern', 'git grep --open-files-in-pager=./script pattern',
+            'git -c alias.read=checkout read foo', 'env PATH=/tmp git status',
+            *(f'git {verb} main' for verb in ('commit', 'checkout', 'reset', 'merge', 'rebase', 'stash',
+                                             'clean', 'apply', 'cherry-pick', 'add', 'push')),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(evaluate_main_readonly_guard('Bash', {'command': command},
+                                                               repo_root='/repo')['reason'], MAIN_READONLY_REASON)
+        self.assertFalse(evaluate_main_readonly_guard('Bash', {'command': 'ls', 'cmd': 'touch a'},
+                                                      repo_root='/repo')['allow'])
+        self.assertFalse(evaluate_main_readonly_guard('Bash', {'command': 'ls', 'env': {'PATH': '/repo'}},
+                                                      repo_root='/repo')['allow'])
 
 
 class WorktreeGuardTests(unittest.TestCase):

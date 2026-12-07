@@ -57,7 +57,7 @@ def transcript_since(data, since):
     earlier CLI continuation splice).
     """
     messages = data.get('messages') or []
-    if any(message.get('kind') == 'worktree_deploy_event' for message in messages):
+    if any(message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'} for message in messages):
         return data
     try:
         since = int(since)
@@ -186,15 +186,89 @@ def _timestamped_messages(messages, sid, *, since=0):
         yield stamp, sid, message
 
 
+def _timeline_messages(rows, session_id, image_sources):
+    messages = []
+    for index, (_, source, message) in enumerate(sorted(rows, key=lambda row: row[0])):
+        images = []
+        for image_index, image in enumerate(message.get('images') or []):
+            match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', image.get('url', ''))
+            if match and match[1] == source:
+                if image_sources is not None:
+                    image_sources[index, image_index] = (source, int(match[2]), int(match[3]))
+                image = dict(image, url=f'/api/sessions/{session_id}/images/{index}/{image_index}')
+            images.append(image)
+        messages.append(dict(message, images=images) if images else message)
+    return messages
+
+
+def _integrator_transcript(board, row, visited, include_question_cards, image_sources):
+    sid = row['session_id']
+    events = [
+        {**event, 'role': 'event', 'kind': 'worktree_integration_event', 'event_kind': event['kind'],
+         'phase': 'event', 'timestamp': event['at'], 'text': event['message']}
+        for event in row['meta'].get('events', [])
+    ]
+    rows = []
+    revisions = []
+    live_metrics = None
+    states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked'}
+    for batch in row['meta'].get('batches', []):
+        child_sid = batch['run_session_id']
+        fields = {key: batch[key] for key in (
+            'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit', 'source_sessions',
+        )}
+        base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
+                'deploy_session_id': child_sid}
+        if batch['started_at'] or batch['state'] == 'queued':
+            events.append({
+                **base, 'event_state': 'running' if batch['started_at'] else 'queued',
+                'timestamp': batch['started_at'] or batch['queued_at'], 'text': '正在准备或执行主干部署',
+            })
+        if batch['completed_at']:
+            events.append({
+                **base, 'event_state': states[batch['state']], 'timestamp': batch['completed_at'],
+                'text': batch['message'], 'post_deploy_commit': batch['post_deploy_commit'],
+            })
+        if not child_sid or child_sid in visited:
+            continue
+        child = read_transcript(board, child_sid, include_question_cards=include_question_cards, _visited=visited)
+        child_messages = child.get('messages') or []
+        revisions.append((child_sid, child.get('revision'), len(child_messages)))
+        if child_sid == row['active_run_session_id']:
+            live_metrics = child.get('current_turn_metrics')
+        for stamp, source, message in _timestamped_messages(
+            child_messages, child_sid, since=batch['started_at'] or batch['queued_at'],
+        ):
+            if message.get('role') == 'user' and editable_prompt(message.get('text') or '').lstrip().startswith(
+                '【Tower 主干部署】',
+            ):
+                continue
+            rows.append((stamp, source, {
+                **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': batch['target_branch'],
+                'worktree_deploy_session_id': child_sid, 'worktree_deploy_group': f'deploy:{child_sid}',
+                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'],
+            }))
+    rows.extend(_timestamped_messages(events, sid))
+    result = {
+        'messages': _timeline_messages(rows, sid, image_sources),
+        'revision': int(hashlib.sha1(repr((revisions, events)).encode('utf-8')).hexdigest()[:12], 16),
+    }
+    if live_metrics:
+        result['current_turn_metrics'] = live_metrics
+    return result
+
+
 def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False,
                     _visited=None, _image_sources=None):
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
     from tatai.web.handlers import worktree
 
     visited = set() if _visited is None else _visited
     if session_id in visited:
         return {'messages': [], 'revision': 0}
     visited.add(session_id)
+    if integrator := worktree_integrator.integrator_row(board, session_id):
+        return _integrator_transcript(board, integrator, visited, include_question_cards, _image_sources)
     result = _read_session_transcript(
         board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
     )
@@ -203,7 +277,11 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
         return result
     with board.lock:
         handoff = record['meta'].get('deploy_handoff') or {}
+        if handoff.get('integrator_session_id'):
+            handoff = {}
         children = worktree._record_children(board, record)
+        if not handoff and not children:
+            return result
         child_tasks = {entry['session_id']: dict(board.sessions.get(entry['session_id']) or {}) for entry in children}
         active_sid = worktree._active_deploy_child(board, children)
         state = worktree._deploy_status(board, handoff, active_sid)
@@ -250,17 +328,7 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     if handoff and not handoff_sid:
         events.append(_deployment_event(handoff, state, {}, handoff.get('post_deploy_commit')))
     rows.extend(_timestamped_messages(events, session_id))
-    messages = []
-    for index, (_, source, message) in enumerate(sorted(rows, key=lambda row: row[0])):
-        images = []
-        for image_index, image in enumerate(message.get('images') or []):
-            match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', image.get('url', ''))
-            if match and match[1] == source:
-                if _image_sources is not None:
-                    _image_sources[index, image_index] = (source, int(match[2]), int(match[3]))
-                image = dict(image, url=f'/api/sessions/{session_id}/images/{index}/{image_index}')
-            images.append(image)
-        messages.append(dict(message, images=images) if images else message)
+    messages = _timeline_messages(rows, session_id, _image_sources)
     revision = int(hashlib.sha1(repr((revisions, events)).encode('utf-8')).hexdigest()[:12], 16)
     result = dict(result, messages=messages, revision=revision)
     parent_running = _session_task(board, session_id, single_model=True).get('status') == 'running'
@@ -273,10 +341,11 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
 
 def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):
     """Look up response metadata without reading native logs or the team ledger."""
+    from tatai.core.worktree_integrator import integrator_row
     from tatai.web.handlers.worktree import deployment_records
 
     # Host and team snapshots do not include deployment timelines.
-    if session_id in deployment_records(board):
+    if integrator_row(board, session_id) or session_id in deployment_records(board):
         return None
     if has_history or ledger_only:
         from tatai.core.team_orchestrator import cached_team_transcript
@@ -335,11 +404,12 @@ def _run_transcript_prewarm(board, jobs, pending):
 
 def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False,
                           _visited=frozenset()):
+    from tatai.core.worktree_integrator import integrator_row
     from tatai.web.handlers.worktree import deployment_records
 
     if session_id in _visited:
         return None
-    if session_id in deployment_records(board):
+    if integrator_row(board, session_id) or session_id in deployment_records(board):
         sources = {}
         read_transcript(board, session_id, include_question_cards=include_question_cards, _image_sources=sources)
         source = sources.get((message_index, image_index))

@@ -72,6 +72,8 @@ def _count_inflight_receipts():
 
 def build_service_activity(board):
     """Count active board turns and queued/in-flight follow-ups without side effects."""
+    from tatai.web.handlers.worktree import worktree_store
+
     sidecar = getattr(board, 'antigravity_sidecar', None)
     sidecar_job_ids = set()
     if sidecar is not None:
@@ -81,6 +83,7 @@ def build_service_activity(board):
     active_cli_turns = 0
     extra_waiting_followups = 0
     counted_runner_ids = set()
+    counted_session_ids = set()
 
     with board.lock:
         pending_cli_map = getattr(board, 'pending_cli_followups', None)
@@ -115,6 +118,7 @@ def build_service_activity(board):
 
             if runner_active or status_active:
                 active_cli_turns += 1
+                counted_session_ids.add(sid)
                 if bridge is not None:
                     counted_runner_ids.add(id(bridge))
             elif status in PENDING_FOLLOWUP_STATUSES and sid not in pending_cli_sids and not in_sidecar_queue:
@@ -128,10 +132,18 @@ def build_service_activity(board):
                     and _is_turn_runner(runner) and not bool(getattr(runner, 'completed', False))):
                 active_cli_turns += 1
                 counted_runner_ids.add(id(runner))
+                counted_session_ids.add(info.get('session_id'))
+
+        # An active batch also holds the checkout while its host is being bound
+        # and while deployment verification or the final commit is being written.
+        active_batches = sum(
+            not row['active_run_session_id'] or row['active_run_session_id'] not in counted_session_ids
+            for row in worktree_store(board).list_repo_integrators(status='deploying')
+        )
 
     inflight_receipts = _count_inflight_receipts()
     pending_followups = len(pending_cli_sids) + len(sidecar_job_ids) + inflight_receipts + extra_waiting_followups
-    active_count = active_cli_turns + pending_followups
+    active_count = active_cli_turns + active_batches + pending_followups
     return {
         'active_cli_turns': active_cli_turns,
         'pending_followups': pending_followups,
@@ -166,7 +178,7 @@ def build_summary(board):
     )
 
     import observed_sessions
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
     from tatai.web.handlers import worktree
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     with board.lock:
@@ -181,7 +193,8 @@ def build_summary(board):
         sidecar = getattr(board, 'antigravity_sidecar', None)
         booted_at = getattr(board, 'booted_at', 0)
 
-        for item in getattr(board, 'sessions', {}).values():
+        items = [*getattr(board, 'sessions', {}).values(), *worktree_integrator.integrator_session_views(board)]
+        for item in items:
             if not isinstance(item, dict):
                 continue
             sid = item.get('session_id')

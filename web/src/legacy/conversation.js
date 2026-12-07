@@ -108,7 +108,7 @@ function conversationIsRunning(task,status){
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
@@ -231,6 +231,7 @@ function hasTeamFinalReplyAfter(groups,end){
 
 function groupConversationFolds(groups,nodes,liveGroup,keep){
   const result=[];
+  const batchSegments=new Map();
   let start=0;
   while(start<groups.length){
     let end=start,team=false;
@@ -243,7 +244,12 @@ function groupConversationFolds(groups,nodes,liveGroup,keep){
     if(groups[start].deployProcess){
       const deployGroup=groups[start].deployProcess;
       while(groups[end]?.deployProcess===deployGroup)end++;
-      result.push(renderWorktreeDeployProcess(groups[start],nodes.slice(start,end),keep));
+      let segment=groups[start].start;
+      if(groups[start].batchSeq){
+        segment=batchSegments.get(deployGroup)||0;
+        batchSegments.set(deployGroup,segment+1)
+      }
+      result.push(renderWorktreeDeployProcess(groups[start],nodes.slice(start,end),keep,segment));
     }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
@@ -254,8 +260,37 @@ function groupConversationFolds(groups,nodes,liveGroup,keep){
   return result
 }
 
-function renderWorktreeDeployProcess(group,nodes,keep){
-  const foldKey=selected+':'+group.deployProcess+':'+group.start;
+let pendingWorktreeBatch=null;
+
+function openWorktreeBatch(sessionId,batchId,batchSeq){
+  pendingWorktreeBatch=batchId||batchSeq?{sessionId,batchId,batchSeq,epoch:worktreeEpoch()}:null;
+  navigateToTask(sessionId)
+}
+
+function scrollToPendingWorktreeBatch(){
+  const target=pendingWorktreeBatch;
+  if(!target)return;
+  if(selected!==target.sessionId||target.epoch!==worktreeEpoch()){
+    pendingWorktreeBatch=null;
+    return
+  }
+  const card=[...messages.children].findLast(node=>target.batchId
+    ?node.dataset.batchId===target.batchId:node.dataset.batchSeq===String(target.batchSeq));
+  if(!card)return;
+  pendingWorktreeBatch=null;
+  const scroll=()=>{
+    if(selected===target.sessionId&&target.epoch===worktreeEpoch()&&card.parentNode===messages){
+      card.tabIndex=-1;
+      card.focus?.({preventScroll:true});
+      card.scrollIntoView({block:'nearest'})
+    }
+  };
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(scroll);
+  else scroll()
+}
+
+function renderWorktreeDeployProcess(group,nodes,keep,segment){
+  const foldKey=selected+':'+group.deployProcess+':'+segment;
   keep.add(foldKey);
   let cached=messageNodes.get(foldKey);
   if(!cached){
@@ -267,7 +302,7 @@ function renderWorktreeDeployProcess(group,nodes,keep){
     node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
     const summary=document.createElement('summary');
     summary.className='process-summary';
-    summary.textContent='主干部署过程';
+    summary.textContent=group.batchSeq?worktreeBatchName(group.batchSeq)+'部署过程':'主干部署过程';
     const body=document.createElement('div');
     body.className='worktree-deploy-process-body process-list';
     node.append(summary,body);
@@ -296,8 +331,10 @@ function renderConversation(){
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
     const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
     const deployChild=rawItem.worktree_deploy_child===true;
+    const batchProcess=deployChild&&currentTask?.is_repo_integrator===true&&
+      (rawItem.batch_id||rawItem.batch_seq);
     const deployProcess=deployChild&&!isWorktreeDeployFinal(rawItem)&&
-      (rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
+      (batchProcess?'batch:'+batchProcess:rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -312,7 +349,7 @@ function renderConversation(){
       const processEntryOnly=!!deployProcess&&!isTeamCard&&!boundary&&!questionPrompt&&
         item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
         !item.team_meta?.changed_files?.length&&!item.next_step?.active;
-      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,items:[item]});
+      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,batchSeq:batchProcess&&item.batch_seq,items:[item]});
       continue
     }
     const orchestration=isTeamOrchestrationItem(item,questionPrompt);
@@ -517,6 +554,7 @@ function renderConversation(){
   syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   conversationScroller.afterRender();
+  scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }

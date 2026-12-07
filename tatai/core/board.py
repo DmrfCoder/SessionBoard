@@ -339,13 +339,35 @@ class Board(ThreadingHTTPServer):
         storage.record_followup_request(fr_dir, session_id, request_id, now, extra_sources=fr_extra)
 
     def save_created_threads(self):
-        created = {
-            sid: task for sid, task in self.sessions.items()
-            if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
-        }
-        ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
-        storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
+        with self.lock:
+            created = {
+                sid: task for sid, task in self.sessions.items()
+                if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
+            }
+            ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+            storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
         persist_observed(self)
+
+    def reconcile_created_team_thread(self, session_id, settlement, *, stale_only=False):
+        """Settle the existing created-thread row without rebuilding other session records."""
+        ct_dir, _ = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+        if not storage.db_exists(ct_dir):
+            return False
+        with self.lock, storage.open_db(ct_dir) as conn, storage.write_transaction(conn):
+            row = conn.execute(
+                'SELECT payload_json FROM created_threads WHERE session_id=?', (session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            payload = json.loads(row['payload_json'])
+            if stale_only and payload.get('status') != 'running' and not payload.get('status_pending'):
+                return False
+            payload.update(settlement)
+            conn.execute(
+                'UPDATE created_threads SET updated_at=?, payload_json=? WHERE session_id=?',
+                (payload['updated_at'], json.dumps(payload, ensure_ascii=False, allow_nan=False), session_id),
+            )
+        return True
 
     def mark_read(self, session_id):
         with self.lock:
