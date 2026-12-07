@@ -158,7 +158,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
             cwd, core_only, base_ref=turn_start_head,
         )
         self.assertIn('git diff --stat', diff_ctx)
-        self.assertIn('git diff --unified=3', diff_ctx)
+        self.assertIn('git diff --function-context', diff_ctx)
         self.assertIn('+extra = 2', diff_ctx)
         self.assertIn('+def hello():', diff_ctx)
 

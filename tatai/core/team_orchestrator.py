@@ -34,7 +34,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, review_guard, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -166,6 +166,9 @@ INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
 COORDINATOR_COLD_CACHE_TTL_SECS = 1800.0  # 30m KV cache expiry threshold
+REVIEW_WARM_CACHE_TTL_SECS = 600.0
+REVIEW_WARM_HEAVY_CONTEXT_TOKENS = 100_000
+REVIEW_WARM_HEAVY_TTL_SECS = 420.0
 COORDINATOR_HARD_ROTATE_TOKENS = 300_000
 COORDINATOR_MAX_COMPACTIONS = 2
 PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
@@ -1465,117 +1468,87 @@ def _normalize_review_rel_paths(paths, cwd=None) -> list[str]:
     return out
 
 
-def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=None) -> str:
-    """Build a bounded git diff and untracked excerpt packet for review steps."""
-    if not cwd or not changed_files:
-        return ''
-    clean_paths = _clean_unique_paths(changed_files)
-    if not clean_paths:
-        return ''
-    cap = max(0, int(max_chars)) if isinstance(max_chars, int) else 24000
-    if cap == 0:
-        return ''
+_REVIEW_EVIDENCE_LINE_RE = re.compile(
+    r'(?:test|pass|通过|\bOK\b|pytest|unittest|check|守卫|回归|build|verify|0\s*failed)',
+    re.IGNORECASE,
+)
 
-    def _bound(text, *, has_stat_header=False):
-        if len(text) <= cap:
-            return text
-        if has_stat_header:
-            marker = (
-                '\n...（diff 内容已截断，仅保留前段；上方 git diff --stat 变更统计完整，'
-                '请仅定向读取具体被截断的 hunk，切勿整文件通读未变更内容）'
-            )
+
+def _build_review_diff_context(
+    cwd,
+    changed_files,
+    *,
+    max_chars=24000,
+    base_ref=None,
+    objective_evidence=None,
+) -> str:
+    """Build a bounded tiered git diff packet (preferring function context) for review steps."""
+    packet_text, _ = review_guard.build_function_context_diff_packet(
+        cwd,
+        changed_files,
+        max_chars=max_chars,
+        base_ref=base_ref,
+        objective_evidence=objective_evidence,
+    )
+    return packet_text
+
+
+def _collect_review_objective_evidence(root_sid, since_seq, *, max_chars=900) -> str:
+    """Extract up to 2 concise verification-evidence lines per step from up to 3 recent non-review replies."""
+    cap = max(0, int(max_chars)) if isinstance(max_chars, int) and not isinstance(max_chars, bool) else 900
+    if not root_sid or cap == 0:
+        return ''
+    entries = teams.list_ledger_entries(root_sid, after_seq=since_seq) or []
+    step_blocks = []
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get('entry_kind') != 'role_reply':
+            continue
+        meta = entry.get('meta') or {}
+        if (
+            meta.get('review_gate')
+            or meta.get('action_mode') == 'review'
+            or meta.get('step_status') == 'failed'
+            or _receipts_have_failure_signal([entry])
+        ):
+            continue
+        _, clean_text = teams.extract_and_strip_step_status(str(entry.get('text') or ''))
+        clean_text = clean_text.strip()
+        if not clean_text:
+            continue
+        role_id = str(entry.get('role_id') or meta.get('mention') or 'worker').strip()
+        action_mode = str(meta.get('action_mode') or meta.get('permission_mode') or 'step').strip()
+        matched_lines = []
+        for raw_line in clean_text.splitlines():
+            line = re.sub(r'^[\s\-*•]+', '', raw_line).strip()
+            if not line or line.startswith('<tower-') or line.startswith('</tower-'):
+                continue
+            if _REVIEW_EVIDENCE_LINE_RE.search(line):
+                compact = ' '.join(line.split())
+                if len(compact) > 220:
+                    compact = compact[:217].rstrip() + '...'
+                matched_lines.append(f'- [@{role_id} {action_mode}] {compact}')
+                if len(matched_lines) >= 2:
+                    break
+        if matched_lines:
+            step_blocks.append(matched_lines)
+            if len(step_blocks) >= 3:
+                break
+    if not step_blocks:
+        return ''
+    formatted_lines = [ln for block in reversed(step_blocks) for ln in block]
+    out_lines = []
+    used = 0
+    for ln in formatted_lines:
+        sep = 1 if out_lines else 0
+        if used + sep + len(ln) <= cap:
+            out_lines.append(ln)
+            used += sep + len(ln)
+        elif not out_lines:
+            out_lines.append(ln[:cap])
+            break
         else:
-            marker = '\n...（diff 内容已截断，仅保留前段）'
-        if cap <= len(marker):
-            short_marker = '\n...（diff 内容已截断，仅保留前段）'
-            if cap <= len(short_marker):
-                return text[:cap]
-            return text[:cap - len(short_marker)].rstrip() + short_marker
-        return text[:cap - len(marker)].rstrip() + marker
-
-    def _fallback_summary():
-        lines = ['本单变更文件列表（未获取 git diff，按归因路径汇总）：']
-        lines.extend(f'- {p}' for p in clean_paths[:40])
-        if len(clean_paths) > 40:
-            lines.append(f'...（其余 {len(clean_paths) - 40} 个文件已省略）')
-        return _bound('\n'.join(lines))
-
-    if not os.path.isdir(cwd):
-        return _fallback_summary()
-    rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
-    sections = []
-    has_stat_header = False
-    if rel_paths:
-        current_head = _git_head_sha(cwd) if base_ref else ''
-        diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
-        env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
-        try:
-            stat_proc = subprocess.run(
-                ['git', '-C', cwd, 'diff', '--stat', *diff_base, '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False, env=env,
-            )
-            diff_proc = subprocess.run(
-                ['git', '-C', cwd, 'diff', '--unified=3', *diff_base, '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False, env=env,
-            )
-            if stat_proc.returncode != 0 or diff_proc.returncode != 0:
-                return _fallback_summary()
-        except (OSError, subprocess.SubprocessError):
-            return _fallback_summary()
-        stat_out = (stat_proc.stdout or '').strip()
-        diff_out = (diff_proc.stdout or '').strip()
-        if stat_out:
-            sections.append('变更统计（git diff --stat）：\n' + stat_out)
-        if diff_out:
-            sections.append('代码差异（git diff --unified=3）：\n' + diff_out)
-        has_stat_header = bool(stat_out and diff_out)
-
-        untracked_paths = []
-        try:
-            st_proc = subprocess.run(
-                ['git', '-C', cwd, 'status', '--porcelain', '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False, env=env,
-            )
-            if st_proc.returncode == 0:
-                for raw_line in (st_proc.stdout or '').splitlines():
-                    if raw_line.startswith('?? '):
-                        upath = raw_line[3:].strip().strip('"')
-                        if upath:
-                            untracked_paths.append(upath)
-        except (OSError, subprocess.SubprocessError):
-            untracked_paths = []
-
-        untracked_blocks = []
-        for upath in untracked_paths:
-            full = os.path.join(cwd, upath)
-            if not os.path.isfile(full):
-                continue
-            try:
-                with open(full, 'rb') as fh:
-                    raw_bytes = fh.read(6000)
-            except OSError:
-                continue
-            if b'\x00' in raw_bytes:
-                untracked_blocks.append(f'--- /dev/null\n+++ b/{upath}\n（二进制新建文件，已省略内容）')
-                continue
-            lines = raw_bytes.decode('utf-8', errors='replace').splitlines()
-            truncated_note = ''
-            if len(lines) > 120:
-                lines = lines[:120]
-                truncated_note = '\n...（新建文件仅展示前 120 行）'
-            elif len(raw_bytes) >= 6000:
-                truncated_note = '\n...（新建文件仅展示前段内容）'
-            numbered = '\n'.join(f'+{ln}' for ln in lines)
-            untracked_blocks.append(f'--- /dev/null\n+++ b/{upath}\n{numbered}{truncated_note}')
-        if untracked_blocks:
-            sections.append('新建未跟踪文件预览：\n' + '\n\n'.join(untracked_blocks))
-
-    if external_paths:
-        sections.append('外部路径变更：\n' + '\n'.join(f'- {p}' for p in external_paths[:20]))
-
-    if not sections:
-        return _fallback_summary()
-    return _bound('\n\n'.join(sections), has_stat_header=has_stat_header)
+            break
+    return '\n'.join(out_lines)
 
 
 def _review_slice_key(slice_label, scope_paths) -> str:
@@ -3033,12 +3006,18 @@ def _launch_or_resume_antigravity_worker(
     archive_mode=None,
     is_coordinator=False,
     team_mode='dynamic',
+    scope_paths=None,
 ):
     from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
 
     bind_role_id = binding_role_id or role['id']
     team_permission_mode = role.get('permission_mode') or 'write'
     team_action_mode = role.get('action_mode') or ''
+    norm_review_scope = (
+        teams.normalize_delegate_scope(scope_paths)
+        if team_action_mode == 'review' and scope_paths
+        else []
+    )
     read_only = team_permission_mode == 'read_only'
     workflow_read_only = bool(role.get('workflow_read_only'))
     model = role.get('model') or None
@@ -3122,6 +3101,7 @@ def _launch_or_resume_antigravity_worker(
                     'team_archive_mode': archive_mode,
                     'team_permission_mode': team_permission_mode,
                     'team_action_mode': team_action_mode,
+                    **({'team_review_scope': norm_review_scope} if norm_review_scope else {}),
                     'team_mode': team_mode,
                     **({'team_read_only': True} if read_only else {}),
                     'team_role_spec': dict(team_role_spec, harness='app'),
@@ -3312,6 +3292,7 @@ def _launch_or_resume_antigravity_worker(
                 'team_role_id': bind_role_id,
                 'team_permission_mode': team_permission_mode,
                 'team_action_mode': team_action_mode,
+                **({'team_review_scope': norm_review_scope} if norm_review_scope else {}),
                 'runner': runner,
             }
         runner.start()
@@ -3356,6 +3337,10 @@ def _launch_or_resume_antigravity_worker(
                     delegation_notified=True,
                     delegation_notified_sid=worker_sid,
                 )
+                if norm_review_scope:
+                    launch_info['team_review_scope'] = norm_review_scope
+                else:
+                    launch_info.pop('team_review_scope', None)
                 launch_info.pop('delegation_response', None)
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
     if app_followup:
@@ -5149,6 +5134,7 @@ def _execute_role_attempt(
                     harness_override=harness_override, override_app_model=override_app_model,
                     binding_role_id=binding_role_id, archive_mode=archive_mode,
                     is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
+                    **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
                 )
             elif host == 'trae' and coordinated_workflow and is_coordinator:
                 worker_sid, baseline_count, actual_harness = _resume_trae_coordinator(
@@ -5412,6 +5398,7 @@ def _execute_role_attempt(
         is_intermediate_reply = not is_pipeline_final
     else:
         is_intermediate_reply = bool(delegated_to) or (not is_coordinator and not direct_user_target)
+    is_review_reply = bool(role.get('action_mode') == 'review' or role.get('review_gate'))
     reply_meta = {
         'role_name': role['name'],
         'mention': role['mention'],
@@ -5429,7 +5416,11 @@ def _execute_role_attempt(
         **({'verify_source': effective_verify_source} if effective_verify and effective_verify_source else {}),
         **({'session_rotated': True, 'rotation_reason': rotation_reason} if session_rotated else {}),
         **({'review_warm_reuse': True} if review_warm_reuse else {}),
-        **({'review_round': review_round} if (role.get('action_mode') == 'review' or role.get('review_gate')) else {}),
+        **({'review_round': review_round} if is_review_reply else {}),
+        **({'review_tier': role['review_tier']} if is_review_reply and role.get('review_tier') else {}),
+        **({'review_diff_mode': role['review_diff_mode']} if is_review_reply and role.get('review_diff_mode') else {}),
+        **({'review_diff_truncated': bool(role.get('review_diff_truncated'))} if is_review_reply and role.get('review_diff_mode') else {}),
+        **({'review_warm_skipped_reason': role['review_warm_skipped_reason']} if is_review_reply and role.get('review_warm_skipped_reason') else {}),
         **({'slot_id': clean_slot_id} if clean_slot_id else {}),
         **({'instance_index': valid_instance_index} if valid_instance_index else {}),
         **({'slice_label': clean_slice_label} if clean_slice_label else {}),
@@ -7311,6 +7302,7 @@ def _prepare_review_step_context(
     step_role,
     codex_options,
     *,
+    brief='',
     effort_override=None,
     force_fresh=False,
     slice_label=None,
@@ -7320,7 +7312,7 @@ def _prepare_review_step_context(
     used_warm_bindings=None,
     turn_start_head=None,
 ):
-    """Prepare cold vs. same-turn warm re-review context and micro-rework effort downgrade."""
+    """Prepare cold vs. warm re-review context, cache freshness guard, tiered diff packet, and effort routing."""
     if not (step_role.get('action_mode') == 'review' or step_role.get('review_gate')):
         return {
             'step_role': step_role,
@@ -7332,6 +7324,10 @@ def _prepare_review_step_context(
             'reviewed_files': [],
             'review_round': 1,
             'prior_review_findings': '',
+            'review_tier': None,
+            'review_diff_mode': None,
+            'review_diff_truncated': False,
+            'review_warm_skipped_reason': None,
         }
     rkey = _review_slice_key(slice_label, scope_paths)
     matched_rkey = rkey
@@ -7381,7 +7377,10 @@ def _prepare_review_step_context(
                 )
                 if overlap_count <= 0:
                     continue
-                score = (overlap_count, int(entry.get('last_review_seq') or 0))
+                exact_match = 1 if candidate_set == entry_files else 0
+                union_size = len(candidate_set | entry_files)
+                jaccard = (overlap_count / union_size) if union_size else 0.0
+                score = (exact_match, round(jaccard, 6), overlap_count, int(entry.get('last_review_seq') or 0))
                 if best_score is None or score > best_score:
                     best_score = score
                     best_entry = entry
@@ -7398,76 +7397,146 @@ def _prepare_review_step_context(
         prior_review_findings = ''
 
     warm_eligible = bool(prev_rev is not None and not force_fresh and prev_rev.get('verdict') == 'REVISE')
+    warm_skipped_reason = None
     candidate_binding = None
     if warm_eligible:
         candidate_binding = prev_rev.get('binding_role_id') or default_binding
-        if used_warm_bindings is not None:
-            if candidate_binding in used_warm_bindings:
+        if used_warm_bindings is not None and candidate_binding in used_warm_bindings:
+            warm_eligible = False
+            candidate_binding = None
+        else:
+            info = teams.get_team_session(root_sid) or {}
+            worker_rec = (info.get('workers') or {}).get(candidate_binding) or {}
+            wsession = {}
+            wsid = worker_rec.get('worker_session_id')
+            if wsid:
+                with board.lock:
+                    wsession = dict(board.sessions.get(wsid) or {})
+            last_active_ts = max(
+                _timestamp_epoch(wsession.get('last_activity_at')),
+                _timestamp_epoch(wsession.get('updated_at')),
+                _timestamp_epoch(worker_rec.get('updated_at')),
+                _timestamp_epoch(prev_rev.get('recorded_at')),
+            )
+            ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
+            cache_fresh, fresh_reason = review_guard.is_warm_review_cache_fresh(
+                last_active_ts,
+                context_tokens=ctx_tokens,
+                ttl_secs=REVIEW_WARM_CACHE_TTL_SECS,
+                heavy_context_tokens=REVIEW_WARM_HEAVY_CONTEXT_TOKENS,
+                heavy_ttl_secs=REVIEW_WARM_HEAVY_TTL_SECS,
+            )
+            if not cache_fresh:
                 warm_eligible = False
+                warm_skipped_reason = fresh_reason
                 candidate_binding = None
-            else:
+            elif used_warm_bindings is not None:
                 used_warm_bindings.add(candidate_binding)
 
-    if warm_eligible:
-        warm_role = dict(
-            step_role,
-            session_policy='reuse_within_turn',
-            worker_binding_role_id=candidate_binding,
-        )
-        warm_base_ref = prev_rev.get('head_sha') or turn_start_head
-        inc_files = _turn_changed_files_since(
+    is_incremental_rereview = bool(warm_eligible or warm_skipped_reason == 'cache_expired')
+    if is_incremental_rereview:
+        diff_base_ref = prev_rev.get('head_sha') or turn_start_head
+        target_files = _turn_changed_files_since(
             root_sid,
             prev_rev.get('last_review_seq') or 0,
             scope_paths=scope_paths,
             cwd=gate_cwd,
-            base_ref=warm_base_ref,
+            base_ref=diff_base_ref,
+            fallback=not bool(scope_paths),
         )
-        diff_context = _build_review_diff_context(gate_cwd, inc_files, base_ref=warm_base_ref)
-        warm_codex = codex_options
-        if not effort_override:
-            inc_file_count, inc_lines = _measure_paths_change_scope(
-                gate_cwd, inc_files, base_ref=warm_base_ref,
-            )
-            if 0 < inc_file_count <= 3 and inc_lines <= 80:
-                prev_model = warm_role.get('model')
-                warm_role = apply_step_effort_override(warm_role, 'medium')
-                if warm_role.get('host') == 'antigravity' and warm_role.get('model') != prev_model:
-                    warm_role['level_model_override'] = True
-                if warm_role.get('host') == 'codex' and (not callable(worker_executor) or warm_codex is not None):
-                    warm_codex = _normalize_codex_model_effort(
-                        board, warm_role.get('model'), warm_role.get('effort'),
-                    )
-                    warm_role.update(model=warm_codex[0] or '', effort=warm_codex[1] or '')
-        return {
-            'step_role': warm_role,
-            'codex_options': warm_codex,
-            'rkey': matched_rkey,
-            'diff_context': diff_context,
-            'warm_reuse': True,
-            'warm_binding_id': candidate_binding,
-            'reviewed_files': _normalize_review_rel_paths(
-                [*(scope_paths or ()), *(inc_files or ())], cwd=gate_cwd,
-            ),
-            'review_round': review_round,
-            'prior_review_findings': prior_review_findings,
-        }
+        evidence_since_seq = prev_rev.get('last_review_seq') or turn_start_seq
+        effective_rkey = matched_rkey
+    else:
+        diff_base_ref = turn_start_head
+        target_files = _turn_changed_files_since(
+            root_sid,
+            turn_start_seq,
+            scope_paths=scope_paths,
+            cwd=gate_cwd,
+            base_ref=diff_base_ref,
+            fallback=not bool(scope_paths),
+        )
+        evidence_since_seq = turn_start_seq
+        effective_rkey = rkey
 
-    rev_files = _turn_changed_files_since(
-        root_sid, turn_start_seq, scope_paths=scope_paths, cwd=gate_cwd, base_ref=turn_start_head,
+    if scope_paths and not target_files:
+        target_files = _normalize_review_rel_paths(scope_paths, cwd=gate_cwd)
+
+    objective_evidence = _collect_review_objective_evidence(root_sid, evidence_since_seq)
+    diff_context, diff_meta = review_guard.build_function_context_diff_packet(
+        gate_cwd,
+        target_files,
+        base_ref=diff_base_ref,
+        objective_evidence=objective_evidence or None,
     )
-    diff_context = _build_review_diff_context(gate_cwd, rev_files, base_ref=turn_start_head)
+    if target_files:
+        eff_file_count, eff_lines = _measure_paths_change_scope(
+            gate_cwd, target_files, base_ref=diff_base_ref,
+        )
+    else:
+        eff_file_count, eff_lines = (0, 0)
+
+    tier_info = review_guard.classify_review_tier(
+        target_files,
+        diff_text=diff_context,
+        brief=brief,
+        file_count=eff_file_count,
+        changed_lines=eff_lines,
+        review_round=review_round,
+        explicit_effort=effort_override,
+        is_low_risk_path_fn=_is_low_risk_asset_path,
+    )
+    review_tier = tier_info['tier']
+    recommended_effort = tier_info['recommended_effort']
+
+    if warm_eligible:
+        effective_role = dict(
+            step_role,
+            session_policy='reuse_within_turn',
+            worker_binding_role_id=candidate_binding,
+        )
+    else:
+        effective_role = dict(step_role)
+    effective_codex = codex_options
+
+    if recommended_effort == 'medium' and not effort_override:
+        preserve_agy_warm_cache = False
+        if warm_eligible and effective_role.get('host') == 'antigravity' and not callable(worker_executor):
+            _, _, agy_detail = check_native_harness_ready(board, 'antigravity')
+            if agy_detail.get('direct') and not agy_detail.get('sidecar'):
+                preserve_agy_warm_cache = True
+        if not preserve_agy_warm_cache:
+            prev_model = effective_role.get('model')
+            effective_role = apply_step_effort_override(effective_role, 'medium')
+            if effective_role.get('host') == 'antigravity' and effective_role.get('model') != prev_model:
+                effective_role['level_model_override'] = True
+            if effective_role.get('host') == 'codex' and (not callable(worker_executor) or effective_codex is not None):
+                effective_codex = _normalize_codex_model_effort(
+                    board, effective_role.get('model'), effective_role.get('effort'),
+                )
+                effective_role.update(model=effective_codex[0] or '', effort=effective_codex[1] or '')
+
+    effective_role['review_tier'] = review_tier
+    effective_role['review_diff_mode'] = diff_meta.get('mode')
+    effective_role['review_diff_truncated'] = bool(diff_meta.get('truncated'))
+    effective_role['review_warm_skipped_reason'] = warm_skipped_reason or None
+
     return {
-        'step_role': step_role,
-        'codex_options': codex_options,
-        'rkey': rkey,
+        'step_role': effective_role,
+        'codex_options': effective_codex,
+        'rkey': effective_rkey,
         'diff_context': diff_context,
-        'warm_reuse': False,
-        'warm_binding_id': None,
+        'warm_reuse': bool(warm_eligible),
+        'warm_binding_id': candidate_binding if warm_eligible else None,
         'reviewed_files': _normalize_review_rel_paths(
-            [*(scope_paths or ()), *(rev_files or ())], cwd=gate_cwd,
+            [*(scope_paths or ()), *(target_files or ())], cwd=gate_cwd,
         ),
         'review_round': review_round,
         'prior_review_findings': prior_review_findings,
+        'review_tier': review_tier,
+        'review_diff_mode': diff_meta.get('mode'),
+        'review_diff_truncated': bool(diff_meta.get('truncated')),
+        'review_warm_skipped_reason': warm_skipped_reason or None,
     }
 
 
@@ -7501,7 +7570,10 @@ def _record_review_history_entry(
     )
     merged_files = _normalize_review_rel_paths([*(scope_paths or ()), *(reviewed_files or ())], cwd=cwd)
     last_findings = str(sub_res.get('clean_reply') or '').strip()[:700] if verdict == 'REVISE' else ''
-    if warm_reuse and rkey in review_history:
+    if rkey in review_history and (
+        warm_reuse
+        or str(review_history[rkey].get('verdict') or '').strip().upper() == 'REVISE'
+    ):
         existing_files = _normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd)
         combined_files = list(dict.fromkeys([*existing_files, *merged_files]))
         review_history[rkey]['last_review_seq'] = max(
@@ -8261,6 +8333,7 @@ def _run_dynamic_flow(
                 single_scope = list(parallel_meta.get('scope') or ())
                 rev_ctx = _prepare_review_step_context(
                     board, root_sid, gate_cwd, turn_start_seq, step_role, codex_options,
+                    brief=brief,
                     effort_override=effort_override,
                     force_fresh=force_fresh,
                     slice_label=single_slice,
@@ -8412,6 +8485,7 @@ def _run_dynamic_flow(
                 b_pmeta = item[6]
                 rev_ctx = _prepare_review_step_context(
                     board, root_sid, gate_cwd, turn_start_seq, s_role, c_opts,
+                    brief=item[1],
                     effort_override=item[3],
                     force_fresh=item[4],
                     slice_label=b_pmeta.get('slice'),

@@ -116,6 +116,10 @@ class TestEvalTeamHealth(unittest.TestCase):
             self.assertEqual(report['current']['layer2_efficiency']['auto_review_sharded_count'], 0)
             self.assertEqual(report['current']['layer2_efficiency']['missing_review_guard_count'], 0)
             self.assertIsNone(report['current']['layer2_efficiency']['receipt_model_metadata_rate'])
+            self.assertIsNone(report['current']['layer2_efficiency']['review_function_context_rate'])
+            self.assertIsNone(report['current']['layer2_efficiency']['review_light_tier_share'])
+            self.assertEqual(report['current']['layer2_efficiency']['review_warm_cache_expired_count'], 0)
+            self.assertIsNone(report['current']['layer2_efficiency']['review_rereview_warm_or_light_rate'])
             self.assertEqual(report['verdict']['code'], 'insufficient_sample')
             self.assertIn('样本不足', report['verdict']['label'])
             self.assertIsNone(report['baseline'])
@@ -125,6 +129,10 @@ class TestEvalTeamHealth(unittest.TestCase):
             self.assertIn('自动分片审查 (`auto_sharded_review`) 0 次', md)
             self.assertIn('缺独立审查拦截 (`missing_independent_review_guard`) 0 次', md)
             self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) -', md)
+            self.assertIn('| Review 函数上下文占比 (function_context) | - | - | - | 参考观测 | ⚪ |', md)
+            self.assertIn('| 轻量 Review 分层占比 (light tier) | - | - | - | 参考观测 | ⚪ |', md)
+            self.assertIn('| Review 热复用缓存过期次数 (cache_expired) | 0 | - | - | 参考观测 | ⚪ |', md)
+            self.assertIn('| 二轮+重审热复用/轻量占比 (round>=2) | - | - | - | 参考观测 | ⚪ |', md)
         finally:
             os.chmod(self.db_path, 0o644)
 
@@ -996,6 +1004,195 @@ class TestEvalTeamHealth(unittest.TestCase):
         self.assertIsNone(coord_only['current']['layer2_efficiency']['receipt_model_metadata_rate'])
         coord_md = eval_team_health.render_markdown(coord_only)
         self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) -', coord_md)
+
+    def test_review_optimization_telemetry_metrics_and_edges(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-05 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_rev', 'tiered-dev', cur_ts)
+
+        # Baseline window: 1 round-1 review only -> review_rereview_warm_or_light_rate must be None
+        b.add_entry('s_rev', 'user', text='基线仅一轮审查', created_at=base_ts)
+        b.add_entry(
+            's_rev', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review', 'verdict': 'PASS', 'review_round': 1,
+                'review_diff_mode': 'full_diff', 'review_tier': 'light',
+                'turn_metrics': _tm(duration_ms=20_000),
+            },
+            created_at=base_ts + 30,
+        )
+
+        # Current window: paired handoff/code/system distractors must NOT be counted or double-counted
+        b.add_entry('s_rev', 'user', text='审查优化遥测测试', created_at=cur_ts)
+        b.add_entry(
+            's_rev', 'handoff', role_id='3-1',
+            meta={
+                'to_mention': '2-2',
+                'review_diff_mode': 'function_context',
+                'review_tier': 'light',
+                'review_warm_skipped_reason': 'cache_expired',
+                'review_warm_reuse': True,
+                'review_round': 2,
+            },
+            created_at=cur_ts + 5,
+        )
+        b.add_entry(
+            's_rev', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'code',
+                'review_diff_mode': 'function_context',
+                'review_tier': 'light',
+                'review_warm_skipped_reason': 'cache_expired',
+                'review_warm_reuse': True,
+                'review_round': 2,
+                'changed_files': ['r.py'],
+                'turn_metrics': _tm(duration_ms=30_000),
+            },
+            created_at=cur_ts + 20,
+        )
+        b.add_entry(
+            's_rev', 'system', role_id='3-1', text='ignored system entry',
+            meta={
+                'review_diff_mode': 'function_context',
+                'review_tier': 'light',
+                'review_warm_skipped_reason': 'cache_expired',
+                'review_round': 2,
+            },
+            created_at=cur_ts + 25,
+        )
+
+        # Review #1 (round 1): function_context, full tier (NOT round>=2)
+        b.add_entry(
+            's_rev', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review', 'verdict': 'REVISE', 'review_round': 1,
+                'review_diff_mode': 'function_context', 'review_tier': 'full',
+                'review_warm_reuse': False,
+                'turn_metrics': _tm(duration_ms=25_000),
+            },
+            created_at=cur_ts + 50,
+        )
+        # Paired handoff for Review #2 must NOT double-count
+        b.add_entry(
+            's_rev', 'handoff', role_id='3-1',
+            meta={
+                'to_mention': '2-2', 'review_round': 2,
+                'review_diff_mode': 'function_context', 'review_warm_reuse': True,
+            },
+            created_at=cur_ts + 60,
+        )
+        # Review #2 (round 2): function_context, full tier, warm_reuse=True -> counts in round>=2 numerator
+        b.add_entry(
+            's_rev', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review', 'verdict': 'REVISE', 'review_round': 2,
+                'review_diff_mode': 'function_context', 'review_tier': 'full',
+                'review_warm_reuse': True,
+                'turn_metrics': _tm(duration_ms=15_000),
+            },
+            created_at=cur_ts + 80,
+        )
+        # Review #3 (round 2): full_diff, full tier, warm_reuse=False, cache_expired -> counts in expired & round>=2 numerator
+        b.add_entry(
+            's_rev', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review', 'verdict': 'REVISE', 'review_round': 2,
+                'review_diff_mode': 'full_diff', 'review_tier': 'full',
+                'review_warm_reuse': False, 'review_warm_skipped_reason': 'cache_expired',
+                'turn_metrics': _tm(duration_ms=20_000),
+            },
+            created_at=cur_ts + 100,
+        )
+        # Review #4 (round 3): function_context, light tier, warm_reuse=False -> counts in light_tier & round>=2 numerator
+        b.add_entry(
+            's_rev', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'review', 'verdict': 'REVISE', 'review_round': 3,
+                'review_diff_mode': 'function_context', 'review_tier': 'light',
+                'review_warm_reuse': False,
+                'turn_metrics': _tm(duration_ms=10_000),
+            },
+            created_at=cur_ts + 120,
+        )
+        # Review #5 (round 2, verdict-only PASS): full_diff, full tier, cold -> counts in round>=2 denominator only
+        b.add_entry(
+            's_rev', 'role_reply', role_id='2-2',
+            meta={
+                'verdict': 'PASS', 'review_round': '2',
+                'review_diff_mode': 'full_diff', 'review_tier': 'full',
+                'review_warm_reuse': False,
+                'turn_metrics': _tm(duration_ms=15_000),
+            },
+            created_at=cur_ts + 140,
+        )
+        conn.commit()
+        conn.close()
+
+        out_json = io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            rc = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:50:00',
+                '--current-end', '2026-12-06 11:00:00',
+                '--baseline-start', '2026-12-05 09:50:00',
+                '--baseline-end', '2026-12-05 11:00:00',
+                '--format', 'json',
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_json.getvalue())
+        cur_l2 = parsed['current']['layer2_efficiency']
+        base_l2 = parsed['baseline']['layer2_efficiency']
+        comp = parsed['comparison']
+        grades = parsed['grades']
+
+        # Baseline: 1 review (full_diff, light, round=1)
+        self.assertAlmostEqual(base_l2['review_function_context_rate'], 0.0, places=6)
+        self.assertAlmostEqual(base_l2['review_light_tier_share'], 1.0, places=6)
+        self.assertEqual(base_l2['review_warm_cache_expired_count'], 0)
+        self.assertIsNone(base_l2['review_rereview_warm_or_light_rate'])
+
+        # Current: 5 reviews (#1..#5), 4 with round>=2 (#2..#5)
+        self.assertEqual(parsed['current']['counts']['reviews'], 5)
+        self.assertAlmostEqual(cur_l2['review_function_context_rate'], 3.0 / 5.0, places=6)
+        self.assertAlmostEqual(cur_l2['review_light_tier_share'], 1.0 / 5.0, places=6)
+        self.assertEqual(cur_l2['review_warm_cache_expired_count'], 1)
+        self.assertAlmostEqual(cur_l2['review_rereview_warm_or_light_rate'], 3.0 / 4.0, places=6)
+
+        for key, fmt in (
+            ('review_function_context_rate', 'pct'),
+            ('review_light_tier_share', 'pct'),
+            ('review_warm_cache_expired_count', 'int'),
+            ('review_rereview_warm_or_light_rate', 'pct'),
+        ):
+            self.assertEqual(grades[key], '⚪')
+            self.assertEqual(comp[key]['section'], 'layer2_efficiency')
+            self.assertEqual(comp[key]['format'], fmt)
+            self.assertEqual(comp[key]['target'], '参考观测')
+            self.assertEqual(comp[key]['grade'], '⚪')
+
+        out_md = io.StringIO()
+        with contextlib.redirect_stdout(out_md):
+            rc_md = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:50:00',
+                '--current-end', '2026-12-06 11:00:00',
+                '--baseline-start', '2026-12-05 09:50:00',
+                '--baseline-end', '2026-12-05 11:00:00',
+                '--format', 'markdown',
+            ])
+        self.assertEqual(rc_md, 0)
+        md = out_md.getvalue()
+        self.assertIn('| Review 函数上下文占比 (function_context) | 60.0% | 0.0% | +60.0pp | 参考观测 | ⚪ |', md)
+        self.assertIn('| 轻量 Review 分层占比 (light tier) | 20.0% | 100.0% | -80.0pp | 参考观测 | ⚪ |', md)
+        self.assertIn('| Review 热复用缓存过期次数 (cache_expired) | 1 | 0 | +1 | 参考观测 | ⚪ |', md)
+        self.assertIn('| 二轮+重审热复用/轻量占比 (round>=2) | 75.0% | - | - | 参考观测 | ⚪ |', md)
 
 
 if __name__ == '__main__':

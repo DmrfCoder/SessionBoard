@@ -437,6 +437,11 @@ def evaluate_window(
     review_uncached_all: list[float] = []
     first_review_uncached: list[float] = []
     warm_rereview_uncached: list[float] = []
+    review_function_context_count = 0
+    review_light_tier_count = 0
+    review_warm_cache_expired_count = 0
+    review_rereview_count = 0
+    review_rereview_warm_or_light_count = 0
 
     rework_uncached = 0.0
     rework_duration_ms = 0.0
@@ -588,13 +593,27 @@ def evaluate_window(
                 review_uncached_all.append(unc)
                 if meta.get('auto_sharded_review'):
                     auto_review_sharded_count += 1
-                if bool(meta.get('review_warm_reuse')):
+                review_diff_mode = str(meta.get('review_diff_mode') or '').strip().lower()
+                if review_diff_mode == 'function_context':
+                    review_function_context_count += 1
+                review_tier = str(meta.get('review_tier') or '').strip().lower()
+                if review_tier == 'light':
+                    review_light_tier_count += 1
+                warm_skipped_reason = str(meta.get('review_warm_skipped_reason') or '').strip().lower()
+                if warm_skipped_reason == 'cache_expired':
+                    review_warm_cache_expired_count += 1
+                is_warm_reuse = bool(meta.get('review_warm_reuse'))
+                if is_warm_reuse:
                     warm_rereview_uncached.append(unc)
                 else:
                     first_review_uncached.append(unc)
                 rev_round = _parse_int(meta.get('review_round'))
-                if rev_round is not None and rev_round >= 2 and verdict in REVIEW_REVISE_VERDICTS:
-                    review_round_ge2_revise_count += 1
+                if rev_round is not None and rev_round >= 2:
+                    review_rereview_count += 1
+                    if is_warm_reuse or warm_skipped_reason == 'cache_expired' or review_tier == 'light':
+                        review_rereview_warm_or_light_count += 1
+                    if verdict in REVIEW_REVISE_VERDICTS:
+                        review_round_ge2_revise_count += 1
 
             if str(meta.get('host') or '').strip().lower() == 'antigravity':
                 ag_in += metrics['input_tokens']
@@ -626,6 +645,7 @@ def evaluate_window(
         'review_routed_from_count': review_routed_from_count,
     }
 
+    review_total_count = len(review_uncached_all)
     layer2 = {
         'review_revise_rate': _safe_div(review_revise_count, review_pass_count + review_revise_count),
         'rework_token_share': _safe_div(rework_uncached, total_uncached),
@@ -645,6 +665,10 @@ def evaluate_window(
         'auto_review_sharded_count': auto_review_sharded_count,
         'missing_review_guard_count': missing_review_guard_count,
         'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
+        'review_function_context_rate': _safe_div(review_function_context_count, review_total_count),
+        'review_light_tier_share': _safe_div(review_light_tier_count, review_total_count),
+        'review_warm_cache_expired_count': review_warm_cache_expired_count,
+        'review_rereview_warm_or_light_rate': _safe_div(review_rereview_warm_or_light_count, review_rereview_count),
     }
 
     layer3 = {
@@ -719,6 +743,10 @@ METRIC_SPECS: list[tuple[str, str, str, str, str, float | None, float | None, st
     ('escalated_p90_handoffs', 'layer2_efficiency', '升级轮 P90 交接次数', 'num', 'le', 20.0, 28.0, '<= 20'),
     ('light_gate_hit_rate', 'layer2_efficiency', '轻量门禁命中率 (light gate)', 'pct', 'info', None, None, '参考观测'),
     ('pure_query_gate_misfires', 'layer2_efficiency', '纯问答误触发门禁数', 'int', 'le', 0.0, 2.0, '0'),
+    ('review_function_context_rate', 'layer2_efficiency', 'Review 函数上下文占比 (function_context)', 'pct', 'info', None, None, '参考观测'),
+    ('review_light_tier_share', 'layer2_efficiency', '轻量 Review 分层占比 (light tier)', 'pct', 'info', None, None, '参考观测'),
+    ('review_warm_cache_expired_count', 'layer2_efficiency', 'Review 热复用缓存过期次数 (cache_expired)', 'int', 'info', None, None, '参考观测'),
+    ('review_rereview_warm_or_light_rate', 'layer2_efficiency', '二轮+重审热复用/轻量占比 (round>=2)', 'pct', 'info', None, None, '参考观测'),
     # Layer 3
     ('post_review_gate_reject_rate', 'layer3_guardrails', '过审后终验打回率', 'pct', 'le_strict', 0.15, 0.22, '<= 15%'),
     ('user_followup_defect_rate', 'layer3_guardrails', '用户追问返工/缺陷信号率', 'pct', 'defect_guard', None, None, '不劣化于基线 (<= 8%)'),
@@ -1030,6 +1058,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             'escalated_p90_handoffs',
             'light_gate_hit_rate',
             'pure_query_gate_misfires',
+            'review_function_context_rate',
+            'review_light_tier_share',
+            'review_warm_cache_expired_count',
+            'review_rereview_warm_or_light_rate',
         ],
     )
     l2 = report['current']['layer2_efficiency']

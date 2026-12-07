@@ -1,0 +1,799 @@
+"""Unit tests for Slice 3 orchestrator review optimization."""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import confirmation_gate
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import final_gate, team_orchestrator, teams
+from tatai.web import handler as web_handler
+
+
+def _git_env():
+    return {
+        'GIT_AUTHOR_NAME': 'Test',
+        'GIT_AUTHOR_EMAIL': 'test@example.com',
+        'GIT_COMMITTER_NAME': 'Test',
+        'GIT_COMMITTER_EMAIL': 'test@example.com',
+        'PATH': '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',
+    }
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ['git', '-C', str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+    )
+    return (proc.stdout or '').strip()
+
+
+class _ReviewOptTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.workspace = self.root / 'workspace'
+        self.data.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+        self.patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+        ]
+        for p in self.patches:
+            p.start()
+        followup_outbox._bump_cache()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        self.available_models_patch = patch.object(
+            self.board,
+            'available_models',
+            return_value=[{'id': 'gpt-5.4', 'default_effort': 'high', 'efforts': ['low', 'medium', 'high']}],
+        )
+        self.available_models_patch.start()
+
+    def tearDown(self):
+        self.available_models_patch.stop()
+        self.board.server_close()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _init_git_repo(self) -> str:
+        _git(self.workspace, 'init', '-q')
+        (self.workspace / 'src').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'src' / 'backfetch.py').write_text(
+            'def fetch_items(limit):\n'
+            '    # line 1\n'
+            '    # line 2\n'
+            '    # line 3\n'
+            '    # line 4\n'
+            '    return list(range(limit))\n',
+            encoding='utf-8',
+        )
+        (self.workspace / 'src' / 'bf_helper.py').write_text('HELPER_VER = 1\n', encoding='utf-8')
+        (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return True\n', encoding='utf-8')
+        _git(self.workspace, 'add', '-A')
+        _git(self.workspace, 'commit', '-q', '-m', 'init')
+        return team_orchestrator._git_head_sha(str(self.workspace))
+
+    def _init_tiered_session(self, root_sid: str, *, gate_enabled: bool = False):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {
+            'enabled': gate_enabled,
+            'host': 'codex',
+            'harness': 'cli',
+            'model': '',
+            'effort': 'high',
+            'max_rejections': 2,
+        }
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid,
+            'provider': 'antigravity',
+            'cwd': str(self.workspace),
+            'status': 'running',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        return cfg, roles
+
+
+class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
+    def test_parallel_slice_no_cross_pollution_and_exact_jaccard_matching(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'slice-iso-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        reviewer = dict(roles['2-2'], action_mode='review')
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '并行修复 backfetch 和 maintainer 并审查')
+
+        # Maintainer modified its own file; backfetch slice has no attributed changes yet.
+        (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return False\n', encoding='utf-8')
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已完成 maintainer 修复',
+            role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['src/maintainer.py']},
+        )
+
+        # Backfetch review slice must NOT pull src/maintainer.py from sibling slice.
+        bf_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='审查 backfetch 切片',
+            slice_label='backfetch',
+            scope_paths=['src/backfetch.py', 'src/bf_helper.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(bf_ctx['reviewed_files'], ['src/backfetch.py', 'src/bf_helper.py'])
+        self.assertNotIn('src/maintainer.py', bf_ctx['reviewed_files'])
+        self.assertNotIn('maintainer.py', bf_ctx['diff_context'])
+
+        # Simulate prior REVISE history where maintainer entry is wider (polluted) and has HIGHER seq,
+        # while backfetch entry is an exact 2/2 file match with LOWER seq.
+        now = time.time()
+        review_history = {
+            'backfetch': {
+                'binding_role_id': '2-2#review#b1:1',
+                'last_review_seq': 10,
+                'review_count': 1,
+                'verdict': 'REVISE',
+                'reviewed_files': ['src/backfetch.py', 'src/bf_helper.py'],
+                'head_sha': turn_start_head,
+                'last_findings': 'P1: backfetch 缺边界检查',
+                'recorded_at': now - 30.0,
+            },
+            'maintainer': {
+                'binding_role_id': '2-2#review#b1:2',
+                'last_review_seq': 25,
+                'review_count': 1,
+                'verdict': 'REVISE',
+                'reviewed_files': ['src/backfetch.py', 'src/bf_helper.py', 'src/maintainer.py'],
+                'head_sha': turn_start_head,
+                'last_findings': 'P1: maintainer 返回值异常',
+                'recorded_at': now - 20.0,
+            },
+        }
+        used_warm_bindings = set()
+
+        # Renamed recheck slices in parallel batch must match their EXACT respective workers.
+        recheck_bf = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='复审 backfetch',
+            slice_label='recheck-backfetch',
+            scope_paths=['src/backfetch.py', 'src/bf_helper.py'],
+            review_history=review_history,
+            used_warm_bindings=used_warm_bindings,
+            turn_start_head=turn_start_head,
+        )
+        self.assertTrue(recheck_bf['warm_reuse'])
+        self.assertEqual(recheck_bf['rkey'], 'backfetch')
+        self.assertEqual(recheck_bf['warm_binding_id'], '2-2#review#b1:1')
+        self.assertEqual(recheck_bf['review_round'], 2)
+
+        recheck_mt = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='复审 maintainer',
+            slice_label='recheck-maintainer',
+            scope_paths=['src/maintainer.py'],
+            review_history=review_history,
+            used_warm_bindings=used_warm_bindings,
+            turn_start_head=turn_start_head,
+        )
+        self.assertTrue(recheck_mt['warm_reuse'])
+        self.assertEqual(recheck_mt['rkey'], 'maintainer')
+        self.assertEqual(recheck_mt['warm_binding_id'], '2-2#review#b1:2')
+        self.assertEqual(recheck_mt['review_round'], 2)
+
+    def test_parallel_batch_dynamic_flow_exact_warm_rereview_no_stealing(self):
+        self._init_git_repo()
+        root_sid = 'parallel-batch-recheck-root'
+        cfg, roles = self._init_tiered_session(root_sid, gate_enabled=True)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '并行审查 backfetch 和 maintainer 并在修复后复审')
+        (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(limit + 1))\n', encoding='utf-8')
+        (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')
+
+        coord_calls = {'n': 0}
+        review_calls = []
+
+        def fake_exec(role, full_prompt, instr):
+            if role['id'] == '3-1':
+                coord_calls['n'] += 1
+                if coord_calls['n'] == 1:
+                    return (
+                        '<tower-delegate to="2-2" mode="review" slice="backfetch" scope="src/backfetch.py">审查 backfetch</tower-delegate>'
+                        '<tower-delegate to="2-2" mode="review" slice="maintainer" scope="src/maintainer.py">审查 maintainer</tower-delegate>'
+                    ), 'coord-1'
+                if coord_calls['n'] == 2:
+                    return (
+                        '<tower-delegate to="2-1" mode="code" scope="src/backfetch.py,src/maintainer.py">修复两处缺陷</tower-delegate>'
+                    ), 'coord-1'
+                if coord_calls['n'] == 3:
+                    return (
+                        '<tower-delegate to="2-2" mode="review" slice="recheck-backfetch" scope="src/backfetch.py">复审 backfetch</tower-delegate>'
+                        '<tower-delegate to="2-2" mode="review" slice="recheck-maintainer" scope="src/maintainer.py">复审 maintainer</tower-delegate>'
+                    ), 'coord-1'
+                return '两路并行复审全部通过。', 'coord-1'
+            if role['id'] == '2-1':
+                (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(max(0, limit)))\n', encoding='utf-8')
+                (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return True\n', encoding='utf-8')
+                return '两处缺陷均已修复。\nRan 6 tests OK', 'coder-1'
+            binding = role.get('worker_binding_role_id')
+            review_calls.append((binding, instr, full_prompt))
+            if 'recheck-' in instr or '第 2 轮复审' in full_prompt:
+                return '<tower-verdict status="PASS">复审通过</tower-verdict>', f'w-{binding}'
+            return f'<tower-verdict status="REVISE">请修复 {instr}</tower-verdict>', f'w-{binding}'
+
+        with patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
+             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
+             }):
+            status = team_orchestrator._run_dynamic_flow(
+                self.board, root_sid, cfg, roles['3-1'], '并行审查并复审',
+                user_goal='并行审查并复审', turn_start_seq=turn_start_seq,
+                turn_user_text='并行审查并复审', worker_executor=fake_exec, stop_event=Event(),
+            )
+        self.assertEqual(status, 'completed')
+        self.assertEqual(len(review_calls), 4)
+        # Wave 2 reviews must match the exact distinct batch slot bindings from Wave 1.
+        workers = (teams.get_team_session(root_sid) or {}).get('workers') or {}
+        wave2_by_scope = {
+            ('backfetch' if 'backfetch' in instr else 'maintainer'): binding
+            for binding, instr, _ in review_calls[2:]
+        }
+        self.assertEqual(set(wave2_by_scope), {'backfetch', 'maintainer'})
+        self.assertNotEqual(wave2_by_scope['backfetch'], wave2_by_scope['maintainer'])
+        self.assertIn(wave2_by_scope['backfetch'], workers)
+        self.assertIn(wave2_by_scope['maintainer'], workers)
+        self.assertTrue(wave2_by_scope['backfetch'].endswith(':1'))
+        self.assertTrue(wave2_by_scope['maintainer'].endswith(':2'))
+        rev_entries = [
+            e for e in teams.list_ledger_entries(root_sid)
+            if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-2'
+        ]
+        self.assertEqual(len(rev_entries), 4)
+        for entry in rev_entries[2:]:
+            self.assertTrue(entry['meta'].get('review_warm_reuse'))
+            self.assertEqual(entry['meta'].get('review_round'), 2)
+
+
+class WarmCacheExpirationTests(_ReviewOptTestCase):
+    def test_ttl_and_heavy_context_expiration_skips_warm_reuse_and_records_telemetry(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'cache-exp-root'
+        cfg, roles = self._init_tiered_session(root_sid, gate_enabled=True)
+        reviewer = dict(roles['2-2'], action_mode='review')
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '修复 backfetch 并复审')
+        now = time.time()
+
+        # 1) Normal context idle > 600s -> expired
+        wsid_stale = 'worker-stale-ttl'
+        self.board.sessions[wsid_stale] = {
+            'session_id': wsid_stale,
+            'provider': reviewer['host'],
+            'context_tokens': 25_000,
+            'last_activity_at': now - 650.0,
+            'updated_at': now - 650.0,
+        }
+        teams.bind_worker_session(root_sid, '2-2#review', wsid_stale, reviewer['host'], wsid_stale)
+        teams.update_team_state(root_sid)
+
+        # Modify src/backfetch.py after initial review seq
+        rev1_seq = teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '<tower-verdict>REVISE</tower-verdict> P1: limit <= 0 未处理',
+            role_id='2-2',
+            meta={'review_gate': True, 'verdict': 'REVISE'},
+        )
+        (self.workspace / 'src' / 'backfetch.py').write_text(
+            'def fetch_items(limit):\n'
+            '    if limit <= 0:\n'
+            '        return []\n'
+            '    return list(range(limit))\n',
+            encoding='utf-8',
+        )
+        _git(self.workspace, 'add', 'src/backfetch.py')
+        _git(self.workspace, 'commit', '-q', '-m', 'fix backfetch')
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已修复 limit <= 0 边界。\nRan 4 tests in 0.1s OK',
+            role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['src/backfetch.py']},
+        )
+
+        review_history = {
+            'backfetch': {
+                'binding_role_id': '2-2#review',
+                'last_review_seq': rev1_seq,
+                'review_count': 1,
+                'verdict': 'REVISE',
+                'reviewed_files': ['src/backfetch.py'],
+                'head_sha': turn_start_head,
+                'last_findings': 'P1: limit <= 0 未处理',
+                'recorded_at': now - 650.0,
+            },
+        }
+        used_bindings = set()
+        ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='复审 backfetch 修复',
+            slice_label='recheck-backfetch',
+            scope_paths=['src/backfetch.py'],
+            review_history=review_history,
+            used_warm_bindings=used_bindings,
+            turn_start_head=turn_start_head,
+        )
+        self.assertFalse(ctx['warm_reuse'])
+        self.assertIsNone(ctx['warm_binding_id'])
+        self.assertEqual(ctx['review_warm_skipped_reason'], 'cache_expired')
+        self.assertEqual(ctx['review_round'], 2)
+        self.assertEqual(ctx['rkey'], 'backfetch')
+        self.assertIn('P1: limit <= 0 未处理', ctx['prior_review_findings'])
+        self.assertIn('if limit <= 0:', ctx['diff_context'])
+        self.assertNotIn('2-2#review', used_bindings)
+        self.assertEqual(ctx['review_diff_mode'], 'function_context')
+        self.assertEqual(ctx['review_tier'], 'light')
+        self.assertEqual(ctx['step_role']['effort'], 'medium')
+
+        # Recording a cache-expired round-2 REVISE must increment review_count to 2 monotonically
+        hist_copy = {k: dict(v) for k, v in review_history.items()}
+        team_orchestrator._record_review_history_entry(
+            hist_copy,
+            ctx['rkey'],
+            {'seq': rev1_seq + 10, 'verdict': 'REVISE', 'clean_reply': '仍有边界遗漏', 'worker_binding_role_id': '2-2#review-fresh'},
+            ctx['step_role'],
+            warm_reuse=ctx['warm_reuse'],
+            scope_paths=['src/backfetch.py'],
+            reviewed_files=ctx['reviewed_files'],
+            cwd=cwd,
+        )
+        self.assertEqual(hist_copy['backfetch']['review_count'], 2)
+        self.assertEqual(hist_copy['backfetch']['binding_role_id'], '2-2#review-fresh')
+
+        # 2) Heavy context (>= 100_000 tokens) idle > 420s -> also expired
+        wsid_heavy = 'worker-heavy-ttl'
+        self.board.sessions[wsid_heavy] = {
+            'session_id': wsid_heavy,
+            'provider': reviewer['host'],
+            'context_tokens': 120_000,
+            'last_activity_at': now - 450.0,
+            'updated_at': now - 450.0,
+        }
+        teams.bind_worker_session(root_sid, '2-2#heavy', wsid_heavy, reviewer['host'], wsid_heavy)
+        heavy_history = {
+            'heavy-slice': {
+                'binding_role_id': '2-2#heavy',
+                'last_review_seq': rev1_seq,
+                'review_count': 1,
+                'verdict': 'REVISE',
+                'reviewed_files': ['src/backfetch.py'],
+                'head_sha': turn_start_head,
+                'last_findings': 'P1: heavy context finding',
+                'recorded_at': now - 450.0,
+            },
+        }
+        heavy_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='复审 heavy',
+            slice_label='heavy-slice',
+            scope_paths=['src/backfetch.py'],
+            review_history=heavy_history,
+            turn_start_head=turn_start_head,
+        )
+        self.assertFalse(heavy_ctx['warm_reuse'])
+        self.assertEqual(heavy_ctx['review_warm_skipped_reason'], 'cache_expired')
+        self.assertEqual(heavy_ctx['review_round'], 2)
+
+        # 3) End-to-end _run_dynamic_flow persists review_warm_skipped_reason, review_diff_mode, review_tier in ledger
+        team_orchestrator._persist_recent_review_history(root_sid, review_history)
+        coord_calls = {'n': 0}
+
+        def fake_exec(role, full_prompt, _instr):
+            if role['id'] == '3-1':
+                coord_calls['n'] += 1
+                if coord_calls['n'] == 1:
+                    return (
+                        '<tower-delegate to="2-2" mode="review" slice="recheck-backfetch" scope="src/backfetch.py">'
+                        '复审 backfetch 修复</tower-delegate>'
+                    ), 'coord-1'
+                return '复审通过，全部完成。', 'coord-1'
+            self.assertIn('当前为第 2 轮复审', full_prompt)
+            self.assertIn('P1: limit <= 0 未处理', full_prompt)
+            self.assertIn('前置客观验证回执', full_prompt)
+            self.assertIn('Ran 4 tests in 0.1s OK', full_prompt)
+            return '<tower-verdict status="PASS">已验证通过</tower-verdict>', 'rev-fresh-2'
+
+        with patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
+             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
+             }):
+            status = team_orchestrator._run_dynamic_flow(
+                self.board,
+                root_sid,
+                cfg,
+                roles['3-1'],
+                '继续复审',
+                user_goal='修复 backfetch',
+                turn_start_seq=turn_start_seq,
+                turn_user_text='继续复审',
+                worker_executor=fake_exec,
+                stop_event=Event(),
+            )
+        self.assertEqual(status, 'completed')
+        rev_replies = [
+            e for e in teams.list_ledger_entries(root_sid)
+            if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-2'
+        ]
+        self.assertTrue(rev_replies)
+        meta = rev_replies[-1]['meta']
+        self.assertFalse(bool(meta.get('review_warm_reuse')))
+        self.assertEqual(meta.get('review_warm_skipped_reason'), 'cache_expired')
+        self.assertEqual(meta.get('review_round'), 2)
+        self.assertEqual(meta.get('review_diff_mode'), 'function_context')
+        self.assertEqual(meta.get('review_tier'), 'light')
+        self.assertFalse(meta.get('review_diff_truncated'))
+
+
+class ObjectiveEvidenceAndDiffPacketTests(_ReviewOptTestCase):
+    def test_collect_objective_evidence_filters_failed_and_review_and_prepends_in_packet(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'evidence-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        reviewer = dict(roles['2-2'], action_mode='review')
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '修改 fetch_items 并审查')
+
+        # Modify middle of function so function_context includes signature & return
+        (self.workspace / 'src' / 'backfetch.py').write_text(
+            'def fetch_items(limit):\n'
+            '    # line 1\n'
+            '    # line 2\n'
+            '    # line 3\n'
+            '    # line 4\n'
+            '    return list(range(max(0, limit)))\n',
+            encoding='utf-8',
+        )
+        # Failed step (must be skipped)
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            'pytest failed: 1 failed\nRan 3 tests FAILED',
+            role_id='2-1',
+            meta={'action_mode': 'code', 'step_status': 'failed'},
+        )
+        # Review step (must be skipped)
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            'PASS test check ok',
+            role_id='2-2',
+            meta={'action_mode': 'review', 'review_gate': True},
+        )
+        # Passing coder + ops steps (must be included)
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已完成修改\nRan 8 tests in 0.2s OK\n0 failed',
+            role_id='2-1',
+            meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['src/backfetch.py']},
+        )
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            'make check-team-catalog 通过',
+            role_id='1-2',
+            meta={'action_mode': 'ops', 'permission_mode': 'write', 'changed_files': []},
+        )
+
+        ev = team_orchestrator._collect_review_objective_evidence(root_sid, turn_start_seq)
+        self.assertIn('[@2-1 code]', ev)
+        self.assertIn('Ran 8 tests in 0.2s OK', ev)
+        self.assertIn('[@1-2 ops]', ev)
+        self.assertIn('make check-team-catalog 通过', ev)
+        self.assertNotIn('FAILED', ev)
+        self.assertNotIn('[@2-2 review]', ev)
+
+        ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            reviewer,
+            None,
+            brief='审查 fetch_items 变更',
+            scope_paths=['src/backfetch.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(ctx['review_diff_mode'], 'function_context')
+        self.assertIn('前置客观验证回执', ctx['diff_context'])
+        self.assertIn('def fetch_items(limit):', ctx['diff_context'])
+        self.assertIn('Ran 8 tests in 0.2s OK', ctx['diff_context'])
+
+
+class RiskTieredEffortAndCachePreservationTests(_ReviewOptTestCase):
+    def test_risk_tiered_effort_and_antigravity_direct_warm_cache_preservation(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'tier-routing-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '测试分级审查路由')
+
+        # 1) Round-1 pure low-risk assets (tests/docs) -> light, effort downgraded to medium
+        (self.workspace / 'tests').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'tests' / 'test_backfetch.py').write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+        codex_reviewer = dict(roles['2-2'], host='codex', model='gpt-5.4', effort='high', action_mode='review')
+        light_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='审查纯单测改动',
+            scope_paths=['tests/test_backfetch.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(light_ctx['review_tier'], 'light')
+        self.assertEqual(light_ctx['step_role']['effort'], 'medium')
+        self.assertEqual(light_ctx['codex_options'][1], 'medium')
+
+        # Round-1 production business code edit stays standard (high rigor)
+        (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return [limit]\n', encoding='utf-8')
+        (self.workspace / 'src' / 'bf_helper.py').write_text('HELPER_VER = 2\n', encoding='utf-8')
+        std_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='审查业务功能改动',
+            scope_paths=['src/backfetch.py', 'src/bf_helper.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(std_ctx['review_tier'], 'standard')
+        self.assertEqual(std_ctx['step_role']['effort'], 'high')
+
+        # 2) Explicit effort='high' is never overridden even for light tier
+        explicit_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='审查纯单测改动',
+            effort_override='high',
+            scope_paths=['tests/test_backfetch.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(explicit_ctx['review_tier'], 'light')
+        self.assertEqual(explicit_ctx['step_role']['effort'], 'high')
+
+        # 3) Security/desensitization edit -> deep, stays high
+        (self.workspace / 'tatai' / 'core').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'tatai' / 'core' / 'auth.py').write_text('def check_token(tok):\n    return bool(tok)\n', encoding='utf-8')
+        deep_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='审查 auth 与脱敏逻辑',
+            scope_paths=['tatai/core/auth.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(deep_ctx['review_tier'], 'deep')
+        self.assertEqual(deep_ctx['step_role']['effort'], 'high')
+
+        # 4) Antigravity direct warm reuse without sidecar preserves hot model instead of forcing rotation
+        agy_reviewer = {
+            'id': '2-2',
+            'name': '高阶架构评审',
+            'mention': '2-2',
+            'host': 'antigravity',
+            'harness': 'app',
+            'model': 'gemini-4-neon-high',
+            'effort': 'high',
+            'permission_mode': 'read_only',
+            'action_mode': 'review',
+            'review_gate': True,
+        }
+        now = time.time()
+        agy_history = {
+            'bf-agy': {
+                'binding_role_id': '2-2#review',
+                'last_review_seq': turn_start_seq + 1,
+                'review_count': 1,
+                'verdict': 'REVISE',
+                'reviewed_files': ['src/backfetch.py'],
+                'head_sha': turn_start_head,
+                'last_findings': 'P1: 需补充空值保护',
+                'recorded_at': now - 20.0,
+            },
+        }
+        with patch.object(
+            team_orchestrator,
+            'check_native_harness_ready',
+            return_value=(True, '', {'direct': True, 'sidecar': False}),
+        ):
+            agy_warm_ctx = team_orchestrator._prepare_review_step_context(
+                self.board,
+                root_sid,
+                cwd,
+                turn_start_seq,
+                agy_reviewer,
+                None,
+                brief='复审 backfetch',
+                slice_label='bf-agy',
+                scope_paths=['src/backfetch.py'],
+                review_history=agy_history,
+                worker_executor=None,
+                turn_start_head=turn_start_head,
+            )
+        self.assertTrue(agy_warm_ctx['warm_reuse'])
+        self.assertEqual(agy_warm_ctx['review_tier'], 'light')
+        self.assertEqual(agy_warm_ctx['step_role']['model'], 'gemini-4-neon-high')
+        self.assertFalse(agy_warm_ctx['step_role'].get('level_model_override'))
+
+        # With sidecar enabled, Antigravity warm reuse can switch model cleanly
+        with patch.object(
+            team_orchestrator,
+            'check_native_harness_ready',
+            return_value=(True, '', {'direct': True, 'sidecar': True}),
+        ):
+            agy_sidecar_ctx = team_orchestrator._prepare_review_step_context(
+                self.board,
+                root_sid,
+                cwd,
+                turn_start_seq,
+                agy_reviewer,
+                None,
+                brief='复审 backfetch',
+                slice_label='bf-agy',
+                scope_paths=['src/backfetch.py'],
+                review_history=agy_history,
+                worker_executor=None,
+                turn_start_head=turn_start_head,
+            )
+        self.assertTrue(agy_sidecar_ctx['warm_reuse'])
+        self.assertEqual(agy_sidecar_ctx['step_role']['model'], 'gemini-4-neon-medium')
+        self.assertTrue(agy_sidecar_ctx['step_role'].get('level_model_override'))
+
+    def test_antigravity_launch_records_and_updates_team_review_scope(self):
+        root_sid = 'agy-scope-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        agy_reviewer = dict(roles['2-2'], host='antigravity', harness='cli', action_mode='review')
+        self.board.sessions['w-agy-1'] = {
+            'session_id': 'w-agy-1',
+            'provider': 'antigravity',
+            'endpoint': 'antigravity_cli',
+            'native_session_id': 'native-agy-1',
+        }
+        team_orchestrator.antigravity_launches(self.board)['launch-1'] = {
+            'session_id': 'w-agy-1',
+            'cwd': str(self.workspace),
+        }
+        with patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value='/usr/bin/agy'), \
+             patch.object(team_orchestrator, 'launch_antigravity_followup'):
+            team_orchestrator._launch_or_resume_antigravity_worker(
+                self.board,
+                root_sid,
+                agy_reviewer,
+                str(self.workspace),
+                '审查代码',
+                '审查代码',
+                [],
+                {'worker_session_id': 'w-agy-1', 'native_session_id': 'native-agy-1'},
+                harness_override='cli',
+                scope_paths=['src/backfetch.py', 'src/bf_helper.py'],
+            )
+        launch_info = team_orchestrator.antigravity_launches(self.board)['launch-1']
+        self.assertEqual(launch_info.get('team_review_scope'), ['src/backfetch.py', 'src/bf_helper.py'])
+
+        # Non-review reuse clears stale team_review_scope
+        non_rev = dict(roles['2-2'], host='antigravity', harness='cli', action_mode='research')
+        with patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value='/usr/bin/agy'), \
+             patch.object(team_orchestrator, 'launch_antigravity_followup'):
+            team_orchestrator._launch_or_resume_antigravity_worker(
+                self.board,
+                root_sid,
+                non_rev,
+                str(self.workspace),
+                '调研代码',
+                '调研代码',
+                [],
+                {'worker_session_id': 'w-agy-1', 'native_session_id': 'native-agy-1'},
+                harness_override='cli',
+                scope_paths=['src/other.py'],
+            )
+        self.assertNotIn('team_review_scope', team_orchestrator.antigravity_launches(self.board)['launch-1'])
+
+
+class ReviewPromptDisciplineTests(_ReviewOptTestCase):
+    def test_review_prompt_includes_no_skill_read_function_context_and_monotone_convergence(self):
+        root_sid = 'prompt-disc-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        reviewer = dict(roles['2-2'], action_mode='review', permission_mode='read_only', review_gate=True)
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            reviewer,
+            '复审修复切片',
+            action_mode='review',
+            review_diff_context='代码差异（git diff --function-context）：\n+return []',
+            review_warm_reuse=False,
+            review_round=2,
+            prior_review_findings='P1: foo.py:12 缺判空',
+        )
+        self.assertIn('SKILL.md', prompt)
+        self.assertIn('严禁读取任何外部技能手册', prompt)
+        self.assertIn('当差异包已内置完整函数级上下文且未截断时', prompt)
+        self.assertIn('当前为第 2 轮复审，严格遵循单调收敛原则', prompt)
+        self.assertIn('P1: foo.py:12 缺判空', prompt)
+        self.assertNotIn('同轮热复审纪律', prompt)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -20,7 +20,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import archive_bridge, goal_anchor, hook_bridge, teams as _teams
+from tatai.core import archive_bridge, goal_anchor, hook_bridge, review_guard, teams as _teams
 from tatai import identity, paths
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.dispatch import (
@@ -966,6 +966,105 @@ class AntigravityHandlers:
         audit('ok', tool)
         self.send_json(200, {'ok': True})
 
+    def _resolve_review_guard_context(self, event, *session_ids):
+        """Return `{'cwd': ..., 'scope_paths': ...}` if a hook belongs to an active review worker or its subagent."""
+        if not isinstance(event, dict):
+            return None
+        candidates = []
+        seen = set()
+        for raw in (*session_ids, event.get('root_board_sid'), event.get('root_session_id'), event.get('session_id')):
+            if isinstance(raw, str) and raw and raw not in seen:
+                seen.add(raw)
+                candidates.append(raw)
+        candidate_set = set(candidates)
+
+        launches = antigravity_launches(self.server)
+        launch_id = event.get('launch_id')
+        launch_info = launches.get(launch_id) if launch_id else None
+        if not isinstance(launch_info, dict):
+            launch_info = None
+        if launch_info is None and candidate_set:
+            launch_info = next(
+                (
+                    item for item in list(launches.values())
+                    if isinstance(item, dict)
+                    and item.get('session_id') in candidate_set
+                    and (item.get('team_root_session_id') or item.get('team_action_mode'))
+                ),
+                None,
+            )
+
+        raw_mode = event.get('team_action_mode') or (launch_info.get('team_action_mode') if launch_info else None)
+        explicit_mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) and raw_mode.strip() else None
+
+        scope_paths = event.get('team_review_scope') or (launch_info.get('team_review_scope') if launch_info else None)
+        cwd = event.get('worktree_cwd') or event.get('cwd') or (launch_info.get('cwd') if launch_info else None)
+        if not cwd:
+            sessions = getattr(self.server, 'sessions', None) or {}
+            for cand in candidates:
+                task = sessions.get(cand)
+                if isinstance(task, dict) and task.get('cwd'):
+                    cwd = task['cwd']
+                    break
+
+        if explicit_mode == 'review':
+            return {'cwd': cwd, 'scope_paths': scope_paths}
+        if explicit_mode is not None:
+            return None
+
+        bound_team_root = None
+        for cand in candidates:
+            bound_team_root = _teams.root_for_worker_session(cand)
+            if bound_team_root:
+                break
+        if not bound_team_root:
+            return None
+        bound_team = _teams.get_team_session(bound_team_root) or {}
+        if not isinstance(bound_team, dict):
+            return None
+
+        active_roles = (bound_team.get('state') or {}).get('active_roles')
+        if active_roles is None:
+            active_roles = bound_team.get('active_roles')
+        matched_active_slot = False
+        for slot in (active_roles or ()):
+            if not isinstance(slot, dict) or slot.get('worker_sid') not in candidate_set:
+                continue
+            matched_active_slot = True
+            slot_mode = str(slot.get('action_mode') or '').strip().lower()
+            slot_role_id = str(slot.get('role_id') or '')
+            if slot_mode == 'review' or (not slot_mode and '#review' in slot_role_id):
+                return {
+                    'cwd': cwd,
+                    'scope_paths': scope_paths or slot.get('scope_paths'),
+                }
+        if matched_active_slot:
+            return None
+
+        for role_key, worker in (bound_team.get('workers') or {}).items():
+            if not isinstance(worker, dict) or worker.get('worker_session_id') not in candidate_set:
+                continue
+            eff_role_id = str(worker.get('role_id') or role_key or '')
+            if '#review' in eff_role_id:
+                return {'cwd': cwd, 'scope_paths': scope_paths}
+        return None
+
+    def _review_tool_denial(self, event, *session_ids):
+        if not isinstance(event, dict) or event.get('hook_event_name') != 'PreToolUse':
+            return None
+        ctx = self._resolve_review_guard_context(event, *session_ids)
+        if ctx is None:
+            return None
+        verdict = review_guard.evaluate_review_tool_call(
+            event.get('tool_name'),
+            event.get('tool_input'),
+            cwd=ctx.get('cwd'),
+            scope_paths=ctx.get('scope_paths'),
+        )
+        if not verdict.get('allow'):
+            return antigravity_queue.deny_tool_output(verdict['reason'])
+        return None
+
     def _worktree_tool_denial(self, event, *session_ids):
         if event['hook_event_name'] != 'PreToolUse':
             return None
@@ -1042,7 +1141,11 @@ class AntigravityHandlers:
                     parent_sid = session_hosts.canonical('antigravity', root_native_id)
                     event['root_board_sid'] = parent_sid
                     mapped_root = cli_continuations.root_for_child(parent_sid, 'antigravity') or parent_sid
-                default_out = self._worktree_tool_denial(event, mapped_root) or default_out
+                default_out = (
+                    self._worktree_tool_denial(event, mapped_root)
+                    or self._review_tool_denial(event, mapped_root)
+                    or default_out
+                )
                 policy = hook_bridge.request_policy(self.server, event)
                 output = hook_bridge.merge_output(event, default_out, policy)
                 observe_main_deploy_hook(self.server, mapped_root or sid, event, output)
@@ -1107,36 +1210,39 @@ class AntigravityHandlers:
                 bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
             delegation = None
             with self.server.lock:
-                launch_info = None
-                if not bound_in_team_workers:
-                    launches = antigravity_launches(self.server)
-                    launch_info = launches.get(launch_id) if launch_id else next(
-                        (item for item in launches.values()
-                         if item.get('session_id') == sid and item.get('team_root_session_id')), None,
-                    )
+                launches = antigravity_launches(self.server)
+                launch_info = launches.get(launch_id) if launch_id else next(
+                    (item for item in launches.values()
+                     if item.get('session_id') in {sid, root_sid} and item.get('team_root_session_id')), None,
+                )
                 if launch_info and launch_info.get('team_root_session_id'):
-                    event.update(team_root_session_id=launch_info['team_root_session_id'],
-                                 team_role_id=launch_info['team_role_id'])
-                    if 'team_is_coordinator' in launch_info:
-                        event['is_coordinator'] = launch_info['team_is_coordinator']
-                    if launch_info.get('team_permission_mode'):
-                        event['team_permission_mode'] = launch_info['team_permission_mode']
-                    if launch_info.get('team_read_only'):
-                        event['team_role_read_only'] = True
-                    archive_mode = launch_info.get('team_archive_mode')
-                    if archive_mode:
-                        event['archive_mode'] = archive_mode
-                        if root_sid and not launch_info.get('delegation_notified'):
-                            launch_info['delegation_notified'] = True
-                            launch_info['delegation_notified_sid'] = None
-                            delegation = {
-                                'root_session_id': launch_info['team_root_session_id'],
-                                'role_spec': launch_info.get('team_role_spec'),
-                                'archive_mode': archive_mode,
-                                'team_mode': launch_info.get('team_mode') or 'dynamic',
-                                'model': launch_info.get('model') or event.get('model') or '',
-                                'workspace': launch_info.get('cwd') or event.get('cwd') or '',
-                            }
+                    if launch_info.get('team_action_mode'):
+                        event['team_action_mode'] = launch_info['team_action_mode']
+                    if launch_info.get('team_review_scope'):
+                        event['team_review_scope'] = launch_info['team_review_scope']
+                    if not bound_in_team_workers:
+                        event.update(team_root_session_id=launch_info['team_root_session_id'],
+                                     team_role_id=launch_info['team_role_id'])
+                        if 'team_is_coordinator' in launch_info:
+                            event['is_coordinator'] = launch_info['team_is_coordinator']
+                        if launch_info.get('team_permission_mode'):
+                            event['team_permission_mode'] = launch_info['team_permission_mode']
+                        if launch_info.get('team_read_only'):
+                            event['team_role_read_only'] = True
+                        archive_mode = launch_info.get('team_archive_mode')
+                        if archive_mode:
+                            event['archive_mode'] = archive_mode
+                            if root_sid and not launch_info.get('delegation_notified'):
+                                launch_info['delegation_notified'] = True
+                                launch_info['delegation_notified_sid'] = None
+                                delegation = {
+                                    'root_session_id': launch_info['team_root_session_id'],
+                                    'role_spec': launch_info.get('team_role_spec'),
+                                    'archive_mode': archive_mode,
+                                    'team_mode': launch_info.get('team_mode') or 'dynamic',
+                                    'model': launch_info.get('model') or event.get('model') or '',
+                                    'workspace': launch_info.get('cwd') or event.get('cwd') or '',
+                                }
                 hook_bridge.mark_board_stop(self.server, event, antigravity_stops(self.server))
             if delegation is not None and not deploy_parent_for_session(
                 self.server, delegation['root_session_id'],
@@ -1385,6 +1491,9 @@ class AntigravityHandlers:
                 return (antigravity_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
             if antigravity_can_read_upload(root_sid, event.get('tool_name'), event.get('tool_input'), launch_id=effective_launch):
                 return (antigravity_queue.auto_approve_tool_output(), None, False, None)
+            review_denial = self._review_tool_denial(event, sid, root_sid)
+            if review_denial is not None:
+                return (review_denial, None, False, None)
             guest_policy = fstate.get('guest_tool_policy') if board_driven else None
             tool_name = event.get('tool_name') or ''
             if guest_policy == 'readonly' and tool_name not in _ANTIGRAVITY_READONLY_TOOLS:
