@@ -11,14 +11,19 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import session_hosts
 from tatai import paths
-from tatai.core import hook_bridge, teams
+from tatai.core import hook_bridge, team_orchestrator, teams, worktree_integrator
+from tatai.core.board import Board
+from tatai.web.handler import Handler
 from tatai.web.handlers import antigravity as antigravity_handler
+from tatai.web.handlers import worktree as worktree_handlers
+from tests.test_worktree_core import GitWorktreeFixture
 from tests.test_team_archive_policy import _MockLarkAIServer, _write_extension
 
 ROOT = 'root-session'
@@ -1393,3 +1398,338 @@ class HookBridgeTests(unittest.TestCase):
                     payload = post.call_args.args[1]
                     self.assertEqual(payload['team_role_id'], role_id)
                     self.assertFalse(payload['is_coordinator'])
+
+    def _assert_antigravity_cold_start_policy(self, launch_fields, *, expect_external=False):
+        server = _MockLarkAIServer()
+        self.addCleanup(server.close)
+        self.register_extension('archive', server, events=['SessionStart', 'PreInvocation'])
+        self.board.lock = threading.Lock()
+        launch_id = 'dcbfd789-267e-425d-991a-5996de1c40bd'
+        request_id = 'launch_' + launch_id.replace('-', '')
+        launcher = antigravity_handler.antigravity_sidecar(self.board)
+        launcher.register_launch_request(request_id, launch_id)
+        launch = dict(session_id=None, transport='app_sidecar', created_at=time.time(),
+                      cwd=str(self.data), launch_req_id=request_id, **launch_fields)
+        self.board.antigravity_launches = {launch_id: launch}
+        native_id = '44ecdbcf-75a1-4cc4-bd7b-76beefb9e085'
+        handler = SimpleNamespace(
+            server=self.board, read_plugin_json=Mock(), send_json=Mock(),
+            antigravity_decide=Mock(return_value=({}, None, False, None)),
+            record_antigravity_activity=Mock(),
+        )
+        marker = antigravity_handler.antigravity_sessions.BOARD_MARKER
+        prompt = f'{marker}\n<session-board-request>{request_id}</session-board-request>\n部署验收'
+        with patch.object(session_hosts, 'DATA_DIR', self.data), \
+             patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'), \
+             patch.object(antigravity_handler.antigravity_sessions, 'GEMINI_HOME', self.data / 'gemini'), \
+             patch.object(hook_bridge.archive_bridge, 'notify_worker_delegation') as notify, \
+             patch.object(antigravity_handler, '_bind_antigravity_app_launch', return_value=None) as bind:
+            for name, fields in (
+                ('SessionStart', {'launchId': launch_id}),
+                ('PreInvocation', {'lastUserInput': prompt}),
+            ):
+                with self.subTest(event=name):
+                    launch.pop('delegation_notified', None)
+                    self.assertIsNone(launch['session_id'])
+                    handler.read_plugin_json.return_value = {
+                        'hookEventName': name, 'cwd': str(self.data),
+                        'conversationId': native_id, **({} if expect_external else fields),
+                    }
+                    antigravity_handler.AntigravityHandlers.handle_antigravity_hook(handler)
+                    self.assertEqual(handler.send_json.call_args.args[0], 200, handler.send_json.call_args)
+                    event = handler.antigravity_decide.call_args.args[0]
+                    self.assertEqual(event.get('launch_id'), None if expect_external else launch_id)
+                    if name == 'SessionStart':
+                        bind.assert_not_called()
+            notify.assert_not_called()
+            if expect_external:
+                bind.assert_not_called()
+            else:
+                bind.assert_called_once_with(self.board, launch_id, native_id, authoritative=True)
+        self.assertEqual([req['body']['hook_event_name'] for req in server.requests],
+                         ['SessionStart', 'PreInvocation'] if expect_external else [])
+
+    def test_antigravity_single_deploy_cold_start_skips_external_policy(self):
+        self._assert_antigravity_cold_start_policy({'worktree_deploy_source': 'integrator'})
+
+    def test_antigravity_team_deploy_cold_start_skips_external_policy(self):
+        from tatai.core import worktree_integrator
+        from tatai.storage.stores import WorktreeStore
+
+        store = self.board.worktree_store = WorktreeStore(self.data)
+        worktree_integrator.ensure_repo_integrator(store, self.data, host='team')
+        with store._write() as conn:
+            row = worktree_integrator._read_integrator(store, conn, str(self.data.resolve()))
+            worktree_integrator._save_batch(store, conn, row, {
+                'batch_id': 'cold-start-batch', 'batch_seq': 1,
+                'target_branch': 'main', 'target_commit': 'abc123',
+                'state': 'started', 'run_session_id': ROOT, 'launch_id': None, 'run_session_ids': [ROOT],
+                'started_at': time.time(), 'queued_at': time.time(),
+                'batch_size': 1, 'post_deploy_commit': None, 'sources': [],
+            }, new=True)
+
+        self._assert_antigravity_cold_start_policy({
+            'team_root_session_id': ROOT, 'team_role_id': '2-2', 'team_archive_mode': 'read_only',
+        })
+
+    def test_antigravity_manual_session_in_deploy_cwd_keeps_external_policy(self):
+        self._assert_antigravity_cold_start_policy(
+            {'worktree_deploy_source': 'integrator'}, expect_external=True,
+        )
+
+    def test_worktree_deploy_sessions_skip_external_hook_policies_while_keeping_local_guards(self):
+        from tatai.core import worktree_integrator
+        from tatai.storage.stores import WorktreeStore
+
+        server = _MockLarkAIServer('test-token', lambda path, payload, headers: (200, {
+            'decision': 'deny',
+            'reason': '请先让用户完成问题档案绑定选择',
+            'additionalContext': 'onboarding-popup',
+        }))
+        self.addCleanup(server.close)
+        self.register_extension('ai-coding-doc', server)
+
+        store = WorktreeStore(self.data)
+        self.board.worktree_store = store
+        repo = self.data / 'repo'
+        repo.mkdir()
+        integrator = worktree_integrator.ensure_repo_integrator(store, repo, host='team')
+        deploy_team_root = 'deploy-team-root'
+        deploy_worker_sid = 'deploy-worker-2-2'
+        deploy_reviewer_sid = 'deploy-worker-review'
+        launch_id = 'deploy-launch-1'
+        with store._write() as conn:
+            row = worktree_integrator._read_integrator(store, conn, str(repo.resolve()))
+            batch = {
+                'batch_id': 'batch-1', 'batch_seq': 1, 'target_branch': 'main', 'target_commit': 'abc123',
+                'state': 'started', 'run_session_id': deploy_team_root, 'launch_id': launch_id,
+                'run_session_ids': [deploy_team_root], 'batch_size': 1, 'job_ids': [],
+                'sources': [], 'source_sessions': [], 'started_at': time.time(), 'completed_at': None,
+                'queued_at': time.time(), 'message': '正在主仓执行部署与验收', 'post_deploy_commit': None,
+            }
+            worktree_integrator._save_batch(store, conn, row, batch, new=True)
+
+        teams.enable_team_session(deploy_team_root, teams.tiered_dev_preset())
+        teams.bind_worker_session(deploy_team_root, '2-2', deploy_worker_sid, 'antigravity')
+        teams.bind_worker_session(deploy_team_root, '2-2#review', deploy_reviewer_sid, 'antigravity')
+        teams.update_team_state(
+            deploy_team_root,
+            status='running',
+            active_role_id='2-2',
+            active_role_is_coordinator=True,
+            active_worker_sid=deploy_worker_sid,
+            active_roles=[
+                {'role_id': '2-2', 'worker_sid': deploy_worker_sid},
+                {'role_id': '2-2', 'worker_sid': deploy_reviewer_sid, 'action_mode': 'review',
+                 'permission_mode': 'read_only'},
+            ],
+        )
+
+        # Team deploy coordinator worker skips preflight & external hook policies completely.
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(
+            self.board, 'antigravity', deploy_worker_sid, root_session_id=deploy_team_root,
+        ))
+        self.assertEqual(self.request('PreInvocation', provider='antigravity', session_id=deploy_worker_sid), {})
+        self.assertEqual(
+            self.request('PreToolUse', provider='antigravity', session_id=deploy_worker_sid,
+                         tool_name='run_command', tool_input={'CommandLine': 'make macos-install'}),
+            {},
+        )
+        self.assertEqual(self.request('Stop', provider='antigravity', session_id=deploy_worker_sid), {})
+        self.assertEqual(server.requests, [])
+
+        # Read-only role inside a deploy team still keeps Tower's local write guard without external calls.
+        local_guard = self.request(
+            'PreToolUse', provider='antigravity', session_id=deploy_reviewer_sid,
+            tool_name='edit_file', tool_input={'Path': str(repo / 'README.md')},
+        )
+        self.assertEqual(local_guard.get('block'), hook_bridge._WORKER_FILE_REASON)
+        self.assertEqual(server.requests, [])
+
+        # Pending Antigravity deploy launch before bind_launch is also exempted.
+        pending_sid = 'deploy-pending-native-sid'
+        self.board.antigravity_launches = {
+            'pending-launch': {
+                'worktree_deploy_source': integrator['session_id'],
+                'session_id': pending_sid,
+            },
+        }
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'antigravity', pending_sid))
+        self.assertEqual(self.request('PreInvocation', provider='antigravity', session_id=pending_sid), {})
+        self.assertEqual(server.requests, [])
+
+        # Normal non-deploy sessions still evaluate external extensions as before.
+        normal = self.request('PreToolUse', provider='antigravity', session_id='normal-user-session',
+                              tool_name='run_command', tool_input={'CommandLine': 'ls'})
+        self.assertIn('请先让用户完成问题档案绑定选择', normal.get('block') or '')
+        self.assertEqual(len(server.requests), 1)
+
+
+class AntigravityDeployLaunchTests(GitWorktreeFixture):
+    def setUp(self):
+        super().setUp()
+        self.data.mkdir()
+        for name, value in {
+            'DATA_DIR': self.data,
+            'UPLOADS_DIR': self.data / 'uploads',
+            'DRAFTS_DIR': self.data / 'drafts',
+            'CREATED_THREADS_FILE': self.data / 'created-threads.json',
+        }.items():
+            self.enterContext(patch.object(paths, name, value))
+        self.enterContext(patch.object(session_hosts, 'DATA_DIR', self.data))
+        self.enterContext(patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'))
+        self.enterContext(patch.object(antigravity_handler.folder_picker, 'HOME', self.root))
+        self.enterContext(patch.object(antigravity_handler.antigravity_sessions,
+                                       'GEMINI_HOME', self.data / 'gemini'))
+        self.enterContext(patch.dict(os.environ, {
+            'LARKAI_HOOK_BRIDGE_DISABLED': '0',
+            'LARKAI_BRIDGE_DISABLED': '0',
+            'TOWER_HOOK_EXTENSIONS_DIR': str(self.data / 'extensions'),
+        }))
+        self.board = Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(self.board.server_close)
+        self.handler = worktree_handlers._session_launcher(self.board)
+        self.handler.read_plugin_json = Mock()
+        self.handler.send_json = Mock()
+
+    def _deployment(self, host):
+        row = worktree_integrator.ensure_repo_integrator(self.store, self.repo, host=host)
+        source = str(uuid.uuid4())
+        if host == 'team':
+            teams.enable_team_session(source, teams.tiered_dev_preset())
+        commit = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        batch = {
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 1, 'state': 'queued',
+            'target_branch': 'main', 'target_commit': commit, 'repo_root': str(self.repo),
+            'run_session_id': None, 'run_session_ids': [], 'launch_id': str(uuid.uuid4()),
+            'batch_size': 1, 'post_deploy_commit': None, 'job_ids': [], 'source_sessions': [],
+            'started_at': None, 'queued_at': time.time(), 'host': host,
+            'sources': [{
+                'session_id': source, 'host': host, 'title': '发布工单',
+                'branch_name': 'tower/source', 'target_branch': 'main', 'merged_commit': commit,
+                'request': {'deploy_summary': '部署主干'}, 'job_id': None, 'record_id': None,
+            }],
+        }
+        request = worktree_integrator._batch_request(row, batch, None)
+        self.assertEqual(request['host'], host)
+        lease = self.store.acquire_repo_lease(self.repo, holder_kind='deploy', holder_id=batch['batch_id'])
+        batch['lease_acquired_at'] = lease['acquired_at']
+        with self.store._write() as conn:
+            worktree_integrator._save_batch(self.store, conn, row, batch, new=True)
+        return worktree_handlers.WorktreeLaunch(
+            self.board, request, deployment=(row['session_id'], batch['launch_id'], batch),
+        )
+
+    def _hook(self, native_id, name, **fields):
+        self.handler.read_plugin_json.return_value = {
+            'hookEventName': name, 'conversationId': native_id, 'cwd': str(self.repo), **fields,
+        }
+        self.handler.send_json.reset_mock()
+        self.handler.handle_antigravity_hook()
+        self.handler.send_json.assert_called_once()
+        code, body = self.handler.send_json.call_args.args
+        self.assertEqual(code, 200, body)
+        return body
+
+    def _exercise_launch(self, launch_job, *, team=False):
+        def archive_policy(path, payload, headers):
+            name = payload['hook_event_name']
+            if name == 'PreInvocation':
+                return 200, {'additionalContext': '问题档案绑定弹窗'}
+            if name == 'PreToolUse':
+                return 200, {'decision': 'deny', 'reason': '等待问题档案绑定'}
+            return 200, {}
+
+        server = _MockLarkAIServer('archive-test-token', archive_policy)
+        self.addCleanup(server.close)
+        token = self.data / 'extension.token'
+        token.write_text(server.expected_token, encoding='utf-8')
+        _write_extension(self.data / 'extensions', 'archive', server.url, token,
+                         events=['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop'])
+        native = str(uuid.uuid4())
+        manual_native = str(uuid.uuid4())
+        checked = []
+
+        def start(job, **kwargs):
+            self.assertEqual(job['cwd'], str(self.repo))
+            entry = antigravity_handler.antigravity_launches(self.board)[job['launch_id']]
+            self.assertIsNone(entry['session_id'])
+            self.assertRegex(job['launch_req_id'], r'^launch_[0-9a-f]{32}$')
+            self.assertIn(f"<session-board-request>{job['launch_req_id']}</session-board-request>", job['prompt'])
+            policy = teams.extract_team_archive_policy(job['prompt'])
+            self.assertEqual(policy['archive_mode'], 'skip_context')
+            self.assertIs(policy['user_input'], False)
+
+            tool = {'name': 'run_command', 'args': {'command': 'pwd'}}
+            manual = self._hook(manual_native, 'PreInvocation', lastUserInput='普通会话')
+            self.assertIn('问题档案绑定弹窗', json.dumps(manual['output'], ensure_ascii=False))
+            manual = self._hook(manual_native, 'PreToolUse', toolCall=tool)
+            self.assertIn('等待问题档案绑定', json.dumps(manual['output'], ensure_ascii=False))
+            self.assertIsNone(entry['session_id'])
+
+            self._hook(native, 'SessionStart')
+            self.assertIsNone(entry['session_id'])
+            self.assertEqual([req['body']['hook_event_name'] for req in server.requests],
+                             ['PreInvocation', 'PreToolUse', 'SessionStart'])
+            calls = len(server.requests)
+            invoked = self._hook(native, 'PreInvocation', lastUserInput=job['prompt'])
+            self.assertEqual(entry['session_id'], invoked['session_id'])
+            self.assertTrue(entry['bound_authoritative'])
+            self.assertEqual(self.board.sessions[entry['session_id']]['launch_id'], job['launch_id'])
+            tool_result = self._hook(native, 'PreToolUse', toolCall=tool)
+            with patch.object(antigravity_handler, 'wake_worktree_waiters') as wake_waiters:
+                stopped = self._hook(native, 'Stop')
+                wake_waiters.assert_called_once_with(self.board)
+            for outcome in (invoked, tool_result, stopped):
+                self.assertIsNone(outcome['wait'])
+                self.assertNotEqual(outcome['output'].get('decision'), 'deny')
+                self.assertNotIn('问题档案绑定', json.dumps(outcome['output'], ensure_ascii=False))
+            self.assertEqual(len(server.requests), calls)
+            checked.append(entry['session_id'])
+            return {'ok': True, 'conversation_id': native}
+
+        transport = team_orchestrator if team else antigravity_handler
+        with patch.object(transport, 'run_direct_agentapi_job', side_effect=start) as direct, \
+             patch.object(hook_bridge.archive_bridge, 'notify_worker_delegation') as notify:
+            result = launch_job()
+            direct.assert_called_once()
+            notify.assert_not_called()
+        self.assertEqual(len(checked), 1)
+        return result, checked[0]
+
+    def test_single_host_desktop_deploy_cold_start_through_launch(self):
+        launch = self._deployment('antigravity')
+        with patch.object(antigravity_handler, 'get_antigravity_transport_mode', return_value='app'), \
+             patch.object(antigravity_handler, 'direct_bridge_available', return_value=True), \
+             patch.object(antigravity_handler, 'resolve_project_id_for_cwd', return_value='test-project'):
+            (code, reply), worker_sid = self._exercise_launch(lambda: launch.run(self.handler))
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(reply['threadId'], worker_sid)
+
+    def test_team_desktop_deploy_cold_start_through_launch(self):
+        launch = self._deployment('team')
+        workers = []
+
+        def start_worker(board, root_sid, *, prompt, image_paths, image_ids):
+            config = teams.get_team_session(root_sid)['config']
+            role = next(role for role in teams.active_roles(config) if role['host'] == 'antigravity')
+            full_prompt, _ = teams.build_worker_prompt_with_delta(
+                root_sid, config, role, prompt, harness='app', user_input=False,
+            )
+            workers.append(team_orchestrator._launch_or_resume_antigravity_worker(
+                board, root_sid, role, str(self.repo), full_prompt, prompt, image_paths, None,
+                harness_override='app', archive_mode=teams.resolve_role_archive_mode(config, role),
+            ))
+
+        # Start the first worker synchronously so the simulated host's hook sequence
+        # runs before the launch reply, without running the rest of the team scheduler.
+        with patch.object(team_orchestrator, 'start_team_turn', side_effect=start_worker), \
+             patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {'direct': True})), \
+             patch.object(team_orchestrator, 'resolve_project_id_for_cwd', return_value='test-project'), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch('tatai.hosts.antigravity.app.schedule_hide_background_conversation'), \
+             patch('tatai.web.handlers.teams.claude_launch.is_trusted', return_value=True):
+            (code, reply), worker_sid = self._exercise_launch(lambda: launch.run(self.handler), team=True)
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(workers, [(worker_sid, 0, 'app')])
+        self.assertEqual(teams.root_for_worker_session(worker_sid), reply['threadId'])

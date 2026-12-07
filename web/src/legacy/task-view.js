@@ -1,6 +1,111 @@
 // Showing the selected task: header, actions, inline rename and composer.
 
 let titleEditSessionId=null,titleEditError='',titleEditRequestId=0;
+const ARCHIVE_BINDING_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const archiveBindingBySession=new Map();
+let archiveBindingRequest=null;
+
+function archiveBindingKey(id,task){
+  if(!id||(typeof draft!=='undefined'&&draft)||task?.is_draft_creating||task?.is_repo_integrator
+    ||(typeof isShareGuest==='function'&&isShareGuest()))return null;
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  return scope+id
+}
+
+function safeArchiveBindingUrl(raw){
+  if(typeof raw!=='string')return null;
+  const value=raw.trim();
+  if(!/^https?:\/\/[^\s/\\?#]/i.test(value))return null;
+  try{
+    const url=new URL(value);
+    return (url.protocol==='http:'||url.protocol==='https:')&&url.hostname?url.href:null
+  }catch(e){return null}
+}
+
+function renderDetailArchiveBinding(binding){
+  const el=$('detail-archive-binding');
+  if(!el)return;
+  const title=binding?.title;
+  if(!title){
+    if(!el.hidden||el.dataset.sig){
+      el.hidden=true;
+      el.textContent='';
+      delete el.dataset.sig
+    }
+    return
+  }
+  const url=safeArchiveBindingUrl(binding.url);
+  const sig=JSON.stringify([title,url]);
+  if(el.dataset.sig===sig)return;
+  const chip=document.createElement(url?'a':'span');
+  chip.className=url?'detail-archive-binding-link':'detail-archive-binding-chip';
+  chip.title='问题档案：'+title+(url?'（点击打开）':'');
+  if(url){
+    chip.href=url;
+    chip.target='_blank';
+    chip.rel='noopener noreferrer'
+  }
+  const label=document.createElement('span');
+  label.className='detail-archive-binding-label';
+  label.textContent='问题档案 ·';
+  const name=document.createElement('span');
+  name.className='detail-archive-binding-name';
+  name.textContent=title;
+  chip.appendChild(label);
+  chip.appendChild(name);
+  el.textContent='';
+  el.appendChild(chip);
+  el.dataset.sig=sig;
+  el.hidden=false
+}
+
+function abortArchiveBindingFetch(){
+  archiveBindingRequest?.abort();
+  archiveBindingRequest=null
+}
+
+function clearArchiveBindings(){
+  archiveBindingBySession.clear();
+  renderDetailArchiveBinding(null)
+}
+
+async function refreshArchiveBinding({force=false}={}){
+  const id=selected;
+  const findTask=()=>typeof tasks!=='undefined'?tasks.find(x=>x.session_id===id):null;
+  const key=archiveBindingKey(id,findTask());
+  const uuidPattern=typeof idPattern !== 'undefined' && idPattern ? idPattern : ARCHIVE_BINDING_UUID_RE;
+  if(!key||!uuidPattern.test(id)){
+    abortArchiveBindingFetch();
+    renderDetailArchiveBinding(null);
+    return
+  }
+  if(force)abortArchiveBindingFetch();
+  if(typeof fetchBoardJson!=='function')return;
+  const cached=archiveBindingBySession.get(key);
+  if(archiveBindingRequest||(!force&&cached&&Date.now()<cached.expiresAt))return;
+  const generation=typeof selectionGeneration==='number'?selectionGeneration:0;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=typeof AbortController==='function'?new AbortController():{
+    signal:{aborted:false},
+    abort(){this.signal.aborted=true}
+  };
+  archiveBindingRequest=controller;
+  let binding=null;
+  try{
+    const data=await fetchBoardJson('/api/sessions/'+id+'/archive-binding',{signal:controller.signal});
+    const title=typeof data?.binding?.title==='string'?data.binding.title.trim():'';
+    if(data?.ok===true&&data.bound===true&&title)binding={title,url:safeArchiveBindingUrl(data.binding.url)}
+  }catch(e){
+    // The extension is optional, including when a remote board lacks this route.
+  }finally{
+    if(archiveBindingRequest===controller)archiveBindingRequest=null
+  }
+  if(controller.signal.aborted||selected!==id||key!==archiveBindingKey(id,findTask())
+    ||(typeof selectionGeneration==='number'&&generation!==selectionGeneration)
+    ||(typeof currentComputerEpoch==='function'&&epoch!==currentComputerEpoch()))return;
+  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?15000:5000)});
+  if(typeof showTask==='function'&&(cached?.binding?.title!==binding?.title||cached?.binding?.url!==binding?.url))showTask()
+}
 
 function syncTitleEditorUI(task){
   const pending=!!task&&typeof sessionMutationBusy==='function'&&sessionMutationBusy(pendingTitleOverrides,task.session_id);
@@ -106,6 +211,7 @@ function resetTitleEdit(){
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
   if(!selected){
+    renderDetailArchiveBinding(null);
     cancelTitleEdit(false);
     if(draft){renderDraft();return}
     if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
@@ -132,6 +238,8 @@ function showTask(){
     if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
   }
   syncTitleEditorUI(guest?null:task);
+  const bindingKey=archiveBindingKey(selected,task);
+  renderDetailArchiveBinding(bindingKey?archiveBindingBySession.get(bindingKey)?.binding:null);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];

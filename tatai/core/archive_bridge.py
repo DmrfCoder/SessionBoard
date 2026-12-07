@@ -1,18 +1,25 @@
 """Discover Tower extensions and send authenticated, fail-open loopback requests."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from http.client import HTTPException
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import re
 from stat import S_ISREG
+from threading import Lock
+from time import monotonic
+from unicodedata import category
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 DEFAULT_BACKEND_URL = 'http://127.0.0.1:50541'
 DEFAULT_TIMEOUT = 0.8
+DEFAULT_BINDING_TIMEOUT = 0.35
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 _LOOPBACK_AUTHORITY = re.compile(r'(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?', re.IGNORECASE | re.ASCII)
 _RUNBOOK_NOTE_LIMIT = 768
@@ -24,7 +31,15 @@ _ARCHIVE_PATHS = {
     'delegation': '/api/sessions/delegation',
     'runbook_notes': '/api/sessions/runbook-notes',
     'delegation_summary': '/api/sessions/delegation-summary',
+    'binding': '/api/internal/binding',
 }
+_BINDING_CACHE_LIMIT = 512
+_BINDING_HIT_TTL = 10
+_BINDING_MISS_TTL = 3
+_BINDING_BACKOFF_TTL = 15
+_BINDING_CACHE_LOCK = Lock()
+_BINDING_CACHE = OrderedDict()
+_BINDING_BACKOFF = {}
 
 
 @dataclass(frozen=True)
@@ -180,6 +195,22 @@ class _NoRedirect(urllib_request.HTTPRedirectHandler):
         return None
 
 
+def _open_json_request(extension, parsed, route, token, timeout, *, body=None):
+    headers = {'X-Board-Token': token, 'Host': parsed.netloc}
+    if body is not None:
+        headers['Content-Type'] = 'application/json'
+    if extension.id is not None:
+        headers['X-Tower-Extension-Id'] = extension.id.encode('utf-8')
+    req = urllib_request.Request(extension.backend_url + route, data=body, headers=headers)
+    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if not raw or len(raw) > _MAX_RESPONSE_BYTES:
+        return None
+    data = json.loads(raw.decode('utf-8'))
+    return data if isinstance(data, dict) else None
+
+
 def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
     """POST JSON to the selected endpoint with strict fail-open semantics."""
     if disabled is None:
@@ -199,24 +230,7 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extensi
         return None
     try:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        headers = {
-            'Content-Type': 'application/json',
-            'X-Board-Token': token,
-            'Host': parsed.netloc,
-        }
-        if extension.id is not None:
-            headers['X-Tower-Extension-Id'] = extension.id.encode('utf-8')
-        req = urllib_request.Request(
-            extension.backend_url + route, data=body, method='POST', headers=headers,
-        )
-        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
-        eff_timeout = max(0.05, float(timeout))
-        with opener.open(req, timeout=eff_timeout) as resp:
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-        if not raw or len(raw) > _MAX_RESPONSE_BYTES:
-            return None
-        data = json.loads(raw.decode('utf-8'))
-        return data if isinstance(data, dict) else None
+        return _open_json_request(extension, parsed, route, token, timeout, body=body)
     except urllib_error.HTTPError as exc:
         exc.close()
         return None
@@ -224,6 +238,148 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extensi
         return None
     except Exception:
         return None
+
+
+def _get_json_with_status(path, params, timeout, *, extension, token):
+    """Return (JSON or None, whether the endpoint needs a retry delay)."""
+    parsed = _validate_backend_url(extension.backend_url)
+    if parsed is None or not _valid_route(path):
+        return None, False
+    try:
+        if params:
+            separator = '&' if '?' in path else '?'
+            path += separator + urlencode(params)
+        return _open_json_request(extension, parsed, path, token, timeout), False
+    except urllib_error.HTTPError as exc:
+        exc.close()
+        return None, exc.code in {404, 405} or 500 <= exc.code < 600
+    except (OSError, HTTPException):
+        return None, True
+    except Exception:
+        return None, False
+
+
+def _get_json(path, params=None, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
+    """GET JSON from a loopback extension, failing open if it cannot be read."""
+    if disabled is None:
+        disabled = _is_disabled()
+    if disabled:
+        return None
+    extension = extension or _legacy_extension()
+    token = extension.read_token()
+    if not token:
+        return None
+    data, _ = _get_json_with_status(path, params, timeout, extension=extension, token=token)
+    return data
+
+
+def _binding_url(raw):
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if any(char.isspace() or char == '\\' or category(char) in {'Cc', 'Cf', 'Cs'} for char in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+        if parsed.scheme in {'http', 'https'} and parsed.netloc and parsed.hostname:
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def _normalize_binding(response):
+    if not response or response.get('ok') is False or response.get('bound') is False:
+        return None
+    binding = response.get('binding')
+    if not isinstance(binding, dict) or not isinstance(binding.get('title'), str):
+        return None
+    clean = ''.join(char for char in binding['title']
+                    if char.isspace() or category(char) not in {'Cc', 'Cf', 'Cs'})
+    title = ' '.join(clean.split())[:200].rstrip()
+    if not title:
+        return None
+    return {'title': title, 'url': _binding_url(binding.get('doc_url') or binding.get('url'))}
+
+
+def clear_binding_cache():
+    with _BINDING_CACHE_LOCK:
+        _BINDING_CACHE.clear()
+        _BINDING_BACKOFF.clear()
+
+
+def fetch_session_binding(session_id, *, candidate_ids=(), timeout=DEFAULT_BINDING_TIMEOUT, use_cache=True):
+    """Read the first binding found, in extension priority and session ID order."""
+    if _is_disabled():
+        return None
+    ids = []
+    for candidate in chain((session_id,), candidate_ids):
+        if isinstance(candidate, str) and (candidate := candidate.strip()) and candidate not in ids:
+            ids.append(candidate)
+            if len(ids) == 4:
+                break
+    if not ids:
+        return None
+
+    endpoints = []
+    for extension in hook_extensions():
+        if extension.enabled and 'archive_bridge' in extension.capabilities:
+            if token := extension.read_token():
+                route = extension.archive_bridge_paths.get('binding', _ARCHIVE_PATHS['binding'])
+                endpoints.append((extension, route, token))
+    if not endpoints:
+        return None
+
+    key = (tuple((ext.id, ext.backend_url, ext.token_file, route) for ext, route, _ in endpoints), tuple(ids))
+    if use_cache:
+        with _BINDING_CACHE_LOCK:
+            cached = _BINDING_CACHE.pop(key, None)
+            if cached is not None and cached[0] > monotonic():
+                _BINDING_CACHE[key] = cached
+                return cached[1].copy() if cached[1] is not None else None
+
+    binding = None
+    next_retry = float('inf')
+    for extension, route, token in endpoints:
+        backend = extension.backend_url
+        with _BINDING_CACHE_LOCK:
+            retry_at = _BINDING_BACKOFF.get(backend, 0)
+            if retry_at <= monotonic():
+                _BINDING_BACKOFF.pop(backend, None)
+                retry_at = 0
+        if retry_at:
+            next_retry = min(next_retry, retry_at)
+            continue
+        for candidate in ids:
+            data, should_back_off = _get_json_with_status(
+                route, {'session_id': candidate}, timeout, extension=extension, token=token,
+            )
+            if should_back_off:
+                retry_at = monotonic() + _BINDING_BACKOFF_TTL
+                with _BINDING_CACHE_LOCK:
+                    _BINDING_BACKOFF[backend] = retry_at
+                next_retry = min(next_retry, retry_at)
+                break
+            binding = _normalize_binding(data)
+            if binding is not None:
+                break
+        if binding is not None:
+            break
+
+    if use_cache:
+        with _BINDING_CACHE_LOCK:
+            now = monotonic()
+            # Let a cached miss expire as soon as an unavailable extension can retry.
+            if binding is None:
+                entry = (min(now + _BINDING_MISS_TTL, next_retry), None)
+            else:
+                entry = (now + _BINDING_HIT_TTL, binding.copy())
+            _BINDING_CACHE[key] = entry
+            _BINDING_CACHE.move_to_end(key)
+            if len(_BINDING_CACHE) > _BINDING_CACHE_LIMIT:
+                _BINDING_CACHE.popitem(last=False)
+    return binding
 
 
 def _notify_archive(operation, payload, timeout):

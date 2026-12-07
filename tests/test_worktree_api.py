@@ -743,6 +743,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         deploy_sid = self.integrator_batch()['run_session_id']
         self.assertEqual(start.call_args.args[1], deploy_sid)
         self.assertEqual(self.board.sessions[deploy_sid]['cwd'], str(self.repo))
+        expected['roles'] = [{**role, 'archive_mode': 'skip_context'} for role in expected['roles']]
         self.assertEqual(teams.get_team_session(deploy_sid)['config'], expected)
 
     def test_conflict_dispatch_in_current_single_and_team_session(self):

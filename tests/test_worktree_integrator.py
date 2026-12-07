@@ -253,3 +253,62 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         current = self.row()['meta']['events']
         self.assertEqual([event['merged_commit'] for event in current], [str(index) for index in range(4, 54)])
         self.launch.assert_not_called()
+
+    def test_single_host_deploy_prompt_declares_skip_context_archive_policy(self):
+        from tatai.core import teams
+
+        self.add_merge('single-host')
+        self.dispatch()
+        self.assertEqual(len(self.launched), 1)
+        _, prompt = self.launched[0]
+        self.assertTrue(prompt.startswith('【Tower 主干部署】'))
+        policy = teams.extract_team_archive_policy(prompt)
+        self.assertIsNotNone(policy)
+        self.assertEqual(policy['archive_mode'], 'skip_context')
+        self.assertIs(policy['user_input'], False)
+        self.assertEqual(policy['root_session_id'], self.row()['session_id'])
+
+    def test_team_deploy_batch_forces_skip_context_for_all_roles_without_mutating_source(self):
+        from tatai.core import teams
+
+        source_sid = str(uuid.uuid4())
+        teams.enable_team_session(source_sid, teams.tiered_dev_preset())
+        original = teams.get_team_session(source_sid, allow_migration=False)
+        self.assertEqual(original['config']['roles'][0]['archive_mode'], 'auto')
+
+        row = integration.ensure_repo_integrator(self.store, self.repo, host='team')
+        head = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        batch = {
+            'batch_id': str(uuid.uuid4()),
+            'batch_seq': 1,
+            'target_branch': 'main',
+            'target_commit': head,
+            'sources': [{
+                'session_id': source_sid,
+                'branch_name': 'tower/source',
+                'merged_commit': head,
+                'title': '原编队会话',
+                'original_task': '修复并发布',
+                'host': 'team',
+                'request': {'deploy_summary': '部署主干'},
+            }],
+        }
+        request = integration._batch_request(row, batch, None)
+        self.assertEqual(request['host'], 'team')
+        self.assertNotIn('<tower-archive-policy>', request['prompt'])
+        self.assertTrue(request['team']['roles'])
+        for role in request['team']['roles']:
+            self.assertEqual(role['archive_mode'], 'skip_context')
+            self.assertEqual(
+                teams.resolve_role_archive_mode(request['team'], role, is_coordinator=True, is_root_worker=True),
+                'skip_context',
+            )
+        reloaded = teams.get_team_session(source_sid, allow_migration=False)
+        self.assertEqual(reloaded['config']['roles'][0]['archive_mode'], 'auto')
+
+        # Cached legacy team_config on the integrator row is also upgraded to skip_context.
+        row['meta']['team_config'] = original['config']
+        manual_batch = {**batch, 'batch_seq': 2, 'sources': []}
+        manual_request = integration._batch_request(row, manual_batch, {'prompt': '手动触发部署'})
+        self.assertEqual(manual_request['host'], 'team')
+        self.assertTrue(all(role['archive_mode'] == 'skip_context' for role in manual_request['team']['roles']))

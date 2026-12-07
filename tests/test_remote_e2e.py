@@ -185,6 +185,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/folders', True),
         ('/api/projects', True),
         (f'/api/sessions/{SID}/confirmation', True),
+        (f'/api/sessions/{SID}/archive-binding', True),
         ('/api/host-icons/claude.png', True),
         ('/api/claude-usage-limits', True),
         ('/api/antigravity-transport', True),
