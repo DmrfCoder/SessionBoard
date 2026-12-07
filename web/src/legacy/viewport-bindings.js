@@ -94,12 +94,16 @@ function refreshMobileChromeSummary(){
 
   const flow=mobileChromeVisible('team-flow-bar');
   const acceptance=mobileChromeVisible('team-acceptance-bar');
+  const worktree=mobileChromeVisible('worktree-detail');
+  const collapsibleWorktree=worktree&&worktree.dataset?.integrator!=='true'&&worktree.dataset?.waiting!=='true'?worktree:null;
   const passed=acceptance?.querySelector('.team-acceptance-count.is-pass')?.textContent.match(/\d+\/\d+/)?.[0];
   const fuse=mobileChromeVisible('team-gate-ruling-bar')||flow?.querySelector('.gate-fuse_warning');
   const flowTone=flow?.dataset.tone;
   const flowLabel=fuse?'熔断':({running:'编排中',paused:'编排暂停',failed:'编排异常'})[flowTone]||'编排';
-  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ');
-  const tone=fuse?'failed':flowTone||'';
+  const worktreeBlocked=!!collapsibleWorktree?.querySelector('.worktree-auto-merge-blocked,.worktree-danger');
+  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ')
+    ||(collapsibleWorktree?(worktreeBlocked?'隔离受阻':'隔离'):'');
+  const tone=fuse?'failed':flowTone||(worktreeBlocked?'paused':'');
   updateMobileChromeButton(aux,summary||'信息',tone);
   updateMobileChromeButton($('mobile-header-restore'),summary||'展开顶栏',tone);
 
@@ -144,9 +148,10 @@ function setupMobileCollapsibleChrome(){
     const detailId=$('detail-id');
     if(detailId)observer.observe(detailId,{childList:true});
     observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
-    const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
+    const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar'),worktree=$('worktree-detail');
     if(flow)observer.observe(flow,{attributes:true,attributeFilter:['hidden','data-tone']});
-    if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']})
+    if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']});
+    if(worktree)observer.observe(worktree,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','data-integrator','data-waiting']})
   }
   function mount(){
     const button=(id,label,controls,icon,click)=>{
@@ -167,7 +172,7 @@ function setupMobileCollapsibleChrome(){
       el.addEventListener('click',click);
       return el
     };
-    const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar','⌄',()=>{
+    const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
       setMobileAuxOpen(!shell.classList.contains('mobile-aux-open'))
     });
     const hideHead=button('mobile-header-collapse','收起顶栏','detail-head','⌃',()=>{

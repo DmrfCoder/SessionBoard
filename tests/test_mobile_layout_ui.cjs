@@ -304,12 +304,46 @@ test('desktop defers mounting until a mobile viewport, including when MutationOb
   assert.equal(shell.classList.contains('mobile-aux-open'), true);
 });
 
+test('mobile worktree detail folds into top disclosure except integrator and waiting views', () => {
+  const {detail, nodes, add, mutate} = fixture();
+  const toggle = nodes.get('mobile-aux-toggle');
+  assert.match(toggle.getAttribute('aria-controls'), /\bworktree-detail\b/);
+
+  const worktree = add(detail, 'worktree-detail');
+  mutate(detail, 'childList');
+  assert.equal(toggle.firstElementChild.textContent, '隔离');
+  assert.equal(toggle.dataset.tone, '');
+
+  worktree.matchesForTest = {'.worktree-auto-merge-blocked,.worktree-danger': {}};
+  mutate(worktree, 'childList');
+  assert.equal(toggle.firstElementChild.textContent, '隔离受阻');
+  assert.equal(toggle.dataset.tone, 'paused');
+
+  worktree.dataset.integrator = 'true';
+  mutate(worktree, 'attributes', 'data-integrator');
+  assert.equal(toggle.firstElementChild.textContent, '信息');
+  assert.equal(toggle.dataset.tone, '');
+
+  delete worktree.dataset.integrator;
+  worktree.dataset.waiting = 'true';
+  mutate(worktree, 'attributes', 'data-waiting');
+  assert.equal(toggle.firstElementChild.textContent, '信息');
+
+  delete worktree.dataset.waiting;
+  const flow = add(detail, 'team-flow-bar');
+  flow.dataset.tone = 'running';
+  mutate(detail, 'childList');
+  assert.equal(toggle.firstElementChild.textContent, '编排中');
+  assert.equal(toggle.dataset.tone, 'running');
+});
+
 test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatible controls', () => {
   const css = readFileSync(resolve(__dirname, '../web/src/styles/mobile.css'), 'utf8');
   const script = legacy('viewport-bindings.js');
   assert.doesNotMatch(script, /\bstyle\s*=|\.style\b|\bonclick\s*=|setAttribute\(['"](?:style|on\w+)/i);
   assert.match(css, /^\.mobile-only-ctrl,#mobile-compose-fab,#mobile-aux-toggle\{display:none\}/m);
-  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*#shell\.mobile-detail\.mobile-chrome-ready:not\(\.mobile-aux-open\) :is\(#team-flow-bar,#team-acceptance-bar,/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*#shell\.mobile-detail\.mobile-chrome-ready:not\(\.mobile-aux-open\) :is\(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not\(\[data-integrator="true"\]\):not\(\[data-waiting="true"\]\),/);
+  assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready\.mobile-aux-open #worktree-detail:not\(\[data-integrator="true"\]\):not\(\[data-waiting="true"\]\)\{\s*max-height:min\(45dvh,340px\);overflow-y:auto/);
   assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready #composer-area:not\(\.mobile-composer-tools-open\) :is\(#team-mention-menu,/);
   for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     if (/#photo-picker|\.photo-picker|\.compose-bar-left/.test(selector)) {

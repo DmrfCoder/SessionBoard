@@ -194,12 +194,15 @@
   #shell.mobile-detail #mobile-aux-toggle,#shell.mobile-detail #mobile-header-collapse{min-height:34px;flex:none}
   #shell.mobile-detail #mobile-header-collapse{background:transparent}
   #shell.mobile-detail #detail-head.is-editing-title .mobile-only-ctrl,
-  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#detail-context-usage,.detail-actions),
+  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-context-usage,.detail-actions),
   #shell.mobile-detail.mobile-header-collapsed #detail-head,
   #shell.mobile-detail:not(.mobile-header-collapsed) #mobile-header-restore,
   #shell.mobile-detail:has(#detail-head[hidden]) #mobile-header-restore{display:none}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-head:not(.is-editing-title){
     height:auto;min-height:40px;flex-wrap:wrap;padding-bottom:4px
+  }
+  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){
+    max-height:min(45dvh,340px);overflow-y:auto
   }
   #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(#detail-archive-binding:not([hidden])){
     height:auto;min-height:56px;padding-block:4px

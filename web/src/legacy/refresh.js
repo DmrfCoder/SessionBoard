@@ -132,14 +132,17 @@ async function refreshOnce(expectedEpoch){
       Tatai.computers.syncPreferences(data.ui_preferences,(typeof currentActiveComputerId==='function'?currentActiveComputerId():'')||'local');
     }
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
-    $('total').textContent=tasks.length;
-    $('running').textContent=tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
+    const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
+    $('total').textContent=ordinary.length;
+    $('running').textContent=ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
     if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
     if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
       renderRelayConnectionStatus('online')
     }
     prefetchConversations(completedChanges);
-    const firstSession=!selected&&!draft&&tasks.find(task=>!task.is_draft_creating);
+    const firstSession=!selected&&!draft&&(
+      ordinary.find(task=>!task.is_draft_creating)||tasks.find(task=>!task.is_draft_creating)
+    );
     if(firstSession&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
       select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:firstSession.session_id,true)

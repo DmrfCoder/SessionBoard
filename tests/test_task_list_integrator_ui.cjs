@@ -6,109 +6,349 @@ const {test} = require('node:test');
 const vm = require('node:vm');
 const path = require('node:path');
 
+const web = file => readFileSync(path.join(__dirname, '../web/src', file), 'utf8');
+
 class Element {
   constructor(tagName) {
     this.tagName = tagName;
     this.children = [];
     this.dataset = {};
+    this.attributes = {};
     this.className = '';
-    this.classList = {add: name => { this.className += ' ' + name; }};
+    this.classList = {
+      add: name => { this.className += ' ' + name; },
+      contains: name => this.className.split(' ').includes(name),
+      toggle() {},
+    };
     this.listeners = {};
     this.text = '';
+    this.hidden = false;
   }
   get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
   set textContent(value) { this.text = String(value); this.children = []; }
+  get childElementCount() { return this.children.length; }
+  get firstElementChild() { return this.children[0]; }
   set innerHTML(value) {
-    // Existing sidebar icons use constant SVG. All data-bearing elements must use text.
-    assert.match(this.className, /^(project-folder|status-icon |row-pin|pin-indicator)/);
+    // Existing main-list icons use fixed SVG. Dock content must use text nodes.
+    assert.match(this.className, /^(project-folder|status-icon |row-pin|pin-indicator|pinned-group-icon|recent-finished-icon)/);
     assert.match(value, /^<svg /);
   }
-  setAttribute(name) { assert.notEqual(name, 'style'); }
-  addEventListener(name, run) { this.listeners[name] = run; }
-  append(...children) { this.children.push(...children); }
-  prepend(...children) { this.children.unshift(...children); }
-  click() { return this.listeners.click({preventDefault() {}, stopPropagation() {}}); }
-  querySelector(selector) {
-    for (const child of this.children) {
-      if (child.className.split(' ').includes(selector.slice(1))) return child;
-      const match = child.querySelector(selector);
-      if (match) return match;
-    }
-    return null;
+  setAttribute(name, value) {
+    assert.notEqual(name, 'style');
+    this.attributes[name] = String(value);
   }
+  addEventListener(name, run) { this.listeners[name] = run; }
+  insertBefore(child, reference) {
+    child.remove();
+    child.parentNode = this;
+    this.children.splice(reference ? this.children.indexOf(reference) : this.children.length, 0, child);
+  }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    }
+  }
+  append(...children) { for (const child of children) this.insertBefore(child, null); }
+  prepend(...children) { for (const child of children) this.insertBefore(child, this.children[0]); }
+  replaceChildren(...children) {
+    for (const child of [...this.children]) child.remove();
+    this.text = '';
+    this.append(...children);
+  }
+  click() { return (this.onclick || this.listeners.click)({preventDefault() {}, stopPropagation() {}}); }
+  scrollIntoView(options) { this.scrolledTo = options.block; }
+  findAll(predicate) {
+    return this.children.flatMap(child => [
+      ...(predicate(child) ? [child] : []), ...child.findAll(predicate),
+    ]);
+  }
+  querySelector(selector) { return this.findAll(child => child.classList.contains(selector.slice(1)))[0]; }
 }
 
-function setup(rows) {
+function setup(tasks) {
   const requests = [];
+  const navigated = [];
+  const ids = {
+    'integrator-dock': 'section', 'integrator-dock-toggle': 'button', 'integrator-dock-title': 'span',
+    'integrator-dock-list': 'div', 'integrator-dock-count': 'span', 'integrator-dock-summary': 'span',
+    'total': 'strong', 'running': 'strong', 'list': 'nav', 'list-quick-utils': 'div', 'host-filters-slot': 'div',
+  };
+  const elements = Object.fromEntries(Object.entries(ids).map(([id, tag]) => [id, new Element(tag)]));
+  const doc = {
+    createElement: tag => new Element(tag), querySelectorAll: () => [],
+    createTextNode: text => Object.assign(new Element('#text'), {textContent: text}),
+  };
   const context = vm.createContext({
-    document: {createElement: tag => new Element(tag), querySelectorAll: () => []},
+    document: doc, $: id => elements[id] || null,
     localStorage: {getItem: key => key === 'board-list-mode' ? 'project' : null, setItem() {}},
-    tasks: rows, selected: null,
+    tasks, selected: null, list: elements.list, listSignature: '', draft: null,
     boardPath: value => value,
+    navigateToTask(id) { navigated.push(id); context.selected = id; context.renderList(); },
     hostIcon: () => new Element('span'),
-    uiText: (_key, fallback) => fallback,
     dateTime: new Intl.DateTimeFormat('zh-CN'),
+    matchMedia: () => ({matches: false}),
+    // Leave search debounce queued. Tests can deliver message hits explicitly.
+    setTimeout: () => 1, clearTimeout() {},
     fetch: async (url, options) => {
       requests.push({url, body: JSON.parse(options.body)});
       return {ok: true};
     },
+    fetchBoardJson: async () => ({sessions: context.tasks}),
+    serverMessages: [], showTask() {}, prefetchConversations() {},
+    syncFailed: false, shownStamp: '', lastMessagesAt: 0,
+    refreshQuestions() {}, refreshMessages() {}, refreshFollowup() {}, showSync() {},
   });
-  const files = ['task-row.js', 'worktree.js', 'task-list.js'].map(name =>
-    readFileSync(path.join(__dirname, '../web/src/legacy', name), 'utf8'));
-  vm.runInContext(files.join('\n') + '\nrenderList=()=>{};', context);
-  return {context, requests};
+  const files = ['i18n', 'task-row', 'worktree', 'task-list', 'conversation', 'refresh', 'draft'];
+  vm.runInContext(files.map(name => web('legacy/' + name + '.js')).join('\n'), context);
+  return {
+    context, requests, navigated, elements,
+    dock: elements['integrator-dock'], toggle: elements['integrator-dock-toggle'],
+    dockList: elements['integrator-dock-list'], summary: elements['integrator-dock-summary'],
+  };
 }
 
-function row(sessionId, fields = {}) {
-  return {session_id: sessionId, title: sessionId, project_name: '示例仓库', project_root: '/team/repo',
+function task(id, fields = {}) {
+  return {session_id: id, title: id, project_name: '示例仓库', project_root: '/team/repo',
     status: 'completed', created_at: 1733540000, updated_at: 1733540000, ...fields};
 }
 
-test('repository integrator is first in its project even when globally pinned and stays after batch archive', async () => {
-  const first = row('integrator', {is_repo_integrator: true, pinned: true, created_at: 100});
-  const second = row('newest', {created_at: 1733540020});
-  const other = row('other', {project_root: '/another/repo', is_repo_integrator: true});
-  const {context, requests} = setup([second, first, other]);
-  const groups = context.listRows();
-  assert.equal(groups.length, 2);
-  assert.deepEqual(groups.map(group => group.querySelector('.project-name').textContent).join(','), '示例仓库,示例仓库');
-  assert.equal(groups[0].querySelector('.project-archive').hidden, true);
-  const project = groups[1];
-  const ids = group => group.querySelector('.project-children').children.map(child => child.dataset.sessionId);
-  assert.deepEqual(ids(project), ['integrator', 'newest']);
-  project.querySelector('.project-head').click();
-  assert.deepEqual(ids(context.listRows()[1]), ['integrator']);
-  await project.querySelector('.project-archive').click();
-  assert.deepEqual(requests, [{url: '/api/sessions/newest/archive', body: {archived: true}}]);
-  assert.equal(first.board_archived, undefined);
-  assert.deepEqual(ids(context.listRows()[1]), ['integrator']);
+function integrator(id, info = {}, fields = {}) {
+  return task(id, {is_repo_integrator: true, integrator: info, ...fields});
+}
+
+function setupDesktopStartup(tasks, {search = '', hydratedSelectedId = null} = {}) {
+  const {context} = setup(tasks);
+  const selections = [];
+  Object.assign(context, {
+    matchMedia: query => ({matches: query === '(min-width:761px)'}),
+    location: {pathname: '/', search},
+    history: {length: 1, replaceState(state) { this.state = state; }},
+    boardBase: '', URLSearchParams, idPattern: /^[\w-]+$/,
+    hydratedSelectedId,
+  });
+  vm.runInContext(web('legacy/navigation.js'), context);
+  // Exercise startup navigation and URL resolution, without fetching conversation details.
+  context.select = (id, markAsRead) => {
+    selections.push({id, markAsRead});
+    context.selected = id;
+  };
+  return {context, selections};
+}
+
+const rows = root => root.findAll(child => child.classList.contains('task-swipe')).map(row => row.dataset.sessionId);
+const dockIds = dock => dock.children.map(row => row.dataset.sessionId);
+
+test('integrators never enter recent, pinned, project, search, status or archived results', () => {
+  const active = integrator('integrator', {}, {pinned: true, status: 'running', unread: true, provider: 'claude'});
+  const archived = integrator('archived-integrator', {}, {board_archived: true, project_root: '/other', unread: true});
+  const ordinary = task('ordinary');
+  const {context, elements} = setup([active, ordinary, archived]);
+
+  context.renderList();
+  assert.deepEqual(rows(elements.list), ['ordinary']);
+  assert.equal(elements.list.querySelector('.project-count').textContent, '1');
+  assert.equal(elements.list.querySelector('.project-unread'), undefined);
+  assert.equal(elements['host-filters-slot'].hidden, true);
+  assert.equal(elements.list.querySelector('.status-filter-archived').textContent, '已归档0');
+  assert.equal(elements['list-quick-utils'].querySelector('.archive-toggle'), undefined);
+  assert.equal(elements.list.querySelector('.pinned-group'), undefined);
+
+  context.setListMode('recent');
+  assert.deepEqual(rows(elements.list), ['ordinary']);
+  context.setTaskSearch('integrator');
+  vm.runInContext("contentSearchHits.set('integrator',{snippet:'found',match_count:2})", context);
+  context.renderList();
+  assert.deepEqual(rows(elements.list), []);
+  context.setTaskSearch('');
+  context.setStatusFilter('running');
+  assert.deepEqual(rows(elements.list), []);
+  active.status = 'completed';
+  vm.runInContext("runningRecentFinished.set('integrator',Date.now())", context);
+  context.renderList();
+  assert.equal(elements.list.querySelector('.recent-finished-group'), undefined);
+  context.setStatusFilter('unread');
+  assert.deepEqual(rows(elements.list), []);
+  context.setStatusFilter('archived');
+  assert.deepEqual(rows(elements.list), []);
 });
 
-test('repository integrator row shows its badge and refreshes the subtitle with each deployment state', () => {
+test('project batch archive removes the empty project and skips integrators', async () => {
+  const active = integrator('integrator', {}, {pinned: true});
+  const ordinary = task('ordinary');
+  const {context, requests, elements, dock} = setup([active, ordinary, integrator('other', {}, {project_root: '/other'})]);
+  context.renderList();
+  const archive = elements.list.querySelector('.project-archive');
+  await archive.click();
+  assert.deepEqual(requests, [{url: '/api/sessions/ordinary/archive', body: {archived: true}}]);
+  assert.equal(active.board_archived, undefined);
+  assert.equal(elements.list.querySelector('.project-group'), undefined);
+  assert.equal(dock.hidden, false);
+  await context.setProjectArchived([active], true);
+  assert.equal(requests.length, 1);
+  context.setStatusFilter('archived');
+  assert.deepEqual(rows(elements.list), ['ordinary']);
+});
+
+test('polling and draft creation count only ordinary sessions in the sidebar totals', async () => {
+  const active = integrator('integrator', {status: 'deploying'}, {status: 'running'});
+  const {context, elements} = setup([active, task('running-task', {status: 'running'}), task('done')]);
+  await context.refreshOnce();
+  assert.equal(elements.total.textContent, '2');
+  assert.equal(elements.running.textContent, '1');
+  assert.equal(elements['integrator-dock-summary'].textContent, '1 个发布中');
+  context.tasks = [active, task('draft-1', {is_draft_creating: true})];
+  context.renderPendingNewSessions();
+  assert.equal(elements.total.textContent, '1');
+  assert.equal(elements.running.textContent, '1');
+});
+
+test('desktop refresh defaults to the first ordinary session after integrators and pending drafts', async () => {
+  const entry = integrator('integrator');
+  const mixed = [entry, task('creating', {is_draft_creating: true}), task('ordinary')];
+  for (const [tasks, search, expected] of [
+    [mixed, '', 'ordinary'],
+    [mixed, '?task=integrator', 'integrator'],
+    [[entry], '', 'integrator'],
+  ]) {
+    const {context, selections} = setupDesktopStartup(tasks, {search});
+    await context.refreshOnce();
+    assert.deepEqual(selections, [{id: expected, markAsRead: true}]);
+  }
+});
+
+test('desktop cached navigation defaults to the first unarchived ordinary session', () => {
+  const entry = integrator('integrator');
+  const mixed = [entry, task('archived', {board_archived: true}), task('ordinary')];
+  for (const [tasks, options, expected] of [
+    [mixed, {}, 'ordinary'],
+    [mixed, {search: '?task=integrator'}, 'integrator'],
+    [mixed, {hydratedSelectedId: 'integrator'}, 'integrator'],
+    [[entry], {}, 'integrator'],
+    [[task('archived', {board_archived: true})], {}, 'archived'],
+  ]) {
+    const {context, selections} = setupDesktopStartup(tasks, options);
+    context.initNavigation();
+    assert.deepEqual(selections, [{id: expected, markAsRead: true}]);
+    assert.equal(context.history.state.taskId, expected);
+  }
+});
+
+test('dock hides without integrators and polling only updates its header while collapsed', () => {
+  const ordinary = task('ordinary');
+  const info = {status: 'idle'};
+  const entry = integrator('integrator', info);
+  const {context, elements, dock, toggle, dockList, summary} = setup([ordinary]);
+  context.renderList();
+  const mainRow = elements.list.querySelector('.task-swipe');
+  assert.equal(dock.hidden, true);
+  context.tasks = [ordinary, entry];
+  context.renderList();
+  assert.equal(dock.hidden, false);
+  assert.equal(elements['integrator-dock-count'].textContent, '1');
+  for (const [fields, tone, label] of [
+    [{}, 'idle', '全部空闲'],
+    [{pending_merge_count: 3, pending_deploy_count: 2}, 'queued', '待合回 3 · 待部署 2'],
+    [{pending_merge_count: 0, pending_deploy_count: 0, pending: true}, 'queued', '1 个排队'],
+    [{pending: false, status: 'deploying'}, 'deploying', '1 个发布中'],
+    [{status: 'blocked'}, 'blocked', '1 个受阻'],
+  ]) {
+    Object.assign(info, fields);
+    context.renderList();
+    assert.equal(toggle.dataset.tone, tone);
+    assert.equal(summary.textContent, label);
+    assert.equal(toggle.attributes['aria-expanded'], 'false');
+    assert.equal(dockList.hidden, true);
+    assert.equal(elements.list.querySelector('.task-swipe'), mainRow);
+  }
+  toggle.click();
+  assert.equal(dockList.hidden, false);
+  toggle.click();
+  info.status = 'idle';
+  context.renderList();
+  assert.equal(dockList.hidden, true);
+  context.tasks = [ordinary];
+  context.renderList();
+  assert.equal(dock.hidden, true);
+});
+
+test('expanded rows sort by severity and project, navigate without actions and refresh in place', () => {
   const info = {status: 'idle', last_deployed_commit: '123456789abcdef'};
-  const task = row('integrator', {is_repo_integrator: true, integrator: info});
-  const {context} = setup([task]);
-  const subtitle = () => {
-    const group = context.listRows()[0];
-    const top = group.querySelector('.task-top');
-    const title = top.querySelector('.task-title');
-    assert.deepEqual(title.children.map(child => child.textContent), ['集成与发布', '示例仓库']);
-    assert.equal(title.children[0], title.querySelector('.task-integrator-badge'));
-    assert.deepEqual(top.children, [title, top.querySelector('.task-time')]);
-    const bottom = group.querySelector('.task-bottom');
-    assert.deepEqual(bottom.children, [bottom.querySelector('.task-integrator-subtitle')]);
-    return bottom.textContent;
-  };
-  assert.equal(subtitle(), '空闲 · 已部署 12345678');
-  const signature = context.worktreeRowSignature(task);
-  Object.assign(info, {pending_merge_count: 3, pending_deploy_count: 2});
-  assert.equal(subtitle(), '待合回 3 · 待部署 2');
-  assert.notEqual(context.worktreeRowSignature(task), signature);
-  info.status = 'deploying';
-  info.active_batch = {batch_seq: 8, batch_size: 2, state: 'started'};
-  assert.equal(subtitle(), '第 8 批发布中（含 2 笔改动）');
-  info.status = 'blocked';
-  info.latest_batch = {...info.active_batch, state: 'blocked'};
-  delete info.active_batch;
-  assert.equal(subtitle(), '第 8 批部署受阻');
+  const entry = integrator('idle', info, {project_name: '<img src=x>'});
+  const queued = integrator('queued', {pending_deploy_count: 2});
+  const publishing = integrator('publishing', {status: 'deploying'});
+  const b = integrator('blocked-b', {status: 'blocked'}, {project_name: 'Repo B'});
+  const a = integrator('blocked-a', {status: 'blocked'}, {project_name: 'Repo A'});
+  const {context, toggle, dockList, navigated, summary} = setup([entry, queued, b, publishing, a]);
+  context.renderList();
+  assert.equal(summary.textContent, '2 个受阻');
+  toggle.click();
+  assert.equal(toggle.attributes['aria-expanded'], 'true');
+  assert.deepEqual(dockIds(dockList), ['blocked-a', 'blocked-b', 'publishing', 'queued', 'idle']);
+  const row = dockList.children.at(-1);
+  assert.equal(row.tagName, 'a');
+  assert.equal(row.href, '/?task=idle');
+  assert.deepEqual(row.children.map(el => el.className), ['integrator-dock-dot', 'integrator-dock-row-text']);
+  assert.equal(row.querySelector('.integrator-dock-project').textContent, '<img src=x>');
+  assert.equal(row.querySelector('.integrator-dock-subtitle').textContent, '空闲 · 已部署 12345678');
+  assert.deepEqual(dockList.findAll(el => el.tagName === 'button'), []);
+  row.click();
+  assert.deepEqual(navigated, ['idle']);
+  assert.equal(row.attributes['aria-current'], 'page');
+
+  Object.assign(info, {status: 'deploying', active_batch: {batch_seq: 8, batch_size: 2, state: 'started'}});
+  context.renderList();
+  assert.equal(dockList.hidden, false);
+  assert.deepEqual(dockIds(dockList), ['blocked-a', 'blocked-b', 'idle', 'publishing', 'queued']);
+  assert.equal(dockList.children[2], row);
+  assert.equal(row.dataset.tone, 'deploying');
+  assert.equal(row.querySelector('.integrator-dock-subtitle').textContent, '第 8 批发布中（含 2 笔改动）');
+  context.navigateToTask('queued');
+  assert.equal(row.attributes['aria-current'], 'false');
+  assert.equal(dockList.children.at(-1).attributes['aria-current'], 'page');
+});
+
+test('only the explicit Worktree handoff reveals and anchors an integrator selected through navigation', () => {
+  const entry = integrator('integrator', {status: 'deploying'});
+  const {context, toggle, dockList, dock, navigated} = setup([task('ordinary'), entry]);
+  context.navigateToTask('integrator');
+  assert.equal(dockList.hidden, true);
+  context.openWorktreeBatch('integrator', 'batch-2', 2);
+  assert.equal(toggle.attributes['aria-expanded'], 'true');
+  assert.equal(dockList.children[0].attributes['aria-current'], 'page');
+  assert.equal(dockList.children[0].scrolledTo, 'nearest');
+  assert.equal(vm.runInContext('pendingWorktreeBatch.batchId', context), 'batch-2');
+
+  context.tasks = [];
+  toggle.click();
+  context.openWorktreeBatch('arrives-on-poll', null, null);
+  assert.equal(dock.hidden, true);
+  context.tasks = [integrator('arrives-on-poll')];
+  context.renderList();
+  assert.equal(dockList.hidden, false);
+  assert.equal(dockList.children[0].attributes['aria-current'], 'page');
+  assert.equal(dockList.children[0].scrolledTo, 'nearest');
+  assert.deepEqual(navigated, ['integrator', 'integrator', 'arrives-on-poll']);
+});
+
+test('dock markup, styles and localized strings preserve CSP and touch targets', () => {
+  const html = web('index.html');
+  const dock = html.match(/<nav id="list"[^]*?<\/nav>\s*(<section id="integrator-dock"[^]*?<\/section>)\s*<footer class="sidebar-footer"/)?.[1];
+  assert.ok(dock, 'dock sits between the main list and quota footer');
+  assert.match(dock, /<section[^>]+ hidden>/);
+  assert.match(dock, /aria-expanded="false" aria-controls="integrator-dock-list"/);
+  assert.match(dock, /id="integrator-dock-list"[^>]+ hidden>/);
+  assert.doesNotMatch(dock, /\b(?:style|on\w+)\s*=/i);
+  const js = web('legacy/task-list.js').split('const integratorDockTones=')[1].split('function unarchivedPool')[0];
+  assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|\.style\b|setAttribute\(['"]style/);
+  const css = web('styles/worktree.css');
+  assert.match(css, /\.integrator-dock-list\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
+  assert.match(css, /@media \(pointer: coarse\)\s*\{[^}]*integrator-dock-row[^}]*min-height:\s*44px/);
+  for (const locale of ['zh-CN', 'en-US']) {
+    const dictionary = web('i18n/' + locale + '.js');
+    assert.match(dictionary, /integratorDock:\s*\{[^}]*title:/);
+    for (const key of ['expand', 'collapse', 'blocked', 'deploying', 'queued', 'pendingMerge', 'pendingDeploy', 'idle']) {
+      assert.ok(dictionary.match(/integratorDock: \{[^]*?\n  \},/)[0].includes(key + ':'));
+    }
+  }
 });

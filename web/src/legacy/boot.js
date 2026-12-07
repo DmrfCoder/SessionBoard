@@ -13,8 +13,9 @@ function hydrateInitialBoardCache(){
   if(typeof hydratedSelectedId!=='undefined')hydratedSelectedId=cached.selected||null;
   if(cached.installedHosts&&typeof setInstalledHosts==='function')setInstalledHosts(cached.installedHosts);
   const totalEl=$('total'),runEl=$('running');
-  if(totalEl)totalEl.textContent=String(tasks.length);
-  if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running').length);
+  const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
+  if(totalEl)totalEl.textContent=String(ordinary.length);
+  if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running').length);
 }
 
 $('approve').addEventListener('click',()=>decide('accept'));
