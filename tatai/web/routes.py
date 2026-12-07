@@ -31,7 +31,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import worktree_integrator
+from tatai.core import archive_bridge, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -52,7 +52,10 @@ from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
 from tatai.hosts import registry as host_registry
 from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
-from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path, validate_next_path
+from tatai.web.auth import (
+    DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path,
+    is_visual_sandbox_path, validate_next_path,
+)
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences, set_custom_session_title
@@ -60,6 +63,7 @@ from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
     APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
+    VISUAL_SANDBOX_HTML,
 )
 from tatai.web.summary import get_service_activity, get_summary
 
@@ -68,6 +72,7 @@ _LOG = logging.getLogger(__name__)
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
 DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -189,6 +194,11 @@ MERMAID_FRAME_CSP = (
     "default-src 'none'; script-src {origins}; style-src 'unsafe-inline' {origins}; img-src data: blob:; "
     "font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}"
 )
+VISUAL_SANDBOX_CSP = (
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; "
+    "object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {origins}"
+)
 MERMAID_HOST_RE = re.compile(r'(\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9.-]+)(?::([0-9]{1,5}))?')
 
 
@@ -213,18 +223,36 @@ def _is_mermaid_local_host(host):
     return address.is_loopback or address.is_link_local or address.is_private
 
 
-def get_mermaid_frame(self, path, match):
-    port = self.server.server_port
+def _frame_origins(port, host):
     origins = [f'http://127.0.0.1:{port}', f'http://localhost:{port}']
-    host = self.headers.get('Host', '')
     if _is_mermaid_local_host(host) and f'http://{host}' not in origins:
         origins.append(f'http://{host}')
+    return ' '.join(origins)
+
+
+def get_mermaid_frame(self, path, match):
+    origins = _frame_origins(self.server.server_port, self.headers.get('Host', ''))
     self.send_bytes(
         200,
         MERMAID_FRAME_HTML,
         'text/html; charset=utf-8',
         cache='no-cache',
-        extra_headers={'Content-Security-Policy': MERMAID_FRAME_CSP.format(origins=' '.join(origins))},
+        extra_headers={'Content-Security-Policy': MERMAID_FRAME_CSP.format(origins=origins)},
+    )
+
+
+def get_visual_sandbox(self, path, match):
+    origins = _frame_origins(self.server.server_port, self.headers.get('Host', ''))
+    self.send_bytes(
+        200,
+        VISUAL_SANDBOX_HTML,
+        'text/html; charset=utf-8',
+        cache='no-cache',
+        extra_headers={
+            'Content-Security-Policy': VISUAL_SANDBOX_CSP.format(origins=origins),
+            'X-Frame-Options': 'SAMEORIGIN',
+            'Referrer-Policy': 'no-referrer',
+        },
     )
 
 
@@ -960,6 +988,31 @@ def get_quota_usage(self, path, match):
                                            refresh=params['refresh'] == '1', session_info=session_info,
                                            codex_roots=codex_project_roots())
     self.send_json(200, report)
+
+
+def get_archive_binding(self, path, match):
+    from tatai.core import teams
+
+    if self.current_principal().kind == 'share_guest':
+        self.send_json(403, {'error': 'forbidden'})
+        return
+
+    session_id = match.group(1)
+    with self.server.lock:
+        task = self.server.sessions.get(session_id)
+        if task is not None:
+            task = dict(task)
+    if (task and task.get('is_repo_integrator')) or worktree_integrator.integrator_row(self.server, session_id):
+        self.send_json(200, {'ok': True, 'bound': False, 'binding': None})
+        return
+    if task is None and not teams.has_team_history(session_id):
+        self.send_json(404, {'error': 'task not observed'})
+        return
+
+    aliases = (teams.resolve_single_model_target(session_id), (task or {}).get('native_session_id'))
+    candidates = tuple(dict.fromkeys(sid for sid in aliases if sid and sid != session_id))
+    binding = archive_bridge.fetch_session_binding(session_id, candidate_ids=candidates)
+    self.send_json(200, {'ok': True, 'bound': binding is not None, 'binding': binding})
 
 
 def get_messages(self, path, match):
@@ -1805,6 +1858,7 @@ GET_ROUTES = [
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
     (lambda path: is_preview_frame_path(path), get_preview_frame),
     (is_mermaid_frame_path, get_mermaid_frame),
+    (is_visual_sandbox_path, get_visual_sandbox),
     (lambda path: path == '/assets/mermaid-frame.js', get_mermaid_frame_js),
     (lambda path: path == '/assets/mermaid-frame.css', get_mermaid_frame_css),
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
@@ -1833,6 +1887,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
     (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),

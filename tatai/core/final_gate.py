@@ -268,23 +268,33 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     }
 
 
-def has_heavy_delivery_signal(*, turn_user_prompt='', user_goal='', draft='', pure_query=False):
-    """Recognize execution requests and completion claims for routing to the full gate."""
-    def matches(pattern, text):
-        for clause in _DELIVERY_CLAUSE_RE.split(text or ''):
-            clause = re.sub(r'^\s*(?:[-*>#]+|\d+[.)、]|@[\w-]+)\s*', '', clause).strip()
-            clause = clause.replace('**', '').replace('`', '')
-            if pattern.search(clause) and not _DEFERRED_DELIVERY_RE.search(clause):
-                return True
-        return False
+def _matches_delivery_clause(pattern, text):
+    for clause in _DELIVERY_CLAUSE_RE.split(text or ''):
+        clause = re.sub(r'^\s*(?:[-*>#]+|\d+[.)、]|@[\w-]+)\s*', '', clause).strip()
+        clause = clause.replace('**', '').replace('`', '')
+        if pattern.search(clause) and not _DEFERRED_DELIVERY_RE.search(clause):
+            return True
+    return False
 
-    if matches(_HEAVY_COMPLETION_RE, draft):
-        return True
+
+def has_heavy_delivery_request(*, turn_user_prompt='', user_goal='', pure_query=False):
+    """Recognize explicit user heavy-delivery orders (excluding draft prose)."""
     if pure_query:
         return False
     if not goal_anchor.is_substantive_goal(turn_user_prompt) or goal_anchor.is_short_choice_approval(turn_user_prompt):
         turn_user_prompt = goal_anchor.strip_continue_goal_prefix(user_goal)
-    return matches(_HEAVY_REQUEST_RE, turn_user_prompt)
+    return _matches_delivery_clause(_HEAVY_REQUEST_RE, turn_user_prompt)
+
+
+def has_heavy_delivery_signal(*, turn_user_prompt='', user_goal='', draft='', pure_query=False):
+    """Recognize execution requests and completion claims for routing to the full gate."""
+    if _matches_delivery_clause(_HEAVY_COMPLETION_RE, draft):
+        return True
+    return has_heavy_delivery_request(
+        turn_user_prompt=turn_user_prompt,
+        user_goal=user_goal,
+        pure_query=pure_query,
+    )
 
 
 def classify_gate_mode(team_cfg, turn_ctx):
@@ -315,6 +325,9 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
     has_activity = any(
         turn_ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed')
     )
+    heavy_request = turn_ctx.get('heavy_delivery_request')
+    if heavy_request or turn_ctx.get('has_evidenced_heavy_delivery'):
+        return 'full', 'fail_up_heavy_delivery'
     if (
         turn_ctx.get('pure_query')
         and not unmet_required
@@ -324,6 +337,8 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         and (not has_activity or turn_ctx.get('read_only_investigation_only'))
     ):
         return 'skip', 'pure_query'
+    if not has_activity and not unmet_required and heavy_request is False and turn_ctx.get('discussion_or_planning'):
+        return 'skip', 'discussion_or_planning'
     if turn_ctx.get('heavy_delivery'):
         return 'full', 'fail_up_heavy_delivery'
     if turn_ctx.get('prior_tree_verified') and not turn_ctx.get('changed_files') and not turn_ctx.get('workspace_changed'):
@@ -402,6 +417,12 @@ def _bounded_receipts(receipts, *, budget=RECEIPTS_BUDGET, item_limit=RECEIPT_LI
             'reply': '',
             'changed_files': [_clip_head_tail(path, 250) for path in receipt['changed_files'][:6]],
         }
+        for meta_key in final_gate_evidence.RECEIPT_EXECUTION_META_KEYS:
+            raw_val = receipt.get(meta_key)
+            if isinstance(raw_val, str):
+                cleaned_val = raw_val.strip()
+                if cleaned_val:
+                    row[meta_key] = _clip_head_tail(cleaned_val, 64)
         overhead = len(json.dumps(row, ensure_ascii=False)) + (2 if bounded else 0)
         if remaining - overhead <= len(_OMISSION) + 1:
             break
@@ -619,6 +640,9 @@ def _distill_early_receipt_milestones(omitted_receipts, *, budget=EARLY_MILESTON
             'changed_files': [],
             'digest': _milestone_digest(lines, 240 if has_operation_or_result else 48),
         }
+        raw_model = receipt.get('model')
+        if isinstance(raw_model, str) and raw_model.strip():
+            row['model'] = _clip_json_text(raw_model.strip(), 40)
         size = _json_size(row) + (2 if selected else 0)
         # Only routine digests yield budget to filenames. Evidence lines go first.
         if size <= remaining - (0 if has_operation_or_result else path_reserve):

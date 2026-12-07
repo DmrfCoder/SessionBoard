@@ -1,4 +1,4 @@
-// Overlays above the conversation: the settings panel and the image lightbox.
+// Overlays above the conversation: the settings panel and the preview lightbox.
 
 function closeSettings(){
   if($('settings-panel').hidden)return;
@@ -54,6 +54,7 @@ function shouldSwallowPopoverClick(event){
 
 // Images in the conversation and the pending ones open over the page: tap/click to close, pinch or wheel to zoom and drag to pan.
 let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false,lightboxSettleTimer=0;
+let lightboxVisual=null;
 let lightboxScale=1,lightboxTx=0,lightboxTy=0,lightboxSuppressClickUntil=0,lightboxSafariGesture=null;
 
 function lightboxSlideStride(){
@@ -199,8 +200,52 @@ function renderLightboxCurrent(){
   }
 }
 
+function showLightbox(box,wasHidden){
+  lightboxSuppressClickUntil=0;
+  box.hidden=false;
+  if(wasHidden&&!draft&&!history.state?.sbLightbox)history.pushState({...(history.state||{}),sbLightbox:true},'',location.pathname+location.search);
+  $('lightbox-close')?.focus?.()
+}
+
+function unmountVisualLightbox(box){
+  const visual=lightboxVisual;
+  if(!visual)return null;
+  lightboxVisual=null;
+  visual.unmount?.();
+  $('lightbox-visual').hidden=true;
+  $('lightbox-image').hidden=false;
+  box.classList.remove('is-visual');
+  box.setAttribute('aria-label',visual.previousLabel);
+  return visual.trigger;
+}
+
+function openVisualLightbox(rawHtml,title){
+  const box=$('lightbox'),stage=$('lightbox-visual'),visual=Tatai.visual;
+  if(!stage||!visual)return;
+  const wasHidden=box.hidden;
+  unmountVisualLightbox(box);
+  const preview={previousLabel:box.getAttribute('aria-label')||'',trigger:document.activeElement};
+  lightboxVisual=preview;
+  lightboxGallery=[];
+  lightboxIndex=0;
+  lightboxSwipeEnabled=false;
+  resetLightboxZoom();
+  for(const id of ['lightbox-image','lightbox-prev','lightbox-next','lightbox-caption']){
+    const node=$(id);
+    if(node)node.hidden=true;
+  }
+  stage.hidden=false;
+  box.classList.add('is-visual');
+  box.setAttribute('aria-label',title);
+  showLightbox(box,wasHidden);
+  preview.unmount=visual.mountHtml(stage,rawHtml,{title,mode:'lightbox',
+    onEscape:()=>closeLightbox(),onError:()=>closeLightbox()
+  });
+}
+
 function openLightbox(src,alt,gallery=null,index=0,opts=null){
   const box=$('lightbox'),wasHidden=box.hidden;
+  unmountVisualLightbox(box);
   if(Array.isArray(gallery)&&gallery.length>1){
     lightboxGallery=gallery.map(item=>({src:item.src,alt:item.alt||'图片'}));
     lightboxIndex=Number.isInteger(index)?Math.max(0,Math.min(lightboxGallery.length-1,index)):0;
@@ -210,10 +255,7 @@ function openLightbox(src,alt,gallery=null,index=0,opts=null){
   }
   lightboxSwipeEnabled=!!(lightboxGallery.length>1&&opts?.swipe!==false);
   renderLightboxCurrent();
-  lightboxSuppressClickUntil=0;
-  box.hidden=false;
-  if(wasHidden&&!draft&&!history.state?.sbLightbox)history.pushState({...(history.state||{}),sbLightbox:true},'',location.pathname+location.search);
-  $('lightbox-close')?.focus?.()
+  showLightbox(box,wasHidden);
 }
 
 function stepLightbox(delta,opts=null){
@@ -265,6 +307,8 @@ function closeLightbox(fromHistory=false){
   const box=$('lightbox');
   if(box.hidden)return;
   box.hidden=true;
+  const trigger=unmountVisualLightbox(box);
+  if(trigger?.isConnected)trigger.focus();
   lightboxSuppressClickUntil=0;
   lightboxGallery=[];
   lightboxIndex=0;

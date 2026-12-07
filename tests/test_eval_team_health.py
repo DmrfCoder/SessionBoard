@@ -112,11 +112,19 @@ class TestEvalTeamHealth(unittest.TestCase):
             )
             self.assertEqual(report['current']['counts']['turns'], 0)
             self.assertFalse(report['current']['layer3_guardrails']['sample_sufficient'])
+            self.assertEqual(report['current']['layer1_pyramid']['low_risk_asset_demoted_count'], 0)
+            self.assertEqual(report['current']['layer2_efficiency']['auto_review_sharded_count'], 0)
+            self.assertEqual(report['current']['layer2_efficiency']['missing_review_guard_count'], 0)
+            self.assertIsNone(report['current']['layer2_efficiency']['receipt_model_metadata_rate'])
             self.assertEqual(report['verdict']['code'], 'insufficient_sample')
             self.assertIn('样本不足', report['verdict']['label'])
             self.assertIsNone(report['baseline'])
             md = eval_team_health.render_markdown(report)
             self.assertIn('样本不足', md)
+            self.assertIn('低风险资产降阶 (`low_risk_assets`) 0 次', md)
+            self.assertIn('自动分片审查 (`auto_sharded_review`) 0 次', md)
+            self.assertIn('缺独立审查拦截 (`missing_independent_review_guard`) 0 次', md)
+            self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) -', md)
         finally:
             os.chmod(self.db_path, 0o644)
 
@@ -785,6 +793,209 @@ class TestEvalTeamHealth(unittest.TestCase):
         self.assertIn('Review 分流 (`review_routed_from`) 2 次', md)
         self.assertIn('协调者轮换 (`coordinator_*`) 1 次', md)
         self.assertIn('第 2+ 轮 Review 仍 REVISE (`review_round>=2`) 2 次', md)
+
+    def test_first_principles_telemetry_counters_and_edges(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_fp', 'tiered-dev', base_ts)
+
+        # Out-of-window turn (must be excluded from all counters)
+        t_old = base_ts - 7200
+        b.add_entry('s_fp', 'user', text='窗口外旧任务', created_at=t_old)
+        b.add_entry(
+            's_fp', 'system', role_id='3-1', text='old guard',
+            meta={'missing_independent_review_guard': True}, created_at=t_old + 10,
+        )
+        b.add_entry(
+            's_fp', 'handoff', role_id='3-1',
+            meta={'code_demoted_from': '2-1', 'code_demote_reason': 'low_risk_assets'}, created_at=t_old + 20,
+        )
+
+        # Turn 1: coordinator-only edge case check via separate window later; here full mix
+        t1 = base_ts
+        b.add_entry('s_fp', 'user', text='第一性原理遥测测试', created_at=t1)
+        # Coordinator replies (must be excluded from receipt_model_metadata_rate)
+        b.add_entry(
+            's_fp', 'role_reply', role_id='2-2',
+            meta={'is_coordinator': True, 'model': '', 'turn_metrics': _tm(duration_ms=10_000)},
+            created_at=t1 + 10,
+        )
+        b.add_entry(
+            's_fp', 'role_reply', role_id='3-1',
+            meta={'action_mode': 'escalate', 'effective_model': 'gemini-4-neon-xhigh', 'turn_metrics': _tm(duration_ms=20_000)},
+            created_at=t1 + 20,
+        )
+
+        # Paired handoff for Non-coord #1 must NOT double-count low_risk_asset_demoted_count
+        b.add_entry(
+            's_fp', 'handoff', role_id='3-1',
+            meta={'to_mention': '1-2', 'code_demoted_from': '2-1', 'code_demote_reason': 'low_risk_assets'},
+            created_at=t1 + 25,
+        )
+        # Handoff false-positive guard: empty code_demoted_from must NOT count
+        b.add_entry(
+            's_fp', 'handoff', role_id='3-1',
+            meta={'to_mention': '1-2', 'code_demoted_from': '', 'code_demote_reason': 'low_risk_assets'},
+            created_at=t1 + 26,
+        )
+
+        # Non-coord #1: code with low_risk_assets demotion + effective_model (auto_sharded_review on code must NOT count)
+        b.add_entry(
+            's_fp', 'role_reply', role_id='1-2',
+            meta={
+                'is_coordinator': False,
+                'action_mode': 'code',
+                'code_demoted_from': '2-1',
+                'code_demote_reason': 'low_risk_assets',
+                'auto_sharded_review': True,
+                'effective_model': 'gpt-5',
+                'changed_files': ['README.md'],
+                'turn_metrics': _tm(duration_ms=30_000),
+            },
+            created_at=t1 + 50,
+        )
+        # Non-coord #2: code with different demote reason + no model metadata
+        b.add_entry(
+            's_fp', 'role_reply', role_id='1-2',
+            meta={
+                'is_coordinator': False,
+                'action_mode': 'code',
+                'code_demoted_from': '2-1',
+                'code_demote_reason': 'simple_fix',
+                'effective_model': '   ',
+                'model': '',
+                'turn_metrics': _tm(duration_ms=25_000),
+            },
+            created_at=t1 + 80,
+        )
+
+        # System entries for missing_independent_review_guard
+        b.add_entry(
+            's_fp', 'system', role_id='3-1', text='guard fired #1',
+            meta={'missing_independent_review_guard': True}, created_at=t1 + 90,
+        )
+        b.add_entry(
+            's_fp', 'system', role_id='3-1', text='guard false',
+            meta={'missing_independent_review_guard': False}, created_at=t1 + 92,
+        )
+        b.add_entry(
+            's_fp', 'system', role_id='3-1', text='guard fired #2',
+            meta={'missing_independent_review_guard': 1}, created_at=t1 + 95,
+        )
+        # False-positive guard: non-system entry with missing_independent_review_guard must NOT count
+        b.add_entry(
+            's_fp', 'handoff', role_id='3-1',
+            meta={'to_mention': '2-2', 'missing_independent_review_guard': True}, created_at=t1 + 96,
+        )
+
+        # Non-coord #3: review reply (action_mode='review') with auto_sharded_review=True and model='gemini-2.5-pro'
+        b.add_entry(
+            's_fp', 'role_reply', role_id='2-2',
+            meta={
+                'is_coordinator': False,
+                'action_mode': 'review',
+                'verdict': 'PASS',
+                'auto_sharded_review': True,
+                'model': 'gemini-2.5-pro',
+                'turn_metrics': _tm(duration_ms=20_000),
+            },
+            created_at=t1 + 120,
+        )
+        # Non-coord #4: review reply (verdict='REVISE', no action_mode) with auto_sharded_review=True and no model
+        b.add_entry(
+            's_fp', 'role_reply', role_id='1-2',
+            meta={
+                'verdict': 'REVISE',
+                'auto_sharded_review': True,
+                'turn_metrics': _tm(duration_ms=15_000),
+            },
+            created_at=t1 + 135,
+        )
+        # Non-coord #5: review reply with auto_sharded_review=False and effective_model='claude-sonnet-4'
+        b.add_entry(
+            's_fp', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review',
+                'verdict': 'PASS',
+                'auto_sharded_review': False,
+                'effective_model': 'claude-sonnet-4',
+                'turn_metrics': _tm(duration_ms=15_000),
+            },
+            created_at=t1 + 150,
+        )
+
+        # Turn 2 in separate later sub-window containing ONLY coordinator replies (rate must be None)
+        t2 = base_ts + 3600
+        b.add_entry('s_fp', 'user', text='仅主控对话', created_at=t2)
+        b.add_entry(
+            's_fp', 'role_reply', role_id='2-2',
+            meta={'is_coordinator': True, 'model': 'gemini-4-neon-high', 'turn_metrics': _tm(duration_ms=10_000)},
+            created_at=t2 + 10,
+        )
+
+        conn.commit()
+        conn.close()
+
+        # Evaluate Turn 1 window via CLI --format json and --format markdown
+        out_json = io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            rc = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:55:00',
+                '--current-end', '2026-12-06 10:30:00',
+                '--baseline-hours', '0',
+                '--format', 'json',
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_json.getvalue())
+        l1 = parsed['current']['layer1_pyramid']
+        l2 = parsed['current']['layer2_efficiency']
+
+        # code_demoted_from_count counts role_reply entries (2); low_risk_asset_demoted_count counts
+        # only role_reply (1) without double-counting the paired handoff entry
+        self.assertEqual(l1['code_demoted_from_count'], 2)
+        self.assertEqual(l1['low_risk_asset_demoted_count'], 1)
+
+        # auto_review_sharded_count: 2 review replies (action_mode='review' + verdict='REVISE'); code reply ignored
+        self.assertEqual(l2['auto_review_sharded_count'], 2)
+        # missing_review_guard_count: 2 system entries (True and 1); False, handoff, and out-of-window ignored
+        self.assertEqual(l2['missing_review_guard_count'], 2)
+        # receipt_model_metadata_rate: 5 non-coord replies (#1,#3,#5 have model; #2,#4 missing) -> 3/5 = 0.6
+        self.assertAlmostEqual(l2['receipt_model_metadata_rate'], 0.6, places=6)
+
+        out_md = io.StringIO()
+        with contextlib.redirect_stdout(out_md):
+            rc_md = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:55:00',
+                '--current-end', '2026-12-06 10:30:00',
+                '--baseline-hours', '0',
+                '--format', 'markdown',
+            ])
+        self.assertEqual(rc_md, 0)
+        md = out_md.getvalue()
+        self.assertIn('编码降阶 (`code_demoted_from`) 2 次 | 低风险资产降阶 (`low_risk_assets`) 1 次', md)
+        self.assertIn('自动分片审查 (`auto_sharded_review`) 2 次', md)
+        self.assertIn('缺独立审查拦截 (`missing_independent_review_guard`) 2 次', md)
+        self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) 60.0%', md)
+
+        # Coordinator-only window -> receipt_model_metadata_rate must be None (not 0.0)
+        coord_only = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 10:50:00',
+            current_end_str='2026-12-06 11:10:00',
+            baseline_hours=0.0,
+        )
+        self.assertIsNone(coord_only['current']['layer2_efficiency']['receipt_model_metadata_rate'])
+        coord_md = eval_team_health.render_markdown(coord_only)
+        self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) -', coord_md)
 
 
 if __name__ == '__main__':

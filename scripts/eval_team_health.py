@@ -127,6 +127,28 @@ def _safe_div(num: float, den: float) -> float | None:
     return float(num) / float(den)
 
 
+def _is_coordinator_reply(role_id: str, meta: dict[str, Any]) -> bool:
+    """Determine whether a role_reply entry represents a coordinator turn rather than a worker receipt."""
+    explicit = meta.get('is_coordinator')
+    if explicit is not None:
+        return bool(explicit)
+    if meta.get('delegated_to'):
+        return True
+    action_mode = str(meta.get('action_mode') or '').strip().lower()
+    if action_mode in ('code', 'ops', 'review', 'plan', 'research') or meta.get('slot_id'):
+        return False
+    rid = (role_id or '').strip().lower()
+    return rid in ('3-1', '2-2', 'lead') or action_mode == 'escalate'
+
+
+def _has_model_metadata(meta: dict[str, Any]) -> bool:
+    """Return True if reply metadata carries a non-empty effective_model or model."""
+    return bool(
+        str(meta.get('effective_model') or '').strip()
+        or str(meta.get('model') or '').strip()
+    )
+
+
 def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
     """Classify a reply into 'high' or 'low' tier by role_id first, then effort fallback."""
     rid = (role_id or '').strip().lower()
@@ -401,9 +423,14 @@ def evaluate_window(
     ops_2_1_calls = 0
     ops_demoted_count = 0
     code_demoted_from_count = 0
+    low_risk_asset_demoted_count = 0
     review_routed_from_count = 0
     coordinator_rotations_count = 0
     review_round_ge2_revise_count = 0
+    auto_review_sharded_count = 0
+    missing_review_guard_count = 0
+    non_coord_reply_count = 0
+    non_coord_with_model_count = 0
 
     review_pass_count = 0
     review_revise_count = 0
@@ -493,10 +520,19 @@ def evaluate_window(
                     in_rework = True
                 continue
 
+            if ek == 'system':
+                if meta.get('missing_independent_review_guard'):
+                    missing_review_guard_count += 1
+                continue
+
             if ek != 'role_reply':
                 continue
 
             total_role_replies += 1
+            if not _is_coordinator_reply(rid, meta):
+                non_coord_reply_count += 1
+                if _has_model_metadata(meta):
+                    non_coord_with_model_count += 1
             metrics = extract_reply_metrics(meta)
             dur = info['reply_net_durations'].get(id(entry), metrics['duration_ms'])
             unc = metrics['uncached_tokens']
@@ -532,6 +568,8 @@ def evaluate_window(
                 ops_demoted_count += 1
             if meta.get('code_demoted_from'):
                 code_demoted_from_count += 1
+                if meta.get('code_demote_reason') == 'low_risk_assets':
+                    low_risk_asset_demoted_count += 1
             if meta.get('review_routed_from'):
                 review_routed_from_count += 1
 
@@ -548,6 +586,8 @@ def evaluate_window(
             is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
             if is_review_step:
                 review_uncached_all.append(unc)
+                if meta.get('auto_sharded_review'):
+                    auto_review_sharded_count += 1
                 if bool(meta.get('review_warm_reuse')):
                     warm_rereview_uncached.append(unc)
                 else:
@@ -582,6 +622,7 @@ def evaluate_window(
         'ops_2_1_calls': ops_2_1_calls,
         'ops_demoted_count': ops_demoted_count,
         'code_demoted_from_count': code_demoted_from_count,
+        'low_risk_asset_demoted_count': low_risk_asset_demoted_count,
         'review_routed_from_count': review_routed_from_count,
     }
 
@@ -601,6 +642,9 @@ def evaluate_window(
         'pure_query_gate_misfires': pure_query_gate_misfires,
         'coordinator_rotations_count': coordinator_rotations_count,
         'review_round_ge2_revise_count': review_round_ge2_revise_count,
+        'auto_review_sharded_count': auto_review_sharded_count,
+        'missing_review_guard_count': missing_review_guard_count,
+        'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
     }
 
     layer3 = {
@@ -968,6 +1012,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         f"\n> ℹ️ 角色降阶/分流记录: 运维降阶 (`ops_demoted_from`) {l1['ops_demoted_count']} 次 | "
         f"编码降阶 (`code_demoted_from`) {l1['code_demoted_from_count']} 次 | "
+        f"低风险资产降阶 (`low_risk_assets`) {l1['low_risk_asset_demoted_count']} 次 | "
         f"Review 分流 (`review_routed_from`) {l1['review_routed_from_count']} 次"
     )
 
@@ -999,6 +1044,11 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次 | "
         f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
+    )
+    lines.append(
+        f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
+        f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
+        f"非主控回执模型覆盖率 (`effective_model`/`model`) {_fmt_val(l2['receipt_model_metadata_rate'], 'pct')}"
     )
 
     _append_section(

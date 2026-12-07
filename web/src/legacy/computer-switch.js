@@ -426,6 +426,8 @@ function handleComputerSwitched(detail){
   eventSource=null;
   liveEvents=false;
   messagesAbort?.abort?.();
+  if(typeof abortArchiveBindingFetch==='function')abortArchiveBindingFetch();
+  if(typeof clearArchiveBindings==='function')clearArchiveBindings();
   if(typeof abortFollowupFetch==='function')abortFollowupFetch();
   if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   messagesAbort=null;

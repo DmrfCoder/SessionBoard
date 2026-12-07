@@ -1,7 +1,7 @@
 """The board's request handler: the base class (transport, event stream, reading request bodies) and
 Handler, which combines it with the per-domain handlers of tatai.web.handlers.
 
-do_GET, do_POST and do_PUT check the Host header and look the path up in the route tables of
+do_GET, do_HEAD, do_POST and do_PUT check the Host header and look the path up in the route tables of
 tatai.web.routes."""
 import gzip
 import hashlib
@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from tatai import paths
 from tatai.core.board import Board
-from tatai.web.auth import Principal, authorize_request, header_values, read_auth_enforce, resolve_principal
+from tatai.web.auth import Principal, authorize_request, header_values, is_page_path, read_auth_enforce, resolve_principal
 from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
@@ -27,7 +27,7 @@ from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.shares import ShareHandlers
 from tatai.web.handlers.teams import TeamHandlers
 from tatai.web.handlers.trae import TraeHandlers
-from tatai.web.routes import GET_ROUTES, POST_ROUTES, PUT_ROUTES, route
+from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
 
 
 EVENT_PING = 15
@@ -100,7 +100,8 @@ class BaseHandler(BaseHTTPRequestHandler):
         for header_name, header_value in (extra_headers or {}).items():
             self.send_header(header_name, header_value)
         self.end_headers()
-        self.wfile.write(data)
+        if getattr(self, 'command', 'GET') != 'HEAD':
+            self.wfile.write(data)
 
     def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
@@ -141,6 +142,8 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
+        if getattr(self, 'command', 'GET') == 'HEAD':
+            return
         ends = time.time() + seconds
         with board.events:
             seen = board.event_seq
@@ -289,6 +292,23 @@ class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandle
     def do_GET(self):
         path = urlsplit(self.path).path
         if not self._authenticate_request('GET', path):
+            return
+        route(self, GET_ROUTES, path)
+
+    def do_HEAD(self):
+        path = urlsplit(self.path).path
+        if not self._authenticate_request('HEAD', path):
+            return
+        if is_page_path(path):
+            # Dashboard cookie verification is keyed to GET in authorize_request.
+            denied = authorize_request('GET', path, self.current_principal(), self._auth_enforce())
+            if denied is not None:
+                self.send_auth_error(denied)
+                return
+        peer_proxy = PEER_PROXY_RE.fullmatch(path)
+        # Bootstrap consumes a ticket and the peer event route writes a live stream.
+        if path == '/auth/bootstrap' or (peer_proxy and peer_proxy.group(2) == '/api/events'):
+            self.send_bytes(405, b'', 'text/plain; charset=utf-8', extra_headers={'Allow': 'GET'})
             return
         route(self, GET_ROUTES, path)
 

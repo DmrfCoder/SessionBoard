@@ -19,6 +19,7 @@ function select(id,markAsRead=false,opts=null){
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
+  if(typeof abortArchiveBindingFetch==='function')abortArchiveBindingFetch();
   if(typeof abortFollowupFetch==='function')abortFollowupFetch();
   if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   syncFailed=false;
@@ -139,6 +140,7 @@ function select(id,markAsRead=false,opts=null){
     }
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
     }

@@ -312,8 +312,6 @@ class WorktreeAPITests(GitWorktreeFixture):
             ('completed', {'needs_approval': True}, None),
             ('completed', {'needs_input': True}, None),
             ('completed', {}, {'status': 'paused_checkpoint'}),
-            ('completed', {}, {'status': 'completed', 'final_gate_state': {'status': 'running'}}),
-            ('completed', {}, {'status': 'idle', 'last_turn_outcome': 'fuse_warning'}),
             ('completed', {}, None),
         ]
         for i, (status, flags, team_state) in enumerate(cases):
@@ -743,6 +741,8 @@ class WorktreeAPITests(GitWorktreeFixture):
         deploy_sid = self.integrator_batch()['run_session_id']
         self.assertEqual(start.call_args.args[1], deploy_sid)
         self.assertEqual(self.board.sessions[deploy_sid]['cwd'], str(self.repo))
+        expected['final_gate'] = {**expected['final_gate'], 'enabled': False}
+        expected['roles'] = [{**role, 'archive_mode': 'skip_context', 'review_gate': False} for role in expected['roles']]
         self.assertEqual(teams.get_team_session(deploy_sid)['config'], expected)
 
     def test_conflict_dispatch_in_current_single_and_team_session(self):
@@ -816,9 +816,26 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual((self.repo / 'example.txt').read_text(), f'main {failed}\n')
 
     def test_gate_error_reject_pause_and_failure_persist_blocked_job(self):
+        # Final-gate error/reject must NOT block auto-merge; only pause and turn failure block.
+        for verdict in ('ERROR', 'REJECT'):
+            with self.subTest(verdict=verdict):
+                sid = self.session(status='completed')
+                row, checkout = self.create(sid)
+                fname = f'gate-{verdict.lower()}.txt'
+                (checkout / fname).write_text('work under review\n')
+                self.board.sessions[sid]['cwd'] = str(checkout)
+                teams.enable_team_session(sid, {'id': 'test-gate', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+                teams.update_team_state(
+                    sid, status='idle', last_turn_outcome='completed',
+                    final_gate_state={'gate_verdict': verdict, 'summary': '终验状态'},
+                )
+                worktree_handlers.arm_worktree_auto_merge(self.board, sid)
+                self.dispatch_auto_merges()
+                saved = self.store.get_worktree(row['session_id'])
+                self.assertEqual(saved['meta']['auto_merge']['state'], 'merged')
+                self.assertTrue((self.repo / fname).exists())
+
         cases = [
-            ('idle', 'completed', 'ERROR', 'gate_timeout'),
-            ('idle', 'completed', 'REJECT', 'gate_rejected'),
             ('paused_checkpoint', 'paused_checkpoint', None, 'turn_paused'),
             ('failed', 'failed', None, 'turn_failed'),
         ]
@@ -855,15 +872,14 @@ class WorktreeAPITests(GitWorktreeFixture):
         (checkout / 'feature.txt').write_text('confirmed change\n')
         self.commit(checkout, 'feature')
         teams.enable_team_session(sid, {'id': 'test-force', 'roles': [{'id': 'lead', 'host': 'codex'}]})
-        teams.update_team_state(sid, status='idle', last_turn_outcome='completed',
-                                final_gate_state={'gate_verdict': 'ERROR'})
+        teams.update_team_state(sid, status='paused_checkpoint', last_turn_outcome='paused_checkpoint')
         worktree_handlers.arm_worktree_auto_merge(self.board, sid)
         self.dispatch_auto_merges()
         dirty_file = self.repo / 'local.txt'
         dirty_file.write_text('preserve main work\n')
         url = self.worktree_url(sid, 'merge')
         code, result = self.call(url, {'stash_main': True, 'cleanup_after': False})
-        self.assertEqual((code, result['blockers']), (409, ['gate_timeout']))
+        self.assertEqual((code, result['blockers']), (409, ['turn_paused']))
         self.board.followups[sid] = {'status': 'running'}
         self.assertEqual(self.call(url, {'force': True, 'stash_main': True})[0], 409)
         self.board.followups[sid] = {'status': 'completed'}
@@ -1207,9 +1223,9 @@ class WorktreeAPITests(GitWorktreeFixture):
                 teams.update_team_state(sid, status=status)
                 self.dispatch_auto_merges()
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                expected = 'merged' if status == 'completed' else 'blocked' if status != 'idle' else None
+                expected = 'merged' if status in {'completed', 'fuse_warning'} else 'blocked' if status != 'idle' else None
                 self.assertEqual(auto and auto['state'], expected)
-                self.assertEqual((self.repo / f'team-{idx}.txt').exists(), status == 'completed')
+                self.assertEqual((self.repo / f'team-{idx}.txt').exists(), status in {'completed', 'fuse_warning'})
 
     def test_team_orchestrator_triggers_on_clean_finish_and_preserves_fuse_warning(self):
         for warned in (False, True):
@@ -1250,10 +1266,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(state['status'], 'idle')
                 self.assertEqual(state['last_turn_outcome'], 'fuse_warning' if warned else 'completed')
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                self.assertEqual(auto and auto['state'], 'blocked' if warned else 'merged')
-                if warned:
-                    self.assertEqual(auto['blocker'], 'gate_rejected')
-                self.assertEqual((self.repo / entry).exists(), not warned)
+                self.assertEqual(auto and auto['state'], 'merged')
+                self.assertTrue((self.repo / entry).exists())
 
     def test_auto_merge_historical_completion_does_not_rearm_after_restart(self):
         self.mock_codex()
@@ -1614,9 +1628,8 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
 
-    def test_auto_isolates_without_a_peer_and_setting_restores_flexible_mode(self):
+    def test_auto_isolates_without_a_peer_or_preference_and_setting_restores_flexible_mode(self):
         launched, _ = self.mock_codex()
-        self.store.set_repo_preference(str(self.repo), 'direct_main')
         code, reply = self.start_codex(worktree_mode='auto')
         self.assertEqual(code, 201, reply)
         self.assertEqual(launched, [self.sessions()[reply['threadId']]['worktree']['worktree_path']])
@@ -1635,10 +1648,49 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(code, 201, reply)
         self.assertEqual(launched[-1], str(self.repo))
         self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
-        self.store.set_settings({'enforce_isolated_writes': True})
-        code, reply = self.start_codex(worktree_mode='direct')
-        self.assertEqual(code, 201, reply)
-        self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
+
+    def test_direct_main_launch_bypasses_checkout_confirmation_and_can_remember(self):
+        launched, _ = self.mock_codex()
+        self.session()
+        with patch.dict(worktree.DEFAULT_THRESHOLDS, {'max_checkout_bytes': 1}), \
+                patch.object(worktree, '_disk_free', return_value=10):
+            code, reply = self.start_codex(worktree_mode='direct')
+            self.assertEqual(code, 201, reply)
+            self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
+            code, reply = self.start_codex(worktree_mode='direct', worktree_remember_pref='direct_main')
+            self.assertEqual(code, 201, reply)
+        self.assertEqual(launched, [str(self.repo), str(self.repo)])
+        self.assertEqual(self.store.get_repo_preference(str(self.repo)), 'direct_main')
+        self.assertEqual(self.store.list_worktrees(), [])
+
+    def test_big_repo_honors_remembered_main_preferences_in_auto_mode(self):
+        launched, _ = self.mock_codex()
+        peer = self.session()
+        with patch.dict(worktree.DEFAULT_THRESHOLDS, {'max_checkout_bytes': 1}):
+            for preference in ('direct_main', 'wait_main', 'use_worktree'):
+                with self.subTest(preference=preference):
+                    self.store.set_repo_preference(str(self.repo), preference)
+                    code, pf = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})
+                    self.assertEqual(code, 200, pf)
+                    self.assertTrue(pf['enforce_isolated_writes'])
+                    self.assertTrue(pf['confirm_reasons'])
+                    self.assertFalse(pf['needs_disk_confirm'])
+                    self.assertEqual(pf['repo_preference'], preference)
+            self.store.set_repo_preference(str(self.repo), 'direct_main')
+            with patch.object(worktree, '_disk_free', return_value=10):
+                code, blocked = self.start_codex(worktree_mode='auto')
+                self.assertEqual(code, 409, blocked)
+                self.assertTrue(blocked['preflight']['force_confirm_low_disk'])
+            code, reply = self.start_codex(worktree_mode='auto')
+            self.assertEqual(code, 201, reply)
+            self.store.set_repo_preference(str(self.repo), 'wait_main')
+            code, queued = self.start_codex(worktree_mode='auto')
+            self.assertEqual(code, 202, queued)
+        self.assertEqual(launched, [str(self.repo)])
+        self.assertEqual(self.store.list_worktrees(), [])
+        self.assertEqual(self.sessions()[queued['session_id']]['status'], 'waiting_main')
+        waiting_for = self.store.get_waiter(queued['session_id'])['waiting_for']
+        self.assertIn(peer, [session['session_id'] for session in waiting_for])
 
     def test_readonly_codex_first_turn_skips_disk_preflight_and_survives_restart(self):
         self.mock_codex()

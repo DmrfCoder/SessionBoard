@@ -94,6 +94,11 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                 board.sessions.pop(session_id, None)
             elif is_team_worker and session_id in board.sessions:
                 board.sessions[session_id]['is_team_worker'] = True
+            elif not is_team_worker and session_id in board.sessions and board.sessions[session_id].get('is_team_worker'):
+                from tatai.core import worktree_integrator
+
+                if worktree_integrator.integrator_parent(board, session_id):
+                    board.sessions[session_id].pop('is_team_worker', None)
         for raw in lines:
             try:
                 record = json.loads(raw)

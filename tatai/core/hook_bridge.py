@@ -568,9 +568,43 @@ def _hook_bridge_disabled():
     return os.environ.get('LARKAI_HOOK_BRIDGE_DISABLED', '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+def _is_worktree_deploy_session(board, candidates) -> bool:
+    """Return True when any candidate ID belongs to an unattended Worktree deploy run."""
+    ids = tuple(dict.fromkeys(
+        value.strip() for value in candidates if isinstance(value, str) and value.strip()
+    ))
+    if not ids or board is None or not hasattr(board, 'lock'):
+        return False
+    from tatai import paths
+    from tatai.storage.stores import WorktreeStore
+    from tatai.web.handlers import worktree as worktree_handlers
+
+    team_roots = []
+    with board.lock:
+        launches = vars(board).get('antigravity_launches') if hasattr(board, '__dict__') else None
+        if isinstance(launches, dict):
+            for launch_id, info in launches.items():
+                if not isinstance(info, dict):
+                    continue
+                known = {
+                    launch_id, info.get('session_id'), info.get('worktree_finalized_sid'),
+                }
+                if info.get('worktree_deploy_source') and any(cid in known for cid in ids):
+                    return True
+                if launch_id in ids and info.get('team_root_session_id'):
+                    team_roots.append(info['team_root_session_id'])
+    store = vars(board).get('worktree_store') if hasattr(board, '__dict__') else None
+    if not isinstance(store, WorktreeStore) and not (paths.DATA_DIR / 'board-state.sqlite3').is_file():
+        return False
+    for cid in dict.fromkeys((*ids, *team_roots)):
+        if worktree_handlers.deploy_parent_for_session(board, cid):
+            return True
+    return False
+
+
 def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id=None) -> bool:
     """Check whether the worker's prompt-entry policy needs a retry before dispatch."""
-    if _hook_bridge_disabled():
+    if _hook_bridge_disabled() or _is_worktree_deploy_session(board, (session_id, root_session_id)):
         return False
     extensions = [
         extension for extension in archive_bridge.hook_extensions()
@@ -827,6 +861,18 @@ def request_policy(board, event, *, require_response=False):
         if not any(extension.id is not None and extension.handles(name) for extension in extensions):
             return {}
     payload = _payload(board, event, *key[:2])
+    is_deploy = _is_worktree_deploy_session(
+        board,
+        (
+            payload['session_id'],
+            payload['host_session_id'],
+            payload['root_session_id'],
+            payload.get('native_session_id'),
+            event.get('launch_id'),
+        ),
+    )
+    if is_deploy:
+        payload['archive_mode'] = 'skip_context'
     read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
     worker_read_only = payload['team_worker_read_only'] or payload['team_role_read_only']
     enforce = require_response or read_only or worker_read_only or event.get('enforce') is True
@@ -844,7 +890,7 @@ def request_policy(board, event, *, require_response=False):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
     enforce = bool(enforce or local_block or fail_closed)
-    targets = [extension for extension in extensions if extension.handles(name)]
+    targets = [] if is_deploy else [extension for extension in extensions if extension.handles(name)]
     requests = []
     with board.lock:
         for extension in targets:

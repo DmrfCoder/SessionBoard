@@ -4,6 +4,9 @@ import re
 from collections.abc import Mapping
 
 
+RECEIPT_EXECUTION_META_KEYS = ('host', 'model', 'effort', 'effective_level', 'action_mode', 'harness')
+
+
 _CLAUSE_BREAK = re.compile(
     r'[。；;！？!?\n]+|(?<=\.)\s+|(?<=\S)\s*(?:但是|不过|却|但)(?=\S)|\s+\bbut\b\s+'
     r'|(?:并且?|以及|和|且)\s*(?=(?:仍|尚|暂)?(?:未|没|不|待)|计划|准备)',
@@ -782,6 +785,11 @@ def select_active_rule_packs(
     conditions = {
         'user_confirmations': bool(user_confirmations) or any('豁免' in text for text in intents) or bool(_WAIVER_SCENARIO.search(draft)),
         'heavy_delivery': requested or heavy_items or detect_heavy_ops(draft) or signals.get('heavy_ops_evidenced') or queued,
+        'receipt_execution_metadata': any(
+            isinstance(receipt, Mapping) and any(
+                isinstance(receipt.get(key), str) and receipt[key].strip() for key in RECEIPT_EXECUTION_META_KEYS
+            ) for receipt in receipts
+        ),
         'queued_local_install': queued,
         'long_turn_inheritance': bool(prior_gate_anchors) or omitted_role_receipts > 0,
         'human_or_env_waiver': env,
@@ -874,6 +882,11 @@ _LIGHT_CORE = (
 _RULE_PACKS = {
     'user_confirmations': _USER_CONFIRMATIONS_RULES,
     'heavy_delivery': _HEAVY_DELIVERY_RULES,
+    'receipt_execution_metadata': (
+        '`original_role_receipts` 中的 `host`、`model`、`effort`、`effective_level`、`action_mode`、'
+        '`harness` 是系统记录的执行元数据。核对用户指定的模型、档位或通道时以这些字段为准，'
+        '不得仅因回执正文未重复写出模型名而驳回。'
+    ),
     'queued_local_install': _QUEUED_LOCAL_INSTALL_RULES,
     'long_turn_inheritance': _LONG_TURN_INHERITANCE_RULES,
     'human_or_env_waiver': _HUMAN_OR_ENV_WAIVER_RULES,

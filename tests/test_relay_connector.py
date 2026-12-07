@@ -1001,6 +1001,12 @@ class WhitelistTest(unittest.TestCase):
         for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2', '?since=1&rev=abc'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
 
+    def test_row_get_archive_binding(self):
+        target = S + '/archive-binding'
+        self.assertOnly('GET', target)
+        self.assertNoQuery('GET', target)
+        self.assertEqual(decide('GET', '/api/sessions/not-a-uuid/archive-binding'), 403)
+
     def test_row_ui_preferences(self):
         self.assertEqual(decide('GET', '/api/ui-preferences'), 200)
         self.assertNoQuery('GET', '/api/ui-preferences')
@@ -1203,6 +1209,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/messages', ('rev', 'since', 'stamp'), None, 0, None),
+            ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
             ('GET', s + '/file', ('base', 'path'), None, 0, None),
@@ -1216,6 +1223,9 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/worktrees/settings', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', s + '/worktree/merge-preview', (), j, 16 * k, None),
             ('POST', s + '/worktree/merge', (), j, 16 * k, None),
+            ('POST', s + '/worktree/resolve-conflict', (), j, 16 * k, None),
+            ('POST', s + '/worktree/skip-integration', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-deploy', (), j, 16 * k, None),
             ('POST', s + '/worktree/remove', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-promote', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),

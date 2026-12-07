@@ -557,9 +557,7 @@ def _active_sessions(board):
                 followups=followups if isinstance(followups, dict) else {},
                 pending_cli_followups=pending_cli if isinstance(pending_cli, dict) else {},
             )
-        stale = worktree_integrator.lost_deploy_children(board) if any(
-            task.get('status_pending') for task in board.sessions.values()
-        ) else set()
+        stale_deploy = worktree_integrator.inactive_deploy_children(board)
         return [
             _peer(dict(task, session_id=task.get('session_id') or sid))
             for sid, task in board.sessions.items()
@@ -571,7 +569,7 @@ def _active_sessions(board):
             and not task.get('is_team_worker')
             and not teams.root_for_worker_session(sid)
             and not _inactive_main_team(sid)
-            and not (sid in stale and task.get('status_pending') and
+            and not (sid in stale_deploy and
                      (activity.followups.get(sid) or {}).get('status') not in _FOLLOWUP_RUNNING | {'needs_approval'})
             and session_busy(activity, sid)
         ]
@@ -827,8 +825,6 @@ def _preflight(board, cwd, host, base_ref=None, *, channel=None, uses_claude=Fal
     result['default_enable_worktree'] = bool(
         support['supported'] and (result['default_enable_worktree'] or (root and enforce))
     )
-    if root and enforce and result.get('confirm_reasons') and result.get('repo_preference') != 'use_worktree':
-        result['needs_disk_confirm'] = True
     return {**result, 'ok': True, 'host_support': support, 'branches': branches,
             'enforce_isolated_writes': enforce, 'main_write_policy': 'isolated_only' if enforce else 'flexible',
             'supports_main_readonly': bool(root and host in _MAIN_READONLY_HOSTS),
@@ -993,26 +989,28 @@ def _classify_auto_merge_turn(board, sid):
         state = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') or {}
         status = state.get('status')
         outcome = state.get('last_turn_outcome')
-        gate = state.get('final_gate_state') or {}
-        verdict = str(gate.get('gate_verdict') or gate.get('status') or '').upper()
         if status == 'running':
             return 'running', None
-        if verdict == 'ERROR':
-            return 'blocked', 'gate_timeout'
-        if verdict in {'REJECT', 'FUSE_WARNING'} or 'fuse_warning' in {status, outcome}:
-            return 'blocked', 'gate_rejected'
+        is_fuse_warning = 'fuse_warning' in {status, outcome}
+        team_err = state.get('last_error')
+        gate_err = isinstance(team_err, str) and team_err.startswith('终验门禁')
         if (status in {'failed', 'stopped'} or outcome in {'failed', 'stopped'}
-                or state.get('last_error') or verdict == 'RUNNING'):
+                or (team_err and not is_fuse_warning and not gate_err)):
             return 'blocked', 'turn_failed'
         if status in {'paused', 'paused_checkpoint'} or state.get('checkpoint') or outcome == 'paused_checkpoint':
             return 'blocked', 'turn_paused'
-        if status != 'completed' and not (status == 'idle' and outcome == 'completed'):
+        if status not in {'completed', 'fuse_warning'} and not (
+            status == 'idle' and outcome in {'completed', 'fuse_warning'}
+        ):
             return 'waiting_input', None
+    task_err = task.get('last_error')
+    task_gate_err = isinstance(task_err, str) and task_err.startswith('终验门禁')
     if (task.get('status') in _FAILED_TURNS or followup.get('status') in _FAILED_TURNS
             or task.get('last_event') in {
                 'board_stopped', 'stopped_by_board', 'interrupted', 'turn_interrupted', 'turn_aborted',
                 'Interrupt', 'StopFailure', 'SessionEnd',
-            } or any(task.get(key) for key in ('last_error', 'interrupted', 'stopped', 'stop_requested'))
+            } or (task_err and not task_gate_err)
+            or any(task.get(key) for key in ('interrupted', 'stopped', 'stop_requested'))
             or any(followup.get(key) for key in ('error', 'stopped', 'interrupted'))):
         return 'blocked', 'turn_failed'
     if task.get('status') in {'paused', 'paused_checkpoint'}:
@@ -2340,11 +2338,11 @@ class WorktreeLaunch:
         if self.waiter and root != self.waiter['repo_root']:
             raise WorktreeRequestError('排队期间项目目录已变化')
         if mode == 'auto':
-            if preflight['default_enable_worktree']:
-                remembered = preflight.get('repo_preference')
-                mode = 'worktree' if preflight['enforce_isolated_writes'] else _PREFERENCES.get(remembered, 'worktree')
+            remembered = _PREFERENCES.get(preflight.get('repo_preference'))
+            if preflight['host_support']['supported'] and (remembered or preflight['default_enable_worktree']):
                 if preflight.get('force_confirm_low_disk'):
                     _disk_gate(preflight, self.payload.get('worktree_confirm_disk'))
+                mode = remembered or 'worktree'
             else:
                 mode = 'direct'
         if remember_choice:
