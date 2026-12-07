@@ -214,13 +214,19 @@
 @media (pointer: coarse) {
   .worktree-actions .worktree-busy-session-button, .worktree-integration-actions .subtle-button { min-height: 44px; }
 }
-.task .task-integrator-badge {
-  flex: 0 1 auto;
+.task-integrator-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.task-integrator-badge {
+  flex: none;
   padding: 1px 7px;
   border: 1px solid var(--border-default);
   border-radius: 5px;
   background: var(--bg-muted);
   color: var(--accent-ink);
+  font-size: 11px;
   font-weight: 650;
 }
 .task-integrator-subtitle {
@@ -232,7 +238,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.task-integrator-project { flex: none; max-width: 45%; }
+.task-integrator-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .worktree-integrator-overview {
   display: grid;
   gap: 8px;
@@ -338,6 +344,7 @@
 .worktree-choices { display: grid; gap: 7px; }
 .worktree-choices > button { display: grid; gap: 2px; min-height: 44px; text-align: start; white-space: normal; }
 .worktree-choices small { font-weight: 400; }
+.worktree-choices > .worktree-danger { color: var(--status-err); }
 .worktree-diff-dialog { width: min(1080px, calc(100% - 24px)); }
 .worktree-commits { margin-bottom: 10px; font-size: 12px; color: var(--text-secondary); }
 .worktree-commits summary { cursor: pointer; }

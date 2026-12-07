@@ -123,16 +123,17 @@ const preflight = {
   branches: ['main', 'develop'],
 };
 
-test('enforced Git sessions default to isolated work even without a previous default or with an old direct preference', async () => {
-  const pf = {...preflight, default_enable_worktree: false, repo_preference: 'direct_main', confirm_reasons: ['预计检出体积较大']};
+test('enforced Git sessions without a saved preference default to isolated work', async () => {
+  const pf = {...preflight, default_enable_worktree: false};
   const {context, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
   const create = new Element('div');
   const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
   await choice.pending;
   const group = create.findAll(node => node.attributes.role === 'radiogroup')[0];
   const modes = group.findAll(node => node.type === 'radio');
-  assert.deepEqual(modes.map(input => [input.value, input.checked]), [['worktree', true], ['readonly_main', false]]);
-  assert.equal(group.textContent, '隔离分支改码（默认）主仓只读问答（禁写）');
+  assert.deepEqual(modes.map(input => [input.value, input.checked]),
+    [['worktree', true], ['readonly_main', false], ['direct', false]]);
+  assert.equal(group.textContent, '隔离分支改码（默认）主仓只读问答（禁写）本次强制在主目录执行');
   assert.equal(create.findAll(wtControl('enable')).length, 0);
   assert.equal(create.findAll(wtControl('base'))[0].options.length, 2);
   assert.equal(create.findAll(wtControl('auto-merge'))[0].checked, true);
@@ -193,13 +194,12 @@ test('a host without read-only main support hides the option and submits the fal
   const launch = await context.worktreeLaunchChoice(choice);
   assert.equal(create.findAll(wtControl('readonly_main')).length, 0);
   assert.equal(create.findAll(wtControl('worktree'))[0].checked, true);
-  assert.equal(choice.readonlyMain, false);
   await context.createDraftThread({worktree: choice}, {host: 'team'}, launch, () => true);
   assert.equal(requests.at(-1).url, '/api/threads');
   assert.equal(requests.at(-1).body.worktree_mode, 'worktree');
 });
 
-test('isolated launch keeps the low-disk confirmation and explicit wait action', async () => {
+test('isolated launch keeps the low-disk confirmation despite a saved main preference', async () => {
   const pf = {...preflight, enforce_isolated_writes: true, force_confirm_low_disk: true, repo_preference: 'direct_main'};
   const {context, diskDialog, diskBody} = setup(() => reply(pf));
   const choice = context.updateWorktreeChoice(new Element('div'), null, {cwd: '/repo', host: 'codex'});
@@ -207,12 +207,95 @@ test('isolated launch keeps the low-disk confirmation and explicit wait action',
   const launch = context.worktreeLaunchChoice(choice);
   assert.equal(diskDialog.open, true);
   assert.match(diskBody.textContent, /仍需人工确认/);
-  assert.match(diskBody.textContent, /等待现有会话完成后，在本目录执行/);
-  assert.doesNotMatch(diskBody.textContent, /直接在本目录立即并行/);
+  assert.match(diskBody.textContent, /直接在本目录执行推荐 · 立即启动，零额外检出空间/);
   diskBody.findAll(node => node.tagName === 'button' && node.textContent.startsWith('使用 Git Worktree 立即并行'))[0].fire('click');
   const result = await launch;
   assert.equal(result.worktree_mode, 'worktree');
   assert.equal(result.worktree_confirm_disk, true);
+});
+
+test('explicit direct mode carries to the draft and bypasses the large repo disk dialog', async () => {
+  const pf = {...preflight, enforce_isolated_writes: true, needs_disk_confirm: true, force_confirm_low_disk: true};
+  const {context, diskDialog, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+  const create = new Element('div');
+  const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'team'});
+  await choice.pending;
+  const radio = create.findAll(wtControl('direct'))[0];
+  radio.checked = true;
+  radio.fire('change');
+
+  const draft = new Element('div');
+  context.updateWorktreeChoice(draft, choice, {cwd: '/repo', host: 'team'});
+  assert.equal(draft.findAll(wtControl('direct'))[0].checked, true);
+  assert.match(draft.textContent, /直接在主目录运行，不建隔离目录，可能与主干合回或其他会话冲突/);
+  choice.preflightAt = 0;
+  const launch = await context.worktreeLaunchChoice(choice);
+  await context.createDraftThread({worktree: choice}, {host: 'team'}, launch, () => true);
+  assert.equal(diskDialog.open, undefined);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.at(-1).body, {host: 'team', worktree_mode: 'direct'});
+});
+
+for (const [preference, mode] of [['direct_main', 'direct'], ['wait_main', 'wait_main']]) {
+  test('enforced new sessions default to ' + preference + ' and can switch to isolated work', async () => {
+    const pf = {...preflight, enforce_isolated_writes: true, repo_preference: preference, confirm_reasons: ['预计检出体积较大']};
+    const {context, diskDialog} = setup(() => reply(pf));
+    const create = new Element('div');
+    const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
+    await choice.pending;
+    assert.equal(create.findAll(wtControl(mode))[0].checked, true);
+    assert.equal((await context.worktreeLaunchChoice(choice)).worktree_mode, mode);
+    const isolated = create.findAll(wtControl('worktree'))[0];
+    isolated.checked = true;
+    isolated.fire('change');
+    const launch = await context.worktreeLaunchChoice(choice);
+    assert.equal(launch.worktree_mode, 'worktree');
+    assert.equal(launch.worktree_remember_pref, undefined);
+    assert.equal(diskDialog.open, undefined);
+  });
+}
+
+for (const enforced of [true, false]) {
+  for (const [active, index, label, caption, mode, preference] of [
+    [[], 0, '直接在本目录执行', '推荐 · 立即启动，零额外检出空间', 'direct', 'direct_main'],
+    [['peer'], 0, '等待现有会话完成后，在本目录执行', '推荐 · 零额外检出空间', 'wait_main', 'wait_main'],
+    [['peer'], 2, '强制在本目录立即执行', '可能与活跃会话产生文件冲突', 'direct', 'direct_main'],
+  ]) {
+    test('disk dialog submits the remembered choice for ' + label + ' with enforcement ' + enforced, async () => {
+      let pf = {...preflight, enforce_isolated_writes: enforced, active_main_sessions: active, needs_disk_confirm: true};
+      const {context, diskBody, requests} = setup(({url}) => reply(url.endsWith('/preflight') ? pf : {ok: true}));
+      const create = new Element('div');
+      const choice = context.updateWorktreeChoice(create, null, {cwd: '/repo', host: 'codex'});
+      await choice.pending;
+      const launch = context.worktreeLaunchChoice(choice);
+      const actions = diskBody.findAll(matchesClass('worktree-choices'))[0].children;
+      assert.equal(actions.length, active.length ? 3 : 2);
+      assert.equal(actions[index].textContent, label + caption);
+      assert.equal(actions[index].className, index === 0 ? 'send' : 'subtle-button worktree-danger');
+      const remember = diskBody.findAll(withText('label', '对本仓库记住偏好'))[0];
+      remember.children[0].checked = true;
+      actions[index].fire('click');
+      await context.createDraftThread({worktree: choice}, {host: 'codex'}, await launch, () => true);
+      assert.equal(requests.at(-1).body.worktree_mode, mode);
+      assert.equal(requests.at(-1).body.worktree_remember_pref, preference);
+
+      pf = {...pf, needs_disk_confirm: false, repo_preference: preference};
+      const next = context.updateWorktreeChoice(new Element('div'), null, {cwd: '/repo', host: 'codex'});
+      await next.pending;
+      assert.equal((await context.worktreeLaunchChoice(next)).worktree_mode, mode);
+    });
+  }
+}
+
+test('wait promotion disk dialog only offers the Worktree action', async () => {
+  const {context, diskBody} = setup(() => reply(preflight));
+  const decision = context.showWorktreeDiskChoice({}, {...preflight, active_main_sessions: ['peer']}, true);
+  const actions = diskBody.findAll(matchesClass('worktree-choices'))[0].children;
+  assert.equal(actions.length, 1);
+  assert.match(actions[0].textContent, /^使用 Git Worktree 立即并行/);
+  assert.doesNotMatch(diskBody.textContent, /对本仓库记住偏好/);
+  actions[0].fire('click');
+  assert.equal((await decision).remember, false);
 });
 
 test('disabling isolation policy restores the optional Worktree checkbox and direct launch', async () => {
@@ -272,13 +355,13 @@ test('legacy Worktree opt-out survives refresh and reaches POST /api/threads', a
   const draftCheckbox = () => draft.findAll(wtControl('auto-merge'))[0];
   draftCheckbox().checked = false;
   draftCheckbox().fire('change');
-  preflightReply = {...preflightReply, needs_disk_confirm: true, repo_preference: 'wait_main'};
+  preflightReply = {...preflightReply, repo_preference: 'wait_main'};
   const base = draft.findAll(wtControl('base'))[0];
   base.value = 'develop';
   base.fire('change');
   const waiting = await context.worktreeLaunchChoice(choice);
   await context.createDraftThread({worktree: choice}, {host: 'codex'}, waiting, () => true);
-  assert.equal(draftCheckbox().checked, false);
+  assert.equal(draftCheckbox(), undefined);
   assert.equal(requests.at(-1).body.worktree_mode, 'wait_main');
   assert.equal(requests.at(-1).body.worktree_auto_merge, false);
 });

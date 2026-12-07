@@ -257,8 +257,19 @@ function taskRow(task,searchHit,searchQuery){
   }
   const title=document.createElement('div');
   title.className='task-title';
-  title.textContent=task.is_repo_integrator===true?'集成与发布':cleanTaskTitle(task);
-  if(task.is_repo_integrator===true)title.className+=' task-integrator-badge';
+  if(task.is_repo_integrator===true){
+    title.className+=' task-integrator-title';
+    const badge=document.createElement('span');
+    badge.className='task-integrator-badge';
+    badge.textContent='集成与发布';
+    const project=document.createElement('span');
+    project.className='task-integrator-project';
+    project.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
+    project.title=project.textContent;
+    title.append(badge,project)
+  }else{
+    title.textContent=cleanTaskTitle(task)
+  }
   const time=document.createElement('span');
   time.className='task-time';
   time.textContent=dateTime.format(new Date((task.last_activity_at||task.updated_at)*1000));
@@ -270,10 +281,7 @@ function taskRow(task,searchHit,searchQuery){
     subtitle.className='task-integrator-subtitle';
     subtitle.textContent=taskStatusLabel(task);
     subtitle.title=subtitle.textContent;
-    const project=document.createElement('span');
-    project.className='proj-tag task-integrator-project';
-    project.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
-    bottom.append(project,subtitle);
+    bottom.append(subtitle);
   }else{
     const dot=statusIcon(task);
     const compactMeta=compactRowUsage(task);

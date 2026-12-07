@@ -827,8 +827,6 @@ def _preflight(board, cwd, host, base_ref=None, *, channel=None, uses_claude=Fal
     result['default_enable_worktree'] = bool(
         support['supported'] and (result['default_enable_worktree'] or (root and enforce))
     )
-    if root and enforce and result.get('confirm_reasons') and result.get('repo_preference') != 'use_worktree':
-        result['needs_disk_confirm'] = True
     return {**result, 'ok': True, 'host_support': support, 'branches': branches,
             'enforce_isolated_writes': enforce, 'main_write_policy': 'isolated_only' if enforce else 'flexible',
             'supports_main_readonly': bool(root and host in _MAIN_READONLY_HOSTS),
@@ -2340,11 +2338,11 @@ class WorktreeLaunch:
         if self.waiter and root != self.waiter['repo_root']:
             raise WorktreeRequestError('排队期间项目目录已变化')
         if mode == 'auto':
-            if preflight['default_enable_worktree']:
-                remembered = preflight.get('repo_preference')
-                mode = 'worktree' if preflight['enforce_isolated_writes'] else _PREFERENCES.get(remembered, 'worktree')
+            remembered = _PREFERENCES.get(preflight.get('repo_preference'))
+            if preflight['host_support']['supported'] and (remembered or preflight['default_enable_worktree']):
                 if preflight.get('force_confirm_low_disk'):
                     _disk_gate(preflight, self.payload.get('worktree_confirm_disk'))
+                mode = remembered or 'worktree'
             else:
                 mode = 'direct'
         if remember_choice:

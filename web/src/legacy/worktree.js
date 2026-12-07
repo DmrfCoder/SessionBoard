@@ -3,13 +3,14 @@
 const WORKTREE_MODES={
   worktree:'使用 Git Worktree 立即并行',
   wait_main:'等待现有会话完成后，在本目录执行',
-  direct:'直接在本目录立即并行'
+  direct:'直接在本目录执行'
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
 const WORKTREE_PREFLIGHT_TTL_MS=15000;
 const worktreePreflights=new Map();
 const WORKTREE_AUTO_MERGE_HINT='任务干净完成、主仓干净且无冲突时自动提交并合回，保留隔离目录以便继续追问';
 const WORKTREE_READONLY_HINT='直接读主仓，免建隔离目录，禁止写文件，不阻塞主干合回与部署';
+const WORKTREE_DIRECT_HINT='直接在主目录运行，不建隔离目录，可能与主干合回或其他会话冲突';
 
 function worktreeAbortController(){
   return typeof AbortController==='function'?new AbortController():{signal:undefined,abort(){}}
@@ -80,9 +81,7 @@ function worktreeConflictList(files,limit=files.length){
   return list
 }
 
-function worktreePreference(choice){
-  const preflight=choice.preflight;
-  if(worktreeEnforcesIsolation(choice)||preflight?.force_confirm_low_disk)return null;
+function worktreePreference(preflight){
   const pref=preflight?.repo_preference;
   return Object.keys(WORKTREE_PREFERENCES).find(mode=>WORKTREE_PREFERENCES[mode]===pref)||null
 }
@@ -114,7 +113,7 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   const transport=host==='antigravity'&&antigravityUsesCli()?'cli':'';
   const key=JSON.stringify([path,host,transport,epoch,newFolder]);
   const choice=previous?.key===key?previous:{
-    key,cwd:path,host,epoch,newFolder,enabled:null,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false
+    key,cwd:path,host,epoch,newFolder,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false
   };
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
@@ -137,7 +136,7 @@ function applyWorktreePreflight(choice,preflight,baseRef,at){
   choice.preflightAt=at;
   choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
   choice.preflightBaseRef=choice.baseRef;
-  if(!choice.manual)choice.enabled=!!preflight.default_enable_worktree;
+  if(choice.manualMode==='readonly_main'&&preflight.supports_main_readonly===false)choice.manualMode='worktree';
   if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true
 }
 
@@ -210,14 +209,15 @@ function worktreeEnforcesIsolation(choice){
 }
 
 function worktreeChoiceMode(choice){
-  if(choice.readonlyMain&&choice.preflight?.supports_main_readonly===false){
-    choice.readonlyMain=false;
-    choice.enabled=true;
-    choice.result=null
+  const pf=choice.preflight;
+  if(worktreeAvailable(choice)){
+    const enforced=worktreeEnforcesIsolation(choice);
+    if(choice.manualMode&&(choice.manualMode!=='readonly_main'||enforced))return choice.manualMode;
+    const preference=worktreePreference(pf);
+    if(preference&&!pf.force_confirm_low_disk)return preference;
+    if(enforced||pf.default_enable_worktree||preference)return 'worktree'
   }
-  if(worktreeEnforcesIsolation(choice))return choice.readonlyMain?'readonly_main':'worktree';
-  if(worktreeAvailable(choice)&&choice.enabled)return 'worktree';
-  return choice.preflight?.is_git_repo?'direct':undefined
+  return pf?.is_git_repo?'direct':undefined
 }
 
 function renderWorktreeChoice(choice){
@@ -232,14 +232,10 @@ function renderWorktreeChoice(choice){
   const launchMode=worktreeChoiceMode(choice);
   const enabled=launchMode==='worktree';
   function selectMode(mode){
-    if(enforced)choice.readonlyMain=mode==='readonly_main';
-    else{
-      choice.manual=true;
-      choice.enabled=mode==='worktree'
-    }
+    choice.manualMode=mode;
     choice.result=null;
     renderWorktreeChoice(choice);
-    if(mode==='worktree'&&worktreeNeedsDecision(pf)&&!worktreePreference(choice))reviewRisk()
+    if(mode==='worktree'&&worktreeNeedsDecision(pf))reviewRisk()
   }
   async function reviewRisk(){
     const result=await showWorktreeDiskChoice(choice,pf);
@@ -250,9 +246,13 @@ function renderWorktreeChoice(choice){
     group.setAttribute('role','radiogroup');
     group.setAttribute('aria-label','会话工作区模式');
     const groupName=(box.id||'draft-worktree')+'-mode';
-    const hintId=groupName+'-readonly-hint';
-    for(const [mode,label] of [['worktree','隔离分支改码（默认）'],['readonly_main','主仓只读问答（禁写）']]){
-      if(mode==='readonly_main'&&pf.supports_main_readonly===false)continue;
+    const hintId=groupName+'-hint';
+    const hint=launchMode==='readonly_main'?WORKTREE_READONLY_HINT:launchMode==='direct'?WORKTREE_DIRECT_HINT:'';
+    const options=[['worktree','隔离分支改码（默认）']];
+    if(pf.supports_main_readonly!==false)options.push(['readonly_main','主仓只读问答（禁写）']);
+    options.push(['direct','本次强制在主目录执行']);
+    if(worktreePreference(pf)==='wait_main')options.push(['wait_main',WORKTREE_MODES.wait_main]);
+    for(const [mode,label] of options){
       const option=worktreeNode('label','','worktree-mode-option');
       const input=document.createElement('input');
       input.type='radio';
@@ -261,16 +261,16 @@ function renderWorktreeChoice(choice){
       input.checked=launchMode===mode;
       input.disabled=!!choice.pending;
       input.dataset.wtControl=mode;
-      if(mode==='readonly_main'&&input.checked)input.setAttribute('aria-describedby',hintId);
+      if(hint&&input.checked)input.setAttribute('aria-describedby',hintId);
       input.addEventListener('change',()=>{if(input.checked)selectMode(mode)});
       option.append(input,worktreeNode('span',label));
       group.append(option)
     }
     box.append(group);
-    if(launchMode==='readonly_main'){
-      const hint=worktreeNode('div',WORKTREE_READONLY_HINT,'worktree-hint');
-      hint.id=hintId;
-      box.append(hint)
+    if(hint){
+      const note=worktreeNode('div',hint,'worktree-hint');
+      note.id=hintId;
+      box.append(note)
     }
   }else{
     const check=worktreeCheck('启用 Git Worktree 隔离',enabled,value=>selectMode(value?'worktree':'direct'));
@@ -327,12 +327,13 @@ function renderWorktreeChoice(choice){
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
     if(!choice.pending&&!choice.error&&worktreeHasRisk(pf)){
-      const preference=worktreePreference(choice);
-      const decided=choice.result?.mode||preference;
-      const hint=choice.result?'本次选择 '+WORKTREE_MODES[decided]:decided?'将按仓库偏好执行 '+WORKTREE_MODES[decided]:'创建前需要确认预计磁盘占用。';
+      const decided=choice.result?.mode;
+      const needsDecision=worktreeNeedsDecision(pf);
+      const hint=decided?'本次选择 '+WORKTREE_MODES[decided]:needsDecision?'创建前需要确认预计磁盘占用。':'';
       const review=worktreeButton(decided?'更改执行方式':'查看磁盘风险',reviewRisk);
       review.dataset.wtControl='risk';
-      box.append(worktreeNode('div',hint,'worktree-hint'),review)
+      if(hint)box.append(worktreeNode('div',hint,'worktree-hint'));
+      box.append(review)
     }
   }
   if(focusKey)box.querySelector('[data-wt-control="'+focusKey+'"]')?.focus()
@@ -376,22 +377,23 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
   const occupancy=worktreeNode('div',active.length?'正在占用主目录的会话（'+active.length+'）':'当前没有会话占用主目录。','worktree-hint');
   if(active.length)occupancy.append(worktreeSessionList(active));
   const remember=worktreeCheck('对本仓库记住偏好',false);
-  const flexible=pf.enforce_isolated_writes===false;
   const actions=worktreeNode('div','','worktree-choices');
   choice.dialog=dialog;
   return worktreeDecision(dialog,choose=>{
-    function action(mode,caption,style){
-      const button=worktreeButton(WORKTREE_MODES[mode],()=>choose({mode,remember:remember.input.checked,confirmed:mode==='worktree'}),style);
+    function action(mode,caption,style,label=WORKTREE_MODES[mode]){
+      const button=worktreeButton(label,()=>choose({mode,remember:remember.input.checked,confirmed:mode==='worktree'}),style);
       button.append(worktreeNode('small',caption));
       return button
     }
-    const wait=action('wait_main','推荐 · 零额外检出空间','send');
-    const parallel=action('worktree','创建独立工作目录',promoting?'send':'subtle-button');
-    actions.append(...(promoting?[parallel]:[wait,parallel]));
-    if(!promoting&&flexible)actions.append(action('direct','可能与活跃会话产生文件冲突','subtle-button worktree-danger'));
+    if(!promoting)actions.append(active.length
+      ?action('wait_main','推荐 · 零额外检出空间','send')
+      :action('direct','推荐 · 立即启动，零额外检出空间','send'));
+    actions.append(action('worktree','创建独立工作目录',promoting?'send':'subtle-button'));
+    if(!promoting&&active.length)actions.append(action('direct','可能与活跃会话产生文件冲突',
+      'subtle-button worktree-danger','强制在本目录立即执行'));
     body.replaceChildren(metrics,worktreeNode('div','Git 历史对象库与主仓共享，不重复复制。','worktree-hint'),reasons,occupancy);
     if(pf.force_confirm_low_disk)body.append(worktreeNode('div','当前触发低磁盘红线，仍需人工确认。','worktree-alert worktree-danger'));
-    if(!promoting&&flexible)body.append(remember.wrapper);
+    if(!promoting)body.append(remember.wrapper);
     body.append(actions)
   },()=>{choice.dialog=null});
 }
@@ -404,7 +406,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
       const pending=choice.pending;
       choice.startPreflight?.();
       await pending
-    }else if(!choice.newFolder&&worktreeChoiceMode(choice)!=='readonly_main'&&(!choice.manual||worktreeEnforcesIsolation(choice)||choice.enabled)&&
+    }else if(!choice.newFolder&&(!choice.manualMode||choice.manualMode==='worktree')&&
       (choice.error||choice.preflightBaseRef!==choice.baseRef||Date.now()-choice.preflightAt>=WORKTREE_PREFLIGHT_TTL_MS||!choice.preflightAt)){
       await refreshWorktreeChoice(choice,{preserveDecision:true,immediate:true})
     }
@@ -415,23 +417,26 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
     choice.preflight=forcedPreflight;
     choice.preflightAt=0;
     if(!choice.autoMergeManual)choice.autoMerge=forcedPreflight.default_auto_merge_on_complete??true;
-    choice.enabled=true;
     choice.result=null
   }
   const mode=worktreeChoiceMode(choice);
-  if(!forcedPreflight&&mode!=='worktree'){
+  if(!forcedPreflight&&mode!=='worktree'&&mode!=='wait_main'){
     return mode?{worktree_mode:mode}:{}
   }
   if(!forcedPreflight&&choice.error)throw Error('请重新预检所选 Worktree 基线');
   const pf=choice.preflight;
-  const preference=worktreeHasRisk(pf)?worktreePreference(choice):null;
+  const needsDecision=forcedPreflight||(mode==='worktree'&&worktreeNeedsDecision(pf));
   let result=choice.result;
-  if(!result){
-    result=forcedPreflight||(worktreeNeedsDecision(pf)&&!preference)
-      ?await showWorktreeDiskChoice(choice,pf)
-      :{mode:preference||'worktree'};
+  if(!result&&needsDecision){
+    result=await showWorktreeDiskChoice(choice,pf);
     if(!result)return null;
     choice.result=result
+  }
+  result??={mode};
+  if(result.remember){
+    for(const [key,cached] of worktreePreflights){
+      if(key===choice.key||(pf?.repo_root&&cached.preflight.repo_root===pf.repo_root))worktreePreflights.delete(key)
+    }
   }
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,

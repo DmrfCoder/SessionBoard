@@ -90,8 +90,14 @@ test('repository integrator row shows its badge and refreshes the subtitle with 
   const {context} = setup([task]);
   const subtitle = () => {
     const group = context.listRows()[0];
-    assert.equal(group.querySelector('.task-integrator-badge').textContent, '集成与发布');
-    return group.querySelector('.task-integrator-subtitle').textContent;
+    const top = group.querySelector('.task-top');
+    const title = top.querySelector('.task-title');
+    assert.deepEqual(title.children.map(child => child.textContent), ['集成与发布', '示例仓库']);
+    assert.equal(title.children[0], title.querySelector('.task-integrator-badge'));
+    assert.deepEqual(top.children, [title, top.querySelector('.task-time')]);
+    const bottom = group.querySelector('.task-bottom');
+    assert.deepEqual(bottom.children, [bottom.querySelector('.task-integrator-subtitle')]);
+    return bottom.textContent;
   };
   assert.equal(subtitle(), '空闲 · 已部署 12345678');
   const signature = context.worktreeRowSignature(task);

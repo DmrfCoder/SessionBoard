@@ -1614,9 +1614,8 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
 
-    def test_auto_isolates_without_a_peer_and_setting_restores_flexible_mode(self):
+    def test_auto_isolates_without_a_peer_or_preference_and_setting_restores_flexible_mode(self):
         launched, _ = self.mock_codex()
-        self.store.set_repo_preference(str(self.repo), 'direct_main')
         code, reply = self.start_codex(worktree_mode='auto')
         self.assertEqual(code, 201, reply)
         self.assertEqual(launched, [self.sessions()[reply['threadId']]['worktree']['worktree_path']])
@@ -1635,10 +1634,49 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(code, 201, reply)
         self.assertEqual(launched[-1], str(self.repo))
         self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
-        self.store.set_settings({'enforce_isolated_writes': True})
-        code, reply = self.start_codex(worktree_mode='direct')
-        self.assertEqual(code, 201, reply)
-        self.assertIsNone(self.sessions()[reply['threadId']]['worktree'])
+
+    def test_direct_main_launch_bypasses_checkout_confirmation_and_can_remember(self):
+        launched, _ = self.mock_codex()
+        self.session()
+        with patch.dict(worktree.DEFAULT_THRESHOLDS, {'max_checkout_bytes': 1}), \
+                patch.object(worktree, '_disk_free', return_value=10):
+            code, reply = self.start_codex(worktree_mode='direct')
+            self.assertEqual(code, 201, reply)
+            self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
+            code, reply = self.start_codex(worktree_mode='direct', worktree_remember_pref='direct_main')
+            self.assertEqual(code, 201, reply)
+        self.assertEqual(launched, [str(self.repo), str(self.repo)])
+        self.assertEqual(self.store.get_repo_preference(str(self.repo)), 'direct_main')
+        self.assertEqual(self.store.list_worktrees(), [])
+
+    def test_big_repo_honors_remembered_main_preferences_in_auto_mode(self):
+        launched, _ = self.mock_codex()
+        peer = self.session()
+        with patch.dict(worktree.DEFAULT_THRESHOLDS, {'max_checkout_bytes': 1}):
+            for preference in ('direct_main', 'wait_main', 'use_worktree'):
+                with self.subTest(preference=preference):
+                    self.store.set_repo_preference(str(self.repo), preference)
+                    code, pf = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})
+                    self.assertEqual(code, 200, pf)
+                    self.assertTrue(pf['enforce_isolated_writes'])
+                    self.assertTrue(pf['confirm_reasons'])
+                    self.assertFalse(pf['needs_disk_confirm'])
+                    self.assertEqual(pf['repo_preference'], preference)
+            self.store.set_repo_preference(str(self.repo), 'direct_main')
+            with patch.object(worktree, '_disk_free', return_value=10):
+                code, blocked = self.start_codex(worktree_mode='auto')
+                self.assertEqual(code, 409, blocked)
+                self.assertTrue(blocked['preflight']['force_confirm_low_disk'])
+            code, reply = self.start_codex(worktree_mode='auto')
+            self.assertEqual(code, 201, reply)
+            self.store.set_repo_preference(str(self.repo), 'wait_main')
+            code, queued = self.start_codex(worktree_mode='auto')
+            self.assertEqual(code, 202, queued)
+        self.assertEqual(launched, [str(self.repo)])
+        self.assertEqual(self.store.list_worktrees(), [])
+        self.assertEqual(self.sessions()[queued['session_id']]['status'], 'waiting_main')
+        waiting_for = self.store.get_waiter(queued['session_id'])['waiting_for']
+        self.assertIn(peer, [session['session_id'] for session in waiting_for])
 
     def test_readonly_codex_first_turn_skips_disk_preflight_and_survives_restart(self):
         self.mock_codex()
