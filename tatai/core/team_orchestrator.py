@@ -41,7 +41,7 @@ from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import image_prompt, with_reply_language
+from tatai.core.prompts import image_prompt, strip_prompt_prefixes, with_reply_language
 from tatai.core.transcript_cache import (
     _session_transcript_lock, get_formatted_transcript, get_transcript_snapshot,
     put_formatted_transcript, put_transcript_snapshot,
@@ -9892,6 +9892,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 cleaned_user = teams.sanitize_team_user_message(imported.get('text') or '')
                 if cleaned_user is None:
                     continue
+                cleaned_user = strip_prompt_prefixes(cleaned_user)
+                if not cleaned_user and not imported.get('images'):
+                    continue
                 if cleaned_user != (imported.get('text') or ''):
                     imported = dict(imported, text=cleaned_user)
             if 'timestamp' in imported:
@@ -9911,6 +9914,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 msg['request_id'] = meta['request_id']
                 msg['team_meta'] = {key: meta.get(key) for key in ('source', 'node_key', 'stage_mode')}
             img_ids = meta.get('image_ids') or []
+            msg['text'] = strip_prompt_prefixes(cleaned_user)
+            if not msg['text'] and not img_ids:
+                continue
             if img_ids:
                 msg['images'] = [
                     {'url': f'/api/sessions/{root_session_id}/uploads/{iid}', 'alt': iid}

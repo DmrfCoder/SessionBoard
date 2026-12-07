@@ -275,7 +275,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
             spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
-    raw = spec.get('raw_prompt') or editable_prompt(spec['prompt']) or ''
+    raw = spec.get('raw_prompt') or editable_prompt(spec['prompt'], keep_worktree_context=True) or ''
     clean_prompt = spec.get('clean_prompt') or editable_prompt(raw) or ''
     internal = bool(spec.get('internal_worktree_task') or spec.get('internal_team_step')
                     or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'

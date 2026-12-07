@@ -45,12 +45,7 @@ _DIRTY_PROBE_INTERVAL = 5
 _DEPLOY_PENDING_TIMEOUT = 120
 _SETTING_KEYS = {'auto_merge_on_complete', 'auto_commit_main_after_deploy', 'enforce_isolated_writes'}
 _MAIN_READONLY_HOSTS = {'codex', 'claude', 'antigravity'}
-_DEPLOY_CONSTRAINT = (
-    '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
-    '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
-    '部署由 Tower 在合回后基于主仓目录接力。'
-    + worktree_guard.DEPLOY_HANDOFF_GUIDANCE
-)
+_DEPLOY_CONSTRAINT = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT
 
 
 class WorktreeRequestError(ValueError):

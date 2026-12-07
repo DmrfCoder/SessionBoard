@@ -20,7 +20,7 @@ from tatai.core.followup_state import _clear_settled_followup, pending_cli_follo
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import image_prompt
+from tatai.core.prompts import clean_automatic_title, image_prompt
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
@@ -351,8 +351,8 @@ class CodexHandlers:
                 current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop', origin='app', endpoint='trae')
             if name == 'UserPromptSubmit':
                 if current is None:
-                    title = payload.get('prompt')
-                    title = title.strip().splitlines()[0][:120] if isinstance(title, str) and title.strip() else 'Untitled task'
+                    prompt_title = clean_automatic_title(payload.get('prompt'))
+                    title = prompt_title.splitlines()[0][:120] if prompt_title else 'Untitled task'
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 if payload.get('provider') != 'trae':
@@ -406,9 +406,7 @@ class CodexHandlers:
                     return
                 current = self.server.sessions.get(session_id)
                 if event == 'UserPromptSubmit':
-                    title = payload.get('title')
-                    if not isinstance(title, str):
-                        title = 'Untitled task'
+                    title = clean_automatic_title(payload.get('title')) or 'Untitled task'
                     if current is None:
                         current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
                         self.server.sessions[session_id] = current

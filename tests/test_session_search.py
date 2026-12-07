@@ -15,13 +15,17 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_sessions
+from antigravity_followups import delivery_text
 import claude_sessions
 import cli_continuations
 import session_hosts
 
 from tatai import paths
-from tatai.core import session_search, teams
+from tatai.core import session_search, teams, worktree_guard
+from tatai.core.transcripts import read_transcript
+from tatai.hosts.registry import get_adapter
 from tatai.web import auth, handler
+from tatai.web.handlers.worktree import antigravity_worktree_prompt, main_readonly_prompt, worktree_deploy_prompt
 
 SID, OTHER, ARCHIVED, WORKER, CHILD = (str(UUID(int=i)) for i in range(1, 6))
 STAMP = '2026-12-01T12:34:56Z'
@@ -51,7 +55,7 @@ class SessionSearchTest(unittest.TestCase):
         ):
             for key, value in updates.items():
                 self.enterContext(patch.object(module, key, value))
-        self.board = SimpleNamespace(lock=threading.RLock(), sessions={}, rollout_paths={},
+        self.board = SimpleNamespace(lock=threading.RLock(), sessions={}, transcripts={}, rollout_paths={},
                                      claude_transcripts={}, antigravity_transcripts={}, archived_sessions={})
 
     def add_session(self, sid=SID, *, provider='codex', updated_at=1, **fields):
@@ -100,6 +104,66 @@ class SessionSearchTest(unittest.TestCase):
             (OTHER, 'user', 'Claude 联合消息'), (SID, 'user', 'Codex 联合消息'),
         ])
         self.assertEqual(self.search('tool-only-private')['matches'], [])
+
+    def test_history_hides_worktree_injection_in_bubbles_titles_and_search_previews(self):
+        record = {'managed_by_tower': True, 'repo_root': '/fixture/main',
+                  'worktree_path': '/fixture/isolated checkout', 'branch_name': 'tower/test'}
+        self.codex(SID, codex_message(worktree_deploy_prompt('Codex 修改筛选', record)))
+        self.add_session(OTHER, provider='claude')
+        claude_path = self.folder / 'claude' / 'project' / f'{OTHER}.jsonl'
+        self.board.claude_transcripts[OTHER] = claude_path
+        legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE
+        write_jsonl(claude_path, [
+            {'type': 'user', 'timestamp': STAMP, 'message': {'role': 'user', 'content': legacy}},
+            {'type': 'user', 'timestamp': STAMP,
+             'message': {'role': 'user', 'content': legacy + '\n\nClaude 修改筛选'}},
+        ])
+        self.add_session(ARCHIVED, provider='antigravity')
+        agy_path = (self.folder / 'gemini' / 'antigravity' / 'brain' / ARCHIVED
+                    / '.system_generated' / 'logs' / 'transcript_full.jsonl')
+        self.board.antigravity_transcripts[ARCHIVED] = agy_path
+        workspace = f"请在工作目录 {record['worktree_path']} 下处理以下任务：\n\n"
+        first_prompt = antigravity_worktree_prompt(workspace + 'Antigravity 修改筛选', record)
+        next_prompt = antigravity_worktree_prompt('继续执行', record)
+        discussion = '分析以下规则\n<tower-worktree-context>\n引用原文\n</tower-worktree-context>'
+        write_jsonl(agy_path, [
+            {'step_index': 0, 'type': 'SYSTEM_MESSAGE', 'created_at': STAMP,
+             'content': delivery_text(first_prompt, 'request_01')},
+            {'step_index': 1, 'type': 'SYSTEM_MESSAGE', 'created_at': STAMP,
+             'content': delivery_text(next_prompt, 'request_02')},
+            {'step_index': 2, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': STAMP,
+             'content': main_readonly_prompt(discussion)},
+        ])
+
+        for sid, host, expected in (
+            (SID, 'codex', ['Codex 修改筛选']),
+            (OTHER, 'claude', ['Claude 修改筛选']),
+            (ARCHIVED, 'antigravity', ['Antigravity 修改筛选', '继续执行', discussion]),
+        ):
+            with self.subTest(host=host):
+                bubbles = get_adapter(host).read_messages(self.board, sid)['messages']
+                self.assertEqual([row['text'] for row in bubbles if row['role'] == 'user'], expected)
+
+        self.assertEqual(antigravity_sessions.first_title(agy_path), 'Antigravity 修改筛选')
+        result = self.search('修改筛选')
+        self.assertEqual({entry['snippet'] for entry in result['matches']},
+                         {'Codex 修改筛选', 'Claude 修改筛选', 'Antigravity 修改筛选'})
+        for term in ('禁止直接读取', '只能在隔离目录开发和验证', '下处理以下任务', '主仓只读问答模式'):
+            self.assertEqual(self.search(term)['matches'], [])
+        self.assertIn('引用原文', self.search('引用原文')['matches'][0]['snippet'])
+
+    def test_search_cleans_raw_worktree_prompts_from_historical_ledger(self):
+        self.add_session(is_team_root=True)
+        teams.enable_team_session(SID, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(SID, 'user', main_readonly_prompt('台账预览'))
+        raw = main_readonly_prompt('导入单模型消息')
+        teams.append_ledger_entry(SID, 'user', raw, meta={
+            'single_model_message': {'role': 'user', 'text': raw, 'timestamp': STAMP},
+        })
+        messages = read_transcript(self.board, SID, ledger_only=True)['messages']
+        self.assertEqual([row['text'] for row in messages if row['role'] == 'user'], ['台账预览', '导入单模型消息'])
+        self.assertEqual(self.search('台账预览')['matches'][0]['snippet'], '台账预览')
+        self.assertEqual(self.search('主仓只读问答模式')['matches'], [])
 
     def test_multiterm_matches_prefer_latest_complete_message_and_clip_snippet(self):
         long_text = '前' * 160 + '\n SEARCH 中文！ C++ \t' + '后' * 160

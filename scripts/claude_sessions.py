@@ -15,6 +15,7 @@ import threading
 import cli_continuations
 from claude_followups import BOARD_QUESTION_GUIDANCE
 from observed_sessions import clean_model_name
+from tatai.core.prompts import clean_automatic_title
 
 PROJECTS_DIR = Path.home() / '.claude' / 'projects'
 DESKTOP_SESSIONS_DIR = Path.home() / 'Library' / 'Application Support' / 'Claude' / 'claude-code-sessions'
@@ -721,8 +722,8 @@ def desktop_metadata(root=None):
         item = {}
         if isinstance(local_id, str) and LOCAL_ID_RE.fullmatch(local_id):
             item['desktop_local_id'] = local_id
-        if isinstance(data.get('title'), str) and data['title'].strip():
-            item['title'] = data['title'].strip()[:500]
+        if title := clean_automatic_title(data.get('title')):
+            item['title'] = title[:500]
         if isinstance(data.get('isArchived'), bool):
             item['archived'] = data['isArchived']
         result[native] = item

@@ -322,6 +322,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
             if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
                 changed = True
             summary_title = item.get('summary_title')
+            if not summary_title and current.get('title') == 'Antigravity 任务':
+                summary_title = item.get('title')
             if summary_title and current.get('title') != summary_title:
                 current['title'] = summary_title
                 changed = True
