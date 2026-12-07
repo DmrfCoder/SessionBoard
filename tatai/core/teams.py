@@ -677,6 +677,8 @@ def _architect_coordination_policy(entry_mention, light_mention, senior_mention)
         '在派发 Wave 1 编码前，先输出精简的 <tower-spec>...</tower-spec> 施工契约，'
         '写明文件/分片边界、核心接口与数据契约、3–5 条关键红线（并发/安全/兜底）及必交定向测试命令，让编码与审查共读同一蓝图；'
         '遇 P0+P1+P2 等多阶段或反复回流-审查宏大目标时，按里程碑逐阶段推进，每阶段通过定向验证后再开启下一阶段。'
+        '当需求跨越 3 个及以上独立里程碑或超过 12 个文件时，先完成并验证 Milestone 1 收口后再开启下一里程碑，'
+        '避免单轮滚雪球超过 30 跳；审查派单严禁把覆盖超过 8 个改动文件的未展开整目录 scope 传入同一张 review 工单。'
         f'若交棒边界已清晰，直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
         f'严格分层派单：契约清晰后，测试适配、UI/CSS 微调、配置脚本、标准单模块实现、局部返修、常规部署/回归/回流（ops）、'
         f'常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium）并发执行；'
@@ -2505,11 +2507,68 @@ def _is_query_line(line):
     )
 
 
+_PLANNING_VERB_RE = re.compile(
+    r'(?:梳理|规划|评估|估算|估计|对比|比较|探讨|讨论|拆解|推演|论证|衡量|权衡|预估|对齐|聊(?:一?下|聊))'
+)
+_PLANNING_NOUN_RE = re.compile(
+    r'(?:方案|思路|效果|落地节奏|节奏|路径|可行性|复杂度|复杂性|收益|成本|风险|架构|选型|分工|影响|利弊|范围|优先级|里程碑|阶段|做法|设计|蓝图)'
+)
+_PLANNING_QUESTION_RE = re.compile(
+    r'(?:是否|会不会|是不是|能不能|可不可以|行不行|值不值得|有没有必要|好不好)'
+    r'[^\n。；;]{0,30}'
+    r'(?:方案|复杂|可行|合理|合适|划算|值得|必要|影响|冲突|冗余|重复|问题|风险|代价|成本)'
+)
+_UNDERSTANDING_CONFIRM_RE = re.compile(
+    r'(?:(?:可以|能)?(?:这么|这样)理解(?:对|吗|吧)?'
+    r'|(?:这么|这样)理解(?:对|没错|没问题|合理)?(?:吧|吗)'
+    r'|是这(?:样|个意思|么回事)(?:吧|吗)'
+    r'|没理解错(?:吧|吗)'
+    r'|理解(?:应该)?(?:没)?错(?:吧|吗)'
+    r'|(?:可以|能)?这么说(?:吧|吗)'
+    r'|大致(?:是)?这样(?:吧|吗)'
+    r'|应该(?:是)?这样(?:吧|吗))\s*[？?。!！]*$'
+)
+_PLANNING_DEFER_CLAUSE_RE = re.compile(
+    r'^(?:请)?(?:不要|不用|不必|无需|暂不|暂时不|先别|先不|别|先不要|如果|假设|假如)'
+)
+_PLANNING_EXECUTION_BLOCK_RE = re.compile(
+    r'(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|再)\s*'
+    r'(?:(?:请|帮我|麻烦|能不能|需要|必须|务必|现在开始|立刻|马上|直接|给我)\s*)*'
+    r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实|优化(?:下|一下|掉|代码))'
+    r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
+    r'|(?:^|[，,；;。.\n]\s*)(?:必须|务必|严禁|禁止|不得|确保)\s*[^\n。；;]{1,32}'
+    r'(?:完成|通过|验证|测试|实测|运行|上线|部署|安装|打包|发布|修复|落地|补齐|覆盖)'
+    r'|(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|就|再)\s*把[^\n。；;]{1,24}'
+    r'(?:改|修|写|删|补|实现|部署|发布|打包|安装|重构|优化|解决|落地|推送|关联|跑通|跑完|跑一下)'
+)
+
+
+def is_planning_or_discussion_prompt(text):
+    """Return True for pure planning, scoping, discussion, or understanding-confirmation prompts."""
+    text = strip_team_envelopes(text)
+    if not text or _QUERY_ACTION_RE.search(text):
+        return False
+    clauses = [
+        re.sub(r'^\s*(?:[-*•]|\d+[.、)）])\s*', '', clause).strip()
+        for clause in re.split(r'[，,；;。\n]+', text)
+    ]
+    for clause in clauses:
+        if not clause or _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
+            continue
+        if _PLANNING_EXECUTION_BLOCK_RE.search(clause):
+            return False
+    if _UNDERSTANDING_CONFIRM_RE.search(text) or _PLANNING_QUESTION_RE.search(text):
+        return True
+    return bool(_PLANNING_VERB_RE.search(text) and _PLANNING_NOUN_RE.search(text))
+
+
 def is_acceptance_query(text):
     """Recognize fact, discussion, and recap prompts without treating change requests as questions."""
     text = strip_team_envelopes(text)
     if not text or _QUERY_ACTION_RE.search(text):
         return False
+    if is_planning_or_discussion_prompt(text):
+        return True
     lines = [
         cleaned for cleaned in (
             _ACCEPTANCE_LIST_RE.sub('', line.strip(), count=1) for line in text.splitlines()
@@ -2782,6 +2841,9 @@ def filter_active_turn_acceptance_items(
     substantive_new_goal=False,
     last_closed_seq=0,
     last_closed_at=0.0,
+    goal_origin_seq=0,
+    prior_goal_closed_seq=0,
+    prior_goal_closed_at=0.0,
 ):
     """Filter acceptance items according to current-turn scope and closed-gate boundary."""
     item_list = list(items or ())
@@ -2818,6 +2880,29 @@ def filter_active_turn_acceptance_items(
         return [item for item in item_list if _in_current_turn(item)]
     if substantive_new_goal and (closed_seq > 0 or closed_ts > 0):
         return [item for item in item_list if _in_current_turn(item) or not _is_pre_closure(item)]
+    prior_closed = (
+        prior_goal_closed_seq
+        if isinstance(prior_goal_closed_seq, int) and not isinstance(prior_goal_closed_seq, bool) and prior_goal_closed_seq > 0
+        else 0
+    )
+    prior_closed_ts = float(prior_goal_closed_at or 0.0)
+    goal_seq = (
+        goal_origin_seq
+        if isinstance(goal_origin_seq, int) and not isinstance(goal_origin_seq, bool) and goal_origin_seq > 0
+        else 0
+    )
+    if (prior_closed > 0 or prior_closed_ts > 0) and (goal_seq == 0 or goal_seq > prior_closed):
+        def _is_before_prior_goal_closure(item):
+            origin = item.get('origin_turn_seq')
+            if prior_closed > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
+                return origin <= prior_closed
+            if prior_closed_ts and item.get('created_at'):
+                return float(item['created_at']) <= prior_closed_ts
+            return False
+        return [
+            item for item in item_list
+            if _in_current_turn(item) or not _is_before_prior_goal_closure(item)
+        ]
     return item_list
 
 

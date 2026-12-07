@@ -258,23 +258,33 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     }
 
 
-def has_heavy_delivery_signal(*, turn_user_prompt='', user_goal='', draft='', pure_query=False):
-    """Recognize execution requests and completion claims for routing to the full gate."""
-    def matches(pattern, text):
-        for clause in _DELIVERY_CLAUSE_RE.split(text or ''):
-            clause = re.sub(r'^\s*(?:[-*>#]+|\d+[.)、]|@[\w-]+)\s*', '', clause).strip()
-            clause = clause.replace('**', '').replace('`', '')
-            if pattern.search(clause) and not _DEFERRED_DELIVERY_RE.search(clause):
-                return True
-        return False
+def _matches_delivery_clause(pattern, text):
+    for clause in _DELIVERY_CLAUSE_RE.split(text or ''):
+        clause = re.sub(r'^\s*(?:[-*>#]+|\d+[.)、]|@[\w-]+)\s*', '', clause).strip()
+        clause = clause.replace('**', '').replace('`', '')
+        if pattern.search(clause) and not _DEFERRED_DELIVERY_RE.search(clause):
+            return True
+    return False
 
-    if matches(_HEAVY_COMPLETION_RE, draft):
-        return True
+
+def has_heavy_delivery_request(*, turn_user_prompt='', user_goal='', pure_query=False):
+    """Recognize explicit user heavy-delivery orders (excluding draft prose)."""
     if pure_query:
         return False
     if not goal_anchor.is_substantive_goal(turn_user_prompt) or goal_anchor.is_short_choice_approval(turn_user_prompt):
         turn_user_prompt = goal_anchor.strip_continue_goal_prefix(user_goal)
-    return matches(_HEAVY_REQUEST_RE, turn_user_prompt)
+    return _matches_delivery_clause(_HEAVY_REQUEST_RE, turn_user_prompt)
+
+
+def has_heavy_delivery_signal(*, turn_user_prompt='', user_goal='', draft='', pure_query=False):
+    """Recognize execution requests and completion claims for routing to the full gate."""
+    if _matches_delivery_clause(_HEAVY_COMPLETION_RE, draft):
+        return True
+    return has_heavy_delivery_request(
+        turn_user_prompt=turn_user_prompt,
+        user_goal=user_goal,
+        pure_query=pure_query,
+    )
 
 
 def classify_gate_mode(team_cfg, turn_ctx):
@@ -316,6 +326,15 @@ def classify_gate_mode(team_cfg, turn_ctx):
             return 'skip'
         return 'light'
     if not has_activity:
+        heavy_req = turn_ctx.get('heavy_delivery_request')
+        if heavy_req is True:
+            return 'full'
+        if (
+            heavy_req is False
+            and not unmet_required
+            and (turn_ctx.get('pure_query') or turn_ctx.get('discussion_or_planning'))
+        ):
+            return 'skip'
         if turn_ctx.get('heavy_delivery'):
             return 'full'
         if turn_ctx.get('pure_query'):
@@ -395,6 +414,9 @@ def _clip_head_tail(text, limit):
     return text[:head] + _OMISSION + text[-tail:]
 
 
+_RECEIPT_META_KEYS = ('host', 'model', 'effort', 'effective_level', 'action_mode', 'harness')
+
+
 def _bounded_receipts(receipts):
     """Prefer recent receipts, accounting for JSON escaping and file metadata."""
     bounded = []
@@ -406,6 +428,12 @@ def _bounded_receipts(receipts):
             'reply': '',
             'changed_files': [_clip_head_tail(path, 250) for path in receipt['changed_files'][:6]],
         }
+        for meta_key in _RECEIPT_META_KEYS:
+            raw_val = receipt.get(meta_key)
+            if isinstance(raw_val, str):
+                cleaned_val = raw_val.strip()
+                if cleaned_val:
+                    row[meta_key] = _clip_head_tail(cleaned_val, 64)
         overhead = len(json.dumps(row, ensure_ascii=False)) + (2 if bounded else 0)
         if remaining - overhead <= len(_OMISSION) + 1:
             break
@@ -623,6 +651,9 @@ def _distill_early_receipt_milestones(omitted_receipts, *, budget=EARLY_MILESTON
             'changed_files': [],
             'digest': _milestone_digest(lines, 240 if has_operation_or_result else 48),
         }
+        raw_model = receipt.get('model')
+        if isinstance(raw_model, str) and raw_model.strip():
+            row['model'] = _clip_json_text(raw_model.strip(), 40)
         size = _json_size(row) + (2 if selected else 0)
         # Only routine digests yield budget to filenames. Evidence lines go first.
         if size <= remaining - (0 if has_operation_or_result else path_reserve):
@@ -682,7 +713,8 @@ def _build_prompt(
         '重型操作取证：对用户本轮要求交付或 `coordinator_draft` 宣称本轮已完成的安装、覆盖升级、服务重启、上线部署、打包构建或真机/浏览器端到端验证等重型操作，须逐项核对 `original_role_receipts` 中对应专职执行角色完成该操作本身的原始执行回执，并用命令及结果或可核验产物确认执行目标和环境匹配。原件因窗口截断时，可采信前序已核实的专职执行证据或仍明确保留同等证据的早期里程碑。主控自述、其他操作的回执、事后运行态健康复检均不能代替该操作的执行回执，即使服务当前健康。是否阻塞返工按下方重型操作缺口规则判定。\n'
         '只有在不存在重型操作交付要求或完成宣称时，纯问答或方案讨论仍可直接放行，根因明确的 1–2 文件局部小修仍按 Fast-Track 核对定向验证，无需额外的专职执行回执。\n'
         '第一性原则审核尺度：\n'
-        '（A）证据标准严格对齐用户要求（不降标，也绝不加码）：若用户明确要求了真机实测、线上或全链路实盘验证（且未在 `user_confirmations` 中豁免），须提供对应实测证据；若用户未明确要求真实大模型会话或物理真机实盘，自动化单测、集成测试或隔离回放通过即视为充分证据，严禁以「只是模拟回放/缺少真实会话记录」为由打回。\n'
+        '（A）证据标准严格对齐用户要求（不降标，也绝不加码）：若用户明确要求了真机实测、线上或全链路实盘验证（且未在 `user_confirmations` 中豁免），须提供对应实测证据；若用户未明确要求真实大模型会话或物理真机实盘，自动化单测、集成测试或隔离回放通过即视为充分证据，严禁以「只是模拟回放/缺少真实会话记录」为由打回。'
+        '此外，`original_role_receipts` 在存在时会携带系统记录的权威执行元数据（`host`、`model`、`effort`、`effective_level`、`action_mode`），核验用户的模型、档位或通道约束时应直接依据这些元数据字段，不得仅因回执正文未重复写出模型名而驳回。\n'
         '（B）终态导向（不追究已修好的过程波折）：核对最终结果与必要的执行证据；执行中途曾出现脚本写错、偶发取消或先失败后修复重跑通过属于正常调试过程，绝不判定为 hidden_failure，不得因总结未复述中间波折而打回。\n'
         '长轮次证据继承：`prior_verified_anchors` 保留前序复核已认可的阶段成果和有证据的通过验收项，`early_receipt_milestones` 保留被最新回执窗口省略的早期原始回执要点。两者均为本轮已发生并留痕的客观证据，按实际记载区分完成、失败及待执行；前序驳回的结论和问题本身不证明通过。严禁仅因省略早期原始回执就重复质疑已核验或已记录完成的步骤，或据此判定 unmet_criterion / needs_execution。仅当后续改动使对应成果失效、最新回执显示回退或矛盾，或对应验收项已重开时，才要求重新验证。\n'
         '（C）动作分流（硬隔离阻塞返工与非阻塞提醒）：严禁按排版、文风或非实质措辞驳回。\n'

@@ -1,0 +1,213 @@
+"""Unit tests for first-principles gate separation, planning/acceptance lifecycle, and receipt metadata."""
+from pathlib import Path
+import json
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+from tatai.core import final_gate, teams
+
+
+class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = teams.tiered_dev_preset()
+
+    def test_production_false_gate_planning_and_confirmation_prompts(self):
+        prompts = (
+            (
+                '20c0794f',
+                'dora有鸿蒙云真机，可以用在逆向系统里，我希望的是静态分析要有，动态验证用dora云真机，这一点是ios没有的，结合我这个输入，再给我梳理下完整可做的效果、落地节奏',
+            ),
+            ('61a08913', '1. 可以 2. … 不过做这个功能是否会让方案变复杂'),
+            ('73ec638d', '可以这么理解吧'),
+            ('confirm_variant_1', '这么理解对吧'),
+            ('confirm_variant_2', '是这样吧'),
+            ('confirm_variant_3', '没理解错吧？'),
+        )
+        for label, prompt in prompts:
+            with self.subTest(label=label):
+                self.assertTrue(teams.is_planning_or_discussion_prompt(prompt), prompt)
+                self.assertTrue(teams.is_acceptance_query(prompt), prompt)
+                self.assertEqual(teams.extract_user_acceptance_items(prompt), [], prompt)
+                self.assertFalse(final_gate.has_heavy_delivery_request(turn_user_prompt=prompt), prompt)
+                # Even if draft prose contains historical heavy-delivery words, zero-activity discussion/planning skips.
+                heavy_signal = final_gate.has_heavy_delivery_signal(
+                    turn_user_prompt=prompt,
+                    draft='背景基线：新版本部署到线上生效了。以下只针对你提到的方向做梳理讨论：',
+                    pure_query=False,
+                )
+                self.assertTrue(heavy_signal)
+                mode = final_gate.classify_gate_mode(self.cfg, {
+                    'executed_roles': [],
+                    'changed_files': [],
+                    'workspace_changed': False,
+                    'turn_committed': False,
+                    'previous_rejection': False,
+                    'pure_query': False,
+                    'discussion_or_planning': True,
+                    'heavy_delivery_request': False,
+                    'heavy_delivery': heavy_signal,
+                    'claims_completion': True,
+                    'acceptance_items': [],
+                })
+                self.assertEqual(mode, 'skip', prompt)
+
+    def test_real_delivery_and_execution_requests_remain_strict(self):
+        execution_prompts = (
+            '请修复并部署',
+            '把1到4大都落地并部署',
+            '必须补齐单测并运行',
+            '修复登录超时问题，确保单测通过',
+            '必须完成全链路开发并验证',
+        )
+        for prompt in execution_prompts:
+            with self.subTest(prompt=prompt):
+                self.assertFalse(teams.is_planning_or_discussion_prompt(prompt), prompt)
+                self.assertFalse(teams.is_acceptance_query(prompt), prompt)
+
+        self.assertEqual(
+            teams.extract_user_acceptance_items('必须补齐单测并运行'),
+            ['必须补齐单测并运行'],
+        )
+        self.assertEqual(
+            teams.extract_user_acceptance_items('必须完成全链路开发并验证'),
+            ['必须完成全链路开发并验证'],
+        )
+
+        # Heavy delivery request helper & zero-activity hallucinated-execution detection
+        self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt='请修复并部署'))
+        self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt='把1到4大都落地并部署'))
+        self.assertFalse(final_gate.has_heavy_delivery_request(turn_user_prompt='请修复并部署', pure_query=True))
+        self.assertTrue(final_gate.has_heavy_delivery_request(
+            turn_user_prompt='确认',
+            user_goal='本轮用户指令为继续执行，请延续此前的核心目标与验收要求：把1到4大都落地并部署',
+        ))
+        self.assertEqual(
+            final_gate.classify_gate_mode(self.cfg, {
+                'executed_roles': [],
+                'changed_files': [],
+                'workspace_changed': False,
+                'turn_committed': False,
+                'previous_rejection': False,
+                'pure_query': False,
+                'heavy_delivery_request': True,
+                'heavy_delivery': True,
+                'acceptance_items': [],
+            }),
+            'full',
+        )
+
+    def test_bounded_receipts_milestones_and_prompt_preserve_metadata_cleanly(self):
+        long_model = 'gemini-4-neon-' + ('x' * 80)
+        enriched = {
+            'role': '2-1',
+            'seq': 12,
+            'changed_files': ['tatai/core/teams.py'],
+            'reply': '定向单测 42 passed',
+            'host': 'claude',
+            'model': long_model,
+            'effort': 'high',
+            'effective_level': '2-1',
+            'action_mode': 'write',
+            'harness': 'cli',
+        }
+        minimal = {
+            'role': '1-2',
+            'seq': 11,
+            'changed_files': [],
+            'reply': '只读调研完成',
+            'host': '',
+            'model': '   ',
+            'effort': None,
+        }
+        bounded = final_gate._bounded_receipts([minimal, enriched])
+        self.assertEqual(len(bounded), 2)
+        self.assertEqual(bounded[0], {
+            'role': '1-2',
+            'seq': 11,
+            'reply': '只读调研完成',
+            'changed_files': [],
+        })
+        self.assertEqual(bounded[1]['host'], 'claude')
+        self.assertEqual(bounded[1]['effort'], 'high')
+        self.assertEqual(bounded[1]['effective_level'], '2-1')
+        self.assertEqual(bounded[1]['action_mode'], 'write')
+        self.assertEqual(bounded[1]['harness'], 'cli')
+        self.assertLessEqual(len(bounded[1]['model']), 64)
+        self.assertTrue(bounded[1]['model'].startswith('gemini-4-neon-'))
+
+        milestones = final_gate._distill_early_receipt_milestones([
+            {
+                'seq': 1,
+                'role': '2-1',
+                'reply': '运行定向单测 passed exit 0',
+                'changed_files': ['tatai/core/final_gate.py'],
+                'model': long_model,
+            },
+            {
+                'seq': 2,
+                'role': '1-2',
+                'reply': '部署完成 HTTP 200',
+                'changed_files': [],
+                'model': '   ',
+            },
+        ])
+        self.assertEqual(len(milestones), 2)
+        self.assertIn('model', milestones[0])
+        self.assertLessEqual(len(milestones[0]['model']), 40)
+        self.assertNotIn('model', milestones[1])
+
+        prompt = final_gate._build_prompt(
+            '使用 Claude Opus 执行重构',
+            [],
+            [enriched],
+            [],
+            '重构完成并已自检。',
+            turn_user_prompt='请按指定模型完成实现',
+        )
+        self.assertIn('host', prompt)
+        self.assertIn('effective_level', prompt)
+        self.assertIn('不得仅因回执正文未重复写出模型名而驳回', prompt)
+        evidence = json.loads(prompt.split('\n\n', 1)[1])
+        self.assertEqual(evidence['original_role_receipts'][0]['host'], 'claude')
+
+    def test_superseded_goal_acceptance_isolation(self):
+        items = [
+            {'item_key': 'old_pre_1', 'origin_turn_seq': 100, 'created_at': 100.0, 'required': True, 'status': 'pending'},
+            {'item_key': 'old_boundary', 'origin_turn_seq': 150, 'created_at': 150.0, 'required': True, 'status': 'failed'},
+            {'item_key': 'active_goal_item', 'origin_turn_seq': 200, 'created_at': 200.0, 'required': True, 'status': 'pending'},
+            {'item_key': 'current_turn_item', 'origin_turn_seq': 220, 'created_at': 220.0, 'required': True, 'status': 'pending'},
+        ]
+        # Continuation ("没问题") of newer goal at seq=200 after an earlier closed PASS gate at seq=150
+        filtered = teams.filter_active_turn_acceptance_items(
+            items,
+            turn_start_seq=220,
+            turn_started_at=210.0,
+            substantive_new_goal=False,
+            last_closed_seq=150,
+            last_closed_at=150.0,
+            goal_origin_seq=200,
+            prior_goal_closed_seq=150,
+        )
+        self.assertEqual([it['item_key'] for it in filtered], ['active_goal_item', 'current_turn_item'])
+
+        # Backwards-compatible default (prior_goal_closed_seq=0) preserves existing continuation behavior
+        unfiltered = teams.filter_active_turn_acceptance_items(
+            items,
+            turn_start_seq=220,
+            turn_started_at=210.0,
+            substantive_new_goal=False,
+            last_closed_seq=150,
+            last_closed_at=150.0,
+        )
+        self.assertEqual(len(unfiltered), 4)
+
+    def test_architect_coordination_policy_includes_milestone_and_review_scope_guard(self):
+        policy = teams._architect_coordination_policy('2-2', '1-2', '2-1')
+        self.assertIn('Milestone 1', policy)
+        self.assertIn('8 个改动文件', policy)
+
+
+if __name__ == '__main__':
+    unittest.main()

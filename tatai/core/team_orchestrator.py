@@ -159,6 +159,9 @@ MAX_WORKER_WAITS = 12
 CONVERGENCE_ROLE_CYCLE_LIMIT = 3  # Consecutive stalled waves before pausing a delegation.
 MAX_PARALLEL_NONWRITE_BATCH = 4
 MAX_PARALLEL_WRITE_BATCH = 3
+AUTO_REVIEW_SHARD_MAX_FILES = 8
+AUTO_REVIEW_SHARD_MAX_LINES = 500
+AUTO_REVIEW_SHARD_CAP = 3  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
@@ -1473,12 +1476,21 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=
     if cap == 0:
         return ''
 
-    def _bound(text):
+    def _bound(text, *, has_stat_header=False):
         if len(text) <= cap:
             return text
-        marker = '\n...（diff 内容已截断，仅保留前段）'
+        if has_stat_header:
+            marker = (
+                '\n...（diff 内容已截断，仅保留前段；上方 git diff --stat 变更统计完整，'
+                '请仅定向读取具体被截断的 hunk，切勿整文件通读未变更内容）'
+            )
+        else:
+            marker = '\n...（diff 内容已截断，仅保留前段）'
         if cap <= len(marker):
-            return text[:cap]
+            short_marker = '\n...（diff 内容已截断，仅保留前段）'
+            if cap <= len(short_marker):
+                return text[:cap]
+            return text[:cap - len(short_marker)].rstrip() + short_marker
         return text[:cap - len(marker)].rstrip() + marker
 
     def _fallback_summary():
@@ -1492,6 +1504,7 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=
         return _fallback_summary()
     rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
     sections = []
+    has_stat_header = False
     if rel_paths:
         current_head = _git_head_sha(cwd) if base_ref else ''
         diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
@@ -1515,6 +1528,7 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=
             sections.append('变更统计（git diff --stat）：\n' + stat_out)
         if diff_out:
             sections.append('代码差异（git diff --unified=3）：\n' + diff_out)
+        has_stat_header = bool(stat_out and diff_out)
 
         untracked_paths = []
         try:
@@ -1561,7 +1575,7 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=
 
     if not sections:
         return _fallback_summary()
-    return _bound('\n\n'.join(sections))
+    return _bound('\n\n'.join(sections), has_stat_header=has_stat_header)
 
 
 def _review_slice_key(slice_label, scope_paths) -> str:
@@ -1576,7 +1590,7 @@ def _review_slice_key(slice_label, scope_paths) -> str:
     return 'default'
 
 
-def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None, base_ref=None) -> list[str]:
+def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None, base_ref=None, fallback=True) -> list[str]:
     """Collect attributed changed files from non-reviewer role replies after `since_seq` and git commits since `base_ref`."""
     entries = teams.list_ledger_entries(root_sid, after_seq=since_seq) or []
     collected = []
@@ -1594,17 +1608,221 @@ def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None
             local = meta.get('changed_files') or ()
         external = meta.get('external_changed_files') or ()
         for path in (*local, *external):
-            if isinstance(path, str) and path and path not in seen:
-                seen.add(path)
-                collected.append(path)
+            if isinstance(path, str) and path:
+                norm_path = path
+                raw_no_del = path.removesuffix(_DELETION_SUFFIX)
+                if cwd and os.path.isabs(raw_no_del):
+                    rel = _relative_path(cwd, raw_no_del)
+                    if rel:
+                        norm_path = rel + (_DELETION_SUFFIX if path.endswith(_DELETION_SUFFIX) else '')
+                if norm_path not in seen:
+                    seen.add(norm_path)
+                    collected.append(norm_path)
     if base_ref and cwd:
         for path in _git_changed_files_between(cwd, base_ref):
             if path and path not in seen:
                 seen.add(path)
                 collected.append(path)
     if scope_paths:
-        return _filter_files_by_scope(collected, scope_paths, fallback=True)
+        return _filter_files_by_scope(collected, scope_paths, fallback=fallback)
     return collected
+
+
+_TEST_STEM_DOT_RE = re.compile(r'\.(?:test|spec)\.[^./]+$', re.IGNORECASE)
+
+
+def _classify_review_file_unit(path):
+    """Return `(norm_dir, stem, is_test)` so source files pair deterministically with direct tests."""
+    norm = path.replace('\\', '/').lstrip('./')
+    dir_part, _, name = norm.rpartition('/')
+    lower_name = name.lower()
+    is_test = False
+    if _TEST_STEM_DOT_RE.search(lower_name):
+        stem = _TEST_STEM_DOT_RE.sub('', lower_name)
+        is_test = True
+    else:
+        base_no_ext, _ = os.path.splitext(name)
+        lower_base = base_no_ext.lower()
+        if lower_base.endswith('_test') and len(base_no_ext) > 5:
+            stem = lower_base[:-5]
+            is_test = True
+        elif lower_base.startswith('test_') and len(base_no_ext) > 5:
+            stem = lower_base[5:]
+            is_test = True
+        elif base_no_ext.endswith('Tests') and len(base_no_ext) > 5:
+            stem = base_no_ext[:-5].lower()
+            is_test = True
+        elif base_no_ext.endswith('Test') and len(base_no_ext) > 4:
+            stem = base_no_ext[:-4].lower()
+            is_test = True
+        else:
+            stem = lower_base
+    if dir_part.lower() == '__tests__':
+        dir_part = ''
+    elif dir_part.lower().endswith('/__tests__'):
+        dir_part = dir_part[:-10]
+    return dir_part, stem or lower_name, is_test
+
+
+def _partition_review_files(files, shard_count) -> list[list[str]]:
+    """Pair source files with matching tests into atomic units, then balance across `shard_count` disjoint buckets."""
+    clean_files = _clean_unique_paths(files)
+    if not clean_files:
+        return []
+    count = max(1, int(shard_count or 1))
+    if count <= 1 or len(clean_files) <= 1:
+        return [clean_files]
+
+    unit_map = {}
+    unit_meta = {}
+    for path in clean_files:
+        norm_dir, stem, is_test = _classify_review_file_unit(path)
+        key = (norm_dir, stem)
+        unit_map.setdefault(key, []).append(path)
+        meta = unit_meta.setdefault(key, {'has_source': False, 'stem': stem})
+        if not is_test:
+            meta['has_source'] = True
+
+    source_by_stem = {}
+    for key, meta in unit_meta.items():
+        if meta['has_source']:
+            source_by_stem.setdefault(meta['stem'], []).append(key)
+
+    merged_units = {key: list(paths) for key, paths in unit_map.items()}
+    for key in list(merged_units):
+        meta = unit_meta[key]
+        if meta['has_source']:
+            continue
+        candidates = source_by_stem.get(meta['stem']) or ()
+        if len(candidates) == 1:
+            target_key = candidates[0]
+            merged_units[target_key].extend(merged_units.pop(key))
+
+    units = [sorted(paths) for paths in merged_units.values() if paths]
+    units.sort(key=lambda u: (-len(u), u[0]))
+    buckets = [[] for _ in range(min(count, len(units)))]
+    for unit in units:
+        idx = min(range(len(buckets)), key=lambda i: (len(buckets[i]), i))
+        buckets[idx].extend(unit)
+    return [bucket for bucket in buckets if bucket]
+
+
+def _has_matching_revise_history(review_history, slice_label, scope_paths, actual_files=None, *, cwd=None) -> bool:
+    """Return True if `review_history` already holds a REVISE entry matching this slice/scope."""
+    if not isinstance(review_history, dict) or not review_history:
+        return False
+    rkey = _review_slice_key(slice_label, scope_paths)
+    direct = review_history.get(rkey)
+    if isinstance(direct, dict) and str(direct.get('verdict') or '').strip().upper() == 'REVISE':
+        return True
+    candidate_files = _normalize_review_rel_paths(scope_paths or actual_files, cwd=cwd)
+    if not candidate_files:
+        return False
+    for entry in review_history.values():
+        if not isinstance(entry, dict) or str(entry.get('verdict') or '').strip().upper() != 'REVISE':
+            continue
+        entry_files = _normalize_review_rel_paths(entry.get('reviewed_files'), cwd=cwd)
+        if any(
+            cand == ef or cand.startswith(ef.rstrip('/') + '/') or ef.startswith(cand.rstrip('/') + '/')
+            for cand in candidate_files
+            for ef in entry_files
+        ):
+            return True
+    return False
+
+
+def _expand_oversized_review_delegations(
+    delegations,
+    *,
+    root_sid,
+    turn_start_seq,
+    cwd,
+    turn_start_head,
+    review_history,
+    write_role_ids=None,
+):
+    """Auto-shard oversized parallelizable review delegations by real changed-file volume."""
+    if not delegations:
+        return delegations
+    writers = set(write_role_ids or ())
+    expanded = []
+    for item in delegations:
+        target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = item
+        p_meta = dict(parallel_meta or {})
+        r_meta = dict(routing_meta or {})
+        action_mode = r_meta.get('action_mode')
+        is_review = (action_mode == 'review') or (not action_mode and bool((target_role or {}).get('review_gate')))
+        if (
+            not is_review
+            or p_meta.get('parallel') is False
+            or r_meta.get('auto_sharded_review')
+            or (target_role or {}).get('id') in writers
+        ):
+            expanded.append(item)
+            continue
+
+        scope_paths = list(p_meta.get('scope') or ())
+        slice_label = p_meta.get('slice')
+        if _has_matching_revise_history(review_history, slice_label, scope_paths, cwd=cwd):
+            expanded.append(item)
+            continue
+
+        actual_files = _turn_changed_files_since(
+            root_sid,
+            turn_start_seq,
+            scope_paths=scope_paths or None,
+            cwd=cwd,
+            base_ref=turn_start_head,
+            fallback=not scope_paths,
+        )
+        actual_files = _clean_unique_paths(actual_files)
+        if not actual_files:
+            expanded.append(item)
+            continue
+        if _has_matching_revise_history(review_history, slice_label, scope_paths, actual_files, cwd=cwd):
+            expanded.append(item)
+            continue
+
+        measured_files, total_lines = _measure_paths_change_scope(cwd, actual_files, base_ref=turn_start_head)
+        file_count = measured_files if measured_files > 0 else len(actual_files)
+        oversized = (
+            len(actual_files) > AUTO_REVIEW_SHARD_MAX_FILES
+            or (file_count >= 4 and total_lines > AUTO_REVIEW_SHARD_MAX_LINES)
+        )
+        if not oversized:
+            expanded.append(item)
+            continue
+
+        shard_count = min(
+            AUTO_REVIEW_SHARD_CAP,
+            MAX_PARALLEL_NONWRITE_BATCH,
+            max(2, math.ceil(len(actual_files) / AUTO_REVIEW_SHARD_MAX_FILES)),
+        )
+        chunks = _partition_review_files(actual_files, shard_count)
+        if len(chunks) <= 1:
+            expanded.append(item)
+            continue
+
+        base_slice = slice_label or 'review'
+        total_shards = len(chunks)
+        for idx, chunk in enumerate(chunks):
+            shard_p_meta = dict(p_meta, slice=f'{base_slice}-p{idx + 1}', scope=list(chunk))
+            shard_r_meta = dict(r_meta, auto_sharded_review=True, auto_review_shards=total_shards)
+            shard_brief = (
+                f'{brief}\n'
+                f'（系统已按真实变更体积自动拆分为第 {idx + 1}/{total_shards} 片，共 {len(chunk)} 个文件；请聚焦本片差异包）'
+            )
+            expanded.append((
+                target_role,
+                shard_brief,
+                allow_cli_fallback,
+                effort_override,
+                force_fresh,
+                explicit_verify,
+                shard_p_meta,
+                shard_r_meta,
+            ))
+    return expanded
 
 
 def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]:
@@ -3318,6 +3536,7 @@ def _role_routing_metadata(role, phase_label=''):
     phase = phase_label or role.get('phase_label')
     research_route = role.get('research_route_applied')
     failover_from = role.get('failover_from_host')
+    auto_shards = _safe_nonneg_int(role.get('auto_review_shards'))
     return {
         **({'role_level': role_level, 'effective_level': effective_level} if effective_level else {}),
         **({'action_mode': role['action_mode']} if role.get('action_mode') else {}),
@@ -3325,6 +3544,9 @@ def _role_routing_metadata(role, phase_label=''):
         **({'ops_demoted_from': role['ops_demoted_from']} if role.get('ops_demoted_from') else {}),
         **({'review_routed_from': role['review_routed_from']} if role.get('review_routed_from') else {}),
         **({'code_demoted_from': role['code_demoted_from']} if role.get('code_demoted_from') else {}),
+        **({'code_demote_reason': role['code_demote_reason']} if role.get('code_demote_reason') else {}),
+        **({'auto_sharded_review': True} if role.get('auto_sharded_review') else {}),
+        **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
@@ -6072,10 +6294,22 @@ def _audit_closing_reply(
     )
     _, stripped_turn_text = teams.parse_user_mention(turn_user_text or '', list(roles.values()))
     pure_query = teams.is_acceptance_query(stripped_turn_text)
+    is_planning_fn = getattr(teams, 'is_planning_or_discussion_prompt', None)
+    discussion_or_planning = bool(
+        pure_query or (callable(is_planning_fn) and is_planning_fn(stripped_turn_text))
+    )
     explicit_closing_request = (not pure_query) and bool(_CLOSING_REQUEST_RE.search(stripped_turn_text or ''))
     workspace_changed = bool(attributed_changed_files)
     executed_delivery = bool(executed_roles or workspace_changed or receipts)
     effective_turn_goal = goal_anchor.resolve_effective_turn_goal(stripped_turn_text, user_goal)
+    has_heavy_req_fn = getattr(final_gate, 'has_heavy_delivery_request', None)
+    heavy_delivery_request = bool(
+        has_heavy_req_fn(
+            turn_user_prompt=stripped_turn_text,
+            user_goal=effective_turn_goal,
+            pure_query=discussion_or_planning,
+        )
+    ) if callable(has_heavy_req_fn) else False
     gate_turn_prompt = goal_anchor.format_gate_turn_request(
         stripped_turn_text, user_goal, executed_delivery=executed_delivery,
     )
@@ -6094,15 +6328,46 @@ def _audit_closing_reply(
         and not goal_anchor.is_short_choice_approval(stripped_turn_text)
         and not explicit_closing_request
     )
-    active_items = teams.filter_active_turn_acceptance_items(
-        items,
-        turn_start_seq=valid_start_seq,
-        turn_started_at=turn_started_at,
-        pure_query=pure_query,
-        substantive_new_goal=substantive_new_goal,
-        last_closed_seq=last_closed_seq,
-        last_closed_at=last_closed_at,
-    )
+    goal_origin_seq = valid_start_seq if substantive_new_goal else 0
+    prior_goal_closed_seq = 0
+    prior_goal_closed_at = 0.0
+    if not substantive_new_goal and valid_start_seq > 0:
+        role_list = list(roles.values())
+        for prior_entry in reversed(teams.list_ledger_entries(root_sid, after_seq=0) or ()):
+            p_seq = prior_entry.get('seq') or 0
+            if not (isinstance(p_seq, int) and not isinstance(p_seq, bool) and 0 < p_seq < valid_start_seq):
+                continue
+            if prior_entry.get('entry_kind') != 'user':
+                continue
+            raw_prior = (prior_entry.get('text') or '').strip()
+            if not raw_prior or raw_prior == '（查看图片）':
+                continue
+            _, stripped_prior = teams.parse_user_mention(raw_prior, role_list)
+            if (
+                goal_anchor.is_substantive_goal(stripped_prior)
+                and not goal_anchor.is_short_choice_approval(stripped_prior)
+                and not _CLOSING_REQUEST_RE.search(stripped_prior or '')
+            ):
+                goal_origin_seq = p_seq
+                prior_goal_closed_seq, prior_goal_closed_at = teams.last_closed_gate_boundary(
+                    root_sid, before_seq=goal_origin_seq,
+                )
+                break
+    filter_kwargs = {
+        'turn_start_seq': valid_start_seq,
+        'turn_started_at': turn_started_at,
+        'pure_query': pure_query,
+        'substantive_new_goal': substantive_new_goal,
+        'last_closed_seq': last_closed_seq,
+        'last_closed_at': last_closed_at,
+    }
+    if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'prior_goal_closed_seq'):
+        filter_kwargs['prior_goal_closed_seq'] = prior_goal_closed_seq
+        if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'prior_goal_closed_at'):
+            filter_kwargs['prior_goal_closed_at'] = prior_goal_closed_at
+        if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'goal_origin_seq'):
+            filter_kwargs['goal_origin_seq'] = goal_origin_seq
+    active_items = teams.filter_active_turn_acceptance_items(items, **filter_kwargs)
     def _is_readonly_investigation_entry(entry):
         meta = entry.get('meta') or {}
         action_mode = teams.normalize_action_mode(meta.get('action_mode'))
@@ -6129,6 +6394,8 @@ def _audit_closing_reply(
         'previous_rejection': round_number > 1,
         'acceptance_items': active_items,
         'pure_query': pure_query,
+        'discussion_or_planning': discussion_or_planning,
+        'heavy_delivery_request': heavy_delivery_request,
         'heavy_delivery': final_gate.has_heavy_delivery_signal(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
@@ -6240,12 +6507,7 @@ def _audit_closing_reply(
         reviewed = {item['item_key']: (item['id'], item['updated_at']) for item in active_items}
         current_active = teams.filter_active_turn_acceptance_items(
             teams.list_acceptance_items(root_sid),
-            turn_start_seq=valid_start_seq,
-            turn_started_at=turn_started_at,
-            pure_query=pure_query,
-            substantive_new_goal=substantive_new_goal,
-            last_closed_seq=last_closed_seq,
-            last_closed_at=last_closed_at,
+            **filter_kwargs,
         )
         current_items = {item['item_key']: item for item in current_active}
         changed_items = [
@@ -6399,12 +6661,27 @@ def _audit_closing_reply(
 
 
 def _gate_receipt(entry):
-    return {
+    meta = entry.get('meta') or {}
+    receipt = {
         'role': entry['role_id'],
         'seq': entry['seq'],
         'reply': entry['text'],
-        'changed_files': _step_changed_files(entry['meta']),
+        'changed_files': _step_changed_files(meta),
     }
+    for out_key, candidates in (
+        ('host', ('to_host', 'host')),
+        ('model', ('effective_model', 'model')),
+        ('effort', ('effective_effort', 'effort')),
+        ('effective_level', ('effective_level',)),
+        ('action_mode', ('action_mode',)),
+        ('harness', ('harness',)),
+    ):
+        for cand in candidates:
+            raw_val = meta.get(cand)
+            if isinstance(raw_val, str) and raw_val.strip():
+                receipt[out_key] = raw_val.strip()
+                break
+    return receipt
 
 
 def _entry_coordinator_missing_review_bounce(
@@ -6565,10 +6842,13 @@ def _normalize_routing_meta(raw):
     raw = raw if isinstance(raw, dict) else {}
     level = teams.normalize_role_level(raw.get('level'))
     action = teams.normalize_action_mode(raw.get('action_mode'))
+    auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
         **({'escalate': True} if raw.get('escalate') is True else {}),
+        **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
+        **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
     }
 
 
@@ -6688,29 +6968,53 @@ def _apply_level_and_mode_routing(
     return role
 
 
-_MICRO_CODE_LOW_RISK_EXTS = (
-    '.test.js', '.test.ts', '.test.tsx', '.spec.ts',
-    '.cjs', '.mjs', '.md', '.css',
-)
+_LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
+_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less')
+_LOW_RISK_TEST_SUFFIXES = ('_test.py', '_test.go', '_test.rs')
+_LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 _MICRO_CODE_PATH_RE = re.compile(
     r'^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:'
-    r'py|js|ts|tsx|jsx|cjs|mjs|css|scss|less|html?|md|txt|json|ya?ml|toml|ini|cfg|sh|sql|go|rs|java|kt|swift|c|cpp|h|hpp'
+    r'py|js|ts|tsx|jsx|cjs|mjs|css|scss|less|html?|md|markdown|txt|rst|adoc|json|ya?ml|toml|ini|cfg|sh|sql|go|rs|java|kt|swift|c|cpp|h|hpp'
     r')$',
     re.IGNORECASE,
 )
 
 
-def _is_low_risk_micro_code_path(path):
+def _is_low_risk_asset_path(path):
+    """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
     clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
-    if not clean:
+    if not clean or clean.endswith('/'):
         return False
     lower = clean.lower()
-    if lower.startswith('tests/') or '/tests/' in lower:
+    basename = clean.rsplit('/', 1)[-1]
+    lower_base = basename.lower()
+    in_test_dir = (
+        lower.startswith('tests/')
+        or '/tests/' in lower
+        or lower.startswith('__tests__/')
+        or '/__tests__/' in lower
+    )
+    if '.' not in basename and not in_test_dir:
+        return False
+    if final_gate.is_high_risk_path(clean) or final_gate.has_sensitive_changes([clean]):
+        return False
+    if in_test_dir:
         return True
-    basename = lower.rsplit('/', 1)[-1]
-    if basename.startswith('test_'):
+    if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
         return True
-    return lower.endswith(_MICRO_CODE_LOW_RISK_EXTS)
+    if '.test.' in lower_base or '.spec.' in lower_base:
+        return True
+    if basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
+        return True
+    if lower_base.endswith(_LOW_RISK_DOC_EXTS) or lower_base.endswith(_LOW_RISK_STYLE_EXTS):
+        return True
+    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
+        return True
+    return False
+
+
+def _is_low_risk_micro_code_path(path):
+    return _is_low_risk_asset_path(path)
 
 
 def _extract_micro_code_scope_paths(parallel_meta, brief):
@@ -6751,6 +7055,7 @@ def _route_dynamic_delegation(
         action = 'plan'
     ops_demoted_from = None
     code_demoted_from = None
+    code_demote_reason = None
     review_routed_from = None
     explicit_effort = teams.normalize_delegate_effort(effort_override)
     explicit_level = teams.normalize_role_level(routing.get('level'))
@@ -6795,24 +7100,29 @@ def _route_dynamic_delegation(
     ):
         scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
         if (
-            1 <= len(scope_paths) <= 2
+            scope_paths
             and not final_gate.has_high_risk_changed_files(scope_paths)
-            and (
-                all(_is_low_risk_micro_code_path(path) for path in scope_paths)
-                or (
-                    bool(is_revision)
-                    and explicit_verify_norm != 'full'
-                    and len((brief or '').strip()) <= 600
-                )
-            )
+            and not final_gate.has_sensitive_changes(scope_paths)
         ):
-            demoted_role = next(
-                (r for r in teams.active_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
-                None,
-            )
-            if demoted_role is not None:
-                code_demoted_from = '2-1'
-                role = demoted_role
+            reason = None
+            if all(_is_low_risk_asset_path(path) for path in scope_paths):
+                reason = 'low_risk_assets'
+            elif (
+                1 <= len(scope_paths) <= 2
+                and bool(is_revision)
+                and explicit_verify_norm != 'full'
+                and len((brief or '').strip()) <= 600
+            ):
+                reason = 'micro_revision'
+            if reason is not None:
+                demoted_role = next(
+                    (r for r in teams.active_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
+                    None,
+                )
+                if demoted_role is not None:
+                    code_demoted_from = '2-1'
+                    code_demote_reason = reason
+                    role = demoted_role
     routed = _apply_level_and_mode_routing(
         role, level_override=routing.get('level'), action_mode=action,
         effort_override=effort_override, team_cfg=team_cfg,
@@ -6826,6 +7136,13 @@ def _route_dynamic_delegation(
             routed['ops_demoted_from'] = ops_demoted_from
         if code_demoted_from:
             routed['code_demoted_from'] = code_demoted_from
+            if code_demote_reason:
+                routed['code_demote_reason'] = code_demote_reason
+    if routing.get('auto_sharded_review'):
+        routed['auto_sharded_review'] = True
+    auto_shards = _safe_nonneg_int(routing.get('auto_review_shards'))
+    if auto_shards > 0:
+        routed['auto_review_shards'] = auto_shards
     if review_routed_from:
         routed['worker_binding_role_id'] = '2-2#review'
         routed['review_routed_from'] = review_routed_from
@@ -7528,6 +7845,15 @@ def _run_dynamic_flow(
                 pending_coordinator_summary = True
                 current_prompt = _gate_rework_instruction(audit)
                 continue
+            delegations = _expand_oversized_review_delegations(
+                delegations,
+                root_sid=root_sid,
+                turn_start_seq=turn_start_seq,
+                cwd=gate_cwd,
+                turn_start_head=turn_start_head,
+                review_history=review_history,
+                write_role_ids=write_role_ids,
+            )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
                 meta = _build_handoff_meta(
