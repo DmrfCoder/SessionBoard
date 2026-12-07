@@ -1,8 +1,12 @@
 """Read-only review guard, tiered diff packet builder, review tier classifier, and cache freshness helpers."""
 
+from __future__ import annotations
+
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import time
 from typing import Any, Callable
@@ -272,42 +276,558 @@ def _run_git(cwd: str, args: list[str], *, timeout: float = 5.0) -> subprocess.C
         return None
 
 
-def _collect_untracked_section(cwd: str, rel_paths: list[str]) -> str:
-    st_proc = _run_git(cwd, ['status', '--porcelain', '--', *rel_paths])
-    untracked_paths: list[str] = []
-    if st_proc is not None and st_proc.returncode == 0:
-        for raw_line in (st_proc.stdout or '').splitlines():
-            if raw_line.startswith('?? '):
-                upath = raw_line[3:].strip().strip('"')
-                if upath:
-                    untracked_paths.append(upath)
+_UNTRACKED_FULL_PREVIEW_MAX_CHARS = 4000
+_UNTRACKED_SKELETON_MAX_CHARS = 2400
+_UNTRACKED_MAX_READ_BYTES = 131072
+_JS_TS_EXTS = frozenset({'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'})
+_RUST_JAVA_SWIFT_EXTS = frozenset({'.rs', '.java', '.kt', '.kts', '.swift'})
+_MD_EXTS = frozenset({'.md', '.markdown'})
 
+
+def _resolve_diff_base(cwd: str, base_ref: str | None) -> list[str]:
+    if not base_ref:
+        return []
+    head_proc = _run_git(cwd, ['rev-parse', 'HEAD'])
+    current_head = (head_proc.stdout or '').strip() if head_proc and head_proc.returncode == 0 else ''
+    if current_head and base_ref != current_head:
+        return [base_ref]
+    return []
+
+
+def _list_untracked_rel_paths(cwd: str, rel_paths: list[str]) -> list[str]:
+    if not rel_paths:
+        return []
+    proc = _run_git(cwd, ['ls-files', '--others', '--exclude-standard', '-z', '--', *rel_paths])
+    if proc is None or proc.returncode != 0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (proc.stdout or '').split('\0'):
+        upath = raw.strip()
+        if upath and upath not in seen:
+            seen.add(upath)
+            out.append(upath)
+    return out
+
+
+def _is_import_line(stripped: str, ext: str, *, in_go_import_block: bool) -> tuple[bool, bool]:
+    if ext == '.go':
+        if in_go_import_block:
+            if stripped.startswith(')'):
+                return True, False
+            return bool(stripped and not stripped.startswith('//')), True
+        if stripped.startswith('package '):
+            return True, False
+        if stripped.startswith('import ('):
+            return True, True
+        if stripped.startswith('import '):
+            return True, False
+        return False, False
+    if stripped.startswith(('import ', 'from ', 'use ', 'package ')):
+        return True, False
+    if ext in _JS_TS_EXTS and stripped.startswith('export ') and ' from ' in stripped:
+        return True, False
+    if ext in _JS_TS_EXTS and '= require(' in stripped:
+        return True, False
+    return False, False
+
+
+def _is_structural_signature_line(line: str, ext: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith(('#', '//', '/*', '*', '"""', "'''")):
+        if ext in _MD_EXTS and stripped.startswith(('# ', '## ', '### ')):
+            return True
+        return False
+    if ext == '.py':
+        return stripped.startswith(('class ', 'def ', 'async def '))
+    if ext == '.go':
+        return stripped.startswith(('func ', 'type '))
+    if ext in _JS_TS_EXTS:
+        if stripped.startswith(('function ', 'async function ', 'class ', 'interface ', 'type ', 'enum ')):
+            return True
+        if stripped.startswith('export ') and ' from ' not in stripped:
+            return stripped.startswith((
+                'export default ',
+                'export function ',
+                'export async function ',
+                'export class ',
+                'export abstract class ',
+                'export interface ',
+                'export type ',
+                'export enum ',
+                'export const ',
+            ))
+        if stripped.startswith('const ') and ('=> ' in stripped or '=>' in stripped or '= function' in stripped):
+            return True
+        return False
+    if ext in _RUST_JAVA_SWIFT_EXTS:
+        return stripped.startswith((
+            'pub fn ',
+            'pub async fn ',
+            'fn ',
+            'async fn ',
+            'pub struct ',
+            'struct ',
+            'impl ',
+            'trait ',
+            'pub trait ',
+            'pub enum ',
+            'enum ',
+            'pub mod ',
+            'public class ',
+            'class ',
+            'interface ',
+            'fun ',
+            'protocol ',
+            'extension ',
+        ))
+    return stripped.startswith((
+        'class ',
+        'def ',
+        'async def ',
+        'func ',
+        'type ',
+        'function ',
+        'async function ',
+        'interface ',
+        'export ',
+        'struct ',
+    ))
+
+
+def _format_untracked_skeleton(
+    upath: str,
+    lines: list[str],
+    *,
+    file_size: int,
+    truncated_read: bool,
+    max_chars: int = _UNTRACKED_SKELETON_MAX_CHARS,
+) -> str:
+    total_lines = len(lines)
+    ext = os.path.splitext(upath)[1].lower()
+    size_desc = f'超过 {total_lines} 行，{file_size} 字节' if truncated_read else f'共 {total_lines} 行，{file_size} 字节'
+    header = (
+        f'--- /dev/null\n+++ b/{upath}\n'
+        f'@@ -0,0 +1,{total_lines} @@ 新建大文件结构骨架预览（{size_desc}；完整实现请按行号定向读取）'
+    )
+
+    import_lines: list[str] = []
+    sig_lines: list[str] = []
+    in_go_import = False
+    for idx, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if idx <= 120:
+            is_imp, in_go_import = _is_import_line(stripped, ext, in_go_import_block=in_go_import)
+            if is_imp:
+                import_lines.append(f'L{idx}: {raw_line.rstrip()[:140]}')
+                continue
+        if _is_structural_signature_line(raw_line, ext):
+            sig_lines.append(f'L{idx}: {raw_line.rstrip()[:140]}')
+
+    parts: list[str] = [header]
+    used = len(header)
+
+    def _append_section(title: str, entries: list[str], section_cap: int, omitted_label: str) -> None:
+        nonlocal used
+        if not entries:
+            return
+        remaining = max_chars - used - 2  # account for '\n\n' or '\n'
+        budget = min(section_cap, remaining)
+        if budget <= len(title) + 20:
+            return
+        chosen: list[str] = [title]
+        sec_len = len(title)
+        omitted = 0
+        for idx, item in enumerate(entries):
+            reserve = 40 if idx < len(entries) - 1 else 0
+            if sec_len + 1 + len(item) + reserve > budget:
+                omitted = len(entries) - idx
+                break
+            chosen.append(item)
+            sec_len += 1 + len(item)
+        if omitted > 0:
+            chosen.append(f'...（其余 {omitted} {omitted_label}）')
+        block = '\n'.join(chosen)
+        parts.append(block)
+        used += 1 + len(block)
+
+    _append_section('[顶部导入]', import_lines[:12], 450, '条导入已省略')
+    _append_section('[结构定义骨架]', sig_lines, 1200, '个符号已省略')
+
+    head_count = min(6, total_lines)
+    tail_start = max(head_count, total_lines - 5)
+    preview_entries = [f'L{i}: {lines[i - 1].rstrip()[:120]}' for i in range(1, head_count + 1)]
+    if tail_start > head_count:
+        preview_entries.append('...')
+        preview_entries.extend(
+            f'L{i}: {lines[i - 1].rstrip()[:120]}' for i in range(tail_start + 1, total_lines + 1)
+        )
+    _append_section('[文件首尾预览]', preview_entries, max(200, max_chars - used), '行预览已省略')
+
+    assembled = '\n'.join(parts)
+    if len(assembled) <= max_chars:
+        return assembled
+    suffix = '\n...（骨架预览已截断）'
+    clipped = assembled[:max(0, max_chars - len(suffix))].rsplit('\n', 1)[0].rstrip()
+    return (clipped + suffix)[:max_chars]
+
+
+def _render_untracked_file_block(cwd: str, upath: str) -> tuple[str, int]:
+    full = os.path.join(cwd, upath)
+    if not os.path.isfile(full):
+        return '', 0
+    try:
+        file_size = os.path.getsize(full)
+        with open(full, 'rb') as fh:
+            raw_bytes = fh.read(_UNTRACKED_MAX_READ_BYTES)
+    except OSError:
+        return '', 0
+
+    if b'\x00' in raw_bytes[:8192]:
+        return f'--- /dev/null\n+++ b/{upath}\n（二进制新建文件，已省略内容）', 0
+
+    text = raw_bytes.decode('utf-8', errors='replace')
+    lines = text.splitlines()
+    truncated_read = file_size > len(raw_bytes)
+    if not truncated_read and len(text) <= _UNTRACKED_FULL_PREVIEW_MAX_CHARS:
+        numbered = '\n'.join(f'+{ln}' for ln in lines)
+        return f'--- /dev/null\n+++ b/{upath}\n{numbered}', len(lines)
+
+    skeleton = _format_untracked_skeleton(
+        upath,
+        lines,
+        file_size=file_size,
+        truncated_read=truncated_read,
+    )
+    return skeleton, len(lines)
+
+
+def _collect_untracked_section(cwd: str, rel_paths: list[str]) -> str:
+    untracked_paths = _list_untracked_rel_paths(cwd, rel_paths)
     untracked_blocks: list[str] = []
     for upath in untracked_paths:
-        full = os.path.join(cwd, upath)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, 'rb') as fh:
-                raw_bytes = fh.read(6000)
-        except OSError:
-            continue
-        if b'\x00' in raw_bytes:
-            untracked_blocks.append(f'--- /dev/null\n+++ b/{upath}\n（二进制新建文件，已省略内容）')
-            continue
-        lines = raw_bytes.decode('utf-8', errors='replace').splitlines()
-        truncated_note = ''
-        if len(lines) > 120:
-            lines = lines[:120]
-            truncated_note = '\n...（新建文件仅展示前 120 行）'
-        elif len(raw_bytes) >= 6000:
-            truncated_note = '\n...（新建文件仅展示前段内容）'
-        numbered = '\n'.join(f'+{ln}' for ln in lines)
-        untracked_blocks.append(f'--- /dev/null\n+++ b/{upath}\n{numbered}{truncated_note}')
+        block, _ = _render_untracked_file_block(cwd, upath)
+        if block:
+            untracked_blocks.append(block)
 
     if not untracked_blocks:
         return ''
     return '新建未跟踪文件预览：\n' + '\n\n'.join(untracked_blocks)
+
+
+def _extract_diff_section_path(header_line: str, body_lines: list[str], rel_paths_set: set[str]) -> str | None:
+    rest = header_line[len('diff --git '):].rstrip('\r\n')
+    if rest.startswith('a/') and len(rest) >= 5 and (len(rest) - 5) % 2 == 0:
+        half = (len(rest) - 5) // 2
+        left = rest[2:2 + half]
+        sep = rest[2 + half:2 + half + 3]
+        right = rest[2 + half + 3:]
+        if sep == ' b/' and left == right and left in rel_paths_set:
+            return left
+
+    candidates: list[str] = []
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    if len(tokens) >= 2:
+        b_tok = tokens[1][2:] if tokens[1].startswith('b/') else tokens[1]
+        a_tok = tokens[0][2:] if tokens[0].startswith('a/') else tokens[0]
+        candidates.extend((b_tok, a_tok))
+
+    for line in body_lines[:8]:
+        sline = line.rstrip('\r\n')
+        if sline.startswith('+++ b/'):
+            candidates.insert(0, sline[6:])
+        elif sline.startswith('--- a/'):
+            candidates.append(sline[6:])
+        elif sline.startswith('rename to '):
+            candidates.insert(0, sline[10:])
+        elif sline.startswith('rename from '):
+            candidates.append(sline[12:])
+
+    for cand in candidates:
+        norm = cand.strip().strip('"').replace('\\', '/')
+        if norm in rel_paths_set:
+            return norm
+    return None
+
+
+def _parse_function_context_sizes(diff_text: str, rel_paths_set: set[str]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    if not diff_text:
+        return sizes
+
+    current_header: str | None = None
+    current_lines: list[str] = []
+
+    def _flush() -> None:
+        if current_header is None:
+            return
+        matched = _extract_diff_section_path(current_header, current_lines[1:], rel_paths_set)
+        if matched:
+            sizes[matched] = sizes.get(matched, 0) + sum(len(ln) for ln in current_lines)
+
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith('diff --git '):
+            _flush()
+            current_header = line
+            current_lines = [line]
+        elif current_header is not None:
+            current_lines.append(line)
+    _flush()
+    return sizes
+
+
+def estimate_file_diff_bytes(
+    cwd: str | None,
+    paths: Any,
+    *,
+    base_ref: str | None = None,
+) -> dict[str, int]:
+    """Estimate per-file function-context diff char sizes for repo-relative paths."""
+    if not cwd or not os.path.isdir(cwd) or not paths:
+        return {}
+    clean_paths = _clean_unique_paths(paths)
+    if not clean_paths:
+        return {}
+    rel_paths, _ = _split_repo_paths(cwd, clean_paths)
+    if not rel_paths:
+        return {}
+
+    diff_base = _resolve_diff_base(cwd, base_ref)
+    diff_proc = _run_git(cwd, ['diff', '--function-context', *diff_base, '--', *rel_paths], timeout=5.0)
+    if diff_proc is None or diff_proc.returncode != 0:
+        return {}
+
+    rel_set = set(rel_paths)
+    estimates: dict[str, int] = {p: 0 for p in rel_paths}
+    parsed = _parse_function_context_sizes(diff_proc.stdout or '', rel_set)
+    estimates.update(parsed)
+
+    for upath in _list_untracked_rel_paths(cwd, rel_paths):
+        if upath in rel_set and estimates.get(upath, 0) == 0:
+            block, _ = _render_untracked_file_block(cwd, upath)
+            estimates[upath] = len(block)
+
+    return estimates
+
+
+def _map_clean_paths_to_rel(cwd: str | None, clean_paths: list[str]) -> dict[str, str | None]:
+    has_cwd = bool(cwd and os.path.isdir(cwd))
+    mapping: dict[str, str | None] = {}
+    for clean in clean_paths:
+        norm = os.path.normpath(clean)
+        if not os.path.isabs(norm) and norm not in {'.', '..'} and not norm.startswith('../'):
+            mapping[clean] = norm
+        elif has_cwd and cwd:
+            mapping[clean] = _relative_path(cwd, clean)
+        else:
+            mapping[clean] = None
+    return mapping
+
+
+def _collect_numstat_line_counts(
+    cwd: str,
+    rel_paths: list[str],
+    diff_base: list[str],
+) -> dict[str, int]:
+    if not rel_paths:
+        return {}
+    proc = _run_git(cwd, ['diff', '--numstat', '-z', *diff_base, '--', *rel_paths], timeout=5.0)
+    if proc is None or proc.returncode != 0:
+        return {}
+    counts: dict[str, int] = {}
+    tokens = (proc.stdout or '').split('\0')
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not tok:
+            idx += 1
+            continue
+        parts = tok.split('\t', 2)
+        if len(parts) != 3:
+            idx += 1
+            continue
+        added_s, removed_s, path_s = parts
+        changed = (int(added_s) if added_s.isdigit() else 0) + (int(removed_s) if removed_s.isdigit() else 0)
+        if path_s == '':
+            old_path = tokens[idx + 1] if idx + 1 < len(tokens) else ''
+            new_path = tokens[idx + 2] if idx + 2 < len(tokens) else ''
+            target = new_path or old_path
+            if target:
+                counts[target] = counts.get(target, 0) + changed
+            idx += 3
+        else:
+            counts[path_s] = counts.get(path_s, 0) + changed
+            idx += 1
+    return counts
+
+
+def _source_test_stem(path: str) -> tuple[bool, str]:
+    clean = path.replace('\\', '/').lstrip('./')
+    base = clean.rsplit('/', 1)[-1]
+    lower = base.lower()
+    if lower.startswith('test_') and lower.endswith('.py'):
+        return True, lower[5:-3]
+    if lower.endswith('_test.py'):
+        return True, lower[:-8]
+    if lower.endswith('_test.go'):
+        return True, lower[:-8]
+    if lower.endswith('_test.rs'):
+        return True, lower[:-8]
+    for marker in ('.test.', '.spec.'):
+        if marker in lower:
+            return True, lower.split(marker, 1)[0]
+    for suffix in ('Test.java', 'Test.kt', 'Tests.swift'):
+        if base.endswith(suffix):
+            return True, base[:-len(suffix)].lower()
+    stem, ext = os.path.splitext(lower)
+    if ext in {'.py', '.go', '.rs', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.java', '.kt', '.swift'}:
+        return False, stem
+    return False, ''
+
+
+def _build_pack_units(
+    clean_paths: list[str],
+    weights: dict[str, int],
+    target_budget: int,
+) -> list[tuple[int, int, list[int]]]:
+    stems: list[tuple[bool, str]] = [_source_test_stem(p) for p in clean_paths]
+    source_by_stem: dict[str, list[int]] = {}
+    for idx, (is_test, stem) in enumerate(stems):
+        if not is_test and stem:
+            source_by_stem.setdefault(stem, []).append(idx)
+
+    paired_tests: dict[int, list[int]] = {}
+    for idx, (is_test, stem) in enumerate(stems):
+        if not is_test or not stem:
+            continue
+        candidates = source_by_stem.get(stem) or []
+        if not candidates:
+            continue
+        # Prefer same directory when multiple source files share a stem.
+        test_dir = os.path.dirname(clean_paths[idx].replace('\\', '/'))
+        src_idx = next(
+            (c for c in candidates if os.path.dirname(clean_paths[c].replace('\\', '/')) == test_dir),
+            candidates[0],
+        )
+        paired_tests.setdefault(src_idx, []).append(idx)
+
+    units: list[tuple[int, int, list[int]]] = []
+    for src_idx, test_indices in paired_tests.items():
+        group_indices = [src_idx]
+        group_weight = weights[clean_paths[src_idx]]
+        for t_idx in test_indices:
+            t_weight = weights[clean_paths[t_idx]]
+            if group_weight + t_weight <= target_budget:
+                group_indices.append(t_idx)
+                group_weight += t_weight
+        if len(group_indices) > 1:
+            group_indices.sort()
+            units.append((group_weight, group_indices[0], group_indices))
+
+    grouped = {idx for _, _, idxs in units for idx in idxs}
+    for idx, path in enumerate(clean_paths):
+        if idx not in grouped:
+            units.append((weights[path], idx, [idx]))
+
+    return units
+
+
+def plan_review_shards_by_diff_budget(
+    cwd: str | None,
+    paths: Any,
+    *,
+    base_ref: str | None = None,
+    max_files: int = 8,
+    max_lines: int = 500,
+    max_packet_chars: int = 24000,
+    max_shards: int = 3,
+) -> list[list[str]]:
+    """Plan deterministic review file shards sized so each shard fits function_context."""
+    clean_paths = _clean_unique_paths(paths)
+    if not clean_paths:
+        return []
+    if len(clean_paths) <= 1:
+        return [clean_paths]
+
+    eff_max_files = max(1, int(max_files))
+    eff_max_lines = max(1, int(max_lines))
+    eff_max_packet_chars = max(1, int(max_packet_chars))
+    eff_max_shards = max(1, int(max_shards))
+    if eff_max_shards <= 1:
+        return [clean_paths]
+
+    target_budget = max(4000, int(eff_max_packet_chars * 0.80))
+
+    rel_map = _map_clean_paths_to_rel(cwd, clean_paths)
+    rel_paths = [rel for rel in dict.fromkeys(rel_map.values()) if rel]
+    est_by_rel = estimate_file_diff_bytes(cwd, rel_paths, base_ref=base_ref) if rel_paths else {}
+
+    weights: dict[str, int] = {}
+    line_counts: dict[str, int] = {}
+    if cwd and os.path.isdir(cwd) and rel_paths:
+        diff_base = _resolve_diff_base(cwd, base_ref)
+        numstat = _collect_numstat_line_counts(cwd, rel_paths, diff_base)
+        untracked_lines: dict[str, int] = {}
+        for upath in _list_untracked_rel_paths(cwd, rel_paths):
+            if upath not in numstat:
+                _, u_lines = _render_untracked_file_block(cwd, upath)
+                untracked_lines[upath] = u_lines
+        for clean in clean_paths:
+            rel = rel_map[clean]
+            weights[clean] = est_by_rel.get(rel, 0) if rel else 0
+            if rel:
+                line_counts[clean] = numstat.get(rel, untracked_lines.get(rel, 0))
+            else:
+                line_counts[clean] = 0
+    else:
+        for clean in clean_paths:
+            weights[clean] = 0
+            line_counts[clean] = 0
+
+    total_est_chars = sum(weights.values())
+    total_lines = sum(line_counts.values())
+
+    oversized = (
+        len(clean_paths) > eff_max_files
+        or (len(clean_paths) >= 4 and total_lines > eff_max_lines)
+        or (len(clean_paths) >= 2 and total_est_chars > target_budget)
+    )
+    if not oversized:
+        return [clean_paths]
+
+    shard_count = min(
+        eff_max_shards,
+        len(clean_paths),
+        max(
+            2,
+            math.ceil(total_est_chars / target_budget) if total_est_chars > 0 else 2,
+            math.ceil(len(clean_paths) / eff_max_files),
+        ),
+    )
+    if shard_count <= 1:
+        return [clean_paths]
+
+    units = _build_pack_units(clean_paths, weights, target_budget)
+    # If pairing collapsed all files into fewer units than needed (e.g. > max_files all sharing a stem),
+    # fall back to individual files so sharding can still separate them cleanly.
+    if len(units) < 2:
+        units = [(weights[p], idx, [idx]) for idx, p in enumerate(clean_paths)]
+
+    units.sort(key=lambda item: (-item[0], item[1]))
+    bins: list[dict[str, Any]] = [{'weight': 0, 'indices': []} for _ in range(shard_count)]
+    for unit_weight, _, unit_indices in units:
+        eligible = [b for b in bins if len(b['indices']) + len(unit_indices) <= eff_max_files]
+        pool = eligible or bins
+        chosen = min(pool, key=lambda b: (b['weight'], len(b['indices'])))
+        chosen['weight'] += unit_weight
+        chosen['indices'].extend(unit_indices)
+
+    non_empty = [sorted(b['indices']) for b in bins if b['indices']]
+    non_empty.sort(key=lambda idxs: idxs[0])
+    return [[clean_paths[idx] for idx in idxs] for idxs in non_empty]
 
 
 def build_function_context_diff_packet(
@@ -369,12 +889,7 @@ def build_function_context_diff_packet(
         bounded, truncated = _bound_packet_text('\n\n'.join(parts), cap, has_stat_header=False)
         return bounded, _make_meta('fallback', bounded, truncated)
 
-    diff_base: list[str] = []
-    if base_ref:
-        head_proc = _run_git(cwd, ['rev-parse', 'HEAD'])
-        current_head = (head_proc.stdout or '').strip() if head_proc and head_proc.returncode == 0 else ''
-        if current_head and base_ref != current_head:
-            diff_base = [base_ref]
+    diff_base = _resolve_diff_base(cwd, base_ref)
 
     stat_proc = _run_git(cwd, ['diff', '--stat', *diff_base, '--', *rel_paths])
     if stat_proc is None or stat_proc.returncode != 0:

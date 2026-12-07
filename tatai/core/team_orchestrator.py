@@ -165,7 +165,11 @@ AUTO_REVIEW_SHARD_CAP = 3  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
-COORDINATOR_COLD_CACHE_TTL_SECS = 1800.0  # 30m KV cache expiry threshold
+COORDINATOR_COLD_CACHE_TTL_SECS = 540.0  # 9m KV cache expiry threshold
+COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 180_000
+COORDINATOR_INTRA_TURN_HARD_TOKENS = 280_000
+COORDINATOR_COLD_MISS_MIN_UNCACHED = 180_000
+COORDINATOR_COLD_MISS_MAX_CACHE_RATIO = 0.25
 REVIEW_WARM_CACHE_TTL_SECS = 600.0
 REVIEW_WARM_HEAVY_CONTEXT_TOKENS = 100_000
 REVIEW_WARM_HEAVY_TTL_SECS = 420.0
@@ -1093,6 +1097,10 @@ _PASSING_VERIFICATION_RE = re.compile(
     re.IGNORECASE,
 )
 _DOC_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
+_BASELINE_ATTRIBUTION_RE = re.compile(
+    r'基线对照|旧版(?:复现|对比|对照)|存量(?:失败|报错|问题).*(?:复现|对照|已确认)|baseline.*(?:reproduc|same|pre-existing)',
+    re.IGNORECASE,
+)
 
 
 def _resolve_step_verify_mode(
@@ -1756,25 +1764,40 @@ def _expand_oversized_review_delegations(
             expanded.append(item)
             continue
 
-        measured_files, total_lines = _measure_paths_change_scope(cwd, actual_files, base_ref=turn_start_head)
-        file_count = measured_files if measured_files > 0 else len(actual_files)
-        oversized = (
-            len(actual_files) > AUTO_REVIEW_SHARD_MAX_FILES
-            or (file_count >= 4 and total_lines > AUTO_REVIEW_SHARD_MAX_LINES)
-        )
-        if not oversized:
-            expanded.append(item)
-            continue
+        chunks = None
+        planner = getattr(review_guard, 'plan_review_shards_by_diff_budget', None)
+        if callable(planner):
+            planned = planner(
+                cwd,
+                actual_files,
+                base_ref=turn_start_head,
+                max_files=AUTO_REVIEW_SHARD_MAX_FILES,
+                max_lines=AUTO_REVIEW_SHARD_MAX_LINES,
+                max_packet_chars=24000,
+                max_shards=min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
+            )
+            if isinstance(planned, (list, tuple)) and len(planned) > 1:
+                chunks = [list(c) for c in planned if c]
+        if not chunks or len(chunks) <= 1:
+            measured_files, total_lines = _measure_paths_change_scope(cwd, actual_files, base_ref=turn_start_head)
+            file_count = measured_files if measured_files > 0 else len(actual_files)
+            oversized = (
+                len(actual_files) > AUTO_REVIEW_SHARD_MAX_FILES
+                or (file_count >= 4 and total_lines > AUTO_REVIEW_SHARD_MAX_LINES)
+            )
+            if not oversized:
+                expanded.append(item)
+                continue
 
-        shard_count = min(
-            AUTO_REVIEW_SHARD_CAP,
-            MAX_PARALLEL_NONWRITE_BATCH,
-            max(2, math.ceil(len(actual_files) / AUTO_REVIEW_SHARD_MAX_FILES)),
-        )
-        chunks = _partition_review_files(actual_files, shard_count)
-        if len(chunks) <= 1:
-            expanded.append(item)
-            continue
+            shard_count = min(
+                AUTO_REVIEW_SHARD_CAP,
+                MAX_PARALLEL_NONWRITE_BATCH,
+                max(2, math.ceil(len(actual_files) / AUTO_REVIEW_SHARD_MAX_FILES)),
+            )
+            chunks = _partition_review_files(actual_files, shard_count)
+            if len(chunks) <= 1:
+                expanded.append(item)
+                continue
 
         base_slice = slice_label or 'review'
         total_shards = len(chunks)
@@ -4617,6 +4640,53 @@ def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, *
         raise
 
 
+def _coordinator_last_step_cold_miss(wsession, root_sid, role_id, turn_start_seq) -> tuple[int, bool]:
+    """Inspect coordinator's last usage/turn_metrics for cold-start size fallback and empirical KV cold miss."""
+    ws = wsession if isinstance(wsession, dict) else {}
+    ctx_tokens = _safe_nonneg_int(ws.get('context_tokens'))
+    usage = ws.get('last_turn_usage')
+    if not isinstance(usage, dict) or not any(
+        _safe_nonneg_int(usage.get(k)) > 0
+        for k in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens', 'tokens', 'total_tokens')
+    ):
+        usage = None
+        after = (
+            turn_start_seq
+            if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
+            else 0
+        )
+        for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=after)):
+            if entry.get('entry_kind') != 'role_reply' or entry.get('role_id') != role_id:
+                continue
+            meta = entry.get('meta') or {}
+            if meta.get('is_coordinator') is False:
+                continue
+            if meta.get('is_coordinator') is None and (
+                meta.get('slot_id')
+                or teams.normalize_action_mode(meta.get('action_mode')) in {'code', 'ops', 'review', 'plan', 'research'}
+            ):
+                continue
+            tm = meta.get('turn_metrics')
+            if isinstance(tm, dict):
+                usage = tm
+                break
+    if not isinstance(usage, dict):
+        return (0, False)
+    input_tokens = _safe_nonneg_int(usage.get('input_tokens'))
+    cache_write = _safe_nonneg_int(usage.get('cache_write_tokens'))
+    cache_read = _safe_nonneg_int(usage.get('cache_read_tokens'))
+    uncached = input_tokens + cache_write
+    # When context_tokens is not populated (0), uncached input+cache_write is a safe lower bound
+    # on cold-recomputed prompt context without inflating from summed multi-tool cache_read_tokens.
+    fallback_ctx_tokens = uncached if ctx_tokens == 0 else 0
+    total_prompt = uncached + cache_read
+    suffered_cold_miss = (
+        uncached >= COORDINATOR_COLD_MISS_MIN_UNCACHED
+        and (cache_read / max(total_prompt, 1)) < COORDINATOR_COLD_MISS_MAX_CACHE_RATIO
+    )
+    return (fallback_ctx_tokens, suffered_cold_miss)
+
+
 def _execute_role_attempt(
     board,
     root_sid,
@@ -4803,33 +4873,57 @@ def _execute_role_attempt(
         and not is_root_worker
         and not coordinated_workflow
         and existing_worker is not None
-        and isinstance(turn_start_seq, int)
-        and not isinstance(turn_start_seq, bool)
-        and turn_start_seq > 0
-        and _safe_nonneg_int(existing_worker.get('cursor_seq')) < turn_start_seq
     ):
+        valid_turn_start = (
+            isinstance(turn_start_seq, int)
+            and not isinstance(turn_start_seq, bool)
+            and turn_start_seq > 0
+        )
+        is_new_turn = valid_turn_start and _safe_nonneg_int(existing_worker.get('cursor_seq')) < turn_start_seq
         with board.lock:
             wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
         ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
         compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
+        fallback_ctx_tokens, suffered_cold_miss = _coordinator_last_step_cold_miss(
+            wsession, root_sid, role['id'], turn_start_seq,
+        )
+        eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
         last_active = max(
             _timestamp_epoch(wsession.get('last_activity_at')),
             _timestamp_epoch(wsession.get('updated_at')),
             _timestamp_epoch(existing_worker.get('updated_at')),
         )
         idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
-        if ctx_tokens >= COORDINATOR_COLD_ROTATE_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
-            existing_worker = None
-            session_rotated = True
-            rotation_reason = 'coordinator_cold_cache_expired'
-        elif ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
-            existing_worker = None
-            session_rotated = True
-            rotation_reason = 'coordinator_new_turn_high_context'
-        elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
-            existing_worker = None
-            session_rotated = True
-            rotation_reason = 'coordinator_compaction_limit'
+        if is_new_turn:
+            if eff_ctx_tokens >= COORDINATOR_COLD_ROTATE_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_cold_cache_expired'
+            elif eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_new_turn_high_context'
+            elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_compaction_limit'
+        else:
+            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_intra_turn_cold_cache'
+            elif eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_intra_turn_high_context'
+            elif suffered_cold_miss:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_intra_turn_cache_miss'
+            elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_compaction_limit'
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
     planned_harness = harness_override or role.get('harness') or 'auto'
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
@@ -4908,10 +5002,15 @@ def _execute_role_attempt(
     effective_turn_start_seq = turn_start_seq or state.get('turn_start_seq') or 0
     step_action = teams.normalize_action_mode(role.get('action_mode'))
     turn_spec = ''
-    if not is_coordinator and (
-        step_action in {'code', 'review', 'ops', 'plan'}
-        or role.get('permission_mode') == 'write'
-        or role.get('review_gate')
+    if (
+        (session_rotated and is_coordinator)
+        or (
+            not is_coordinator and (
+                step_action in {'code', 'review', 'ops', 'plan'}
+                or role.get('permission_mode') == 'write'
+                or role.get('review_gate')
+            )
+        )
     ):
         turn_spec = teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq)
     review_prompt_kw = {}
@@ -6842,6 +6941,142 @@ def _entry_coordinator_missing_review_bounce(
     }
 
 
+def _coordinator_missing_verification_bounce(
+    root_sid,
+    team_cfg,
+    current_role,
+    *,
+    turn_start_seq,
+    last_bounced_verify_write_seq=None,
+):
+    """Bounce coordinator before final_gate when non-doc code edits lack post-write verification or baseline attribution."""
+    if not current_role:
+        return None
+    roles = {r['id']: r for r in teams.active_roles(team_cfg)}
+    entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    receipt_entries = []
+    latest_write_seq = 0
+    write_reply_count = 0
+    earliest_verify_seq = 0
+    non_doc_files = []
+    last_user_confirm_seq = 0
+    for idx, entry in enumerate(entries, start=1):
+        seq = _receipt_seq(entry, idx)
+        kind = entry.get('entry_kind')
+        if kind == 'user_confirmation':
+            last_user_confirm_seq = max(last_user_confirm_seq, seq)
+            continue
+        if kind != 'role_reply':
+            continue
+        rid = entry.get('role_id') or ''
+        meta = entry.get('meta') or {}
+        if meta.get('delegated_to'):
+            continue
+        is_coord_flag = meta.get('is_coordinator')
+        if is_coord_flag is True:
+            continue
+        if is_coord_flag is None:
+            is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
+            if rid == current_role['id'] and not is_sub:
+                continue
+        receipt_entries.append(entry)
+        _, _, perm, action_mode, is_reviewer = _receipt_role_flags(entry, roles)
+        step_files = _step_changed_files(meta)
+        if action_mode == 'ops' or _PASSING_VERIFICATION_RE.search(str(entry.get('text') or '')):
+            if earliest_verify_seq == 0:
+                earliest_verify_seq = seq
+        if not (is_reviewer and perm == 'read_only') and (
+            perm == 'write' or action_mode == 'code' or step_files
+        ):
+            step_non_doc = [f for f in step_files if not final_gate._is_pure_doc_changes([f])]
+            if step_non_doc:
+                write_reply_count += 1
+                latest_write_seq = max(latest_write_seq, seq)
+                for f in step_non_doc:
+                    if f not in non_doc_files:
+                        non_doc_files.append(f)
+
+    if latest_write_seq <= 0 or not non_doc_files:
+        return None
+    if last_user_confirm_seq > latest_write_seq:
+        return None
+    if last_bounced_verify_write_seq == latest_write_seq:
+        return None
+
+    has_unresolved_failure = _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+    if not has_unresolved_failure:
+        has_stale_verify = (earliest_verify_seq > 0 and earliest_verify_seq < latest_write_seq) or write_reply_count >= 2
+        substantial_delivery = len(non_doc_files) >= 3
+        if not (has_stale_verify or substantial_delivery):
+            return None
+        if _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=non_doc_files,
+            changed_file_count=len(non_doc_files),
+            after_seq=latest_write_seq,
+        ):
+            return None
+        reason = 'missing_terminal_verification'
+    else:
+        has_baseline_attr = any(
+            _receipt_seq(entry, idx) >= latest_write_seq
+            and _BASELINE_ATTRIBUTION_RE.search(str(entry.get('text') or ''))
+            for idx, entry in enumerate(receipt_entries, start=1)
+        )
+        if has_baseline_attr:
+            return None
+        reason = 'unresolved_failure_without_baseline'
+
+    ops_role = next(
+        (
+            r for r in (roles.get(cid) for cid in ('1-2', 'ops', 'qa', 'operator'))
+            if r is not None and r.get('enabled', True) and r['id'] != current_role['id']
+        ),
+        None,
+    )
+    files_preview = ', '.join(non_doc_files[:8])
+    if len(non_doc_files) > 8:
+        files_preview += f' 等共 {len(non_doc_files)} 个文件'
+
+    if reason == 'missing_terminal_verification':
+        if ops_role is not None:
+            delegate_tag = (
+                f'<tower-delegate to="{ops_role["mention"]}" mode="ops">'
+                f'针对最新代码改动（{files_preview}）执行定向单测与回归验证，并回传原始命令与完整通过结果</tower-delegate>'
+            )
+            ops_hint = f'推荐先委派 @{ops_role["mention"]} 执行验证'
+        else:
+            delegate_tag = ''
+            ops_hint = '请先派发专职角色执行定向单测/回归验证'
+        instruction = (
+            f'结单前终端验证拦截：本轮存在非文档代码改动（{files_preview}），'
+            '但最新写码后尚无通过的单测/回归验证回执。'
+            f'进入终验门禁前，{ops_hint}，确认拿到明确通过信号后再结单收口。'
+            + (f'\n推荐直接输出：\n{delegate_tag}' if delegate_tag else '')
+        )
+    else:
+        if ops_role is not None:
+            delegate_tag = (
+                f'<tower-delegate to="{ops_role["mention"]}" mode="ops">'
+                f'核查最新改动（{files_preview}）后的失败信号：若属存量问题请执行旧版基线对照复现，否则定位根因供修复</tower-delegate>'
+            )
+        else:
+            delegate_tag = ''
+        instruction = (
+            f'结单前基线归因拦截：本轮最新代码改动（{files_preview}）后仍存在未解决的失败/异常信号，'
+            '且回执中缺少旧版基线对照（baseline A/B）归因确认。'
+            '请先修复失败用例，或补跑旧版基线对照确认属于存量问题后再结单收口。'
+            + (f'\n推荐直接输出：\n{delegate_tag}' if delegate_tag else '')
+        )
+    return {
+        'reason': reason,
+        'latest_write_seq': latest_write_seq,
+        'changed_files': non_doc_files,
+        'delegate_tag': delegate_tag,
+        'instruction': instruction,
+    }
+
+
 def _gate_rework_instruction(audit):
     actions = {
         'needs_execution': '必须真实返修或补测并取得新回执',
@@ -7808,6 +8043,8 @@ def _run_dynamic_flow(
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
     last_bounced_review_seq = None
+    bounced_review_ledger_seq = 0
+    last_bounced_verify_write_seq = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
@@ -7928,7 +8165,7 @@ def _run_dynamic_flow(
                     )
                     if missing_review is not None:
                         last_bounced_review_seq = missing_review['latest_review_seq']
-                        teams.append_ledger_entry(
+                        bounced_review_ledger_seq = teams.append_ledger_entry(
                             root_sid,
                             'system',
                             '结单前检测到委派改码尚无独立只读审查回执，已退回主控先派发独立审查。',
@@ -7943,6 +8180,47 @@ def _run_dynamic_flow(
                         pending_coordinator_summary = True
                         current_prompt = missing_review['instruction']
                         continue
+                    if gate_rejects == 0:
+                        ignored_review_bounce = False
+                        if bounced_review_ledger_seq > 0:
+                            post_bounce_worker = any(
+                                int(e.get('seq') or 0) > bounced_review_ledger_seq
+                                and e.get('entry_kind') == 'role_reply'
+                                and not (e.get('meta') or {}).get('delegated_to')
+                                and (e.get('meta') or {}).get('is_coordinator') is not True
+                                for e in teams.list_ledger_entries(root_sid, after_seq=bounced_review_ledger_seq)
+                            )
+                            ignored_review_bounce = not post_bounce_worker
+                        if not ignored_review_bounce:
+                            missing_verify = _coordinator_missing_verification_bounce(
+                                root_sid,
+                                team_cfg,
+                                current_role,
+                                turn_start_seq=turn_start_seq,
+                                last_bounced_verify_write_seq=last_bounced_verify_write_seq,
+                            )
+                            if missing_verify is not None:
+                                last_bounced_verify_write_seq = missing_verify['latest_write_seq']
+                                teams.append_ledger_entry(
+                                    root_sid,
+                                    'system',
+                                    (
+                                        '结单前检测到最新代码改动尚无通过验证回执，已退回主控先派发终端验证/回归。'
+                                        if missing_verify['reason'] == 'missing_terminal_verification'
+                                        else '结单前检测到未解决失败信号且缺少基线对照归因，已退回主控先修复或完成基线对照。'
+                                    ),
+                                    role_id=current_role['id'],
+                                    meta={
+                                        'missing_terminal_verification_guard': True,
+                                        'reason': missing_verify['reason'],
+                                        'latest_write_seq': missing_verify['latest_write_seq'],
+                                        'changed_files': missing_verify['changed_files'][:12],
+                                    },
+                                )
+                                board.bump_event_seq()
+                                pending_coordinator_summary = True
+                                current_prompt = missing_verify['instruction']
+                                continue
                 audit = _audit_closing_reply(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
