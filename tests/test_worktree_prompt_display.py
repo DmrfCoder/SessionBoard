@@ -1,0 +1,91 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import antigravity_sessions
+import claude_sessions
+
+from tatai.core import worktree_guard
+from tatai.core.prompts import clean_automatic_title, editable_prompt, presented_prompt, with_reply_language
+from tatai.hosts.codex.transcript import rollout_title
+from tatai.web.handlers.worktree import antigravity_worktree_prompt, main_readonly_prompt, worktree_deploy_prompt
+
+
+RECORD = {
+    'managed_by_tower': True,
+    'worktree_path': '/example/isolated checkout',
+    'repo_root': '/example/main',
+    'branch_name': 'tower/task',
+}
+WORKSPACE = f"请在工作目录 {RECORD['worktree_path']} 下处理以下任务：\n\n"
+USER_TEXT = '修改筛选交互\n\n保留历史选择'
+
+
+class WorktreePromptDisplayTest(unittest.TestCase):
+    def test_host_injections_keep_model_constraints_and_display_user_text(self):
+        deployment = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT + '\n\n'
+        for transport, prompt, expected in (
+            ('Antigravity desktop new', antigravity_worktree_prompt(WORKSPACE + USER_TEXT, RECORD),
+             deployment + WORKSPACE + USER_TEXT),
+            ('Antigravity desktop follow-up', antigravity_worktree_prompt(USER_TEXT, RECORD), deployment + USER_TEXT),
+            ('Codex/Claude/Antigravity CLI', worktree_deploy_prompt(USER_TEXT, RECORD), deployment + USER_TEXT),
+            ('main checkout readonly', main_readonly_prompt(USER_TEXT),
+             worktree_guard.MAIN_READONLY_REASON + '。\n\n' + USER_TEXT),
+        ):
+            with self.subTest(transport=transport):
+                if transport.startswith('Antigravity desktop'):
+                    context = worktree_guard.build_worktree_prompt_context(
+                        RECORD['worktree_path'], RECORD['repo_root'], RECORD['branch_name'])
+                    expected = context + '\n\n' + expected
+                self.assertEqual(prompt, expected)
+                self.assertEqual(presented_prompt(prompt), (USER_TEXT, None, None, []))
+                self.assertEqual(editable_prompt(prompt), USER_TEXT)
+                self.assertEqual(editable_prompt(prompt, keep_worktree_context=True), prompt)
+
+    def test_historical_constraints_and_confirmation_wrapper(self):
+        legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + '\r\n\r\n'
+        readonly = worktree_guard.MAIN_READONLY_REASON + '\r\n'
+        confirmation = ('请先理解并复述下面的用户需求\n<待确认的用户需求>\n'
+                        + with_reply_language(USER_TEXT) + '\n</待确认的用户需求>')
+        self.assertEqual(presented_prompt('  \n' + readonly + legacy + legacy + WORKSPACE + confirmation),
+                         (USER_TEXT, None, 'preview', []))
+
+    def test_user_worktree_discussion_and_quoted_rules_remain_visible(self):
+        outer = antigravity_worktree_prompt(USER_TEXT, RECORD).removesuffix(USER_TEXT)
+        generated = outer.rstrip()
+        for body in (
+            '本会话在 Tower Git Worktree 隔离目录运行吗？',
+            '当前会话在 Tower 托管的 Worktree 中。这段规则来自哪里？',
+            worktree_guard.WORKTREE_DEPLOY_NOTICE + '这段话需要改写吗？',
+            worktree_guard.MAIN_READONLY_REASON + '。这条限制怎么配置？',
+            '请解释这段规则\n\n' + generated,
+            '\x60\x60\x60text\n' + generated + '\n\x60\x60\x60',
+            '<tower-worktree-context> 这个标签会出现在哪里？',
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(editable_prompt(body), body)
+                self.assertEqual(editable_prompt(outer + body), body)
+
+    def test_automatic_titles_clean_before_truncating(self):
+        raw = antigravity_worktree_prompt(WORKSPACE + USER_TEXT, RECORD)
+        payload = {'role': 'user', 'content': [
+            {'type': 'input_text', 'text': '<environment_context>内部信息</environment_context>'},
+            {'type': 'input_text', 'text': raw},
+        ]}
+        self.assertEqual(rollout_title(payload), '修改筛选交互')
+        self.assertEqual(antigravity_sessions._clean_board_title(raw), '修改筛选交互')
+        self.assertEqual(clean_automatic_title(worktree_deploy_prompt(USER_TEXT, RECORD)[:120]), '')
+        self.assertEqual(clean_automatic_title(raw.splitlines()[0]), '')
+        self.assertEqual(clean_automatic_title(raw[:120]), '')
+        self.assertEqual(clean_automatic_title('讨论 Worktree 部署约束'), '讨论 Worktree 部署约束')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'account' / 'project' / 'local_test.json'
+            path.parent.mkdir(parents=True)
+            native = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+            path.write_text(json.dumps({'cliSessionId': native, 'title': raw}), encoding='utf-8')
+            self.assertEqual(claude_sessions.desktop_metadata(temp)[native]['title'], USER_TEXT)
+            path.write_text(json.dumps({'cliSessionId': native, 'title': raw[:120]}), encoding='utf-8')
+            self.assertNotIn('title', claude_sessions.desktop_metadata(temp)[native])

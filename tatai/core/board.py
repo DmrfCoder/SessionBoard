@@ -29,7 +29,7 @@ from tatai.core.followup_state import _clear_settled_followup, has_queued_follow
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
-from tatai.core.prompts import editable_prompt
+from tatai.core.prompts import clean_automatic_title, editable_prompt
 from tatai.core.quota_usage import QuotaUsage
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.remote import routes as remote_routes
@@ -133,7 +133,11 @@ class Board(ThreadingHTTPServer):
                         row['is_team_root'] = True
                     self.sessions[sid] = row
             for sid, row in list(self.sessions.items()):
-                self.sessions[sid] = observed_sessions.metadata(row, restoring=True)
+                restored_row = observed_sessions.metadata(row, restoring=True)
+                fallback = {'codex': '未命名任务', 'claude': 'Claude 任务', 'antigravity': 'Antigravity 任务'}.get(restored_row['provider'])
+                if fallback and restored_row.get('title'):
+                    restored_row['title'] = clean_automatic_title(restored_row['title']) or fallback
+                self.sessions[sid] = restored_row
         except (OSError, ValueError, TypeError) as exc:
             print('SessionBoard observation metadata unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
         pruned_created = False

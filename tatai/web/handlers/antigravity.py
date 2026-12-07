@@ -31,7 +31,7 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import image_prompt, with_reply_language
+from tatai.core.prompts import editable_prompt, image_prompt, with_reply_language
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.core.worktree_guard import evaluate_antigravity_tool_call, evaluate_main_readonly_guard
@@ -1547,13 +1547,12 @@ class AntigravityHandlers:
         stats_path = None
         sidecar_settle = None
         sidecar_promoted_req = None
-        hook_prompt = (event.get('prompt') or '').strip()
+        hook_prompt = (editable_prompt(event.get('prompt')) or '').strip()
         if event.get('raw_last_user_input'):
             bfollow, _ = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
             if bfollow is not None:
                 cleaned_bt = antigravity_sessions._clean_board_title(bfollow)
-                if cleaned_bt:
-                    hook_prompt = cleaned_bt
+                hook_prompt = cleaned_bt or ''
         with self.server.lock:
             if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
                 return

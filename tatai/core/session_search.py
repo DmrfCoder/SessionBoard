@@ -16,9 +16,10 @@ import cli_continuations
 import observed_sessions
 import session_hosts
 
-from tatai.core import teams
+from tatai.core import teams, worktree_guard
 from tatai.core.board import board_archived
 from tatai.core.followup_state import single_model_task_view
+from tatai.core.prompts import strip_prompt_prefixes
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.hosts.codex.transcript import _find_codex_rollout
 from tatai.hosts.registry import get_adapter
@@ -28,6 +29,7 @@ _CACHE_SESSIONS = 512
 _CACHE_TEXT_BUDGET = 16 * 1024 * 1024
 _ROLES = {'user', 'assistant'}
 _LEDGER_ROLES = {'user': 'user', 'role_reply': 'assistant'}
+_WORKTREE_TAGS = {worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1], worktree_guard.DEPLOY_HANDOFF_TAG}
 _PROTOCOL_TAG = re.compile(
     r'<(/?)(tower-[a-z][a-z0-9-]*|session-board-[a-z][a-z0-9-]*|board-reply-language|SYSTEM_MESSAGE)'
     r'(?=\s|/?>)(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>',
@@ -77,12 +79,14 @@ def _visible_sessions(board, include_archived):
     return [task for _, _, task in visible]
 
 
-def _without_protocol(text):
+def _without_protocol(text, *, preserve_worktree_quotes=False):
     parts = []
     opened = []
     start = 0
     for tag in _PROTOCOL_TAG.finditer(text):
         closing, name = tag[1], tag[2].lower()
+        if preserve_worktree_quotes and name in _WORKTREE_TAGS:
+            continue
         if not opened:
             parts.append(text[start:tag.start()])
         if closing:
@@ -104,16 +108,20 @@ class _Message(NamedTuple):
     epoch: float
 
 
-def _index_message(message):
+def _index_message(message, *, raw_prompt=False):
     role = message.get('role')
     text = message.get('text')
     deployment_event = role == 'event' and message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'}
     if ((role not in _ROLES and not deployment_event) or not isinstance(text, str) or message.get('tool_only')
             or message.get('kind') in {'compaction', 'system', 'tool', 'tool_call', 'tool_result'}):
         return None
-    if role == 'user' and teams.sanitize_team_user_message(text) is None:
-        return None
-    clean = _without_protocol(text)
+    if role == 'user':
+        user_text = teams.sanitize_team_user_message(text)
+        if user_text is None:
+            return None
+        if raw_prompt:
+            text = strip_prompt_prefixes(user_text)
+    clean = _without_protocol(text, preserve_worktree_quotes=role == 'user')
     if not clean:
         return None
     stamp = message.get('timestamp')
@@ -251,7 +259,8 @@ def _session_messages(board, task, cache, deadline):
             continue
         imported = (entry.get('meta') or {}).get('single_model_message') or {}
         message = _index_message({**imported, 'role': role, 'text': entry['text'],
-                                  'timestamp': imported.get('timestamp') or entry.get('created_at')})
+                                  'timestamp': imported.get('timestamp') or entry.get('created_at')},
+                                 raw_prompt=True)
         if message is not None:
             messages.append(message)
     ledger_copies = Counter((m.role, m.text) for m in messages)

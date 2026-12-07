@@ -75,6 +75,15 @@ def _decorate_guest_prompt(prompt, guest_name):
     return f'{prefix} {prompt}'
 
 
+def _public_followup_state(state):
+    if not state:
+        return None
+    public = {key: value for key, value in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}}
+    if 'original_prompt' in public:
+        public['original_prompt'] = editable_prompt(public['original_prompt'])
+    return public
+
+
 def _is_missing_codex_app_owner(exc):
     if isinstance(exc, KeyError) and exc.args and exc.args[0] == 'handledByClientId':
         return True
@@ -179,7 +188,7 @@ class FollowupHandlers:
                     self.server.followups[sid] = state
             known = sid in self.server.sessions
             state_snap = dict(state) if isinstance(state, dict) else None
-            public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state else None
+            public = _public_followup_state(state)
             if isinstance(public, dict) and isinstance(state.get('image_paths'), list) and state['image_paths']:
                 ids = [Path(p).name for p in state['image_paths'] if isinstance(p, str) and p.strip()]
                 if ids:
@@ -752,7 +761,7 @@ class FollowupHandlers:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
                 state_snap = dict(state) if isinstance(state, dict) else None
-                public = {k: v for (k, v) in state.items() if k not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
+                public = _public_followup_state(state) if state and state.get('client_request_id') == request_id else None
                 dup = True
             else:
                 dup = False
@@ -1358,7 +1367,7 @@ class FollowupHandlers:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
                 state_snap = dict(state) if isinstance(state, dict) else None
-                public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
+                public = _public_followup_state(state) if state and state.get('client_request_id') == request_id else None
                 dup = True
             else:
                 dup = False

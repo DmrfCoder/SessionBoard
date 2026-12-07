@@ -9,7 +9,7 @@ import cli_continuations
 from inline_images import capture_images
 
 from tatai import paths
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
+from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, editable_prompt, presented_prompt
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -182,16 +182,9 @@ def rollout_time(value):
 
 
 def rollout_title(payload):
-    for part in payload.get('content', []):
-        if isinstance(part, dict) and part.get('type') == 'input_text':
-            value = part.get('text', '').strip()
-            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>')):
-                continue
-            if '## My request:' in value:
-                value = value.split('## My request:', 1)[1]
-            first = next((line.strip() for line in value.splitlines() if line.strip()), '')
-            if first:
-                return first[:120]
+    text = editable_prompt(message_text(payload))
+    if text.strip():
+        return text.strip().splitlines()[0].strip()[:120]
     return None
 
 
@@ -724,6 +717,8 @@ def _read_codex_transcript(board, session_id):
             message_index = len(formatted)
             if item.get('kind') == 'delegation':
                 (delegation, quote, stage, board_images) = presented_prompt(item['text'])
+                if not delegation and not board_images:
+                    continue
                 formatted.append({
                     'role': 'user',
                     'phase': None,

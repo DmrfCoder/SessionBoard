@@ -7,12 +7,19 @@ import shlex
 import sys
 
 WORKTREE_CONTEXT_MARKER = '<tower-worktree-context>'
+WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
 DEPLOY_HANDOFF_GUIDANCE = (
     '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
     '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
 )
+WORKTREE_DEPLOY_NOTICE = (
+    '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+    '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
+    '部署由 Tower 在合回后基于主仓目录接力。'
+)
+WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + DEPLOY_HANDOFF_GUIDANCE
 
 _HANDOFF_BLOCK = re.compile(
     rf'<{DEPLOY_HANDOFF_TAG}>\s*([^<>]+?)\s*</{DEPLOY_HANDOFF_TAG}>', re.DOTALL,
@@ -216,7 +223,7 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
     branch = f'（分支 {branch_name}）' if branch_name else ''
     return (
         f'{WORKTREE_CONTEXT_MARKER}\n'
-        f'本会话在 Tower Git Worktree 隔离目录 {worktree_path}{branch} 中执行。\n'
+        f'{WORKTREE_CONTEXT_INTRO}{worktree_path}{branch} 中执行。\n'
         f'禁止直接读取、写入、检索或修改主仓目录 {repo_root}。\n'
         f'所有文件读写、编辑和检索均须使用 {worktree_path} 内的绝对路径。'
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
