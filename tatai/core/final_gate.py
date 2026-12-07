@@ -308,6 +308,16 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         return 'skip', 'disabled'
     if turn_ctx.get('turn_read_only'):
         return 'skip', 'read_only'
+
+    unmet_required = [
+        item for item in turn_ctx.get('acceptance_items') or ()
+        if item.get('required') and item.get('status') in ('pending', 'failed')
+    ]
+    has_activity = any(
+        turn_ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed')
+    )
+    heavy_request = turn_ctx.get('heavy_delivery_request')
+
     for flag, reason in (
         ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
         ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
@@ -318,14 +328,21 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         if turn_ctx.get(flag):
             return 'full', reason
 
-    unmet_required = [
-        item for item in turn_ctx.get('acceptance_items') or ()
-        if item.get('required') and item.get('status') in ('pending', 'failed')
-    ]
-    has_activity = any(
-        turn_ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed')
+    zero_side_effect = (
+        not has_activity
+        and not turn_ctx.get('changed_files')
+        and not turn_ctx.get('workspace_changed')
+        and not turn_ctx.get('turn_committed')
+        and not turn_ctx.get('has_evidenced_heavy_delivery')
     )
-    heavy_request = turn_ctx.get('heavy_delivery_request')
+    if (
+        zero_side_effect
+        and not unmet_required
+        and not heavy_request
+        and (turn_ctx.get('pure_query') or turn_ctx.get('discussion_or_planning'))
+    ):
+        return 'skip', ('pure_query' if turn_ctx.get('pure_query') else 'discussion_or_planning')
+
     if heavy_request or turn_ctx.get('has_evidenced_heavy_delivery'):
         return 'full', 'fail_up_heavy_delivery'
     if (

@@ -2479,19 +2479,151 @@ def is_discussion_noise_acceptance_item(text):
     return False
 
 
+_QUERY_SENTENCE_SPLIT_RE = re.compile(
+    r'[\n。；;]+|(?<=？)\s*|(?<=\?)(?:\s+|$)|(?<=\S)\s+(?=\d+(?:\.\s+|[、)）]\s*))'
+)
+_QUERY_CLAUSE_SPLIT_RE = re.compile(r'[，,]+|(?<=：)\s*|(?<=:)(?=\s|$)')
+_FEASIBILITY_ASK_START_RE = re.compile(
+    r'^(?:能否|能不能|可不可以|是否可以|是否能|行不行|好不好|值不值得|有没有必要|有没有办法|有没有可能|咋)'
+)
+_INVENTORY_QUERY_RE = re.compile(
+    r'(?:都|还|究竟|到底)?(?:有|落地了|完成了|做了|改了|修好了|覆盖了|实现了)?\s*'
+    r'(?:哪些|几个|多少|啥|什么)(?:工作|问题|功能|地方|模块|文件|改动|任务|项|内容|部分)?'
+    r'(?:没有|没|未)?(?:落地|完成|修复|覆盖|实现)?$'
+    r'|还有(?:哪些|几个|多少|啥|什么)[^\n，,。；;]{0,16}(?:没有|没|未)(?:落地|完成|修复|覆盖|实现)'
+    r'|(?:落地|完成|实现|修复|覆盖)了(?:哪些|多少|几个|啥|什么)'
+)
+_DIAGNOSTIC_ASK_RE = re.compile(
+    r'(?:^|[\s，,])(?:咋|为什么|为何)(?:和|跟|与|就|会|没|不|还是|这么|那样|是)[^\n。；;]{1,24}$'
+)
+_OBSERVED_CONTEXT_CLAUSE_RE = re.compile(
+    r'^(?:在|从)\s*\d{1,2}[:：]\d{2}'
+    r'|(?:刚才|刚刚|此前|之前|已经|已于|昨晚|今天|昨天)[^\n，,。；;]{0,20}(?:完成|同步|上线|下线|切换|部署|发布|通过|修复)'
+    r'|^(?:静态壳|云端静态壳|旧资源|新版|线上|服务|脚本|按钮|系统|环境|版本|页面|链接|整体样式|这里)'
+    r'[^\n，,。；;]{0,24}(?:已|已经|完成了|现在是能|没问题了)'
+    r'|(?:已下线|已完成|已同步|已切换|已生效)'
+    r'|^(?:我|我们)?(?:试了(?:一下|下)|看了(?:一下|下)|测了(?:一下|下)|刚才试了|发现|看到|这边看到)'
+    r'|(?:^|\s)(?:我|我们|我方|用户)(?:这边|自己)?(?:提供|准备|给出|负责|来出|写好|已经?有)(?:一?个|一?套)?'
+    r'|^(?:听起来|看起来|感觉|觉得)[^\n，,。；;]{0,24}(?:方案|思路|架构|设计|做法)?(?:还)?(?:可以|不错|可行|合理|行|够用)'
+    r'|^(?:真机|环境|设备|这里|后面|后续|我们)?[^\n，,。；;]{0,16}(?:预期|预计)(?:后面|后续)?'
+    r'|^(?:(?:[一二两三四五六七八九十百千万]+|\d+)[台个条份次]?|这(?:个|点)|我们的(?:分析|业务|场景))[^\n，,。；;]{0,24}(?:足够用|不会|没法固定)'
+)
+_DESIGN_REVIEW_CLAUSE_RE = re.compile(
+    r'^(?:你|你们|帮我|请|先)?(?:设计|出|画|给)(?:一?个|一?套)?[^\n，,。；;]{0,16}'
+    r'(?:ui|界面|交互|原型|草图|布局|视觉|方案|架构|流程)'
+    r'[^\n，,。；;]{0,12}(?:给我|我们|大家)?(?:review|看看|看下|过一下|确认|对齐|讨论)',
+    re.IGNORECASE,
+)
+_ARCHITECTURE_DISCUSSION_RE = re.compile(
+    r'(?:听起来|看起来|感觉|觉得)[^\n，,。；;]{0,24}(?:方案|思路|架构|设计|做法)(?:还)?(?:可以|不错|可行|合理|行|够用)'
+    r'|(?:预期|预计)(?:后面|后续)[^\n，,。；;]{0,24}(?:都要|使用|采用|走)'
+)
+_HYPOTHETICAL_EXEC_OVERRIDE_RE = re.compile(
+    r'(?:就|则|直接|立刻|马上)?(?:请|帮我|麻烦|给我)|把[^\n，,。；;]{1,20}'
+    r'(?:改|修|写|删|补|部署|发布|打包|安装|落地|推送|提交|commit|push)'
+)
+_BARE_IMPERATIVE_EXEC_RE = re.compile(
+    r'(?:^|并(?:且)?|然后|再)\s*(?:开始|继续)?(?:实施|推进|执行|做吧|干活)$'
+    r'|(?:^|并(?:且)?|然后|再)\s*(?:按(?:这个|这套|此|上述)(?:来|做|办|推进|执行|落地)|就这么(?:办|做|来)|照这个(?:做|来))'
+    r'|(?:给我)(?:再|先|直接)?(?:实现|修改|修复|修掉|修好|改|部署|打包|发布|上线|安装|重构|实施|落地'
+    r'|出(?:一版|个)?(?:预览|html|demo)|写(?:代码|脚本|文档|单测))'
+    r'|(?:预览\s*html|html\s*预览|demo\s*页面|一版预览)',
+    re.IGNORECASE,
+)
+
+
+def _split_query_sentences(text):
+    sentences = []
+    for raw in _QUERY_SENTENCE_SPLIT_RE.split(text or ''):
+        cleaned = _ACCEPTANCE_LIST_RE.sub('', raw.strip(), count=1).strip()
+        if cleaned:
+            sentences.append(cleaned)
+    return sentences
+
+
+def _split_query_clauses(sentence):
+    clauses = []
+    for raw in _QUERY_CLAUSE_SPLIT_RE.split(sentence or ''):
+        cleaned = _ACCEPTANCE_LIST_RE.sub('', raw.strip(), count=1).strip()
+        if cleaned:
+            clauses.append(cleaned)
+    return clauses
+
+
 def _is_question_clause(line):
-    clause = re.split(r'[，,]', line.rstrip('。？? '))[-1].strip()[-24:]
+    stripped = line.rstrip('。？? ')
+    clause = re.split(r'[，,]', stripped)[-1].strip()[-24:]
     return bool(
         _QUERY_START_RE.match(line)
+        or _FEASIBILITY_ASK_START_RE.match(line)
         or line.endswith(('？', '?'))
         or _QUERY_END_RE.search(clause)
         or _CHOICE_OR_HOWTO_END_RE.search(clause)
+        or _INVENTORY_QUERY_RE.search(stripped)
+        or _DIAGNOSTIC_ASK_RE.search(stripped)
     )
 
 
+def _is_polite_imperative_question(clause):
+    return bool(
+        _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
+        and _QUERY_ACTION_RE.search(clause)
+        and not _DIAGNOSTIC_LOOK_RE.match(clause)
+    )
+
+
+def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False):
+    if not clause:
+        return False
+    if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
+        if re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause):
+            pass
+        else:
+            return False
+    if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+        return False
+    if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+        if not (
+            _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
+            and (_QUERY_ACTION_RE.search(clause) or _PLANNING_EXECUTION_BLOCK_RE.search(clause))
+        ):
+            return False
+    if (
+        (_QUERY_ACTION_RE.search(clause) and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
+        or _PLANNING_EXECUTION_BLOCK_RE.search(clause)
+        or _BARE_IMPERATIVE_EXEC_RE.search(clause)
+    ):
+        return True
+    return False
+
+
+def _has_imperative_execution_clause(text):
+    for sentence in _split_query_sentences(text):
+        sentence_is_feasibility = bool(
+            _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
+        )
+        for clause in _split_query_clauses(sentence):
+            if _is_imperative_execution_clause(clause, sentence_is_feasibility=sentence_is_feasibility):
+                return True
+    return False
+
+
 def _is_query_line(line):
-    has_action = bool(_RECAP_ACTION_EXCLUDE_RE.search(line))
-    has_req = bool(_ACCEPTANCE_REQUEST_RE.search(line))
+    clauses = _split_query_clauses(line)
+    sentence_is_feasibility = bool(
+        _FEASIBILITY_ASK_START_RE.match(line) and not re.search(r'帮我|麻烦|请', line)
+    )
+    has_action = any(
+        _is_imperative_execution_clause(c, sentence_is_feasibility=sentence_is_feasibility)
+        for c in clauses
+    )
+    has_req = any(
+        _ACCEPTANCE_REQUEST_RE.search(c)
+        and not _is_question_clause(c)
+        and not _OBSERVED_CONTEXT_CLAUSE_RE.search(c)
+        and not _DESIGN_REVIEW_CLAUSE_RE.search(c)
+        for c in clauses
+    )
     status_match = _STATUS_QUERY_RE.search(line)
     has_status_query = bool(
         status_match
@@ -2501,6 +2633,7 @@ def _is_query_line(line):
     )
     return bool(
         _is_question_clause(line)
+        or any(_is_question_clause(c) for c in clauses)
         or re.match(r'^(?:只读|只(?:问|看)|方案讨论|问题复盘|先(?:聊|讨论|分析|看看)|请解释)', line)
         or (_RECAP_LINE_RE.search(line) and not has_action)
         or has_status_query
@@ -2538,56 +2671,59 @@ _PLANNING_DEFER_CLAUSE_RE = re.compile(
 _PLANNING_EXECUTION_BLOCK_RE = re.compile(
     r'(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|再)\s*'
     r'(?:(?:请|帮我|麻烦|能不能|需要|必须|务必|现在开始|立刻|马上|直接|给我)\s*)*'
-    r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实|优化(?:下|一下|掉|代码))'
+    r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
+    r'|落地(?!了?(?:哪些|多少|什么|几个|情况)|的?(?:节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨))'
+    r'|优化(?:下|一下|掉|代码))'
     r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
     r'|(?:^|[，,；;。.\n]\s*)(?:必须|务必|严禁|禁止|不得|确保)\s*[^\n。；;]{1,32}'
-    r'(?:完成|通过|验证|测试|实测|运行|上线|部署|安装|打包|发布|修复|落地|补齐|覆盖)'
+    r'(?:完成|通过|验证|测试|实测|运行|上线|部署|安装|打包|发布|修复|落地|补齐|覆盖|以内)'
     r'|(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|就|再)\s*把[^\n。；;]{1,24}'
-    r'(?:改|修|写|删|补|实现|部署|发布|打包|安装|重构|优化|解决|落地|推送|关联|跑通|跑完|跑一下)'
+    r'(?:改|修|写|删|补|实现|部署|发布|打包|安装|重构|优化|解决|落地|推送|提交|commit|push|关联|跑通|跑完|跑一下)',
+    re.IGNORECASE,
 )
 
 
 def is_planning_or_discussion_prompt(text):
-    """Return True for pure planning, scoping, discussion, or understanding-confirmation prompts."""
+    """Return True for pure planning, scoping, discussion, design-review, or understanding-confirmation prompts."""
     text = strip_team_envelopes(text)
-    if not text or _QUERY_ACTION_RE.search(text):
+    if not text or _has_imperative_execution_clause(text):
         return False
-    clauses = [
-        re.sub(r'^\s*(?:[-*•]|\d+[.、)）])\s*', '', clause).strip()
-        for clause in re.split(r'[，,；;。\n]+', text)
-    ]
-    for clause in clauses:
-        if not clause or _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
-            continue
-        if _PLANNING_EXECUTION_BLOCK_RE.search(clause):
-            return False
     if _UNDERSTANDING_CONFIRM_RE.search(text) or _PLANNING_QUESTION_RE.search(text):
         return True
+    if _RECAP_LINE_RE.search(text) or _ARCHITECTURE_DISCUSSION_RE.search(text):
+        return True
+    for sentence in _split_query_sentences(text):
+        for clause in _split_query_clauses(sentence):
+            if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _ARCHITECTURE_DISCUSSION_RE.search(clause):
+                return True
     return bool(_PLANNING_VERB_RE.search(text) and _PLANNING_NOUN_RE.search(text))
 
 
 def is_acceptance_query(text):
     """Recognize fact, discussion, and recap prompts without treating change requests as questions."""
     text = strip_team_envelopes(text)
-    if not text or _QUERY_ACTION_RE.search(text):
+    if not text or _has_imperative_execution_clause(text):
         return False
     if is_planning_or_discussion_prompt(text):
         return True
-    lines = [
-        cleaned for cleaned in (
-            _ACCEPTANCE_LIST_RE.sub('', line.strip(), count=1) for line in text.splitlines()
-        ) if cleaned
-    ]
-    if not lines:
+    sentences = _split_query_sentences(text)
+    if not sentences:
         return False
-    if all(_is_query_line(line) for line in lines):
+    if all(_is_query_line(sentence) for sentence in sentences):
         return True
-    if _is_question_clause(lines[-1]):
-        return not any(
-            _ACCEPTANCE_REQUEST_RE.search(line)
-            for line in lines
-            if not _is_question_clause(line)
-        )
+    if _is_question_clause(sentences[-1]) or any(_is_question_clause(c) for c in _split_query_clauses(sentences[-1])):
+        for sentence in sentences:
+            if _is_question_clause(sentence):
+                continue
+            for clause in _split_query_clauses(sentence):
+                if (
+                    _ACCEPTANCE_REQUEST_RE.search(clause)
+                    and not _is_question_clause(clause)
+                    and not _OBSERVED_CONTEXT_CLAUSE_RE.search(clause)
+                    and not _DESIGN_REVIEW_CLAUSE_RE.search(clause)
+                ):
+                    return False
+        return True
     return False
 
 

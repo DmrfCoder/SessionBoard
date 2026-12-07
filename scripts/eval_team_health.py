@@ -426,9 +426,11 @@ def evaluate_window(
     low_risk_asset_demoted_count = 0
     review_routed_from_count = 0
     coordinator_rotations_count = 0
+    coordinator_intra_turn_rotations_count = 0
     review_round_ge2_revise_count = 0
     auto_review_sharded_count = 0
     missing_review_guard_count = 0
+    missing_verification_guard_count = 0
     non_coord_reply_count = 0
     non_coord_with_model_count = 0
 
@@ -528,6 +530,8 @@ def evaluate_window(
             if ek == 'system':
                 if meta.get('missing_independent_review_guard'):
                     missing_review_guard_count += 1
+                if meta.get('missing_terminal_verification_guard'):
+                    missing_verification_guard_count += 1
                 continue
 
             if ek != 'role_reply':
@@ -581,6 +585,8 @@ def evaluate_window(
             rot_reason = str(meta.get('rotation_reason') or '').strip()
             if meta.get('session_rotated') and rot_reason.startswith('coordinator_'):
                 coordinator_rotations_count += 1
+                if rot_reason.startswith('coordinator_intra_turn_'):
+                    coordinator_intra_turn_rotations_count += 1
 
             verdict = str(meta.get('verdict') or '').strip().upper()
             if verdict in REVIEW_PASS_VERDICTS:
@@ -661,9 +667,11 @@ def evaluate_window(
         'light_gate_hit_rate': _safe_div(light_gates, total_gates),
         'pure_query_gate_misfires': pure_query_gate_misfires,
         'coordinator_rotations_count': coordinator_rotations_count,
+        'coordinator_intra_turn_rotations_count': coordinator_intra_turn_rotations_count,
         'review_round_ge2_revise_count': review_round_ge2_revise_count,
         'auto_review_sharded_count': auto_review_sharded_count,
         'missing_review_guard_count': missing_review_guard_count,
+        'missing_verification_guard_count': missing_verification_guard_count,
         'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
         'review_function_context_rate': _safe_div(review_function_context_count, review_total_count),
         'review_light_tier_share': _safe_div(review_light_tier_count, review_total_count),
@@ -1074,12 +1082,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"({cur_cnt['warm_rereviews']} 次)"
         )
     lines.append(
-        f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次 | "
+        f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次"
+        f" (回合内 {l2['coordinator_intra_turn_rotations_count']} 次) | "
         f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
     )
     lines.append(
         f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
         f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
+        f"缺终端验证拦截 (`missing_terminal_verification_guard`) {l2['missing_verification_guard_count']} 次 | "
         f"非主控回执模型覆盖率 (`effective_model`/`model`) {_fmt_val(l2['receipt_model_metadata_rate'], 'pct')}"
     )
 
