@@ -63,6 +63,12 @@ VERDICT_TAG_RE = re.compile(
 ACCEPTANCE_TAG_RE = re.compile(r'<tower-acceptance\b([^>]*)>(.*?)</tower-acceptance\s*>', re.DOTALL | re.IGNORECASE)
 SPEC_TAG_RE = re.compile(r'<tower-spec\b[^>]*>(.*?)</tower-spec\s*>', re.DOTALL | re.IGNORECASE)
 _SPEC_LIMIT = 4000
+VALID_STEP_STATUSES = ('ok', 'failed', 'blocked')
+_STEP_STATUS_SCAN_RE = re.compile(
+    r'(?P<tag><tower-step-status\b[^>]*>(?P<value>.*?)</tower-step-status\s*>)'
+    r'|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)',
+    re.DOTALL | re.IGNORECASE,
+)
 _ACCEPTANCE_OPEN_TAIL_RE = re.compile(r'<tower-acceptance\b.*\Z', re.DOTALL | re.IGNORECASE)
 _ACCEPTANCE_CLOSE_RE = re.compile(r'</tower-acceptance\s*>', re.IGNORECASE)
 _ACCEPTANCE_PARTIAL_TAIL_RE = re.compile(r'</?tower-accept(?:a(?:n(?:c(?:e)?)?)?)?\s*\Z', re.IGNORECASE)
@@ -3696,6 +3702,51 @@ def extract_and_strip_spec(text):
     return (spec_text, cleaned)
 
 
+def _iter_step_status_matches(text):
+    """Yield `<tower-step-status>` matches outside Markdown fences and inline code spans."""
+    if '<tower-step-status' not in text.lower():
+        return
+    fence = None
+    start = 0
+    for match in _RUNBOOK_FENCE_RE.finditer(text):
+        marker, info = match.groups()
+        if fence:
+            if marker[0] == fence[0] and len(marker) >= len(fence) and not info.strip():
+                fence = None
+                start = match.end()
+        elif marker[0] == '~' or '`' not in info:
+            for token in _STEP_STATUS_SCAN_RE.finditer(text, start, match.start()):
+                if token.group('tag') is not None:
+                    yield token
+            fence = marker
+    if not fence:
+        for token in _STEP_STATUS_SCAN_RE.finditer(text, start):
+            if token.group('tag') is not None:
+                yield token
+
+
+def extract_and_strip_step_status(text):
+    """Extract the last valid `<tower-step-status>` outside code blocks and strip all outside tags."""
+    raw = text if isinstance(text, str) else ''
+    if not raw:
+        return (None, '')
+    matches = list(_iter_step_status_matches(raw))
+    if not matches:
+        return (None, raw)
+    status = None
+    parts = []
+    pos = 0
+    for match in matches:
+        candidate = (match.group('value') or '').strip().lower()
+        if candidate in VALID_STEP_STATUSES:
+            status = candidate
+        parts.append(raw[pos:match.start()])
+        pos = match.end()
+    parts.append(raw[pos:])
+    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', ''.join(parts)).strip()
+    return (status, cleaned)
+
+
 def strip_acceptance_tags(text):
     text = SPEC_TAG_RE.sub('', text)
     text = ACCEPTANCE_TAG_RE.sub('', text)
@@ -3779,6 +3830,7 @@ def clean_display_reply(text):
     s = strip_runbook_notes(strip_team_envelopes(text))
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
+    _, s = extract_and_strip_step_status(s)
     s = DELEGATE_TAG_RE.sub('', s)
     s = WAIT_TAG_RE.sub('', s)
     s = VERDICT_TAG_RE.sub(lambda m: f"\n\n> **评审结论（{m.group(1).upper()}）**：{m.group(2).strip()}", s)
@@ -4646,6 +4698,12 @@ def build_worker_prompt_with_delta(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"
             "- 若质量达标可通过：<tower-verdict status=\"PASS\">简要通过说明</tower-verdict>\n"
             "- 若存在必须修复的实质缺陷需打回上一棒返修：<tower-verdict status=\"REVISE\">逐条列出必须修复的具体问题与位置</tower-verdict>"
+        )
+    elif not is_coordinator:
+        parts.append(
+            "步骤状态标记：推荐在回复末尾单独一行直接输出 <tower-step-status>ok</tower-step-status>、"
+            "<tower-step-status>failed</tower-step-status> 或 <tower-step-status>blocked</tower-step-status>"
+            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或外部阻塞）。"
         )
 
     async_wait_enabled = (

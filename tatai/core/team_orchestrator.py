@@ -940,9 +940,11 @@ _BENIGN_FAILURE_PHRASE_RE = re.compile(
 _FAILURE_SIGNAL_RE = re.compile(
     r'(?:'
     r'Traceback\s*\(most recent call last\)'
-    r'|\bFAILED\b'
-    r'|\b[1-9]\d*\s*(?:failed|failures?|errors?|timed?\s*out|skipped)\b'
-    r'|(?:failed|failures?|errors?|skipped)\s*[:=]\s*[1-9]\d*'
+    r'|(?-i:\bFAILED\s*\(\s*(?:failures?|errors?)\s*=\s*[1-9]\d*)'
+    r'|(?-i:(?:^|\n)[ \t]*FAILED(?:\s|$|\(|:))'
+    r'|(?-i:(?:^|\n)[ \t]*(?:FAIL|ERROR):\s+)'
+    r'|\b[1-9]\d*\s*(?:failed|failures?|errors?|timed?\s*out)\b'
+    r'|(?:failed|failures?|errors?)\s*[:=]\s*[1-9]\d*'
     r'|(?:exit\s*code|returncode|退出码)\s*[:：=]?\s*[1-9]\d*'
     r'|\bverdict\s*[:：=]\s*(?:REVISE|FAIL|REJECT)\b'
     r'|(?:测试|单测|回归|执行|构建|编译|运行|用例|检查|校验|验证|命令|脚本|部署)\s*(?:失败|报错|异常|超时)'
@@ -952,7 +954,6 @@ _FAILURE_SIGNAL_RE = re.compile(
     r'|超时\s*(?:失败|中断|退出|终止|报错|异常|阻塞|无响应|未返回|[:：=]\s*[1-9]\d*)'
     r'|\btimed?\s*out\b|\b[1-9]\d*\s*timeouts?\b|\btimeouts?\s*[:=]\s*[1-9]\d*(?!\d|\.\d)'
     r'|\b(?:timeout(?:error|exception)|readtimeout|connecttimeout|deadline\s+exceeded)\b|\(\s*timeout\s*\)'
-    r'|跳过(?:了|该|部分)?(?:测试|检查|验证|用例)'
     r')',
     re.IGNORECASE,
 )
@@ -1565,6 +1566,14 @@ def _receipts_have_failure_signal(receipt_entries):
         if verdict in {'REVISE', 'FAIL', 'REJECT'}:
             return True
         text = str(entry.get('text') or '')
+        step_status = str(meta.get('step_status') or '').strip().lower()
+        if step_status not in teams.VALID_STEP_STATUSES:
+            extracted_status, text = teams.extract_and_strip_step_status(text)
+            step_status = extracted_status or ''
+        if step_status in {'failed', 'blocked'}:
+            return True
+        if step_status == 'ok':
+            continue
         cleaned = _BENIGN_FAILURE_PHRASE_RE.sub(' ', text)
         if _FAILURE_SIGNAL_RE.search(cleaned):
             return True
@@ -1573,8 +1582,9 @@ def _receipts_have_failure_signal(receipt_entries):
 
 def _step_has_stall_signal(sub_res):
     reply = (sub_res.get('clean_reply') or '').strip()
+    verdict = str(sub_res.get('verdict') or '').strip().upper()
     return (
-        sub_res.get('verdict') == 'REVISE'
+        verdict in {'REVISE', 'FAIL', 'REJECT'}
         or not reply
         or _receipts_have_failure_signal([{'text': reply, 'meta': sub_res.get('reply_meta')}])
     )
@@ -1694,7 +1704,9 @@ def _phase_brief_tokens(brief):
 def _is_distinct_phase_brief(prev_step, brief, *, action_mode='', slice_label=None, scope_paths=None):
     if action_mode != (prev_step.get('action_mode') or ''):
         return True
-    if slice_label and slice_label != prev_step.get('slice_label'):
+    prev_slices = {s for s in str(prev_step.get('slice_label') or '').split('|') if s}
+    cur_slices = {s for s in str(slice_label or '').split('|') if s}
+    if cur_slices and (not prev_slices or cur_slices.isdisjoint(prev_slices)):
         return True
     previous_scope = prev_step.get('scope_paths') or ()
     if scope_paths and previous_scope and not teams.scopes_overlap(previous_scope, scope_paths):
@@ -1923,7 +1935,7 @@ class _ConvergenceTracker:
         if changed_by:
             self._clear_other_role_stalls(changed_by, preserve=receipt_stall_roles)
 
-        any_stalled = False
+        any_progressed = bool(wave_reset)
         for rid, role_steps in by_role.items():
             brief = '\n'.join(brief for _, brief, _, _, _, _ in role_steps)
             action_mode = '|'.join(sorted({role.get('action_mode') or '' for role, *_ in role_steps}))
@@ -1942,19 +1954,56 @@ class _ConvergenceTracker:
                 prev_step, brief, action_mode=action_mode, slice_label=slice_label, scope_paths=scope_paths,
             )
             empty_write = is_writer and any(writer and not files for _, _, _, _, writer, files in role_steps)
+            previous_files = prev_step['changed_files'] if prev_step else ()
             if wave_reset or all(review_passed(role, result) for role, _, _, result, _, _ in role_steps):
                 stalled = False
             elif is_writer:
-                previous_files = prev_step['changed_files'] if prev_step else ()
-                stalled = empty_write or stall_signal or (
-                    bool(previous_files) and not changed_files.isdisjoint(previous_files)
+                overlap_repeat = (
+                    not distinct_phase
+                    and prev_step.get('had_failure') is not True
+                    and bool(previous_files)
+                    and not changed_files.isdisjoint(previous_files)
                 )
+                stalled = empty_write or stall_signal or overlap_repeat
             else:
                 stalled = stall_signal or (
                     not distinct_phase
                     and prev_step.get('had_failure') is not True
                     and not new_evidence
                 )
+            role_progressed = not stalled
+            if not role_progressed and len(role_steps) > 1:
+                for step_role, step_brief, step_dispatch, step_result, step_is_writer, step_files in role_steps:
+                    if review_passed(step_role, step_result):
+                        role_progressed = True
+                        break
+                    if _step_has_stall_signal(step_result):
+                        continue
+                    step_distinct = prev_step is None or _is_distinct_phase_brief(
+                        prev_step,
+                        step_brief,
+                        action_mode=step_role.get('action_mode') or '',
+                        slice_label=step_dispatch.get('slice') or None,
+                        scope_paths=sorted(step_dispatch.get('scope') or ()),
+                    )
+                    if step_is_writer:
+                        if not step_files:
+                            continue
+                        step_overlap_repeat = (
+                            not step_distinct
+                            and prev_step.get('had_failure') is not True
+                            and bool(previous_files)
+                            and not step_files.isdisjoint(previous_files)
+                        )
+                        if not step_overlap_repeat:
+                            role_progressed = True
+                            break
+                    else:
+                        step_new_evidence = _step_evidence_keys(step_result) - prev_evidence
+                        if step_distinct or prev_step.get('had_failure') is True or bool(step_new_evidence):
+                            role_progressed = True
+                            break
+            any_progressed |= role_progressed
             outcome = 'fail' if stall_signal else 'repeat' if stalled else 'pass'
             summary_role, _, _, summary_result, _, _ = next((
                 step for step in role_steps
@@ -1968,7 +2017,6 @@ class _ConvergenceTracker:
                 continue
             tokens, length = _phase_brief_tokens(brief)
             self.role_stall_counts[rid] = self.role_stall_counts.get(rid, 0) + 1 if stalled else 0
-            any_stalled |= stalled
             stored_evidence = (
                 sorted(step_evidence)[:_EVIDENCE_KEY_LIMIT]
                 if distinct_phase
@@ -1984,7 +2032,7 @@ class _ConvergenceTracker:
                 'had_failure': stall_signal,
                 'evidence_keys': stored_evidence,
             }
-        return bool(by_role) and revise_step is None and not any_stalled
+        return bool(by_role) and revise_step is None and any_progressed
 
     def should_pause(self, role):
         if self.limit <= 0:
@@ -4627,7 +4675,8 @@ def _execute_role_attempt(
         ActiveWorkspaceClaims.record_touched(cwd, root_sid, changed_files)
     reply_without_notes = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
     spec_text, reply_without_spec = teams.extract_and_strip_spec(reply_without_notes)
-    control_reply = teams.strip_acceptance_tags(reply_without_spec)
+    step_status, reply_without_status = teams.extract_and_strip_step_status(reply_without_spec)
+    control_reply = teams.strip_acceptance_tags(reply_without_status)
     verdict, verdict_reason = (None, '')
     if expect_verdict:
         # Pipeline ordering allows implicit approval. Dynamic convergence needs positive evidence.
@@ -4761,6 +4810,7 @@ def _execute_role_attempt(
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         'verdict': verdict,
+        **({'step_status': step_status} if step_status else {}),
         'step_index': step_index,
         'total_steps': total_steps,
         'turn_metrics': step_turn_metrics,
