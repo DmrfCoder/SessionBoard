@@ -161,6 +161,7 @@ export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vend
   files.set('favicon.ico', fs.readFileSync(path.join(ROOT, 'assets/favicon.ico')));
   files.set('apple-touch-icon.png', fs.readFileSync(path.join(ROOT, 'assets/apple-touch-icon.png')));
   files.set('preview-frame.html', fs.readFileSync(path.join(ROOT, 'web/src/preview-frame.html')));
+  files.set('visual-sandbox.html', fs.readFileSync(path.join(ASSETS, 'visual-sandbox.html')));
   html = replaceOnce(html, `<style>\n${PLACEHOLDERS.styles}\n</style>`, `<link rel="stylesheet" href="${add('assets/' + hashedName('board', '.css', css), css)}">`, 'the <style> placeholder');
   for (const [file, stem] of VENDOR) {
     const data = fs.readFileSync(path.join(vendorDir, file));

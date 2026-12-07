@@ -20,6 +20,7 @@ import {createQuotaUsage} from './quota-usage/index.js';
 import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
 import { createMermaidRenderer } from './mermaid/index.js';
+import { createVisualRenderer } from './visual/index.js';
 import { createNet } from './net/transport.js';
 import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
@@ -172,6 +173,7 @@ if (isShareRoute) {
 }
 
 const mermaid = createMermaidRenderer({window: win, document: doc});
+const visual = createVisualRenderer({window: win, document: doc, basePath: relayBase});
 win.Tatai = {
   capabilities,
   toast,
@@ -187,6 +189,7 @@ win.Tatai = {
   shareGuest: shareGuestState,
   i18n,
   mermaid,
+  visual,
   approvals,
   settings,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
@@ -216,6 +219,7 @@ win.addEventListener('pagehide', (event) => {
     switcherMount?.dispose?.();
     approvals.dispose();
     mermaid.dispose();
+    visual.dispose();
     settings.close();
     health.destroy();
     onboarding.close();

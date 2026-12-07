@@ -167,6 +167,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/health', False),
         ('/preview-frame.html', False),
         ('/mermaid-frame.html', False),
+        ('/visual-sandbox.html', False),
         ('/assets/mermaid-frame.js', False),
         ('/assets/mermaid-frame.css', False),
         ('/internal/service/activity', False),

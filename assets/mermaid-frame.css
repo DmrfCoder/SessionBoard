@@ -14,6 +14,30 @@
   font-size: inherit;
 }
 
+.mermaid-scratch .edgeLabel rect,
+.mermaid-scratch .edgeLabel .label rect,
+.mermaid-scratch .edgeLabel .labelBkg,
+.mermaid-scratch .labelBkg {
+  background-color: #ffffff !important;
+  fill: #ffffff !important;
+  fill-opacity: 1 !important;
+  opacity: 1 !important;
+}
+
+/* The stroke extends the white background around SVG labels. */
+.mermaid-scratch .edgeLabel rect,
+.mermaid-scratch .edgeLabel .label rect {
+  stroke: #ffffff !important;
+  stroke-width: 6px !important;
+  stroke-opacity: 1 !important;
+  stroke-linejoin: round;
+}
+
+.mermaid-scratch .edgeLabel .labelBkg,
+.mermaid-scratch .labelBkg {
+  padding: 2px 3px;
+}
+
 /* Cytoscape uses this rule for diagrams such as mind maps. */
 .__________cytoscape_container {
   position: relative;

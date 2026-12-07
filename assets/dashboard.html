@@ -1232,26 +1232,34 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .mermaid-status{min-width:0;overflow-wrap:anywhere}
 .mermaid-retry-btn{flex:none;min-height:26px;white-space:nowrap}
 .mermaid-retry-btn:focus-visible{outline:2px solid #93C5FD;outline-offset:2px}
-.code-block-wrap.has-mermaid-preview{--mermaid-control-bg:#222630;--mermaid-control-border:#42495B;--mermaid-control-hover:#2D3240;--mermaid-control-text:#E4E4E7;--mermaid-active-bg:#42495B;--mermaid-active-text:#fff;--mermaid-focus:#93C5FD}
-.has-mermaid-preview .code-block-bar{flex-wrap:wrap}
-.has-mermaid-preview .code-block-lang{text-transform:none}
-.has-mermaid-preview .code-block-actions .code-copy-btn{min-height:26px;white-space:nowrap}
-.code-block-wrap.is-mermaid-preview{--mermaid-control-bg:var(--bg-surface);--mermaid-control-border:var(--border-strong);--mermaid-control-hover:var(--bg-hover);--mermaid-control-text:var(--text-secondary);--mermaid-active-bg:var(--text-primary);--mermaid-active-text:#fff;--mermaid-focus:var(--status-run);background:var(--bg-surface);border-color:var(--border-default);border-radius:12px;box-shadow:var(--shadow-sm)}
-.is-mermaid-preview .code-block-bar{background:var(--bg-canvas);border-color:var(--border-default)}
-.is-mermaid-preview .code-block-lang{color:var(--text-secondary)}
+.code-block-wrap:is(.has-mermaid-preview,.has-visual-preview){--mermaid-control-bg:#222630;--mermaid-control-border:#42495B;--mermaid-control-hover:#2D3240;--mermaid-control-text:#E4E4E7;--mermaid-active-bg:#42495B;--mermaid-active-text:#fff;--mermaid-focus:#93C5FD}
+:is(.has-mermaid-preview,.has-visual-preview) .code-block-bar{flex-wrap:wrap}
+:is(.has-mermaid-preview,.has-visual-preview) .code-block-lang{text-transform:none}
+:is(.has-mermaid-preview,.has-visual-preview) .code-block-actions .code-copy-btn{min-height:26px;white-space:nowrap}
+.code-block-wrap:is(.is-mermaid-preview,.is-visual-preview){--mermaid-control-bg:var(--bg-surface);--mermaid-control-border:var(--border-strong);--mermaid-control-hover:var(--bg-hover);--mermaid-control-text:var(--text-secondary);--mermaid-active-bg:var(--text-primary);--mermaid-active-text:#fff;--mermaid-focus:var(--status-run);background:var(--bg-surface);border-color:var(--border-default);border-radius:12px;box-shadow:var(--shadow-sm)}
+:is(.is-mermaid-preview,.is-visual-preview) .code-block-bar{background:var(--bg-canvas);border-color:var(--border-default)}
+:is(.is-mermaid-preview,.is-visual-preview) .code-block-lang{color:var(--text-secondary)}
 .mermaid-view-switch{display:inline-flex;flex:none;gap:2px;padding:2px;background:var(--mermaid-control-bg);border:1px solid var(--mermaid-control-border);border-radius:7px}
 .mermaid-view-btn,.mermaid-zoom-btn{background:var(--mermaid-control-bg);color:var(--mermaid-control-text);border:1px solid var(--mermaid-control-border);border-radius:6px;padding:2px 8px;min-height:26px;font-size:11px;font-weight:600;white-space:nowrap;cursor:pointer}
 .mermaid-view-btn{border:0;border-radius:4px;min-height:20px}
-.mermaid-view-btn:hover,.mermaid-zoom-btn:hover,.is-mermaid-preview .code-copy-btn:not(.copied):hover{background:var(--mermaid-control-hover)}
+.mermaid-view-btn:hover,.mermaid-zoom-btn:hover,:is(.is-mermaid-preview,.is-visual-preview) .code-copy-btn:not(.copied):hover{background:var(--mermaid-control-hover)}
 .mermaid-view-btn.is-active{background:var(--mermaid-active-bg);color:var(--mermaid-active-text)}
-.is-mermaid-preview .code-copy-btn:not(.copied){background:var(--mermaid-control-bg);border-color:var(--mermaid-control-border);color:var(--mermaid-control-text)}
-.has-mermaid-preview button:focus-visible{outline:2px solid var(--mermaid-focus);outline-offset:2px}
+:is(.is-mermaid-preview,.is-visual-preview) .code-copy-btn:not(.copied){background:var(--mermaid-control-bg);border-color:var(--mermaid-control-border);color:var(--mermaid-control-text)}
+:is(.has-mermaid-preview,.has-visual-preview) button:focus-visible{outline:2px solid var(--mermaid-focus);outline-offset:2px}
 .mermaid-sandbox-frame{position:fixed;width:1px;height:1px;border:0;opacity:0;pointer-events:none;left:-9999px;top:-9999px}
 .mermaid-mobile-scroll-hint{display:none}
 .mermaid-preview-stage{padding:14px;overflow-x:auto;text-align:center;background:var(--bg-surface)}
 .mermaid-preview-trigger{display:inline-block;vertical-align:top;max-width:100%;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
 .mermaid-preview-img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:8px}
 #messages .markdown .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img,#messages .process-content .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img,.preview-markdown .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img{max-width:100%;max-height:none;width:auto;height:auto;border:0;background:transparent}
+
+.visual-html-stage{background:#fff}
+tower-visual-host{display:contents}
+.visual-diagram-frame{display:block;width:100%;border:0;background:#fff}
+.visual-diagram-status{flex:1 0 100%;color:inherit}
+.lightbox.is-visual{padding:60px 0 0;touch-action:auto}
+.lightbox-visual{width:100%;height:100%;min-height:0}
+.lightbox-visual .visual-diagram-frame{height:100%}
 
 .collapsible-output.is-collapsed{max-height:24em;overflow:hidden;position:relative}
 .collapsible-output.is-collapsed:after{content:"";position:absolute;left:0;right:0;bottom:0;height:48px;background:linear-gradient(to bottom,rgba(255,255,255,0),rgba(255,255,255,.96));pointer-events:none}
@@ -1303,10 +1311,10 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
-  .has-mermaid-preview .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
+  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
   .mermaid-retry-btn{min-height:32px}
-  .has-mermaid-preview .code-block-actions{gap:4px}
-  .mermaid-view-btn,.mermaid-zoom-btn,.has-mermaid-preview .code-block-actions .code-copy-btn{padding-inline:6px}
+  :is(.has-mermaid-preview,.has-visual-preview) .code-block-actions{gap:4px}
+  .mermaid-view-btn,.mermaid-zoom-btn,:is(.has-mermaid-preview,.has-visual-preview) .code-block-actions .code-copy-btn{padding-inline:6px}
   .mermaid-preview-stage{padding:8px}
   .mermaid-mobile-scroll-hint{display:block;padding:6px 8px 0;font-size:11px;color:var(--text-secondary)}
   .mermaid-preview-stage.is-wide-diagram{--mermaid-mobile-width:640px;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;text-align:left}
@@ -3123,7 +3131,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       <div class="compose-note" title="模型和思考深度默认沿用当前任务；点击左下角模型胶囊可调整本轮设置">Enter 发送 · Shift + Enter 换行</div>
     </div></div></section>
 </main>
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><div class="lightbox-visual" id="lightbox-visual" hidden></div><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <div id="console-modal-root"></div>
 <dialog class="modal worktree-dialog" id="worktree-disk-confirm-modal" aria-labelledby="worktree-disk-title">
   <header class="worktree-dialog-head">
@@ -5320,8 +5328,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   function boardPath(base2, path) {
     return typeof path === "string" && /^\/(?:api\/|assets\/|tasks\/|\?|$)/.test(path) ? base2 + path : path;
   }
-  function pageBase(document = globalThis.document) {
-    return document?.querySelector('meta[name="board-base-path"]')?.content || "";
+  function pageBase(document2 = globalThis.document) {
+    return document2?.querySelector('meta[name="board-base-path"]')?.content || "";
   }
   function createDirectTransport({
     base: base2 = "",
@@ -5500,7 +5508,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       fetchImage,
       URL: urlApi = globalThis.URL,
       now = () => Date.now(),
-      document = globalThis.document,
+      document: document2 = globalThis.document,
       maxEntries = 240,
       maxBytes = 96 * 1024 * 1024,
       idleMs = 18e5,
@@ -5523,15 +5531,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       __privateSet(this, _fetchImage, fetchImage);
       __privateSet(this, _URL, urlApi);
       __privateSet(this, _now, now);
-      __privateSet(this, _document, document);
+      __privateSet(this, _document, document2);
       __privateSet(this, _store, store);
       __privateSet(this, _timers, timers);
       __privateSet(this, _limits, { maxEntries, maxBytes, idleMs });
-      if (observe && document && typeof globalThis.MutationObserver === "function") {
+      if (observe && document2 && typeof globalThis.MutationObserver === "function") {
         __privateSet(this, _observer, new globalThis.MutationObserver((records) => {
           if (records.some((r) => r.removedNodes.length)) this.scheduleSweep();
         }));
-        const root = document.documentElement ?? document.body;
+        const root = document2.documentElement ?? document2.body;
         if (root) __privateGet(this, _observer).observe(root, { childList: true, subtree: true });
       }
     }
@@ -8724,6 +8732,10 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       copyAria: "复制代码块",
       expandLines: "展开全部（共 {count} 行）",
       collapseLines: "收起",
+      htmlVisualTitle: "HTML 交互图",
+      htmlVisualFailed: "交互图加载失败",
+      svgLang: "SVG · 矢量图",
+      svgAlt: "SVG 图表预览",
       mermaidLang: "mermaid · 图表",
       mermaidPreview: "预览",
       mermaidSource: "源码",
@@ -9220,6 +9232,432 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         cache.clear();
         inFlight.clear();
         sandbox?.dispose();
+      }
+    };
+  }
+
+  // web/src/visual/detect.js
+  var DOCUMENT_START = /^<(?:html(?=[\t\n\f\r />])|!doctype[\t\n\f\r ]+html(?=[\t\n\f\r >]))/i;
+  var VISUAL_TAGS = /* @__PURE__ */ new Set(["style", "svg", "canvas", "script"]);
+  var RAW_TEXT_TAGS = /* @__PURE__ */ new Set(["title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript"]);
+  var SPACE = /[\t\n\f\r ]/;
+  var TAG_END = /[\t\n\f\r />]/;
+  function readAttributes(source, end) {
+    let hasStyle = false;
+    while (end < source.length) {
+      const char = source[end];
+      if (char === ">") return { hasStyle, end: end + 1 };
+      if (SPACE.test(char) || char === "/" || char === "=") {
+        end++;
+        continue;
+      }
+      const attrStart = end++;
+      while (end < source.length && !TAG_END.test(source[end]) && source[end] !== "=") end++;
+      const attrEnd = end;
+      while (end < source.length && SPACE.test(source[end])) end++;
+      if (source[end] !== "=") continue;
+      hasStyle || (hasStyle = source.slice(attrStart, attrEnd).toLowerCase() === "style");
+      end++;
+      while (end < source.length && SPACE.test(source[end])) end++;
+      const quote = source[end];
+      if (quote === '"' || quote === "'") {
+        end = source.indexOf(quote, end + 1);
+        if (end < 0) return null;
+        end++;
+      } else {
+        while (end < source.length && !SPACE.test(source[end]) && source[end] !== ">") end++;
+      }
+    }
+    return null;
+  }
+  function readTag(source, start) {
+    let end = start;
+    while (end < source.length && !TAG_END.test(source[end])) end++;
+    const attrs = readAttributes(source, end);
+    return attrs && { name: source.slice(start, end).toLowerCase(), ...attrs };
+  }
+  function hasVisualMarkup(source) {
+    let rawText = "";
+    let cursor = 0;
+    while ((cursor = source.indexOf("<", cursor)) !== -1) {
+      const start = ++cursor;
+      if (rawText) {
+        if (source[start] === "/" && source.slice(start + 1, start + 1 + rawText.length).toLowerCase() === rawText && TAG_END.test(source[start + 1 + rawText.length] || "")) {
+          const closing = readTag(source, start + 1);
+          if (!closing) return false;
+          rawText = "";
+          cursor = closing.end;
+        }
+        continue;
+      }
+      if (source.startsWith("!--", start)) {
+        const end = source.indexOf("-->", start + 3);
+        if (end < 0) return false;
+        cursor = end + 3;
+        continue;
+      }
+      if (source[start] === "!" || source[start] === "?") {
+        const declaration = readAttributes(source, start + 1);
+        if (!declaration) return false;
+        cursor = declaration.end;
+        continue;
+      }
+      const isClosing = source[start] === "/";
+      const nameStart = start + Number(isClosing);
+      if (!/[a-z]/i.test(source[nameStart] || "")) continue;
+      const tag = readTag(source, nameStart);
+      if (!tag) return false;
+      cursor = tag.end;
+      if (isClosing) continue;
+      if (VISUAL_TAGS.has(tag.name) || tag.hasStyle) return true;
+      if (tag.name === "plaintext") return false;
+      if (RAW_TEXT_TAGS.has(tag.name)) rawText = tag.name;
+    }
+    return false;
+  }
+  function classifyVisualCodeBlock(lang, rawCode) {
+    if (typeof rawCode !== "string" || !rawCode.trim()) return null;
+    const language = String(lang || "").trim().toLowerCase();
+    if (language === "html-visual") return "html";
+    if (language === "svg") return "svg";
+    const source = rawCode.trimStart();
+    return language === "html" && DOCUMENT_START.test(source) && hasVisualMarkup(source) ? "html" : null;
+  }
+
+  // web/src/visual/index.js
+  var MIN_HEIGHT = 220;
+  var MAX_HEIGHT = 720;
+  var VISUAL_META_CSP = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline'",
+    "style-src 'unsafe-inline'",
+    "img-src data: blob:",
+    "font-src data:",
+    "connect-src 'none'",
+    "frame-src 'none'",
+    "child-src 'none'",
+    "object-src 'none'",
+    "media-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'"
+  ].join("; ");
+  function visualFrameBridge(id, mode, minHeight, maxHeight) {
+    const send = window.parent.postMessage.bind(window.parent);
+    if (mode === "lightbox") {
+      window.addEventListener("keydown", (event) => {
+        if (event.isTrusted && event.key === "Escape") send({ type: "tower-visual-escape", id }, "*");
+      }, true);
+      return;
+    }
+    let queued = false;
+    let locked = false;
+    let width = window.innerWidth;
+    let lastSent = minHeight;
+    let previousReport;
+    const visited = /* @__PURE__ */ new Set();
+    function resetCycle() {
+      locked = false;
+      previousReport = void 0;
+      visited.clear();
+      visited.add(lastSent);
+    }
+    resetCycle();
+    function measure() {
+      queued = false;
+      const body = document.body;
+      if (!body || !window.innerWidth) return;
+      if (width !== window.innerWidth) {
+        width = window.innerWidth;
+        resetCycle();
+      }
+      if (locked) return;
+      const viewport = window.innerHeight;
+      const rect = body.getBoundingClientRect();
+      const margin = parseFloat(window.getComputedStyle(body).marginBottom) || 0;
+      const bodyHeight = rect.top + window.scrollY + Math.max(rect.height, body.scrollHeight) + margin;
+      const rootHeight = document.documentElement.scrollHeight;
+      const rawHeight = Math.ceil(Math.max(bodyHeight, rootHeight > viewport ? rootHeight : 0));
+      const height = Math.min(maxHeight, Math.max(minHeight, rawHeight));
+      if (height === lastSent) return;
+      const viewportGrowth = previousReport ? viewport - previousReport.viewport : 0;
+      const tracksViewport = viewportGrowth > 0 && rawHeight > previousReport.rawHeight && Math.abs(rawHeight - previousReport.rawHeight - viewportGrowth) <= 2;
+      if (visited.has(height) || tracksViewport) {
+        locked = true;
+        return;
+      }
+      visited.add(height);
+      previousReport = { rawHeight, viewport };
+      lastSent = height;
+      send({ type: "tower-visual-height", id, height }, "*");
+    }
+    function schedule() {
+      if (queued) return;
+      queued = true;
+      window.requestAnimationFrame(measure);
+    }
+    for (const type of ["click", "input", "change", "keydown"]) {
+      window.addEventListener(type, (event) => {
+        if (!event.isTrusted || event.repeat) return;
+        resetCycle();
+        schedule();
+      }, true);
+    }
+    window.addEventListener("resize", schedule);
+    window.addEventListener("load", schedule);
+    window.addEventListener("DOMContentLoaded", () => {
+      if (typeof ResizeObserver === "function") {
+        const observer = new ResizeObserver(schedule);
+        observer.observe(document.documentElement);
+        if (document.body) observer.observe(document.body);
+      }
+      schedule();
+    }, { once: true });
+  }
+  function prepareVisualHtmlDocument(rawHtml, channelId, { mode = "chat", parser = new DOMParser() } = {}) {
+    const parsed = parser.parseFromString(rawHtml, "text/html");
+    const roots = [parsed];
+    while (roots.length) {
+      for (const element of roots.pop().querySelectorAll("base, meta[http-equiv], template")) {
+        if (element.localName === "base" || element.localName === "meta" && element.getAttribute("http-equiv")?.trim().toLowerCase() === "refresh") {
+          element.remove();
+        } else if (element.localName === "template" && element.content) {
+          roots.push(element.content);
+        }
+      }
+    }
+    const policy = parsed.createElement("meta");
+    policy.httpEquiv = "Content-Security-Policy";
+    policy.content = VISUAL_META_CSP;
+    const referrer = parsed.createElement("meta");
+    referrer.name = "referrer";
+    referrer.content = "no-referrer";
+    const bridge = parsed.createElement("script");
+    const id = JSON.stringify(String(channelId)).replace(/</g, "\\u003c");
+    bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === "lightbox" ? "lightbox" : "chat")},${MIN_HEIGHT},${MAX_HEIGHT});`;
+    parsed.head.prepend(policy, referrer, bridge);
+    return "<!doctype html>\n" + parsed.documentElement.outerHTML;
+  }
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var XLINK_NS = "http://www.w3.org/1999/xlink";
+  var svgWords = (words) => new Set(words.split(/\s+/));
+  var DRAWABLE = svgWords("circle ellipse line path polygon polyline rect text image use");
+  var SVG_CONTAINERS = svgWords("svg g a switch");
+  var SVG_DEFINITIONS = svgWords(`defs symbol marker clipPath mask pattern linearGradient radialGradient stop filter
+  feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap
+  feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode
+  feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence`);
+  var SVG_TEXT = svgWords("title desc text tspan textPath");
+  var SVG_ATTRIBUTES = svgWords(`id class role aria-label aria-labelledby aria-describedby
+  viewBox preserveAspectRatio version width height x y x1 x2 y1 y2 cx cy r rx ry fx fy fr dx dy d points
+  pathLength transform rotate textLength lengthAdjust startOffset method spacing side
+  gradientUnits gradientTransform spreadMethod offset markerWidth markerHeight markerUnits refX refY orient
+  patternUnits patternContentUnits patternTransform clipPathUnits maskUnits maskContentUnits
+  filterUnits primitiveUnits in in2 result stdDeviation mode type values operator k1 k2 k3 k4
+  amplitude exponent intercept slope tableValues kernelMatrix kernelUnitLength order targetX targetY divisor
+  bias edgeMode preserveAlpha surfaceScale diffuseConstant specularConstant specularExponent
+  limitingConeAngle pointsAtX pointsAtY pointsAtZ azimuth elevation z baseFrequency numOctaves seed
+  stitchTiles scale xChannelSelector yChannelSelector radius`);
+  var SVG_PRESENTATION = svgWords(`alignment-baseline baseline-shift clip-path clip-rule color color-interpolation
+  color-interpolation-filters direction display dominant-baseline fill fill-opacity fill-rule filter flood-color
+  flood-opacity font-family font-size font-style font-weight font-variant letter-spacing lighting-color
+  marker marker-start marker-mid marker-end mask opacity overflow paint-order shape-rendering stop-color
+  stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit
+  stroke-opacity stroke-width text-anchor text-decoration transform transform-box transform-origin
+  vector-effect visibility white-space word-spacing writing-mode`);
+  var FRAGMENT = /^#[\w:.-]+$/;
+  var LOCAL_URL = /^url\(\s*(["']?)(#[\w:.-]+)\1\s*\)$/i;
+  function cleanPresentation(value) {
+    const local = LOCAL_URL.exec(value.trim());
+    if (local) return `url(${local[2]})`;
+    if (/[\\;{}@<>]|\/\*|url\s*\(/i.test(value)) return "";
+    for (const [, name] of value.matchAll(/([\w-]+)\s*\(/g)) {
+      if (!/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|matrix(?:3d)?|translate[xyz]?|scale[xyz]?|rotate[xyz]?|skew[xy]?)$/i.test(name)) return "";
+    }
+    return value;
+  }
+  function cleanStyle(style) {
+    const declarations = [];
+    for (let index = 0; index < style.length; index++) {
+      const name = style.item(index);
+      if (!SVG_PRESENTATION.has(name)) continue;
+      const value = cleanPresentation(style.getPropertyValue(name));
+      if (value) declarations.push(`${name}:${value}${style.getPropertyPriority(name) ? "!important" : ""}`);
+    }
+    return declarations.join(";");
+  }
+  function cleanStylesheet(source, window2) {
+    if (!window2.CSSStyleSheet?.prototype?.replaceSync) return "";
+    const sheet = new window2.CSSStyleSheet();
+    if (/@import/i.test(source)) return "";
+    sheet.replaceSync(source);
+    const rules = [];
+    for (const rule of sheet.cssRules) {
+      if (rule.type !== 1) continue;
+      const style = cleanStyle(rule.style);
+      if (style) rules.push(`${rule.selectorText}{${style}}`);
+    }
+    return rules.join("\n");
+  }
+  function sanitizeVisualSvg(rawSvg, window2 = globalThis) {
+    const invalid = { ok: false };
+    if (typeof rawSvg !== "string" || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
+    try {
+      const parsed = new window2.DOMParser().parseFromString(rawSvg, "image/svg+xml");
+      const root = parsed.documentElement;
+      if (root?.localName !== "svg" || root.namespaceURI && root.namespaceURI !== SVG_NS || parsed.getElementsByTagNameNS("*", "parsererror").length) return invalid;
+      const target = parsed.implementation.createDocument(SVG_NS, "svg");
+      const styleElement = target.createElementNS(SVG_NS, "rect");
+      const pending = [{ node: root, clean: target.documentElement, visible: true }];
+      let drawable = false;
+      while (pending.length) {
+        const { node, clean, visible } = pending.pop();
+        for (const { namespaceURI, localName, value } of node.attributes) {
+          if (!namespaceURI && localName === "style") {
+            styleElement.style.cssText = value;
+            const style = cleanStyle(styleElement.style);
+            if (style) clean.setAttribute("style", style);
+          } else if (!namespaceURI && SVG_PRESENTATION.has(localName)) {
+            const safe = cleanPresentation(value);
+            if (safe) clean.setAttribute(localName, safe);
+          } else if (!namespaceURI && SVG_ATTRIBUTES.has(localName)) {
+            clean.setAttribute(localName, value);
+          }
+        }
+        const href = (node.getAttribute("href") ?? node.getAttributeNS(XLINK_NS, "href"))?.trim();
+        if (href && FRAGMENT.test(href)) clean.setAttribute("href", href);
+        if ((node.localName === "image" || node.localName === "use") && !clean.hasAttribute("href")) {
+          clean.remove();
+          continue;
+        }
+        if (visible && DRAWABLE.has(node.localName)) drawable = true;
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3 || child.nodeType === 4) {
+            if (SVG_TEXT.has(node.localName)) clean.append(target.createTextNode(child.data));
+            continue;
+          }
+          if (child.nodeType !== 1 || child.namespaceURI !== node.namespaceURI) continue;
+          const tag = child.localName;
+          if (tag === "style") {
+            const css = cleanStylesheet(child.textContent, window2);
+            if (css) {
+              const sheet = target.createElementNS(SVG_NS, "style");
+              sheet.textContent = css;
+              clean.append(sheet);
+            }
+          } else if (SVG_CONTAINERS.has(tag) || DRAWABLE.has(tag) || SVG_DEFINITIONS.has(tag) || SVG_TEXT.has(tag)) {
+            const safeChild = target.createElementNS(SVG_NS, tag);
+            clean.append(safeChild);
+            pending.push({ node: child, clean: safeChild, visible: visible && !SVG_DEFINITIONS.has(tag) });
+          }
+        }
+      }
+      if (!drawable) return invalid;
+      const svg = new window2.XMLSerializer().serializeToString(target.documentElement);
+      return { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+    } catch {
+      return invalid;
+    }
+  }
+  function createVisualRenderer({
+    window: win = globalThis,
+    document: doc2 = win.document,
+    basePath = pageBase(doc2),
+    initTimeoutMs = 1e4
+  } = {}) {
+    const frames = /* @__PURE__ */ new Map();
+    const base2 = String(basePath).trim().replace(/^\/+|\/+$/g, "");
+    let sequence = 0;
+    let disposed = false;
+    function receive(event) {
+      const data = event.data;
+      const state = frames.get(data?.id);
+      if (!state || event.origin !== "null" || !state.frame.isConnected || event.source !== state.frame.contentWindow) return;
+      if (data.type === "tower-visual-ready" && !state.sent) {
+        state.sent = true;
+        win.clearTimeout(state.timer);
+        try {
+          state.frame.contentWindow.postMessage({ type: "tower-visual-render", id: data.id, html: state.html }, "*");
+          state.html = null;
+        } catch {
+          state.fail();
+        }
+      } else if (state.sent && state.mode === "lightbox" && data.type === "tower-visual-escape") {
+        state.onEscape?.();
+      } else if (state.sent && state.mode === "chat" && data.type === "tower-visual-height" && Number.isFinite(data.height)) {
+        state.frame.height = String(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(data.height))));
+      }
+    }
+    function attachFrame(container, rawHtml, { title, mode = "chat", onEscape, onError }) {
+      const id = win.crypto?.randomUUID?.() || `visual-${++sequence}-${Math.random().toString(36).slice(2)}`;
+      const frame = doc2.createElement("iframe");
+      frame.className = "visual-diagram-frame";
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.referrerPolicy = "no-referrer";
+      frame.title = title || "";
+      if (mode === "chat") frame.height = String(MIN_HEIGHT);
+      function unmount() {
+        if (!frames.delete(id)) return;
+        win.clearTimeout(state.timer);
+        frame.remove();
+        if (!frames.size) win.removeEventListener("message", receive);
+      }
+      function fail() {
+        unmount();
+        onError?.();
+      }
+      let html;
+      try {
+        html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser() });
+      } catch {
+        onError?.();
+        return () => {
+        };
+      }
+      const state = { frame, mode, html, onEscape, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
+      if (!frames.size) win.addEventListener("message", receive);
+      frames.set(id, state);
+      frame.src = `${base2 ? "/" + base2 : ""}/visual-sandbox.html#${id}`;
+      container.append(frame);
+      return unmount;
+    }
+    function mountHtml(container, rawHtml, options = {}) {
+      if (disposed) return () => {
+      };
+      if (!win.customElements || !win.HTMLElement) return attachFrame(container, rawHtml, options);
+      const tag = "tower-visual-host";
+      if (!win.customElements.get(tag)) {
+        win.customElements.define(tag, class extends win.HTMLElement {
+          connectedCallback() {
+            this.connectFrame?.();
+          }
+          disconnectedCallback() {
+            this.disconnectFrame?.();
+          }
+        });
+      }
+      const host = doc2.createElement(tag);
+      let unmount;
+      host.connectFrame = () => {
+        if (disposed) return;
+        unmount = attachFrame(host, rawHtml, { ...options, onError() {
+          host.remove();
+          options.onError?.();
+        } });
+      };
+      host.disconnectFrame = () => {
+        unmount?.();
+        unmount = void 0;
+      };
+      container.append(host);
+      return () => host.remove();
+    }
+    return {
+      classifyVisualCodeBlock,
+      sanitizeVisualSvg: (source) => sanitizeVisualSvg(source, win),
+      mountHtml,
+      dispose() {
+        disposed = true;
+        for (const state of frames.values()) state.unmount();
       }
     };
   }
@@ -16708,6 +17146,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   var tabBadge = createTabBadge({ document: doc, window: globalThis });
   tabBadge.mount();
   var mermaid = createMermaidRenderer({ window: globalThis, document: doc });
+  var visual = createVisualRenderer({ window: globalThis, document: doc, basePath: base });
   var switcher = mountComputerSwitcher({
     manager: computers,
     doc,
@@ -16727,6 +17166,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         computers.dispose();
         directImages?.dispose();
         mermaid.dispose();
+        visual.dispose();
         settings.close();
         health.destroy();
         onboarding.close();
@@ -16741,6 +17181,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     computers,
     i18n,
     mermaid,
+    visual,
     approvals,
     settings,
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
@@ -28119,9 +28560,9 @@ function mountCodexVisualizations(element,visualizations,sid){
   walk(element);
 }
 
-const MERMAID_VIEW_CACHE_MAX=128;
+const DIAGRAM_VIEW_CACHE_MAX=128;
 const MERMAID_STREAM_DELAY=180;
-const mermaidViewCache=new Map();
+const diagramViewCache=new Map();
 const mermaidStreamTimers=new Map();
 
 function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
@@ -28137,14 +28578,8 @@ function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
 function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey}){
   const {dataUrl,width,height,diagramLabel}=rendered;
   const altText=uiText('codeBlock.mermaidAlt','Mermaid 图表预览');
-  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看图表');
-  const zoom=event=>{
-    event.preventDefault();
-    event.stopPropagation();
-    if(typeof openLightbox==='function')openLightbox(dataUrl,altText)
-  };
-  const stage=document.createElement('div');
-  stage.className='mermaid-preview-stage';
+  const open=()=>{if(typeof openLightbox==='function')openLightbox(dataUrl,altText)};
+  const stage=makeDiagramImage(dataUrl,altText,open,{width,height});
   const ratio=width/Math.max(1,height);
   if(width>=720&&ratio>=1.7)stage.classList.add('is-wide-diagram');
   let scrollHint;
@@ -28155,20 +28590,37 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
     scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
     wrap.insertBefore(scrollHint,pre);
   }
+  mountDiagramCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,stage,scrollHint,viewKey,open,
+    label:diagramLabel?'mermaid · '+diagramLabel:uiText('codeBlock.mermaidLang','mermaid · 图表')});
+}
+
+function makeDiagramImage(dataUrl,altText,open,dimensions){
+  const stage=document.createElement('div');
+  stage.className='mermaid-preview-stage';
   const trigger=document.createElement('button');
   trigger.type='button';
   trigger.className='mermaid-preview-trigger';
-  trigger.setAttribute('aria-label',zoomLabel);
-  trigger.addEventListener('click',zoom);
+  trigger.setAttribute('aria-label',uiText('codeBlock.mermaidZoomAria','放大查看图表'));
+  trigger.addEventListener('click',event=>{
+    event.stopPropagation();
+    open();
+  });
   const img=document.createElement('img');
   img.className='mermaid-preview-img';
   img.alt=altText;
   img.decoding='async';
-  img.setAttribute('width',Math.max(1,Math.round(width)));
-  img.setAttribute('height',Math.max(1,Math.round(height)));
+  if(dimensions){
+    img.setAttribute('width',Math.max(1,Math.round(dimensions.width)));
+    img.setAttribute('height',Math.max(1,Math.round(dimensions.height)));
+  }
   img.src=dataUrl;
   trigger.append(img);
   stage.append(trigger);
+  return stage;
+}
+
+function mountDiagramCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,stage,scrollHint,viewKey,open,
+  label,kind='mermaid',onPreview}){
   wrap.insertBefore(stage,pre);
 
   const actions=document.createElement('div');
@@ -28181,18 +28633,21 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   zoomBtn.type='button';
   zoomBtn.className='mermaid-zoom-btn';
   zoomBtn.textContent=uiText('codeBlock.mermaidZoom','放大');
-  zoomBtn.setAttribute('aria-label',zoomLabel);
-  zoomBtn.addEventListener('click',zoom);
+  zoomBtn.setAttribute('aria-label',uiText('codeBlock.mermaidZoomAria','放大查看图表'));
+  zoomBtn.addEventListener('click',event=>{
+    event.stopPropagation();
+    open();
+  });
   actions.append(viewSwitch,zoomBtn,copyBtn);
   bar.append(actions);
-  langLabel.textContent=diagramLabel?'mermaid · '+diagramLabel:uiText('codeBlock.mermaidLang','mermaid · 图表');
-  wrap.classList.add('has-mermaid-preview');
+  langLabel.textContent=label;
+  wrap.classList.add('has-'+kind+'-preview');
 
   const viewButtons=new Map();
   const syncView=view=>{
     const isPreview=view==='preview';
-    wrap.classList.toggle('is-mermaid-preview',isPreview);
-    wrap.dataset.mermaidView=view;
+    wrap.classList.toggle('is-'+kind+'-preview',isPreview);
+    wrap.dataset[kind+'View']=view;
     stage.hidden=!isPreview;
     if(scrollHint)scrollHint.hidden=!isPreview;
     pre.hidden=isPreview;
@@ -28202,6 +28657,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
       btn.classList.toggle('is-active',mode===view);
       btn.setAttribute('aria-pressed',String(mode===view))
     }
+    if(isPreview)onPreview?.(()=>syncView('source'));
   };
   for(const [view,label] of [
     ['preview',uiText('codeBlock.mermaidPreview','预览')],
@@ -28214,15 +28670,49 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
     btn.addEventListener('click',event=>{
       event.preventDefault();
       event.stopPropagation();
-      mermaidViewCache.delete(viewKey);
-      mermaidViewCache.set(viewKey,view);
-      if(mermaidViewCache.size>MERMAID_VIEW_CACHE_MAX)mermaidViewCache.delete(mermaidViewCache.keys().next().value);
+      diagramViewCache.delete(viewKey);
+      diagramViewCache.set(viewKey,view);
+      if(diagramViewCache.size>DIAGRAM_VIEW_CACHE_MAX)diagramViewCache.delete(diagramViewCache.keys().next().value);
       syncView(view)
     });
     viewButtons.set(view,btn);
     viewSwitch.append(btn)
   }
-  syncView(mermaidViewCache.get(viewKey)||'preview');
+  syncView(diagramViewCache.get(viewKey)||'preview');
+}
+
+function mountVisualCodePreview(visual,kind,rawCode,preview){
+  if(kind==='svg'){
+    const result=visual.sanitizeVisualSvg(rawCode);
+    if(!result.ok)return;
+    const altText=uiText('codeBlock.svgAlt','SVG 图表预览');
+    const open=()=>{if(typeof openLightbox==='function')openLightbox(result.dataUrl,altText)};
+    mountDiagramCodePreview({...preview,kind:'visual',open,stage:makeDiagramImage(result.dataUrl,altText,open),
+      label:uiText('codeBlock.svgLang','SVG · 矢量图')});
+    return;
+  }
+  const title=uiText('codeBlock.htmlVisualTitle','HTML 交互图');
+  const stage=document.createElement('div');
+  stage.className='visual-html-stage';
+  let mounted=false;
+  let status;
+  mountDiagramCodePreview({...preview,kind:'visual',stage,label:title,
+    open:()=>{if(typeof openVisualLightbox==='function')openVisualLightbox(rawCode,title)},
+    onPreview:showSource=>{
+      if(mounted)return;
+      mounted=true;
+      status?.remove();
+      visual.mountHtml(stage,rawCode,{title,onError:()=>{
+        mounted=false;
+        status=document.createElement('span');
+        status.className='visual-diagram-status';
+        status.setAttribute('role','status');
+        status.textContent=uiText('codeBlock.htmlVisualFailed','交互图加载失败');
+        preview.bar.append(status);
+        showSource();
+      }});
+    }
+  });
 }
 
 function renderMermaidCodeBlock(mermaid,rawCode,preview){
@@ -28255,7 +28745,7 @@ function renderMermaidCodeBlock(mermaid,rawCode,preview){
 
   function complete(rendered,retrying){
     if(rendered?.ok&&rendered.dataUrl){
-      if(retrying)mermaidViewCache.delete(viewKey);
+      if(retrying)diagramViewCache.delete(viewKey);
       mountMermaidCodePreview({...preview,rendered});
     }else if(rendered?.reason!=='unsupported'){
       let message;
@@ -28363,6 +28853,13 @@ function enhanceMarkdownCodeBlocks(element,options={}){
       wrap.append(foldBtn)
     }
     const language=lang.toLowerCase();
+    const visual=typeof Tatai!=='undefined'?Tatai?.visual:null;
+    const kind=visual?.classifyVisualCodeBlock(language,rawCode);
+    if(kind){
+      const viewKey=(options.sessionId||'')+':visual:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
+      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey});
+      continue;
+    }
     if(language!=='mermaid'&&language!=='mmd')continue;
     const mermaid=typeof Tatai!=='undefined'?Tatai?.mermaid:null;
     if(typeof mermaid?.render!=='function')continue;
@@ -34164,7 +34661,7 @@ function renderDraftComposer(){
   else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
 }
-// Overlays above the conversation: the settings panel and the image lightbox.
+// Overlays above the conversation: the settings panel and the preview lightbox.
 
 function closeSettings(){
   if($('settings-panel').hidden)return;
@@ -34220,6 +34717,7 @@ function shouldSwallowPopoverClick(event){
 
 // Images in the conversation and the pending ones open over the page: tap/click to close, pinch or wheel to zoom and drag to pan.
 let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false,lightboxSettleTimer=0;
+let lightboxVisual=null;
 let lightboxScale=1,lightboxTx=0,lightboxTy=0,lightboxSuppressClickUntil=0,lightboxSafariGesture=null;
 
 function lightboxSlideStride(){
@@ -34365,8 +34863,52 @@ function renderLightboxCurrent(){
   }
 }
 
+function showLightbox(box,wasHidden){
+  lightboxSuppressClickUntil=0;
+  box.hidden=false;
+  if(wasHidden&&!draft&&!history.state?.sbLightbox)history.pushState({...(history.state||{}),sbLightbox:true},'',location.pathname+location.search);
+  $('lightbox-close')?.focus?.()
+}
+
+function unmountVisualLightbox(box){
+  const visual=lightboxVisual;
+  if(!visual)return null;
+  lightboxVisual=null;
+  visual.unmount?.();
+  $('lightbox-visual').hidden=true;
+  $('lightbox-image').hidden=false;
+  box.classList.remove('is-visual');
+  box.setAttribute('aria-label',visual.previousLabel);
+  return visual.trigger;
+}
+
+function openVisualLightbox(rawHtml,title){
+  const box=$('lightbox'),stage=$('lightbox-visual'),visual=Tatai.visual;
+  if(!stage||!visual)return;
+  const wasHidden=box.hidden;
+  unmountVisualLightbox(box);
+  const preview={previousLabel:box.getAttribute('aria-label')||'',trigger:document.activeElement};
+  lightboxVisual=preview;
+  lightboxGallery=[];
+  lightboxIndex=0;
+  lightboxSwipeEnabled=false;
+  resetLightboxZoom();
+  for(const id of ['lightbox-image','lightbox-prev','lightbox-next','lightbox-caption']){
+    const node=$(id);
+    if(node)node.hidden=true;
+  }
+  stage.hidden=false;
+  box.classList.add('is-visual');
+  box.setAttribute('aria-label',title);
+  showLightbox(box,wasHidden);
+  preview.unmount=visual.mountHtml(stage,rawHtml,{title,mode:'lightbox',
+    onEscape:()=>closeLightbox(),onError:()=>closeLightbox()
+  });
+}
+
 function openLightbox(src,alt,gallery=null,index=0,opts=null){
   const box=$('lightbox'),wasHidden=box.hidden;
+  unmountVisualLightbox(box);
   if(Array.isArray(gallery)&&gallery.length>1){
     lightboxGallery=gallery.map(item=>({src:item.src,alt:item.alt||'图片'}));
     lightboxIndex=Number.isInteger(index)?Math.max(0,Math.min(lightboxGallery.length-1,index)):0;
@@ -34376,10 +34918,7 @@ function openLightbox(src,alt,gallery=null,index=0,opts=null){
   }
   lightboxSwipeEnabled=!!(lightboxGallery.length>1&&opts?.swipe!==false);
   renderLightboxCurrent();
-  lightboxSuppressClickUntil=0;
-  box.hidden=false;
-  if(wasHidden&&!draft&&!history.state?.sbLightbox)history.pushState({...(history.state||{}),sbLightbox:true},'',location.pathname+location.search);
-  $('lightbox-close')?.focus?.()
+  showLightbox(box,wasHidden);
 }
 
 function stepLightbox(delta,opts=null){
@@ -34431,6 +34970,8 @@ function closeLightbox(fromHistory=false){
   const box=$('lightbox');
   if(box.hidden)return;
   box.hidden=true;
+  const trigger=unmountVisualLightbox(box);
+  if(trigger?.isConnected)trigger.focus();
   lightboxSuppressClickUntil=0;
   lightboxGallery=[];
   lightboxIndex=0;
@@ -35627,7 +36168,7 @@ function closeFilePreview(fromHistory=false){
   configurePreviewCopyContent(null);
   if(!fromHistory&&history.state?.sbFilePreview&&history.length>1)history.back();
 }
-// Event wiring of the image lightbox.
+// Event wiring of the preview lightbox.
 
 document.addEventListener('click',event=>{
   if(typeof shouldSwallowPopoverClick==='function'&&shouldSwallowPopoverClick(event)){
@@ -35651,7 +36192,7 @@ function lightboxCenter(){
 
 $('lightbox').addEventListener('click',event=>{
   if(Date.now()<lightboxSuppressClickUntil)return;
-  if(isLightboxControl(event.target))return;
+  if(isLightboxControl(event.target)||event.target?.closest?.('#lightbox-visual'))return;
   closeLightbox()
 });
 
@@ -35681,6 +36222,7 @@ function startLightboxPinch(touches){
 
 $('lightbox')?.addEventListener?.('touchstart',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   const touches=event.touches;
   const count=touches?.length||0;
@@ -35875,6 +36417,7 @@ $('lightbox')?.addEventListener?.('touchend',event=>finishLightboxTouch(event,fa
 $('lightbox')?.addEventListener?.('touchcancel',event=>finishLightboxTouch(event,true),{passive:true});
 $('lightbox')?.addEventListener?.('gesturestart',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -35891,6 +36434,7 @@ $('lightbox')?.addEventListener?.('gesturestart',event=>{
 
 $('lightbox')?.addEventListener?.('gesturechange',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -35911,6 +36455,7 @@ $('lightbox')?.addEventListener?.('gesturechange',event=>{
 
 $('lightbox')?.addEventListener?.('gestureend',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden){lightboxSafariGesture=null;return}
   event.preventDefault?.();
   const g=lightboxSafariGesture;
@@ -35926,6 +36471,7 @@ $('lightbox')?.addEventListener?.('gestureend',event=>{
 
 $('lightbox')?.addEventListener?.('wheel',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(event.ctrlKey&&lightboxSafariGesture)return;
@@ -35952,6 +36498,7 @@ $('lightbox')?.addEventListener?.('wheel',event=>{
 let lightboxMouseDrag=null;
 $('lightbox')?.addEventListener?.('mousedown',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   if((event.button??0)!==0)return;
   if(isLightboxControl(event.target))return;
