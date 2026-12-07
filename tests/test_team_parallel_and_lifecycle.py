@@ -116,10 +116,83 @@ class ConvergenceTrackerTests(unittest.TestCase):
             (ops, '执行回测', {}, {'clean_reply': '回归失败'}),
         ]
 
-        self.assertFalse(tracker.observe_wave(steps, 1))
+        self.assertTrue(tracker.observe_wave(steps, 1))
         self.assertEqual(tracker.passed_acceptance_count, 1)
         self.assertEqual(tracker.role_stall_counts, {'coder': 0, 'ops': 2})
         self.assertEqual((tracker.rework_loop_streak, tracker.last_revise_mention), (1, 'reviewer'))
+
+    def test_writer_same_file_distinct_phase_or_post_failure_fix_is_not_stalled(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        coder = dict(id='coder', name='开发', mention='coder', permission_mode='write', action_mode='code')
+        # 1) Distinct phase (different slice) touching the same core file -> productive, not stalled
+        self.assertTrue(tracker.observe_wave([
+            (coder, '阶段一实现基础状态机', {'slice': 'phase-1', 'scope': ['core.py']},
+             {'changed_files': ['core.py'], 'clean_reply': '完成阶段一'}),
+        ], 0))
+        self.assertTrue(tracker.observe_wave([
+            (coder, '阶段二补充收敛统计', {'slice': 'phase-2', 'scope': ['core.py']},
+             {'changed_files': ['core.py'], 'clean_reply': '完成阶段二'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 0)
+
+        # 2) Same task without prior failure repeating the same file -> stalled
+        self.assertFalse(tracker.observe_wave([
+            (coder, '阶段二补充收敛统计', {'slice': 'phase-2', 'scope': ['core.py']},
+             {'changed_files': ['core.py'], 'clean_reply': '再次修改同一文件'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
+
+        # 3) Previous step failed -> clean fix modifying the same file resets stall
+        self.assertFalse(tracker.observe_wave([
+            (coder, '阶段二补充收敛统计', {'slice': 'phase-2', 'scope': ['core.py']},
+             {'changed_files': ['core.py'], 'clean_reply': '1 failed, 3 passed'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 2)
+        self.assertTrue(tracker.observe_wave([
+            (coder, '阶段二补充收敛统计', {'slice': 'phase-2', 'scope': ['core.py']},
+             {'changed_files': ['core.py'], 'clean_reply': '已修复，Ran 4 tests in 0.1s OK'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 0)
+
+    def test_parallel_partial_progress_exempts_wave_while_tracking_stalled_role(self):
+        # 1) Same role with two parallel slices: slice A succeeds, slice B fails -> wave productive, role stall increments
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        coder = dict(id='coder', name='开发', mention='coder', permission_mode='write', action_mode='code')
+        self.assertTrue(tracker.observe_wave([
+            (coder, '实现切片 A', {'slice': 'A', 'scope': ['a.py']},
+             {'changed_files': ['a.py'], 'clean_reply': '切片 A 完成'}),
+            (coder, '实现切片 B', {'slice': 'B', 'scope': ['b.py']},
+             {'changed_files': ['b.py'], 'clean_reply': 'FAILED (failures=1)'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
+
+        # 2) Same role with two parallel slices: slice A succeeds, slice B empty write -> wave productive, role stall increments
+        self.assertTrue(tracker.observe_wave([
+            (coder, '实现切片 C', {'slice': 'C', 'scope': ['c.py']},
+             {'changed_files': ['c.py'], 'clean_reply': '切片 C 完成'}),
+            (coder, '实现切片 D', {'slice': 'D', 'scope': ['d.py']},
+             {'changed_files': [], 'clean_reply': '切片 D 未改动'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 2)
+
+        # 3) All slices fail/empty -> wave NOT productive
+        self.assertFalse(tracker.observe_wave([
+            (coder, '实现切片 E', {'slice': 'E', 'scope': ['e.py']},
+             {'changed_files': [], 'clean_reply': '未改动'}),
+            (coder, '实现切片 F', {'slice': 'F', 'scope': ['f.py']},
+             {'changed_files': ['f.py'], 'clean_reply': '1 failed'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 3)
+
+        # 4) review_gate REVISE forces wave non-productive even when another role progresses
+        reviewer = dict(id='reviewer', name='审查', mention='reviewer', permission_mode='read_only', review_gate=True)
+        self.assertFalse(tracker.observe_wave([
+            (coder, '实现切片 G', {'slice': 'G', 'scope': ['g.py']},
+             {'changed_files': ['g.py'], 'clean_reply': '切片 G 完成'}),
+            (reviewer, '审查', {}, {'clean_reply': '需要返修', 'verdict': 'REVISE'}),
+        ], 0))
+        self.assertEqual(tracker.role_stall_counts['coder'], 0)
+        self.assertEqual(tracker.role_stall_counts['reviewer'], 1)
 
     def test_clean_retries_need_a_distinct_phase_to_reset_stall(self):
         tracker = team_orchestrator._ConvergenceTracker(2)
@@ -737,7 +810,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertIn('qa 完整回执', cp['dynamic_feedback_blocks'][1])
         self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
         self.assertEqual(pub['hop_count'], 1)  # 1 parallel wave logged before launch
-        self.assertEqual(cp['dynamic_budget_hops'], 1)
+        self.assertEqual(cp['dynamic_budget_hops'], 0)  # researcher cleanly progressed in wave 1
 
         # Connect and resume -> runs operator (no duplicate run of researcher/qa!), then coder, then lead
         app_connected['ok'] = True

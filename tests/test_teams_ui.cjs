@@ -3374,6 +3374,47 @@ test('service restart recovery appears only for the current paused checkpoint', 
       subtext: '安全上限触顶 · 待追加',
       headline: '已暂停：本轮累计执行已达安全上限，待确认追加放行「编码工程师」',
     },
+    {
+      fields: {
+        hop_limit_kind: 'stage_budget',
+        hop_count: 6,
+        hop_limit: 20,
+        total_hop_count: 8,
+        stage_exec_secs: 5406.1,
+        stage_uncached_tokens: 1680525,
+      },
+      title: '阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）· 确认是否继续（@coder）',
+      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）并已暂停',
+      subtext: '阶段闸门触发 · 待确认',
+      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+    },
+    {
+      fields: {
+        hop_limit_kind: 'stage_budget',
+        hop_count: 1,
+        hop_limit: 20,
+        stage_exec_secs: 15,
+        stage_uncached_tokens: 3500000,
+      },
+      title: '阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）· 确认是否继续（@coder）',
+      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）并已暂停',
+      subtext: '阶段闸门触发 · 待确认',
+      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+    },
+    {
+      fields: {
+        hop_limit_kind: 'stage_budget',
+        hop_count: 6,
+        hop_limit: 20,
+      },
+      title: '阶段执行已达预算闸门 · 确认是否继续（@coder）',
+      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段执行已达预算闸门并已暂停',
+      subtext: '阶段闸门触发 · 待确认',
+      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+    },
   ]) {
     const checkpoint = {...hopLimitTask.team.checkpoint, reason: '', ...scenario.fields};
     const pausedTask = {...hopLimitTask, team: {...hopLimitTask.team, checkpoint}};
@@ -3392,7 +3433,19 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const flow = sandbox.buildTeamFlowModel(pausedTask, []);
     assert.equal(flow.nodes.find((n) => n.state === 'paused').subtext, scenario.subtext);
     assert.equal(flow.headline, scenario.headline);
+    if (scenario.fields.hop_limit_kind === 'stage_budget') {
+      assert.equal(sandbox.teamHopTotalWithExemptProgress(checkpoint), 0);
+      assert.doesNotMatch(scenario.title, /非产出波次预算已达上限/);
+    }
   }
+  assert.equal(
+    sandbox.formatTeamStageBudgetSummary({stage_exec_secs: 29, stage_uncached_tokens: 9999}),
+    '已执行 <1 分钟，非缓存输入 <0.01M',
+  );
+  assert.equal(
+    sandbox.formatTeamStageBudgetSummary({stage_exec_secs: 30, stage_uncached_tokens: 10000}),
+    '已执行 1 分钟，非缓存输入 0.01M',
+  );
 
   // Also verify role resolution via `next_role_id` when mention/name are omitted
   const hopByIdModel = sandbox.buildTeamFlowModel({

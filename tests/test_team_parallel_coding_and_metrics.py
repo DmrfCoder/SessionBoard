@@ -865,13 +865,15 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                     '<tower-delegate to="ops">检查服务配置</tower-delegate>'
                     '<tower-delegate to="qa">验证客户端入口</tower-delegate>'
                     '<tower-delegate to="coder">实现配置修复</tower-delegate>'
+                    '<tower-delegate to="ops" slice="告警">核查失败告警</tower-delegate>'
+                    '<tower-delegate to="qa" slice="告警">复核失败告警</tower-delegate>'
                     '<tower-delegate to="reviewer" parallel="false">审查变更</tower-delegate>'
                     + probe * 2
                     + '<tower-delegate to="coder">待派发的后续实现</tower-delegate>',
                     sid,
                 )
-            if rid == 'qa':
-                return ('检查失败：客户端入口不可用', 'w-qa')
+            if rid == 'qa' or instruction == '核查失败告警':
+                return ('检查失败：客户端入口不可用', f'w-{rid}')
             if rid == 'reviewer':
                 return ('<tower-verdict status="REVISE">需补充边界检查</tower-verdict>', 'w-reviewer')
             return ('已执行并回传结果', f'w-{rid}')
@@ -880,16 +882,20 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
         pub = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
-        self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (6, 4))
+        # Wave 1 (researcher) + Wave 2 (ops ok + qa fail -> net progress exempt) + Wave 6 (probe #1) are exempt;
+        # Wave 3 (coder empty write), Wave 4 (ops+qa all fail), Wave 5 (reviewer REVISE), Wave 7 (probe #2 repeat) charge 4/4.
+        self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (7, 4))
         cp = pub['checkpoint']
         self.assertEqual(
             (cp['kind'], cp['hop_limit_kind'], cp['hop_count'], cp['hop_limit'], cp['total_hop_count']),
-            ('hop_limit_guard', 'budget', 4, 4, 6),
+            ('hop_limit_guard', 'budget', 4, 4, 7),
         )
         self.assertEqual(cp['pending_instruction'], '待派发的后续实现')
-        self.assertIn('有效产出波次已免扣预算（累计已推进 6 波）', cp['reason'])
+        self.assertIn('有效产出波次已免扣预算（累计已推进 7 波）', cp['reason'])
         self.assertIn('非产出/返修波次已消耗 4/4 预算', cp['reason'])
-        self.assertEqual(cp['dynamic_convergence_state']['rework_loop_streak'], 1)
+        convergence = cp['dynamic_convergence_state']
+        self.assertEqual(convergence['rework_loop_streak'], 1)
+        self.assertEqual(convergence['role_stall_counts']['qa'], 2)
 
         team_orchestrator.start_team_turn(
             self.board, sid, prompt='结束上一轮，开始新轮次',
@@ -907,10 +913,12 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                 cfg.update(max_hops=3, max_role_cycles=0)
                 self._init_session(sid, cfg)
                 ops_mode = ' mode="review"' if both_review else ''
+                closing_frames = []
 
                 def worker(role, full_prompt, instruction):
                     if role['id'] == 'lead':
                         if '执行反馈' in instruction:
+                            closing_frames.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
                             return ('已汇总回执', sid)
                         return (
                             '<tower-delegate to="reviewer" parallel="false">初审边界</tower-delegate>'
@@ -924,6 +932,8 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                         if instruction == '初审边界':
                             return ('<tower-verdict status="REVISE">仍缺边界证据</tower-verdict>', 'w-reviewer')
                         return ('先前单测失败已修复。<tower-verdict status="PASS">通过</tower-verdict>', 'w-reviewer')
+                    if role['id'] == 'qa':
+                        return ('验收通过', 'w-qa')
                     if both_review:
                         return ('<tower-verdict status="REVISE">仍缺集成证据</tower-verdict>', 'w-ops')
                     return ('回归失败：集成入口不可用', 'w-ops')
@@ -932,54 +942,77 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                 self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
                 pub = teams.public_session_info(sid, data_dir=self.data)
-                self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
-                self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (3, 3))
-                cp = pub['checkpoint']
-                self.assertEqual((cp['kind'], cp['next_role_id']), ('hop_limit_guard', 'qa'))
-                convergence = cp['dynamic_convergence_state']
-                self.assertEqual(convergence['role_stall_counts'], {'reviewer': 0, 'ops': 2})
-                self.assertEqual(convergence['rework_loop_streak'], 3 if both_review else 1)
-                self.assertEqual(convergence['last_revise_mention'], 'ops' if both_review else 'reviewer')
+                if both_review:
+                    self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
+                    self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (3, 3))
+                    cp = pub['checkpoint']
+                    self.assertEqual((cp['kind'], cp['next_role_id']), ('hop_limit_guard', 'qa'))
+                    convergence = cp['dynamic_convergence_state']
+                    self.assertEqual(convergence['role_stall_counts'], {'reviewer': 0, 'ops': 2})
+                    self.assertEqual(convergence['rework_loop_streak'], 3)
+                    self.assertEqual(convergence['last_revise_mention'], 'ops')
+                else:
+                    self.assertEqual(pub['status'], 'idle', pub['last_error'])
+                    self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (4, 2))
+                    self.assertEqual(len(closing_frames), 1)
+                    convergence = closing_frames[0]['dynamic_convergence_state']
+                    self.assertEqual(convergence['role_stall_counts']['reviewer'], 0)
+                    self.assertEqual(convergence['role_stall_counts']['ops'], 2)
+                    self.assertEqual(convergence['rework_loop_streak'], 1)
+                    self.assertEqual(convergence['last_revise_mention'], 'reviewer')
                 replies = [entry for entry in teams.list_ledger_entries(sid)
                            if entry['entry_kind'] == 'role_reply' and entry['meta'].get('parallel_batch_id')]
                 self.assertEqual([(entry['role_id'], entry['meta']['verdict']) for entry in replies],
                                  [('reviewer', 'PASS'), ('ops', 'REVISE' if both_review else None)])
 
     def test_parallel_writer_charges_budget_for_an_empty_sibling_slice(self):
-        sid = '3b000033-0000-4000-8000-000000000033'
-        cfg = teams.daily_dev_preset()
-        cfg.update(max_hops=1, max_role_cycles=0)
-        self._init_session(sid, cfg)
+        for slice_a_writes in (True, False):
+            with self.subTest(slice_a_writes=slice_a_writes):
+                sid = f'3b000033-0000-4000-8000-{int(slice_a_writes):012d}'
+                cfg = teams.daily_dev_preset()
+                cfg.update(max_hops=1, max_role_cycles=0)
+                self._init_session(sid, cfg)
+                closing_frames = []
 
-        def worker(role, full_prompt, instruction):
-            if role['id'] == 'lead':
-                if '执行反馈' in instruction:
-                    return ('已汇总回执', sid)
-                return (
-                    '<tower-delegate to="coder" slice="A" scope="a.py">实现切片 A</tower-delegate>'
-                    '<tower-delegate to="coder" slice="B" scope="b.py">实现切片 B</tower-delegate>'
-                    '<tower-delegate to="qa">待派发的验收</tower-delegate>',
-                    sid,
-                )
-            if instruction == '实现切片 A':
-                (self.workspace / 'a.py').write_text('enabled = True\n', encoding='utf-8')
-                return ('已实现开关', 'w-coder-a')
-            return ('已处理切片', 'w-coder-b')
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == 'lead':
+                        if '执行反馈' in instruction:
+                            closing_frames.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+                            return ('已汇总回执', sid)
+                        return (
+                            '<tower-delegate to="coder" slice="A" scope="a.py">实现切片 A</tower-delegate>'
+                            '<tower-delegate to="coder" slice="B" scope="b.py">实现切片 B</tower-delegate>'
+                            '<tower-delegate to="qa">待派发的验收</tower-delegate>',
+                            sid,
+                        )
+                    if role['id'] == 'qa':
+                        return ('验收通过', 'w-qa')
+                    if instruction == '实现切片 A' and slice_a_writes:
+                        (self.workspace / 'a.py').write_text('enabled = True\n', encoding='utf-8')
+                        return ('已实现开关', 'w-coder-a')
+                    return ('已处理切片', f'w-coder-{"a" if instruction == "实现切片 A" else "b"}')
 
-        team_orchestrator.start_team_turn(self.board, sid, prompt='验证并行写切片计费', worker_executor=worker)
-        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                team_orchestrator.start_team_turn(self.board, sid, prompt='验证并行写切片计费', worker_executor=worker)
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-        pub = teams.public_session_info(sid, data_dir=self.data)
-        self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
-        self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (1, 1))
-        cp = pub['checkpoint']
-        self.assertEqual((cp['kind'], cp['next_role_id']), ('hop_limit_guard', 'qa'))
-        self.assertEqual(cp['dynamic_convergence_state']['role_stall_counts'], {'coder': 1})
-        slices = [entry['meta'] for entry in teams.list_ledger_entries(sid)
-                  if entry['entry_kind'] == 'role_reply' and entry['role_id'] == 'coder']
-        self.assertEqual([(meta['slice_label'], meta['scoped_changed_files']) for meta in slices],
-                         [('A', ['a.py']), ('B', [])])
-        self.assertEqual(slices[0]['parallel_batch_id'], slices[1]['parallel_batch_id'])
+                pub = teams.public_session_info(sid, data_dir=self.data)
+                if slice_a_writes:
+                    self.assertEqual(pub['status'], 'idle', pub['last_error'])
+                    self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (2, 0))
+                    self.assertEqual(len(closing_frames), 1)
+                    self.assertEqual(closing_frames[0]['dynamic_convergence_state']['role_stall_counts']['coder'], 1)
+                else:
+                    self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
+                    self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (1, 1))
+                    cp = pub['checkpoint']
+                    self.assertEqual((cp['kind'], cp['next_role_id']), ('hop_limit_guard', 'qa'))
+                    self.assertEqual(cp['dynamic_convergence_state']['role_stall_counts'], {'coder': 1})
+                slices = [entry['meta'] for entry in teams.list_ledger_entries(sid)
+                          if entry['entry_kind'] == 'role_reply' and entry['role_id'] == 'coder']
+                expected_a = ['a.py'] if slice_a_writes else []
+                self.assertEqual([(meta['slice_label'], meta['scoped_changed_files']) for meta in slices],
+                                 [('A', expected_a), ('B', [])])
+                self.assertEqual(slices[0]['parallel_batch_id'], slices[1]['parallel_batch_id'])
 
     def test_daily_dev_default_reviewer_rework_loop_pauses_after_three_revises_and_pass_resets_it(self):
         for idx, (verdicts, paused_before_review) in enumerate((

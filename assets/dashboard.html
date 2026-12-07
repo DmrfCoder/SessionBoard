@@ -20137,8 +20137,26 @@ function formatTeamHopLimitRatio(cp) {
 function teamHopTotalWithExemptProgress(cp) {
   const total = Number(cp.total_hop_count);
   const count = Number(cp.hop_count);
-  if (cp.hop_limit_kind === 'safety_cap' || cp.hop_count == null || cp.hop_count === '') return 0;
+  if (cp.hop_limit_kind === 'safety_cap' || cp.hop_limit_kind === 'stage_budget' || cp.hop_count == null || cp.hop_count === '') return 0;
   return Number.isFinite(total) && Number.isFinite(count) && total > count ? total : 0;
+}
+
+function formatTeamStageBudgetSummary(cp) {
+  if (!cp) return '';
+  const parts = [];
+  const secs = Number(cp.stage_exec_secs);
+  if (Number.isFinite(secs) && secs > 0) {
+    parts.push(secs < 30 ? '已执行 <1 分钟' : `已执行 ${Math.round(secs / 60)} 分钟`);
+  }
+  const tokens = Number(cp.stage_uncached_tokens);
+  if (Number.isFinite(tokens) && tokens > 0) {
+    parts.push(tokens < 10_000 ? '非缓存输入 <0.01M' : `非缓存输入 ${(tokens / 1_000_000).toFixed(2)}M`);
+  }
+  const total = Number(cp.total_hop_count);
+  if (Number.isFinite(total) && total > 0) {
+    parts.push(`累计 ${total} 波`);
+  }
+  return parts.join('，');
 }
 
 function renderTeamEventCard(item, sessionId) {
@@ -20285,6 +20303,8 @@ function renderTeamEventCard(item, sessionId) {
     } else if (isHopLimitPause) {
       const ratio = formatTeamHopLimitRatio(tm);
       const isSafetyCap = tm.hop_limit_kind === 'safety_cap';
+      const isStageBudget = tm.hop_limit_kind === 'stage_budget';
+      const stageSummary = isStageBudget ? formatTeamStageBudgetSummary(tm) : '';
       const totalHops = teamHopTotalWithExemptProgress(tm);
       const counts = [ratio, totalHops ? `累计 ${totalHops} 波` : ''].filter(Boolean).join('，');
       const mention = tm.next_role_mention || '成员';
@@ -20292,11 +20312,15 @@ function renderTeamEventCard(item, sessionId) {
       title.className = 'team-checkpoint-title';
       title.textContent = isSafetyCap
         ? `累计执行已达安全上限${ratio ? `（${ratio}）· ` : ' · '}确认是否继续（@${mention}）`
-        : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
+        : isStageBudget
+          ? `阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）· ` : ' · '}确认是否继续（@${mention}）`
+          : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
       const detail = document.createElement('div');
       detail.textContent = item.text || tm.reason || (isSafetyCap
         ? '本轮累计执行已达安全上限，已保留待派发任务等待你确认追加执行窗口。'
-        : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
+        : isStageBudget
+          ? '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。'
+          : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
       textWrap.append(title, detail);
     } else {
       textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
@@ -20928,6 +20952,10 @@ function teamStateSummaryText(task) {
       const resumeHint = `点击上方「放行继续执行」${nextTarget}，或在下方输入指令收口。`;
       if (cp.hop_limit_kind === 'safety_cap') {
         return `本轮累计已执行${ratio ? ` ${ratio}` : '至安全上限'}并已暂停，${resumeHint}`;
+      }
+      if (cp.hop_limit_kind === 'stage_budget') {
+        const stageSummary = formatTeamStageBudgetSummary(cp);
+        return `本阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）` : ''}并已暂停，${resumeHint}`;
       }
       const totalHops = teamHopTotalWithExemptProgress(cp);
       const progress = totalHops ? `有效产出波次已免扣预算（累计 ${totalHops} 波），` : '';
@@ -21757,7 +21785,9 @@ function buildTeamFlowModel(task, msgs) {
     const isServiceRestart = cp.kind === 'service_restart';
     const isHarnessPause = cp.kind === 'harness_unavailable' || (!isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
     const convergenceSubtext = cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
-    const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap' ? '安全上限触顶 · 待追加' : '预算触顶 · 待追加';
+    const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap'
+      ? '安全上限触顶 · 待追加'
+      : (cp.hop_limit_kind === 'stage_budget' ? '阶段闸门触发 · 待确认' : '预算触顶 · 待追加');
     const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
     const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === (cp.blocked_role_mention || cp.next_role_mention));
     const pausedLevel = teamRoleLevel(cp.routing_meta) || teamRoleLevel(cp) || teamRoleLevel(pausedRole);
@@ -21898,7 +21928,9 @@ function buildTeamFlowModel(task, msgs) {
     } else if (cpKind === 'hop_limit_guard') {
       headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
         ? `已暂停：本轮累计执行已达安全上限，待确认追加放行「${who}」`
-        : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
+        : tm.checkpoint.hop_limit_kind === 'stage_budget'
+          ? `已暂停：本阶段执行已达预算闸门，待确认继续放行「${who}」`
+          : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
     } else if (cpKind === 'convergence_guard') {
       const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
       headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;

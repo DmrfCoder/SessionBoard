@@ -640,6 +640,114 @@ class LayeredVerifyUnitTests(unittest.TestCase):
                 with self.subTest(reply=reply):
                     self.assertEqual(team_orchestrator._step_has_stall_signal({'clean_reply': reply}), expected)
 
+    def test_step_status_extraction_code_block_ignoring_and_prompt_guidance(self):
+        # 1) Code blocks (fenced ``` / ~~~ and inline `) are ignored and preserved
+        sample = (
+            '示例：行内 `<tower-step-status>failed</tower-step-status>` 不应触发。\n'
+            '```xml\n<tower-step-status>blocked</tower-step-status>\n```\n'
+            '~~~\n<tower-step-status>failed</tower-step-status>\n~~~\n'
+            '实际已完成。\n'
+            '<tower-step-status>invalid</tower-step-status>\n'
+            '<tower-step-status>  OK  </tower-step-status>'
+        )
+        status, cleaned = teams.extract_and_strip_step_status(sample)
+        self.assertEqual(status, 'ok')
+        self.assertIn('`<tower-step-status>failed</tower-step-status>`', cleaned)
+        self.assertIn('<tower-step-status>blocked</tower-step-status>', cleaned)
+        self.assertNotIn('<tower-step-status>invalid</tower-step-status>', cleaned)
+        self.assertNotIn('<tower-step-status>  OK  </tower-step-status>', cleaned)
+        self.assertEqual(teams.clean_display_reply(sample), cleaned)
+
+        # Only inside code spans -> returns (None, original)
+        only_code = '用法说明：`<tower-step-status>failed</tower-step-status>`'
+        self.assertEqual(teams.extract_and_strip_step_status(only_code), (None, only_code))
+
+        # Multiple outside valid tags -> last valid wins
+        multi = 'first\n<tower-step-status>ok</tower-step-status>\nsecond\n<tower-step-status>BLOCKED</tower-step-status>'
+        self.assertEqual(teams.extract_and_strip_step_status(multi), ('blocked', 'first\n\nsecond'))
+
+        # Prompt guidance: included for non-coordinator non-expect_verdict workers, omitted otherwise
+        sid = 'step-status-prompt-test'
+        cfg = teams.tiered_dev_preset()
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        worker_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-1'], '实现功能', is_coordinator=False, expect_verdict=False, data_dir=self.data,
+        )
+        coord_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-2'], '规划任务', is_coordinator=True, expect_verdict=False, data_dir=self.data,
+        )
+        review_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-2'], '审查代码', is_coordinator=False, expect_verdict=True, data_dir=self.data,
+        )
+        self.assertIn('<tower-step-status>ok</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status>failed</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status>blocked</tower-step-status>', worker_prompt)
+        self.assertIn('不要用反引号包裹', worker_prompt)
+        self.assertNotIn('`<tower-step-status>', worker_prompt)
+        self.assertNotIn('<tower-step-status>', coord_prompt)
+        self.assertNotIn('<tower-step-status>', review_prompt)
+
+    def test_failure_signal_three_tier_priority_and_strict_fallback(self):
+        # Tier 3 benign prose: lowercase `failed` enum, `failed changes` test name, `skipped` counts
+        benign_prose = [
+            '状态枚举新增 pending / running / failed / completed，已同步迁移。',
+            'test_reconcile_failed_changes (tests.test_sync.SyncTests) ... ok\nRan 8 tests in 0.12s\n\nOK',
+            'Ran 14 tests in 0.25s\n\nOK (skipped=2)',
+            '2 skipped, 10 passed in 0.3s',
+            '环境无真机，跳过部分测试；其余单测全部通过。',
+        ]
+        for text in benign_prose:
+            with self.subTest(benign=text):
+                self.assertFalse(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': {}}]))
+                self.assertFalse(team_orchestrator._step_has_stall_signal({'clean_reply': text, 'reply_meta': {}}))
+
+        # Tier 3 real uppercase/structured failures still detected
+        real_failures = [
+            'Ran 10 tests in 0.2s\n\nFAILED (failures=1)',
+            'FAILED (errors=2)',
+            'FAILED tests/test_core.py::test_budget',
+            'FAIL: test_budget (tests.test_core.CoreTests)',
+            'ERROR: test_budget (tests.test_core.CoreTests)',
+            '1 failed, 9 passed',
+        ]
+        for text in real_failures:
+            with self.subTest(failure=text):
+                self.assertTrue(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': {}}]))
+                self.assertTrue(team_orchestrator._step_has_stall_signal({'clean_reply': text, 'reply_meta': {}}))
+
+        # Tier 2 structured step_status overrides Tier 3 regex (both ok and failed/blocked)
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': '文档引用了 Traceback (most recent call last) 与 FAILED (failures=1)', 'meta': {'step_status': 'ok'}},
+        ]))
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': '文档引用了 1 failed\n<tower-step-status>ok</tower-step-status>', 'meta': {}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成说明', 'meta': {'step_status': 'failed'}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '等待外部权限\n<tower-step-status>blocked</tower-step-status>', 'meta': {}},
+        ]))
+        # Inline code status tag is ignored -> falls back to Tier 3 regex
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '示例 `<tower-step-status>ok</tower-step-status>`，但结果 1 failed', 'meta': {}},
+        ]))
+
+        # Tier 1 orchestrator hard facts cannot be overridden by step_status='ok'
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成', 'meta': {'worker_error': 'process crashed', 'step_status': 'ok'}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成', 'meta': {'verdict': 'REVISE', 'step_status': 'ok'}},
+        ]))
+        self.assertTrue(team_orchestrator._step_has_stall_signal({
+            'clean_reply': '   ', 'reply_meta': {'step_status': 'ok'},
+        }))
+        self.assertTrue(team_orchestrator._step_has_stall_signal({
+            'clean_reply': '完成', 'verdict': 'REVISE', 'reply_meta': {'step_status': 'ok'},
+        }))
+
     def test_terminal_wave_failure_and_verification_scoping_helpers(self):
         cfg = teams.tiered_dev_preset()
         roles = {r['id']: r for r in teams.active_roles(cfg)}
@@ -803,6 +911,27 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         cfg = cfg or teams.daily_dev_preset()
         teams.enable_team_session(sid, cfg, data_dir=self.data)
         return cfg
+
+    def test_execute_role_step_once_extracts_and_strips_step_status(self):
+        sid = 'exec-step-status-0001'
+        cfg = teams.tiered_dev_preset()
+        self._init_session(sid, cfg)
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '2-1')
+        res = team_orchestrator._execute_role_step_once(
+            self.board,
+            sid,
+            cfg,
+            role,
+            '实现并自测',
+            worker_executor=lambda *_: (
+                '已完成实现，示例 `<tower-step-status>failed</tower-step-status>`。\n'
+                '<tower-step-status>OK</tower-step-status>',
+                'w-2-1',
+            ),
+        )
+        self.assertEqual(res['reply_meta'].get('step_status'), 'ok')
+        self.assertNotIn('<tower-step-status>OK</tower-step-status>', res['clean_reply'])
+        self.assertIn('`<tower-step-status>failed</tower-step-status>`', res['clean_reply'])
 
     def test_e2e_trivial_bug_fix_uses_targeted_contract_and_skips_heavy_gate(self):
         sid = '2b000010-0000-4000-8000-000000000010'
