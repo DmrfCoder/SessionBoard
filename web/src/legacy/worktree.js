@@ -678,9 +678,13 @@ function worktreeBlockedIntegration(state,autoMerge,targetBranch,blocker,blocked
   viewBusySession,lockAction,manualMerge){
   const gateReason=Object.hasOwn(WORKTREE_GATE_BLOCKERS,blocker)?WORKTREE_GATE_BLOCKERS[blocker]:'';
   const reason=gateReason||autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
-  const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked');
-  const explanation=worktreeNode('div','自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer));
-  explanation.setAttribute('role','alert');
+  const pausedCheckpoint=blocker==='turn_paused'&&(state.task.team?.status==='paused_checkpoint'||!!state.task.team?.checkpoint);
+  const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked'+(pausedCheckpoint?' worktree-lifecycle-neutral':''));
+  const text=pausedCheckpoint
+    ?'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
+    :'自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer);
+  const explanation=worktreeNode('div',text);
+  explanation.setAttribute('role',pausedCheckpoint?'status':'alert');
   if(blockedDuration)explanation.append(worktreeNode('div',blockedDuration,'worktree-blocked-duration'));
   const conflicts=worktreeList(autoMerge.conflict_files);
   if(conflicts.length)explanation.append(worktreeConflictList(conflicts));
@@ -848,13 +852,18 @@ function drawWorktreeIntegrator(state,bar){
   if(info.status!=='deploying'){
     const retry=info.status==='blocked'&&batch?.batch_id;
     const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
-    const button=worktreeButton(retry?'重试'+worktreeBatchName(batch.batch_seq)+'部署':'立即部署主干',
-      ()=>runWorktreeAction(state,async()=>{
-        const data=await requestWorktreeAction(state,'integrator-deploy',retry?{batch_id:batch.batch_id}:{});
-        await refreshAfterWorktreeAction(state,data,data.message||'已提交主干部署请求。')
-      }));
-    button.disabled=state.busy||!!info.pending;
-    actions.append(button);
+    const submitDeploy=(payload)=>runWorktreeAction(state,async()=>{
+      const data=await requestWorktreeAction(state,'integrator-deploy',payload);
+      await refreshAfterWorktreeAction(state,data,data.message||'已提交主干部署请求。')
+    });
+    if(retry){
+      const retryBtn=worktreeButton('重试'+worktreeBatchName(batch.batch_seq)+'部署',()=>submitDeploy({batch_id:batch.batch_id}));
+      retryBtn.disabled=state.busy||!!info.pending;
+      actions.append(retryBtn)
+    }
+    const deployBtn=worktreeButton('立即部署主干',()=>submitDeploy(retry?{retry:false}:{}));
+    deployBtn.disabled=state.busy||!!info.pending;
+    actions.append(deployBtn);
     head.append(actions)
   }
   const stats=worktreeNode('dl','','worktree-integrator-stats');

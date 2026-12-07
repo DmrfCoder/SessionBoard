@@ -280,15 +280,18 @@ def _collect_sources(board, store, root, records, retry_id):
 
 
 def _deploy_team_config(config):
-    """Force every role in an unattended deployment team to skip archive onboarding."""
+    """Force unattended deployment teams to skip archive onboarding and all review/final gates."""
     if not isinstance(config, dict):
         return config
     cloned = copy.deepcopy(config)
+    fg = cloned.get('final_gate')
+    cloned['final_gate'] = {**(fg if isinstance(fg, dict) else {}), 'enabled': False}
     roles = cloned.get('roles')
     if isinstance(roles, list):
         for role in roles:
             if isinstance(role, dict):
                 role['archive_mode'] = 'skip_context'
+                role['review_gate'] = False
     return cloned
 
 
@@ -299,6 +302,7 @@ def _deploy_archive_policy_tag(root_session_id, *, host):
         'archive_mode': 'skip_context',
         'user_input': False,
         'host': str(host or ''),
+        'worktree_deploy': True,
     }
     encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
     return f'<tower-archive-policy>{encoded}</tower-archive-policy>'
@@ -344,10 +348,10 @@ def _batch_request(row, batch, manual):
         f'主仓：{root}\n目标分支：{branch}\n目标提交：{commit}\n\n'
         + '\n\n'.join(sections) +
         '\n\n只在上述主仓执行。先确认检出的分支、HEAD 与目标提交一致，并确认工作区干净。'
-        '统一部署一次，按仓库约定完成验收并报告检查结果。'
-        f'验收通过后，请将以下回执逐字写在最终答复末尾，单独一行。\n{_VERIFIED} {commit}\n'
-        f'部署或验收失败时请停下，说明原因，并在最终答复末尾单独一行写下。\n{_FAILED}\n'
-        '全量部署验收通过后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
+        '默认主干分支代码在合并前已完成测试验证：严禁再运行全量测试、回归测试套件、代码审查或额外验收流程。'
+        '请以最轻量、最快的路径直接完成构建与发布并简短回报结果；若为多 Agent 编队，直接单步执行发布，不要多轮派单或复核。'
+        f'仅在部署失败时停下说明原因，并在最终答复末尾单独一行写下。\n{_FAILED}\n'
+        '全量部署完成后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
         '部署会话内无需拆分提交，暂不自动 git push。'
     )
     if not team:
@@ -527,6 +531,8 @@ def bind_launch(board, launch_id, *, sid=None, error=None, authoritative=False):
         previous = batch['run_session_id']
         if previous and previous != sid and not authoritative:
             return True
+        if task := (getattr(board, 'sessions', None) or {}).get(sid):
+            task.pop('is_team_worker', None)
         followup = (getattr(board, 'followups', {}) or {}).get(sid) or {}
         submitted_at = followup.get('submitted_at')
         if previous == sid and (batch.get('deploy_submitted_at') or not submitted_at):
@@ -600,18 +606,8 @@ def _settle_batch(board, row, batch):
                     or not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)):
                 raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
         verified = _verification_receipt(board, sid, target)
-        if verified is None:
-            with board.lock:
-                runtime = _runtime(board).get(batch_id)
-                if not runtime:
-                    return
-                now = time.monotonic()
-                if now - runtime.setdefault('verification_wait_since', now) < _RECEIPT_GRACE:
-                    runtime['check_after'] = now + 1.5
-                    return
-            raise worktree.WorktreeError('未收到本批次的部署验收通过回执，请查看部署终答')
-        if not verified:
-            raise worktree.WorktreeError('部署或终验未通过，请查看部署终答')
+        if verified is False:
+            raise worktree.WorktreeError('主干部署失败，请查看部署终答')
         if (worktree._branch(root) != branch or not worktree._ancestor(root, target, 'HEAD')
                 or any(not worktree._ancestor(root, source['merged_commit'], target) for source in batch['sources'])):
             raise worktree.WorktreeError('发布提交与当前主干不符，请核对部署结果')
@@ -657,6 +653,7 @@ def lost_deploy_children(board):
 
 def reconcile_deployments(board, *, restarting=False):
     """Renew running leases and close completed, stopped or lost batches."""
+    from tatai.core import teams
     from tatai.web.handlers import worktree as handlers
 
     store = _store(board)
@@ -687,6 +684,9 @@ def reconcile_deployments(board, *, restarting=False):
                 continue
             if runtime['launching']:
                 continue
+            if batch.get('host') != 'team' and (task := board.sessions.get(sid)) and task.get('is_team_worker'):
+                if not teams.root_for_worker_session(sid):
+                    task.pop('is_team_worker', None)
             turn_state = handlers._deploy_turn_state(board, sid)
             if turn_state == 'running':
                 continue
@@ -845,7 +845,7 @@ def request_deployment(board, sid, payload):
         store.update_repo_integrator(row['repo_root'], meta={
             **row['meta'], 'manual_request': {
                 'retry_batch_id': retry_id,
-                'prompt': prompt or prior_prompt or '按仓库约定部署当前主分支并完成验收。',
+                'prompt': prompt or prior_prompt or '按仓库约定以最轻量方式直接部署当前主分支（默认主干代码已测试通过，不跑全量测试或复核）。',
             },
         })
     board.bump_event_seq()

@@ -991,26 +991,28 @@ def _classify_auto_merge_turn(board, sid):
         state = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') or {}
         status = state.get('status')
         outcome = state.get('last_turn_outcome')
-        gate = state.get('final_gate_state') or {}
-        verdict = str(gate.get('gate_verdict') or gate.get('status') or '').upper()
         if status == 'running':
             return 'running', None
-        if verdict == 'ERROR':
-            return 'blocked', 'gate_timeout'
-        if verdict in {'REJECT', 'FUSE_WARNING'} or 'fuse_warning' in {status, outcome}:
-            return 'blocked', 'gate_rejected'
+        is_fuse_warning = 'fuse_warning' in {status, outcome}
+        team_err = state.get('last_error')
+        gate_err = isinstance(team_err, str) and team_err.startswith('终验门禁')
         if (status in {'failed', 'stopped'} or outcome in {'failed', 'stopped'}
-                or state.get('last_error') or verdict == 'RUNNING'):
+                or (team_err and not is_fuse_warning and not gate_err)):
             return 'blocked', 'turn_failed'
         if status in {'paused', 'paused_checkpoint'} or state.get('checkpoint') or outcome == 'paused_checkpoint':
             return 'blocked', 'turn_paused'
-        if status != 'completed' and not (status == 'idle' and outcome == 'completed'):
+        if status not in {'completed', 'fuse_warning'} and not (
+            status == 'idle' and outcome in {'completed', 'fuse_warning'}
+        ):
             return 'waiting_input', None
+    task_err = task.get('last_error')
+    task_gate_err = isinstance(task_err, str) and task_err.startswith('终验门禁')
     if (task.get('status') in _FAILED_TURNS or followup.get('status') in _FAILED_TURNS
             or task.get('last_event') in {
                 'board_stopped', 'stopped_by_board', 'interrupted', 'turn_interrupted', 'turn_aborted',
                 'Interrupt', 'StopFailure', 'SessionEnd',
-            } or any(task.get(key) for key in ('last_error', 'interrupted', 'stopped', 'stop_requested'))
+            } or (task_err and not task_gate_err)
+            or any(task.get(key) for key in ('interrupted', 'stopped', 'stop_requested'))
             or any(followup.get(key) for key in ('error', 'stopped', 'interrupted'))):
         return 'blocked', 'turn_failed'
     if task.get('status') in {'paused', 'paused_checkpoint'}:

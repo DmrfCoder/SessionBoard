@@ -9005,6 +9005,15 @@ def start_team_turn(
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
+            if ((user_meta or {}).get('internal_worktree_task') == 'resolve_conflict'
+                    or req_id.startswith('worktree_conflict_')):
+                cfg = deepcopy(cfg)
+                fg = cfg.get('final_gate')
+                cfg['final_gate'] = {**(fg if isinstance(fg, dict) else {}), 'enabled': False}
+                if isinstance(cfg.get('roles'), list):
+                    for r in cfg['roles']:
+                        if isinstance(r, dict):
+                            r['review_gate'] = False
             cur_roles = teams.active_roles(cfg) or roles
             st = fresh_info['state'] or {}
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)

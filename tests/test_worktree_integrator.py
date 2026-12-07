@@ -1,6 +1,7 @@
 """Focused regressions for the repository integration and deployment lifecycle."""
 
 from pathlib import Path
+import json
 import sys
 import threading
 import time
@@ -163,18 +164,31 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual((retry['state'], retry['job_ids']), ('started', blocked['job_ids']))
         self.assertNotEqual(retry['target_commit'], blocked['target_commit'])
 
-    def test_clean_host_exit_without_an_acceptance_receipt_does_not_deploy(self):
+    def test_clean_host_exit_settles_without_receipt_and_explicit_failure_still_blocks(self):
         source = self.add_merge('unverified')
         self.dispatch()
         child, _ = self.launched[0]
         self.board.sessions[child]['status'] = 'completed'
         with patch.object(transcripts, 'read_raw_host_transcript', return_value={
-            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署工具执行失败'}],
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署已完成'}],
             'revision': 1,
-        }), patch.object(integration, '_RECEIPT_GRACE', 0):
+        }):
             self.dispatch()
-        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
-        self.assertEqual(self.handoff(source)['state'], 'blocked')
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'deployed')
+        self.assertEqual(self.handoff(source)['state'], 'settled')
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+        failed_source = self.add_merge('explicit-fail')
+        self.dispatch()
+        failed_child, _ = self.launched[1]
+        self.board.sessions[failed_child]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署工具执行失败\nTOWER_DEPLOY_FAILED'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        self.assertEqual(self.store.get_latest_integration_job(failed_source)['state'], 'merged')
+        self.assertEqual(self.handoff(failed_source)['state'], 'blocked')
         self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
 
     def test_validation_rejects_a_main_head_that_no_longer_contains_the_batch(self):
@@ -260,13 +274,38 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.add_merge('single-host')
         self.dispatch()
         self.assertEqual(len(self.launched), 1)
-        _, prompt = self.launched[0]
+        deploy_sid, prompt = self.launched[0]
         self.assertTrue(prompt.startswith('【Tower 主干部署】'))
+        self.assertIn('默认主干分支代码在合并前已完成测试验证', prompt)
+        self.assertIn('严禁再运行全量测试', prompt)
         policy = teams.extract_team_archive_policy(prompt)
         self.assertIsNotNone(policy)
         self.assertEqual(policy['archive_mode'], 'skip_context')
         self.assertIs(policy['user_input'], False)
+        self.assertIs(policy['worktree_deploy'], True)
         self.assertEqual(policy['root_session_id'], self.row()['session_id'])
+
+        # Transcript worker recovery must never misclassify a single-host deploy child as a team worker.
+        transcript = Path(self.data) / 'deploy-child.jsonl'
+        transcript.write_text(json.dumps({'content': prompt}, ensure_ascii=False) + '\n', encoding='utf-8')
+        self.assertIsNone(teams.recover_worker_from_transcript_file(deploy_sid, 'antigravity', transcript))
+        self.assertIsNone(teams.root_for_worker_session(deploy_sid))
+        self.assertNotIn(deploy_sid, teams.all_hidden_worker_session_ids())
+
+        # Legacy deploy transcripts without `worktree_deploy` (and without `role_id`) are also ignored.
+        legacy_prompt = prompt.replace(',"worktree_deploy":true', '')
+        legacy_transcript = Path(self.data) / 'legacy-deploy-child.jsonl'
+        legacy_transcript.write_text(json.dumps({'content': legacy_prompt}, ensure_ascii=False) + '\n', encoding='utf-8')
+        self.assertIsNone(teams.recover_worker_from_transcript_file(deploy_sid, 'antigravity', legacy_transcript))
+
+        # Previously polluted team_worker_history rows (no role_id, non-team root) and stale task flags self-heal.
+        teams.record_worker_history(self.row()['session_id'], deploy_sid, role_id=None, provider='antigravity')
+        self.assertIsNone(teams.root_for_worker_session(deploy_sid))
+        self.assertNotIn(deploy_sid, teams.all_hidden_worker_session_ids())
+        self.board.sessions[deploy_sid]['is_team_worker'] = True
+        integration.reconcile_deployments(self.board)
+        self.assertNotIn('is_team_worker', self.board.sessions[deploy_sid])
+        self.assertEqual(self.row()['status'], 'deploying')
 
     def test_team_deploy_batch_forces_skip_context_for_all_roles_without_mutating_source(self):
         from tatai.core import teams
@@ -297,18 +336,23 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(request['host'], 'team')
         self.assertNotIn('<tower-archive-policy>', request['prompt'])
         self.assertTrue(request['team']['roles'])
+        self.assertIs(request['team']['final_gate']['enabled'], False)
         for role in request['team']['roles']:
             self.assertEqual(role['archive_mode'], 'skip_context')
+            self.assertIs(role['review_gate'], False)
             self.assertEqual(
                 teams.resolve_role_archive_mode(request['team'], role, is_coordinator=True, is_root_worker=True),
                 'skip_context',
             )
         reloaded = teams.get_team_session(source_sid, allow_migration=False)
         self.assertEqual(reloaded['config']['roles'][0]['archive_mode'], 'auto')
+        self.assertIs(reloaded['config']['final_gate']['enabled'], True)
 
-        # Cached legacy team_config on the integrator row is also upgraded to skip_context.
+        # Cached legacy team_config on the integrator row is also upgraded to skip_context without gates.
         row['meta']['team_config'] = original['config']
         manual_batch = {**batch, 'batch_seq': 2, 'sources': []}
         manual_request = integration._batch_request(row, manual_batch, {'prompt': '手动触发部署'})
         self.assertEqual(manual_request['host'], 'team')
-        self.assertTrue(all(role['archive_mode'] == 'skip_context' for role in manual_request['team']['roles']))
+        self.assertIs(manual_request['team']['final_gate']['enabled'], False)
+        self.assertTrue(all(role['archive_mode'] == 'skip_context' and role['review_gate'] is False
+                            for role in manual_request['team']['roles']))

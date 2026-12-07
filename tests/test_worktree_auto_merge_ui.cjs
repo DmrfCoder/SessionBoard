@@ -613,6 +613,17 @@ test('the newest job supersedes old no-changes and merge receipts and allows for
     assert.equal(button('合回并部署'), undefined);
   }
 
+  task.team = {enabled: true, status: 'paused_checkpoint', checkpoint: {kind: 'hop_limit_guard'}};
+  task.worktree.latest_integration_job = blockedIntegration('turn_paused');
+  context.renderWorktreeDetail(task);
+  const pausedBanner = detail.findAll(matchesClass('worktree-auto-merge-blocked'))[0];
+  assert.ok(matchesClass('worktree-lifecycle-neutral')(pausedBanner));
+  assert.match(pausedBanner.textContent, /本轮已暂停，暂缓自动合回 main/);
+  assert.match(pausedBanner.textContent, /放行并收尾后将恢复自动合回/);
+  assert.doesNotMatch(pausedBanner.textContent, /受阻/);
+  assert.doesNotMatch(detail.textContent, /已合回|已合入|本轮合回 .*后将|完成后将自动合回/);
+  task.team = null;
+
   task.worktree.auto_merge = {state: 'merged', target_branch: 'old-branch'};
   task.worktree.latest_integration_job = blockedIntegration('gate_timeout');
   task.status = 'running';
@@ -1441,11 +1452,16 @@ test('integrator overview shows repository state and submits deploy and retry th
   info.pending = true;
   context.renderWorktreeDetail(task);
   assert.equal(button('重试第 2 批部署').disabled, true);
+  assert.equal(button('立即部署主干').disabled, true);
   info.pending = false;
   context.renderWorktreeDetail(task);
   await button('重试第 2 批部署').fire('click');
   assert.deepEqual(requests[1], {
     url: '/api/sessions/integrator/worktree/integrator-deploy', method: 'POST', body: {batch_id: 'batch-2'},
+  });
+  await button('立即部署主干').fire('click');
+  assert.deepEqual(requests[2], {
+    url: '/api/sessions/integrator/worktree/integrator-deploy', method: 'POST', body: {retry: false},
   });
   info.status = 'deploying';
   info.active_batch = {batch_id: 'batch-3', batch_seq: 3, state: 'started', batch_size: 3};

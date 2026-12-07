@@ -2011,7 +2011,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .team-file-chip:not(:disabled):hover{border-color:var(--accent-ink,#18181B);background:var(--bg-surface,#FFFFFF)}
 .team-file-chip:disabled{color:var(--text-secondary,#52525B);cursor:default}
 
-.team-handoff-card{margin:0;padding:6px 11px;border-radius:9px;background:var(--bg-canvas,#F7F8FA);border:1px solid var(--border-subtle,#ECEEF2);font-size:12px;color:var(--text-secondary,#52525B);transition:border-color .14s ease,background .14s ease}
+.team-handoff-card{box-sizing:border-box;min-width:0;max-width:100%;margin:0;padding:6px 11px;border-radius:9px;background:var(--bg-canvas,#F7F8FA);border:1px solid var(--border-subtle,#ECEEF2);font-size:12px;color:var(--text-secondary,#52525B);transition:border-color .14s ease,background .14s ease}
 .team-handoff-card:hover{border-color:var(--border-default,#E4E4E7)}
 .team-handoff-card.is-revise{background:#FFF7ED;border-color:#FED7AA}
 .team-handoff-card.is-escalate{border-color:#0891B2}
@@ -2048,7 +2048,7 @@ details.team-handoff-card[open] .team-handoff-preview{display:none}
 @media(prefers-reduced-motion:reduce){.team-orchestration-summary::before{transition:none}}
 
 /* Per-hop 1-line collapsible bar for intermediate multi-agent replies */
-.team-step-folded{margin:0}
+.team-step-folded{box-sizing:border-box;min-width:0;max-width:100%;margin:0}
 .conversation-inner>.team-step-folded+.team-handoff-card,.conversation-inner>.team-handoff-card+.team-step-folded,.conversation-inner>.team-step-folded+.team-step-folded,.conversation-inner>.team-handoff-card+.team-handoff-card{margin-top:-12px}
 .team-step-details{border:1px solid var(--border-subtle,#ECEEF2);border-radius:10px;background:var(--bg-canvas,#F7F8FA);transition:border-color .14s ease,background .14s ease}
 .team-step-details:hover{border-color:var(--border-default,#E4E4E7)}
@@ -2253,7 +2253,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .tm-final-gate-editor .tm-grid-2{margin-top:10px}
 .tm-final-gate-editor .tm-static-hint{margin:8px 0 0}
 .tm-final-gate-editor .cn-input{width:100%;min-width:0}
-.team-gate-card{box-sizing:border-box;min-width:0;max-width:100%;display:grid;gap:6px;padding:10px 12px;border:1px solid var(--border-default,#e4e4e7);border-inline-start:3px solid var(--team-gate-accent,#71717a);border-radius:10px;background:var(--bg-surface,#fff);color:var(--text-primary,#18181b);overflow-wrap:anywhere;font-size:13px;line-height:1.5}
+.team-gate-card{box-sizing:border-box;min-width:0;max-width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:10px 12px;border:1px solid var(--border-default,#e4e4e7);border-inline-start:3px solid var(--team-gate-accent,#71717a);border-radius:10px;background:var(--bg-surface,#fff);color:var(--text-primary,#18181b);overflow-wrap:anywhere;font-size:13px;line-height:1.5}
 .team-gate-card.is-pass{--team-gate-accent:#15803d;background:color-mix(in srgb,var(--bg-surface,#fff) 93%,#22c55e)}
 .team-gate-card.is-accepted{--team-gate-accent:#15803d;background:color-mix(in srgb,var(--bg-surface,#fff) 93%,#22c55e)}
 .team-gate-card.is-pass.has-notes{--team-gate-accent:#0f766e;background:color-mix(in srgb,var(--bg-surface,#fff) 93%,#14b8a6)}
@@ -2270,7 +2270,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-gate-summary{min-width:0;color:var(--text-primary,#18181b);line-height:1.5;overflow-wrap:anywhere}
 .team-gate-card ul{margin:0;padding-inline-start:19px}
 .team-gate-card.is-fuse li::marker{content:"✕  ";color:var(--team-gate-accent)}
-.team-gate-issues,.team-gate-card ul.team-gate-issues{list-style:none;margin:2px 0 0;padding:0;display:grid;gap:6px;min-width:0}
+.team-gate-issues,.team-gate-card ul.team-gate-issues{list-style:none;margin:2px 0 0;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0;max-width:100%}
 .team-gate-card.is-fuse .team-gate-issue::marker{content:none}
 .team-gate-issue{display:flex;align-items:flex-start;flex-wrap:wrap;gap:4px 7px;min-width:0;padding:6px 8px;border-radius:8px;border:1px solid color-mix(in srgb,var(--team-gate-accent,#71717a) 18%,var(--border-default,#e4e4e7));background:color-mix(in srgb,var(--bg-surface,#fff) 74%,transparent)}
 .team-gate-issue-tag{display:inline-flex;align-items:center;flex:none;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:650;line-height:1.45;white-space:nowrap;border:1px solid transparent}
@@ -2951,7 +2951,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .task-integrator-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .worktree-integrator-overview {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--border-default);
   border-inline-start: 3px solid var(--accent-ink);
   border-radius: 8px;
@@ -2982,10 +2986,12 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
-.worktree-deploy-event { display: grid; gap: 4px; align-self: stretch; }
+.worktree-deploy-event { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-self: stretch; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-event-meta { font-variant-numeric: tabular-nums; }
 .worktree-deploy-event > .worktree-post-deploy-commit { margin-top: 3px; }
-.worktree-deploy-process-body { display: grid; gap: 6px; }
+.worktree-deploy-process { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.worktree-deploy-process-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.worktree-deploy-process-body > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-process > summary.process-summary {
   display: list-item;
   width: fit-content;
@@ -33316,9 +33322,13 @@ function worktreeBlockedIntegration(state,autoMerge,targetBranch,blocker,blocked
   viewBusySession,lockAction,manualMerge){
   const gateReason=Object.hasOwn(WORKTREE_GATE_BLOCKERS,blocker)?WORKTREE_GATE_BLOCKERS[blocker]:'';
   const reason=gateReason||autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
-  const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked');
-  const explanation=worktreeNode('div','自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer));
-  explanation.setAttribute('role','alert');
+  const pausedCheckpoint=blocker==='turn_paused'&&(state.task.team?.status==='paused_checkpoint'||!!state.task.team?.checkpoint);
+  const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked'+(pausedCheckpoint?' worktree-lifecycle-neutral':''));
+  const text=pausedCheckpoint
+    ?'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
+    :'自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer);
+  const explanation=worktreeNode('div',text);
+  explanation.setAttribute('role',pausedCheckpoint?'status':'alert');
   if(blockedDuration)explanation.append(worktreeNode('div',blockedDuration,'worktree-blocked-duration'));
   const conflicts=worktreeList(autoMerge.conflict_files);
   if(conflicts.length)explanation.append(worktreeConflictList(conflicts));
@@ -33486,13 +33496,18 @@ function drawWorktreeIntegrator(state,bar){
   if(info.status!=='deploying'){
     const retry=info.status==='blocked'&&batch?.batch_id;
     const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
-    const button=worktreeButton(retry?'重试'+worktreeBatchName(batch.batch_seq)+'部署':'立即部署主干',
-      ()=>runWorktreeAction(state,async()=>{
-        const data=await requestWorktreeAction(state,'integrator-deploy',retry?{batch_id:batch.batch_id}:{});
-        await refreshAfterWorktreeAction(state,data,data.message||'已提交主干部署请求。')
-      }));
-    button.disabled=state.busy||!!info.pending;
-    actions.append(button);
+    const submitDeploy=(payload)=>runWorktreeAction(state,async()=>{
+      const data=await requestWorktreeAction(state,'integrator-deploy',payload);
+      await refreshAfterWorktreeAction(state,data,data.message||'已提交主干部署请求。')
+    });
+    if(retry){
+      const retryBtn=worktreeButton('重试'+worktreeBatchName(batch.batch_seq)+'部署',()=>submitDeploy({batch_id:batch.batch_id}));
+      retryBtn.disabled=state.busy||!!info.pending;
+      actions.append(retryBtn)
+    }
+    const deployBtn=worktreeButton('立即部署主干',()=>submitDeploy(retry?{retry:false}:{}));
+    deployBtn.disabled=state.busy||!!info.pending;
+    actions.append(deployBtn);
     head.append(actions)
   }
   const stats=worktreeNode('dl','','worktree-integrator-stats');

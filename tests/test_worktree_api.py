@@ -312,8 +312,6 @@ class WorktreeAPITests(GitWorktreeFixture):
             ('completed', {'needs_approval': True}, None),
             ('completed', {'needs_input': True}, None),
             ('completed', {}, {'status': 'paused_checkpoint'}),
-            ('completed', {}, {'status': 'completed', 'final_gate_state': {'status': 'running'}}),
-            ('completed', {}, {'status': 'idle', 'last_turn_outcome': 'fuse_warning'}),
             ('completed', {}, None),
         ]
         for i, (status, flags, team_state) in enumerate(cases):
@@ -743,7 +741,8 @@ class WorktreeAPITests(GitWorktreeFixture):
         deploy_sid = self.integrator_batch()['run_session_id']
         self.assertEqual(start.call_args.args[1], deploy_sid)
         self.assertEqual(self.board.sessions[deploy_sid]['cwd'], str(self.repo))
-        expected['roles'] = [{**role, 'archive_mode': 'skip_context'} for role in expected['roles']]
+        expected['final_gate'] = {**expected['final_gate'], 'enabled': False}
+        expected['roles'] = [{**role, 'archive_mode': 'skip_context', 'review_gate': False} for role in expected['roles']]
         self.assertEqual(teams.get_team_session(deploy_sid)['config'], expected)
 
     def test_conflict_dispatch_in_current_single_and_team_session(self):
@@ -817,9 +816,26 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual((self.repo / 'example.txt').read_text(), f'main {failed}\n')
 
     def test_gate_error_reject_pause_and_failure_persist_blocked_job(self):
+        # Final-gate error/reject must NOT block auto-merge; only pause and turn failure block.
+        for verdict in ('ERROR', 'REJECT'):
+            with self.subTest(verdict=verdict):
+                sid = self.session(status='completed')
+                row, checkout = self.create(sid)
+                fname = f'gate-{verdict.lower()}.txt'
+                (checkout / fname).write_text('work under review\n')
+                self.board.sessions[sid]['cwd'] = str(checkout)
+                teams.enable_team_session(sid, {'id': 'test-gate', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+                teams.update_team_state(
+                    sid, status='idle', last_turn_outcome='completed',
+                    final_gate_state={'gate_verdict': verdict, 'summary': '终验状态'},
+                )
+                worktree_handlers.arm_worktree_auto_merge(self.board, sid)
+                self.dispatch_auto_merges()
+                saved = self.store.get_worktree(row['session_id'])
+                self.assertEqual(saved['meta']['auto_merge']['state'], 'merged')
+                self.assertTrue((self.repo / fname).exists())
+
         cases = [
-            ('idle', 'completed', 'ERROR', 'gate_timeout'),
-            ('idle', 'completed', 'REJECT', 'gate_rejected'),
             ('paused_checkpoint', 'paused_checkpoint', None, 'turn_paused'),
             ('failed', 'failed', None, 'turn_failed'),
         ]
@@ -856,15 +872,14 @@ class WorktreeAPITests(GitWorktreeFixture):
         (checkout / 'feature.txt').write_text('confirmed change\n')
         self.commit(checkout, 'feature')
         teams.enable_team_session(sid, {'id': 'test-force', 'roles': [{'id': 'lead', 'host': 'codex'}]})
-        teams.update_team_state(sid, status='idle', last_turn_outcome='completed',
-                                final_gate_state={'gate_verdict': 'ERROR'})
+        teams.update_team_state(sid, status='paused_checkpoint', last_turn_outcome='paused_checkpoint')
         worktree_handlers.arm_worktree_auto_merge(self.board, sid)
         self.dispatch_auto_merges()
         dirty_file = self.repo / 'local.txt'
         dirty_file.write_text('preserve main work\n')
         url = self.worktree_url(sid, 'merge')
         code, result = self.call(url, {'stash_main': True, 'cleanup_after': False})
-        self.assertEqual((code, result['blockers']), (409, ['gate_timeout']))
+        self.assertEqual((code, result['blockers']), (409, ['turn_paused']))
         self.board.followups[sid] = {'status': 'running'}
         self.assertEqual(self.call(url, {'force': True, 'stash_main': True})[0], 409)
         self.board.followups[sid] = {'status': 'completed'}
@@ -1208,9 +1223,9 @@ class WorktreeAPITests(GitWorktreeFixture):
                 teams.update_team_state(sid, status=status)
                 self.dispatch_auto_merges()
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                expected = 'merged' if status == 'completed' else 'blocked' if status != 'idle' else None
+                expected = 'merged' if status in {'completed', 'fuse_warning'} else 'blocked' if status != 'idle' else None
                 self.assertEqual(auto and auto['state'], expected)
-                self.assertEqual((self.repo / f'team-{idx}.txt').exists(), status == 'completed')
+                self.assertEqual((self.repo / f'team-{idx}.txt').exists(), status in {'completed', 'fuse_warning'})
 
     def test_team_orchestrator_triggers_on_clean_finish_and_preserves_fuse_warning(self):
         for warned in (False, True):
@@ -1251,10 +1266,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(state['status'], 'idle')
                 self.assertEqual(state['last_turn_outcome'], 'fuse_warning' if warned else 'completed')
                 auto = self.store.get_worktree(row['session_id'])['meta'].get('auto_merge')
-                self.assertEqual(auto and auto['state'], 'blocked' if warned else 'merged')
-                if warned:
-                    self.assertEqual(auto['blocker'], 'gate_rejected')
-                self.assertEqual((self.repo / entry).exists(), not warned)
+                self.assertEqual(auto and auto['state'], 'merged')
+                self.assertTrue((self.repo / entry).exists())
 
     def test_auto_merge_historical_completion_does_not_rearm_after_restart(self):
         self.mock_codex()
