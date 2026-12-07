@@ -1,5 +1,7 @@
 """Durable, repository-scoped integration history and deployment batches."""
 
+import copy
+import json
 import logging
 import os
 import threading
@@ -277,6 +279,31 @@ def _collect_sources(board, store, root, records, retry_id):
     return sources
 
 
+def _deploy_team_config(config):
+    """Force every role in an unattended deployment team to skip archive onboarding."""
+    if not isinstance(config, dict):
+        return config
+    cloned = copy.deepcopy(config)
+    roles = cloned.get('roles')
+    if isinstance(roles, list):
+        for role in roles:
+            if isinstance(role, dict):
+                role['archive_mode'] = 'skip_context'
+    return cloned
+
+
+def _deploy_archive_policy_tag(root_session_id, *, host):
+    payload = {
+        'v': 1,
+        'root_session_id': str(root_session_id or ''),
+        'archive_mode': 'skip_context',
+        'user_input': False,
+        'host': str(host or ''),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    return f'<tower-archive-policy>{encoded}</tower-archive-policy>'
+
+
 def _batch_request(row, batch, manual):
     from tatai.core import teams
     from tatai.web.limits import MAX_PROMPT_CHARS
@@ -323,9 +350,11 @@ def _batch_request(row, batch, manual):
         '全量部署验收通过后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
         '部署会话内无需拆分提交，暂不自动 git push。'
     )
+    if not team:
+        prompt += '\n\n' + _deploy_archive_policy_tag(row['session_id'], host=host)
     request = {'host': host, 'folderPath': root, 'prompt': prompt, 'worktree_mode': 'direct'}
     if team:
-        request['team'] = team['config']
+        request['team'] = _deploy_team_config(team['config'])
     return request
 
 

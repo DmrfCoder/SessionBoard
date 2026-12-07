@@ -180,6 +180,7 @@ ROUTES = (
     Route('GET', S + '/worktree/status'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM)]),
+    Route('GET', S + '/archive-binding', note='会话绑定的外部问题档案信息'),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
     Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _preview_base_path)],

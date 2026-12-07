@@ -56,6 +56,7 @@ from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.handlers.worktree import (
     WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, check_worktree_deploy_guard,
+    deploy_parent_for_session,
     finish_antigravity_launch, main_readonly_prompt, main_readonly_root, observe_main_deploy_hook, worktree_deploy_prompt,
     recover_antigravity_launch,
 )
@@ -1137,7 +1138,9 @@ class AntigravityHandlers:
                                 'workspace': launch_info.get('cwd') or event.get('cwd') or '',
                             }
                 hook_bridge.mark_board_stop(self.server, event, antigravity_stops(self.server))
-            if delegation is not None:
+            if delegation is not None and not deploy_parent_for_session(
+                self.server, delegation['root_session_id'],
+            ):
                 try:
                     response = archive_bridge.notify_worker_delegation(
                         root_sid, host='antigravity', harness='app', timeout=0.5, **delegation,
