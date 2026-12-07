@@ -76,14 +76,9 @@ function updateMobileChromeButton(button,label,tone=''){
   if(button.dataset.tone!==tone)button.dataset.tone=tone
 }
 
-function refreshMobileChromeSummary(){
+function refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlocked){
   const shell=$('shell'),aux=$('mobile-aux-toggle');
   if(!shell||!aux)return;
-  const sessionKey=JSON.stringify([
-    typeof currentComputerEpoch==='function'?currentComputerEpoch():'',
-    typeof selected==='undefined'?null:selected,
-    typeof draft==='undefined'?null:draft?.id
-  ]);
   if(sessionKey!==mobileChromeSessionKey){
     mobileChromeSessionKey=sessionKey;
     setMobileHeaderCollapsed(false);
@@ -94,13 +89,10 @@ function refreshMobileChromeSummary(){
 
   const flow=mobileChromeVisible('team-flow-bar');
   const acceptance=mobileChromeVisible('team-acceptance-bar');
-  const worktree=mobileChromeVisible('worktree-detail');
-  const collapsibleWorktree=worktree&&worktree.dataset?.integrator!=='true'&&worktree.dataset?.waiting!=='true'?worktree:null;
   const passed=acceptance?.querySelector('.team-acceptance-count.is-pass')?.textContent.match(/\d+\/\d+/)?.[0];
   const fuse=mobileChromeVisible('team-gate-ruling-bar')||flow?.querySelector('.gate-fuse_warning');
   const flowTone=flow?.dataset.tone;
   const flowLabel=fuse?'熔断':({running:'编排中',paused:'编排暂停',failed:'编排异常'})[flowTone]||'编排';
-  const worktreeBlocked=!!collapsibleWorktree?.querySelector('.worktree-auto-merge-blocked,.worktree-danger');
   const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ')
     ||(collapsibleWorktree?(worktreeBlocked?'隔离受阻':'隔离'):'');
   const tone=fuse?'failed':flowTone||(worktreeBlocked?'paused':'');
@@ -122,23 +114,52 @@ function refreshMobileChromeSummary(){
   }
 }
 
-function setupMobileCollapsibleChrome(){
+function setupCollapsibleChrome(){
   if(typeof document==='undefined'||typeof document.createElement!=='function'||typeof matchMedia!=='function')return;
   const shell=$('shell'),head=$('detail-head'),area=$('composer-area'),form=$('form');
   const detail=head?.parentElement;
   if(!shell||!detail||!area||!form||$('mobile-aux-toggle'))return;
   const mobile=matchMedia('(max-width:760px)');
-  let observer;
-  function sync(){
-    if(!mobile.matches){
-      observer?.disconnect();
-      return
+  const tablet=matchMedia('(min-width:761px) and (any-pointer:coarse), (min-width:761px) and (hover:none)');
+  let observer,tabletToggle,tabletSessionKey;
+
+  function setTabletWorktreeOpen(open){
+    shell.classList.toggle('tablet-worktree-open',open);
+    tabletToggle.setAttribute('aria-expanded',String(open))
+  }
+
+  function syncTablet(sessionKey,collapsibleWorktree,worktreeBlocked){
+    if(!tabletToggle){
+      tabletToggle=button('tablet-worktree-toggle','','worktree-detail','⌄',()=>{
+        setTabletWorktreeOpen(!shell.classList.contains('tablet-worktree-open'))
+      },'pill-toggle tablet-only-ctrl');
+      (head.querySelector('.detail-actions')||head).prepend(tabletToggle);
+      shell.classList.add('tablet-chrome-ready')
     }
-    if(!$('mobile-aux-toggle'))mount();
-    refreshMobileChromeSummary();
+    tabletToggle.hidden=!collapsibleWorktree;
+    if(tabletToggle.hidden||sessionKey!==tabletSessionKey)setTabletWorktreeOpen(false);
+    tabletSessionKey=sessionKey;
+    if(collapsibleWorktree)updateMobileChromeButton(tabletToggle,worktreeBlocked?'隔离受阻':'隔离',worktreeBlocked?'paused':'')
+  }
+
+  function sync(){
+    if(!mobile.matches&&!tablet.matches)return;
+    const sessionKey=JSON.stringify([
+      typeof currentComputerEpoch==='function'?currentComputerEpoch():'',
+      typeof selected==='undefined'?null:selected,
+      typeof draft==='undefined'?null:draft?.id
+    ]);
+    const worktree=$('worktree-detail');
+    const collapsibleWorktree=worktree&&!worktree.hidden&&worktree.dataset?.integrator!=='true'&&worktree.dataset?.waiting!=='true'?worktree:null;
+    const worktreeBlocked=!!collapsibleWorktree?.querySelector('.worktree-auto-merge-blocked,.worktree-danger');
+    if(mobile.matches){
+      if(!$('mobile-aux-toggle'))mountMobile();
+      refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlocked)
+    }
+    if(tablet.matches)syncTablet(sessionKey,collapsibleWorktree,worktreeBlocked);
     if(typeof MutationObserver!=='function')return;
     observer??=new MutationObserver(records=>{
-      if(records.every(record=>record.target.closest?.('.mobile-only-ctrl')))return;
+      if(records.every(record=>record.target.closest?.('.mobile-only-ctrl,.tablet-only-ctrl')))return;
       sync()
     });
     // Selection updates detail-id even when the detail pane stays open.
@@ -147,31 +168,37 @@ function setupMobileCollapsibleChrome(){
     observer.observe(head,{attributes:true,attributeFilter:['hidden']});
     const detailId=$('detail-id');
     if(detailId)observer.observe(detailId,{childList:true});
-    observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
-    const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar'),worktree=$('worktree-detail');
-    if(flow)observer.observe(flow,{attributes:true,attributeFilter:['hidden','data-tone']});
-    if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']});
-    if(worktree)observer.observe(worktree,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','data-integrator','data-waiting']})
+    if(worktree){
+      const attributeFilter=['hidden','data-integrator','data-waiting'];
+      if(tablet.matches)attributeFilter.push('class');
+      observer.observe(worktree,{childList:true,subtree:true,attributes:true,attributeFilter})
+    }
+    if(mobile.matches){
+      observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
+      const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
+      if(flow)observer.observe(flow,{attributes:true,attributeFilter:['hidden','data-tone']});
+      if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']})
+    }
   }
-  function mount(){
-    const button=(id,label,controls,icon,click)=>{
-      const el=document.createElement('button');
-      el.type='button';
-      el.id=id;
-      el.className='mobile-only-ctrl';
-      if(label)el.setAttribute('aria-label',label);
-      el.setAttribute('aria-controls',controls);
-      const caption=document.createElement('span');
-      caption.className='mobile-chrome-label';
-      const glyph=document.createElement('span');
-      glyph.className='mobile-chrome-icon';
-      glyph.setAttribute('aria-hidden','true');
-      if(typeof icon==='string')glyph.textContent=icon;
-      else glyph.append(icon);
-      el.append(caption,glyph);
-      el.addEventListener('click',click);
-      return el
-    };
+  function button(id,label,controls,icon,click,className='mobile-only-ctrl'){
+    const el=document.createElement('button');
+    el.type='button';
+    el.id=id;
+    el.className=className;
+    if(label)el.setAttribute('aria-label',label);
+    el.setAttribute('aria-controls',controls);
+    const caption=document.createElement('span');
+    caption.className='mobile-chrome-label';
+    const glyph=document.createElement('span');
+    glyph.className='mobile-chrome-icon';
+    glyph.setAttribute('aria-hidden','true');
+    if(typeof icon==='string')glyph.textContent=icon;
+    else glyph.append(icon);
+    el.append(caption,glyph);
+    el.addEventListener('click',click);
+    return el
+  }
+  function mountMobile(){
     const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
       setMobileAuxOpen(!shell.classList.contains('mobile-aux-open'))
     });
@@ -223,12 +250,21 @@ function setupMobileCollapsibleChrome(){
     },true);
     shell.classList.add('mobile-chrome-ready')
   }
-  mobile.addEventListener?.('change',sync);
+  function syncMediaChange(){
+    observer?.disconnect();
+    if(!tablet.matches&&tabletToggle){
+      tabletToggle.hidden=true;
+      setTabletWorktreeOpen(false)
+    }
+    sync()
+  }
+  mobile.addEventListener?.('change',syncMediaChange);
+  tablet.addEventListener?.('change',syncMediaChange);
   sync()
 }
 
 // The legacy bundle declares draft and the computer epoch below this file.
-document.addEventListener('DOMContentLoaded',setupMobileCollapsibleChrome,{once:true});
+document.addEventListener('DOMContentLoaded',setupCollapsibleChrome,{once:true});
 
 $('prompt').addEventListener('focus',()=>{if(typeof closeSettings==='function')closeSettings()});
 

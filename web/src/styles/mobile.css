@@ -1,5 +1,22 @@
 /* ================= MOBILE LAYOUT & KEYBOARD-OPEN UX ================= */
 .mobile-only-ctrl,#mobile-compose-fab,#mobile-aux-toggle{display:none}
+.tablet-only-ctrl{display:none}
+
+@media (min-width:761px) and (any-pointer:coarse),(min-width:761px) and (hover:none){
+  #shell.tablet-chrome-ready .tablet-only-ctrl:not([hidden]){display:inline-flex;align-items:center;gap:4px}
+  #shell.tablet-chrome-ready #detail-head.is-editing-title #tablet-worktree-toggle{display:none}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle{min-height:40px}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle .mobile-chrome-icon{font-size:16px;line-height:1}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[data-tone="paused"]::before{
+    content:"";width:6px;height:6px;border-radius:50%;background:var(--status-ask);flex:none
+  }
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[aria-expanded="true"]{
+    background:var(--bg-muted);border-color:var(--border-strong);color:var(--text-primary)
+  }
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[aria-expanded="true"] .mobile-chrome-icon{transform:rotate(180deg)}
+  #shell.tablet-chrome-ready:not(.tablet-worktree-open) #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){display:none}
+  #shell.tablet-chrome-ready.tablet-worktree-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){max-height:min(45dvh,340px);overflow-y:auto}
+}
 
 @media(max-width:760px){
   html,body{width:100%;height:100%;min-width:0;overflow:hidden;overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
