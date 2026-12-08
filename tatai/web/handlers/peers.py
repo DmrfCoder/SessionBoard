@@ -268,7 +268,7 @@ class PeerHandlers:
                 body = self.rfile.read(length)
 
         fwd_headers = []
-        for hname in REQUEST_HEADERS:
+        for hname in (*REQUEST_HEADERS, 'if-none-match'):
             val = self.headers.get(hname)
             if val:
                 fwd_headers.append((hname, val))
@@ -295,5 +295,8 @@ class PeerHandlers:
             elif low == 'cache-control':
                 cache_ctrl = value
             elif low in _SAFE_RESPONSE_HEADERS:
-                extra[name] = value
+                extra[low] = value
+        if status == 304 and 'etag' in extra:
+            self._send_not_modified(extra.pop('etag'), cache_ctrl, extra)
+            return
         self.send_bytes(status, resp_body, content_type, cache=cache_ctrl, extra_headers=extra)

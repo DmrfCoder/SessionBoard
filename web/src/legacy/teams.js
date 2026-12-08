@@ -21,6 +21,234 @@ function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
 
+const sessionTeamDetailCache = new Map();
+const SESSION_TEAM_DETAIL_LIMIT = 32;
+const SESSION_TEAM_DETAIL_FIELDS = [
+  'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
+  'max_role_cycles', 'auto_resume_on_restart',
+];
+const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
+const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
+let sessionTeamDetailRequest = null;
+let pendingSessionTeamModal = null;
+
+function sessionTeamDetailKey(sid) {
+  return JSON.stringify([activeTeamCatalogComputerId(), sid]);
+}
+
+function teamDetailViewIsCurrent(view) {
+  return view.computer === activeTeamCatalogComputerId() && view.selected === selected &&
+    (typeof selectionGeneration === 'undefined' || selectionGeneration === view.selectionGeneration) &&
+    (typeof draft === 'undefined' || !draft) &&
+    (typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(view.epoch));
+}
+
+function sessionTeamDetailView() {
+  return {
+    computer: activeTeamCatalogComputerId(), selected,
+    selectionGeneration: typeof selectionGeneration === 'undefined' ? null : selectionGeneration,
+    epoch: typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '',
+  };
+}
+
+function abortSessionTeamDetailFetch() {
+  const request = sessionTeamDetailRequest;
+  sessionTeamDetailRequest = null;
+  request?.controller?.abort();
+}
+
+function touchSessionTeamDetail(key, detail) {
+  sessionTeamDetailCache.delete(key);
+  sessionTeamDetailCache.set(key, detail);
+  if (sessionTeamDetailCache.size > SESSION_TEAM_DETAIL_LIMIT) {
+    sessionTeamDetailCache.delete(sessionTeamDetailCache.keys().next().value);
+  }
+}
+
+function sessionTeamStateSignature(team) {
+  if (!team?.enabled) return '';
+  return JSON.stringify([
+    team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
+    team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
+    team.stage_index, team.total_stages, team.checkpoint, team.last_error, team.revision_count,
+    team.hop_count, team.budget_hop_count, team.final_gate_state?.status, team.final_gate_state?.round,
+    (team.roles || []).map(role => SESSION_TEAM_ROLE_FIELDS.map(field => role[field])),
+  ]);
+}
+
+function teamDetailListFields(value, fields) {
+  return Object.fromEntries(fields.filter(field => Object.hasOwn(value, field)).map(field => [field, value[field]]));
+}
+
+function mergeSessionTeamDetail(task, detail) {
+  const team = task.team;
+  const full = detail.team;
+  if (team?.enabled && team.slim !== undefined && full?.enabled && !full.slim) {
+    const roles = Array.isArray(team.roles) ? team.roles : [];
+    const fullRoles = new Map((full.roles || []).map(role => [role.id, role]));
+    const rosterMatches = roles.length === (team.role_count ?? roles.length) &&
+      roles.length === fullRoles.size &&
+      roles.every(role => typeof fullRoles.get(role.id)?.prompt === 'string');
+    const merged = {...team};
+    for (const field of SESSION_TEAM_DETAIL_FIELDS) {
+      if (Object.hasOwn(full, field)) merged[field] = full[field];
+    }
+    merged.roles = roles.map(role => {
+      const saved = fullRoles.get(role.id);
+      return saved ? {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)} : role;
+    });
+    const gate = team.final_gate_state;
+    const fullGate = full.final_gate_state;
+    if (gate && fullGate && gate.status === fullGate.status && gate.round === fullGate.round) {
+      merged.final_gate_state = {...fullGate, ...teamDetailListFields(gate, SESSION_TEAM_GATE_FIELDS)};
+    }
+    merged.slim = !rosterMatches || detail.stamp.content !== (task.content_stamp ?? null) ||
+      sessionTeamStateSignature(team) !== sessionTeamStateSignature(full);
+    task.team = merged;
+  } else if (!team?.enabled && task.has_team_resume_config && detail.team_resume_config && !task.team_resume_config) {
+    task.team_resume_config = detail.team_resume_config;
+  }
+}
+
+function hydrateTasksWithTeamDetails(taskList) {
+  for (const task of taskList) {
+    if (!task?.team?.slim && !(task?.has_team_resume_config && !task.team_resume_config)) continue;
+    const key = sessionTeamDetailKey(task.session_id);
+    const detail = sessionTeamDetailCache.get(key);
+    if (!detail) continue;
+    touchSessionTeamDetail(key, detail);
+    mergeSessionTeamDetail(task, detail);
+  }
+}
+
+function refreshSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || (typeof isShareGuest === 'function' && isShareGuest())) return Promise.resolve(null);
+  const key = sessionTeamDetailKey(sid);
+  const view = sessionTeamDetailView();
+  if (!teamDetailViewIsCurrent(view)) return Promise.resolve(null);
+  const pending = sessionTeamDetailRequest;
+  if (pending?.key === key && teamDetailViewIsCurrent(pending.view)) {
+    if (!force || pending.force) return pending.promise;
+    // A modal may need a request started after the list read that triggered background hydration.
+  }
+  abortSessionTeamDetailFetch();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const request = {key, view, force, controller};
+  sessionTeamDetailRequest = request;
+  const stale = () => sessionTeamDetailRequest !== request || controller?.signal.aborted ||
+    !teamDetailViewIsCurrent(view);
+
+  const load = async () => {
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+    try {
+      let baseline = task;
+      for (let attempt = 0; !stale(); attempt++) {
+        const requestedTeam = baseline.team;
+        const stamp = {content: baseline.content_stamp ?? null};
+        const cached = sessionTeamDetailCache.get(key);
+        const etag = cached?.stamp.etag;
+        const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/team', {
+          cache: 'no-store', signal: controller?.signal,
+          ...(etag && {headers: {'If-None-Match': etag}}),
+        });
+        if (stale()) return null;
+        let detail;
+        if (response.status === 304 && cached && etag) {
+          detail = {...cached, stamp: {...stamp, etag}, fetchedAt: Date.now()};
+        } else {
+          // Older boards and gateways may not expose the endpoint.
+          if (!response.ok) return null;
+          const data = await readJson(response);
+          if (stale() || !data?.ok || data.session_id !== sid) return null;
+          detail = {
+            team: data.team ?? null,
+            team_resume_config: data.team_resume_config ?? null,
+            has_team_resume_config: !!data.has_team_resume_config,
+            stamp: {...stamp, etag: response.headers?.get('etag') || null},
+            fetchedAt: Date.now(),
+          };
+        }
+        const index = tasks.findIndex(item => item.session_id === sid);
+        if (index < 0) return null;
+        const latest = tasks[index];
+        const listChangedInFlight = latest.team !== requestedTeam || (latest.content_stamp ?? null) !== stamp.content;
+        touchSessionTeamDetail(key, detail);
+        if (listChangedInFlight) {
+          mergeSessionTeamDetail(latest, detail);
+        } else if (detail.team?.enabled && !detail.team.slim) {
+          const team = {...detail.team, slim: false};
+          if (pendingTeamGateRulings.has(teamGateRulingKey(sid, view.epoch))) {
+            const [confirmed] = teamGateSnapshotTasks([latest]);
+            [tasks[index]] = applyPendingTeamGateRulings([{...confirmed, team}], view.epoch);
+          } else {
+            latest.team = team;
+          }
+        } else if (!detail.team?.enabled && detail.team_resume_config) {
+          latest.team_resume_config = detail.team_resume_config;
+          latest.has_team_resume_config = true;
+        } else {
+          mergeSessionTeamDetail(latest, detail);
+        }
+        // A forced read for the editor can retry once if a newer list arrived in flight.
+        const retry = force && attempt === 0 && listChangedInFlight && needsSessionTeamDetail(latest);
+        if (selected === sid && typeof showTask === 'function') showTask();
+        if (!retry) return detail;
+        baseline = latest;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (sessionTeamDetailRequest === request) sessionTeamDetailRequest = null;
+    }
+  };
+  request.promise = load();
+  return request.promise;
+}
+
+function needsSessionTeamDetail(task) {
+  return task?.team?.enabled ? !!task.team.slim : !!(task?.has_team_resume_config && !task.team_resume_config);
+}
+
+function ensureSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (task && !force) {
+    hydrateTasksWithTeamDetails([task]);
+    if (!needsSessionTeamDetail(task)) return Promise.resolve(sessionTeamDetailCache.get(sessionTeamDetailKey(sid)) || null);
+  }
+  return refreshSessionTeamDetail(sid, {force});
+}
+
+function cacheSessionTeamMutation(sid, data) {
+  if (!data || !Object.hasOwn(data, 'team')) return;
+  const key = sessionTeamDetailKey(sid);
+  if (sessionTeamDetailRequest?.key === key) abortSessionTeamDetailFetch();
+  const task = tasks.find(item => item.session_id === sid);
+  const detail = {
+    team: data.team,
+    team_resume_config: data.team_resume_config ?? null,
+    has_team_resume_config: data.has_team_resume_config ?? !data.team,
+    stamp: {content: task?.content_stamp ?? null, etag: null},
+    fetchedAt: Date.now(),
+  };
+  touchSessionTeamDetail(key, detail);
+  return detail;
+}
+
+function applySessionTeamConfigMutation(sid, data) {
+  const detail = cacheSessionTeamMutation(sid, data);
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || !detail) return;
+  task.team = detail.team;
+  task.has_team_resume_config = detail.has_team_resume_config;
+  if (detail.team_resume_config) task.team_resume_config = detail.team_resume_config;
+  else delete task.team_resume_config;
+  if (selected === sid && typeof showTask === 'function') showTask();
+}
+
 function resetTeamCatalogForActiveComputer() {
   const compId = activeTeamCatalogComputerId();
   if (activeTeamModal && typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(activeTeamModal.epoch)) {
@@ -594,6 +822,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
 let activeTeamModal = null;
 
 function closeSessionTeamModal() {
+  pendingSessionTeamModal = null;
   if (activeTeamModal) {
     activeTeamModal.remove();
     activeTeamModal = null;
@@ -611,10 +840,32 @@ async function openSessionTeamModal(sessionId) {
     }
     return activeTeamModal.catalogRefresh;
   }
-  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  let task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
   if (!task) return;
+  if (pendingSessionTeamModal?.sid === sessionId && teamDetailViewIsCurrent(pendingSessionTeamModal.view)) return;
   closeSessionTeamModal();
   if (teamCatalogComputerId !== activeTeamCatalogComputerId()) resetTeamCatalogForActiveComputer();
+  if (needsSessionTeamDetail(task)) {
+    const pending = {sid: sessionId, view: sessionTeamDetailView()};
+    pendingSessionTeamModal = pending;
+    try {
+      await ensureSessionTeamDetail(sessionId, {force: true});
+      if (pendingSessionTeamModal !== pending || !teamDetailViewIsCurrent(pending.view)) return;
+      task = tasks.find(item => item.session_id === sessionId);
+      if (!task) return;
+      if (needsSessionTeamDetail(task)) {
+        const message = task.team?.enabled
+          ? '无法加载完整的编队配置，请刷新会话后重试。'
+          : '无法加载上次的编队配置，请刷新会话后重试。';
+        const toast = globalThis.Tatai?.toast;
+        if (toast?.show) toast.show(message, 'error');
+        else if (typeof showListNotice === 'function') showListNotice(message);
+        return;
+      }
+    } finally {
+      if (pendingSessionTeamModal === pending) pendingSessionTeamModal = null;
+    }
+  }
 
   const isAlreadyTeam = !!task.team?.enabled;
   let workingCfg = isAlreadyTeam
@@ -756,6 +1007,7 @@ async function openSessionTeamModal(sessionId) {
           const data = await readJson(res);
           if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
           if (!sameComputer()) return;
+          applySessionTeamConfigMutation(sessionId, data);
           if (current()) closeSessionTeamModal();
           if (selected === sessionId) fullReload = true;
           if (typeof refresh === 'function') void refresh({silent: true});
@@ -798,6 +1050,7 @@ async function openSessionTeamModal(sessionId) {
         const data = await readJson(res);
         if (!res.ok) throw Error(data.error || '操作失败');
         if (!sameComputer()) return;
+        applySessionTeamConfigMutation(sessionId, data);
         if (current()) closeSessionTeamModal();
         if (selected === sessionId) {
           shownRevision = -1;
@@ -949,6 +1202,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
       pendingTeamActions.delete(key);
       return;
     }
+    cacheSessionTeamMutation(sessionId, data);
     attempt.until = Date.now() + TEAM_ACTION_SETTLE_MS;
     const at = findIndex();
     if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
@@ -2380,6 +2634,14 @@ function applyTeamGateRuling(task, ruling) {
   if (ruling.team.status === 'running') task.status = 'running';
 }
 
+function optimisticTeamGateRuling(team, action) {
+  const optimistic = {...team, final_gate_state: action === 'accept'
+    ? {...team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+  if (String(optimistic.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimistic.last_error;
+  if (action === 'rework') optimistic.status = 'running';
+  return optimistic;
+}
+
 function applyPendingTeamGateRulings(list, epoch) {
   if (pendingTeamActions.size) list = applyPendingTeamActions(list, epoch);
   if (!pendingTeamGateRulings.size) return list;
@@ -2401,7 +2663,8 @@ function applyPendingTeamGateRulings(list, epoch) {
     // Keep the latest server fields for rollback and cache writes while the POST is pending.
     if (!ruling.settled) ruling.previous = task;
     const effective = {...task};
-    applyTeamGateRuling(effective, ruling);
+    applyTeamGateRuling(effective, ruling.settled
+      ? ruling : {...ruling, team: optimisticTeamGateRuling(task.team, ruling.action)});
     return effective;
   });
 }
@@ -2566,10 +2829,7 @@ function renderTeamGateRulingBar(task) {
     const current = findTask();
     if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
         pendingTeamGateRulings.has(requestKey) || !current) return;
-    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
-      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
-    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
-    if (action === 'rework') optimisticTeam.status = 'running';
+    const optimisticTeam = optimisticTeamGateRuling(current.team, action);
     const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
       at: Date.now(), settled: false, previous: {...current}};
     pendingTeamGateRulings.set(requestKey, ruling);
@@ -2608,6 +2868,7 @@ function renderTeamGateRulingBar(task) {
       if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
       return;
     }
+    cacheSessionTeamMutation(sid, data);
     if (pendingTeamGateRulings.get(requestKey) === ruling) {
       Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
       delete ruling.previous;
@@ -3442,6 +3703,7 @@ async function submitTeamAcceptance(task, state, payload) {
     });
     const data = await readJson(response);
     if (!response.ok || !data?.ok || !data.team) throw new Error(data?.error || '更新验收清单失败');
+    if (sameComputer()) cacheSessionTeamMutation(sid, data);
     const current = currentTask();
     if (current) {
       current.team = data.team;
@@ -3483,7 +3745,7 @@ function renderTeamAcceptanceBar(task) {
   const cached = teamAcceptanceBySession.get(key);
   const source = task?.team?.acceptance_items || task?.acceptance_items;
   const syncing = source === undefined && !cached?.acknowledgedItems
-    && typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache;
+    && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
   if (!sid || (!task?.team?.enabled && !items.length)) {

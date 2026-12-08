@@ -717,6 +717,8 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   assert.equal(selectedCalls[selectedCalls.length - 1], 'sid-a1');
   assert.ok(renderCount >= 1);
 
+  assert.equal(refreshCount, 2, 'restoring a warm snapshot still refreshes the active list');
+
   // A peer loaded from disk must still hydrate after switching away before its list arrives.
   scope.boardSnapshotCache = {
     load: (key) => key === 'pc:peer-C:' ? {tasks: [{session_id: 'sid-c1', team: {enabled: true}}]} : null,
@@ -733,7 +735,8 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   scope._onSwitch({id: 'peer-C', prevId: 'local'});
   assert.equal(scope.selected, 'sid-c1');
   assert.equal(scope.tasksHydratedFromCache, true);
-  assert.equal(refreshCount, refreshAfterDiskRestore + 1);
+  assert.equal(refreshAfterDiskRestore, 3, 'restoring a disk snapshot still refreshes the active list');
+  assert.equal(refreshCount, refreshAfterDiskRestore + 2, 'each subsequent visible switch refreshes once');
 });
 
 test('web/src/computers/* preserves direct-only local security boundary (zero relay or WebSocket symbols)', () => {
@@ -846,57 +849,41 @@ test('remote mode clears local health warnings and hides the local-only health b
   assert.equal(openHealthBtn.hidden, false);
 });
 
-test('background multi-device live sync keeps peer sessions & messages warm for zero-refresh switching', async () => {
+test('background computers poll summary badges and fall back to sessions only for 403 or 404', async () => {
   const src = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
   const cacheSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/message-cache.js'), 'utf8');
 
-  let activeCompId = 'local';
-  const listeners = new Set();
   const reportedMetrics = [];
-  let peerEventHandler = null;
-  let peerVersion = 1;
+  const eventPaths = [];
+  const requestPaths = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  let summaryStatus = 200;
 
   const peerTransport = {
     canStream: () => true,
-    events(pathUrl) {
-      assert.equal(pathUrl, '/api/events');
-      const es = { readyState: 1, closed: false, close() { this.closed = true; this.readyState = 2; } };
-      peerEventHandler = es;
-      return es;
+    events(url) {
+      eventPaths.push(url);
+      return { readyState: 1, close() {} };
     },
     async request(url) {
+      requestPaths.push(url);
+      if (url === '/api/summary') {
+        return {
+          ok: summaryStatus === 200,
+          status: summaryStatus,
+          json: async () => ({
+            total_count: 4, active_running_count: 1, unread_count: 2, pending_count: 1, attention_count: 2,
+          }),
+        };
+      }
       if (url === '/api/sessions') {
-        const stamp = `stamp-v${peerVersion}`;
         return {
           ok: true,
-          json: async () => ({
-            sessions: [
-              {
-                session_id: 'sid-peer-1',
-                title: `Mac Mini 会话 v${peerVersion}`,
-                status: 'completed',
-                unread: peerVersion > 1,
-                content_stamp: stamp,
-              },
-            ],
-            antigravity: { transport_mode: 'app' },
-          }),
+          json: async () => ({ sessions: [{ session_id: 'sid-peer-1', status: 'completed', unread: true }] }),
         };
       }
-      if (url.startsWith('/api/sessions/sid-peer-1/messages')) {
-        return {
-          ok: true,
-          json: async () => ({
-            revision: peerVersion,
-            stamp: `stamp-v${peerVersion}`,
-            messages: [{ role: 'assistant', phase: 'final_answer', text: `来自 Mac Mini v${peerVersion}` }],
-          }),
-        };
-      }
-      if (url === '/api/models') {
-        return { ok: true, json: async () => ({ models: [{ id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['high'] }] }) };
-      }
-      return { ok: false };
+      return { ok: false, status: 404 };
     },
   };
 
@@ -905,119 +892,58 @@ test('background multi-device live sync keeps peer sessions & messages warm for 
     { id: 'peer-mini', kind: 'remote', name: 'mac_mini', state: 'connected' },
   ];
 
-  const shellEl = { classList: { classes: new Set(), add(c) { this.classes.add(c); }, remove(c) { this.classes.delete(c); }, contains(c) { return this.classes.has(c); } } };
-  const connEl = { textContent: '', title: '', className: '' };
-  const listEl = { scrollTop: 0, replaceChildren(el) { this._children = [el]; } };
-  const msgEl = { replaceChildren(el) { this._children = [el]; } };
-  const selectCalls = [];
-  let refreshCount = 0;
-
   const scope = {
-    Map, Set, Array, Date, Promise, Number, Boolean, String, Object,
-    setTimeout: (fn, ms) => {
-      // Run short debounce kicks immediately, ignore long safety polls.
-      if (ms && ms <= 250) fn();
-      return 1;
+    Map, Set, Array, Date, Promise, Number, Boolean, String, Object, AbortController,
+    setTimeout(fn, ms) {
+      const id = ++nextTimer;
+      timers.set(id, { fn, ms });
+      return id;
     },
-    clearTimeout: () => {},
+    clearTimeout: (id) => timers.delete(id),
     matchMedia: () => ({ matches: true }),
     document: { visibilityState: 'visible', createElement: () => ({ className: '', append() {} }), addEventListener() {} },
-    $: (id) => ({
-      shell: shellEl,
-      connection: connEl,
-      total: { textContent: '' },
-      running: { textContent: '' },
-      'task-search': { value: '' },
-      'task-search-clear': { hidden: true },
-      'sidebar-search': { hidden: true },
-      prompt: { value: '' },
-    }[id] || null),
     Tatai: {
       computers: {
-        activeId: () => activeCompId,
+        activeId: () => 'local',
         list: () => computersList,
         transportFor: (id) => (id === 'peer-mini' ? peerTransport : null),
         reportActiveMetrics() {},
         reportMetrics: (id, m) => reportedMetrics.push({ id, ...m }),
-        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-        subscribeSwitch(fn) { scope._onSwitch = fn; },
+        subscribe() {},
       },
     },
-    tasks: [{ session_id: 'sid-local-1', title: '本机会话', status: 'completed', content_stamp: 'local-1' }],
-    selected: 'sid-local-1',
-    hostFilter: 'all',
-    statusFilter: 'all',
-    showArchived: false,
-    taskSearchQuery: '',
-    antigravityStatus: null,
-    modelCatalog: [{ id: 'gpt-5' }],
-    list: listEl,
-    messages: msgEl,
-    promptDrafts: { save() {} },
-    pollTimer: null,
-    kickTimer: null,
-    eventSource: { close() {} },
-    liveEvents: true,
-    messagesAbort: null,
-    messagesBusy: null,
-    messagesAgain: false,
-    refreshBusy: null,
-    refreshAgain: false,
-    syncFailed: false,
-    staleSince: 0,
-    shownStamp: 'local-1',
-    lastSelectedSyncSig: '',
-    lastSelectedRunning: null,
-    selectionGeneration: 1,
-    messageNodes: new Map([['server-0', { node: { tag: 'div' } }]]),
-    sessionNodeCaches: new Map(),
-    SESSION_NODE_CACHE_LIMIT: 8,
-    confirmationBySession: new Map(),
-    optimisticBySession: new Map(),
-    readingIds: new Set(),
-    listSignature: '',
-    empty: (t) => ({ text: t }),
-    renderList: () => {},
-    select: (sid, markRead, opts) => { scope.selected = sid; selectCalls.push({ sid, markRead, opts }); },
-    connectEvents: () => {},
-    schedulePoll: () => {},
-    refresh: async () => { refreshCount++; },
-    loadModels: () => {},
-    loadUsageLimits: () => {},
-    loadClaudeUsage: () => {},
-    loadAntigravityUsage: () => {},
+    tasks: [],
   };
 
   vm.createContext(scope);
   vm.runInContext(cacheSrc + '\nvar messageCache = createMessageCache(null, 60);\n' + src, scope);
-  // Wait for initial async background sync microtasks to settle.
-  await new Promise((r) => setTimeout(r, 20));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
 
-  assert.ok(peerEventHandler, 'background SSE stream should attach to connected non-active peer');
-  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1')?.stamp, 'stamp-v1');
-  assert.ok(reportedMetrics.some((m) => m.id === 'peer-mini' && m.total === 1));
+  assert.deepEqual(requestPaths.splice(0), ['/api/summary']);
+  assert.deepEqual(reportedMetrics.splice(0), [
+    { id: 'peer-mini', total: 4, running: 1, unread: 2, pending: 1, attention: 2 },
+  ]);
+  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
 
-  // Push a live SSE update from peer-mini while user is STILL viewing local!
-  peerVersion = 2;
-  peerEventHandler.onmessage({ data: 'seq-1' });
-  peerEventHandler.onmessage({ data: 'seq-2' });
-  await new Promise((r) => setTimeout(r, 20));
+  for (const status of [403, 404, 503]) {
+    summaryStatus = status;
+    const poll = [...timers].find(([, timer]) => timer.ms >= 15000);
+    assert.ok(poll, 'a background metrics poll is scheduled');
+    const [id, { fn }] = poll;
+    timers.delete(id);
+    fn();
+    await settle();
 
-  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1')?.stamp, 'stamp-v2');
-  assert.ok(reportedMetrics.some((m) => m.id === 'peer-mini' && m.unread === 1));
+    const legacy = status === 403 || status === 404;
+    assert.deepEqual(requestPaths.splice(0), legacy ? ['/api/summary', '/api/sessions'] : ['/api/summary']);
+    assert.deepEqual(reportedMetrics.splice(0), legacy ? [
+      { id: 'peer-mini', total: 1, running: 0, unread: 1, pending: 0, attention: 1 },
+    ] : []);
+    assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
+  }
 
-  // Now switch from local -> peer-mini: MUST be instant with ZERO refresh, ZERO switching dim, ZERO skeleton!
-  activeCompId = 'peer-mini';
-  scope._onSwitch({ id: 'peer-mini', prevId: 'local', next: computersList[1], prev: computersList[0] });
-
-  assert.equal(shellEl.classList.contains('is-computer-switching'), false, 'warm background-synced switch must not show switching dim/bar');
-  assert.equal(connEl.className, 'connection', 'connection indicator must stay calm instead of flashing loading');
-  assert.equal(refreshCount, 0, 'fresh background-synced peer must NOT trigger an immediate blocking refresh');
-  assert.equal(scope.tasks.length, 1);
-  assert.equal(scope.tasks[0].title, 'Mac Mini 会话 v2');
-  assert.equal(selectCalls.at(-1).sid, 'sid-peer-1');
-  assert.equal(selectCalls.at(-1).opts?.skipNetworkIfFresh, true);
-  assert.equal(peerEventHandler.closed, true, 'background SSE should hand off cleanly to foreground SSE on switch');
+  assert.deepEqual(eventPaths, [], 'background peers must not open SSE');
 });
 
 test('in-flight refresh() from Computer A never overwrites Computer B tasks, metrics, or connection after switching', async () => {
@@ -1650,6 +1576,7 @@ test('cold-open boardSnapshotCache hydrates instantly and uncached initial load 
   assert.equal(loaded.tasks[0].hugeBlob, undefined, 'cache strips uncached extra fields');
   const {roles, acceptance_items: items, final_gate_state: cachedGate, ...cachedTeam} = loaded.tasks[0].team;
   assert.deepEqual(cachedTeam, {
+    slim: true, role_count: 2,
     enabled: true, name: '日常开发', mode: 'dynamic', status: 'running', active_role_id: '__final_gate__',
     active_role_name: '终验门禁', active_role_host: 'codex', phase_label: '正在终验',
     revision_count: 1, hosts: ['antigravity', 'codex'],

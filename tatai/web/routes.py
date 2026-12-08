@@ -444,7 +444,7 @@ def _notify_board_changed(server):
         bump()
 
 
-def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False):
+def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False, slim=False):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -567,12 +567,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
             if pcount > 0:
                 task['needs_approval'] = True
-            if sid in history_ids and sid not in team_ids:
-                previous = teams.get_team_session(sid)
-                if previous:
-                    task['team_resume_config'] = previous['config']
-            if sid in team_ids:
-                tpub = teams.public_session_info(sid)
+            if sid in team_ids or sid in history_ids:
+                team_info = teams.get_team_session(sid)
+                tpub = teams.serialize_team_session(team_info, slim=slim)
+                if team_info and tpub is None:
+                    task['has_team_resume_config'] = True
+                    if not slim:
+                        task['team_resume_config'] = team_info['config']
                 if tpub:
                     task['team'] = tpub
                     if tpub.get('status') != 'running' and task.get('status') == 'running':
@@ -589,12 +590,6 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     external_worker_sids = [
                         worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
                     ]
-                    coord_id = tpub.get('coordinator_role') or 'lead'
-                    coord_wsid = None
-                    for r in (tpub.get('roles') or []):
-                        if isinstance(r, dict) and r.get('id') == coord_id and r.get('bound_worker_sid') and r.get('bound_worker_sid') != sid:
-                            coord_wsid = r['bound_worker_sid']
-                            break
                     ctx_task = None
                     ctx_role = None
                     running_in_place = (tpub.get('status') == 'running' and wsid == sid)
@@ -607,11 +602,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                 ctx_task = wtask_ctx
                                 ctx_role = slot_role_id
                                 break
-                    if ctx_task is None and not running_in_place and coord_wsid:
-                        ctask = server.sessions.get(coord_wsid)
-                        if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
-                            ctx_task = ctask
-                            ctx_role = coord_id
+                    if ctx_task is None and not running_in_place:
+                        coord_wsid = teams.coordinator_worker_sid(team_info)
+                        if coord_wsid and coord_wsid != sid:
+                            ctask = server.sessions.get(coord_wsid)
+                            if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
+                                ctx_task = ctask
+                                ctx_role = teams.coordinator_role_id(team_info['config'])
                     if isinstance(ctx_task, dict):
                         for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
                             val = ctx_task.get(ck)
@@ -695,9 +692,10 @@ def get_sessions(self, path, match):
     backfill_claude_effort(self.server)
     principal = self.current_principal()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
+    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     sessions = _session_summary_rows(
         self.server, is_local=self.from_local_browser(), prune_children=True,
-        include_questions=include_questions,
+        include_questions=include_questions, slim='full' not in query.get('detail', ()),
     )
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
     ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
@@ -1585,6 +1583,10 @@ def post_title(self, path, match):
     self.handle_title(match.group(1))
 
 
+def get_session_team(self, path, match):
+    self.handle_get_session_team(match.group(1))
+
+
 def post_session_team(self, path, match):
     sid = match.group(1)
     if worktree.main_readonly_root(self.server, sid):
@@ -1920,6 +1922,7 @@ GET_ROUTES = [
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
+    (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
     (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),

@@ -107,7 +107,7 @@ async function testIncrementalCacheProtection(){
   let now=100;
   const scope={indexedDB:idb.indexedDB,Date:{now:()=>++now}};
   vm.createContext(scope);
-  vm.runInContext(legacy('message-cache.js','computer-switch.js'),scope);
+  vm.runInContext(legacy('message-cache.js'),scope);
   const store=scope.idbConversationStore();
   const cache=scope.messageCache=scope.createMessageCache(store,3);
   const save=(id,revision,source)=>cache.save(id,[{text:String(revision)}],revision,String(revision),{source});
@@ -152,14 +152,6 @@ async function testIncrementalCacheProtection(){
   assert.equal((await store.get(older)).source,'prefetch');
 
   cache.saveFor('peer','completed',[],1,'done',{source:'user'});
-  const loads=[];
-  const loadFor=cache.loadFor;
-  cache.loadFor=(...args)=>{loads.push(args);return loadFor(...args)};
-  let requests=0;
-  const transport={request:async()=>{requests++;return {ok:false}}};
-  await scope.prefetchBackgroundMessages('peer',transport,[{session_id:'completed',status:'completed',content_stamp:'done'}]);
-  assert.deepEqual(loads,[],'a fresh user entry on a peer skips loadFor');
-  assert.equal(requests,0);
   assert.equal(cache.peekFor('peer','completed').source,'user');
   assert.equal((await store.get('pc:peer:completed')).source,'user');
   await store.put('pc:peer:completed',{messages:[],revision:2,stamp:'done',savedAt:++now,source:'prefetch'},3);
@@ -193,47 +185,11 @@ async function testFinishedSessionsReleasePrefetchSlots(){
   assert.ok([...idb.meta.values()].every(entry=>entry.source==='prefetch'));
 }
 
-async function testBackgroundPrefetchUsesOneOrdinarySlot(){
-  const idb=memoryIndexedDB();
-  let now=100;
-  const scope={indexedDB:idb.indexedDB,Date:{now:()=>++now}};
-  vm.createContext(scope);
-  vm.runInContext(legacy('message-cache.js','computer-switch.js'),scope);
-  const store=scope.idbConversationStore();
-  const cache=scope.messageCache=scope.createMessageCache(store,5);
-  cache.saveFor('peer','third',[],1,'old',{source:'prefetch'});
-  cache.saveFor('peer','first',[],1,'done',{source:'active'});
-  cache.saveFor('peer','second',[],1,'done',{source:'active'});
-  cache.save('third',[],1,'local',{source:'prefetch'});
-  const requests=[];
-  const transport={request:async path=>{
-    requests.push(path);
-    return {ok:true,json:async()=>({messages:[],revision:1,stamp:'done'})}
-  }};
-  const active=['first','second','third'].map(session_id=>({session_id,status:'running',content_stamp:'done'}));
-  await scope.prefetchBackgroundMessages('peer',transport,active);
-  assert.deepEqual(requests,[],'the third active session remains outside the message fetch window');
-  assert.equal(cache.peekFor('peer','third').source,'active');
-  assert.equal((await store.get('pc:peer:third')).source,'active');
-  assert.equal(cache.peek('third').source,'prefetch','the source change only applies to the peer');
-  assert.equal(cache.freeSlots(),1);
-
-  const ordinary=['ordinary-first','ordinary-second'].map(session_id=>({session_id,status:'completed',content_stamp:'done'}));
-  for(let round=0;round<4;round++)await scope.prefetchBackgroundMessages('other-peer',transport,ordinary);
-  assert.deepEqual(requests,['/api/sessions/ordinary-first/messages'],'the same first ordinary session reserves the only slot each poll');
-  assert.ok(cache.peekFor('other-peer','ordinary-first'));
-  assert.ok(await store.get('pc:other-peer:ordinary-first'));
-  assert.equal(cache.peekFor('other-peer','ordinary-second'),null);
-  assert.equal(await store.get('pc:other-peer:ordinary-second'),null);
-  assert.equal(cache.peekFor('peer','third').source,'active','ordinary writes cannot evict the promoted session');
-  assert.equal((await store.get('pc:peer:third')).source,'active');
-}
-
 async function testColdDiskSourcesSynchronizeBeforePrefetch(){
   const idb=memoryIndexedDB();
   const scope={indexedDB:idb.indexedDB};
   vm.createContext(scope);
-  vm.runInContext(legacy('message-cache.js','computer-switch.js'),scope);
+  vm.runInContext(legacy('message-cache.js'),scope);
   const store=scope.idbConversationStore();
   const cache=scope.messageCache=scope.createMessageCache(store,3);
   await store.put('pc:peer:third',{messages:[],revision:1,stamp:'old',savedAt:1,source:'prefetch'},3);
@@ -242,62 +198,16 @@ async function testColdDiskSourcesSynchronizeBeforePrefetch(){
   }
   const thirdBody=idb.conversations.get('pc:peer:third');
   assert.equal(cache.freeSlots(),3);
-  const requests=[];
-  const transport={request:async path=>{
-    requests.push(path);
-    return {ok:true,json:async()=>({messages:[],revision:1,stamp:'done'})}
-  }};
   const active=['first','second','third','uncached'].map(session_id=>({session_id,status:'running',content_stamp:'done'}));
-  await scope.prefetchBackgroundMessages('peer',transport,active);
+  await cache.syncSources(active,'pc:peer:');
   assert.equal(cache.peekFor('peer','third'),null,'the third session stays disk-only');
   assert.equal(idb.meta.get('pc:peer:third').source,'active');
   assert.strictEqual(idb.conversations.get('pc:peer:third'),thirdBody,'sync only writes metadata');
   assert.equal(idb.meta.has('pc:peer:uncached'),false,'sync does not create an entry');
 
-  await scope.prefetchBackgroundMessages('other',transport,[{session_id:'ordinary',status:'completed',content_stamp:'done'}]);
-  assert.deepEqual(requests,['/api/sessions/ordinary/messages']);
+  await store.put('pc:other:ordinary',{messages:[],revision:1,stamp:'done',savedAt:3,source:'prefetch'},3);
   assert.equal((await store.get('pc:peer:third')).source,'active','the ordinary disk write cannot evict the promoted entry');
   assert.equal(idb.meta.has('pc:other:ordinary'),false,'the full disk evicts the incoming ordinary entry');
-}
-
-async function testDevicesShareOneOrdinarySlot(){
-  const orders=[['foreground','peer-a'],['peer-a','foreground'],['peer-a','peer-b'],['peer-a','peer-b',true]];
-  for(const [first,second,concurrent] of orders){
-    const idb=memoryIndexedDB();
-    const calls=[];
-    const incoming=path=>{
-      calls.push(path);
-      return {messages:[],revision:1,stamp:'done'}
-    };
-    const scope={indexedDB:idb.indexedDB,setTimeout,clearTimeout,prefetching:false,selected:null,
-      document:{visibilityState:'visible'},fetchBoardJson:async path=>incoming(path)};
-    vm.createContext(scope);
-    vm.runInContext(legacy('message-cache.js','sync.js','computer-switch.js'),scope);
-    const store=scope.idbConversationStore();
-    const cache=scope.messageCache=scope.createMessageCache(store,3);
-    cache.save('opened',[],1,'opened',{source:'user'});
-    cache.save('running',[],1,'running',{source:'active'});
-    const task=id=>({session_id:id,status:'completed',content_stamp:'done'});
-    scope.tasks=[task('foreground')];
-    const transport={request:async path=>{
-      const data=incoming(path);
-      return {ok:true,json:async()=>data}
-    }};
-    const poll=id=>id==='foreground'?scope.prefetchConversations():scope.prefetchBackgroundMessages(id,transport,[task(id)]);
-    const peek=id=>id==='foreground'?cache.peek(id):cache.peekFor(id,id);
-    const diskKey=id=>id==='foreground'?id:'pc:'+id+':'+id;
-    if(concurrent)await Promise.all([poll(first),poll(second)]);
-    for(let round=0;round<4;round++){
-      await poll(first);
-      await poll(second);
-      assert.ok(peek(first),'the first ordinary cache remains resident after both polls');
-      assert.equal(peek(second),null);
-    }
-    assert.equal(cache.freeSlots(),0);
-    assert.deepEqual(calls,['/api/sessions/'+first+'/messages']);
-    assert.ok(await store.get(diskKey(first)));
-    assert.equal(await store.get(diskKey(second)),null);
-  }
 }
 
 async function testBoundedPrefetch(){
@@ -392,9 +302,7 @@ async function testBoundedPrefetch(){
   await testProtectedCache();
   await testIncrementalCacheProtection();
   await testFinishedSessionsReleasePrefetchSlots();
-  await testBackgroundPrefetchUsesOneOrdinarySlot();
   await testColdDiskSourcesSynchronizeBeforePrefetch();
-  await testDevicesShareOneOrdinarySlot();
   await testBoundedPrefetch();
   console.log('board cache ui ok');
 })().catch(e=>{console.error(e);process.exit(1)});
