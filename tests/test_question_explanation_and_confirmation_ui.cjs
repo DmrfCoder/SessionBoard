@@ -188,7 +188,7 @@ test('submitted card replies stay in the stream and out of the approval timestam
   const head = card.querySelector('.user-confirmation-head');
   assert.equal(head.firstChild.textContent, '已提交卡片回复');
   assert.equal(head.querySelector('.user-confirmation-source').textContent, '飞书');
-  assert.equal(head.querySelector('.user-confirmation-time').textContent, '12:05');
+  assert.match(head.querySelector('.user-confirmation-time').textContent, /^(今天|昨天|12-05) 12:05$/);
   assert.equal(head.querySelector('.copy-button').hidden, false);
   const rows = card.querySelector('.user-confirmation-list').children;
   assert.equal(rows.length, 2);

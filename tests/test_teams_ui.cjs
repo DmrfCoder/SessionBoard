@@ -2612,8 +2612,8 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const originalDateTime = sandbox.dateTime;
     sandbox.dateTime = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit'});
     const unixMs = 1796435940000;
-    const expected = sandbox.dateTime.format(new Date(unixMs));
-    assert.notEqual(expected, '03:00');
+    const expected = sandbox.formatMessageTime(unixMs);
+    assert.match(expected, /^(今天|昨天|12-05) 09:59$/);
     for (const timestamp of [1796435940, '1796435940.25', unixMs, String(unixMs), new Date(unixMs).toISOString()]) {
       const ms = timestamp === '1796435940.25' ? unixMs + 250 : unixMs;
       assert.equal(sandbox.parseMessageTimeMs(timestamp), ms);

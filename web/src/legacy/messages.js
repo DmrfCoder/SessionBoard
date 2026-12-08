@@ -187,9 +187,41 @@ function processSnippet(text){
   return clean.length>52?clean.slice(0,51)+'…':clean
 }
 
-function formatMessageTime(ts){
-  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):Date.parse(ts);
-  return ms?dateTime.format(new Date(ms)):''
+const messageDateFormatters=new Map();
+
+function messageDateParts(date,formatter){
+  if(!formatter)return [date.getFullYear(),date.getMonth()+1,date.getDate()];
+  const parts=formatter.formatToParts(date);
+  return ['year','month','day'].map(type=>Number(parts.find(part=>part.type===type).value));
+}
+
+function formatMessageTime(ts,now=Date.now()){
+  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):
+    (typeof ts==='number'?ts:Date.parse(ts));
+  const date=new Date(ms);
+  if(!ms||!Number.isFinite(date.getTime()))return '';
+  const time=dateTime.format(date);
+  if(!time)return '';
+
+  const timeZone=dateTime.resolvedOptions?.().timeZone;
+  let formatter=messageDateFormatters.get(timeZone);
+  if(timeZone&&!formatter){
+    formatter=new Intl.DateTimeFormat('en-US',{
+      timeZone,calendar:'gregory',year:'numeric',month:'2-digit',day:'2-digit'
+    });
+    messageDateFormatters.set(timeZone,formatter);
+  }
+  const [year,month,day]=messageDateParts(date,formatter);
+  const [currentYear,currentMonth,currentDay]=messageDateParts(new Date(now),formatter);
+  if(year===currentYear&&month===currentMonth&&day===currentDay)return '今天 '+time;
+
+  // Use UTC only for calendar arithmetic so a DST transition cannot shift the date.
+  const yesterday=new Date(0);
+  yesterday.setUTCFullYear(currentYear,currentMonth-1,currentDay-1);
+  if(year===yesterday.getUTCFullYear()&&month===yesterday.getUTCMonth()+1&&day===yesterday.getUTCDate()){
+    return '昨天 '+time;
+  }
+  return String(month).padStart(2,'0')+'-'+String(day).padStart(2,'0')+' '+time;
 }
 
 function formatSubagentTime(ts){
@@ -814,6 +846,7 @@ function messageNode(item,msgKey=''){
     const time=formatMessageTime(item.timestamp);
     if(time){
       const when=document.createElement('span');
+      when.className='message-time';
       when.textContent=time;
       head.append(when)
     }

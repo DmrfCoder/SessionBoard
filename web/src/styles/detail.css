@@ -111,7 +111,7 @@
 .message.is-question-prompt .tool-steps-fold{margin:8px 0 0}
 .message.user-confirmation-card{align-self:flex-end;width:fit-content;max-width:min(88%,620px);padding:9px 12px 10px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--bg-canvas);color:var(--text-primary)}
 .user-confirmation-head{margin-bottom:6px;gap:4px 8px}
-.user-confirmation-time{font-variant-numeric:tabular-nums}
+.message-time,.user-confirmation-time{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
 .user-confirmation-head .copy-button{margin-inline-start:auto;opacity:1}
 .user-confirmation-head .copy-button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
 .user-confirmation-body{min-width:0;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
@@ -157,7 +157,7 @@
 .process-details[open] .process-pill-chev{transform:rotate(90deg)}
 .process-details[open]>summary.process-summary{margin-bottom:8px;border-color:var(--border-default)}
 .process-list{min-width:0;font-size:12.5px;line-height:1.55;margin-left:10px;padding:4px 0 4px 12px;border-left:2px solid var(--border-subtle)}
-.process-entry,.process-entry+.process-entry{position:relative;display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;margin:0;padding:4px 6px;border:0;border-radius:6px}
+.process-entry{position:relative;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;margin:0;padding:4px 6px;border:0;border-radius:6px}
 .process-entry:hover,.process-entry:focus-within{background:var(--bg-canvas);outline:0}
 .process-time{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--text-tertiary);padding-top:1px;white-space:nowrap}
 .process-content{min-width:0;overflow-wrap:anywhere;color:var(--text-secondary)}
@@ -170,7 +170,7 @@
 .subagent-live-list{margin:6px 0 2px 10px;padding:7px 10px;border-radius:10px;background:var(--blue-50);border:1px solid #DBEAFE;display:flex;flex-direction:column;gap:5px;font-size:12.5px;line-height:1.5}
 .subagent-live-card{width:100%}
 .subagent-live-card .subagent-live-list{margin-left:0}
-.subagent-live-row{display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;align-items:baseline}
+.subagent-live-row{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;align-items:baseline}
 .subagent-live-time{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#3B82F6;white-space:nowrap;font-variant-numeric:tabular-nums}
 .subagent-live-body{min-width:0;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .subagent-live-dot{width:10px;height:10px;border-width:1.6px;flex:none}
