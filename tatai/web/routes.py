@@ -476,7 +476,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     question_views = []
     readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     with server.lock:
-        deployments = worktree.deployment_records(server)
+        records = worktree.worktree_store(server).list_worktrees()
+        deployments = worktree.deployment_records(server, records=records)
+        conflicts = worktree.conflict_records(server, records=records)
         hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
         if prune_children:
             for cid in child_ids:
@@ -539,7 +541,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['pinned_at'] = pinned_at
             task['content_stamp'] = content_stamp(
                 server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
-                deploy_records=deployments,
+                deploy_records=deployments, conflict_records=conflicts,
             )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
@@ -637,9 +639,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     worktree.annotate_sessions(server, sessions)
     for task in summaries:
         sid = task['session_id']
-        has_unread = task.pop('app_unread', False)
-        task['unread'] = (task.get('status') == 'completed' and has_unread
-                          and (task.get('last_activity_at') or task.get('updated_at') or 0) > read_markers.get(sid, 0))
+        task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread'):
+            task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))
     summaries.sort(key=lambda task: (task.get('last_activity_at') or task.get('updated_at') or 0, task['session_id']),
                    reverse=True)
@@ -1135,7 +1137,7 @@ def get_messages(self, path, match):
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
     if task is not None and not task.get('is_repo_integrator'):
-        landed = [m for m in raw_messages if not m.get('worktree_deploy_child')]
+        landed = [m for m in raw_messages if not (m.get('worktree_deploy_child') or m.get('worktree_conflict_child'))]
         if include_question_cards:
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)

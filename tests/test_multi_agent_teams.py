@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 from threading import Barrier, Event, Lock
+from threading import enumerate as enumerate_threads
 import time
 from types import SimpleNamespace
 import unittest
@@ -403,6 +404,7 @@ class WorkerReplyExtractionTests(unittest.TestCase):
 
 class MultiAgentTeamsTests(unittest.TestCase):
     def setUp(self):
+        self.initial_threads = set(enumerate_threads())
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.data = self.root / 'data'
@@ -435,6 +437,10 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def tearDown(self):
         self.board.server_close()
+        # Keep the test data patches active until this test's orchestration exits.
+        for thread in enumerate_threads():
+            if thread not in self.initial_threads and thread.name.startswith('team-orch-'):
+                thread.join(timeout=3.0)
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
@@ -1911,9 +1917,14 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_coordinator_reply_stays_visible_during_read_only_commit_and_waits_for_required_gate(self):
         answer = '核对完成，请按已验证的结果结单。'
-        for read_only in (True, False):
-            with self.subTest(read_only=read_only):
-                sid = f'gate-reply-transition-{read_only}'
+        cases = (
+            (True, '请按回执结单，并用 Mermaid 绘图', [['role_live'], ['role_live']]),
+            (True, '请按回执结单', [[], []]),
+            (False, '请按回执结单，并用 Mermaid 绘图', [[], [], []]),
+        )
+        for index, (read_only, prompt, expected_samples) in enumerate(cases):
+            with self.subTest(read_only=read_only, prompt=prompt):
+                sid = f'gate-reply-transition-{index}'
                 self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
                                             'cwd': str(self.workspace), 'status': 'completed'}
                 cfg = teams.daily_dev_preset()
@@ -1972,10 +1983,10 @@ class MultiAgentTeamsTests(unittest.TestCase):
                      patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=capture_before_commit), \
                      patch.object(self.board, 'bump_event_seq', side_effect=capture_commit_notification), \
                      patch.object(final_gate, 'evaluate', side_effect=audit) as evaluate:
-                    team_orchestrator.start_team_turn(self.board, sid, prompt='请按回执结单', turn_read_only=read_only)
+                    team_orchestrator.start_team_turn(self.board, sid, prompt=prompt, turn_read_only=read_only)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     self.assertEqual(visible_replies(), ['role_reply'])
-                self.assertEqual(samples, [['role_live'], ['role_live']] if read_only else [[], [], []])
+                self.assertEqual(samples, expected_samples)
                 self.assertEqual(commit_notifications, [[('role_reply', 'final_answer')]])
                 self.assertEqual(evaluate.call_count, 0 if read_only else 1)
                 reply = next(msg for msg in team_orchestrator.read_team_transcript(self.board, sid)['messages']
@@ -2298,7 +2309,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
             '2. 从第一性原理出通用优化方案并编码落地'
         )
         team_orchestrator.start_team_turn(self.board, sid_dyn, prompt=casual_prompt, worker_executor=fake_dyn_exec)
-        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid_dyn, data_dir=self.data) or {}).get('status') == 'idle'))
+        self.assertTrue(_wait_until(lambda: teams.public_session_info(sid_dyn, data_dir=self.data)['status'] == 'idle'))
+        self.assertEqual(teams.public_session_info(sid_dyn, data_dir=self.data)['status'], 'idle')
         self.assertEqual(dyn_calls, ['lead', 'operator', 'lead'])
 
     def test_dynamic_delegation_pause_resumes_back_to_coordinator_and_dedups_checkpoint(self):

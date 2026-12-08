@@ -484,9 +484,9 @@
   .worktree-source-link, .worktree-change-details > summary { min-height: 44px; }
   .worktree-change-details > summary { padding-block: 13px; }
 }
-.worktree-deploy-process { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
-.worktree-deploy-process-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; }
-.worktree-deploy-process-body > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.worktree-deploy-process, .worktree-conflict-process { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.worktree-deploy-process-body, .worktree-conflict-process-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.worktree-deploy-process-body > *, .worktree-conflict-process-body > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-process > summary.process-summary {
   display: list-item;
   width: fit-content;
@@ -494,10 +494,56 @@
 }
 .worktree-deploy-process > summary.process-summary::marker { content: revert; }
 .worktree-deploy-process > summary.process-summary::-webkit-details-marker { display: revert; }
-.worktree-deploy-process > summary:focus-visible { outline: 2px solid var(--status-run); outline-offset: 2px; }
+.worktree-deploy-process > summary:focus-visible, .worktree-conflict-process summary:focus-visible,
+.worktree-conflict-trigger-note .copy-button:focus-visible { outline: 2px solid var(--status-run); outline-offset: 2px; }
 .worktree-deploy-reply-badge { white-space: normal; overflow-wrap: anywhere; }
 .final-only-mode .worktree-deploy-process .message.process { display: block; }
+.final-only-mode .worktree-conflict-process .message.process { display: block; }
+.worktree-badge-conflict-running { flex: none; }
+.worktree-conflict-process {
+  --conflict-running: #2563EB;
+  --conflict-completed: #15803D;
+  --conflict-blocked: #B45309;
+  --conflict-state: var(--conflict-completed);
+}
+.worktree-conflict-process[data-state="running"] { --conflict-state: var(--conflict-running); }
+.worktree-conflict-process[data-state="blocked"] { --conflict-state: var(--conflict-blocked); }
+.worktree-conflict-process > summary.worktree-conflict-summary {
+  box-sizing: border-box;
+  display: flex;
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.worktree-conflict-dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: var(--conflict-state); }
+.worktree-conflict-title { flex: none; color: var(--conflict-state); font-weight: 640; }
+.worktree-conflict-meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.worktree-conflict-arrow { flex: 0 0 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg); margin: -3px 3px 0 2px; }
+.worktree-conflict-process[open] .worktree-conflict-arrow { transform: rotate(225deg); margin-top: 3px; }
+.worktree-conflict-trigger-note {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.worktree-conflict-trigger-heading { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.worktree-conflict-trigger-note .copy-button { border: 0; border-radius: 4px; background: var(--bg-muted); color: var(--text-secondary); cursor: pointer; }
+.worktree-conflict-trigger-note summary { cursor: pointer; }
+.worktree-conflict-trigger-note pre { margin-block: 4px 0; font: inherit; white-space: pre-wrap; }
+.worktree-conflict-trigger-files { margin: 0; padding-inline-start: 18px; }
+@media (max-width: 760px) {
+  .worktree-conflict-process > summary.worktree-conflict-summary { min-height: 38px; gap: 5px; padding-inline: 8px; }
+  .worktree-conflict-process-body { margin-inline-start: 4px; padding-inline-start: 8px; }
+  .worktree-conflict-trigger-note summary, .worktree-conflict-trigger-note .copy-button { min-height: 28px; }
+}
 @media (prefers-color-scheme: dark) {
+  .worktree-conflict-process { --conflict-running: #93C5FD; --conflict-completed: #86EFAC; --conflict-blocked: #F5CF8C; }
   .worktree-deploy-event:is(.worktree-integration-event, .worktree-batch-event) {
     --change-ink: #EDF2FB;
     --change-muted: #BEC9DA;

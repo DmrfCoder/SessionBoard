@@ -47,6 +47,10 @@ _SETTING_KEYS = {'auto_merge_on_complete', 'auto_commit_main_after_deploy', 'enf
                  'sync_remote_before_deploy'}
 _MAIN_READONLY_HOSTS = {'codex', 'claude', 'antigravity'}
 _DEPLOY_CONSTRAINT = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT
+_CONFLICT_BASELINE_FIELDS = (
+    'last_activity_at', 'updated_at', 'completed_at', 'prompt_at', 'app_unread',
+    'last_turn_tokens', 'last_turn_duration_ms', 'last_turn_usage',
+)
 
 
 class WorktreeRequestError(ValueError):
@@ -128,6 +132,97 @@ def deployment_records(board, *, records=None):
             if row['managed_by_tower'] and (
                 row['meta'].get('deploy_session_ids') or row['meta'].get('deploy_handoff')
             )}
+
+
+def conflict_records(board, *, records=None):
+    if records is None:
+        records = worktree_store(board).list_worktrees()
+    return {_record_sid(row): row for row in records if row['managed_by_tower'] and (
+        row['meta'].get('conflict_activity_guard')
+        or _has_conflict_activity(row['meta'])
+    )}
+
+
+def _has_conflict_activity(meta):
+    auto = meta.get('auto_merge') or {}
+    return bool(meta.get('integration_conflict_job') or auto.get('attempt')
+                or str(auto.get('request_id') or '').startswith('worktree_conflict_'))
+
+
+def conflict_activity_signature(record):
+    meta = (record or {}).get('meta') or {}
+    guard = meta.get('conflict_activity_guard') or {}
+    return (guard.get('active'), guard.get('alert_unread'), guard.get('settled_at'))
+
+
+def _session_conflict_guard(task, record):
+    meta = (record or {}).get('meta') or {}
+    guard = meta.get('conflict_activity_guard')
+    if not guard or task.get('session_id') != _record_sid(record):
+        return None
+    auto = meta.get('auto_merge') or {}
+    if auto.get('job_id') and auto['job_id'] != guard.get('job_id'):
+        return None
+    if not guard.get('active') and auto.get('state') != 'conflict_returning':
+        # Host watchers may publish the end of the old turn late. Only a
+        # later turn's start, rather than a completion write, expires it.
+        started = max(task.get('prompt_at') or 0, task.get('turn_started_at') or 0)
+        if started > (guard.get('settled_at') or guard['started_at']) + 2:
+            return None
+    return guard
+
+
+def apply_conflict_activity_guard(board, task, record=None):
+    """Return the session view used for business activity and unread counts."""
+    if record is None:
+        record = conflict_records(board).get(task.get('session_id'))
+    guard = _session_conflict_guard(task, record)
+    view = dict(task, worktree_conflict_running=bool(
+        guard.get('active') if guard else
+        ((record or {}).get('meta') or {}).get('integration_conflict_job')
+        and task.get('session_id') == _record_sid(record)
+    ))
+    if guard:
+        view.update(guard['baseline'])
+        view['_conflict_business_activity'] = True
+        view['_conflict_alert_unread'] = bool(guard.get('alert_unread'))
+    return view
+
+
+def business_session_unread(task, seen_at, *, status=None):
+    return bool(task.get('_conflict_alert_unread') or (
+        (task.get('_conflict_business_activity') or (status or task.get('status')) == 'completed')
+        and task.get('app_unread')
+        and (task.get('last_activity_at') or task.get('updated_at') or 0) > seen_at
+    ))
+
+
+def mark_conflict_guard_read(board, sid, *, task=None):
+    """Clear both persistent unread sources and return the business read timestamp."""
+    with board.lock:
+        record = conflict_records(board).get(sid)
+        guard = _session_conflict_guard(task or board.sessions.get(sid) or {}, record)
+        if guard is None:
+            return None
+        baseline = guard['baseline']
+        if baseline.get('app_unread') or guard.get('alert_unread'):
+            worktree_store(board).update_worktree_meta(record['session_id'], {
+                'conflict_activity_guard': {**guard, 'alert_unread': False,
+                                            'baseline': {**baseline, 'app_unread': False}},
+            })
+        return baseline.get('last_activity_at') or baseline.get('updated_at') or 0
+
+
+def observe_conflict_guard_user_prompt(board, sid, text, when):
+    """Release the guard on a native user-message event carrying the new prompt."""
+    from tatai.core.transcripts import is_worktree_conflict_trigger
+
+    if not text or is_worktree_conflict_trigger({'role': 'user', 'text': text}):
+        return
+    record = conflict_records(board).get(sid)
+    guard = record['meta'].get('conflict_activity_guard') if record else None
+    if guard and not guard.get('active') and when > (guard.get('settled_at') or guard['started_at']):
+        worktree_store(board).update_worktree_meta(record['session_id'], {'conflict_activity_guard': None})
 
 
 def _deployment_launches(board):
@@ -729,7 +824,7 @@ def mark_deploy_children_read(board, parent_sid):
             sid = entry['session_id']
             if sid != active and (board.sessions.get(sid) or {}).get('status') in {'completed', 'stopped', 'failed'}:
                 board.mark_read(sid)
-        parent = dict(board.sessions[parent_sid])
+        parent = apply_conflict_activity_guard(board, board.sessions[parent_sid], record)
         project_deploy_activity(board, parent, record, children=children)
         seen = parent.get('last_activity_at') or 0
         if seen > board.read_markers.get(parent_sid, 0):
@@ -752,12 +847,14 @@ def annotate_sessions(board, sessions):
     for task in sessions:
         if task.get('is_repo_integrator'):
             task['worktree'] = None
+            task['worktree_conflict_running'] = False
             continue
         sid = task['session_id']
         task.pop('_worktree_wait_placeholder', None)
         record = _checkout_for(task, by_id, by_path, str(store.data_dir))
         if record and record.get('managed_by_tower') and record['status'] in _LIVE_CHECKOUT:
             task['cwd'] = record['worktree_path']
+        task.update(apply_conflict_activity_guard(board, task, record or {}))
         deploy_state = None
         if record and record.get('managed_by_tower') and _record_sid(record) == sid and (
             record['meta'].get('deploy_handoff') or record['meta'].get('deploy_session_ids')
@@ -934,7 +1031,9 @@ def _deploy_intent(record, source, *, turn_at=None, **details):
 
 def arm_worktree_auto_merge(board, sid, *, record=None, prompt=None, internal=False, request_id=None):
     record = record or bound_worktree(board, sid)
-    if not record or not record['managed_by_tower'] or record['status'] not in worktree.AUTO_MERGE_STATUSES:
+    if not record and not internal:
+        record = conflict_records(board).get(sid)
+    if not record or not record['managed_by_tower']:
         return
     intent = worktree_guard.detect_worktree_deploy_intent(prompt) if not internal else {}
     with board.lock:
@@ -952,12 +1051,18 @@ def arm_worktree_auto_merge(board, sid, *, record=None, prompt=None, internal=Fa
             return current
         if request_id and request_id == meta.get('auto_merge_request_id'):
             return current
+        if current['status'] not in worktree.AUTO_MERGE_STATUSES:
+            if not internal and meta.get('conflict_activity_guard'):
+                store.update_worktree_meta(current['session_id'], {'conflict_activity_guard': None})
+            return
         latest = store.get_latest_integration_job(current['session_id'])
         if latest and latest['state'] in {'queued', 'pending', 'conflict_returning'}:
             _transition_integration_job(store, current, latest, 'skipped', blocker='user_skipped',
                                         message='新回合已开始，原工单已跳过', meta={'reason': 'session_not_ready'}, armed=False)
         updates = {'auto_merge_armed': True, 'auto_merge_armed_at': now, 'auto_merge_internal': internal,
                    'auto_merge_request_id': request_id, 'integration_conflict_job': None, 'auto_merge_turn_key': None}
+        if not internal and meta.get('conflict_activity_guard'):
+            updates['conflict_activity_guard'] = None
         if not latest and not internal and auto.get('state') in {'queued', 'resolving_conflict', 'merging'}:
             updates['auto_merge'] = {'state': 'skipped', 'reason': 'session_not_ready',
                                      'target_branch': auto.get('target_branch'), 'at': now}
@@ -1115,6 +1220,18 @@ def _sync_integration_job(store, record, job, *, armed=None):
         updates['auto_merge_armed'] = armed
     if job['state'] != 'conflict_returning' and current['meta'].get('integration_conflict_job') == job['job_id']:
         updates['integration_conflict_job'] = None
+    guard = current['meta'].get('conflict_activity_guard') or {}
+    if (guard.get('job_id') == job['job_id'] and guard.get('turn_key') == job['turn_key']
+            and guard.get('request_id') == meta.get('request_id')):
+        if job['state'] in {'blocked', 'merged', 'deployed', 'skipped', 'queued', 'pending'}:
+            blocked = job['state'] == 'blocked'
+            settled_state = 'blocked' if blocked else 'completed'
+            if guard.get('active') or guard.get('settled_state') != settled_state:
+                now = job['updated_at']
+                updates['conflict_activity_guard'] = {
+                    **guard, 'active': False, 'settled_state': settled_state, 'settled_at': now,
+                    'alert_unread': blocked, 'alert_at': now if blocked else None,
+                }
     store.update_worktree_meta(record['session_id'], updates)
     return job
 
@@ -1126,6 +1243,12 @@ def _transition_integration_job(store, record, job, state, *, blocker=None, mess
     if state == 'queued':
         same_queue = job['state'] == state and job['blocker'] == blocker
         meta['queue_state_at'] = (meta.get('queue_state_at') or job['updated_at']) if same_queue else now
+    request_id = meta.get('request_id')
+    if request_id in (attempts := meta.get('conflict_requests') or {}):
+        if state in {'blocked', 'merged', 'deployed', 'skipped', 'queued', 'pending'}:
+            meta['conflict_requests'] = {
+                **attempts, request_id: {**attempts[request_id], 'state': 'blocked' if state == 'blocked' else 'completed'},
+            }
     saved = store.update_integration_job(
         job['job_id'], expected_state=job['state'], state=state, blocker=blocker, message=message,
         blocked_at=blocked_at or (now if state == 'blocked' else None),
@@ -1179,24 +1302,45 @@ def _prepare_conflict_resolution(board, sid, record, store, job, *, manual=False
     branch = job['target_branch']
     now = time.time()
     request_id = 'worktree_conflict_' + uuid.uuid4().hex
+    files = job['meta'].get('conflict_files') or []
+    request = {'attempt': attempt, 'target_branch': branch, 'conflict_files': files,
+               'manual': manual, 'started_at': now, 'state': 'running'}
+    attempts = dict(job['meta'].get('conflict_requests') or {})
+    previous_request = job['meta'].get('request_id')
+    if attempt > 1 and previous_request and previous_request not in attempts:
+        attempts[previous_request] = {
+            **request, 'attempt': attempt - 1, 'manual': False,
+            'started_at': job['created_at'], 'state': 'blocked',
+        }
+    attempts[request_id] = request
     job = _transition_integration_job(
         store, record, job, 'conflict_returning', blocker='merge_conflict', conflict_attempts=attempt,
         message=f'检测到与 {branch} 存在冲突，已退回原隔离会话解冲突并复测',
-        meta={'request_id': request_id, 'repair_dispatched': False}, armed=True,
+        meta={'request_id': request_id, 'repair_dispatched': False, 'conflict_requests': attempts}, armed=True,
     )
     if not job:
         return None
+    guard = (store.get_worktree(record['session_id'])['meta'].get('conflict_activity_guard') or {})
+    if guard.get('turn_key') == job['turn_key']:
+        baseline = guard['baseline']
+    else:
+        task = board.sessions.get(sid) or {}
+        baseline = {field: task.get(field) for field in _CONFLICT_BASELINE_FIELDS}
     store.update_worktree_meta(record['session_id'], {
         'integration_conflict_job': job['job_id'], 'auto_merge_armed_at': now,
         'auto_merge_request_id': request_id, 'auto_merge_internal': True, 'auto_merge_turn_key': job['turn_key'],
+        'conflict_activity_guard': {
+            'active': True, 'request_id': request_id, 'job_id': job['job_id'], 'turn_key': job['turn_key'],
+            'manual': manual, 'started_at': now, 'baseline': baseline, 'alert_unread': False, 'alert_at': None,
+        },
     })
     if not teams.is_team_session(sid):
         board.followups[sid] = {'status': 'starting', 'client_request_id': request_id, 'updated_at': now}
-    files = '\n'.join(f'- {path!r}' for path in job['meta'].get('conflict_files', ())) or '请通过 Git 检查冲突文件。'
+    file_list = '\n'.join(f'- {path!r}' for path in files) or '请通过 Git 检查冲突文件。'
     prompt = (
         f'【Tower 内部任务】解冲突并复测（第 {attempt} 次）\n'
         f'目标主干分支：{branch}\n隔离目录：{record["worktree_path"]}\n'
-        f'冲突文件：\n{files}\n'
+        f'冲突文件：\n{file_list}\n'
         f'仅在隔离目录合并最新的本地主干分支 {branch}，解决所有冲突、运行相关测试并提交。'
         '测试通过后才提交，测试失败时请修复并重跑。保留冲突双方需要的改动。严禁修改主仓或部署。'
     )
@@ -1208,23 +1352,28 @@ def _dispatch_conflict_resolution(board, sid, record, store, prepared):
     from tatai.core.team_orchestrator import start_team_turn
 
     job, prompt, request_id = prepared
+    request = job['meta']['conflict_requests'][request_id]
     try:
         team_session = teams.is_team_session(sid)
         with board.lock:
             current = store.get_integration_job(job['job_id'])
-            if not current or current['state'] != 'conflict_returning':
+            if (not current or current['state'] != 'conflict_returning'
+                    or current['meta'].get('request_id') != request_id):
                 followup = board.followups.get(sid) or {}
                 if followup.get('client_request_id') == request_id and followup.get('status') == 'starting':
                     board.followups.pop(sid, None)
                 return
             if team_session:
                 start_team_turn(board, sid, prompt=prompt, display_text='解冲突并复测', request_id=request_id,
-                                require_idle=True, user_meta={'internal_worktree_task': 'resolve_conflict'})
+                                require_idle=True, user_meta={
+                                    'internal_worktree_task': 'resolve_conflict', 'job_id': job['job_id'],
+                                    **{key: request[key] for key in ('attempt', 'target_branch', 'conflict_files', 'manual')},
+                                })
         if not team_session:
             dispatch_worktree_conflict_followup(board, sid, prompt, request_id)
         with board.lock:
             saved = store.get_integration_job(job['job_id'])
-            if saved and saved['state'] == 'conflict_returning':
+            if saved and saved['state'] == 'conflict_returning' and saved['meta'].get('request_id') == request_id:
                 store.patch_integration_job_meta(job['job_id'], {'repair_dispatched': True})
     except Exception as exc:
         _LOG.exception('Worktree conflict resolution launch failed for %s', sid)
@@ -1232,10 +1381,12 @@ def _dispatch_conflict_resolution(board, sid, record, store, prepared):
             followup = board.followups.get(sid) or {}
             if followup.get('client_request_id') == request_id and followup.get('status') == 'starting':
                 followup.update(status='failed', error=str(exc)[:180])
-            _transition_integration_job(
-                store, record, job, 'blocked', blocker='merge_conflict', armed=False,
-                message=f'解冲突复测任务派发失败：{str(exc)[:180]}',
-            )
+            saved = store.get_integration_job(job['job_id'])
+            if saved and saved['state'] == 'conflict_returning' and saved['meta'].get('request_id') == request_id:
+                _transition_integration_job(
+                    store, record, saved, 'blocked', blocker='merge_conflict', armed=False,
+                    message=f'解冲突复测任务派发失败：{str(exc)[:180]}',
+                )
     finally:
         board.bump_event_seq()
 
@@ -1814,18 +1965,22 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
             meta.get('auto_merge_armed_at') or auto.get('at') or 0
         )
     armed = meta.get('auto_merge_armed') is True
-    observed_start = followup.get('submitted_at') or (board.sessions.get(sid) or {}).get('turn_started_at')
+    task = board.sessions.get(sid) or {}
+    observed_start = followup.get('submitted_at') or task.get('turn_started_at')
     same_skipped_turn = auto.get('state') == 'skipped' and auto.get('blocker') == 'user_skipped' and (
         not observed_start or observed_start <= (auto.get('at') or 0)
     )
-    if enabled and not armed and (new_sidecar_job or state == 'running' and not same_skipped_turn):
-        internal = (
+    guard = _session_conflict_guard(task, row)
+    expired_guard = meta.get('conflict_activity_guard') and not guard
+    if enabled and not guard and (not armed or expired_guard) and (
+            new_sidecar_job or state == 'running' and not same_skipped_turn):
+        observed_followup = new_sidecar_job or followup.get('status') in _FOLLOWUP_RUNNING
+        internal = observed_followup and (
             str(followup.get('client_request_id') or '').startswith('worktree_conflict_')
             or followup.get('guest_tool_policy') in {'readonly', 'owner_approval'}
             or followup.get('confirmation_stage') == 'restating'
             or bool(followup.get('workflow_read_only'))
         )
-        observed_followup = new_sidecar_job or followup.get('status') in _FOLLOWUP_RUNNING
         if observed := arm_worktree_auto_merge(
             board, sid, record=row, internal=internal,
             prompt=followup.get('original_prompt') if observed_followup else None,
@@ -1836,6 +1991,12 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
     repair_id = meta.get('integration_conflict_job')
     job = (store.get_integration_job(repair_id) if repair_id
            else store.get_integration_job_by_turn(record_id, _integration_turn_key(row)))
+    if (guard and guard.get('active') and job and guard.get('job_id') == job['job_id']
+            and guard.get('request_id') == job['meta'].get('request_id')
+            and job['state'] in {'blocked', 'merged', 'deployed', 'skipped', 'queued', 'pending'}):
+        # Recover a transition committed just before an interruption of the board process.
+        _sync_integration_job(store, row, job, armed=job['state'] in {'queued', 'pending'})
+        return True
     if not enabled:
         if job and job['state'] in {'pending', 'queued', 'conflict_returning'}:
             return bool(_transition_integration_job(store, row, job, 'skipped', meta={'reason': 'disabled'}, armed=False))
@@ -1843,6 +2004,11 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
             return bool(store.update_worktree_meta(record_id, {'auto_merge_armed': False}))
         return False
     if job and job['state'] == 'conflict_returning' and not job['meta'].get('repair_dispatched'):
+        if job['updated_at'] < (getattr(board, 'booted_at', 0) or 0):
+            return bool(_transition_integration_job(
+                store, row, job, 'blocked', blocker='merge_conflict', armed=False,
+                message='解冲突派发被服务重启中断，请重试',
+            ))
         return False
     if armed and blocker:
         _block_integration_turn(store, row, blocker, job=job)

@@ -47,7 +47,7 @@ from tatai.core.transcript_cache import (
     _session_transcript_lock, get_formatted_transcript, get_transcript_snapshot,
     put_formatted_transcript, put_transcript_snapshot,
 )
-from tatai.core.transcripts import read_raw_host_transcript
+from tatai.core.transcripts import is_worktree_conflict_request, is_worktree_conflict_trigger, read_raw_host_transcript
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.core.write_attribution import (
     ActiveWorkspaceClaims,
@@ -401,7 +401,8 @@ def checkpoint_sidecar_missing(root_sid, cp, detail):
     return True
 
 
-def _settle_team_board_session(board, sid, *, now, event, error=None, unread=None, stale_only=False):
+def _settle_team_board_session(board, sid, *, now, event, error=None, unread=None, stale_only=False,
+                               preserve_business_activity=False):
     """Release the board's activity flags after the team state has been persisted."""
     fields = {
         'status': 'completed',
@@ -410,18 +411,19 @@ def _settle_team_board_session(board, sid, *, now, event, error=None, unread=Non
         'desktop_awaiting_question': None,
         'updated_at': now,
         'completed_at': now,
-        'last_activity_at': now,
         'last_event': event,
         'last_error': error,
     }
-    if unread is not None:
+    if not preserve_business_activity:
+        fields['last_activity_at'] = now
+    if unread is not None and not preserve_business_activity:
         fields['app_unread'] = unread
     with board.lock:
         task = board.sessions.get(sid)
         changed = bool(task and (not stale_only or task.get('status') == 'running' or task.get('status_pending')))
         if changed:
             started = task.pop('turn_started_at', None)
-            if isinstance(started, (int, float)):
+            if not preserve_business_activity and isinstance(started, (int, float)):
                 task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
             task.pop('current_turn_tokens', None)
             task.pop('current_turn_usage', None)
@@ -453,9 +455,11 @@ def _fail_interrupted_team_session(board, sid, reason, *, expected_checkpoint=No
                     or (expired and _is_auto_resumable(state, time.time()))):
                 return False
         request_id = (expected_checkpoint or {}).get('workflow_turn_id') or state.get('turn_id')
+        internal_conflict = state.get('active_internal_worktree_task') == 'resolve_conflict'
         teams.update_team_state(
             sid, status='failed', last_turn_outcome='failed', last_error=reason,
             checkpoint=None, inflight_checkpoint=None, turn_read_only=False, turn_id=None,
+            active_internal_worktree_task=None,
             workflow_actor_sid=None, active_role_id=None, active_role_name=None, active_role_host=None,
             active_role_can_delegate=False, active_role_is_coordinator=False, active_task_brief=None,
             active_worker_sid=None, active_worker_baseline=0, active_roles=[], active_harness=None,
@@ -464,7 +468,8 @@ def _fail_interrupted_team_session(board, sid, reason, *, expected_checkpoint=No
             else state.get('final_gate_state'),
         )
         now = time.time()
-        _settle_team_board_session(board, sid, now=now, event='team_restart_failed', error=reason)
+        _settle_team_board_session(board, sid, now=now, event='team_restart_failed', error=reason,
+                                   preserve_business_activity=internal_conflict)
         followup = board.followups.get(sid) or {}
         if followup.get('team_turn') and followup.get('status') in {
             'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval',
@@ -658,6 +663,10 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
+        internal_conflict = st.get('active_internal_worktree_task') == 'resolve_conflict'
+        if st.get('status') == 'running' and internal_conflict:
+            reconciled += _fail_interrupted_team_session(board, root_sid, err_msg)
+            continue
         if st.get('status') == 'paused_checkpoint' and isinstance(st.get('checkpoint'), dict):
             cp = st['checkpoint']
             if cp.get('kind') == 'service_restart' and not _is_auto_resumable(st, now):
@@ -677,20 +686,26 @@ def reconcile_interrupted_team_sessions(board):
                 watch_pauses.append(root_sid)
             if st.get('turn_read_only') != read_only:
                 teams.update_team_state(root_sid, turn_read_only=read_only)
-            board_changed |= _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused', stale_only=True)
+            if internal_conflict:
+                teams.update_team_state(root_sid, active_internal_worktree_task=None)
+            board_changed |= _settle_team_board_session(
+                board, root_sid, now=now, event='team_turn_paused', stale_only=True,
+                preserve_business_activity=internal_conflict,
+            )
             continue
         turn_id = st.get('turn_id')
         if st.get('status') != 'running':
             if st.get('status') == 'stopped' and turn_id and turn_id.startswith('workflow_'):
                 followup_outbox.sync_from_followup(root_sid, turn_id, status='canceled')
-            if st.get('turn_read_only') or turn_id or st.get('checkpoint') or st.get('workflow_actor_sid') or st.get('inflight_checkpoint'):
+            if (internal_conflict or st.get('turn_read_only') or turn_id or st.get('checkpoint')
+                    or st.get('workflow_actor_sid') or st.get('inflight_checkpoint')):
                 fields = {}
                 cp = st.get('checkpoint')
                 if isinstance(cp, dict) and cp.get('kind') == 'service_restart':
                     fields['phase_label'] = None
                 teams.update_team_state(
                     root_sid, turn_read_only=False, turn_id=None, checkpoint=None,
-                    workflow_actor_sid=None, inflight_checkpoint=None,
+                    workflow_actor_sid=None, inflight_checkpoint=None, active_internal_worktree_task=None,
                     **fields,
                 )
             if st.get('status') in {'stopped', 'failed', 'completed'} or (
@@ -699,6 +714,7 @@ def reconcile_interrupted_team_sessions(board):
                 event = 'board_stopped' if st.get('status') == 'stopped' else 'team_turn_done'
                 board_changed |= _settle_team_board_session(
                     board, root_sid, now=now, event=event, error=st.get('last_error'), stale_only=True,
+                    preserve_business_activity=internal_conflict,
                 )
             continue
 
@@ -5583,7 +5599,7 @@ def _execute_role_attempt(
             ]
     elif delegations:
         delegations = [item for item in delegations if not item[7].get('escalate')]
-    if is_coordinator and not turn_read_only:
+    if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
         if spec_text:
             teams.append_ledger_entry(
                 root_sid,
@@ -9590,6 +9606,7 @@ def start_team_turn(
     checkpoint = checkpoint or {}
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
+    is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
     now = time.time()
     clean_text = (prompt or '').strip()
 
@@ -9622,7 +9639,7 @@ def start_team_turn(
                 turn_start_seq = last_user['seq'] if last_user is not None else (entries[-1]['seq'] if entries else 0)
             else:
                 turn_start_seq = entries[-1]['seq'] if entries else 0
-        if not turn_read_only:
+        if not turn_read_only and not is_worktree_conflict:
             teams.auto_waive_discussion_acceptance_items(root_session_id)
             if record_user_entry and user_text:
                 _, criteria_prompt = teams.parse_user_mention(user_text, roles)
@@ -9661,12 +9678,13 @@ def start_team_turn(
                          'active_roles': [],
                          'inflight_checkpoint': initial_inflight,
                          'final_gate_state': preserved_gate_state,
-                         'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid}
+                         'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
+                         'active_internal_worktree_task': 'resolve_conflict' if is_worktree_conflict else None}
         if record_user_entry and not resume_checkpoint:
             state_updates['hop_count'] = 0
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
-        if clean_text and not resume_checkpoint:
+        if clean_text and not resume_checkpoint and not is_worktree_conflict:
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
         with board.lock:
@@ -9685,9 +9703,9 @@ def start_team_turn(
                     prompt_at=now,
                     turn_started_at=now,
                     updated_at=now,
-                    last_activity_at=now,
-                    app_unread=False,
                 )
+                if not is_worktree_conflict:
+                    task.update(last_activity_at=now, app_unread=False)
                 task.pop('last_error', None)
                 task.pop('completed_at', None)
             board.followups[root_session_id] = {
@@ -9711,7 +9729,7 @@ def start_team_turn(
                                     request_id=req_id)
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
-        if user_entry_seq is not None:
+        if user_entry_seq is not None and not is_worktree_conflict:
             followup_outbox.upsert(
                 req_id,
                 root_session_id,
@@ -9728,7 +9746,8 @@ def start_team_turn(
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
         board.bump_event_seq()
     except Exception as exc:
-        _abort_team_start(board, root_session_id, req_id, stop_event, exc)
+        _abort_team_start(board, root_session_id, req_id, stop_event, exc,
+                          preserve_business_activity=is_worktree_conflict)
         raise
 
     def _orchestrate():
@@ -9740,8 +9759,7 @@ def start_team_turn(
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
-            if ((user_meta or {}).get('internal_worktree_task') == 'resolve_conflict'
-                    or req_id.startswith('worktree_conflict_')):
+            if is_worktree_conflict:
                 cfg = deepcopy(cfg)
                 fg = cfg.get('final_gate')
                 cfg['final_gate'] = {**(fg if isinstance(fg, dict) else {}), 'enabled': False}
@@ -9757,6 +9775,8 @@ def start_team_turn(
             prior_goals = [
                 dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
                 for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != user_entry_seq
+                and not is_worktree_conflict_trigger({'role': 'user', 'text': entry['text'],
+                                                      'team_meta': entry.get('meta') or {}})
             ]
 
             retry_upgrade = None
@@ -10072,6 +10092,7 @@ def start_team_turn(
                         'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
                         'turn_read_only': outcome == 'paused_checkpoint' and turn_read_only,
                         'turn_id': None,
+                        'active_internal_worktree_task': None,
                         'workflow_actor_sid': None,
                         'active_role_id': None,
                         'active_role_can_delegate': False,
@@ -10096,6 +10117,8 @@ def start_team_turn(
                             next_checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
                         updates['checkpoint'] = next_checkpoint
                     updates['inflight_checkpoint'] = None
+                    if is_worktree_conflict:
+                        updates['final_gate_state'] = state.get('final_gate_state')
                     if outcome in {'completed', 'stopped'}:
                         updates['restart_recovery_attempts'] = []
                     if outcome != 'paused_checkpoint':
@@ -10115,6 +10138,7 @@ def start_team_turn(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
                         unread=outcome in {'completed', 'paused_checkpoint'},
+                        preserve_business_activity=is_worktree_conflict,
                     )
                     fstate = board.followups.get(root_session_id)
                     if fstate:
@@ -10132,20 +10156,21 @@ def start_team_turn(
                             _active_stop_events.pop(root_session_id, None)
             for claim_cwd in claim_workspaces:
                 ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
-            try:
-                followup_outbox.sync_from_followup(
-                    root_session_id,
-                    req_id,
-                    status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
-                    error=err_msg,
-                )
-            except Exception:
-                pass
+            if not is_worktree_conflict:
+                try:
+                    followup_outbox.sync_from_followup(
+                        root_session_id,
+                        req_id,
+                        status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
+                        error=err_msg,
+                    )
+                except Exception:
+                    pass
             try:
                 persist_observed(board)
             except Exception:
                 pass
-            if outcome == 'paused_checkpoint':
+            if outcome == 'paused_checkpoint' and not is_worktree_conflict:
                 paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
                 if _is_auto_resumable(paused_state, time.time()):
                     _ensure_native_resume_watcher(board, [root_session_id])
@@ -10172,12 +10197,13 @@ def start_team_turn(
     try:
         threading.Thread(target=_orchestrate, daemon=True, name=f'team-orch-{root_session_id[:8]}').start()
     except RuntimeError as exc:
-        _abort_team_start(board, root_session_id, req_id, stop_event, exc)
+        _abort_team_start(board, root_session_id, req_id, stop_event, exc,
+                          preserve_business_activity=is_worktree_conflict)
         raise
     return req_id
 
 
-def _abort_team_start(board, root_session_id, req_id, stop_event, error):
+def _abort_team_start(board, root_session_id, req_id, stop_event, error, *, preserve_business_activity=False):
     with board.lock, _active_runs_lock:
         try:
             now = time.time()
@@ -10188,9 +10214,10 @@ def _abort_team_start(board, root_session_id, req_id, stop_event, error):
             teams.update_team_state(
                 root_session_id, status=status, last_turn_outcome=status, last_error=reason,
                 turn_read_only=False, turn_id=None, checkpoint=None, inflight_checkpoint=None,
-                workflow_actor_sid=None, phase_label=None, active_roles=[],
+                active_internal_worktree_task=None, workflow_actor_sid=None, phase_label=None, active_roles=[],
             )
-            _settle_team_board_session(board, root_session_id, now=now, event='team_turn_done', error=reason)
+            _settle_team_board_session(board, root_session_id, now=now, event='team_turn_done', error=reason,
+                                       preserve_business_activity=preserve_business_activity)
             followup = board.followups.get(root_session_id) or {}
             if followup.get('client_request_id') == req_id:
                 followup.update(status='failed', stopped=stopped, error=reason, updated_at=now)
@@ -10271,12 +10298,16 @@ def interrupt_team_session(board, root_session_id, *, force=False):
             updates.update(
                 turn_read_only=False, turn_id=None, checkpoint=None, workflow_actor_sid=None,
                 phase_label=None, active_role_name=None, active_role_host=None, hold_coordinator_draft=False,
+                active_internal_worktree_task=None,
             )
             if (state.get('final_gate_state') or {}).get('status') == 'running':
                 updates['final_gate_state'] = None
         teams.update_team_state(root_session_id, **updates)
         if ev is None or force:
-            _settle_team_board_session(board, root_session_id, now=now, event='board_stopped', error=reason)
+            _settle_team_board_session(
+                board, root_session_id, now=now, event='board_stopped', error=reason,
+                preserve_business_activity=state.get('active_internal_worktree_task') == 'resolve_conflict',
+            )
     if request_id and str(request_id).startswith('workflow_'):
         followup_outbox.sync_from_followup(root_session_id, request_id, status='canceled')
     canceled_agy_remote = False
@@ -10539,6 +10570,12 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
             if meta.get('request_id'):
                 msg['request_id'] = meta['request_id']
                 msg['team_meta'] = {key: meta.get(key) for key in ('source', 'node_key', 'stage_mode')}
+            if is_worktree_conflict_request(meta):
+                msg.setdefault('team_meta', {}).update({
+                    key: meta[key] for key in (
+                        'internal_worktree_task', 'attempt', 'target_branch', 'conflict_files', 'job_id', 'manual',
+                    ) if key in meta
+                })
             img_ids = meta.get('image_ids') or []
             msg['text'] = strip_prompt_prefixes(cleaned_user)
             if not msg['text'] and not img_ids:
@@ -10666,7 +10703,8 @@ def cached_team_transcript(board, root_session_id, *, ledger_only=False, include
 
 def _reconcile_team_transcript(root_session_id, messages, enabled):
     if followup_outbox.has_unlanded(root_session_id):
-        landed = [m for m in messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
+        landed = [m for m in messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation'
+                  and not is_worktree_conflict_trigger(m)]
         if enabled:
             # Identical text from an earlier turn does not land a queued follow-up.
             landed = [{'role': 'user', 'request_id': m['request_id']}

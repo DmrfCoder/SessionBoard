@@ -837,7 +837,7 @@ function processEntry(item,entryKey=''){
 }
 
 function renderUserConfirmationCard(item){
-  const meta=item.team_meta;
+  const meta=item.team_meta||{};
   const section=document.createElement('section');
   section.className='message user-confirmation-card';
   section.dataset.kind='user_confirmation';
@@ -895,11 +895,37 @@ function renderUserConfirmationCard(item){
   return section
 }
 
+function worktreeConflictTriggerNode(item){
+  const note=worktreeNode('div','','worktree-conflict-trigger-note');
+  const heading=worktreeNode('div','','worktree-conflict-trigger-heading');
+  const attempt=item.worktree_conflict_attempt;
+  const label=item.worktree_conflict_trigger===true
+    ?(item.worktree_conflict_manual?'手动触发解冲突':'系统自动触发解冲突')+(attempt?'（第 '+attempt+' 次）':'')
+    :'解冲突内部消息';
+  heading.append(worktreeNode('strong',label),copyButton(item));
+  note.append(heading);
+  if(item.worktree_conflict_branch)note.append(worktreeNode('div','目标分支 '+item.worktree_conflict_branch));
+  const files=worktreeList(item.worktree_conflict_files);
+  if(files.length){
+    const list=worktreeNode('ul','','worktree-conflict-trigger-files');
+    for(const file of files)list.append(worktreeNode('li',file));
+    note.append(list)
+  }
+  if(item.text){
+    const prompt=worktreeNode('details');
+    prompt.append(worktreeNode('summary','内部任务说明'),worktreeNode('pre',item.text));
+    note.append(prompt)
+  }
+  return note
+}
+
 function messageNode(item,msgKey=''){
+  if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
   if(item.kind==='compaction')return compactionEventNode(item);
-  if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
+  if(item.team_meta?.kind==='user_confirmation'||item.kind==='user_confirmation')return renderUserConfirmationCard(item);
+  if(item.worktree_conflict_child===true&&item.role==='user')return worktreeConflictTriggerNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)

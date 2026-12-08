@@ -28,8 +28,22 @@ class ReadError(Exception):
 def concise_messages(messages, *, running=False):
     """Keep the conversation, team cards, question calls and the last live process group."""
     groups = []
+    offline_conflict = False
     for message in messages:
+        if message.get('worktree_conflict_child'):
+            continue
         team = message.get('team_meta') or {}
+        # The offline reader and older local servers can return unannotated ledger entries.
+        if (message.get('role') == 'user' and not message.get('worktree_deploy_child')
+                and message.get('kind') != 'user_confirmation' and team.get('kind') != 'user_confirmation'):
+            offline_conflict = (
+                team.get('internal_worktree_task') == 'resolve_conflict'
+                or message.get('internal_worktree_task') == 'resolve_conflict'
+                or str(message.get('request_id') or team.get('request_id') or '').startswith('worktree_conflict_')
+                or (message.get('text') or '').lstrip().startswith('【Tower 内部任务】解冲突并复测')
+            )
+        if offline_conflict:
+            continue
         phase = message.get('phase')
         has_body = (message.get('text') or '').strip() or message.get('images') or message.get('inline_images')
         process = (message.get('role') == 'assistant' and phase != 'final_answer'

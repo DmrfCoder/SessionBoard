@@ -480,9 +480,17 @@ function worktreeBranchBadge(branch,managed){
 
 function worktreeRowBadges(task){
   const wt=task.worktree;
+  const auto=wt?.auto_merge;
   const badges=[];
   if(wt&&wt.status!=='cleaned'){
     badges.push(worktreeBranchBadge(wt.branch_name||'分离 HEAD',wt.managed_by_tower))
+  }
+  if(auto?.state==='blocked'&&['merge_conflict','conflict_limit_reached'].includes(auto.blocker)){
+    const badge=worktreeNode('span','冲突受阻','worktree-badge worktree-badge-warning');
+    badge.title=[auto.message||WORKTREE_BLOCKERS[auto.blocker],...worktreeList(auto.conflict_files)].join('\n');
+    badges.push(badge)
+  }else if(task.worktree_conflict_running===true||auto?.state==='conflict_returning'){
+    badges.push(worktreeNode('span','解冲突中','worktree-badge worktree-badge-readonly worktree-badge-conflict-running'))
   }
   if(task.worktree_wait?.status==='waiting'){
     badges.push(worktreeNode('span','等待主目录空闲','worktree-badge worktree-badge-warning'))
@@ -498,7 +506,9 @@ function worktreeRowBadges(task){
 function worktreeRowSignature(task){
   if(task.is_repo_integrator===true)return worktreeIntegratorSubtitle(worktreeIntegratorInfo(task))
   const wt=task.worktree;
-  return JSON.stringify([wt?.status,wt?.branch_name,wt?.managed_by_tower,task.worktree_wait?.status,!!task.main_concurrency_warning])
+  const auto=wt?.auto_merge;
+  return JSON.stringify([wt?.status,wt?.branch_name,wt?.managed_by_tower,task.worktree_wait?.status,!!task.main_concurrency_warning,
+    auto?.state,auto?.blocker,auto?.message,auto?.conflict_files,task.worktree_conflict_running===true])
 }
 
 function worktreeSessionId(state){
@@ -513,6 +523,7 @@ function worktreeStateCurrent(state){
 function renderWorktreeDetail(task){
   const bar=$('worktree-detail');
   if(!bar)return;
+  if(typeof syncWorktreeConflictConversation==='function')syncWorktreeConflictConversation(task);
   if(typeof isShareGuest==='function'&&isShareGuest()&&task?.main_readonly!==true)task=null;
   const epoch=worktreeEpoch();
   const id=task?.session_id;
