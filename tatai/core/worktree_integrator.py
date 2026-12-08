@@ -17,6 +17,7 @@ _LEASE_TTL = 120.0
 _RECEIPT_GRACE = 15.0
 _VERIFIED = 'TOWER_DEPLOY_VERIFIED'
 _FAILED = 'TOWER_DEPLOY_FAILED'
+_IMPLICIT_SOURCE = 'merged_since_deploy'
 _LOG = logging.getLogger(__name__)
 _HOSTS = {'codex', 'claude', 'antigravity', 'team'}
 
@@ -217,7 +218,20 @@ def _finish(board, root, batch_id, *, error=None, receipt=None, restart_lost=Fal
     return True
 
 
-def _source(board, record, *, job=None, handoff=None):
+def _is_implicit_source(source):
+    return bool(source.get('implicit') or (source.get('request') or {}).get('source') == _IMPLICIT_SOURCE)
+
+
+def _is_ancestor_safe(root, ancestor, descendant):
+    if not ancestor or not descendant:
+        return False
+    try:
+        return worktree._ancestor(root, ancestor, descendant)
+    except worktree.WorktreeError:
+        return False
+
+
+def _source(board, record, *, job=None, handoff=None, implicit=False):
     from tatai.web.handlers import worktree as handlers
 
     job, handoff = job or {}, handoff or {}
@@ -227,19 +241,62 @@ def _source(board, record, *, job=None, handoff=None):
     commit = job.get('merged_commit') or handoff.get('merged_commit')
     branch = job.get('target_branch') or handoff.get('target_branch')
     job_meta = job.get('meta') or {}
-    request = handoff.get('request') or job_meta.get('deploy_request') or {}
-    snapshot = {'request': request} if request else {}
+    raw_request = handoff.get('request') or job_meta.get('deploy_request') or {}
+    is_implicit = bool(implicit or raw_request.get('source') == _IMPLICIT_SOURCE)
+    request = raw_request or (
+        {'source': _IMPLICIT_SOURCE, 'deploy_summary': job.get('deploy_summary') or '随本批主干一并发布'}
+        if is_implicit
+        else {'source': 'agent_handoff', 'deploy_summary': job.get('deploy_summary') or title}
+    )
+    snapshot = {'request': request} if (raw_request or is_implicit) else {}
     return {
         'record_id': record['session_id'], 'job_id': job.get('job_id'),
         'session_id': sid, 'title': title, 'branch_name': job.get('branch_name') or record['branch_name'],
         'merged_commit': commit, 'target_branch': branch, 'host': record['host'],
         'request_at': handoff.get('request_at') or handoff.get('at') or job.get('updated_at'),
-        'handoff': snapshot,
+        'handoff': snapshot, 'implicit': is_implicit,
         'original_task': job_meta.get('deploy_context') or (
             record['meta'].get('deferred_deploy_context') if handoff else None
         ),
-        'request': request or {'source': 'agent_handoff', 'deploy_summary': job.get('deploy_summary') or title},
+        'request': request,
     }
+
+
+def _collect_undeployed_merges(board, store, root, records, *, branch, commit, last_deployed_commit, existing_sources):
+    if not branch or not commit:
+        return []
+    existing_job_ids = {s['job_id'] for s in existing_sources if s.get('job_id')}
+    existing_commits = {
+        (s.get('record_id'), s.get('merged_commit'))
+        for s in existing_sources if s.get('record_id') and s.get('merged_commit')
+    }
+    rows = {record['session_id']: record for record in records}
+    deployed_base = (
+        last_deployed_commit if _is_ancestor_safe(root, last_deployed_commit, last_deployed_commit) else None
+    )
+    extra = []
+    for job in store.list_integration_jobs(repo_root=root, state='merged', deploy_requested=False):
+        job_id = job.get('job_id')
+        merged_commit = job.get('merged_commit')
+        if (job_id in existing_job_ids or job.get('target_branch') != branch or not merged_commit
+                or (job['worktree_session_id'], merged_commit) in existing_commits):
+            continue
+        record = rows.get(job['worktree_session_id'])
+        if not record:
+            continue
+        handoff = record['meta'].get('deploy_handoff') or {}
+        linked = (handoff.get('integration_job_id') == job_id or (
+            not handoff.get('integration_job_id') and handoff.get('state') == 'queued'
+            and handoff.get('merged_commit') == merged_commit
+        ))
+        if linked and (handoff.get('launch_id') or handoff.get('state') == 'started'):
+            continue
+        if not _is_ancestor_safe(root, merged_commit, commit):
+            continue
+        if deployed_base and _is_ancestor_safe(root, merged_commit, deployed_base):
+            continue
+        extra.append(_source(board, record, job=job, handoff=None, implicit=True))
+    return extra
 
 
 def _collect_sources(board, store, root, records, retry_id):
@@ -308,16 +365,45 @@ def _deploy_archive_policy_tag(root_session_id, *, host):
     return f'<tower-archive-policy>{encoded}</tower-archive-policy>'
 
 
+def _implicit_prompt_section(sources, commit, budget):
+    def summary(count):
+        return f'另有 {count} 笔未部署合回已包含在目标提交 {commit} 中'
+
+    count = len(sources)
+    fallback = summary(count)
+    if len(fallback) > budget:
+        return ''
+    lines = ['本次随主干一并发布的未部署合回改动（自动归入）：']
+    used = len(lines[0])
+    for index, source in enumerate(sources):
+        title = str(source.get('title') or source['session_id']).replace('\n', ' ')[:120]
+        line = (
+            f'- 原会话：{source["session_id"]}｜标题：{title}｜'
+            f'来源分支：{source["branch_name"]}｜已合入提交：{source["merged_commit"]}'
+        )
+        remaining = count - index - 1
+        reserved = len(summary(remaining)) + 1 if remaining else 0
+        if used + len(line) + 1 + reserved > budget:
+            return '\n'.join([*lines, summary(remaining + 1)]) if index else fallback
+        lines.append(line)
+        used += len(line) + 1
+    return '\n'.join(lines)
+
+
 def _batch_request(row, batch, manual):
     from tatai.core import teams
     from tatai.web.limits import MAX_PROMPT_CHARS
 
     root, branch, commit = row['repo_root'], batch['target_branch'], batch['target_commit']
-    sections = []
+    separator = '\n\n'
     host = row['host']
     team = None
-    item_limit = max(48, (MAX_PROMPT_CHARS - 2000) // max(1, len(batch['sources'])) - 170)
-    for source in batch['sources']:
+    explicit_sources = [source for source in batch['sources'] if not _is_implicit_source(source)]
+    implicit_sources = [source for source in batch['sources'] if _is_implicit_source(source)]
+    item_limit = max(48, (MAX_PROMPT_CHARS - 2000) // max(1, len(explicit_sources)) - 170)
+    authority_notice = '\n请核对原任务的部署授权；缺少授权时停止并回报。'
+    explicit_sections = []
+    for source in explicit_sources:
         intent = source['request']
         original = source.get('original_task') or source['title']
         requirement = intent.get('deploy_prompt') or intent.get('deploy_summary') or original
@@ -325,13 +411,13 @@ def _batch_request(row, batch, manual):
         if command := intent.get('blocked_command'):
             context += f'\n拦截命令（供核对）：{command!r}'
         needs_authority = intent.get('source') in {'guard_blocked', 'agent_handoff'}
-        sections.append(
+        details = (
             f'原会话：{source["session_id"]}\n来源分支：{source["branch_name"]}\n'
             f'已合入提交：{source["merged_commit"]}\n{context[:item_limit]}'
-            + ('\n请核对原任务的部署授权；缺少授权时停止并回报。' if needs_authority else '')
         )
-    if batch['sources']:
-        primary = batch['sources'][0]
+        explicit_sections.append((details, authority_notice if needs_authority else ''))
+    if explicit_sources:
+        primary = explicit_sources[0]
         host = primary['host'] if primary['host'] in _HOSTS else host
         if host == 'team':
             team = teams.get_team_session(primary['session_id'], allow_migration=False)
@@ -341,21 +427,42 @@ def _batch_request(row, batch, manual):
             team = {'config': previous}
         else:
             host = 'codex'
-    if manual:
-        sections.append(f'用户明确发起主干发布。\n部署要求：{manual["prompt"][:1200]}')
-    prompt = (
+    header = (
         f'【Tower 主干部署】集成与发布 · 第 {batch["batch_seq"]} 批\n'
-        f'主仓：{root}\n目标分支：{branch}\n目标提交：{commit}\n\n'
-        + '\n\n'.join(sections) +
-        '\n\n只在上述主仓执行。先确认检出的分支、HEAD 与目标提交一致，并确认工作区干净。'
+        f'主仓：{root}\n目标分支：{branch}\n目标提交：{commit}'
+    )
+    footer = (
+        '只在上述主仓执行。先确认检出的分支、HEAD 与目标提交一致，并确认工作区干净。'
         '默认主干分支代码在合并前已完成测试验证：严禁再运行全量测试、回归测试套件、代码审查或额外验收流程。'
         '请以最轻量、最快的路径直接完成构建与发布并简短回报结果；若为多 Agent 编队，直接单步执行发布，不要多轮派单或复核。'
         f'仅在部署失败时停下说明原因，并在最终答复末尾单独一行写下。\n{_FAILED}\n'
         '全量部署完成后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
         '部署会话内无需拆分提交，暂不自动 git push。'
     )
+    tail = [footer]
+    if manual:
+        tail.insert(0, f'用户明确发起主干发布。\n部署要求：{manual["prompt"][:1200]}')
     if not team:
-        prompt += '\n\n' + _deploy_archive_policy_tag(row['session_id'], host=host)
+        tail.append(_deploy_archive_policy_tag(row['session_id'], host=host))
+    budget = MAX_PROMPT_CHARS - len(separator.join([header, *tail]))
+    sections = [details + notice for details, notice in explicit_sections]
+    if sum(len(section) + len(separator) for section in sections) > budget:
+        # Keep authorization instructions intact even when explicit sources alone exceed the budget.
+        notice_size = sum(len(notice) + len(separator) for _, notice in explicit_sections)
+        detail_limit = (budget - notice_size) // len(explicit_sections)
+        if detail_limit >= 48:
+            sections = [details[:detail_limit] + notice for details, notice in explicit_sections]
+        else:
+            sections = [
+                f'本批有 {len(explicit_sections)} 笔主动部署来源。请逐笔查阅批次中的原会话和部署要求。'
+                '无法核对任一来源的部署要求时停止并回报。' + authority_notice
+            ]
+    if implicit_sources:
+        remaining = budget - sum(len(section) + len(separator) for section in sections) - len(separator)
+        implicit_section = _implicit_prompt_section(implicit_sources, commit, min(3000, remaining))
+        if implicit_section:
+            sections.append(implicit_section)
+    prompt = separator.join([header, *sections, *tail])
     request = {'host': host, 'folderPath': root, 'prompt': prompt, 'worktree_mode': 'direct'}
     if team:
         request['team'] = _deploy_team_config(team['config'])
@@ -384,6 +491,12 @@ def _claim_batch(board, store, root, records):
         return
     branch = worktree._branch(root)
     commit = worktree._commit(root, 'HEAD', check=False)
+    extra = _collect_undeployed_merges(
+        board, store, root, records, branch=branch, commit=commit,
+        last_deployed_commit=(row or {}).get('last_deployed_commit'), existing_sources=sources,
+    )
+    if extra:
+        sources = [*sources, *extra]
     row = row or ensure_repo_integrator(store, root, host=sources[0]['host'])
     batch_id = str(uuid.uuid4())
     lease = store.acquire_repo_lease(

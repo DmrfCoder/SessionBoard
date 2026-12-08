@@ -15,6 +15,7 @@ from tatai import paths
 from tatai.core import events, session_search, transcripts, worktree_integrator as integration
 from tatai.web import routes, summary
 from tatai.web.handlers import worktree as handlers
+from tatai.web.limits import MAX_PROMPT_CHARS
 from tests.test_worktree_core import GitWorktreeFixture
 
 
@@ -161,7 +162,10 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         integration.request_deployment(self.board, self.row()['session_id'], {'batch_id': blocked['batch_id']})
         self.dispatch()
         retry = self.row()['meta']['batches'][1]
-        self.assertEqual((retry['state'], retry['job_ids']), ('started', blocked['job_ids']))
+        followup_job = self.store.get_latest_integration_job(followup)
+        self.assertEqual(retry['state'], 'started')
+        self.assertEqual(retry['job_ids'], [*blocked['job_ids'], followup_job['job_id']])
+        self.assertEqual(retry['batch_size'], 2)
         self.assertNotEqual(retry['target_commit'], blocked['target_commit'])
 
     def test_clean_host_exit_settles_without_receipt_and_explicit_failure_still_blocks(self):
@@ -363,3 +367,233 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertIs(manual_request['team']['final_gate']['enabled'], False)
         self.assertTrue(all(role['archive_mode'] == 'skip_context' and role['review_gate'] is False
                             for role in manual_request['team']['roles']))
+
+    def test_manual_deploy_includes_undeployed_merges_and_skips_already_deployed_history(self):
+        first = self.add_merge('first')
+        self.dispatch()
+        child1, _ = self.launched[0]
+        head1 = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        self.board.sessions[child1]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': f'TOWER_DEPLOY_VERIFIED {head1}'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        self.assertEqual(self.row()['last_deployed_commit'], head1)
+
+        # Simulate a legacy merged job whose commit is already covered by last_deployed_commit.
+        legacy_sid = self.add_task(self.repo, title='历史已发改动')
+        legacy_record, _ = self.create(legacy_sid)
+        legacy_job = self.store.create_integration_job(
+            str(uuid.uuid4()), repo_root=str(self.repo), worktree_session_id=legacy_sid,
+            bound_session_id=legacy_sid, turn_key='legacy-turn', branch_name=legacy_record['branch_name'],
+            target_branch='main', state='merged', deploy_requested=False,
+        )
+        self.store.update_integration_job(legacy_job['job_id'], merged_commit=head1)
+
+        # Keep integrator host as antigravity while subsequent undeployed merges come from codex worktrees.
+        self.store.update_repo_integrator(str(self.repo), host='antigravity')
+        m1 = self.add_merge('auto-one', deploy=False)
+        m2 = self.add_merge('auto-two', deploy=False)
+        m3 = self.add_merge('auto-three', deploy=False)
+        for _ in range(3):
+            self.dispatch()
+        self.assertEqual([self.store.get_latest_integration_job(sid)['state'] for sid in (m1, m2, m3)],
+                         ['merged', 'merged', 'merged'])
+        self.assertEqual(len(self.launched), 1)
+        view = integration.integrator_session_views(self.board, session_id=self.row()['session_id'])[0]
+        self.assertEqual(view['integrator']['pending_deploy_count'], 0)
+
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        self.assertEqual(len(self.launched), 2)
+        child2, prompt2 = self.launched[1]
+        batch2 = self.row()['meta']['batches'][1]
+        expected_ids = [self.store.get_latest_integration_job(sid)['job_id'] for sid in (m1, m2, m3)]
+        self.assertEqual(batch2['batch_size'], 3)
+        self.assertEqual(batch2['job_ids'], expected_ids)
+        self.assertNotIn(legacy_job['job_id'], batch2['job_ids'])
+        self.assertEqual([item['session_id'] for item in batch2['source_sessions']], [m1, m2, m3])
+        self.assertEqual(batch2['host'], 'antigravity')
+        self.assertIn('auto-one', prompt2)
+        self.assertIn('auto-three', prompt2)
+        self.assertNotIn('请核对原任务的部署授权', prompt2)
+
+        head2 = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        self.board.sessions[child2]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': f'TOWER_DEPLOY_VERIFIED {head2}'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        for sid in (m1, m2, m3):
+            self.assertEqual(self.store.get_latest_integration_job(sid)['state'], 'deployed')
+            self.assertEqual(self.handoff(sid)['state'], 'settled')
+
+        # A subsequent manual deploy with no new commits does not re-include already deployed merges.
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        batch3 = self.row()['meta']['batches'][2]
+        self.assertEqual(batch3['batch_size'], 0)
+        self.assertEqual(batch3['job_ids'], [])
+
+    def test_explicit_deploy_batches_prior_undeployed_merges_and_keeps_explicit_host(self):
+        passive = self.add_merge('passive-fix', deploy=False)
+        self.dispatch()
+        self.assertFalse(self.launched)
+
+        explicit = self.add_task(self.repo, title='explicit-release')
+        record, checkout = self.create(explicit, host='antigravity')
+        self.board.sessions[explicit]['cwd'] = str(checkout)
+        self.board.sessions[explicit]['provider'] = 'antigravity'
+        (checkout / 'explicit.txt').write_text('explicit')
+        handlers.arm_worktree_auto_merge(self.board, explicit, prompt='修复问题并部署到生产环境')
+        self.dispatch()
+
+        self.assertEqual(len(self.launched), 1)
+        batch = self.row()['meta']['batches'][0]
+        self.assertEqual(batch['batch_size'], 2)
+        self.assertEqual([item['session_id'] for item in batch['source_sessions']], [explicit, passive])
+        self.assertEqual(batch['host'], 'antigravity')
+        child, _ = self.launched[0]
+        self.board.sessions[child]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署已完成'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        self.assertEqual(self.store.get_latest_integration_job(explicit)['state'], 'deployed')
+        self.assertEqual(self.store.get_latest_integration_job(passive)['state'], 'deployed')
+
+    def test_manual_deploy_after_blocked_batch_still_includes_unsettled_merges(self):
+        first = self.add_merge('before-restart', deploy=False)
+        self.dispatch()
+        self.assertFalse(self.launched)
+
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        batch1 = self.row()['meta']['batches'][0]
+        self.assertEqual(batch1['batch_size'], 1)
+        self.assertEqual([item['session_id'] for item in batch1['source_sessions']], [first])
+
+        # Simulate restart loss so batch 1 becomes blocked without advancing last_deployed_commit.
+        child1, _ = self.launched[0]
+        self.board = self.make_board()
+        self.board.sessions[child1] = {'session_id': child1, 'cwd': str(self.repo), 'status': 'running'}
+        handlers.reconcile_worktree_dispatch(self.board, {})
+        self.assertEqual(self.row()['status'], 'blocked')
+
+        second = self.add_merge('after-restart', deploy=False)
+        self.dispatch()
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        batch2 = self.row()['meta']['batches'][1]
+        self.assertEqual(batch2['batch_size'], 2)
+        self.assertEqual([item['session_id'] for item in batch2['source_sessions']], [first, second])
+
+    def test_manual_deploy_without_retry_excludes_blocked_explicit_source(self):
+        explicit = self.add_task(self.repo, title='blocked-explicit-release')
+        _, checkout = self.create(explicit, host='antigravity')
+        self.board.sessions[explicit].update(cwd=str(checkout), provider='antigravity')
+        (checkout / 'explicit.txt').write_text('explicit')
+        old_requirement = '部署到生产环境并执行旧批次专属验收'
+        handlers.arm_worktree_auto_merge(self.board, explicit, prompt=old_requirement)
+        self.dispatch()
+        batch1 = self.row()['meta']['batches'][0]
+        self.assertEqual(batch1['host'], 'antigravity')
+        self.assertIn(old_requirement, self.launched[0][1])
+
+        child, _ = self.launched[0]
+        self.board = self.make_board()
+        self.board.sessions[child] = {'session_id': child, 'cwd': str(self.repo), 'status': 'running'}
+        handlers.reconcile_worktree_dispatch(self.board, {})
+        self.assertEqual(self.row()['meta']['batches'][0]['state'], 'blocked')
+        self.assertEqual(self.store.get_latest_integration_job(explicit)['meta']['state'], 'blocked')
+        self.store.update_repo_integrator(str(self.repo), host='codex')
+
+        passive = self.add_merge('passive-after-block', deploy=False)
+        self.dispatch()
+        self.assertEqual(len(self.launched), 1)
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        batch2 = self.row()['meta']['batches'][1]
+        self.assertEqual(batch2['batch_size'], 1)
+        self.assertEqual([item['session_id'] for item in batch2['source_sessions']], [passive])
+        self.assertEqual(batch2['host'], 'codex')
+        self.assertEqual(self.store.get_latest_integration_job(explicit)['meta']['state'], 'blocked')
+        self.assertNotIn(old_requirement, self.launched[1][1])
+        self.assertNotIn(explicit, self.launched[1][1])
+
+    def test_batch_prompt_budgets_implicit_merges_after_explicit_authorization(self):
+        row = integration.ensure_repo_integrator(self.store, self.repo)
+        commit = 'a' * 40
+        authority_notice = '请核对原任务的部署授权；缺少授权时停止并回报。'
+        for branch_length in (45, 55, 160):
+            with self.subTest(branch_length=branch_length):
+                sources = [{
+                    'session_id': str(uuid.uuid4()), 'branch_name': 'tower/' + 'b' * branch_length,
+                    'merged_commit': commit, 'title': '来源标题' * 80, 'host': 'codex',
+                    'request': {'source': 'agent_handoff'},
+                } for _ in range(80)]
+                sources += [{
+                    **source, 'session_id': str(uuid.uuid4()), 'implicit': True,
+                } for source in sources[:10]]
+                batch = {
+                    'batch_seq': 1, 'target_branch': 'main', 'target_commit': commit,
+                    'sources': sources, 'source_sessions': [source['session_id'] for source in sources],
+                    'batch_size': 90,
+                }
+                manual = {'prompt': '核对后发布' * 200}
+                prompt = integration._batch_request(row, batch, manual)['prompt']
+                self.assertLessEqual(len(prompt), MAX_PROMPT_CHARS)
+                self.assertEqual(prompt.count(authority_notice), 80)
+                for source in sources[:80]:
+                    self.assertIn(f'原会话：{source["session_id"]}\n', prompt)
+                self.assertIn(manual['prompt'], prompt)
+                self.assertIn('<tower-archive-policy>', prompt)
+                self.assertEqual((len(batch['sources']), len(batch['source_sessions']), batch['batch_size']),
+                                 (90, 90, 90))
+                if branch_length == 55:
+                    explicit_batch = {**batch, 'sources': sources[:80]}
+                    base = integration._batch_request(row, explicit_batch, {'prompt': ''})['prompt']
+                    summary_line = f'另有 10 笔未部署合回已包含在目标提交 {commit} 中'
+                    padding = MAX_PROMPT_CHARS - len(base) - len(summary_line) - 2
+                    self.assertTrue(0 < padding < 1200)
+                    for extra, expected in ((0, summary_line), (1, '')):
+                        manual = {'prompt': '发' * (padding + extra)}
+                        baseline = integration._batch_request(row, explicit_batch, manual)['prompt']
+                        prompt = integration._batch_request(row, batch, manual)['prompt']
+                        self.assertLessEqual(len(prompt), MAX_PROMPT_CHARS)
+                        if expected:
+                            self.assertIn(f'\n\n{expected}\n\n', prompt)
+                            self.assertEqual(prompt.replace(f'\n\n{expected}', ''), baseline)
+                        else:
+                            self.assertEqual(prompt, baseline)
+
+    def test_undeployed_merge_collection_skips_other_branch_and_missing_commits(self):
+        valid = self.add_merge('valid-merge', deploy=False)
+        self.dispatch()
+        head = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+
+        other_sid = self.add_task(self.repo, title='other-branch')
+        other_record, _ = self.create(other_sid)
+        other_job = self.store.create_integration_job(
+            str(uuid.uuid4()), repo_root=str(self.repo), worktree_session_id=other_sid,
+            bound_session_id=other_sid, turn_key='other-turn', branch_name=other_record['branch_name'],
+            target_branch='release', state='merged', deploy_requested=False,
+        )
+        self.store.update_integration_job(other_job['job_id'], merged_commit=head)
+        missing_sid = self.add_task(self.repo, title='missing-commit')
+        missing_record, _ = self.create(missing_sid)
+        missing_job = self.store.create_integration_job(
+            str(uuid.uuid4()), repo_root=str(self.repo), worktree_session_id=missing_sid,
+            bound_session_id=missing_sid, turn_key='missing-turn', branch_name=missing_record['branch_name'],
+            target_branch='main', state='merged', deploy_requested=False,
+        )
+        self.store.update_integration_job(missing_job['job_id'], merged_commit='deadbeef' * 5)
+
+        integration.request_deployment(self.board, self.row()['session_id'], {'retry': False})
+        self.dispatch()
+        batch = self.row()['meta']['batches'][0]
+        self.assertEqual(batch['batch_size'], 1)
+        self.assertEqual([item['session_id'] for item in batch['source_sessions']], [valid])
