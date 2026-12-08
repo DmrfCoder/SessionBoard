@@ -275,7 +275,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertIsNone(worktree_handlers.bound_worktree(self.board, deploy_sid))
             prompt = self.board.followups[deploy_sid]['bridge'].prompt
             for value in (commit, str(self.repo), '修改代码并安装 Tower', 'make macos-install',
-                          'git add -A', 'git commit', '暂不自动 git push'):
+                          'git add -A', 'git commit', 'Tower 会在验收后推送部署期间产生的主干提交'):
                 self.assertIn(value, prompt)
             self.assertEqual((self.repo / 'deployable.txt').read_text(), 'changes to deploy')
             self.assertEqual(launched, [str(checkout), str(self.repo)])
@@ -452,6 +452,21 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(self.git(self.repo, 'show', f'HEAD:{host}.txt').stdout, f'{host}: new file')
                 self.assertEqual(self.git(self.repo, 'show', 'HEAD:example.txt').stdout, f'{host}: tracked edit')
         self.assertEqual(self.git(remote, 'for-each-ref').stdout, '')
+
+    def test_main_deploy_hook_pushes_auto_commit_to_configured_upstream(self):
+        remote = self.root / 'remote.git'
+        self.git(self.repo, 'init', '--bare', str(remote))
+        self.git(self.repo, 'remote', 'add', 'origin', str(remote))
+        self.git(self.repo, 'push', '-u', 'origin', 'HEAD:refs/heads/release/stable')
+        sid = self.session(provider='codex')
+        self.deploy_hook(sid, 'codex', native=sid)
+        self.board.sessions[sid]['status'] = 'completed'
+        (self.repo / 'example.txt').write_text('fully deployed release')
+        self.dispatch_auto_merges()
+        receipt = self.sessions()[sid]['post_deploy_commit']
+        head = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        self.assertEqual((receipt['state'], receipt['pushed'], receipt['commit']), ('committed', True, head))
+        self.assertEqual(self.git(remote, 'rev-parse', 'refs/heads/release/stable').stdout.strip(), head)
 
     def test_main_deploy_from_hidden_worker_waits_for_root_completion(self):
         sid = self.session()
@@ -1041,30 +1056,39 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.mock_codex()
         defaults = {
             'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
+            'sync_remote_before_deploy': True,
         }
-        self.assertEqual(self.call('/api/worktrees')[1]['settings'], defaults)
+        listing = self.call('/api/worktrees')[1]
+        self.assertEqual(listing['settings'], defaults)
+        self.assertTrue(listing['default_sync_remote_before_deploy'])
         preflight = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]
         self.assertEqual(preflight['settings'], defaults)
         self.assertTrue(preflight['default_auto_merge_on_complete'])
         self.assertTrue(preflight['default_auto_commit_main_after_deploy'])
+        self.assertTrue(preflight['default_sync_remote_before_deploy'])
         for invalid in ({}, {'auto_merge_on_complete': None}, {'auto_merge_on_complete': 1},
                         {'auto_merge_on_complete': 'false'}, {'auto_commit_main_after_deploy': None},
                         {'auto_commit_main_after_deploy': 0}, {'auto_commit_main_after_deploy': 'false'},
                         {'auto_commit_main_after_deploy': False, 'unexpected': True},
-                        {'enforce_isolated_writes': 'false'}):
+                        {'enforce_isolated_writes': 'false'}, {'sync_remote_before_deploy': 0},
+                        {'sync_remote_before_deploy': 'false'}, {'sync_remote_before_deploy': None}):
             self.assertEqual(self.call('/api/worktrees/settings', invalid)[0], 400)
         self.assertEqual(self.call('/api/worktrees/settings', {'auto_merge_on_complete': False}),
                          (200, {'ok': True, 'settings': {**defaults, 'auto_merge_on_complete': False}}))
-        disabled = {**defaults, 'auto_merge_on_complete': False, 'auto_commit_main_after_deploy': False}
-        self.assertEqual(self.call('/api/worktrees/settings', {'auto_commit_main_after_deploy': False}),
-                         (200, {'ok': True, 'settings': disabled}))
+        updates = {'auto_commit_main_after_deploy': False, 'sync_remote_before_deploy': False}
+        disabled = {**defaults, **updates, 'auto_merge_on_complete': False}
+        self.assertEqual(self.call('/api/worktrees/settings', updates), (200, {'ok': True, 'settings': disabled}))
         listing = self.call('/api/worktrees')[1]
         self.assertEqual(listing['settings'], disabled)
         self.assertFalse(listing['default_auto_commit_main_after_deploy'])
+        self.assertFalse(listing['default_sync_remote_before_deploy'])
         preflight = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]
         self.assertEqual(preflight['settings'], disabled)
         self.assertFalse(preflight['default_auto_commit_main_after_deploy'])
         self.assertFalse(preflight['default_auto_merge_on_complete'])
+        self.assertFalse(preflight['default_sync_remote_before_deploy'])
+        enabled = self.call('/api/worktrees/settings', {'sync_remote_before_deploy': True})[1]['settings']
+        self.assertEqual(enabled, {**disabled, 'sync_remote_before_deploy': True})
         self.assertEqual(self.start_codex(worktree_mode='worktree', worktree_auto_merge=1)[0], 400)
         code, created = self.start_codex(worktree_mode='worktree', worktree_auto_merge=None)
         self.assertEqual(code, 201, created)

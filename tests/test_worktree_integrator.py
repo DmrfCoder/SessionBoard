@@ -12,7 +12,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import events, session_search, transcripts, worktree_integrator as integration
+from tatai.core import events, session_search, transcripts, worktree, worktree_integrator as integration
 from tatai.web import routes, summary
 from tatai.web.handlers import worktree as handlers
 from tatai.web.limits import MAX_PROMPT_CHARS
@@ -79,6 +79,267 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
 
     def handoff(self, sid):
         return self.store.get_worktree(sid)['meta']['deploy_handoff']
+
+    def setup_deploy_remote(self, *, seed=True, upstream=True):
+        self.remote = self.root / 'remote.git'
+        self.remote_name = 'origin/release'
+        self.remote_ref = 'refs/heads/releases/stable'
+        self.git(self.root, 'init', '--bare', str(self.remote))
+        self.git(self.repo, 'remote', 'add', self.remote_name, str(self.remote))
+        if seed:
+            self.git(self.repo, 'push', self.remote_name, f'HEAD:{self.remote_ref}')
+        if upstream:
+            self.git(self.repo, 'config', 'branch.main.remote', self.remote_name)
+            self.git(self.repo, 'config', 'branch.main.merge', self.remote_ref)
+
+    def make_peer(self):
+        self.peer = self.root / 'peer'
+        self.git(self.root, 'clone', '--branch', 'releases/stable', str(self.remote), str(self.peer))
+        self.git(self.peer, 'config', 'user.name', 'Tower Peer')
+        self.git(self.peer, 'config', 'user.email', 'peer@example.test')
+
+    def advance_peer(self, name):
+        (self.peer / name).write_text(f'remote edit {name}\n')
+        head = self.commit(self.peer, f'Update {name}')
+        self.git(self.peer, 'push', 'origin', f'HEAD:{self.remote_ref}')
+        return head
+
+    def remote_head(self):
+        return self.git(self.remote, 'rev-parse', self.remote_ref).stdout.strip()
+
+    def main_head(self):
+        return self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+
+    def request_manual_deploy(self):
+        row = integration.ensure_repo_integrator(self.store, self.repo)
+        integration.request_deployment(self.board, row['session_id'], {})
+
+    def latest_batch(self):
+        return self.row()['meta']['batches'][-1]
+
+    def complete_deployment(self):
+        sid, _ = self.launched[-1]
+        self.board.sessions[sid]['status'] = 'completed'
+        with patch.object(integration, '_verification_receipt', return_value=True):
+            self.dispatch()
+
+    def test_deploy_pushes_local_commit_to_exact_upstream(self):
+        self.setup_deploy_remote()
+        self.add_merge('ahead')
+        self.dispatch()
+        batch = self.latest_batch()
+        head = self.main_head()
+        self.assertEqual((batch['state'], batch['target_commit'], self.remote_head()), ('started', head, head))
+        sync = batch['pre_deploy_sync']
+        self.assertEqual((sync['state'], sync['pulled'], sync['pushed']), ('pushed', False, True))
+        self.assertEqual((sync['remote'], sync['remote_branch']), ('origin/release', 'releases/stable'))
+        tracking = self.git(self.repo, 'rev-parse', 'refs/remotes/origin/release/releases/stable').stdout.strip()
+        self.assertEqual(tracking, head)
+
+    def test_deploy_fast_forwards_to_remote_and_updates_prompt_target_and_transcript(self):
+        self.setup_deploy_remote()
+        self.make_peer()
+        before = self.main_head()
+        head = self.advance_peer('remote.txt')
+        self.request_manual_deploy()
+        self.dispatch()
+        batch = self.latest_batch()
+        sync = batch['pre_deploy_sync']
+        self.assertEqual((sync['state'], sync['pulled'], sync['pushed'], sync['merge_mode']),
+                         ('synced', True, False, 'ff-only'))
+        self.assertEqual((sync['before_commit'], sync['remote_commit'], sync['commit']), (before, head, head))
+        self.assertEqual((self.main_head(), batch['target_commit']), (head, head))
+        self.assertIn(f'目标提交：{head}', self.launched[0][1])
+        self.assertIn(sync['message'], self.launched[0][1])
+        self.assertEqual(integration._public_batch(batch)['pre_deploy_sync'], sync)
+        self.complete_deployment()
+        self.assertEqual(self.row()['last_deployed_commit'], self.remote_head())
+        transcript = transcripts.read_transcript(self.board, self.row()['session_id'])
+        deploy_events = [m for m in transcript['messages'] if m.get('kind') == 'worktree_deploy_event']
+        self.assertTrue(deploy_events)
+        self.assertTrue(all(m['pre_deploy_sync'] == sync for m in deploy_events))
+
+    def test_deploy_merges_diverged_upstream_and_pushes_merge_commit(self):
+        self.setup_deploy_remote()
+        self.make_peer()
+        remote_head = self.advance_peer('remote.txt')
+        source = self.add_merge('local')
+        self.dispatch()
+        batch = self.latest_batch()
+        sync = batch['pre_deploy_sync']
+        head = self.main_head()
+        self.assertEqual((sync['state'], sync['pulled'], sync['pushed'], sync['merge_mode']),
+                         ('synced', True, True, 'merge'))
+        parents = self.git(self.repo, 'rev-list', '--parents', '-n', '1', head).stdout.split()
+        self.assertEqual(parents, [head, sync['before_commit'], remote_head])
+        self.assertEqual((batch['target_commit'], self.handoff(source)['target_commit'], self.remote_head()),
+                         (head, head, head))
+
+    def test_deploy_conflict_aborts_merge_without_launch_and_releases_lease(self):
+        self.setup_deploy_remote()
+        self.make_peer()
+        remote = self.advance_peer('example.txt')
+        (self.repo / 'example.txt').write_text('local conflicting edit\n')
+        local = self.commit(self.repo, 'Change same file locally')
+        self.request_manual_deploy()
+        self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual((batch['state'], batch['pre_deploy_sync']['blocker']), ('blocked', 'remote_merge_conflict'))
+        self.assertEqual((self.main_head(), self.remote_head()), (local, remote))
+        self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, '')
+        self.assertFalse(worktree._operation_in_progress(self.repo))
+        self.assertEqual(self.launched, [])
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_deploy_retries_concurrent_non_fast_forward_push(self):
+        self.exercise_concurrent_push_rejection(fail_twice=False)
+
+    def test_deploy_blocks_after_second_non_fast_forward_push(self):
+        self.exercise_concurrent_push_rejection(fail_twice=True)
+
+    def exercise_concurrent_push_rejection(self, *, fail_twice):
+        self.setup_deploy_remote()
+        self.make_peer()
+        self.add_merge('local')
+        git = worktree._git
+        pushes = []
+
+        def advance_before_push(cwd, *args, **options):
+            if args[0] == 'push':
+                if not pushes or fail_twice:
+                    self.advance_peer(f'concurrent-{len(pushes)}.txt')
+                pushes.append(args)
+            return git(cwd, *args, **options)
+
+        with patch.object(worktree, '_git', side_effect=advance_before_push):
+            self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual(len(pushes), 2)
+        if fail_twice:
+            self.assertEqual((batch['state'], batch['pre_deploy_sync']['blocker']), ('blocked', 'remote_push_failed'))
+            self.assertFalse(self.launched)
+            self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+            self.assertNotEqual(self.main_head(), self.remote_head())
+        else:
+            self.assertEqual(batch['state'], 'started')
+            self.assertEqual((batch['target_commit'], self.remote_head()), (self.main_head(), self.main_head()))
+
+    def test_deploy_first_push_creates_upstream_branch(self):
+        self.setup_deploy_remote(seed=False)
+        self.request_manual_deploy()
+        self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual((batch['state'], batch['pre_deploy_sync']['state']), ('started', 'pushed'))
+        self.assertIsNone(batch['pre_deploy_sync']['remote_commit'])
+        self.assertEqual(batch['target_commit'], self.remote_head())
+
+    def test_deploy_sync_renews_lease_and_restarts_host_timeout(self):
+        self.setup_deploy_remote()
+        self.request_manual_deploy()
+        fetch = worktree._fetch_deploy_commit
+
+        def reconcile_while_syncing(*args):
+            row = self.row()
+            batch = {**self.latest_batch(), 'queued_at': time.time() - integration._LEASE_TTL - 1}
+            with self.board.lock, self.store._write() as conn:
+                integration._save_batch(self.store, conn, row, batch)
+            before = self.store.get_repo_lease(str(self.repo))['heartbeat_at']
+            integration.reconcile_deployments(self.board)
+            self.assertEqual(self.latest_batch()['state'], 'queued')
+            self.assertGreater(self.store.get_repo_lease(str(self.repo))['heartbeat_at'], before)
+            transcript = transcripts.read_transcript(self.board, self.row()['session_id'])
+            event = next(m for m in transcript['messages'] if m.get('event_state') == 'queued')
+            self.assertEqual(event['text'], batch['message'])
+            return fetch(*args)
+
+        with patch.object(worktree, '_fetch_deploy_commit', side_effect=reconcile_while_syncing):
+            self.launch.return_value = (201, {'pending': True})
+            self.launch.side_effect = None
+            self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual(batch['pre_deploy_sync']['state'], 'up_to_date')
+        self.assertGreater(batch['synced_at'] - batch['queued_at'], integration._LEASE_TTL)
+        integration.reconcile_deployments(self.board)
+        self.assertEqual(self.latest_batch()['state'], 'queued')
+        self.assertTrue(self.store.get_repo_lease(str(self.repo)))
+
+    def test_deploy_does_not_retry_remote_hook_rejection(self):
+        self.setup_deploy_remote()
+        hook = self.remote / 'hooks' / 'pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.add_merge('hook-rejected')
+        with patch.object(worktree, '_push_deploy_commit', wraps=worktree._push_deploy_commit) as push:
+            self.dispatch()
+        self.assertEqual(push.call_count, 1)
+        batch = self.latest_batch()
+        self.assertEqual((batch['state'], batch['pre_deploy_sync']['blocker']), ('blocked', 'remote_push_failed'))
+        self.assertFalse(self.launched)
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_deploy_skips_without_usable_upstream_or_when_disabled(self):
+        self.request_manual_deploy()
+        self.dispatch()
+        self.assertEqual(self.latest_batch()['pre_deploy_sync']['reason'], 'no_remote')
+        self.complete_deployment()
+
+        self.setup_deploy_remote(upstream=False)
+        self.request_manual_deploy()
+        self.dispatch()
+        self.assertEqual(self.latest_batch()['pre_deploy_sync']['reason'], 'no_upstream')
+        self.complete_deployment()
+
+        self.git(self.repo, 'config', 'branch.main.remote', '.')
+        self.git(self.repo, 'config', 'branch.main.merge', 'refs/heads/local')
+        self.request_manual_deploy()
+        self.dispatch()
+        self.assertEqual(self.latest_batch()['pre_deploy_sync']['reason'], 'local_upstream')
+        self.complete_deployment()
+
+        self.git(self.repo, 'config', 'branch.main.remote', self.remote_name)
+        self.git(self.repo, 'config', 'branch.main.merge', self.remote_ref)
+        self.store.set_settings({'sync_remote_before_deploy': False})
+        self.add_merge('sync-disabled')
+        with patch.object(worktree, 'sync_main_with_remote_before_deploy') as sync:
+            self.dispatch()
+        sync.assert_not_called()
+        self.assertIsNone(self.latest_batch().get('pre_deploy_sync'))
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        self.assertNotEqual(self.main_head(), self.remote_head())
+        self.assertIn('远端同步已关闭', self.launched[-1][1])
+
+    def test_post_deploy_auto_commit_is_pushed_and_settlement_records_final_head(self):
+        self.setup_deploy_remote()
+        self.store.set_settings({'auto_commit_main_after_deploy': True})
+        self.request_manual_deploy()
+        self.dispatch()
+        target = self.latest_batch()['target_commit']
+        (self.repo / 'release.txt').write_text('release output\n')
+        self.complete_deployment()
+        batch = self.latest_batch()
+        head = self.main_head()
+        self.assertNotEqual(head, target)
+        self.assertEqual((batch['state'], batch['target_commit']), ('settled', target))
+        self.assertEqual((self.remote_head(), self.row()['last_deployed_commit']), (head, head))
+        receipt = batch['post_deploy_commit']
+        self.assertEqual((receipt['state'], receipt['pushed'], receipt['commit']), ('committed', True, head))
+
+    def test_post_deploy_commit_push_failure_blocks_settlement_without_merging_remote(self):
+        self.setup_deploy_remote()
+        self.make_peer()
+        self.request_manual_deploy()
+        self.dispatch()
+        peer = self.advance_peer('concurrent-release.txt')
+        (self.repo / 'release.txt').write_text('committed by the deployment\n')
+        local = self.commit(self.repo, 'Commit during deployment')
+        self.complete_deployment()
+        batch = self.latest_batch()
+        receipt = batch['post_deploy_commit']
+        self.assertEqual((batch['state'], receipt['blocker'], receipt['pushed'], receipt['commit']),
+                         ('blocked', 'remote_push_failed', False, local))
+        self.assertEqual((self.main_head(), self.remote_head()), (local, peer))
+        self.assertIsNone(self.row()['last_deployed_commit'])
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
 
     def test_drains_both_merges_before_one_deployment_and_settles_both_jobs(self):
         first = self.add_merge('first')

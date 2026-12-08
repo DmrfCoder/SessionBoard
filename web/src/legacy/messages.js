@@ -601,6 +601,20 @@ function worktreeDeployEventNode(item){
     }
     card.append(sources)
   }
+  const sync=item.pre_deploy_sync;
+  const syncLabels={
+    synced:'部署前已同步远端',
+    pushed:'部署前已推送远端',
+    up_to_date:'部署前已与远端对齐',
+    blocked:'部署前同步远端受阻',
+    skipped:'已跳过部署前远端同步',
+  };
+  if(sync&&Object.hasOwn(syncLabels,sync.state)&&!(sync.state==='skipped'&&sync.reason==='disabled')){
+    const receipt=worktreeNode('div',sync.message||syncLabels[sync.state],'worktree-pre-deploy-sync');
+    if(sync.state==='blocked')receipt.setAttribute('role','alert');
+    else receipt.classList.add('worktree-deploy-event-meta');
+    card.append(receipt)
+  }
   const commit=item.post_deploy_commit;
   if(commit){
     const receipt=worktreePostDeployCommit(commit);

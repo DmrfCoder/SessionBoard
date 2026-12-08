@@ -52,6 +52,10 @@ class _MainCheckoutDirty(WorktreeError):
     """The main checkout changed after a successful merge preview."""
 
 
+class _MainMergeConflict(WorktreeError):
+    """Git reported merge conflicts and the original checkout was restored."""
+
+
 def _git_env():
     env = {key: value for key, value in os.environ.items() if key not in _GIT_CONTEXT}
     env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
@@ -364,6 +368,175 @@ def _repo_lock(repo_root, worktrees_root):
         os.close(fd)
 
 
+def _remote_sync_receipt():
+    return {
+        'ok': True, 'state': 'skipped', 'branch': None, 'upstream': None, 'remote': None,
+        'remote_branch': None, 'before_commit': None, 'remote_commit': None, 'commit': None,
+        'pulled': False, 'pushed': False, 'merge_mode': None, 'reason': None, 'blocker': None,
+        'message': '', 'at': time.time(),
+    }
+
+
+def _deploy_upstream(root, branch, receipt):
+    remote = _output(root, 'config', '--get', '--', f'branch.{branch}.remote', check=False)
+    merge_ref = _output(root, 'config', '--get', '--', f'branch.{branch}.merge', check=False)
+    valid_branch = (merge_ref.startswith('refs/heads/')
+                    and _git(root, 'check-ref-format', merge_ref, check=False).returncode == 0)
+    remote_branch = merge_ref.removeprefix('refs/heads/') if valid_branch else None
+    receipt.update(remote=remote or None, remote_branch=remote_branch,
+                   upstream=f'{remote}/{remote_branch}' if remote and remote_branch else None)
+    if remote == '.':
+        receipt.update(reason='local_upstream', message='主干跟踪本地分支，已跳过远端同步')
+    elif not remote and not _output(root, 'remote'):
+        receipt.update(reason='no_remote', message='仓库未配置 Git 远端，已跳过远端同步')
+    elif not remote or not valid_branch:
+        receipt.update(reason='no_upstream', message='主干未配置有效远端上游，已跳过远端同步')
+    else:
+        return remote, merge_ref
+    return None, None
+
+
+def _deploy_checkout_current(root, branch, commit, active_main_fn=None):
+    return bool(branch and commit and (active_main_fn is None or not active_main_fn(root))
+                and _branch(root) == branch and _commit(root, 'HEAD', check=False) == commit
+                and not _operation_in_progress(root) and not dirty_files(root))
+
+
+def _push_deploy_commit(root, branch, remote, merge_ref, commit, timeout):
+    upstream = _output(root, 'for-each-ref', '--format=%(refname)%09%(upstream)', '--', _local_ref(branch))
+    tracking_ref = dict(line.split('\t', 1) for line in upstream.splitlines()).get(_local_ref(branch), '')
+    if not tracking_ref.startswith('refs/remotes/') or _git(
+            root, 'check-ref-format', tracking_ref, check=False).returncode:
+        tracking_ref = None
+    previous = _commit(root, tracking_ref, check=False) if tracking_ref else None
+    result = _git(root, 'push', '--porcelain', '--no-force', '--no-follow-tags', '--recurse-submodules=no',
+                  '--', remote, f'{commit}:{merge_ref}', check=False, timeout=timeout)
+    if result.returncode:
+        # Porcelain distinguishes concurrent branch updates from hook and protected-branch rejections.
+        rejected = f'!\t{commit}:{merge_ref}\t[rejected] '
+        retry = any(line in (rejected + '(non-fast-forward)', rejected + '(fetch first)')
+                    for line in os.fsdecode(result.stdout).splitlines())
+        return False, retry
+    if tracking_ref:
+        # Push normally updates this ref itself. Fence the fallback against concurrent fetches.
+        _git(root, 'update-ref', '--no-deref', '--', tracking_ref, commit, previous or '0' * len(commit), check=False)
+    return True, False
+
+
+def _fetch_deploy_commit(root, remote, merge_ref, timeout):
+    refs = _git(root, 'ls-remote', '--heads', '--', remote, merge_ref, timeout=timeout).stdout.splitlines()
+    if not any(line.partition(b'\t')[2] == os.fsencode(merge_ref) for line in refs):
+        return None
+    # A per-fetch ref avoids consuming FETCH_HEAD from a concurrent Git operation.
+    fetched_ref = f'refs/tower/deploy-fetch/{uuid.uuid4().hex}'
+    try:
+        _git(root, 'fetch', '--no-tags', '--no-prune', '--no-prune-tags', '--no-recurse-submodules',
+             '--no-write-fetch-head', '--',
+             remote, f'{merge_ref}:{fetched_ref}', timeout=timeout)
+        return _commit(root, fetched_ref)
+    finally:
+        _git(root, 'update-ref', '-d', '--', fetched_ref, check=False)
+
+
+def sync_main_with_remote_before_deploy(repo_root, *, expected_branch=None, expected_commit=None, active_main_fn=None,
+                                        store=None, data_dir=None, timeout=120, max_attempts=2) -> dict:
+    """Bring the checked-out main branch and its configured upstream to one deployable commit."""
+    receipt = _remote_sync_receipt()
+
+    def blocked(blocker, message):
+        return {**receipt, 'ok': False, 'state': 'blocked', 'blocker': blocker, 'message': message}
+
+    try:
+        root = resolve_repo_root(repo_root)
+        if not root:
+            return blocked('invalid_repo', '未找到部署对应的 Git 主目录')
+        branch, head = _branch(root), _commit(root, 'HEAD', check=False)
+        receipt.update(branch=branch, before_commit=head or None, commit=head or None)
+        if ((expected_branch and branch != expected_branch) or (expected_commit and head != expected_commit)
+                or not _deploy_checkout_current(root, branch, head, active_main_fn)):
+            return blocked('main_checkout_changed', '主仓状态已变化，无法同步远端，请检查后重试部署')
+        remote, merge_ref = _deploy_upstream(root, branch, receipt)
+        if not remote:
+            return receipt
+        locks = _worktrees_root(data_dir, store)
+        attempts = max(1, max_attempts)
+        for attempt in range(attempts):
+            try:
+                remote_commit = _fetch_deploy_commit(root, remote, merge_ref, timeout)
+            except WorktreeError:
+                return blocked('remote_fetch_failed', '部署前读取或拉取远端上游失败，请检查远端配置、网络与访问权限')
+            receipt['remote_commit'] = remote_commit
+            with _repo_lock(root, locks):
+                if (not _deploy_checkout_current(root, branch, head, active_main_fn)
+                        or _deploy_upstream(root, branch, {}) != (remote, merge_ref)):
+                    return blocked('main_checkout_changed', '同步期间主仓或上游设置已变化，请检查后重试部署')
+                if head == remote_commit:
+                    return {**receipt, 'state': 'synced' if receipt['pulled'] else 'up_to_date',
+                            'message': '主干与远端上游已对齐'}
+                if remote_commit and not _ancestor(root, remote_commit, head):
+                    mode = 'ff-only' if _ancestor(root, head, remote_commit) else 'merge'
+                    if mode == 'merge':
+                        common = _git(root, 'merge-base', '--', head, remote_commit, check=False)
+                        if common.returncode == 1:
+                            return blocked('unrelated_histories', '本地主干与远端上游没有共同祖先，已阻止部署')
+                        if common.returncode != 0:
+                            return blocked('remote_merge_failed', '无法判断本地主干与远端上游的共同祖先')
+                    try:
+                        _merge_in_main(root, mode, remote_commit, None, receipt['upstream'])
+                    except _MainMergeConflict:
+                        return blocked('remote_merge_conflict', '部署前合并远端上游发生冲突，已回滚主干合并')
+                    except WorktreeError:
+                        return blocked('remote_merge_failed', '部署前合并远端上游失败，请核对主仓 Git 状态')
+                    head = _commit(root, 'HEAD')
+                    receipt.update(commit=head, pulled=True, merge_mode=mode)
+                    if mode == 'ff-only':
+                        return {**receipt, 'state': 'synced', 'message': f'主干已快进到远端提交 {head[:8]}'}
+            try:
+                pushed, retry = _push_deploy_commit(root, branch, remote, merge_ref, head, timeout)
+            except WorktreeError:
+                pushed, retry = False, False
+            if pushed:
+                return {**receipt, 'state': 'synced' if receipt['pulled'] else 'pushed', 'pushed': True,
+                        'message': f'部署目标 {head[:8]} 已推送至远端上游'}
+            if not retry or attempt + 1 == attempts:
+                message = '远端上游持续更新，部署前推送失败，请重试部署' if retry else (
+                    '部署前推送远端上游失败，请检查网络、写权限及分支保护')
+                return blocked('remote_push_failed', message)
+    except (WorktreeError, OSError):
+        return blocked('git_error', '部署前远端同步异常，请核对主仓 Git 状态')
+
+
+def push_main_to_remote(repo_root, *, expected_branch=None, expected_commit=None, store=None, data_dir=None,
+                        timeout=120) -> dict:
+    """Push a post-deployment commit without merging code that has yet to be deployed."""
+    receipt = _remote_sync_receipt()
+
+    def blocked(message):
+        return {**receipt, 'ok': False, 'state': 'blocked', 'blocker': 'remote_push_failed', 'message': message}
+
+    try:
+        root = resolve_repo_root(repo_root)
+        if not root:
+            return blocked('未找到部署对应的 Git 主目录，无法推送部署后的提交')
+        with _repo_lock(root, _worktrees_root(data_dir, store)):
+            branch, head = _branch(root), _commit(root, 'HEAD', check=False)
+            receipt.update(branch=branch, before_commit=head or None, commit=head or None)
+            if ((expected_branch and branch != expected_branch) or (expected_commit and head != expected_commit)
+                    or not _deploy_checkout_current(root, branch, head)):
+                return blocked('部署后主仓状态已变化，请核对分支、提交和工作区后重试')
+            remote, merge_ref = _deploy_upstream(root, branch, receipt)
+        if not remote:
+            return receipt
+        pushed, retry = _push_deploy_commit(root, branch, remote, merge_ref, head, timeout)
+        if pushed:
+            return {**receipt, 'state': 'pushed', 'pushed': True, 'message': f'部署后提交 {head[:8]} 已推送至远端上游'}
+        if retry:
+            return blocked('部署后推送失败：远端上游已有新提交，请在下次部署前同步')
+    except (WorktreeError, OSError):
+        pass
+    return blocked('部署后推送远端上游失败，请检查网络、写权限及分支保护')
+
+
 def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_message=None, expected_branch=None,
                                   max_untracked_bytes=DEFAULT_AUTO_COMMIT_MAX_UNTRACKED_BYTES,
                                   store=None, data_dir=None) -> dict:
@@ -374,7 +547,7 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
     def blocked(blocker, message, *, blockers=None, flagged_files=None):
         return {
             'ok': False, 'state': 'blocked', 'blocker': blocker, 'blockers': blockers or [blocker],
-            'flagged_files': flagged_files or [], 'branch': branch, 'pushed': False, 'message': message,
+            'flagged_files': flagged_files or [], 'branch': branch, 'commit': None, 'pushed': False, 'message': message,
         }
 
     def clean():
@@ -839,7 +1012,10 @@ def _merge_in_main(root, mode, head, commit_message, branch):
             if staged.returncode == 1:
                 _git(root, 'commit', '-m', commit_message or f'Squash {branch}', timeout=120)
     except WorktreeError as exc:
+        conflicted = False
         try:
+            if mode == 'merge':
+                conflicted = bool(_git(root, 'ls-files', '--unmerged', check=False).stdout)
             if (git_dir / 'MERGE_HEAD').exists():
                 _git(root, 'merge', '--abort', timeout=120)
             else:
@@ -849,6 +1025,8 @@ def _merge_in_main(root, mode, head, commit_message, branch):
                 (git_dir / 'SQUASH_MSG').unlink(missing_ok=True)
         except (WorktreeError, OSError) as rollback_exc:
             raise WorktreeError(f'{exc}\n主仓合并回滚失败：{rollback_exc}') from rollback_exc
+        if conflicted:
+            raise _MainMergeConflict(str(exc)) from exc
         raise
 
 
