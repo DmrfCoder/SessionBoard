@@ -11,13 +11,35 @@ import shutil
 from claude_launch import startup_screen
 
 
+APP_AGY_CANDIDATES = (
+    Path('/Applications/Gemini.app/Contents/Helpers/agy'),
+    Path('/Applications/Antigravity.app/Contents/Resources/app/bin/agy'),
+    Path('/Applications/Antigravity.app/Contents/Resources/bin/agy'),
+)
+
+
+def _agy_candidates():
+    home = Path.home()
+    return (
+        home / '.local/bin/agy',
+        Path('/usr/local/bin/agy'),
+        *APP_AGY_CANDIDATES,
+        home / 'Applications/Gemini.app/Contents/Helpers/agy',
+        home / 'Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+        home / 'Applications/Antigravity.app/Contents/Resources/bin/agy',
+    )
+
+
 def resolve_agy():
     found = shutil.which('agy')
     if found and os.access(found, os.X_OK):
         return found
-    for candidate in (Path.home() / '.local/bin/agy', Path('/usr/local/bin/agy')):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    for candidate in _agy_candidates():
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
     return None
 
 
