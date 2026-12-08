@@ -7557,7 +7557,17 @@ def _is_deterministic_routine_ops(brief: str, *, is_revision: bool = False) -> b
     return bool(_OPS_DETERMINISTIC_ROUTINE_RE.search(text))
 
 
-def _apply_aiden_61_dynamic_route(routed, *, action, is_revision):
+def _has_active_review_revise(review_history) -> bool:
+    """Return True when any tracked review slice still has an unresolved REVISE verdict."""
+    if not isinstance(review_history, dict):
+        return False
+    return any(
+        isinstance(v, dict) and str(v.get('verdict') or '').strip().upper() == 'REVISE'
+        for v in review_history.values()
+    )
+
+
+def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
     """Route Codex @1-2 (ops / first-round code) and @qa through Aiden 6.1 when configured."""
     if routed.get('host') != 'codex':
         return routed
@@ -7567,7 +7577,7 @@ def _apply_aiden_61_dynamic_route(routed, *, action, is_revision):
     current_model = (routed.get('model') or '').strip()
     if current_model not in {'', 'gpt-6.2-sol'}:
         return routed
-    if base_id == '1-2' and action == 'code' and bool(is_revision):
+    if base_id == '1-2' and action == 'code' and bool(is_rework):
         if app_server_bridge._read_aiden_gw_config():
             routed['model'] = current_model or 'gpt-6.2-sol'
             routed['aiden_61_rework_escalated'] = True
@@ -7592,6 +7602,7 @@ def _route_dynamic_delegation(
     team_cfg=None,
     write_role_ids=None,
     is_revision=False,
+    is_rework=None,
     batch_review_role_ids=None,
     batch_write_role_ids=None,
 ):
@@ -7707,7 +7718,8 @@ def _route_dynamic_delegation(
         routed['review_routed_from'] = review_routed_from
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
-    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_revision=is_revision)
+    effective_rework = bool(is_revision) if is_rework is None else bool(is_rework)
+    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework)
     return routed
 
 
@@ -8685,6 +8697,11 @@ def _run_dynamic_flow(
 
         def _route_item(idx):
             item = delegations[idx]
+            explicit_rework = bool(
+                _has_active_review_revise(review_history)
+                or gate_rejects > 0
+                or _REVISION_BRIEF_RE.search(item[1] or '')
+            )
             return _route_dynamic_delegation(
                 item,
                 coord_id,
@@ -8696,6 +8713,7 @@ def _run_dynamic_flow(
                     or gate_rejects > 0
                     or _REVISION_BRIEF_RE.search(item[1] or '')
                 ),
+                is_rework=explicit_rework,
                 batch_review_role_ids=batch_review_role_ids,
                 batch_write_role_ids=batch_write_role_ids,
             )
