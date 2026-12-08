@@ -1059,7 +1059,9 @@ class WhitelistTest(unittest.TestCase):
         for path in (
             '/api/worktrees/preflight', '/api/worktrees/preference',
             *(session_worktree + '/' + operation for operation in
-              ('merge-preview', 'merge', 'remove', 'wait-promote', 'wait-cancel')),
+              ('merge-preview', 'merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy',
+               'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue',
+               'remove', 'wait-promote', 'wait-cancel')),
         ):
             self.assertOnly('POST', path, 'application/json', 16 * 1024)
             self.assertNoQuery('POST', path, 'application/json', 2)
@@ -1252,6 +1254,9 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/worktree/resolve-conflict', (), j, 16 * k, None),
             ('POST', s + '/worktree/skip-integration', (), j, 16 * k, None),
             ('POST', s + '/worktree/integrator-deploy', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-troubleshoot', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-dismiss-blocker', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-cancel-queue', (), j, 16 * k, None),
             ('POST', s + '/worktree/remove', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-promote', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
@@ -1419,6 +1424,19 @@ class ConnectorFlowTest(unittest.TestCase):
         status, _, body = device.request('POST', S + '/followup', [('content-type', 'application/json')], payload)
         self.assertEqual((status, json.loads(body)['sha256']), (200, hashlib.sha256(payload).hexdigest()))
         self.assertEqual(self.h.local.last()['bytes'], len(payload))
+
+    def test_integrator_recovery_actions_forward_body_and_reject_query(self):
+        device, _, _ = self.paired_session()
+        payload = json.dumps({'prompt': '检查远端权限', 'batch_id': 'blocked-test'}).encode()
+        for action in ('integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
+            path = S + '/worktree/' + action
+            status, _, body = device.request('POST', path, [('content-type', 'application/json')], payload)
+            self.assertEqual((status, json.loads(body)['sha256']), (200, hashlib.sha256(payload).hexdigest()))
+            self.assertEqual(self.h.local.last()['path'], path)
+            previous = self.h.local.last()
+            status, _, _ = device.request('POST', path + '?batch_id=bad', [('content-type', 'application/json')], b'{}')
+            self.assertEqual(status, 400)
+            self.assertEqual(self.h.local.last(), previous, 'rejected query must not reach local server')
 
     def test_identity_headers_and_transition_rules(self):
         device, identity, _ = self.paired_session()

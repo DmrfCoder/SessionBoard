@@ -83,7 +83,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
-WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|remove|wait-promote|wait-cancel|settings)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|remove|wait-promote|wait-cancel|settings)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -478,7 +478,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     question_views = []
     readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     with server.lock:
-        deployments = worktree.deployment_records(server)
+        records = worktree.worktree_store(server).list_worktrees()
+        deployments = worktree.deployment_records(server, records=records)
+        conflicts = worktree.conflict_records(server, records=records)
         hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
         if prune_children:
             for cid in child_ids:
@@ -542,7 +544,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['pinned_at'] = pinned_at
             task['content_stamp'] = content_stamp(
                 server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
-                deploy_records=deployments,
+                deploy_records=deployments, conflict_records=conflicts,
             )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
@@ -652,9 +654,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     worktree.annotate_sessions(server, sessions)
     for task in summaries:
         sid = task['session_id']
-        has_unread = task.pop('app_unread', False)
-        task['unread'] = (task.get('status') == 'completed' and has_unread
-                          and (task.get('last_activity_at') or task.get('updated_at') or 0) > read_markers.get(sid, 0))
+        task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread'):
+            task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))
     summaries.sort(key=lambda task: (task.get('last_activity_at') or task.get('updated_at') or 0, task['session_id']),
                    reverse=True)
@@ -1150,7 +1152,7 @@ def get_messages(self, path, match):
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
     if task is not None and not task.get('is_repo_integrator'):
-        landed = [m for m in raw_messages if not m.get('worktree_deploy_child')]
+        landed = [m for m in raw_messages if not (m.get('worktree_deploy_child') or m.get('worktree_conflict_child'))]
         if include_question_cards:
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
@@ -1490,7 +1492,26 @@ def post_followup(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
     if worktree_integrator.integrator_row(self.server, sid):
-        self.send_json(409, {'error': '请通过集成与发布总览发起部署'})
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权操作集成与发布'})
+            return
+        try:
+            if '?' in self.path:
+                raise worktree.WorktreeRequestError('该接口不接受查询参数')
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+        except worktree.WorktreeRequestError as exc:
+            self.send_json(exc.status, exc.body)
+            return
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': 'invalid json'})
+            return
+        self.send_json(status, body)
         return
     target = teams.resolve_single_model_target(sid)
     self.handle_followup(sid)

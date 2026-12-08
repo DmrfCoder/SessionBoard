@@ -65,6 +65,54 @@ class GitWorktreeFixture(unittest.TestCase):
         }
 
 
+class RemoteSyncErrorTests(GitWorktreeFixture):
+    def test_sanitize_error_detail_removes_controls_and_redacts_before_truncating(self):
+        detail = worktree.sanitize_error_detail(
+            '\x00\x07\x1b[31mfetch\x1b[0m\tfailed\n'
+            'https://alice:demo-pass@example.test/ and http://demo-user@example.test/\n'
+            'Authorization: Basic demo-basic\nAuthorization:\n  Basic demo-folded\n'
+            'Bearer demo-bearer ghp_demo_pat glpat-demo_token glpat_demo_token x-access-token:demo-access'
+        )
+        self.assertEqual(detail, 'fetch\tfailed\nhttps://***@example.test/ and http://***@example.test/\n'
+                         'Authorization: ***\nAuthorization:***\nBearer *** *** *** *** x-access-token:***')
+        self.assertIsNone(worktree.sanitize_error_detail('\x00\x7f\n '))
+        truncated = worktree.sanitize_error_detail('ghp_demo_really_long_value ' + 'a' * 80, max_chars=30)
+        self.assertTrue(truncated.startswith('*** '))
+        self.assertTrue(truncated.endswith('…（已截断）'))
+        self.assertEqual(len(truncated), 30)
+
+    def test_fetch_failure_and_checkout_change_return_diagnostic_detail(self):
+        self.git(self.repo, 'config', 'branch.main.remote', 'origin')
+        self.git(self.repo, 'config', 'branch.main.merge', 'refs/heads/main')
+        with patch.object(worktree, '_fetch_deploy_commit', side_effect=worktree.WorktreeError(
+            'fatal: failed to reach https://user:demo-password@example.test/repo (timed out)',
+        )):
+            result = worktree.sync_main_with_remote_before_deploy(self.repo, store=self.store)
+        self.assertEqual(result['blocker'], 'remote_fetch_failed')
+        self.assertIn('https://***@example.test/repo (timed out)', result['error_detail'])
+        self.assertNotIn('demo-password', result['error_detail'])
+
+        (self.repo / 'dirty.txt').touch()
+        changed = worktree.sync_main_with_remote_before_deploy(self.repo, store=self.store)
+        self.assertEqual(changed['blocker'], 'main_checkout_changed')
+        self.assertIn('dirty.txt', changed['error_detail'])
+
+    def test_post_deploy_push_records_stderr_and_porcelain_hook_failure(self):
+        remote = self.root / 'remote.git'
+        self.git(self.root, 'init', '--bare', str(remote))
+        self.git(self.repo, 'remote', 'add', 'origin', str(remote))
+        self.git(self.repo, 'config', 'branch.main.remote', 'origin')
+        self.git(self.repo, 'config', 'branch.main.merge', 'refs/heads/main')
+        hook = remote / 'hooks' / 'pre-receive'
+        hook.write_text("#!/bin/sh\necho 'Release policy X7 blocked ghp_demo_hook_token' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        result = worktree.push_main_to_remote(self.repo, store=self.store)
+        self.assertEqual((result['state'], result['blocker']), ('blocked', 'remote_push_failed'))
+        self.assertIn('Release policy X7 blocked ***', result['error_detail'])
+        self.assertIn('pre-receive hook declined', result['error_detail'])
+        self.assertNotIn('demo_hook_token', result['error_detail'])
+
+
 class MainAutoCommitTests(GitWorktreeFixture):
     def test_full_commit_adds_modifies_and_removes_files_without_pushing(self):
         removed = self.repo / 'removed.txt'

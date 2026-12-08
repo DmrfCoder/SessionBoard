@@ -186,7 +186,9 @@ def build_summary(board):
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     team_ids, _, _ = teams.runtime_flags()
     with board.lock:
-        deployments = worktree.deployment_records(board)
+        records = worktree.worktree_store(board).list_worktrees()
+        deployments = worktree.deployment_records(board, records=records)
+        conflicts = worktree.conflict_records(board, records=records)
         hidden_deploys = worktree.hidden_deploy_session_ids(board, records=deployments)
         rollout_paths = getattr(board, 'rollout_paths', {})
         read_markers = getattr(board, 'read_markers', {})
@@ -223,6 +225,8 @@ def build_summary(board):
             if not visible:
                 continue
 
+            if record := conflicts.get(sid):
+                item = worktree.apply_conflict_activity_guard(board, item, record)
             if record := deployments.get(sid):
                 item = dict(item)
                 worktree.project_deploy_activity(board, item, record)
@@ -281,9 +285,7 @@ def build_summary(board):
                     needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                 needs_input = needs_input or bool(team.get('checkpoint'))
 
-            seen_at = read_markers.get(sid, 0)
-            is_unread = (status == 'completed' and item.get('app_unread', False)
-                         and item.get('last_activity_at', item.get('updated_at', 0)) > seen_at)
+            is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
             if is_unread:
                 unread_count += 1
 

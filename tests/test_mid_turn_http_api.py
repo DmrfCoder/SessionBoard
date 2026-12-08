@@ -285,6 +285,28 @@ class MidTurnHttpApiTests(unittest.TestCase):
                 self.assert_queue(sid, head_id, request_id)
                 self.assertEqual(followup_outbox.request_status(sid, request_id)['status'], 'queued')
 
+    def test_worktree_conflict_turn_keeps_business_followups_queued(self):
+        agy = self.session('antigravity', origin='app', endpoint='antigravity_app')
+        self.board.followups[agy] = {
+            'status': 'running', 'transport': 'app_sidecar', 'client_request_id': 'worktree_conflict_repair',
+        }
+        team = self.session('codex')
+        ctx = self.team(team)
+        teams.update_team_state(team, active_internal_worktree_task='resolve_conflict')
+
+        with patch.object(agy_app, 'direct_bridge_available', return_value=True):
+            capabilities = self.capabilities()
+            for sid, provider in ((agy, 'antigravity'), (team, 'team')):
+                with self.subTest(provider=provider):
+                    self.assertFalse(capabilities[sid])
+                    request_id = f'{provider}_user_followup'
+                    self.queue_followup(sid, request_id, provider=provider)
+                    status, body = self.send_now(sid, request_id)
+                    self.assertEqual(status, 409, body)
+                    self.assert_queue(sid, request_id)
+        self.assertFalse(ctx.mid_turn_inbox)
+        self.assertFalse(ctx.stop_event.is_set())
+
     def test_native_antigravity_updates_waiting_head_and_accepts_next_turn(self):
         sid = self.session('antigravity', origin='app', endpoint='antigravity_app')
         path = f'/api/sessions/{sid}/followup'

@@ -1,6 +1,7 @@
 """Capability checks for delivering a follow-up to a running host turn."""
 from app_server_bridge import AppServerBridge
 
+from tatai.core.transcripts import is_worktree_conflict_request
 from tatai.hosts.antigravity.state import effective_antigravity_transport
 
 
@@ -145,6 +146,8 @@ def session_supports_mid_turn_followup(
             board, session_id, team_info=team_info, antigravity_mode=antigravity_mode,
             antigravity_bridge_ready=antigravity_bridge_ready,
         ))
+    if is_worktree_conflict_request({'request_id': state.get('client_request_id')}):
+        return False
     return single_session_supports_mid_turn_followup(
         board, target_sid,
         task=task, antigravity_mode=antigravity_mode,

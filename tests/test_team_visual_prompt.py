@@ -17,25 +17,31 @@ class TeamVisualPromptTests(unittest.TestCase):
         return prompt
 
     def test_model_family_wins_over_host_with_host_defaults(self):
+        svg_preference = '优先用结构化 `svg`，需要交互时用 `html-visual`。'
         cases = [
-            ('codex', 'gemini-4-neon-high', '优先用 `html-visual`，可用标签页、点击展开详情或图例高亮'),
-            ('antigravity', '', '优先用 `html-visual`，可用标签页'),
-            ('antigravity', 'anthropic/claude-opus-4', '优先用 `html-visual` 交互图或精排 `svg`'),
-            ('claude', '', '优先用 `html-visual` 交互图或精排 `svg`'),
-            ('antigravity', 'gpt-6.2-sol', '优先用结构化 `svg`，需要交互时用 `html-visual`'),
-            ('claude', 'openai/o3-mini', '优先用结构化 `svg`'),
-            ('antigravity', 'codex', '优先用结构化 `svg`'),
-            ('codex', '', '优先用结构化 `svg`'),
+            ('codex', 'gemini-4-neon-high', '优先用 `html-visual`。'),
+            ('antigravity', '', '优先用 `html-visual`。'),
+            ('antigravity', 'anthropic/claude-opus-4', '优先用 `html-visual` 或精排 `svg`。'),
+            ('claude', '', '优先用 `html-visual` 或精排 `svg`。'),
+            ('antigravity', 'gpt-6.2-sol', svg_preference),
+            ('claude', 'openai/o3-mini', svg_preference),
+            ('antigravity', 'codex', svg_preference),
+            ('codex', '', svg_preference),
         ]
         for host, model, preference in cases:
             with self.subTest(host=host, model=model):
                 prompt = self._worker_prompt(host, model)
-                self.assertIn(preference, prompt)
-                self.assertIn('Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏', prompt)
-                self.assertIn('除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块', prompt)
-                self.assertNotIn('极简直线流程', prompt)
-                self.assertIn('单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片', prompt)
-                self.assertIn('`100vh`（含 `min-height: 100vh`）', prompt)
+                guidance = next(line for line in prompt.splitlines() if line.startswith('图示能更直观'))
+                self.assertTrue(guidance.startswith(
+                    '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
+                    '简单文字或列表能说清时不必强画。' + preference
+                ))
+                self.assertIn('除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。', guidance)
+                for phrase in ('极简直线流程', '可用标签页', '点击展开详情', '图例高亮'):
+                    self.assertNotIn(phrase, guidance)
+                self.assertIn('单文件100%自包含，禁外部CDN、远程字体、外链图片', guidance)
+                self.assertIn('100vh、min-height: 100vh', guidance)
+                self.assertLess(len(guidance), 200)
 
     def test_read_only_work_has_conditional_guidance_and_preserves_receipt_rules(self):
         for role, action in [('researcher', 'research'), ('reviewer', 'review')]:
@@ -43,7 +49,8 @@ class TeamVisualPromptTests(unittest.TestCase):
                 prompt = self._worker_prompt(
                     'antigravity', '', role_id=role, instruction='核对改动', action_mode=action,
                 )
-                guidance = next(line for line in prompt.splitlines() if line.startswith('需要图解时'))
+                guidance = next(line for line in prompt.splitlines() if line.startswith('图示能更直观'))
+                self.assertIn('简单文字或列表能说清时不必强画。', guidance)
                 self.assertLess(len(guidance), 200)
                 self.assertIn('回执纪律（铁证即止 + 精简回传）', prompt)
 

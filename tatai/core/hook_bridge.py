@@ -270,10 +270,11 @@ def _payload(board, event, provider, host_root):
     active_is_coord = state.get('active_role_is_coordinator')
     active_role_id = teams.base_role_id(state.get('active_role_id')) if state.get('active_role_id') else None
     is_delegated_subslot = bool(
-        (isinstance(role_key, str) and '#' in role_key)
+        any(isinstance(key, str) and '#' in key for key in (role_key, event.get('team_role_id')))
+        or teams.normalize_action_mode(event.get('team_action_mode'))
         or (slot_for_worker and (
             slot_for_worker.get('slot_id')
-            or teams.normalize_action_mode(slot_for_worker.get('action_mode')) in {'review', 'plan', 'research', 'code', 'ops'}
+            or teams.normalize_action_mode(slot_for_worker.get('action_mode'))
         ))
     )
     entry_acting_as_coordinator = bool(
@@ -330,6 +331,15 @@ def _payload(board, event, provider, host_root):
     workflow_read_only = workflow_read_only or any(
         event.get(flag) is True for flag in ('enforce_workflow_read_only', 'workflow_read_only')
     )
+    team_turn_read_only = bool(state.get('turn_read_only')) or event.get('team_turn_read_only') is True
+    app_final_gate = _is_app_final_gate(event, sid, host_root)
+    # A workflow turn can mark its coordinator's slot read-only for the host sandbox.
+    # Keep that restriction at turn scope so Shell commands reach the fail-closed policy check.
+    workflow_coordinator_only = bool(
+        team and coordinator is True and not subagent and not is_delegated_subslot
+        and not app_final_gate and workflow_turn and (workflow_read_only or team_turn_read_only)
+        and (role_spec or {}).get('permission_mode') != 'read_only'
+    )
     payload.update(
         provider=provider, hook_event_name=event['hook_event_name'], session_id=sid,
         root_session_id=team_root if team else host_root, native_session_id=native_id,
@@ -338,12 +348,16 @@ def _payload(board, event, provider, host_root):
         workflow_request_id=workflow_id if isinstance(workflow_id, str) and workflow_id.startswith('workflow_') else None,
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
         is_coordinator=coordinator,
-        team_turn_read_only=bool(state.get('turn_read_only')) or event.get('team_turn_read_only') is True,
-        team_worker_read_only=permission == 'read_only' or event.get('team_worker_read_only') is True,
-        team_role_read_only=event.get('team_role_read_only') is True or (
-            provider == 'antigravity' and (
-                _is_app_final_gate(event, sid, host_root)
-                or (bool(team) and _team_role_read_only(event, config, role_id, role_key, slot_for_worker))
+        team_turn_read_only=team_turn_read_only,
+        team_worker_read_only=event.get('team_worker_read_only') is True or (
+            not workflow_coordinator_only and permission == 'read_only'
+        ),
+        team_role_read_only=not workflow_coordinator_only and (
+            event.get('team_role_read_only') is True or (
+                provider == 'antigravity' and (
+                    app_final_gate
+                    or (bool(team) and _team_role_read_only(event, config, role_id, role_key, slot_for_worker))
+                )
             )
         ),
     )
