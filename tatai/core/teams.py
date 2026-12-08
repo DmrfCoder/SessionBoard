@@ -4635,8 +4635,7 @@ def parse_user_mention(prompt, roles):
 
 MAX_DELTA_CHARS = 14000
 _ROLE_REPLY_DELTA_CHARS = 2400
-_DELTA_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
-_DELTA_FENCE_LANGUAGE_RE = re.compile(r'[a-zA-Z0-9_+#.-]+')
+_MARKDOWN_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
 _HTML_DOCUMENT_START_RE = re.compile(
     r'<(?:html(?=[ \t\n\f\r/>])|!doctype(?=[ \t\n\f\r]))', re.IGNORECASE | re.ASCII,
 )
@@ -4737,27 +4736,89 @@ def _is_visual_html_document(source):
             raw_text = tag
 
 
-def _iter_delta_html_fences(text):
-    """Yield HTML/SVG fence spans while consuming every other Markdown fence as code."""
+def _iter_markdown_fences(text):
+    """Yield top-level fenced blocks, including a final fence left open at EOF."""
     opening = None
-    for match in _DELTA_FENCE_RE.finditer(text):
+    for match in _MARKDOWN_FENCE_RE.finditer(text):
         marker, info = match.groups()
         if opening:
             start, delimiter, language, body_start = opening
-            if marker.startswith(delimiter) and not info.rstrip(' ').strip('`~'):
-                if language:
-                    yield start, match.end(), language, body_start, match.start()
+            if marker.startswith(delimiter) and not info.strip(' \t'):
+                yield start, match.end(), language, body_start, match.start()
                 opening = None
         elif marker[0] == '~' or '`' not in info:
-            token = _DELTA_FENCE_LANGUAGE_RE.match(info.lstrip(_JS_TRIM_SPACE))
-            language = token.group().lower() if token else ''
-            if language != 'html' and language not in _VISUAL_DELTA_LABELS:
-                language = ''
+            tokens = info.strip(_JS_TRIM_SPACE).split(None, 1)
+            language = tokens[0].lower() if tokens else ''
             opening = match.start(), marker, language, match.end()
     if opening:
         start, _, language, body_start = opening
-        if language:
-            yield start, len(text), language, body_start, len(text)
+        yield start, len(text), language, body_start, len(text)
+
+
+_MERMAID_LANGUAGES = {'mermaid', 'mmd'}
+
+
+def contains_mermaid_fence(text):
+    return any(language in _MERMAID_LANGUAGES for _, _, language, _, _ in _iter_markdown_fences(text or ''))
+
+
+def _strip_mermaid_fences(text):
+    parts = []
+    pos = 0
+    for start, end, language, _, _ in _iter_markdown_fences(text):
+        if language in _MERMAID_LANGUAGES:
+            parts.extend((text[pos:start], '（已省略未请求的 Mermaid 图。）'))
+            pos = end
+    return ''.join([*parts, text[pos:]])
+
+
+_MERMAID_NAME = r'(?<![a-z0-9_.+#-])(?:mermaid|mmd)(?![a-z0-9_+#-]|\.[a-z0-9])'
+_MERMAID_FORMAT = rf'[`“"\']?{_MERMAID_NAME}[`”"\']?'
+_MERMAID_VISUAL = r'(?:svg|html(?:-visual)?)(?![a-z0-9_-])'
+_MERMAID_REQUEST_RE = re.compile(
+    rf'(?:用|使用|采用|改用|切换到|输出|生成|画|绘制|给我|给出|提供|制作|需要)'
+    rf'[ \t]*(?:(?:一[张个幅]|格式为)[ \t]*)?{_MERMAID_FORMAT}'
+    rf'|(?:绘制|画|输出|生成|给我|提供)[^。！？、，；\n]{{0,12}}(?:的|用)[ \t]*{_MERMAID_FORMAT}'
+    rf'|(?:请[ \t]*)?{_MERMAID_FORMAT}[ \t]*(?:格式(?:输出|绘制)|画(?:图|流程图))'
+    rf'|\b(?:use|draw|render|generate|create|output|produce|provide|show|give\s+me|switch\s+to)\s+'
+    rf'(?:(?:me|a|an|the|one)\s+)*{_MERMAID_FORMAT}'
+    rf'|\b(?:i(?:[’\']d|\s+would)\s+like|i\s+(?:want|need))\s+(?:a|an|the)\s+{_MERMAID_FORMAT}'
+    rf'|\b(?:draw|render|generate|create|output|show)\b[^.!?;,\n]{{0,45}}'
+    rf'\b(?:in|with|using)\s+{_MERMAID_FORMAT}',
+    re.IGNORECASE,
+)
+_MERMAID_DENIAL_RE = re.compile(
+    rf'(?:不(?:要|用|必|能|再|允许|建议|准|需要|想|可|应|使用|采用|输出|生成|画|绘制|提供|制作)'
+    rf'|禁止|别|去掉|删除|取消|避免)[^。！？、，；：\n]{{0,16}}'
+    rf'{_MERMAID_FORMAT}'
+    rf'|\b(?:no|not|never|cannot|(?:don|can|couldn|won|wouldn|shouldn|mustn|doesn|didn)[’\']t'
+    rf'|without|avoid|forbid|disable|remove|omit|instead\s+of)\b'
+    rf'[^.!?;,\n]{{0,38}}{_MERMAID_FORMAT}'
+    rf'|{_MERMAID_FORMAT}[^。！？、，；：.!?;,\r\n]{{0,8}}(?:改成|改为|换成|换为|替换(?:为|成))'
+    rf'[ \t]*[`“"\']?{_MERMAID_VISUAL}'
+    rf'|\b(?:replace|switch\s+from|change|convert)\s+(?:(?:the|a|an|this|that)\s+)?{_MERMAID_FORMAT}'
+    rf'(?:\s+(?:diagram|chart|flowchart|graph|block|code)){{0,2}}\s+(?:with|to|into)\s+[`"\']?{_MERMAID_VISUAL}',
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_mermaid(*texts):
+    """Look for an affirmative format request and give an explicit denial precedence."""
+    requested = False
+    for text in texts:
+        if not text:
+            continue
+        parts = []
+        pos = 0
+        for start, end, _, _, _ in _iter_markdown_fences(text):
+            parts.extend((text[pos:start], '\n'))
+            pos = end
+        prose = ''.join([*parts, text[pos:]])
+        prose = re.sub(r'^ {0,3}>[^\r\n]*', '', prose, flags=re.MULTILINE)
+        if _MERMAID_DENIAL_RE.search(prose):
+            return False
+        requested |= bool(_MERMAID_REQUEST_RE.search(prose))
+    return requested
 
 
 def _summarize_role_reply(text):
@@ -4768,7 +4829,9 @@ def _summarize_role_reply(text):
     remaining = _ROLE_REPLY_DELTA_CHARS
     truncated = False
     pos = 0
-    for start, end, language, body_start, body_end in _iter_delta_html_fences(source):
+    for start, end, language, body_start, body_end in _iter_markdown_fences(source):
+        if language != 'html' and language not in _VISUAL_DELTA_LABELS:
+            continue
         body = source[body_start:body_end]
         label = _VISUAL_DELTA_LABELS.get(language)
         if language == 'html' and _is_visual_html_document(body):
@@ -4879,8 +4942,8 @@ def _worker_visual_guidance(role_spec):
     return (
         '需要图解时，Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏。'
         + preference
-        + '仅在用户明确要求或极简直线流程（≤10 节点）时使用 `mermaid`。'
-        '图表须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片等外部资源。'
+        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
+        '须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片。'
         '禁用 `100vh`（含 `min-height: 100vh`）。'
     )
 

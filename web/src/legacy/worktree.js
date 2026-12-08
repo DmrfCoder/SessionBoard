@@ -934,7 +934,8 @@ function worktreePostDeployCommit(postCommit){
       break;
     case 'committed': {
       const shortCommit=commit?.slice(0,8);
-      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+'未自动推送远端）';
+      const pushStatus=postCommit.pushed===true?'已推送远端':'未自动推送远端';
+      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+pushStatus+'）';
       tone=' worktree-auto-merge-success';
       break
     }

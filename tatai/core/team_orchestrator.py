@@ -4836,6 +4836,7 @@ def _execute_role_attempt(
     effort_override=None,
     codex_options=None,
     defer_terminal_commit=False,
+    allow_terminal_mermaid=True,
     turn_start_seq=0,
     force_fresh=False,
     direct_user_target=False,
@@ -4873,7 +4874,9 @@ def _execute_role_attempt(
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
         and role['id'] in {coord_id, entry_id}
     )
-    defer_terminal_commit = bool(defer_terminal_commit and is_coordinator and not turn_read_only)
+    defer_terminal_commit = bool(
+        defer_terminal_commit and is_coordinator and (not turn_read_only or not allow_terminal_mermaid)
+    )
     phase_label = phase_label or role.get('phase_label', '')
     with board.lock:
         root_task = dict(board.sessions.get(root_sid) or {})
@@ -5271,7 +5274,7 @@ def _execute_role_attempt(
             phase_label=phase_label or None,
             active_worker_sid=None,
             active_worker_baseline=0,
-            hold_coordinator_draft=defer_terminal_commit,
+            hold_coordinator_draft=defer_terminal_commit or defer_commit or not allow_terminal_mermaid,
             active_role_can_delegate=bool(allow_delegation),
             active_role_is_coordinator=is_coordinator,
             active_harness=planned_harness,
@@ -5718,10 +5721,12 @@ def _execute_role_attempt(
         actual_harness,
         antigravity_transport_mode=get_antigravity_transport_mode(),
     )
-    if not defer_commit and not (
-        defer_terminal_commit and not delegations and not (actual_wait_supported and teams.parse_wait_directive(control_reply))
-    ):
-        _commit_role_reply(board, root_sid, role, result, clear_active_worker=not parallel_group)
+    terminal_reply = not delegations and not (actual_wait_supported and teams.parse_wait_directive(control_reply))
+    if not defer_commit and not (defer_terminal_commit and terminal_reply):
+        _commit_role_reply(
+            board, root_sid, role, result, clear_active_worker=not parallel_group,
+            allow_mermaid=allow_terminal_mermaid or not terminal_reply,
+        )
     if worker_sid == root_sid and not callable(worker_executor):
         # The live transcript must keep its final phase until the reply is in the ledger.
         now_reset = time.time()
@@ -5746,11 +5751,20 @@ def _execute_role_attempt(
     return result
 
 
-def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_active_worker=False):
+def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_active_worker=False, allow_mermaid=True):
     meta = dict(result['reply_meta'])
     if gate_meta is not None:
         meta['final_gate'] = gate_meta
-    seq = teams.append_ledger_entry(root_sid, 'role_reply', result['raw_reply'], role_id=role['id'], meta=meta)
+    reply = result['raw_reply']
+    if not allow_mermaid:
+        reply = teams._strip_mermaid_fences(reply)
+        # Display cleanup can expose a leading fence by dropping envelopes or indentation.
+        if reply == result['raw_reply']:
+            clean_reply = result['clean_reply']
+            cleaned = teams._strip_mermaid_fences(clean_reply)
+            if cleaned != clean_reply:
+                reply = cleaned
+    seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
     if clear_active_worker:
         teams.update_team_state(
             root_sid, active_worker_sid=None, active_worker_baseline=0, hold_coordinator_draft=False,
@@ -5759,6 +5773,34 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
     teams.advance_worker_cursor(root_sid, cursor_role_id, seq)
     result['seq'] = seq
     board.bump_event_seq()
+
+
+def _mermaid_allowed_for_turn(user_goal, turn_user_text):
+    # A short follow-up can recover an earlier goal without granting a new format request.
+    current_goal = goal_anchor.strip_continue_goal_prefix(user_goal)
+    if current_goal != (user_goal or '').strip():
+        current_goal = ''
+    return teams.user_explicitly_requested_mermaid(current_goal, turn_user_text)
+
+
+def _mermaid_guard_bounce_count(root_sid, turn_start_seq):
+    return int(any(
+        entry['entry_kind'] == 'system' and (entry.get('meta') or {}).get('unsolicited_mermaid_guard')
+        for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    ))
+
+
+def _mermaid_rewrite_instruction(board, root_sid, role, bounce_count):
+    teams.append_ledger_entry(
+        root_sid, 'system', '结单前检测到用户本轮未要求的 Mermaid 图，已退回改写。',
+        role_id=role['id'], meta={'unsolicited_mermaid_guard': True, 'bounce_count': bounce_count},
+    )
+    board.bump_event_seq()
+    return (
+        '请重新输出本轮最终回复，保留所有已经核实的事实、验证结果和结论。'
+        '将未获用户要求的 Mermaid 图改写为单文件自包含的 `svg` 或 `html-visual`，或用文字表达同一内容。'
+        '请只改写回复，禁止输出 `mermaid` 或 `mmd` 代码块。'
+    )
 
 
 def _build_handoff_instruction(prev_role, prev_res, next_role, *, next_phase_label='', user_goal='', role_mandates=None):
@@ -6087,6 +6129,8 @@ def _run_pipeline_flow(
     start_idx=0,
     stage_plan=None,
     user_goal='',
+    turn_start_seq=0,
+    turn_user_text=None,
     role_mandates=None,
     harness_override=None,
     role_harness_overrides=None,
@@ -6116,11 +6160,16 @@ def _run_pipeline_flow(
 
     teams.update_team_state(root_sid, total_stages=len(plan), revision_count=revisions_used)
     pipeline_attaches = dict(resume_worker_attaches or {})
+    allow_mermaid = _mermaid_allowed_for_turn(
+        user_goal, user_instruction if turn_user_text is None else turn_user_text,
+    )
+    mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
 
     while idx < len(plan):
         stage = plan[idx]
         role = stage['role']
         is_gate = bool(stage['review_gate']) and idx > 0
+        guard_final_stage = idx == len(plan) - 1 and not allow_mermaid
         phase_label = stage['phase_label']
         active_override = overrides.get(role['id'])
         p_verify, p_verify_source = _resolve_step_verify_mode(
@@ -6160,6 +6209,7 @@ def _run_pipeline_flow(
                 root_req_id=root_req_id,
                 stop_event=stop_event,
                 worker_executor=worker_executor,
+                defer_commit=guard_final_stage,
                 verify_mode=p_verify,
                 verify_source=p_verify_source,
                 resume_attach=step_attach,
@@ -6180,7 +6230,15 @@ def _run_pipeline_flow(
             )
         first_step = False
 
-        if is_gate and res['verdict'] == 'REVISE' and revisions_used < max_revisions:
+        needs_revision = is_gate and res['verdict'] == 'REVISE' and revisions_used < max_revisions
+        if guard_final_stage:
+            if not needs_revision and mermaid_guard_bounces < 1 and teams.contains_mermaid_fence(res['clean_reply']):
+                mermaid_guard_bounces += 1
+                current_instruction = _mermaid_rewrite_instruction(board, root_sid, role, mermaid_guard_bounces)
+                continue
+            _commit_role_reply(board, root_sid, role, res, clear_active_worker=True, allow_mermaid=False)
+
+        if needs_revision:
             revisions_used += 1
             teams.update_team_state(root_sid, revision_count=revisions_used)
             bounce_idx = idx - 1
@@ -8277,6 +8335,8 @@ def _run_dynamic_flow(
     last_bounced_verify_write_seq = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
+    allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
+    mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
 
     while budget_hops <= hop_budget or pending_coordinator_summary:
@@ -8349,7 +8409,8 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=gate_enabled,
+                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1),
+                    allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
                     state_lock=state_lock,
@@ -8451,14 +8512,26 @@ def _run_dynamic_flow(
                                 pending_coordinator_summary = True
                                 current_prompt = missing_verify['instruction']
                                 continue
+                if (
+                    not allow_mermaid and mermaid_guard_bounces < 1
+                    and budget_hops < hop_budget and not _stage_budget_reached()
+                    and teams.contains_mermaid_fence(res['clean_reply'])
+                ):
+                    mermaid_guard_bounces += 1
+                    pending_coordinator_summary = True
+                    current_prompt = _mermaid_rewrite_instruction(board, root_sid, current_role, mermaid_guard_bounces)
+                    continue
                 audit = _audit_closing_reply(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
-                )
+                ) if gate_enabled else None
                 if not audit or audit['gate_verdict'] != 'REJECT':
-                    _commit_role_reply(board, root_sid, current_role, res, gate_meta=audit, clear_active_worker=True)
+                    _commit_role_reply(
+                        board, root_sid, current_role, res, gate_meta=audit,
+                        clear_active_worker=True, allow_mermaid=allow_mermaid,
+                    )
                     return 'completed'
                 gate_rejects += 1
                 pre_gate_budget_baseline = _ConvergenceTracker(
@@ -9831,6 +9904,8 @@ def start_team_turn(
                         start_idx=next_idx,
                         stage_plan=cp.get('pending_stage_plan') or None,
                         user_goal=saved_goal,
+                        turn_start_seq=turn_start_seq,
+                        turn_user_text=st.get('last_user_prompt') or user_text,
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
                         role_harness_overrides=cp.get('role_harness_overrides') or None,
@@ -9886,6 +9961,8 @@ def start_team_turn(
                         start_idx=0,
                         stage_plan=parsed['stage_plan'],
                         user_goal=user_goal,
+                        turn_start_seq=turn_start_seq,
+                        turn_user_text=user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
                         root_req_id=req_id,
@@ -9902,6 +9979,8 @@ def start_team_turn(
                         start_idx=0,
                         stage_plan=parsed.get('stage_plan') or None,
                         user_goal=user_goal,
+                        turn_start_seq=turn_start_seq,
+                        turn_user_text=user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
                         root_req_id=req_id,

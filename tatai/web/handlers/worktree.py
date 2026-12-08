@@ -43,7 +43,8 @@ _TURN_BLOCK_MESSAGES = {
 _GC_INTERVAL = 300
 _DIRTY_PROBE_INTERVAL = 5
 _DEPLOY_PENDING_TIMEOUT = 120
-_SETTING_KEYS = {'auto_merge_on_complete', 'auto_commit_main_after_deploy', 'enforce_isolated_writes'}
+_SETTING_KEYS = {'auto_merge_on_complete', 'auto_commit_main_after_deploy', 'enforce_isolated_writes',
+                 'sync_remote_before_deploy'}
 _MAIN_READONLY_HOSTS = {'codex', 'claude', 'antigravity'}
 _DEPLOY_CONSTRAINT = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT
 
@@ -825,6 +826,7 @@ def _preflight(board, cwd, host, base_ref=None, *, channel=None, uses_claude=Fal
             'supports_main_readonly': bool(root and host in _MAIN_READONLY_HOSTS),
             'settings': settings, 'default_auto_merge_on_complete': settings['auto_merge_on_complete'],
             'default_auto_commit_main_after_deploy': settings['auto_commit_main_after_deploy'],
+            'default_sync_remote_before_deploy': settings['sync_remote_before_deploy'],
             'quota_bytes': worktree.DEFAULT_THRESHOLDS['max_total_quota_bytes']}
 
 
@@ -1589,8 +1591,8 @@ def _pending_handoff(record):
 
 def _commit_receipt(branch, state, message, *, blocker=None, **fields):
     return {
-        'commit': None, 'flagged_files': [], **fields, 'branch': branch, 'state': state,
-        'blocker': blocker, 'message': message, 'pushed': False, 'at': time.time(),
+        'commit': None, 'flagged_files': [], 'pushed': False, **fields, 'branch': branch, 'state': state,
+        'blocker': blocker, 'message': message, 'at': time.time(),
     }
 
 
@@ -1654,12 +1656,25 @@ def _run_post_deploy_commit(board, store, job):
             )
             receipt = _commit_receipt(
                 result.get('branch') or branch, result['state'], result['message'], blocker=result.get('blocker'),
-                **{key: result[key] for key in ('commit', 'flagged_files', 'reason', 'file_count') if key in result},
+                **{key: result[key] for key in ('commit', 'flagged_files', 'reason', 'file_count', 'pushed') if key in result},
             )
+            if result['state'] == 'committed' and store.get_settings()['sync_remote_before_deploy']:
+                pushed = worktree.push_main_to_remote(
+                    root, expected_branch=receipt['branch'], expected_commit=receipt['commit'], store=store,
+                )
+                receipt = _apply_post_deploy_push(receipt, pushed)
+                deployment_blocked = not pushed['ok']
     except Exception:
         _LOG.exception('Post-deployment commit failed for %s', job['sid'])
         receipt = _commit_receipt(branch, 'blocked', '部署后自动提交异常，请检查主仓 Git 状态', blocker='git_error')
     _save_post_deploy_commit(board, store, job, receipt, deployment_blocked=deployment_blocked)
+
+
+def _apply_post_deploy_push(receipt, pushed):
+    if pushed['state'] == 'skipped':
+        return {**receipt, 'reason': pushed['reason']}
+    return {**receipt, 'pushed': pushed['pushed'], 'state': receipt['state'] if pushed['ok'] else pushed['state'],
+            'blocker': pushed['blocker'], 'message': pushed['message']}
 
 
 def _queue_post_deploy_commit(board, store, jobs, sid, root, branch, *, record_id=None, handoff=None):
@@ -2574,6 +2589,7 @@ def get_worktrees(handler, path, match):
                    for record in store.list_worktrees()]
         return 200, {'ok': True, 'worktrees': records, 'settings': settings,
                      'default_auto_commit_main_after_deploy': settings['auto_commit_main_after_deploy'],
+                     'default_sync_remote_before_deploy': settings['sync_remote_before_deploy'],
                      'waiters': [public_waiter(row) for row in worktree_queue.list_waiters(store)],
                      'managed_total_bytes': store.managed_total_bytes(),
                      'quota_bytes': worktree.DEFAULT_THRESHOLDS['max_total_quota_bytes'],

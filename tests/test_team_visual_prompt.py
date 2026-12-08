@@ -32,7 +32,8 @@ class TeamVisualPromptTests(unittest.TestCase):
                 prompt = self._worker_prompt(host, model)
                 self.assertIn(preference, prompt)
                 self.assertIn('Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏', prompt)
-                self.assertIn('仅在用户明确要求或极简直线流程（≤10 节点）时使用 `mermaid`', prompt)
+                self.assertIn('除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块', prompt)
+                self.assertNotIn('极简直线流程', prompt)
                 self.assertIn('单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片', prompt)
                 self.assertIn('`100vh`（含 `min-height: 100vh`）', prompt)
 
@@ -45,6 +46,79 @@ class TeamVisualPromptTests(unittest.TestCase):
                 guidance = next(line for line in prompt.splitlines() if line.startswith('需要图解时'))
                 self.assertLess(len(guidance), 200)
                 self.assertIn('回执纪律（铁证即止 + 精简回传）', prompt)
+
+
+class MermaidGuardParsingTests(unittest.TestCase):
+    def test_mermaid_fence_parses_top_level_markers_and_language_tokens(self):
+        for text in (
+            '```mermaid\nflowchart TD\n```',
+            '说明\r\n   ~~~~ MMD title="流程"\r\ngraph TD\r\n~~~~~\t',
+            '````MeRmAiD example\n```\ngraph TD',
+            '~~~markdown\n```mermaid\ngraph TD\n```\n~~~\n```mmd\ngraph TD\n```',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(teams.contains_mermaid_fence(text))
+
+    def test_examples_and_inline_code_are_not_mermaid_fences(self):
+        for text in (
+            None, '请说明 `mermaid` 语法', '前缀 ```mermaid\n',
+            '    ```mermaid\n    graph TD\n    ```',
+            '````markdown\n```mermaid\ngraph TD\n```\n````',
+            '~~~text\n```mermaid\ngraph TD\n```',
+            '````text\n````~~~\n```mermaid\ngraph TD\n```',
+            '```mermaid `invalid`\ngraph TD\n```',
+            '```mermaid-js\ngraph TD\n```', '~~~mermaid:example\ngraph TD\n~~~',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(teams.contains_mermaid_fence(text))
+
+    def test_requires_an_affirmative_mermaid_request(self):
+        for text in (
+            '用 mermaid 画', '请输出 Mermaid 流程图', '直接给我一张 `mmd` 图',
+            '请画一个简单的 Mermaid 图', '流程图用Mermaid',
+            'draw a mermaid diagram', 'Generate the flowchart in Mermaid.', "I'd like a Mermaid diagram.",
+            '不要写说明，图用 Mermaid', 'No explanation, use `mermaid`.',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(teams.user_explicitly_requested_mermaid(text))
+        for text in (
+            'mermaid', '解释 Mermaid 与 SVG 的区别', 'why is Mermaid showing again?',
+            '```text\nuse mermaid\n```', '> 用 Mermaid 画\n这是什么规则？',
+            '把 Mermaid 改成 SVG', '把 `mermaid` 图改为 `html-visual`',
+            'replace Mermaid with SVG', 'switch from Mermaid to HTML',
+            '不要画 mermaid', '禁止使用 Mermaid', '别用 mermaid', '不用 mermaid',
+            '去掉 mermaid', '取消 mermaid', '避免 mermaid', '不需要用 Mermaid', '不想用 Mermaid',
+            'no mermaid', "don't draw a mermaid diagram", 'do not use mermaid',
+            'never use mermaid', 'draw without mermaid', 'avoid mermaid', 'forbid mermaid', 'disable mermaid',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(teams.user_explicitly_requested_mermaid(text))
+        self.assertFalse(teams.user_explicitly_requested_mermaid('用 Mermaid 画', '本轮请不要用 Mermaid'))
+
+    def test_direct_negation_is_not_an_affirmative_request(self):
+        for text in (
+            '不能用 mermaid', '不能输出 mermaid', '不再用 mermaid', '不使用 mermaid', '不采用 mermaid',
+            '不输出 mermaid', '不生成 mermaid', '不画 mermaid', '不绘制 mermaid', '不提供 mermaid', '不制作 mermaid',
+            'cannot use mermaid', "can't use mermaid", 'couldn’t use mermaid', "won't draw mermaid",
+            'wouldn’t render mermaid', "shouldn't output mermaid", 'mustn’t produce mermaid',
+            "doesn't use mermaid", 'didn’t generate mermaid',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(teams.user_explicitly_requested_mermaid(text))
+                self.assertFalse(teams.user_explicitly_requested_mermaid('请用 Mermaid 画流程图', text))
+
+    def test_replacing_a_mermaid_diagram_overrides_an_earlier_request(self):
+        for earlier, followup in (
+            ('请用 mermaid 画流程图', '把 mermaid 流程图改成 svg'),
+            ('请输出 Mermaid 流程图', '把 `mermaid` 代码块换成 `html-visual`'),
+            ('请用 mermaid 画流程图', '把Mermaid流程图改成SVG图'),
+            ('draw a mermaid diagram', 'replace the mermaid diagram with svg'),
+            ('draw a mermaid diagram', 'convert mermaid flowchart to html-visual'),
+            ('draw a mermaid diagram', 'change this Mermaid code block into HTML'),
+        ):
+            with self.subTest(followup=followup):
+                self.assertTrue(teams.user_explicitly_requested_mermaid(earlier))
+                self.assertFalse(teams.user_explicitly_requested_mermaid(earlier, followup))
 
 
 class TeamVisualDeltaTests(unittest.TestCase):

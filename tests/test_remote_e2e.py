@@ -1600,6 +1600,7 @@ if DEPS:
             self.assertEqual(json.loads(raw)['settings'], {
                 'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': False,
                 'enforce_isolated_writes': True,
+                'sync_remote_before_deploy': True,
             })
             st, _, raw = dev.request('GET', '/api/worktrees')
             self.assertEqual(st, 200, raw)
