@@ -584,11 +584,55 @@ def _already_merged(root, branch, head, target, meta):
     )
 
 
-def _commit_list(cwd, *revisions):
-    result = _git(cwd, 'log', '-z', '--max-count=200', '--format=%H%x00%s', *revisions, '--')
+def _commit_list(cwd, *revisions, limit=200):
+    limit_args = (f'--max-count={limit}',) if limit is not None else ()
+    result = _git(cwd, 'log', '-z', *limit_args, '--format=%H%x00%s', *revisions, '--')
     fields = result.stdout.removesuffix(b'\0').split(b'\0') if result.stdout else []
     return [{'commit': os.fsdecode(sha), 'subject': subject.decode('utf-8', 'replace')}
             for sha, subject in zip(fields[::2], fields[1::2])]
+
+
+def _collect_merge_changes(root, before_commit, head_commit, merged_commit, *,
+                           already_merged=False, effective_mode=None):
+    """Summarize the source history and the net diff at the target."""
+    mechanical_prefixes = ('chore(worktree): auto-save before merge (', 'Squash ',
+                           'Merge branch ', 'Merge commit ')
+    try:
+        commits, files = [], []
+        if not already_merged and before_commit != merged_commit:
+            # Prefer commits from the source branch, including when squash creates a new commit.
+            commits = _commit_list(root, '--no-merges', f'{before_commit}..{head_commit}', limit=None)
+            if not commits and head_commit != merged_commit:
+                commits = _commit_list(root, '--no-merges', f'{before_commit}..{merged_commit}', limit=None)
+            paths = _git(root, 'diff', '--name-only', '-z', before_commit, merged_commit, '--').stdout
+            # Git paths can contain non-UTF-8 bytes. The summary is stored as SQLite text.
+            files = [path.decode('utf-8', 'replace') for path in paths.split(b'\0') if path]
+    except (WorktreeError, OSError):
+        return {}
+
+    subject = next((subject for commit in commits if (subject := commit['subject'].strip())
+                    and subject != 'Save Worktree changes' and not subject.startswith(mechanical_prefixes)), '')
+    empty = not commits and not files
+    return {
+        'summary': '无新增代码改动' if empty else subject[:160],
+        'summary_source': 'empty' if empty else 'commit' if subject else '',
+        'commit_count': len(commits), 'file_count': len(files),
+        'commits': [{'hash': commit['commit'][:8], 'subject': commit['subject'][:160]} for commit in commits[:12]],
+        'files_preview': files[:8], 'auto_saved_only': bool(commits and not subject),
+    }
+
+
+def _already_merged_changes(meta, *, root, target_branch, head_commit, target_commit, cleaned=False):
+    prior_merged = bool(cleaned or (
+        meta.get('merged_target') == target_branch and meta.get('merged_commit')
+        and (not head_commit or meta.get('merged_head') == head_commit)
+    ))
+    if prior_merged:
+        previous = meta.get('last_merge_changes')
+        if isinstance(previous, dict) and previous and previous.get('summary_source') != 'empty':
+            return dict(previous)
+        return {}
+    return _collect_merge_changes(root, target_commit, head_commit, target_commit, already_merged=True)
 
 
 def _unprotected_commits(record, path, head, base):
@@ -1040,6 +1084,7 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
                     return {'ok': False, 'error': '目标分支已缺少原合回提交，请核对后再部署',
                             'blockers': ['invalid_target_branch']}
                 preview = {'target_branch': target_branch, 'head_commit': meta.get('merged_head'),
+                           'target_commit': target,
                            'already_merged': True, 'target_checked_out_in_main': True}
                 merged_commit = target
             else:
@@ -1073,10 +1118,22 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         except WorktreeError as exc:
             return {'ok': False, 'error': str(exc)}
 
+        if preview['already_merged']:
+            merge_changes = _already_merged_changes(
+                meta, cleaned=cleaned, root=root, target_branch=preview['target_branch'],
+                head_commit=preview['head_commit'], target_commit=preview['target_commit'],
+            )
+        else:
+            merge_changes = _collect_merge_changes(
+                root, preview['target_commit'], preview['head_commit'], merged_commit,
+                effective_mode=preview.get('effective_mode'),
+            )
         merge_meta = {
             'merged_target': preview['target_branch'],
             'merged_head': preview['head_commit'], 'merged_commit': merged_commit, 'auto_merge_armed': False,
         }
+        if merge_changes:
+            merge_meta['last_merge_changes'] = merge_changes
         if (meta.get('auto_merge') or {}).get('state') == 'queued':
             merge_meta['auto_merge'] = {**meta['auto_merge'], 'state': 'merged', 'blocker': '', 'blockers': [],
                                         'merged_commit': merged_commit, 'target_branch': preview['target_branch'],
@@ -1094,7 +1151,7 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
             **record, 'status': status, 'meta': {**record['meta'], **merge_meta},
         }
         result = {**preview, **stash_receipt, 'ok': True, 'status': status,
-                  'merged_commit': merged_commit, 'record': merged}
+                  'merged_commit': merged_commit, 'record': merged, 'merge_changes': merge_changes}
         if cleanup_after and not cleaned:
             cleanup = _remove_worktree(merged, worktrees_root, force=False, delete_branch=True, store=store)
             result['cleanup'] = cleanup
@@ -1204,8 +1261,14 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             head, target = _commit(checkout, 'HEAD'), _commit(root, target_ref)
             result_fields['head_commit'] = head
             if not dirt and _already_merged(root, branch, head, target, meta):
-                return finish('skipped', {'merged_target': branch, 'merged_head': head, 'merged_commit': target},
-                              reason='no_changes', merged_commit=target)
+                merge_changes = _already_merged_changes(
+                    meta, root=root, target_branch=branch, head_commit=head, target_commit=target,
+                )
+                fields = {'merged_target': branch, 'merged_head': head, 'merged_commit': target}
+                if merge_changes:
+                    fields['last_merge_changes'] = merge_changes
+                return finish('skipped', fields,
+                              reason='no_changes', merged_commit=target, merge_changes=merge_changes)
             if _branch(root) == branch:
                 if active_main_fn is not None and active_main_fn(root):
                     return blocked('main_checkout_busy')
@@ -1242,8 +1305,13 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             return blocked('git_error', message=str(exc))
 
         merged_head = preview['head_commit']
+        merge_changes = _collect_merge_changes(
+            root, preview['target_commit'], merged_head, merged_commit,
+            already_merged=preview['already_merged'], effective_mode=preview['effective_mode'],
+        )
         return finish('merged', {'merged_target': branch, 'merged_head': merged_head,
-                                'merged_commit': merged_commit}, merged_commit=merged_commit,
+                                'merged_commit': merged_commit, 'last_merge_changes': merge_changes},
+                      merged_commit=merged_commit, merge_changes=merge_changes,
                       merged_head=merged_head, merge_mode_used=preview['effective_mode'],
                       message=f'已自动合回 {branch}')
 

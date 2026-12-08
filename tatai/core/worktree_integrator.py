@@ -50,14 +50,47 @@ def ensure_repo_integrator(store, repo_root, *, host='codex'):
         return _ensure_in_tx(store, conn, root, host)
 
 
-def record_merge_event(board, record, result, *, deploy_requested=False, job_id=None, manual=False):
+def _resolve_change_summary(merge_changes, *, deploy_summary=None):
+    changes = merge_changes or {}
+    summary, source = changes.get('summary'), changes.get('summary_source')
+    if summary and source == 'commit':
+        return summary, 'commit'
+    if source == 'empty' or (changes.get('commit_count') == 0 and changes.get('file_count') == 0):
+        return '无新增代码改动', 'empty'
+    deploy_summary = (deploy_summary or '').strip()
+    if deploy_summary and deploy_summary != '随本批主干一并发布':
+        try:
+            uuid.UUID(deploy_summary)
+        except ValueError:
+            return deploy_summary[:160], 'deploy_summary'
+    if files := changes.get('files_preview'):
+        names = '、'.join(os.path.basename(path) for path in files[:2])
+        count = changes.get('file_count') or len(files)
+        suffix = f' 等 {count} 个文件' if count >= 3 else ''
+        return f'更新 {names}{suffix}', 'files'
+    return '', ''
+
+
+def _merge_change_fields(merge_changes, *, deploy_summary=None):
+    summary, source = _resolve_change_summary(merge_changes, deploy_summary=deploy_summary)
+    changes = merge_changes or {}
+    return {
+        'change_summary': summary, 'change_summary_source': source,
+        'commit_count': changes.get('commit_count'), 'file_count': changes.get('file_count'),
+        'commits': changes.get('commits') or [], 'files_preview': changes.get('files_preview') or [],
+    }
+
+
+def record_merge_event(board, record, result, *, deploy_requested=False, job_id=None, manual=False,
+                       deploy_summary=None):
     from tatai.web.handlers import worktree as handlers
 
     store = _store(board)
     with board.lock, store._write() as conn:
         row = _ensure_in_tx(store, conn, os.path.realpath(record['repo_root']), record['host'])
         source = handlers._record_sid(record)
-        title = record['meta'].get('title') or (board.sessions.get(source) or {}).get('title') or source
+        task = board.sessions.get(source) or {}
+        title = task.get('custom_title') or task.get('title') or record['meta'].get('title') or source
         events = row['meta'].get('events', [])
         if job_id and any(event.get('job_id') == job_id for event in events):
             return
@@ -70,6 +103,10 @@ def record_merge_event(board, record, result, *, deploy_requested=False, job_id=
         }
         if job_id:
             event['job_id'] = job_id
+        changes = result.get('merge_changes')
+        fields = _merge_change_fields(changes, deploy_summary=None if deploy_summary == source else deploy_summary)
+        if changes or fields['change_summary']:
+            event.update(fields)
         _save_integrator(store, conn, row, meta={**row['meta'], 'events': [*events, event][-50:]})
 
 
@@ -237,7 +274,8 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
     job, handoff = job or {}, handoff or {}
     sid = job.get('bound_session_id') or handlers._record_sid(record)
     task = board.sessions.get(sid) or {}
-    title = task.get('title') or record['meta'].get('title') or sid
+    record_meta = record['meta']
+    title = task.get('custom_title') or task.get('title') or record_meta.get('title') or sid
     commit = job.get('merged_commit') or handoff.get('merged_commit')
     branch = job.get('target_branch') or handoff.get('target_branch')
     job_meta = job.get('meta') or {}
@@ -249,6 +287,10 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         else {'source': 'agent_handoff', 'deploy_summary': job.get('deploy_summary') or title}
     )
     snapshot = {'request': request} if (raw_request or is_implicit) else {}
+    changes = job_meta.get('merge_changes')
+    if not changes and record_meta.get('merged_commit') in (None, commit):
+        changes = record_meta.get('last_merge_changes')
+    deploy_summary = raw_request.get('deploy_summary') or raw_request.get('deploy_prompt') or job.get('deploy_summary')
     return {
         'record_id': record['session_id'], 'job_id': job.get('job_id'),
         'session_id': sid, 'title': title, 'branch_name': job.get('branch_name') or record['branch_name'],
@@ -256,9 +298,10 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         'request_at': handoff.get('request_at') or handoff.get('at') or job.get('updated_at'),
         'handoff': snapshot, 'implicit': is_implicit,
         'original_task': job_meta.get('deploy_context') or (
-            record['meta'].get('deferred_deploy_context') if handoff else None
+            record_meta.get('deferred_deploy_context') if handoff else None
         ),
         'request': request,
+        **_merge_change_fields(changes, deploy_summary=None if deploy_summary == sid else deploy_summary),
     }
 
 
@@ -381,6 +424,8 @@ def _implicit_prompt_section(sources, commit, budget):
             f'- 原会话：{source["session_id"]}｜标题：{title}｜'
             f'来源分支：{source["branch_name"]}｜已合入提交：{source["merged_commit"]}'
         )
+        if change_summary := source.get('change_summary'):
+            line += '｜改动摘要：' + ' '.join(change_summary.splitlines())
         remaining = count - index - 1
         reserved = len(summary(remaining)) + 1 if remaining else 0
         if used + len(line) + 1 + reserved > budget:
@@ -410,6 +455,8 @@ def _batch_request(row, batch, manual):
         context = f'原会话标题：{source["title"]}\n原任务摘要：{original[:1200]}\n部署要求：{requirement[:1200]}'
         if command := intent.get('blocked_command'):
             context += f'\n拦截命令（供核对）：{command!r}'
+        if change_summary := source.get('change_summary'):
+            context += '\n改动摘要：' + ' '.join(change_summary.splitlines())
         needs_authority = intent.get('source') in {'guard_blocked', 'agent_handoff'}
         details = (
             f'原会话：{source["session_id"]}\n来源分支：{source["branch_name"]}\n'
@@ -520,7 +567,12 @@ def _claim_batch(board, store, root, records):
                 'run_session_id': None, 'launch_id': str(uuid.uuid4()), 'batch_size': len(sources),
                 'job_ids': [s['job_id'] for s in sources if s['job_id']], 'sources': sources,
                 'source_sessions': [
-                    {key: s[key] for key in ('session_id', 'title', 'branch_name', 'merged_commit')} for s in sources
+                    {key: s[key] for key in (
+                        'session_id', 'title', 'branch_name', 'merged_commit', 'implicit',
+                        'change_summary', 'change_summary_source', 'commit_count', 'file_count', 'commits',
+                        'files_preview',
+                    )}
+                    for s in sources
                 ],
                 'started_at': None, 'completed_at': None, 'queued_at': time.time(),
                 'message': '已收集待发布改动，正在准备主干部署', 'post_deploy_commit': None,

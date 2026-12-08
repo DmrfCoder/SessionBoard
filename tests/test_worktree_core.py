@@ -239,6 +239,10 @@ class WorktreeCoreTests(GitWorktreeFixture):
         before = self.snapshot()
         skip = worktree.auto_merge_worktree(row, store=self.store, active_main_fn=lambda root: [root])
         self.assertEqual((skip['state'], skip['reason']), ('skipped', 'no_changes'))
+        self.assertEqual(skip['merge_changes'], {
+            'summary': '无新增代码改动', 'summary_source': 'empty', 'commit_count': 0, 'file_count': 0,
+            'commits': [], 'files_preview': [], 'auto_saved_only': False,
+        })
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
         self.store.update_worktree_meta(row['session_id'], {'auto_merge_on_complete': False})
@@ -267,6 +271,11 @@ class WorktreeCoreTests(GitWorktreeFixture):
             self.assertEqual(saved['status'], 'active')
             self.assertEqual(saved['meta']['merged_target'], 'main')
             self.assertEqual(saved['meta']['auto_merge']['merged_commit'], merged['merged_commit'])
+            changes = merged['merge_changes']
+            self.assertEqual(changes, saved['meta']['last_merge_changes'])
+            self.assertEqual((changes['summary'], changes['summary_source']), ('', ''))
+            self.assertTrue(changes['auto_saved_only'])
+            self.assertEqual((changes['commit_count'], changes['file_count']), (1, 2))
             self.assertEqual(worktree.dirty_files(path), [])
         self.assertTrue((self.repo / 'added.txt').is_file())
 
@@ -280,6 +289,21 @@ class WorktreeCoreTests(GitWorktreeFixture):
         result = worktree.auto_merge_worktree(row, store=self.store)
         self.assertEqual((result['state'], result['reason']), ('skipped', 'no_changes'))
         self.assertEqual(self.snapshot(), before)
+
+    def test_auto_merge_no_changes_reuses_previous_merge_summary(self):
+        row, path = self.create()
+        (path / 'example.txt').write_text('first turn\n')
+        self.commit(path, '保留首轮改动')
+        merged = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual(merged['state'], 'merged')
+        original = merged['merge_changes']
+        self.assertEqual((original['summary'], original['summary_source']), ('保留首轮改动', 'commit'))
+
+        result = worktree.auto_merge_worktree(merged['record'], store=self.store)
+
+        self.assertEqual((result['state'], result['reason']), ('skipped', 'no_changes'))
+        self.assertEqual(result['merge_changes'], original)
+        self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['last_merge_changes'], original)
 
     def test_auto_merge_uses_original_branch_when_main_checkout_switches(self):
         self.git(self.repo, 'branch', 'original')
@@ -548,6 +572,7 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['status'], 'cleaned')
         self.assertEqual(self.git(self.repo, 'rev-parse', 'target').stdout.strip(), head)
+        self.assertEqual(result['merge_changes']['commits'], [{'hash': head[:8], 'subject': 'isolated'}])
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(path.exists())
         self.assertEqual(self.store.get_worktree(row['session_id'])['status'], 'cleaned')
@@ -563,6 +588,10 @@ class WorktreeCoreTests(GitWorktreeFixture):
         result = worktree.merge_worktree(row, mode='merge', cleanup_after=False, store=self.store)
         self.assertTrue(result['ok'], result)
         self.assertEqual(self.git(self.repo, 'rev-list', '--parents', '-n', '1', 'HEAD').stdout.split()[1:], [main, isolated])
+        changes = result['merge_changes']
+        self.assertEqual(changes['summary'], 'isolated')
+        self.assertEqual((changes['commit_count'], changes['file_count']), (1, 1))
+        self.assertEqual(changes['files_preview'], ['worktree.txt'])
         self.assertTrue(path.exists())
         self.assertFalse(worktree.get_worktree_status(result['record'])['has_unmerged_unpushed'])
 
@@ -580,6 +609,90 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertEqual(self.git(self.repo, 'rev-list', '--count', 'HEAD').stdout.strip(), '2')
         self.assertFalse(path.exists())
         self.assertEqual(self.store.managed_total_bytes(), 0)
+
+    def test_squash_collects_source_commits_and_net_files_before_cleanup(self):
+        row, path = self.create()
+        (path / 'example.txt').write_text('transient change\n')
+        first = self.commit(path, '临时修改')
+        (path / 'example.txt').write_text('base\n')
+        (path / 'new\nfile.txt').write_text('net change\n')
+        second = self.commit(path, '修复合回转录')
+        (path / 'generated.txt').write_text('auto saved\n')
+        result = worktree.merge_worktree(row, mode='squash', commit_dirty=True, store=self.store)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(path.exists())
+        self.assertNotEqual(result['merged_commit'], second)
+        changes = result['merge_changes']
+        self.assertEqual((changes['summary'], changes['summary_source']), ('修复合回转录', 'commit'))
+        self.assertEqual((changes['commit_count'], changes['file_count']), (3, 2))
+        self.assertEqual(changes['commits'][1:], [
+            {'hash': second[:8], 'subject': '修复合回转录'}, {'hash': first[:8], 'subject': '临时修改'},
+        ])
+        self.assertEqual(changes['files_preview'], ['generated.txt', 'new\nfile.txt'])
+
+    def test_deferred_deploy_reuses_merge_summary_or_falls_back_for_legacy_records(self):
+        for cleanup, status in ((False, 'merged'), (True, 'cleaned')):
+            with self.subTest(status=status):
+                row, path = self.create(session_id=f'{status}-session')
+                (path / 'example.txt').write_text(f'{status} changes\n')
+                self.commit(path, f'Prepare {status}')
+                merged = worktree.merge_worktree(row, cleanup_after=cleanup, store=self.store)
+                self.assertTrue(merged['ok'], merged)
+                self.assertEqual(merged['status'], status)
+                original = merged['merge_changes']
+                self.assertEqual(original['summary'], f'Prepare {status}')
+
+                options = {'deferred_deploy': {'requested': True}, 'cleanup_after': False, 'store': self.store}
+                repeated = worktree.merge_worktree(merged['record'], **options)
+                self.assertTrue(repeated['ok'], repeated)
+                self.assertTrue(repeated['already_merged'])
+                self.assertEqual(repeated['merge_changes'], original)
+                self.assertEqual(repeated['record']['meta']['last_merge_changes'], original)
+
+                legacy_meta = dict(repeated['record']['meta'])
+                del legacy_meta['last_merge_changes']
+                legacy = self.store.update_worktree(row['session_id'], meta=legacy_meta)
+                result = worktree.merge_worktree(legacy, **options)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['merge_changes'], {})
+                self.assertNotIn('last_merge_changes', result['record']['meta'])
+
+    def test_first_manual_merge_of_empty_worktree_reports_no_changes(self):
+        row, _ = self.create()
+        result = worktree.merge_worktree(row, store=self.store)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['already_merged'])
+        changes = result['merge_changes']
+        self.assertEqual((changes['summary'], changes['summary_source']), ('无新增代码改动', 'empty'))
+        self.assertEqual((changes['commit_count'], changes['file_count']), (0, 0))
+        self.assertEqual(result['record']['meta']['last_merge_changes'], changes)
+
+    def test_merge_changes_counts_beyond_previews_and_finds_older_subject(self):
+        row, path = self.create()
+        (path / 'oldest.txt').write_text('oldest\n')
+        subject = '有效标题' * 50
+        self.commit(path, subject)
+        mechanical = ('Save Worktree changes', 'Squash branch', 'Merge branch main', 'Merge commit abc')
+        for index in range(12):
+            (path / f'{index:02d}.txt').write_text('mechanical\n')
+            self.commit(path, mechanical[index % len(mechanical)])
+        result = worktree.merge_worktree(row, store=self.store)
+        self.assertTrue(result['ok'], result)
+        changes = result['merge_changes']
+        self.assertEqual((changes['commit_count'], changes['file_count']), (13, 13))
+        self.assertEqual((len(changes['commits']), len(changes['files_preview'])), (12, 8))
+        self.assertEqual(changes['summary'], subject[:160])
+        self.assertFalse(changes['auto_saved_only'])
+
+    def test_merge_changes_falls_back_to_merged_range_and_tolerates_git_errors(self):
+        before = worktree._commit(self.repo, 'HEAD')
+        (self.repo / 'actual.txt').write_text('merged\n')
+        merged = self.commit(self.repo, '实际合回提交')
+        changes = worktree._collect_merge_changes(self.repo, before, before, merged)
+        self.assertEqual((changes['commit_count'], changes['summary']), (1, '实际合回提交'))
+        for error in (worktree.WorktreeError, OSError):
+            with self.subTest(error=error), patch.object(worktree, '_commit_list', side_effect=error):
+                self.assertEqual(worktree._collect_merge_changes(self.repo, before, merged, merged), {})
 
     def test_failed_merge_and_squash_commits_restore_main_checkout(self):
         for mode, hook_name in (('merge', 'commit-msg'), ('squash', 'pre-commit')):

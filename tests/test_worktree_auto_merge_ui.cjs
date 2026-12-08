@@ -38,6 +38,8 @@ class Element {
   get textContent() { return this.text + this.children.map(node => node.textContent).join(''); }
   set textContent(text) { this.text = String(text); this.children = []; }
   set innerHTML(value) { assert.fail('unexpected HTML assignment: ' + value); }
+  get style() { assert.fail('unexpected inline style access'); }
+  set style(value) { assert.fail('unexpected inline style assignment: ' + value); }
   setAttribute(name, value) {
     assert.notEqual(name, 'style', 'unexpected inline styles');
     this.attributes[name] = String(value);
@@ -1518,8 +1520,14 @@ test('integrator timeline keeps merge records and batch milestones visible while
   ];
   context.renderConversation();
   const [merge, first, firstProcess, second, secondProcess] = messages.children;
-  assert.match(merge.textContent, /已合回主干.*<img src=x> · tower\/fix → main · 12345678/);
-  assert.match(first.textContent, /第 1 批已发布（含 1 笔改动）.*目标分支 main · abcdef01.*<img src=x> · tower\/fix · 12345678/);
+  assert.equal(merge.querySelector('.worktree-event-kicker').textContent, '已合回主干');
+  assert.equal(merge.querySelector('.worktree-change-ref').textContent, 'main · 12345678');
+  assert.equal(merge.querySelector('.worktree-change-summary').textContent, '<img src=x>');
+  assert.match(merge.querySelector('.worktree-change-details').textContent, /tower\/fix → main/);
+  assert.equal(first.querySelector('.worktree-event-kicker').textContent, '第 1 批已发布（含 1 笔改动）');
+  assert.equal(first.querySelector('.worktree-change-ref').textContent, '目标分支 main · abcdef01');
+  assert.equal(first.querySelector('.worktree-change-summary').textContent, '<img src=x>');
+  assert.match(first.querySelector('.worktree-change-details').textContent, /tower\/fix → main/);
   assert.match(second.textContent, /第 2 批发布中/);
   assert.equal(firstProcess.firstChild.textContent, '第 1 批部署过程');
   assert.equal(firstProcess.open, false);
@@ -1532,4 +1540,184 @@ test('integrator timeline keeps merge records and batch milestones visible while
   context.openWorktreeBatch('integrator', 'batch-1', 1);
   context.renderConversation();
   assert.equal(scrolled, true);
+});
+
+function setupWorktreeCards(tasks = []) {
+  const {context} = setup(() => reply({ok: true}));
+  const jumps = [];
+  Object.assign(context, {tasks, navigateToTask: sid => jumps.push(sid)});
+  vm.runInContext(legacy('messages.js'), context);
+  return {context, jumps};
+}
+
+test('merge cards show summary, scale, and source while keeping branch and commit details folded', () => {
+  const {context, jumps} = setupWorktreeCards([
+    {session_id: 'source', title: '原会话名', custom_title: '实时会话名'},
+  ]);
+  const item = {
+    event_kind: 'auto_merge', source_session_id: 'source', source_title: '快照会话名',
+    target_branch: 'main', branch_name: 'tower/a-long-worktree-branch', merged_commit: 'abcdef012345',
+    commits: [{hash: '1234567890ab', subject: '修正进度展示'}], commit_count: 1, file_count: 3,
+    files_preview: ['src/timeline.js'], text: '程序自动合回主干',
+  };
+  const single = context.worktreeIntegrationEventNode(item);
+  const header = single.querySelector('.worktree-event-header');
+  assert.equal(header.querySelector('.worktree-change-ref').textContent, 'main · abcdef01');
+  assert.equal(header.querySelector('.worktree-change-pill').textContent, '自动合回');
+  assert.equal(single.querySelector('.worktree-change-summary').textContent, '修正进度展示');
+  assert.equal(single.querySelector('.worktree-change-scale').textContent, '1 笔提交 · 3 个文件');
+  assert.equal(single.querySelector('.worktree-change-headline').querySelector('.worktree-change-pill'), null);
+  assert.equal(single.querySelector('.worktree-change-note'), null);
+  const link = single.querySelector('.worktree-source-link');
+  assert.equal(link.tagName, 'button');
+  assert.equal(link.type, 'button');
+  assert.equal(link.textContent, '实时会话名');
+  assert.equal(link.title, '实时会话名');
+  link.fire('click');
+  assert.deepEqual(jumps, ['source']);
+  const details = single.querySelector('.worktree-change-details');
+  assert.equal(details.tagName, 'details');
+  assert.equal(details.open, false);
+  assert.equal(details.firstChild.tagName, 'summary');
+  assert.equal(details.querySelector('.worktree-change-branches').firstChild.textContent, item.branch_name + ' → main');
+  assert.equal(details.querySelector('.worktree-change-commits').firstChild.textContent, '12345678 · 修正进度展示');
+  assert.match(details.textContent, /文件预览（共 3 个）.*src\/timeline\.js/);
+  assert.ok(single.children.filter(node => node !== details).every(node => !node.textContent.includes(item.branch_name)));
+
+  context.tasks[0].custom_title = '再次改名';
+  const multiple = context.worktreeIntegrationEventNode({
+    ...item, event_kind: 'manual_merge', change_summary: '完善部署时间线', deploy_requested: true,
+    commits: [...item.commits, {hash: 'fedcba98', subject: '补充回归覆盖'}], commit_count: 2,
+    text: '从旧版迁移的自定义说明', message: '手动合回主干',
+  });
+  assert.equal(multiple.querySelector('.worktree-change-summary').textContent, '完善部署时间线');
+  assert.equal(multiple.querySelector('.worktree-change-headline').querySelector('.worktree-change-pill').textContent, '共 2 笔提交');
+  assert.equal(multiple.querySelector('.worktree-event-header').querySelector('.worktree-change-pill').textContent, '手动合回');
+  assert.equal(multiple.querySelector('.worktree-change-meta').querySelector('.worktree-change-pill').textContent, '已请求部署');
+  assert.equal(multiple.querySelector('.worktree-source-link').title, '再次改名');
+  assert.equal(multiple.querySelector('.worktree-change-note').textContent, '从旧版迁移的自定义说明');
+  assert.deepEqual(multiple.querySelector('.worktree-change-commits').children.map(node => node.textContent),
+    ['12345678 · 修正进度展示', 'fedcba98 · 补充回归覆盖']);
+
+  context.tasks = [];
+  const deleted = context.worktreeIntegrationEventNode(item);
+  const label = deleted.querySelector('.worktree-source-label');
+  assert.equal(label.tagName, 'span');
+  assert.equal(label.title, '快照会话名');
+  assert.equal(label.textContent, '快照会话名');
+  assert.equal(deleted.querySelector('.worktree-source-link'), null);
+});
+
+test('merge cards distinguish an empty merge from history with no change metadata', () => {
+  const {context, jumps} = setupWorktreeCards([{session_id: 'live', title: '最新普通会话名'}]);
+  const empty = context.worktreeIntegrationEventNode({commit_count: 0, file_count: 0, source_title: '空合回来源'});
+  assert.equal(empty.querySelector('.worktree-change-summary').textContent, '无新增代码改动');
+  assert.equal(empty.querySelector('.worktree-change-scale').textContent, '无新增文件变动');
+  assert.equal(empty.querySelector('.worktree-change-details'), null);
+  assert.equal(context.worktreeChangeScaleText(1, null), '1 笔提交');
+  assert.equal(context.worktreeChangeScaleText(null, 3), '3 个文件');
+  assert.equal(context.worktreeChangeScaleText(null, null), '');
+
+  const history = context.worktreeIntegrationEventNode({source_session_id: 'live', source_title: '早期会话名'});
+  assert.equal(history.querySelector('.worktree-change-summary').textContent, '最新普通会话名');
+  assert.equal(history.querySelector('.worktree-change-scale'), null);
+  assert.equal(history.querySelector('.worktree-change-details'), null);
+  const link = history.querySelector('.worktree-source-link');
+  assert.equal(link.textContent, '查看来源会话');
+  assert.equal(link.title, '最新普通会话名');
+  assert.equal(link.attributes['aria-label'], '查看来源会话 最新普通会话名');
+  assert.equal(history.textContent.split('最新普通会话名').length, 2);
+  link.fire('click');
+  assert.deepEqual(jumps, ['live']);
+});
+
+test('batch cards group by source in order, deduplicate details and keep explicit and implicit roles distinct', () => {
+  const {context, jumps} = setupWorktreeCards([{session_id: 'a', custom_title: '实时 A'}]);
+  const shared = {hash: '12345678', subject: '调整卡片'};
+  const sourceSessions = [
+    {session_id: 'a', title: '历史 A', implicit: true, change_summary: '优化信息层级',
+      branch_name: 'tower/a', merged_commit: 'aa1122330000', commit_count: 2, file_count: 2,
+      commits: [shared, {hash: 'abcdef01', subject: '改善换行'}], files_preview: ['one.css', 'shared.js']},
+    {session_id: 'b', title: '历史 B', implicit: true, change_summary: '优化查询', commit_count: 1, file_count: 1,
+      branch_name: 'tower/b', merged_commit: 'bb1122330000'},
+    {session_id: 'a', title: '历史 A 第二轮', implicit: false, change_summary: '增加发布分组',
+      branch_name: 'tower/a', merged_commit: 'cc1122330000', commit_count: 2, file_count: 2,
+      commits: [shared, {hash: 'fabcde98', subject: '显示发布来源'}], files_preview: ['shared.js', 'three.js']},
+  ];
+  const card = context.worktreeDeployEventNode({batch_id: 'batch-7', batch_seq: 7, event_state: 'completed',
+    batch_size: 3, target_branch: 'main', target_commit: '001122334455', source_sessions: sourceSessions,
+    text: '部署已通过', post_deploy_commit: {state: 'committed', commit: '776655443322'}});
+  assert.equal(card.dataset.batchId, 'batch-7');
+  assert.equal(card.dataset.batchSeq, '7');
+  assert.ok(matchesClass('worktree-auto-merge-success')(card));
+  assert.equal(card.querySelector('.worktree-event-kicker').textContent, '第 7 批已发布（含 3 笔改动）');
+  assert.equal(card.querySelector('.worktree-event-header').querySelector('.worktree-change-ref').textContent, '目标分支 main · 00112233');
+  assert.match(card.textContent, /部署已通过.*77665544/);
+  const sources = card.querySelector('.worktree-batch-sources').children;
+  assert.equal(sources.length, 2);
+  const [first, second] = sources;
+  assert.equal(first.querySelector('.worktree-role-explicit').textContent, '主动发布');
+  assert.equal(first.querySelector('.worktree-role-implicit'), null);
+  assert.equal(second.querySelector('.worktree-role-implicit').textContent, '顺带合入');
+  assert.equal(second.querySelector('.worktree-source-label').textContent, '历史 B');
+  assert.deepEqual(first.findAll(matchesClass('worktree-change-summary')).map(node => node.textContent),
+    ['优化信息层级', '增加发布分组']);
+  assert.match(first.querySelector('.worktree-change-headline').textContent, /共 4 笔提交.*2 次合回/);
+  assert.equal(first.querySelector('.worktree-change-scale').textContent, '4 笔提交 · 4 个文件');
+  assert.equal(first.querySelector('.worktree-source-link').title, '实时 A');
+  first.querySelector('.worktree-source-link').fire('click');
+  assert.deepEqual(jumps, ['a']);
+  assert.equal(first.querySelector('.worktree-change-ref').textContent, 'aa112233 · cc112233');
+  assert.equal(first.querySelector('.worktree-change-details').open, false);
+  assert.deepEqual(first.querySelector('.worktree-change-branches').children.map(node => node.textContent), ['tower/a → main']);
+  assert.equal(first.querySelector('.worktree-change-commits').children.length, 3);
+  assert.deepEqual(first.querySelector('.worktree-change-files').children.map(node => node.textContent),
+    ['one.css', 'shared.js', 'three.js']);
+  assert.deepEqual(first.querySelector('.worktree-change-merges').children.map(node => node.textContent),
+    ['优化信息层级 · aa112233 · tower/a', '增加发布分组 · cc112233 · tower/a']);
+});
+
+test('historic batch sources accept title snapshots and strings without assuming a deployment role', () => {
+  const {context, jumps} = setupWorktreeCards([{session_id: 'legacy-id', title: '历史来源的当前名称'}]);
+  const card = context.worktreeDeployEventNode({batch_seq: 1, event_state: 'running', source_sessions: [
+    '未找到的纯字符串会话', {session_id: 'deleted', title: '已删除的快照名称', branch_name: 'tower/old'}, 'legacy-id',
+  ]});
+  const sources = card.querySelector('.worktree-batch-sources').children;
+  assert.deepEqual(sources.map(node => node.querySelector('.worktree-change-summary').textContent),
+    ['未找到的纯字符串会话', '已删除的快照名称', '历史来源的当前名称']);
+  assert.equal(card.querySelector('.worktree-role-explicit'), null);
+  assert.equal(card.querySelector('.worktree-role-implicit'), null);
+  assert.equal(card.querySelector('.worktree-change-scale'), null);
+  assert.equal(sources[0].querySelector('.worktree-source-link'), null);
+  assert.equal(sources[1].querySelector('.worktree-source-link'), null);
+  assert.equal(sources[1].querySelector('.worktree-change-details').open, false);
+  sources[2].querySelector('.worktree-source-link').fire('click');
+  assert.deepEqual(jumps, ['legacy-id']);
+
+  const oldest = context.worktreeDeployEventNode({batch_seq: 2, source_sessions: '单条纯字符串来源'});
+  assert.equal(oldest.querySelector('.worktree-event-kicker').textContent, '第 2 批等待部署（含 1 笔改动）');
+  assert.equal(oldest.querySelector('.worktree-change-summary').textContent, '单条纯字符串来源');
+  assert.equal(oldest.querySelector('.worktree-source-link'), null);
+});
+
+test('integration summaries, commit subjects and source titles remain text without inline styling', () => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const {context} = setupWorktreeCards([{session_id: 'source', custom_title: markup}]);
+  const change = {
+    title: markup, change_summary: markup,
+    commits: [{hash: 'abcdef00', subject: markup}, {hash: 'abcdef11', subject: '回归'}],
+  };
+  const merge = context.worktreeIntegrationEventNode({...change, source_session_id: 'source'});
+  const batch = context.worktreeDeployEventNode({batch_seq: 1, text: markup, source_sessions: [
+    {...change, session_id: 'source'}, {...change, session_id: 'deleted'},
+  ]});
+  for (const card of [merge, batch]) {
+    assert.equal(card.querySelector('.worktree-change-summary').textContent, markup);
+    assert.equal(card.querySelector('.worktree-change-commits').firstChild.textContent, 'abcdef00 · ' + markup);
+    assert.equal(card.querySelector('.worktree-source-link').title, markup);
+    assert.equal(card.findAll(node => node.tagName === 'img').length, 0);
+    assert.equal(card.findAll(node => Object.hasOwn(node.attributes, 'style')).length, 0);
+  }
+  assert.equal(merge.querySelector('.worktree-event-kicker').textContent, markup);
+  assert.equal(batch.querySelector('.worktree-source-label').textContent, markup);
 });

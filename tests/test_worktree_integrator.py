@@ -34,6 +34,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         return SimpleNamespace(
             lock=threading.RLock(), worktree_store=self.store, sessions={}, followups={}, pending_cli_followups={},
             excluded_sessions=set(), rollout_paths={}, archived_sessions={}, read_markers={},
+            antigravity_transcripts={}, claude_transcripts={},
             bump_event_seq=Mock(), **fields,
         )
 
@@ -263,6 +264,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         batch = self.row()['meta']['batches'][0]
         self.assertEqual(batch['job_ids'], [])
         self.assertEqual(batch['source_sessions'][0]['session_id'], source)
+        self.assertEqual(batch['source_sessions'][0]['change_summary'], '更新 legacy.txt')
         self.assertEqual(self.handoff(source)['integrator_session_id'], self.row()['session_id'])
         children = handlers.deploy_children_for_parent(self.board, source)
         self.assertEqual([entry['session_id'] for entry in children], [prior])
@@ -278,6 +280,72 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         current = self.row()['meta']['events']
         self.assertEqual([event['merged_commit'] for event in current], [str(index) for index in range(4, 54)])
         self.launch.assert_not_called()
+
+    def test_change_summary_priority_and_legacy_fallback(self):
+        changes = {'summary': '修复合回', 'summary_source': 'commit', 'commit_count': 2,
+                   'file_count': 4, 'files_preview': ['src/first.py', 'src/second.py']}
+        self.assertEqual(integration._resolve_change_summary(changes, deploy_summary='明确发布摘要'),
+                         ('修复合回', 'commit'))
+        for empty in ({'summary_source': 'empty'}, {'commit_count': 0, 'file_count': 0}):
+            self.assertEqual(integration._resolve_change_summary(empty, deploy_summary='明确发布摘要'),
+                             ('无新增代码改动', 'empty'))
+        changes.update(summary='', summary_source='')
+        self.assertEqual(integration._resolve_change_summary(changes, deploy_summary='更' * 200),
+                         ('更' * 160, 'deploy_summary'))
+        for generic in ('随本批主干一并发布', str(uuid.uuid4()), ' '):
+            self.assertEqual(integration._resolve_change_summary(changes, deploy_summary=generic),
+                             ('更新 first.py、second.py 等 4 个文件', 'files'))
+        for files, expected in ((['src/only.py'], '更新 only.py'),
+                                (['src/a.py', 'src/b.py'], '更新 a.py、b.py')):
+            self.assertEqual(integration._resolve_change_summary({'files_preview': files}), (expected, 'files'))
+        self.assertEqual(integration._resolve_change_summary({}), ('', ''))
+
+    def test_transcript_reads_legacy_sqlite_rows_and_resolves_latest_titles(self):
+        sid = self.add_task(self.repo, title='当前标题')
+        record, _ = self.create(sid, title='工作区初始标题')
+        self.board.sessions[sid]['custom_title'] = '保存时的自定义标题'
+        integration.record_merge_event(
+            self.board, record, {'target_branch': 'main', 'merged_commit': 'old-commit'}, manual=True,
+        )
+        row = self.row()
+        self.assertEqual(row['meta']['events'][0]['source_title'], '保存时的自定义标题')
+        self.assertNotIn('change_summary', row['meta']['events'][0])
+        old_sources = [
+            {'session_id': sid, 'title': '历史发布标题', 'merged_commit': 'old-commit'},
+            {'session_id': sid, 'title': '另一笔发布标题', 'merged_commit': 'other-commit',
+             'change_summary': '仅在发布来源中的摘要', 'commits': [{'subject': '仅在发布来源中的提交'}]},
+            'legacy-string-source',
+        ]
+        batch = {
+            'batch_id': 'old-batch', 'batch_seq': 1, 'batch_size': 3, 'state': 'settled',
+            'target_branch': 'main', 'target_commit': 'old-commit', 'run_session_id': None,
+            'launch_id': 'old-launch', 'job_ids': [], 'message': '已发布',
+            'queued_at': time.time() - 2, 'started_at': None, 'completed_at': time.time() + 1,
+            'post_deploy_commit': None, 'source_sessions': old_sources,
+            'sources': [
+                {**old_sources[0], 'implicit': True}, {**old_sources[1], 'implicit': False},
+            ],
+        }
+        self.store.update_repo_integrator(str(self.repo), meta={**row['meta'], 'batches': [batch]})
+        before = transcripts.read_transcript(self.board, row['session_id'])
+        self.board.sessions[sid]['custom_title'] = '同长度的改名标题'
+        after = transcripts.read_transcript(self.board, row['session_id'])
+        event, deploy = after['messages']
+        self.assertNotEqual(before['revision'], after['revision'])
+        self.assertEqual(event['source_title'], '同长度的改名标题')
+        self.assertEqual(deploy['source_sessions'], [
+            {**old_sources[0], 'title': event['source_title'], 'implicit': True},
+            {**old_sources[1], 'title': event['source_title'], 'implicit': False},
+            old_sources[2],
+        ])
+        self.assertEqual(self.row()['meta']['batches'][0]['source_sessions'], old_sources)
+        for query in (old_sources[2], '仅在发布来源中的摘要', '仅在发布来源中的提交'):
+            result = session_search.search_sessions(self.board, query)
+            self.assertEqual([match['session_id'] for match in result['matches']], [row['session_id']])
+        del self.board.sessions[sid]
+        event, deploy = transcripts.read_transcript(self.board, row['session_id'])['messages']
+        self.assertEqual(event['source_title'], '保存时的自定义标题')
+        self.assertEqual(deploy['source_sessions'][0]['title'], '历史发布标题')
 
     def test_single_host_deploy_prompt_declares_skip_context_archive_policy(self):
         from tatai.core import teams
@@ -446,7 +514,11 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         record, checkout = self.create(explicit, host='antigravity')
         self.board.sessions[explicit]['cwd'] = str(checkout)
         self.board.sessions[explicit]['provider'] = 'antigravity'
+        self.board.sessions[explicit]['custom_title'] = '最新发布标题'
         (checkout / 'explicit.txt').write_text('explicit')
+        older = self.commit(checkout, '提交明细可以检索')
+        (checkout / 'explicit.txt').write_text('updated')
+        head = self.commit(checkout, '完善发布来源摘要')
         handlers.arm_worktree_auto_merge(self.board, explicit, prompt='修复问题并部署到生产环境')
         self.dispatch()
 
@@ -455,7 +527,28 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(batch['batch_size'], 2)
         self.assertEqual([item['session_id'] for item in batch['source_sessions']], [explicit, passive])
         self.assertEqual(batch['host'], 'antigravity')
-        child, _ = self.launched[0]
+        active, implicit = batch['source_sessions']
+        self.assertEqual((active['title'], active['implicit']), ('最新发布标题', False))
+        self.assertEqual((implicit['change_summary'], implicit['change_summary_source'], implicit['implicit']),
+                         ('更新 passive-fix.txt', 'files', True))
+        self.assertEqual((active['commit_count'], active['file_count'], active['files_preview']),
+                         (2, 1, ['explicit.txt']))
+        self.assertEqual(active['commits'], [
+            {'hash': head[:8], 'subject': '完善发布来源摘要'}, {'hash': older[:8], 'subject': '提交明细可以检索'},
+        ])
+        job = self.store.get_latest_integration_job(explicit)
+        self.assertEqual(job['meta']['merge_changes']['summary'], active['change_summary'])
+        event = self.row()['meta']['events'][-1]
+        self.assertEqual(event['source_title'], active['title'])
+        for key in ('change_summary', 'change_summary_source', 'commit_count', 'file_count', 'commits', 'files_preview'):
+            self.assertEqual(event[key], active[key])
+        child, prompt = self.launched[0]
+        self.assertIn('改动摘要：完善发布来源摘要', prompt)
+        self.assertIn('改动摘要：更新 passive-fix.txt', prompt)
+        for query in ('完善发布来源摘要', '提交明细可以检索', '更新 passive-fix.txt'):
+            with self.subTest(query=query):
+                results = session_search.search_sessions(self.board, query)
+                self.assertEqual([m['session_id'] for m in results['matches']], [self.row()['session_id']])
         self.board.sessions[child]['status'] = 'completed'
         with patch.object(transcripts, 'read_raw_host_transcript', return_value={
             'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署已完成'}],

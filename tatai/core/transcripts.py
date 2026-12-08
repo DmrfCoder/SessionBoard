@@ -201,13 +201,43 @@ def _timeline_messages(rows, session_id, image_sources):
     return messages
 
 
+def _integrator_batch_sources(batch, latest_title):
+    implicit_by_merge = {
+        (source.get('session_id'), source.get('merged_commit')): source['implicit']
+        for source in batch.get('sources') or []
+        if isinstance(source, dict) and isinstance(source.get('implicit'), bool)
+    }
+    sources = []
+    for source in batch.get('source_sessions') or []:
+        if isinstance(source, dict):
+            sid, commit = source.get('session_id'), source.get('merged_commit')
+            source = dict(source)
+            if title := latest_title(sid):
+                source['title'] = title
+            if source.get('implicit') is None and (sid, commit) in implicit_by_merge:
+                source['implicit'] = implicit_by_merge[sid, commit]
+        sources.append(source)
+    return sources
+
+
 def _integrator_transcript(board, row, visited, include_question_cards, image_sources):
     sid = row['session_id']
-    events = [
-        {**event, 'role': 'event', 'kind': 'worktree_integration_event', 'event_kind': event['kind'],
-         'phase': 'event', 'timestamp': event['at'], 'text': event['message']}
-        for event in row['meta'].get('events', [])
-    ]
+    titles = {}
+
+    def latest_title(source_sid):
+        if source_sid not in titles:
+            with board.lock:
+                task = board.sessions.get(source_sid) or {}
+                titles[source_sid] = task.get('custom_title') or task.get('title')
+        return titles[source_sid]
+
+    events = []
+    for stored in row['meta'].get('events', []):
+        event = {**stored, 'role': 'event', 'kind': 'worktree_integration_event', 'event_kind': stored['kind'],
+                 'phase': 'event', 'timestamp': stored['at'], 'text': stored['message']}
+        if title := latest_title(stored.get('source_session_id')):
+            event['source_title'] = title
+        events.append(event)
     rows = []
     revisions = []
     live_metrics = None
@@ -215,10 +245,10 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     for batch in row['meta'].get('batches', []):
         child_sid = batch['run_session_id']
         fields = {key: batch[key] for key in (
-            'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit', 'source_sessions',
+            'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit',
         )}
         base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
-                'deploy_session_id': child_sid}
+                'deploy_session_id': child_sid, 'source_sessions': _integrator_batch_sources(batch, latest_title)}
         if batch['started_at'] or batch['state'] == 'queued':
             events.append({
                 **base, 'event_state': 'running' if batch['started_at'] else 'queued',

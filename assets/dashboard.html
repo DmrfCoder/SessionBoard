@@ -3088,13 +3088,132 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
-.worktree-batch-sources { overflow-wrap: anywhere; }
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
 .worktree-deploy-event { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-self: stretch; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-event-meta { font-variant-numeric: tabular-nums; }
 .worktree-deploy-event > .worktree-post-deploy-commit { margin-top: 3px; }
+.worktree-deploy-event:is(.worktree-integration-event, .worktree-batch-event) {
+  --change-ink: var(--text-primary);
+  --change-muted: var(--text-secondary);
+  --change-line: #47556938;
+  --change-hover: #47556912;
+  --change-link: #1D4ED8;
+  --change-focus: var(--status-run);
+  --change-explicit-bg: #DBEAFE;
+  --change-explicit-ink: #1E40AF;
+  gap: 6px;
+  padding: 9px 12px;
+}
+.worktree-event-header, .worktree-change-headline, .worktree-change-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  min-width: 0;
+}
+.worktree-event-kicker { font-size: 12px; font-weight: 680; }
+.worktree-change-ref {
+  color: var(--change-muted);
+  font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+}
+.worktree-event-header > .worktree-change-ref { margin-inline-start: auto; }
+.worktree-change-headings { min-width: 0; }
+.worktree-change-summary {
+  display: block;
+  color: var(--change-ink);
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 680;
+  overflow-wrap: anywhere;
+}
+.worktree-change-summary + .worktree-change-summary { margin-top: 2px; }
+.worktree-change-pill {
+  border: 1px solid var(--change-line);
+  border-radius: 999px;
+  padding: 0 6px;
+  color: var(--change-muted);
+  font-size: 12px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.worktree-role-explicit {
+  border-color: transparent;
+  background: var(--change-explicit-bg);
+  color: var(--change-explicit-ink);
+}
+.worktree-role-implicit { background: var(--change-hover); }
+.worktree-change-meta, .worktree-change-note { color: var(--change-muted); }
+.worktree-change-scale { font-variant-numeric: tabular-nums; }
+.worktree-source-link, .worktree-source-label {
+  min-width: 0;
+  max-width: min(100%, 36ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.worktree-source-link {
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--change-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-align: start;
+  cursor: pointer;
+}
+.worktree-source-link:hover, .worktree-change-details > summary:hover { background: var(--change-hover); }
+.worktree-source-link:focus-visible, .worktree-change-details > summary:focus-visible {
+  outline: 2px solid var(--change-focus);
+  outline-offset: 2px;
+}
+.worktree-batch-sources {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.worktree-batch-source {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 0;
+  border-block-start: 1px solid var(--change-line);
+}
+.worktree-batch-source:last-child { padding-block-end: 2px; }
+.worktree-change-details { min-width: 0; color: var(--change-muted); }
+.worktree-change-details > summary {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.worktree-change-details-body {
+  margin: 3px 0 0 4px;
+  padding-inline-start: 9px;
+  border-inline-start: 1px solid var(--change-line);
+  overflow-wrap: anywhere;
+}
+.worktree-change-details-body ul { margin: 0 0 5px; padding-inline-start: 18px; }
+.worktree-change-details-body ul:last-child { margin-bottom: 0; }
+.worktree-change-branches, .worktree-change-files { font-family: var(--font-mono, ui-monospace, monospace); }
+@media (max-width: 560px) {
+  .worktree-event-header > .worktree-change-ref { flex-basis: 100%; margin-inline-start: 0; }
+  .worktree-change-headings { max-width: 100%; }
+}
+@media (pointer: coarse) {
+  .worktree-source-link, .worktree-change-details > summary { min-height: 44px; }
+  .worktree-change-details > summary { padding-block: 13px; }
+}
 .worktree-deploy-process { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
 .worktree-deploy-process-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-process-body > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
@@ -3109,6 +3228,21 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-deploy-reply-badge { white-space: normal; overflow-wrap: anywhere; }
 .final-only-mode .worktree-deploy-process .message.process { display: block; }
 @media (prefers-color-scheme: dark) {
+  .worktree-deploy-event:is(.worktree-integration-event, .worktree-batch-event) {
+    --change-ink: #EDF2FB;
+    --change-muted: #BEC9DA;
+    --change-line: #BEC9DA40;
+    --change-hover: #BEC9DA1A;
+    --change-link: #B7D6FE;
+    --change-focus: #93C5FD;
+    --change-explicit-bg: #233C5C;
+    --change-explicit-ink: #C8E1FF;
+  }
+  .worktree-batch-event.worktree-lifecycle-neutral {
+    background: #202734;
+    border-color: #3B465A;
+    color: var(--change-muted);
+  }
   .worktree-badge { background: #192B43; border-color: #35547A; color: #B7D6FE; }
   .worktree-badge-readonly { background: #242B36; border-color: #566276; color: #C4CEDC; }
   .worktree-alert, .worktree-badge-warning { background: #332819; border-color: #71552E; color: #F5CF8C; }
@@ -27791,8 +27925,142 @@ function compactionEventNode(item){
   return node
 }
 
+function worktreeResolveSourceTitle(sid,fallbackTitle){
+  const task=sid&&typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(t=>t.session_id===sid):null;
+  return task?.custom_title||task?.title||fallbackTitle||sid||'未命名会话'
+}
+
+function worktreeSourceLinkNode(sid,title){
+  const canNavigate=sid&&typeof tasks!=='undefined'&&Array.isArray(tasks)&&
+    tasks.some(t=>t.session_id===sid)&&typeof navigateToTask==='function';
+  const node=canNavigate?worktreeButton(title,()=>navigateToTask(sid),'worktree-source-link'):
+    worktreeNode('span',title,'worktree-source-label');
+  node.title=title;
+  return node
+}
+
+function worktreeChangeScaleText(commitCount,fileCount){
+  const files=fileCount>0?fileCount+' 个文件':fileCount===0?'无新增文件变动':'';
+  return [commitCount>0?commitCount+' 笔提交':'',files].filter(Boolean).join(' · ')
+}
+
+function worktreeChangeSummary(item){
+  return item.change_summary?.trim()||item.commits?.[0]?.subject?.trim()||
+    (item.change_summary_source==='empty'||(item.commit_count===0&&item.file_count===0)?'无新增代码改动':'')
+}
+
+function worktreeShortCommit(hash){
+  return String(hash||'').slice(0,8)
+}
+
+function worktreeChangeDetailsNode({commits=[],commitCount,filesPreview=[],fileCount,branches=[],targetBranch,merges=[]}){
+  if(commits.length<=1&&!branches.length&&!filesPreview.length&&merges.length<=1)return null;
+  const details=worktreeNode('details','','worktree-change-details');
+  details.open=false;
+  details.append(worktreeNode('summary','变更明细'));
+  const body=worktreeNode('div','','worktree-change-details-body');
+  const sections=[
+    ['Worktree 分支',branches.map(branch=>[branch,targetBranch].filter(Boolean).join(' → ')),'worktree-change-branches'],
+    [commitCount>commits.length?'提交预览（共 '+commitCount+' 笔）':'提交',
+      commits.map(commit=>[worktreeShortCommit(commit.hash),commit.subject].filter(Boolean).join(' · ')),'worktree-change-commits'],
+    [fileCount>filesPreview.length?'文件预览（共 '+fileCount+' 个）':'文件',filesPreview,'worktree-change-files'],
+    ['合回记录',merges.length>1?merges.map(({summary,shortCommit,branch},index)=>
+      [summary,shortCommit,branch].filter(Boolean).join(' · ')||'第 '+(index+1)+' 次合回'):[],'worktree-change-merges'],
+  ];
+  for(const [label,entries,className] of sections){
+    const values=entries.filter(Boolean);
+    if(!values.length)continue;
+    const list=worktreeNode('ul','',className);
+    list.append(...values.map(value=>worktreeNode('li',value)));
+    body.append(worktreeNode('strong',label),list)
+  }
+  details.append(body);
+  return details
+}
+
+function groupWorktreeBatchSources(sourceSessions){
+  const groups=new Map();
+  for(const entry of sourceSessions){
+    if(!entry)continue;
+    const source=typeof entry==='string'?{session_id:entry,title:entry}:entry;
+    const sid=source.session_id;
+    const key=sid||source;
+    if(!groups.has(key))groups.set(key,{
+      sid,title:'',explicit:null,summaries:new Set(),commitCount:null,fileCount:null,
+      commits:new Map(),filesPreview:new Set(),branches:new Set(),shortCommits:new Set(),merges:[],
+    });
+    const group=groups.get(key);
+    group.title ||= source.title;
+    if(source.implicit===false)group.explicit=true;
+    else if(source.implicit===true&&group.explicit===null)group.explicit=false;
+    if(Number.isInteger(source.commit_count))group.commitCount=(group.commitCount??0)+source.commit_count;
+    if(Number.isInteger(source.file_count))group.fileCount=(group.fileCount??0)+source.file_count;
+    for(const commit of source.commits||[]){
+      const key=worktreeShortCommit(commit.hash)||commit.subject;
+      if(key&&!group.commits.has(key))group.commits.set(key,commit)
+    }
+    for(const file of source.files_preview||[])if(file)group.filesPreview.add(file);
+    const {branch_name:branch}=source;
+    const shortCommit=worktreeShortCommit(source.merged_commit);
+    const summary=worktreeChangeSummary(source);
+    if(branch)group.branches.add(branch);
+    if(shortCommit)group.shortCommits.add(shortCommit);
+    if(summary)group.summaries.add(summary);
+    group.merges.push({summary,shortCommit,branch})
+  }
+  return [...groups.values()].map(({summaries,commits,filesPreview,branches,shortCommits,...group})=>({
+    ...group,summaries:[...summaries],commits:[...commits.values()],
+    filesPreview:[...filesPreview],branches:[...branches],shortCommits:[...shortCommits],
+  }))
+}
+
+function worktreeChangeHeadline(summaries,sourceTitle,commitCount,mergeCount=1){
+  const line=worktreeNode('div','','worktree-change-headline');
+  const headings=worktreeNode('div','','worktree-change-headings');
+  headings.append(...(summaries.length?summaries:[sourceTitle]).map(text=>worktreeNode('strong',text,'worktree-change-summary')));
+  line.append(headings);
+  if(commitCount>1)line.append(worktreeNode('span','共 '+commitCount+' 笔提交','worktree-change-pill'));
+  if(mergeCount>1)line.append(worktreeNode('span',mergeCount+' 次合回','worktree-change-pill'));
+  return line
+}
+
+function worktreeChangeMetaNode(sid,title,summaryVisible,commitCount,fileCount){
+  const meta=worktreeNode('div','','worktree-change-meta');
+  const scale=worktreeChangeScaleText(commitCount,fileCount);
+  if(scale)meta.append(worktreeNode('span',scale,'worktree-change-scale'));
+  const source=worktreeSourceLinkNode(sid,title);
+  if(summaryVisible)meta.append(source);
+  else if(source.tagName.toLowerCase()==='button'){
+    source.textContent='查看来源会话';
+    source.setAttribute('aria-label','查看来源会话 '+title);
+    meta.append(source)
+  }
+  return meta
+}
+
+function worktreeBatchSourcesNode(sourceSessions,targetBranch){
+  const list=worktreeNode('ul','','worktree-batch-sources');
+  list.setAttribute('role','list');
+  for(const group of groupWorktreeBatchSources(sourceSessions)){
+    const source=worktreeNode('li','','worktree-batch-source');
+    const title=worktreeResolveSourceTitle(group.sid,group.title);
+    const summary=worktreeChangeHeadline(group.summaries,title,group.commitCount,group.merges.length);
+    if(group.explicit!==null)summary.prepend(worktreeNode('span',group.explicit?'主动发布':'顺带合入',
+      'worktree-change-pill '+(group.explicit?'worktree-role-explicit':'worktree-role-implicit')));
+    source.append(summary);
+    const meta=worktreeChangeMetaNode(group.sid,title,group.summaries.length>0,group.commitCount,group.fileCount);
+    if(group.shortCommits.length)meta.append(worktreeNode('code',group.shortCommits.join(' · '),'worktree-change-ref'));
+    if(meta.childNodes.length)source.append(meta);
+    const details=worktreeChangeDetailsNode({...group,targetBranch});
+    if(details)source.append(details);
+    list.append(source)
+  }
+  return list
+}
+
 function worktreeDeployEventNode(item){
   const batch=!!(item.batch_id||item.batch_seq);
+  const sources=typeof item.source_sessions==='string'?[item.source_sessions].filter(Boolean):item.source_sessions;
   const states={
     queued:['排队中','worktree-lifecycle-neutral'],
     running:['主干部署中…','worktree-lifecycle-neutral'],
@@ -27804,21 +28072,28 @@ function worktreeDeployEventNode(item){
   card.className='worktree-alert worktree-deploy-event '+tone;
   const heading=document.createElement('strong');
   if(batch){
+    card.classList.add('worktree-batch-event');
     const batchStage=worktreeBatchStage(item);
     heading.textContent=worktreeBatchName(item.batch_seq)+batchStage+
-      worktreeBatchSize(item.batch_size??item.source_sessions?.length);
+      worktreeBatchSize(item.batch_size??sources?.length);
     if(item.batch_id)card.dataset.batchId=item.batch_id;
     if(item.batch_seq)card.dataset.batchSeq=String(item.batch_seq);
     card.classList.toggle('worktree-auto-merge-success',batchStage==='已发布');
     card.classList.toggle('worktree-lifecycle-neutral',!['已发布','部署受阻'].includes(batchStage));
   }else heading.textContent=item.title||stage;
-  card.append(heading);
   const context=[
     !batch&&item.title&&item.title!==stage?stage:'',
     item.target_branch?(batch?'目标分支 ':'已合回 ')+item.target_branch:'',
-    String(item.target_commit||item.merged_commit||'').slice(0,8),
+    worktreeShortCommit(item.target_commit||item.merged_commit),
   ].filter(Boolean).join(' · ');
-  if(context){
+  if(batch){
+    heading.className='worktree-event-kicker';
+    const header=worktreeNode('header','','worktree-event-header');
+    header.append(heading);
+    if(context)header.append(worktreeNode('code',context,'worktree-change-ref'));
+    card.append(header)
+  }else card.append(heading);
+  if(!batch&&context){
     const meta=document.createElement('div');
     meta.className='worktree-deploy-event-meta';
     meta.textContent=context;
@@ -27829,15 +28104,7 @@ function worktreeDeployEventNode(item){
     text.textContent=!batch&&item.event_state==='blocked'?worktreeDeployBlockerText(item.text):item.text;
     card.append(text)
   }
-  if(batch&&Array.isArray(item.source_sessions)&&item.source_sessions.length){
-    const sources=worktreeNode('ul','','worktree-sessions worktree-batch-sources');
-    for(const source of item.source_sessions){
-      const title=source.title||source.session_id||'未命名会话';
-      const ref=[source.branch_name,String(source.merged_commit||'').slice(0,8)].filter(Boolean).join(' · ');
-      sources.append(worktreeNode('li',[title,ref].filter(Boolean).join(' · ')))
-    }
-    card.append(sources)
-  }
+  if(batch&&Array.isArray(sources)&&sources.length)card.append(worktreeBatchSourcesNode(sources,item.target_branch));
   const commit=item.post_deploy_commit;
   if(commit){
     const receipt=worktreePostDeployCommit(commit);
@@ -27852,17 +28119,34 @@ function worktreeDeployEventNode(item){
 }
 
 function worktreeIntegrationEventNode(item){
-  const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-auto-merge-success');
-  const heading=worktreeNode('strong',item.title||'已合回主干');
-  const context=[
-    item.source_title||item.source_session_id,
-    item.branch_name&&item.target_branch?item.branch_name+' → '+item.target_branch:item.branch_name||item.target_branch,
-    String(item.merged_commit||'').slice(0,8),
-  ].filter(Boolean).join(' · ');
-  card.append(heading);
-  if(context)card.append(worktreeNode('div',context,'worktree-deploy-event-meta'));
-  const note=item.text||item.message;
-  if(note)card.append(worktreeNode('div',note));
+  const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-auto-merge-success worktree-integration-event');
+  const header=worktreeNode('header','','worktree-event-header');
+  header.append(worktreeNode('strong',item.title||'已合回主干','worktree-event-kicker'));
+  const autoMessage='程序自动合回主干';
+  const manualMessage='手动合回主干';
+  const notes=[item.text,item.message];
+  const kind=item.event_kind||item.kind;
+  const method=kind==='auto_merge'?'自动合回':kind==='manual_merge'?'手动合回':
+    notes.includes(autoMessage)?'自动合回':notes.includes(manualMessage)?'手动合回':'';
+  if(method)header.append(worktreeNode('span',method,'worktree-change-pill'));
+  const ref=[item.target_branch,worktreeShortCommit(item.merged_commit)].filter(Boolean).join(' · ');
+  if(ref)header.append(worktreeNode('code',ref,'worktree-change-ref'));
+  card.append(header);
+
+  const title=worktreeResolveSourceTitle(item.source_session_id,item.source_title);
+  const summary=worktreeChangeSummary(item);
+  card.append(worktreeChangeHeadline(summary?[summary]:[],title,item.commit_count));
+  const meta=worktreeChangeMetaNode(item.source_session_id,title,Boolean(summary),item.commit_count,item.file_count);
+  if(item.deploy_requested)meta.append(worktreeNode('span','已请求部署','worktree-change-pill'));
+  if(meta.childNodes.length)card.append(meta);
+  const note=notes.find(text=>text&&text!==autoMessage&&text!==manualMessage);
+  if(note)card.append(worktreeNode('div',note,'worktree-change-note'));
+
+  const details=worktreeChangeDetailsNode({
+    commits:item.commits??[],commitCount:item.commit_count,filesPreview:item.files_preview??[],fileCount:item.file_count,
+    branches:item.branch_name?[item.branch_name]:[],targetBranch:item.target_branch,
+  });
+  if(details)card.append(details);
   return card
 }
 

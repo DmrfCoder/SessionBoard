@@ -1485,7 +1485,8 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertEqual(self.call(url, {'deploy_after_merge': bad})[0], 400)
         self.assertEqual(self.call(url, {'deploy_after_merge': True, 'deploy_prompt': False})[0], 400)
         (checkout / 'manual.txt').write_text('merged before deployment\n')
-        first_head = self.commit(checkout, 'manual merge and deploy')
+        first_head = self.commit(checkout, 'Save Worktree changes')
+        job = worktree_handlers._create_turn_integration(self.store, self.store.get_worktree(sid))
         calls = []
 
         def start_deploy(launch, _handler):
@@ -1501,6 +1502,12 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertEqual(body['record'], body['worktree'])
             self.assertEqual(body['worktree']['deferred_deploy']['source'], 'manual_merge_deploy')
             self.assertEqual(body['status'], 'cleaned')
+            self.assertTrue(body['merge_changes']['auto_saved_only'])
+            self.assertEqual(self.store.get_integration_job(job['job_id'])['meta']['merge_changes'],
+                             body['merge_changes'])
+            event = self.store.get_repo_integrator(str(self.repo))['meta']['events'][-1]
+            self.assertEqual((event['change_summary'], event['change_summary_source']),
+                             (payload['deploy_prompt'], 'deploy_summary'))
             self.dispatch_auto_merges()
             record = self.store.get_worktree(row['session_id'])
             handoff = record['meta']['deploy_handoff']

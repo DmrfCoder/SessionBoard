@@ -1452,6 +1452,7 @@ def _renewing_merge_lease(store, lease):
 def _integration_result_meta(result):
     return {key: result[key] for key in (
         'reason', 'merged_head', 'merge_mode_used', 'auto_committed', 'max_retries', 'retry_count', 'conflict_files',
+        'merge_changes',
     ) if key in result}
 
 
@@ -1534,21 +1535,24 @@ def _run_auto_merge(board, sid, record, store, job, lease):
                     _record_agent_deploy_handoff(board, sid, store, record, result, summary=handoff_summary)
                 current_meta = store.get_worktree(record_id)['meta'] if same_turn else {}
                 deferred = current_meta.get('deferred_deploy') or {}
-                deploy = job['deploy_requested'] or bool(
+                current_deploy_request = bool(
                     deferred.get('requested') and deferred.get('turn_at') == arm_at
                 )
-                if deploy and deferred.get('requested') and deferred.get('turn_at') == arm_at:
+                deploy = job['deploy_requested'] or current_deploy_request
+                if current_deploy_request:
                     meta.update(deploy_request=deferred, deploy_context=current_meta.get('deferred_deploy_context'))
+                deploy_summary = ((deferred.get('deploy_summary') if current_deploy_request else None)
+                                  or job['deploy_summary'])
                 job = _transition_integration_job(
                     store, record, job, state, blocker=blocker, message=message, blocked_at=blocked_at,
                     armed=state in {'queued', 'pending'}, meta=meta,
                     head_commit=result.get('head_commit') or job['head_commit'], merged_commit=result.get('merged_commit'),
-                    deploy_requested=deploy, deploy_summary=(deferred.get('deploy_summary') if deploy else None)
-                    or job['deploy_summary'],
+                    deploy_requested=deploy, deploy_summary=deploy_summary,
                 )
                 if state == 'merged':
                     worktree_integrator.record_merge_event(
                         board, record, result, deploy_requested=deploy, job_id=job['job_id'] if job else None,
+                        deploy_summary=deploy_summary if deploy else None,
                     )
                 if job and same_turn and blocker == 'merge_conflict':
                     conflict = _prepare_conflict_resolution(board, sid, record, store, job)
@@ -2850,13 +2854,19 @@ def post_session_worktree(handler, path, match):
                                           'busy_sessions': [], 'conflict_files': [], 'reason': None,
                                           **({'deploy_request': intent} if intent else {}),
                                           **{key: result[key] for key in ('stash_restored', 'stash_preserved',
-                                                                         'stash_ref', 'stash_message') if key in result}},
+                                                                         'stash_ref', 'stash_message',
+                                                                         'merge_changes') if key in result}},
                                 )
                             if not result.get('already_merged'):
                                 deferred = (store.get_worktree(record_id)['meta'].get('deferred_deploy') or {})
+                                deploy_summary = None
+                                if deferred.get('requested'):
+                                    deploy_summary = (deferred.get('deploy_summary') or deferred.get('deploy_prompt')
+                                                      or (job or {}).get('deploy_summary'))
                                 worktree_integrator.record_merge_event(
                                     board, record, result, deploy_requested=bool(deferred.get('requested')),
                                     job_id=job['job_id'] if job else None, manual=True,
+                                    deploy_summary=deploy_summary,
                                 )
             else:
                 result = worktree.remove_worktree(record, **args, store=store)
