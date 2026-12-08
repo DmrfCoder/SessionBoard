@@ -118,6 +118,9 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
     def latest_batch(self):
         return self.row()['meta']['batches'][-1]
 
+    def integrator_view(self):
+        return integration.integrator_session_views(self.board, session_id=self.row()['session_id'])[0]['integrator']
+
     def complete_deployment(self):
         sid, _ = self.launched[-1]
         self.board.sessions[sid]['status'] = 'completed'
@@ -186,6 +189,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.dispatch()
         batch = self.latest_batch()
         self.assertEqual((batch['state'], batch['pre_deploy_sync']['blocker']), ('blocked', 'remote_merge_conflict'))
+        self.assertIn('CONFLICT (content): Merge conflict in example.txt', batch['error_detail'])
         self.assertEqual((self.main_head(), self.remote_head()), (local, remote))
         self.assertEqual(self.git(self.repo, 'status', '--porcelain').stdout, '')
         self.assertFalse(worktree._operation_in_progress(self.repo))
@@ -224,6 +228,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         else:
             self.assertEqual(batch['state'], 'started')
             self.assertEqual((batch['target_commit'], self.remote_head()), (self.main_head(), self.main_head()))
+            self.assertIsNone(batch['pre_deploy_sync']['error_detail'])
 
     def test_deploy_first_push_creates_upstream_branch(self):
         self.setup_deploy_remote(seed=False)
@@ -267,7 +272,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
     def test_deploy_does_not_retry_remote_hook_rejection(self):
         self.setup_deploy_remote()
         hook = self.remote / 'hooks' / 'pre-receive'
-        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.write_text("#!/bin/sh\necho 'remote policy rejected ghp_demo_reject_token' >&2\nexit 1\n")
         hook.chmod(0o755)
         self.add_merge('hook-rejected')
         with patch.object(worktree, '_push_deploy_commit', wraps=worktree._push_deploy_commit) as push:
@@ -275,6 +280,11 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(push.call_count, 1)
         batch = self.latest_batch()
         self.assertEqual((batch['state'], batch['pre_deploy_sync']['blocker']), ('blocked', 'remote_push_failed'))
+        self.assertIn('remote policy rejected ***', batch['error_detail'])
+        self.assertIn('pre-receive hook declined', batch['error_detail'])
+        self.assertEqual(batch['error_detail'], batch['pre_deploy_sync']['error_detail'])
+        self.assertEqual(self.integrator_view()['blocked_batch']['error_detail'], batch['error_detail'])
+        self.assertNotIn('demo_reject_token', repr(self.row()['meta']))
         self.assertFalse(self.launched)
         self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
 
@@ -338,9 +348,253 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         receipt = batch['post_deploy_commit']
         self.assertEqual((batch['state'], receipt['blocker'], receipt['pushed'], receipt['commit']),
                          ('blocked', 'remote_push_failed', False, local))
+        self.assertIn('[rejected]', batch['error_detail'])
+        self.assertEqual(receipt['error_detail'], batch['error_detail'])
         self.assertEqual((self.main_head(), self.remote_head()), (local, peer))
         self.assertIsNone(self.row()['last_deployed_commit'])
         self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_queue_reports_dirty_checkout_and_can_cancel_without_claiming(self):
+        row = integration.ensure_repo_integrator(self.store, self.repo)
+        sid = row['session_id']
+        with patch.object(worktree, 'dirty_file_summary', side_effect=AssertionError('empty queue probed Git')):
+            self.assertIsNone(self.integrator_view()['queue_blocker'])
+        (self.repo / 'pending.txt').write_text('leave intact')
+        self.request_manual_deploy()
+        self.dispatch()
+        view = self.integrator_view()
+        self.assertEqual((view['pending_kind'], view['pending_deploy_count']), ('deploy', 1))
+        self.assertEqual(view['queue_blocker']['reason'], 'main_repo_dirty')
+        self.assertEqual((view['queue_blocker']['dirty_files'], view['queue_blocker']['dirty_count']),
+                         (['pending.txt'], 1))
+        self.assertEqual(integration.cancel_queue(self.board, sid, {})[0], 200)
+        self.assertFalse(self.integrator_view()['pending'])
+        self.assertIsNone(self.integrator_view()['queue_blocker'])
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+        self.assertEqual(self.row()['meta']['batches'], [])
+        self.assertEqual((self.repo / 'pending.txt').read_text(), 'leave intact')
+
+    def test_queued_merge_does_not_block_troubleshooting_the_git_operation_it_waits_on(self):
+        source = self.add_merge('wait-for-operation', deploy=False)
+        operation = self.repo / '.git' / 'MERGE_HEAD'
+        operation.write_text(self.main_head() + '\n')
+        self.dispatch()
+        job = self.store.get_latest_integration_job(source)
+        self.assertEqual(job['state'], 'queued')
+        self.request_manual_deploy()
+        sid = self.row()['session_id']
+        blocker = self.integrator_view()['queue_blocker']
+        self.assertEqual((blocker['reason'], blocker['operation']), ('main_operation_in_progress', 'MERGE_HEAD'))
+        integration.cancel_queue(self.board, sid, {})
+        integration.request_troubleshoot(self.board, sid, {'prompt': '检查未结束的合并'})
+        self.assertIsNone(self.integrator_view()['queue_blocker'])
+        self.dispatch()
+        self.assertEqual((self.latest_batch()['kind'], self.latest_batch()['state']), ('troubleshoot', 'started'))
+        self.assertEqual(self.store.get_integration_job(job['job_id'])['state'], 'queued')
+
+    def test_launch_recheck_persists_checkout_changes_after_claim(self):
+        self.store.set_settings({'sync_remote_before_deploy': False})
+        self.request_manual_deploy()
+        check_launch = integration.check_launch
+
+        def make_checkout_dirty(board, batch):
+            (self.repo / 'new-change.txt').touch()
+            check_launch(board, batch)
+
+        with patch.object(integration, 'check_launch', side_effect=make_checkout_dirty):
+            self.dispatch()
+        batch = self.integrator_view()['blocked_batch']
+        self.assertIn('new-change.txt', batch['error_detail'])
+        self.assertFalse(self.launch.called)
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_cancel_during_checkout_probe_cannot_start_a_cancelled_batch(self):
+        self.request_manual_deploy()
+        sid = self.row()['session_id']
+        other_board = self.make_board()
+        checkout_blocker = integration._main_checkout_blocker
+
+        def cancel_during_probe(*args, **kwargs):
+            integration.cancel_queue(other_board, sid, {})
+            return checkout_blocker(*args, **kwargs)
+
+        with patch.object(integration, '_main_checkout_blocker', side_effect=cancel_during_probe):
+            self.dispatch()
+        self.assertEqual(self.launched, [])
+        self.assertIsNone(self.row()['meta']['manual_request'])
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_one_time_sync_skip_survives_settlement_and_preserves_default(self):
+        self.setup_deploy_remote()
+        self.store.set_settings({'auto_commit_main_after_deploy': True})
+        row = integration.ensure_repo_integrator(self.store, self.repo)
+        sid = row['session_id']
+        before = self.remote_head()
+        with self.assertRaises(handlers.WorktreeRequestError) as caught:
+            integration.request_deployment(self.board, sid, {'skip_remote_sync': 'true'})
+        self.assertEqual(caught.exception.status, 400)
+        integration.request_deployment(self.board, sid, {'skip_remote_sync': True})
+        self.assertTrue(self.integrator_view()['pending_skip_remote_sync'])
+        with (patch.object(worktree, 'sync_main_with_remote_before_deploy') as sync,
+              patch.object(worktree, 'push_main_to_remote') as push):
+            self.dispatch()
+            batch = self.latest_batch()
+            self.assertTrue(batch['skip_remote_sync_once'])
+            self.assertEqual((batch['pre_deploy_sync']['state'], batch['pre_deploy_sync']['reason']),
+                             ('skipped', 'manual_skip_once'))
+            (self.repo / 'release.txt').write_text('packaged release')
+            self.complete_deployment()
+        sync.assert_not_called()
+        push.assert_not_called()
+        self.assertTrue(self.store.get_settings()['sync_remote_before_deploy'])
+        self.assertEqual(self.remote_head(), before)
+        self.assertEqual(self.latest_batch()['post_deploy_commit']['state'], 'committed')
+        self.assertNotEqual(self.main_head(), before)
+        self.request_manual_deploy()
+        self.dispatch()
+        self.assertEqual(self.latest_batch()['pre_deploy_sync']['state'], 'pushed')
+        self.assertEqual(self.main_head(), self.remote_head())
+
+    def test_troubleshoot_on_dirty_main_respects_busy_session_and_lease_and_preserves_blocker(self):
+        source = self.add_merge('blocked-source')
+        self.launch.side_effect = None
+        self.launch.return_value = (409, {'error': 'launch failed', 'stderr': 'host reply Bearer temporary-token'})
+        self.dispatch()
+        blocked = self.latest_batch()
+        self.assertEqual(blocked['error_detail'], 'host reply Bearer ***')
+        original_handoff = self.handoff(source)
+        sid = self.row()['session_id']
+        prompt = '请检查远端分支权限'
+        busy = self.add_task(self.repo, status='running', title='主仓任务')
+        (self.repo / 'dirty.txt').write_text('local edit')
+        operation = self.repo / '.git' / 'MERGE_HEAD'
+        operation.write_text(self.main_head() + '\n')
+        self.launch.side_effect = self.launch_batch
+        code, body = integration.handle_followup(self.board, sid, {
+            'prompt': prompt, 'model': 'selected', 'effort': 'high', 'client_request_id': 'repair-request',
+        })
+        self.assertEqual((code, body['integrator_action'], body['client_request_id']),
+                         (202, 'troubleshoot', 'repair-request'))
+        view = self.integrator_view()
+        self.assertEqual(view['pending_kind'], 'troubleshoot')
+        self.assertEqual(view['queue_blocker']['busy_sessions'][0]['session_id'], busy)
+        with self.assertRaises(handlers.WorktreeRequestError) as pending:
+            integration.request_troubleshoot(self.board, sid, {'batch_id': blocked['batch_id']})
+        self.assertEqual(pending.exception.status, 409)
+        self.dispatch()
+        self.assertEqual(self.launched, [])
+        self.board.sessions[busy]['status'] = 'completed'
+        lease = self.store.acquire_repo_lease(
+            str(self.repo), holder_kind='post_commit', holder_id='other-lease', owner_session_id=busy,
+        )
+        self.assertEqual(self.integrator_view()['queue_blocker']['reason'], 'repo_lease_held')
+        self.dispatch()
+        self.assertEqual(self.launched, [])
+        self.store.release_repo_lease(str(self.repo), holder_kind='post_commit', holder_id='other-lease',
+                                      acquired_at=lease['acquired_at'])
+        self.store.set_settings({'auto_commit_main_after_deploy': True})
+        with (patch.object(worktree, 'sync_main_with_remote_before_deploy') as sync,
+              patch.object(worktree, 'auto_commit_main_after_deploy') as commit,
+              patch.object(worktree, 'push_main_to_remote') as push):
+            self.dispatch()
+            batch = self.latest_batch()
+            self.assertEqual((batch['kind'], batch['state'], batch['sources']), ('troubleshoot', 'started', []))
+            self.assertEqual((batch['target_batch_id'], batch['target_batch_seq']),
+                             (blocked['batch_id'], blocked['batch_seq']))
+            launch_payload = self.launch.call_args.args[0].payload
+            self.assertEqual((launch_payload['model'], launch_payload['effort'], launch_payload['client_request_id']),
+                             ('selected', 'high', 'repair-request'))
+            child, launched_prompt = self.launched[-1]
+            self.assertIn('host reply Bearer ***', launched_prompt)
+            self.assertIn('<tower-archive-policy>', launched_prompt)
+            self.board.sessions[child]['status'] = 'completed'
+            self.dispatch()
+        sync.assert_not_called()
+        commit.assert_not_called()
+        push.assert_not_called()
+        self.assertTrue(operation.exists())
+        self.assertTrue((self.repo / 'dirty.txt').exists())
+        self.assertEqual(self.handoff(source), original_handoff)
+        view = self.integrator_view()
+        self.assertEqual((view['status'], view['latest_troubleshoot_batch']['state']), ('blocked', 'settled'))
+        self.assertEqual(view['blocked_batch']['batch_id'], blocked['batch_id'])
+        self.assertIsNone(view['last_deployed_commit'])
+        self.assertIsNone(view['repo_lease'])
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [
+                {'role': 'user', 'text': launched_prompt},
+                {'role': 'assistant', 'phase': 'final_answer', 'text': '远端权限已检查'},
+            ], 'revision': 1,
+        }):
+            messages = transcripts.read_transcript(self.board, sid)['messages']
+        self.assertEqual([m['text'] for m in messages if m.get('role') == 'user'], [prompt])
+        self.assertTrue(any(m.get('text') == '远端权限已检查' for m in messages))
+        self.assertTrue(any(m.get('batch_kind') == 'troubleshoot' and m.get('target_batch_id') == blocked['batch_id']
+                            for m in messages if m.get('role') == 'event'))
+
+    def test_idle_followup_returns_to_idle_without_changing_deployed_commit(self):
+        self.request_manual_deploy()
+        self.dispatch()
+        self.complete_deployment()
+        sid = self.row()['session_id']
+        deployed_commit = self.row()['last_deployed_commit']
+        for payload in ({'prompt': '  '}, {'prompt': 'check', 'image_ids': ['image-id']}):
+            with self.assertRaises(handlers.WorktreeRequestError) as caught:
+                integration.handle_followup(self.board, sid, payload)
+            self.assertEqual(caught.exception.status, 400)
+        code, _ = integration.handle_followup(self.board, sid, {'prompt': '检查是否可以发布'})
+        self.assertEqual(code, 202)
+        self.dispatch()
+        child, _ = self.launched[-1]
+        self.board.sessions[child]['status'] = 'completed'
+        self.dispatch()
+        view = self.integrator_view()
+        self.assertEqual((view['status'], view['last_deployed_commit']), ('idle', deployed_commit))
+        self.assertIsNone(view['blocked_batch'])
+        self.assertEqual(view['latest_troubleshoot_batch']['state'], 'settled')
+        code, body = integration.handle_followup(self.board, sid, {'mode': 'deploy', 'prompt': '现在部署'})
+        self.assertEqual((code, body['integrator_action'], self.integrator_view()['pending_kind']),
+                         (202, 'deploy', 'deploy'))
+
+    def test_dismissal_preserves_history_and_releases_integrator_orphan_lease(self):
+        source = self.add_merge('dismiss-me')
+        self.dispatch()
+        self.board.sessions[self.launched[0][0]]['status'] = 'failed'
+        self.dispatch()
+        sid, blocked = self.row()['session_id'], self.latest_batch()
+        self.store.acquire_repo_lease(str(self.repo), holder_kind='deploy', holder_id='orphan', owner_session_id=sid)
+        code, body = integration.dismiss_blocker(self.board, sid, {'batch_id': blocked['batch_id']})
+        self.assertEqual((code, body['state']), (200, 'dismissed'))
+        self.assertEqual(self.latest_batch()['state'], 'blocked')
+        self.assertTrue(self.latest_batch()['dismissed'])
+        self.assertGreaterEqual(self.latest_batch()['dismissed_at'], blocked['completed_at'])
+        self.assertEqual(self.handoff(source)['state'], 'dismissed')
+        job = self.store.get_latest_integration_job(source)
+        self.assertEqual((job['state'], job['meta']['state']), ('merged', 'dismissed'))
+        view = self.integrator_view()
+        self.assertEqual(view['status'], 'idle')
+        self.assertIsNone(view['blocked_batch'])
+        self.assertIsNone(view['repo_lease'])
+        self.assertEqual(view['pending_deploy_count'], 0)
+        self.dispatch()
+        self.assertEqual(len(self.launched), 1)
+        events = transcripts.read_transcript(self.board, sid)['messages']
+        self.assertTrue(any(event.get('event_kind') == 'blocker_dismissed' for event in events))
+        self.assertTrue(any(event.get('event_state') == 'blocked' and event.get('dismissed') for event in events))
+        with self.assertRaises(handlers.WorktreeRequestError) as caught:
+            integration.request_deployment(self.board, sid, {'batch_id': blocked['batch_id']})
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_post_deploy_autocommit_blocker_records_flagged_paths(self):
+        self.store.set_settings({'auto_commit_main_after_deploy': True})
+        self.request_manual_deploy()
+        self.dispatch()
+        (self.repo / '.env').write_text('EXAMPLE=value')
+        self.complete_deployment()
+        blocked = self.integrator_view()['blocked_batch']
+        self.assertEqual(blocked['error_detail'], '.env')
+        self.assertEqual(blocked['post_deploy_commit']['flagged_files'], ['.env'])
+        self.assertNotIn('EXAMPLE=value', repr(self.row()['meta']))
 
     def test_drains_both_merges_before_one_deployment_and_settles_both_jobs(self):
         first = self.add_merge('first')
@@ -429,6 +683,9 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(retry['job_ids'], [*blocked['job_ids'], followup_job['job_id']])
         self.assertEqual(retry['batch_size'], 2)
         self.assertNotEqual(retry['target_commit'], blocked['target_commit'])
+        self.complete_deployment()
+        self.assertIsNone(self.integrator_view()['blocked_batch'])
+        self.assertEqual(self.row()['meta']['batches'][0]['state'], 'blocked')
 
     def test_clean_host_exit_settles_without_receipt_and_explicit_failure_still_blocks(self):
         source = self.add_merge('unverified')

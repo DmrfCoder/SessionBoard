@@ -389,17 +389,24 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked'}
     for batch in row['meta'].get('batches', []):
         child_sid = batch['run_session_id']
+        batch_kind = batch.get('kind') or 'deploy'
         fields = {key: batch[key] for key in (
             'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit',
         )}
         base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
                 'deploy_session_id': child_sid, 'source_sessions': _integrator_batch_sources(batch, latest_title),
-                'pre_deploy_sync': batch.get('pre_deploy_sync')}
+                'batch_kind': batch_kind, 'pre_deploy_sync': batch.get('pre_deploy_sync'),
+                'error_detail': batch.get('error_detail'), 'skip_remote_sync_once': bool(batch.get('skip_remote_sync_once')),
+                'target_batch_id': batch.get('target_batch_id'), 'target_batch_seq': batch.get('target_batch_seq'),
+                'user_prompt': batch.get('user_prompt'), 'dismissed': bool(batch.get('dismissed')),
+                'dismissed_at': batch.get('dismissed_at')}
         if batch['started_at'] or batch['state'] == 'queued':
             events.append({
                 **base, 'event_state': 'running' if batch['started_at'] else 'queued',
                 'timestamp': batch['started_at'] or batch['queued_at'],
-                'text': (batch['message'] if batch['state'] == 'queued' else None) or '正在准备或执行主干部署',
+                'text': (batch['message'] if batch['state'] == 'queued' else None) or (
+                    '正在准备或执行主仓排查' if batch_kind == 'troubleshoot' else '正在准备或执行主干部署'
+                ),
             })
         if batch['completed_at']:
             events.append({
@@ -413,17 +420,23 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
         revisions.append((child_sid, child.get('revision'), len(child_messages)))
         if child_sid == row['active_run_session_id']:
             live_metrics = child.get('current_turn_metrics')
+        replaced_prompt = False
         for stamp, source, message in _timestamped_messages(
             child_messages, child_sid, since=batch['started_at'] or batch['queued_at'],
         ):
-            if message.get('role') == 'user' and editable_prompt(message.get('text') or '').lstrip().startswith(
-                '【Tower 主干部署】',
-            ):
-                continue
+            if message.get('role') == 'user':
+                prompt = editable_prompt(message.get('text') or '').lstrip()
+                if batch_kind == 'deploy' and prompt.startswith('【Tower 主干部署】'):
+                    continue
+                if batch_kind == 'troubleshoot' and not replaced_prompt and prompt.startswith('【Tower 受阻排查】'):
+                    replaced_prompt = True
+                    if not batch.get('user_prompt'):
+                        continue
+                    message = {**message, 'text': batch['user_prompt']}
             rows.append((stamp, source, {
                 **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': batch['target_branch'],
                 'worktree_deploy_session_id': child_sid, 'worktree_deploy_group': f'deploy:{child_sid}',
-                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'],
+                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'], 'batch_kind': batch_kind,
             }))
     rows.extend(_timestamped_messages(events, sid))
     result = {

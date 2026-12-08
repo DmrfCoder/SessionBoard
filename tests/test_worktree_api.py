@@ -1016,6 +1016,109 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call(f'/api/sessions/{sid}/read', {})[0], 200)
         self.assertFalse(self.sessions()[sid]['unread'])
 
+    def recovery_integrator(self):
+        # Keep requests queued deterministically; these tests never start a real host.
+        self.enterContext(patch('tatai.core.dispatch.wake_worktree_waiters'))
+        self.enterContext(patch('tatai.core.board.wake_worktree_waiters'))
+        row = worktree_integrator.ensure_repo_integrator(self.store, self.repo)
+        return row['session_id']
+
+    def block_integrator(self, sid):
+        row = worktree_integrator.integrator_row(self.board, sid)
+        batch = {
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 1, 'batch_size': 0, 'kind': 'deploy',
+            'state': 'blocked', 'target_branch': 'main',
+            'target_commit': self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(),
+            'run_session_id': None, 'launch_id': str(uuid.uuid4()), 'job_ids': [],
+            'source_sessions': [], 'sources': [], 'message': '推送失败', 'error_detail': 'remote rejected',
+            'queued_at': time.time(), 'started_at': None, 'completed_at': time.time(),
+            'post_deploy_commit': None,
+        }
+        self.store.update_repo_integrator(str(self.repo), status='blocked',
+                                         meta={**row['meta'], 'batches': [batch]})
+        return batch
+
+    def test_integrator_recovery_http_queue_cancel_and_dismiss(self):
+        sid = self.recovery_integrator()
+        batch = self.block_integrator(sid)
+        url = self.worktree_url(sid, 'integrator-troubleshoot')
+        self.assertEqual(self.call(url, {'batch_id': 'stale'})[0], 409)
+        code, body = self.call(url, {'batch_id': batch['batch_id'], 'prompt': '检查推送权限',
+                                     'model': 'model-test', 'effort': 'high'})
+        self.assertEqual((code, body['integrator_action']), (202, 'troubleshoot'))
+        manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+        self.assertEqual((manual['target_batch_id'], manual['prompt'], manual['model'], manual['effort']),
+                         (batch['batch_id'], '检查推送权限', 'model-test', 'high'))
+        for action in ('integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker'):
+            self.assertEqual(self.call(self.worktree_url(sid, action), {})[0], 409, action)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.assertIsNone(worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request'])
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 409)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-dismiss-blocker'),
+                                   {'batch_id': batch['batch_id']})[0], 200)
+        row = worktree_integrator.integrator_row(self.board, sid)
+        self.assertEqual(row['status'], 'idle')
+        self.assertTrue(row['meta']['batches'][0]['dismissed'])
+        self.assertIsNone(self.sessions()[sid]['integrator']['blocked_batch'])
+        missing = self.worktree_url(str(uuid.uuid4()), 'integrator-troubleshoot')
+        self.assertEqual(self.call(missing, {})[0], 404)
+
+    def test_integrator_deploy_skip_remote_sync_is_request_local_boolean(self):
+        sid = self.recovery_integrator()
+        url = self.worktree_url(sid, 'integrator-deploy')
+        settings = self.call('/api/worktrees')[1]['settings']
+        for invalid in ('true', 1, None, []):
+            self.assertEqual(self.call(url, {'skip_remote_sync': invalid})[0], 400)
+        self.assertEqual(self.call(url, {'skip_remote_sync': True})[0], 202)
+        manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+        self.assertTrue(manual['skip_remote_sync'])
+        self.assertEqual(self.call('/api/worktrees')[1]['settings'], settings)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.assertEqual(self.call(url, {})[0], 202)
+        self.assertFalse(worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']['skip_remote_sync'])
+
+    def test_integrator_followup_http_routes_modes_and_conflicts(self):
+        sid = self.recovery_integrator()
+        url = f'/api/sessions/{sid}/followup'
+        for invalid in ({'prompt': '检查', 'image_ids': ['image']}, {'prompt': '检查', 'mode': 'bad'}, {}):
+            self.assertEqual(self.call(url, invalid)[0], 400)
+        for mode, kind in (('followup', 'troubleshoot'), ('troubleshoot', 'troubleshoot'), ('deploy', 'deploy')):
+            code, body = self.call(url, {'prompt': '检查主仓', 'mode': mode})
+            self.assertEqual((code, body['integrator_action']), (202, kind))
+            manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+            self.assertEqual((manual['kind'], manual['prompt']), (kind, '检查主仓'))
+            self.assertEqual(self.call(url, {'prompt': '继续'})[0], 409)
+            self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.store.update_repo_integrator(str(self.repo), active_batch_id='running-batch', status='deploying')
+        for target in (url, *(self.worktree_url(sid, op) for op in (
+                'integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'))):
+            self.assertEqual(self.call(target, {'prompt': '继续'})[0], 409, target)
+
+    def test_integrator_recovery_http_guest_query_origin_and_json_guards(self):
+        sid = self.recovery_integrator()
+        urls = [f'/api/sessions/{sid}/followup', *(self.worktree_url(sid, op) for op in (
+            'integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'))]
+        with patch.object(Handler, 'current_principal',
+                          return_value=SimpleNamespace(kind='share_guest', authenticated=True)):
+            for url in urls:
+                self.assertEqual(self.call(url, {'prompt': '检查'})[0], 403, url)
+        for url in urls:
+            self.assertEqual(self.call(url + '?batch_id=x', {'prompt': '检查'})[0], 400, url)
+            self.assertEqual(self.call(url, {'prompt': '检查'}, extra_headers={'Origin': 'https://evil.invalid'})[0], 403)
+        url = urls[0]
+        self.assertEqual(self.call(url, [1])[0], 400)
+        from tatai.web.limits import MAX_PROMPT_BODY
+        self.assertEqual(self.call(url, {'prompt': 'x' * MAX_PROMPT_BODY})[0], 400)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        try:
+            conn.request('POST', url, body=b'{invalid', headers={
+                'Origin': f'http://127.0.0.1:{self.port}', 'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 400)
+            response.read()
+        finally:
+            conn.close()
+
     def test_idle_gc_preserves_busy_dirty_external_and_follows_up_from_main(self):
         ready = self.session(status='completed')
         dirty = self.session(status='completed')

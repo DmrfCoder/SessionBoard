@@ -822,7 +822,7 @@ async function cancelQueued(){
 function renderShareGuestComposer(task){
   if(typeof renderTeamGateRulingBar==='function')renderTeamGateRulingBar(null);
   const info=typeof shareGuestInfo==='function'?shareGuestInfo():null;
-  const viewOnly=!info||info.mode!=='chat';
+  const viewOnly=task?.is_repo_integrator===true||!info||info.mode!=='chat';
   const card=$('composer-card'),ro=$('share-readonly-footer'),note=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
   if($('open-app'))$('open-app').hidden=true;
   if($('copy-screen'))$('copy-screen').hidden=true;
@@ -887,7 +887,58 @@ function renderShareGuestComposer(task){
   syncQuestionReopenButton(task);
 }
 
+function blockIntegratorImagePaste(event){
+  if(!$('photo-input')?.disabled||![...(event.clipboardData?.items||[])].some(item=>
+    item.kind==='file'&&item.type.startsWith('image/')))return;
+  event.stopImmediatePropagation();
+  if(!event.clipboardData.types.includes('text/plain'))event.preventDefault()
+}
+
+function renderIntegratorComposer(task){
+  const info=task.integrator||{};
+  const running=info.status==='deploying';
+  const blocked=info.status==='blocked';
+  const pending=!!info.pending;
+  const prompt=$('prompt'),action=$('send'),state=$('followup-state');
+  const stop=running?stopActionFor(task):null;
+  const submitting=composerSubmitBusy(task.session_id);
+  const stopping=!!(stop?.busy||stop?.requested);
+  for(const id of ['open-app','copy-screen','photo-picker','settings-panel','settings-toggle','permission-control',
+    'permission-panel','permission-readonly-note','confirmation-review','approval','queued-panel','quote-preview',
+    'retry-turn-btn','reopen-question-btn']){
+    const element=$(id);
+    if(element)element.hidden=true
+  }
+  $('photo-picker').disabled=true;
+  if($('photo-input'))$('photo-input').disabled=true;
+  prompt.addEventListener('paste',blockIntegratorImagePaste,true);
+  prompt.disabled=running||pending;
+  const runLabel=info.active_batch?.kind==='troubleshoot'?'排查回合':'主干部署';
+  const queueLabel=info.pending_kind==='troubleshoot'?'排查':'部署';
+  const activeHint='正在执行'+runLabel+'，请等待完成或点击右侧停止…';
+  const queueHint='已有排队中的'+queueLabel+'请求，可先在上方总览取消排队';
+  const defaultHint=blocked?'发送指令将在主仓受控启动排查/修复回合':'';
+  prompt.placeholder=running?activeHint:pending?queueHint:blocked?
+    '输入排查或修复指令，Agent 将结合受阻上下文在主仓协助处理…':
+    '输入主仓排查、清理或维护指令，在当前集成会话受控执行…';
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const failure=!running&&activeFollowup?.status==='failed'&&!activeFollowup.stopped?activeFollowup.error:'';
+  const stopNotice=running?interruptNotice:'';
+  state.className='followup-state';
+  state.classList.toggle('error',!!failure||stopNotice.startsWith('停止失败'));
+  state.textContent=stopNotice||(running?activeHint:pending?queueHint:failure||defaultHint);
+  action.dataset.mode=running?'interrupt':'send';
+  action.classList.toggle('stop-mode',running);
+  action.classList.toggle('is-action-busy',running?!!stop?.busy:!!submitting);
+  action.setAttribute('aria-busy',String(running?!!stop?.busy:!!submitting));
+  action.disabled=running?(stopping||!!stop?.finished):pending||!!submitting;
+  action.textContent=running?(stopping?'正在停止…':'停止'):(submitting?'发送中…':'发送');
+  action.title=running?'停止当前'+runLabel:''
+}
+
 function renderComposer(task){
+  if($('photo-picker'))$('photo-picker').hidden=false;
+  if($('photo-input'))$('photo-input').disabled=false;
   if(typeof isShareGuest==='function'&&isShareGuest()){
     renderShareGuestComposer(task);
     return;
@@ -900,6 +951,8 @@ function renderComposer(task){
   if(draft&&!selected){renderDraftComposer();return}
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
+  $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
+  if(task?.is_repo_integrator===true){renderIntegratorComposer(task);return}
   const appLink=claude?claudeAppLink(task):'';
   $('open-app').hidden=isTeam||trae||agy||(claude&&!appLink);
   $('open-app').textContent=claude?'在 Claude 中打开 ↗':'在 Codex 中打开 ↗';
@@ -911,7 +964,6 @@ function renderComposer(task){
     copyScreenBtn.dataset.cmd=resumeCmd;
     copyScreenBtn.title='复制本机终端续写命令：'+resumeCmd
   }
-  $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const stopAction=stopActionFor(task);
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
@@ -1060,7 +1112,7 @@ function stopActionFor(task){
   const key=composerKey(task?.session_id),action=stopActions.get(key);
   if(!action)return null;
   const newTurn=task?.turn_id&&action.turnId&&task.turn_id!==action.turnId;
-  const runEnded=task?.status==='completed'&&task.worktree_deploy_running!==true&&
+  const runEnded=task?.status==='completed'&&task.worktree_deploy_running!==true&&task.integrator?.status!=='deploying'&&
     !['starting','running','needs_approval'].includes(followup?.status);
   if(action.until<=Date.now()||newTurn||(!action.busy&&runEnded)){
     stopActions.delete(key);
@@ -1077,7 +1129,7 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
   const key=composerKey(id),previous=stopActionFor(current),turnId=current?.turn_id;
   const visible=()=>selected===id&&composerEpoch()===epoch;
   if(!id||composerEpoch()!==epoch||previous?.busy)return;
-  if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&!current?.team?.enabled&&
+  if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&current?.integrator?.status!=='deploying'&&!current?.team?.enabled&&
     !hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
     reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
     return

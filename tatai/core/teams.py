@@ -4967,15 +4967,15 @@ def _worker_visual_guidance(role_spec):
     family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
     name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
     preference = {
-        'gemini': '优先用 `html-visual`，可用标签页、点击展开详情或图例高亮。',
-        'claude': '优先用 `html-visual` 交互图或精排 `svg`。',
+        'gemini': '优先用 `html-visual`。',
+        'claude': '优先用 `html-visual` 或精排 `svg`。',
     }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
     return (
-        '需要图解时，Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏。'
+        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
+        '简单文字或列表能说清时不必强画。'
         + preference
         + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
-        '须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片。'
-        '禁用 `100vh`（含 `min-height: 100vh`）。'
+        '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
     )
 
 

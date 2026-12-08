@@ -2909,12 +2909,19 @@ def post_session_worktree(handler, path, match):
     def action():
         if handler.current_principal().kind == 'share_guest':
             raise WorktreeRequestError('访客无权操作 Worktree', 403)
-        if operation in {'merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy'} and '?' in handler.path:
+        if operation in {'merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy',
+                          'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'} and '?' in handler.path:
             raise WorktreeRequestError('该接口不接受查询参数')
         payload = _payload(handler, 1024 if operation == 'settings' else 16 * 1024)
         store = worktree_store(board)
         if operation == 'integrator-deploy':
             return worktree_integrator.request_deployment(board, sid, payload)
+        if operation == 'integrator-troubleshoot':
+            return worktree_integrator.request_troubleshoot(board, sid, payload)
+        if operation == 'integrator-dismiss-blocker':
+            return worktree_integrator.dismiss_blocker(board, sid, payload)
+        if operation == 'integrator-cancel-queue':
+            return worktree_integrator.cancel_queue(board, sid, payload)
         if operation.startswith('wait-'):
             return _queue_action(board, store, sid, operation, payload)
         record = _session_record(board, sid, store)

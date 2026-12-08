@@ -1539,6 +1539,108 @@ test('integrator overview shows repository state and submits deploy and retry th
   assert.equal(detail.findAll(node => node.tagName === 'button').length, 0);
 });
 
+test('blocked overview sends all recovery actions and follows the original deployment after troubleshooting', async () => {
+  const error = 'fatal: <img src=x onerror=alert(1)>\nremote rejected';
+  const info = {status: 'blocked', latest_batch: {
+    batch_id: 'publish-14', batch_seq: 14, state: 'blocked', message: '部署前推送远端失败',
+    pre_deploy_sync: {state: 'blocked', error_detail: error},
+  }};
+  const task = {session_id: 'integrator', is_repo_integrator: true, integrator: info};
+  const {context, detail, requests} = setup(() => reply({ok: true}, 202), task);
+  const buttons = () => detail.findAll(node => node.tagName === 'button');
+  const actions = [
+    ['让 Agent 排查并修复', 'integrator-troubleshoot', {batch_id: 'publish-14'}],
+    ['重试第 14 批部署', 'integrator-deploy', {batch_id: 'publish-14'}],
+    ['仅本次跳过同步并部署', 'integrator-deploy', {batch_id: 'publish-14', skip_remote_sync: true}],
+    ['立即部署主干', 'integrator-deploy', {retry: false}],
+    ['解除受阻', 'integrator-dismiss-blocker', {batch_id: 'publish-14'}],
+  ];
+  context.renderWorktreeDetail(task);
+  assert.deepEqual(buttons().map(node => node.textContent), actions.map(([label]) => label));
+  assert.ok(matchesClass('worktree-action-primary')(buttons()[0]));
+  assert.match(detail.textContent, /部署前推送远端失败/);
+  const details = detail.querySelector('.worktree-error-details');
+  assert.equal(details.tagName, 'details');
+  assert.ok(!details.open);
+  assert.equal(details.firstChild.textContent, '查看报错详情');
+  assert.equal(details.querySelector('.worktree-error-pre').textContent, error);
+  assert.equal(details.findAll(node => node.tagName === 'img').length, 0);
+  for (const [label] of actions) await buttons().find(withText('button', label)).fire('click');
+  assert.deepEqual(requests, actions.map(([, endpoint, body]) => ({
+    url: '/api/sessions/integrator/worktree/' + endpoint, method: 'POST', body,
+  })));
+
+  info.blocked_batch = info.latest_batch;
+  info.latest_batch = info.latest_troubleshoot_batch = {
+    batch_id: 'troubleshoot', batch_seq: 15, kind: 'troubleshoot', state: 'settled', target_batch_id: 'publish-14',
+  };
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /最近批次排查已完成/);
+  assert.match(detail.textContent, /排查回合已完成，可重试第 14 批部署或解除受阻/);
+  assert.deepEqual(buttons().map(node => node.textContent), actions.map(([label]) => label));
+  assert.equal(context.worktreeIntegratorSubtitle(info), '第 14 批部署受阻');
+  delete info.blocked_batch.pre_deploy_sync;
+  info.blocked_batch.error_detail = '主仓检查失败';
+  context.renderWorktreeDetail(task);
+  assert.equal(buttons().some(withText('button', '仅本次跳过同步并部署')), false);
+  assert.equal(detail.querySelector('.worktree-error-pre').textContent, '主仓检查失败');
+});
+
+test('queued recovery shows the changing blocker and allows cancellation in both blocked and idle states', async () => {
+  const info = {status: 'blocked', pending: true, pending_kind: 'troubleshoot',
+    latest_batch: {batch_id: 'publish-14', batch_seq: 14, state: 'blocked'},
+    queue_blocker: {reason: 'main_repo_dirty', dirty_files: ['local.log', {path: '<local>.txt'}], dirty_count: 3},
+  };
+  const task = {session_id: 'integrator', is_repo_integrator: true, integrator: info};
+  const {context, detail, requests} = setup(() => reply({ok: true}), task);
+  const buttons = () => detail.findAll(node => node.tagName === 'button');
+  const cancel = () => buttons().find(withText('button', '取消排队'));
+  context.renderWorktreeDetail(task);
+  assert.equal(context.worktreeIntegratorSubtitle(info), '排查已排队');
+  assert.match(detail.textContent, /排查已排队 · 主仓有未提交的改动/);
+  assert.match(detail.textContent, /共 3 个未提交的文件/);
+  assert.deepEqual(detail.findAll(node => node.tagName === 'li').map(node => node.textContent), ['local.log', '<local>.txt']);
+  assert.deepEqual(buttons().filter(node => !node.disabled).map(node => node.textContent), ['取消排队']);
+  await cancel().fire('click');
+  assert.deepEqual(requests[0], {url: '/api/sessions/integrator/worktree/integrator-cancel-queue', method: 'POST', body: {}});
+  info.queue_blocker = {reason: 'main_checkout_busy', message: '主仓会话尚未结束', busy_sessions: [{title: '维护会话'}]};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /主仓会话尚未结束维护会话/);
+  info.status = 'idle';
+  info.pending_kind = 'deploy';
+  info.queue_blocker = {reason: 'main_operation_in_progress', operation: 'rebase'};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /主干部署已排队 · 主仓有未完成的 Git 操作rebase/);
+  assert.equal(cancel().disabled, false);
+  assert.equal(buttons().find(withText('button', '立即部署主干')).disabled, true);
+});
+
+test('automatic deployment shows why it is waiting without offering to cancel a manual request', () => {
+  const info = {status: 'idle', pending: false, pending_deploy_count: 1, queue_blocker: {
+    reason: 'main_repo_dirty', dirty_files: [{path: 'local.log'}], busy_sessions: [{title: '维护会话'}],
+  }};
+  const task = {session_id: 'integrator', is_repo_integrator: true, integrator: info};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  const notice = () => detail.querySelector('.worktree-integrator-notice');
+  const cancel = () => detail.findAll(withText('button', '取消排队'));
+  context.renderWorktreeDetail(task);
+  assert.match(notice()?.textContent ?? '', /待部署等待主仓就绪 · 主仓有未提交的改动/);
+  assert.deepEqual(notice().findAll(node => node.tagName === 'li').map(node => node.textContent),
+    ['local.log', '维护会话']);
+  assert.equal(cancel().length, 0);
+
+  info.pending = true;
+  context.renderWorktreeDetail(task);
+  assert.match(notice().textContent, /主干部署已排队 · 主仓有未提交的改动/);
+  assert.equal(cancel().length, 1);
+  assert.equal(cancel()[0].disabled, false);
+
+  info.pending = false;
+  info.status = 'deploying';
+  context.renderWorktreeDetail(task);
+  assert.equal(notice(), null);
+});
+
 test('business session shows batch progress and keeps the merged badge when deployment is blocked', () => {
   const handoff = {integrator_session_id: 'integrator', batch_id: 'batch-4', batch_seq: 4, batch_size: 5};
   const task = {session_id: 'source', worktree: {status: 'merged', managed_by_tower: true, deploy_handoff: handoff}};
@@ -1550,6 +1652,7 @@ test('business session shows batch progress and keeps the merged badge when depl
     ['started', '已合回主干 · 正在「集成与发布」第 4 批统一部署（含 5 笔改动）'],
     ['settled', '已合回并随第 4 批发布上线'],
     ['blocked', '代码已合回 · 第 4 批主干部署受阻'],
+    ['dismissed', '代码已合回 · 第 4 批部署受阻已解除'],
   ]) {
     handoff.state = state;
     context.renderWorktreeDetail(task);
@@ -1558,7 +1661,7 @@ test('business session shows batch progress and keeps the merged badge when depl
     assert.equal(detail.findAll(withText('button', '重试主干部署')).length, 0);
     detail.findAll(withText('button', '打开集成与发布'))[0].fire('click');
   }
-  assert.deepEqual(jumps, Array(4).fill(['integrator', 'batch-4', 4]));
+  assert.deepEqual(jumps, Array(5).fill(['integrator', 'batch-4', 4]));
 });
 
 test('integrator timeline keeps merge records and batch milestones visible while folding child steps', () => {
@@ -1609,6 +1712,41 @@ test('integrator timeline keeps merge records and batch milestones visible while
   assert.equal(scrolled, true);
 });
 
+test('troubleshooting keeps the user instruction and final reply outside the labeled process fold', () => {
+  const task = {session_id: 'integrator', is_repo_integrator: true};
+  const {context} = setup(() => reply({ok: true}), task);
+  const messages = new Element('div');
+  Object.assign(context, {
+    messages, messageNodes: new Map(), finalOnly: true, selectedProvider: () => 'codex',
+    conversationScroller: {beforeRender() {}, afterRender() {}}, optimisticItems: () => [],
+    assistantLabel: (label, host) => { label.textContent = host; },
+    renderMarkdown: (node, text) => { node.textContent = text; },
+  });
+  vm.runInContext(['i18n.js', 'messages.js', 'conversation.js'].map(legacy).join('\n'), context);
+  const batch = {batch_id: 'troubleshoot-15', batch_seq: 15, batch_kind: 'troubleshoot'};
+  const child = {...batch, worktree_deploy_child: true, worktree_deploy_session_id: 'run-15',
+    worktree_deploy_branch: 'main'};
+  context.serverMessages = [
+    {...batch, role: 'event', kind: 'worktree_deploy_event', event_state: 'running', target_batch_seq: 14},
+    {...child, role: 'user', text: '请检查远端推送失败原因'},
+    {...child, role: 'assistant', phase: 'commentary', text: '正在检查 Git 状态'},
+    {...child, role: 'assistant', phase: 'final_answer', text: '已修复推送失败原因'},
+  ];
+  context.renderConversation();
+  assert.equal(messages.children.length, 4);
+  const [milestone, instruction, process, conclusion] = messages.children;
+  assert.match(milestone.textContent, /受阻排查与修复 · 排查中/);
+  assert.ok(matchesClass('user')(instruction));
+  assert.match(instruction.textContent, /请检查远端推送失败原因/);
+  assert.equal(messages.querySelector('.worktree-deploy-process'), process);
+  assert.equal(process.open, false);
+  assert.equal(process.firstChild.textContent, '排查过程');
+  assert.match(process.textContent, /正在检查 Git 状态/);
+  assert.doesNotMatch(process.textContent, /请检查远端推送失败原因|已修复推送失败原因/);
+  assert.match(conclusion.textContent, /已修复推送失败原因/);
+  assert.equal(conclusion.querySelector('.worktree-deploy-reply-badge').textContent, '主仓排查 · main');
+});
+
 function setupWorktreeCards(tasks = []) {
   const {context} = setup(() => reply({ok: true}));
   const jumps = [];
@@ -1616,6 +1754,120 @@ function setupWorktreeCards(tasks = []) {
   vm.runInContext(legacy('messages.js'), context);
   return {context, jumps};
 }
+
+test('troubleshooting milestones and dismissed blockers render with their own states and literal errors', () => {
+  const {context} = setupWorktreeCards();
+  const error = '<script>git failure</script>';
+  for (const [eventState, label, tone] of [
+    ['queued', '排查已排队', 'worktree-lifecycle-neutral'],
+    ['running', '排查中', 'worktree-lifecycle-neutral'],
+    ['completed', '排查已完成', 'worktree-auto-merge-success'],
+    ['blocked', '排查受阻', 'worktree-alert'],
+  ]) {
+    const card = context.worktreeDeployEventNode({batch_kind: 'troubleshoot', batch_seq: 15, batch_size: 0,
+      event_state: eventState, target_batch_seq: 14});
+    assert.match(card.textContent, new RegExp('受阻排查与修复 · ' + label + '针对第 14 批'));
+    assert.doesNotMatch(card.textContent, /0 笔|已发布|第 15 批/);
+    assert.ok(matchesClass(tone)(card));
+    if (eventState === 'blocked') assert.equal(matchesClass('worktree-lifecycle-neutral')(card), false);
+  }
+  const deploy = context.worktreeDeployEventNode({batch_seq: 14, event_state: 'blocked', error_detail: error,
+    pre_deploy_sync: {state: 'skipped', reason: 'manual_skip_once', error_detail: error},
+    post_deploy_commit: {state: 'blocked', error_detail: 'push failed'},
+  });
+  assert.match(deploy.textContent, /已按本次操作跳过部署前远端同步/);
+  const details = deploy.querySelector('.worktree-error-details');
+  assert.ok(!details.open);
+  assert.equal(details.firstChild.textContent, '查看报错详情');
+  assert.equal(details.querySelector('.worktree-error-pre').textContent, error + '\n\npush failed');
+  assert.equal(details.findAll(node => node.tagName === 'script').length, 0);
+  const dismissed = context.worktreeIntegrationEventNode({event_kind: 'blocker_dismissed', text: '第 14 批部署受阻已解除'});
+  assert.ok(matchesClass('worktree-lifecycle-neutral')(dismissed));
+  assert.equal(matchesClass('worktree-auto-merge-success')(dismissed), false);
+  assert.match(dismissed.textContent, /第 14 批部署受阻已解除/);
+  assert.doesNotMatch(dismissed.textContent, /已合回主干/);
+});
+
+test('integrator composer handles input, queue, stop and guest read-only states', async () => {
+  const info = {status: 'idle'};
+  const task = {session_id: 'integrator', provider: 'codex', status: 'completed', is_repo_integrator: true, integrator: info};
+  const {context, requests} = setup(() => reply({ok: true, status: 'stopped'}), task);
+  const elements = new Map();
+  const $ = id => {
+    if (!elements.has(id)) elements.set(id, new Element('div'));
+    return elements.get(id);
+  };
+  Object.assign(context, {$, draft: null, followup: null, interruptNotice: '',
+    document: {...document, createTextNode: content => Object.assign(new Element('#text'), {textContent: content})},
+    hostIcon: () => new Element('svg'), providerName: () => 'Codex', showTask: () => context.renderComposer(task),
+  });
+  vm.runInContext(legacy('composer.js'), context);
+  context.renderComposer(task);
+  assert.match($('prompt').placeholder, /主仓排查、清理或维护/);
+  assert.equal($('prompt').disabled, false);
+  assert.equal($('send').disabled, false);
+  for (const id of ['open-app', 'copy-screen', 'photo-picker']) assert.equal($(id).hidden, true);
+  assert.equal($('photo-picker').disabled, true);
+  assert.equal($('photo-input').disabled, true);
+  const pasted = [];
+  for (const types of [['image/png'], ['image/png', 'text/plain']]) {
+    context.blockIntegratorImagePaste({clipboardData: {items: [{kind: 'file', type: 'image/png'}], types},
+      stopImmediatePropagation: () => pasted.push('stop'), preventDefault: () => pasted.push('prevent')});
+  }
+  assert.deepEqual(pasted, ['stop', 'prevent', 'stop']);
+
+  info.status = 'blocked';
+  context.renderComposer(task);
+  assert.match($('prompt').placeholder, /结合受阻上下文/);
+  assert.match($('followup-state').textContent, /受控启动排查\/修复回合/);
+  assert.equal($('send').disabled, false);
+  Object.assign(info, {pending: true, pending_kind: 'troubleshoot'});
+  context.renderComposer(task);
+  assert.match($('prompt').placeholder, /排查请求.*取消排队/);
+  assert.match($('followup-state').textContent, /取消排队/);
+  assert.ok($('prompt').disabled && $('send').disabled);
+
+  Object.assign(info, {status: 'deploying', pending: false, active_batch: {kind: 'troubleshoot'}});
+  $('prompt').value = '还未发送的草稿';
+  context.renderComposer(task);
+  assert.match($('prompt').placeholder, /正在执行排查回合/);
+  assert.equal($('prompt').disabled, true);
+  assert.equal($('send').disabled, false);
+  assert.equal($('send').dataset.mode, 'interrupt');
+  assert.ok(matchesClass('stop-mode')($('send')));
+  await context.interruptCurrent();
+  assert.deepEqual(requests[0], {url: '/api/sessions/integrator/interrupt', method: 'POST', body: {}});
+  assert.equal($('prompt').value, '还未发送的草稿');
+
+  context.isShareGuest = () => true;
+  context.shareGuestInfo = () => ({mode: 'chat'});
+  context.renderComposer(task);
+  assert.equal($('composer-card').hidden, true);
+  assert.equal($('share-readonly-footer').hidden, false);
+});
+
+test('accepted integrator follow-up removes only its optimistic item and refreshes overview and timeline', async () => {
+  const task = {session_id: 'integrator', is_repo_integrator: true, provider: 'claude'};
+  const {context, requests} = setup(() => reply({integrator_action: 'troubleshoot', queued: true}, 202), task);
+  const item = {sessionId: 'integrator', requestId: 'current', text: '排查推送失败', state: 'pending', model: 'sonnet', effort: 'high'};
+  const retained = {requestId: 'different', state: 'failed'};
+  const optimistic = [retained, item];
+  const refreshed = [];
+  Object.assign(context, {busy: false, hookQueuedProvider: () => true, interruptNotice: '', followup: null,
+    chosenModel: 'sonnet', chosenEffort: 'high', settingsSignature: 'prior', optimisticItems: () => optimistic,
+    renderConversation() {}, showTask() {}, refresh: () => refreshed.push('overview'),
+    refreshMessages: () => refreshed.push('timeline'), refreshFollowup: () => assert.fail('normal receipt polling'),
+  });
+  vm.runInContext(legacy('followups.js'), context);
+  await context.sendFollowup(item);
+  assert.deepEqual(requests, [{url: '/api/sessions/integrator/followup', method: 'POST', body: {
+    prompt: '排查推送失败', client_request_id: 'current', image_ids: [], model: 'sonnet', effort: 'high',
+  }}]);
+  assert.deepEqual(optimistic, [retained]);
+  assert.deepEqual(refreshed, ['overview', 'timeline']);
+  assert.equal(context.followup, null);
+  assert.equal(context.isFollowupSubmitting('integrator'), false);
+});
 
 test('merge cards show summary, scale, and source while keeping branch and commit details folded', () => {
   const {context, jumps} = setupWorktreeCards([
@@ -1839,10 +2091,19 @@ test('peach-cat preserves readable three-layer cards and neutral surfaces in bot
     assert.ok(contrast(foregrounds['--change-focus'], tokens[surface]) >= 3);
   }
   assert.ok(contrast(foregrounds['--change-explicit-ink'], foregrounds['--change-explicit-bg']) >= 4.5);
-  const neutral = 'html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral';
+  const neutral = 'html[data-theme="peach-cat"] :is(.worktree-batch-event, .worktree-integration-event).worktree-lifecycle-neutral';
   for (const css of [theme.slice(0, theme.indexOf('@media (prefers-color-scheme: dark)')), darkBody(theme)]) {
     assert.deepEqual(declarations(rule(css, neutral)), {
       background: 'var(--peach-surface)', 'border-color': 'var(--border-default)', color: 'var(--peach-ink-soft)',
     });
+  }
+  // Peach-cat's recovery overrides live outside the media query and apply in either scheme.
+  const sharedTheme = theme.slice(theme.indexOf('@media (prefers-color-scheme: dark)') + darkBody(theme).length + 2);
+  for (const selector of ['.worktree-error-pre', '.worktree-integrator-notice:not(.worktree-lifecycle-neutral)',
+    '.worktree-integration-actions .worktree-action-primary:not(:disabled)']) {
+    for (const colors of [declarations(rule(worktree, selector)), declarations(rule(darkBody(worktree), selector)),
+      declarations(rule(sharedTheme, 'html[data-theme="peach-cat"] ' + selector))]) {
+      assert.ok(contrast(colors.color, colors.background) >= 4.5, selector);
+    }
   }
 });

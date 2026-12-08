@@ -688,7 +688,8 @@ function worktreeBatchSourcesNode(sourceSessions,targetBranch){
 }
 
 function worktreeDeployEventNode(item){
-  const batch=!!(item.batch_id||item.batch_seq);
+  const troubleshoot=item.batch_kind==='troubleshoot'||item.kind==='troubleshoot';
+  const batch=troubleshoot||!!(item.batch_id||item.batch_seq);
   const sources=typeof item.source_sessions==='string'?[item.source_sessions].filter(Boolean):item.source_sessions;
   const states={
     queued:['排队中','worktree-lifecycle-neutral'],
@@ -703,15 +704,17 @@ function worktreeDeployEventNode(item){
   if(batch){
     card.classList.add('worktree-batch-event');
     const batchStage=worktreeBatchStage(item);
-    heading.textContent=worktreeBatchName(item.batch_seq)+batchStage+
-      worktreeBatchSize(item.batch_size??sources?.length);
+    heading.textContent=troubleshoot?'受阻排查与修复 · '+batchStage:
+      worktreeBatchName(item.batch_seq)+batchStage+worktreeBatchSize(item.batch_size??sources?.length);
     if(item.batch_id)card.dataset.batchId=item.batch_id;
     if(item.batch_seq)card.dataset.batchSeq=String(item.batch_seq);
-    card.classList.toggle('worktree-auto-merge-success',batchStage==='已发布');
-    card.classList.toggle('worktree-lifecycle-neutral',!['已发布','部署受阻'].includes(batchStage));
+    const completed=['已发布','排查已完成'].includes(batchStage);
+    card.classList.toggle('worktree-auto-merge-success',completed);
+    card.classList.toggle('worktree-lifecycle-neutral',!completed&&!['部署受阻','排查受阻'].includes(batchStage));
   }else heading.textContent=item.title||stage;
   const context=[
     !batch&&item.title&&item.title!==stage?stage:'',
+    troubleshoot&&item.target_batch_seq?'针对'+worktreeBatchName(item.target_batch_seq):'',
     item.target_branch?(batch?'目标分支 ':'已合回 ')+item.target_branch:'',
     worktreeShortCommit(item.target_commit||item.merged_commit),
   ].filter(Boolean).join(' · ');
@@ -743,7 +746,8 @@ function worktreeDeployEventNode(item){
     skipped:'已跳过部署前远端同步',
   };
   if(sync&&Object.hasOwn(syncLabels,sync.state)&&!(sync.state==='skipped'&&sync.reason==='disabled')){
-    const receipt=worktreeNode('div',sync.message||syncLabels[sync.state],'worktree-pre-deploy-sync');
+    const label=sync.reason==='manual_skip_once'?'已按本次操作跳过部署前远端同步':sync.message||syncLabels[sync.state];
+    const receipt=worktreeNode('div',label,'worktree-pre-deploy-sync');
     if(sync.state==='blocked')receipt.setAttribute('role','alert');
     else receipt.classList.add('worktree-deploy-event-meta');
     card.append(receipt)
@@ -758,10 +762,19 @@ function worktreeDeployEventNode(item){
       card.append(note)
     }
   }
+  const details=worktreeErrorDetails(item.error_detail,sync?.error_detail,commit?.error_detail);
+  if(details)card.append(details);
   return card
 }
 
 function worktreeIntegrationEventNode(item){
+  if(item.event_kind==='blocker_dismissed'){
+    const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-integration-event worktree-lifecycle-neutral');
+    card.append(worktreeNode('strong',item.title||'部署受阻已解除','worktree-event-kicker'));
+    const note=item.text||item.message;
+    if(note&&note!==card.textContent)card.append(worktreeNode('div',note,'worktree-change-note'));
+    return card
+  }
   const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-auto-merge-success worktree-integration-event');
   const header=worktreeNode('header','','worktree-event-header');
   header.append(worktreeNode('strong',item.title||'已合回主干','worktree-event-kicker'));
@@ -1007,7 +1020,8 @@ function messageNode(item,msgKey=''){
   if(isWorktreeDeployFinal(item)){
     const badge=document.createElement('span');
     badge.className='worktree-badge worktree-deploy-reply-badge';
-    badge.textContent='主干部署'+(item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
+    badge.textContent=(item.batch_kind==='troubleshoot'?'主仓排查':'主干部署')+
+      (item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
     head.append(badge)
   }
   if(guestParsed){

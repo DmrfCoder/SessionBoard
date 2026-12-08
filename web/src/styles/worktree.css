@@ -140,16 +140,27 @@
   padding: 8px 14px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
+  color: var(--text-primary);
 }
 .worktree-detail > * + * { margin-top: 6px; }
 .worktree-detail[data-waiting="true"] ~ #composer-area { display: none; }
+@media (max-width: 760px) {
+  .worktree-detail[data-integrator="true"] {
+    max-height: min(calc(var(--board-viewport-height, 100dvh) * .42), 22rem);
+    overflow-y: auto;
+  }
+}
 .worktree-detail[data-integrator="true"] ~ #composer-area :is(
-  #composer-card:not(:has(#send.stop-mode)), #prompt, #photo-picker, #settings-toggle,
+  #photo-picker, #settings-toggle,
   #mobile-composer-tools-toggle, .compose-bar-left, .compose-note,
   #settings-panel, #quote-preview, #pending-photos, #relay-state, #retry-turn-btn, .composer-toolbar-controls
 ) { display: none; }
-#shell.mobile-detail.mobile-composer-collapsed .detail:has(.worktree-detail[data-integrator="true"]):not(:has(#send.stop-mode)) #mobile-compose-fab {
-  display: none;
+.worktree-detail[data-integrator="true"] ~ #composer-area .compose-bar { justify-content: flex-end; }
+#shell.mobile-detail .worktree-detail[data-integrator="true"] ~ #composer-area .composer-toolbar:has(.followup-state:not(:empty)) {
+  display: flex !important;
+}
+#shell.mobile-detail .worktree-detail[data-integrator="true"] ~ #composer-area .composer-toolbar .followup-state:not(:empty) {
+  display: block;
 }
 .worktree-status, .worktree-summary, .worktree-actions {
   display: flex;
@@ -336,6 +347,7 @@
   border-inline-start: 3px solid var(--accent-ink);
   border-radius: 8px;
   background: var(--bg-surface);
+  color: var(--text-primary);
   padding: 8px 10px;
   font-size: 12px;
 }
@@ -358,6 +370,23 @@
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
+.worktree-integrator-notice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.worktree-integrator-notice:not(.worktree-lifecycle-neutral) {
+  background: #FFFBEB;
+  border-color: #FDE68A;
+  color: #78350F;
+}
+.worktree-integrator-notice .worktree-sessions { margin-block: 0; }
+.worktree-integration-actions .worktree-action-primary:not(:disabled) {
+  background: #1E40AF;
+  border-color: #1E40AF;
+  color: #FFFFFF;
+}
+.worktree-integration-actions .worktree-action-primary:hover:not(:disabled) { filter: brightness(.9); }
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
@@ -467,6 +496,26 @@
   border-radius: 4px;
   cursor: pointer;
 }
+.worktree-error-details { color: inherit; }
+.worktree-error-details > summary:focus-visible {
+  outline: 2px solid var(--change-focus, var(--status-run));
+  outline-offset: 2px;
+}
+.worktree-error-pre {
+  min-width: 0;
+  max-width: 100%;
+  max-height: 12rem;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 8px;
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  background: #F8FAFC;
+  color: #1E293B;
+  font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .worktree-change-details-body {
   margin: 3px 0 0 4px;
   padding-inline-start: 9px;
@@ -554,7 +603,7 @@
     --change-explicit-bg: #233C5C;
     --change-explicit-ink: #C8E1FF;
   }
-  .worktree-batch-event.worktree-lifecycle-neutral {
+  :is(.worktree-batch-event, .worktree-integration-event).worktree-lifecycle-neutral {
     background: #202734;
     border-color: #3B465A;
     color: var(--change-muted);
@@ -565,6 +614,21 @@
   .task-worktree-row .worktree-badge-warning::before { background: #E8A84D; }
   .worktree-alert.worktree-danger { color: #FCA5A5; }
   .worktree-auto-merge-success { border-color: #37654D; background: #1A3328; color: #A7F3CA; }
+  .worktree-integrator-notice:not(.worktree-lifecycle-neutral) {
+    background: #332819;
+    border-color: #71552E;
+    color: #F5CF8C;
+  }
+  .worktree-integration-actions .worktree-action-primary:not(:disabled) {
+    background: #BFDBFE;
+    border-color: #BFDBFE;
+    color: #172554;
+  }
+  .worktree-error-pre {
+    background: #171C25;
+    border-color: #566276;
+    color: #EDF2FB;
+  }
   .worktree-detail {
     --bg-canvas: #171C25;
     --bg-surface: #202734;
@@ -574,6 +638,7 @@
     --border-strong: #566276;
     --text-primary: #EDF2FB;
     --text-secondary: #BEC9DA;
+    --accent-ink: #EDF2FB;
     --status-run: #93C5FD;
   }
 }
