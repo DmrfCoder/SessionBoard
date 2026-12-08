@@ -303,7 +303,8 @@ function renderWorktreeDeployProcess(group,nodes,keep,segment){
     node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
     const summary=document.createElement('summary');
     summary.className='process-summary';
-    summary.textContent=group.batchSeq?worktreeBatchName(group.batchSeq)+'部署过程':'主干部署过程';
+    summary.textContent=group.batchKind==='troubleshoot'?'排查过程':
+      group.batchSeq?worktreeBatchName(group.batchSeq)+'部署过程':'主干部署过程';
     const body=document.createElement('div');
     body.className='worktree-deploy-process-body process-list';
     node.append(summary,body);
@@ -334,7 +335,7 @@ function renderConversation(){
     const deployChild=rawItem.worktree_deploy_child===true;
     const batchProcess=deployChild&&currentTask?.is_repo_integrator===true&&
       (rawItem.batch_id||rawItem.batch_seq);
-    const deployProcess=deployChild&&!isWorktreeDeployFinal(rawItem)&&
+    const deployProcess=deployChild&&rawItem.role!=='user'&&!isWorktreeDeployFinal(rawItem)&&
       (batchProcess?'batch:'+batchProcess:rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
@@ -350,7 +351,8 @@ function renderConversation(){
       const processEntryOnly=!!deployProcess&&!isTeamCard&&!boundary&&!questionPrompt&&
         item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
         !item.team_meta?.changed_files?.length&&!item.next_step?.active;
-      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,batchSeq:batchProcess&&item.batch_seq,items:[item]});
+      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,
+        batchSeq:batchProcess&&item.batch_seq,batchKind:item.batch_kind,items:[item]});
       continue
     }
     const orchestration=isTeamOrchestrationItem(item,questionPrompt);

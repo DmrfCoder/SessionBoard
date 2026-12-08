@@ -245,6 +245,9 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/worktree/resolve-conflict', True),
         (f'/api/sessions/{SID}/worktree/skip-integration', True),
         (f'/api/sessions/{SID}/worktree/integrator-deploy', True),
+        (f'/api/sessions/{SID}/worktree/integrator-troubleshoot', True),
+        (f'/api/sessions/{SID}/worktree/integrator-dismiss-blocker', True),
+        (f'/api/sessions/{SID}/worktree/integrator-cancel-queue', True),
         (f'/api/sessions/{SID}/worktree/remove', True),
         (f'/api/sessions/{SID}/worktree/wait-promote', True),
         (f'/api/sessions/{SID}/worktree/wait-cancel', True),
@@ -551,7 +554,8 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
     def test_worktree_write_routes_enforce_method_path_and_json_limits(self):
         json_headers = [('content-type', 'application/json')]
         caps = remote_routes.CAPABILITY_DEFAULTS
-        for action in ('merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy'):
+        for action in ('merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy',
+                       'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
             path = f'/api/sessions/{SID}/worktree/{action}'
             with self.subTest(action=action):
                 self.assertTrue(web_routes.WORKTREE_POST_PATH_RE.fullmatch(path))
@@ -1513,6 +1517,39 @@ if DEPS:
             self.assertTrue(json.loads(raw)['ok'])
             self.assertEqual(len(self.stack.dispatched_followups), 1)
             self.assertIn(SECRET_PROMPT, self.stack.dispatched_followups[0]['spec']['clean_prompt'])
+
+            # Recovery requests traverse encrypted relay -> authenticated real Handler -> integrator core.
+            from tatai.core import worktree_integrator
+            from tatai.storage.stores import WorktreeStore
+            store = WorktreeStore(self.stack.data)
+            row = worktree_integrator.ensure_repo_integrator(store, self.stack.workspace)
+            recovery_sid = row['session_id']
+            base = f'/api/sessions/{recovery_sid}/worktree/'
+            with patch('tatai.core.dispatch.wake_worktree_waiters'), patch('tatai.core.board.wake_worktree_waiters'):
+                for path in (base + 'integrator-troubleshoot', f'/api/sessions/{recovery_sid}/followup'):
+                    st, _, raw = dev.request('POST', path, [('content-type', 'application/json')],
+                                            b'{"prompt":"inspect repository"}')
+                    self.assertEqual((st, json.loads(raw)['integrator_action']), (202, 'troubleshoot'))
+                    st, _, raw = dev.request('POST', base + 'integrator-cancel-queue',
+                                            [('content-type', 'application/json')], b'{}')
+                    self.assertEqual((st, json.loads(raw)['state']), (200, 'cancelled'))
+                blocked = {
+                    'batch_id': 'relay-blocked', 'batch_seq': 1, 'kind': 'deploy', 'state': 'blocked',
+                    'job_ids': [], 'source_sessions': [], 'sources': [], 'run_session_id': None,
+                    'launch_id': None, 'message': 'remote rejected', 'batch_size': 0,
+                    'target_branch': 'main', 'target_commit': 'test-head', 'post_deploy_commit': None,
+                    'queued_at': time.time(), 'started_at': None, 'completed_at': time.time(),
+                }
+                current = store.get_repo_integrator(str(self.stack.workspace))
+                store.update_repo_integrator(str(self.stack.workspace), status='blocked',
+                                             meta={**current['meta'], 'batches': [blocked]})
+                st, _, raw = dev.request('POST', base + 'integrator-dismiss-blocker',
+                                        [('content-type', 'application/json')], b'{"batch_id":"relay-blocked"}')
+                self.assertEqual((st, json.loads(raw)['state']), (200, 'dismissed'))
+                for action in ('integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
+                    st, _, _ = dev.request('POST', base + action + '?unexpected=1',
+                                           [('content-type', 'application/json')], b'{}')
+                    self.assertEqual(st, 400)
 
             # 6. Permissions & remote_cap approval ticket matrix.
             st, _, raw = dev.request('GET', '/api/permissions')

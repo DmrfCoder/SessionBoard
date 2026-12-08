@@ -82,7 +82,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
-WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|remove|wait-promote|wait-cancel|settings)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|remove|wait-promote|wait-cancel|settings)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -1475,7 +1475,26 @@ def post_followup(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
     if worktree_integrator.integrator_row(self.server, sid):
-        self.send_json(409, {'error': '请通过集成与发布总览发起部署'})
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权操作集成与发布'})
+            return
+        try:
+            if '?' in self.path:
+                raise worktree.WorktreeRequestError('该接口不接受查询参数')
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+        except worktree.WorktreeRequestError as exc:
+            self.send_json(exc.status, exc.body)
+            return
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': 'invalid json'})
+            return
+        self.send_json(status, body)
         return
     target = teams.resolve_single_model_target(sid)
     self.handle_followup(sid)
