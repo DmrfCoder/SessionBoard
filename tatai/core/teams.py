@@ -1788,6 +1788,14 @@ def active_roles(team_config):
     return enabled or list(roles)
 
 
+def active_operator_role(team_config):
+    return next(
+        (role for role in active_roles(team_config)
+         if role['id'] in _OPERATOR_ROLE_IDS and role.get('enabled', True)),
+        None,
+    )
+
+
 def normalize_final_gate(raw):
     if not isinstance(raw, dict):
         return dict(DEFAULT_FINAL_GATE)
@@ -5014,6 +5022,14 @@ def build_worker_prompt_with_delta(
         )
 
     if is_coordinator:
+        operator = active_operator_role(team_config)
+        if operator and role_spec['id'] not in _OPERATOR_ROLE_IDS:
+            mention = operator['mention']
+            parts.append(
+                '编队主控禁止直接调用浏览器工具。Tower 会在工具执行前硬拦截。'
+                f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
+                f' 委派给 @{mention}。'
+            )
         parts.append(
             "禁止主控代跑终验取证：独立终验门禁仅核对专职执行角色的原始回执，看不到主控自己的终端或浏览器工具输出。"
             "若派出的验证/测试角色因环境或工具受限未能完成检查，严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，"
