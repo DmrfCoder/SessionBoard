@@ -26,6 +26,7 @@ import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
 from app_native_bridge import AppNativeBridge, relay_health
+import app_server_bridge
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server, resolve_codex_cli, start_named_thread
 import claude_launch
 import cli_turn_runner
@@ -2609,6 +2610,12 @@ def apply_step_effort_override(role, effort_override):
 def _normalize_codex_model_effort(board, model, effort):
     if not model and not effort:
         return None, None
+    explicit_provider, wire_model = app_server_bridge.parse_model_spec(model)
+    if explicit_provider == app_server_bridge.AIDEN_GW_PROVIDER and wire_model:
+        model = f"{app_server_bridge.AIDEN_GW_PROVIDER}/{wire_model}"
+        if not effort or effort not in {'low', 'medium', 'high', 'xhigh'}:
+            effort = 'medium'
+        return model, effort
     try:
         catalog = {item['id']: item for item in board.available_models()}
     except Exception:
@@ -2647,6 +2654,11 @@ def _launch_or_resume_codex_worker(
     )
     effective_harness = harness_override or role.get('harness') or 'auto'
     want_app = effective_harness == 'app'
+    if want_app and (
+        app_server_bridge.parse_model_spec(model)[0] == app_server_bridge.AIDEN_GW_PROVIDER
+        or app_server_bridge.resolve_model_provider(model) == app_server_bridge.AIDEN_GW_PROVIDER
+    ):
+        want_app = False
     app_ready = False
     if want_app and not codex_app_runs_unattended() and resolve_codex_cli():
         # The desktop App would stop at its first sandboxed command for an approval the board cannot
@@ -2725,7 +2737,7 @@ def _launch_or_resume_codex_worker(
                     'origin': 'app',
                     'endpoint': 'codex_app',
                 }
-            teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid)
+            teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid, app_model=model or None)
             baseline_count = 0
             if thread_path:
                 with board.lock:
@@ -2811,7 +2823,7 @@ def _launch_or_resume_codex_worker(
                 'original_prompt': clean_prompt,
                 'bridge': bridge,
             }
-        teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid)
+        teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid, app_model=model or None)
         bridge.proceed.set()
         return worker_sid, 0, 'cli'
 
@@ -3560,6 +3572,9 @@ def _role_routing_metadata(role, phase_label=''):
         **({'auto_sharded_review': True} if role.get('auto_sharded_review') else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
         **({'research_route_applied': dict(research_route)} if research_route else {}),
+        **({'aiden_route_tier': role['aiden_route_tier']} if role.get('aiden_route_tier') else {}),
+        **({'aiden_fallback_from': role['aiden_fallback_from']} if role.get('aiden_fallback_from') else {}),
+        **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
         }} if failover_from else {}),
@@ -4526,11 +4541,59 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         kwargs.update(harness_override=None, codex_options=None)
     attempts = 0
     unavailable_hosts = set()
+    excluded_aiden_models = set()
+    aiden_fallback_hops = 0
     while True:
         try:
             return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
         except RuntimeError as exc:
             stop_event = kwargs.get('stop_event')
+            if (
+                not workflow_actor
+                and not (stop_event is not None and stop_event.is_set())
+                and role.get('host') == 'codex'
+                and app_server_bridge.parse_model_spec(role.get('model'))[0] == app_server_bridge.AIDEN_GW_PROVIDER
+                and aiden_fallback_hops < 2
+                and app_server_bridge.is_aiden_queue_or_quota_error(str(exc))
+            ):
+                prev_model = role['model']
+                app_server_bridge.mark_aiden_model_cooldown(prev_model, reason=str(exc)[:160])
+                excluded_aiden_models.add(prev_model)
+                next_route = app_server_bridge.resolve_aiden_61_route(
+                    exclude_models=excluded_aiden_models,
+                    official_model='gpt-6.2-sol',
+                )
+                aiden_fallback_hops += 1
+                next_role = dict(
+                    role,
+                    model=next_route['model'],
+                    aiden_route_tier=next_route['tier'],
+                    aiden_fallback_from=prev_model,
+                )
+                note = (
+                    f"@{role['mention']} 所用网关模型 {prev_model} 暂不可用（{str(exc)[:120]}），"
+                    f"本步自动降级至 {next_route['model']} 继续执行。"
+                )
+                _LOG.warning(
+                    'Aiden gateway model %s failed for role %s; falling back to %s (%s)',
+                    prev_model, role.get('id'), next_route['model'], next_route['tier'],
+                )
+                try:
+                    teams.append_ledger_entry(
+                        root_sid, 'system', note, role_id=role.get('id'),
+                        meta={
+                            'kind': 'aiden_model_fallback',
+                            'from_model': prev_model,
+                            'to_model': next_route['model'],
+                            'to_tier': next_route['tier'],
+                        },
+                    )
+                    board.bump_event_seq()
+                except Exception:
+                    _LOG.exception('Unable to record the Aiden model fallback note')
+                role = next_role
+                kwargs.update(harness_override=None, codex_options=None, resume_attach=None)
+                continue
             if workflow_actor or not is_quota_exhausted_error(exc) or (
                 stop_event is not None and stop_event.is_set()
             ):
@@ -4739,6 +4802,15 @@ def _scopes_disjoint(scope_a: set[str], scope_b: set[str]) -> bool:
     return True
 
 
+def _codex_model_provider_switched(prev_app_model, next_app_model):
+    """Return True when Codex worker thread reuse must rotate due to provider/Aiden-model change."""
+    prev_model = (prev_app_model or '').strip()
+    next_model = (next_app_model or '').strip()
+    prev_prov = app_server_bridge.parse_model_spec(prev_model)[0] or app_server_bridge.resolve_model_provider(prev_model)
+    next_prov = app_server_bridge.parse_model_spec(next_model)[0] or app_server_bridge.resolve_model_provider(next_model)
+    return prev_prov != next_prov or (next_prov == app_server_bridge.AIDEN_GW_PROVIDER and prev_model != next_model)
+
+
 def _execute_role_attempt(
     board,
     root_sid,
@@ -4888,6 +4960,12 @@ def _execute_role_attempt(
             existing_worker = None
             session_rotated = True
             rotation_reason = 'delegate_fresh'
+        elif role.get('host') == 'codex' and _codex_model_provider_switched(
+            existing_worker.get('app_model'), effective_model or role.get('model'),
+        ):
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'model_provider_switch'
         elif session_policy == 'fresh' and not (
             direct_user_target and str(role.get('session_policy') or 'auto').strip().lower() != 'fresh'
         ):
@@ -5257,7 +5335,10 @@ def _execute_role_attempt(
                 pre_usage_sig = None
                 pre_transcript_msgs = None
             if worker_sid:
-                teams.bind_worker_session(root_sid, binding_role_id, worker_sid, role['host'], worker_sid)
+                teams.bind_worker_session(
+                    root_sid, binding_role_id, worker_sid, role['host'], worker_sid,
+                    app_model=(effective_model or None) if role.get('host') == 'codex' else None,
+                )
                 _record_inflight_worker_attach(
                     root_sid,
                     attach_key,
@@ -6628,6 +6709,7 @@ def _audit_closing_reply(
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
         'gate_tier': target.get('gate_tier', gate_mode), 'tier_reason': tier_reason,
         'same_family_fallback': target['same_family_fallback'],
+        **({k: target[k] for k in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from') if target.get(k)}),
     }
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
@@ -6692,6 +6774,14 @@ def _audit_closing_reply(
             'attempt_count', 'fallback_used', 'fallback_target', 'timed_out', 'error_detail_tail',
         ) if key in gate_diagnostics
     })
+    if gate_diagnostics.get('model'):
+        audit_meta['model'] = gate_diagnostics['model']
+    for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from'):
+        if key in gate_diagnostics:
+            if gate_diagnostics[key] is not None:
+                audit_meta[key] = gate_diagnostics[key]
+            else:
+                audit_meta.pop(key, None)
     audit_meta['eval_snapshot'] = {
         'draft_excerpt': final_gate._clip_head_tail(draft, 1200),
         'receipt_count': len(receipts),
@@ -7409,6 +7499,33 @@ def _is_deterministic_routine_ops(brief: str, *, is_revision: bool = False) -> b
     return bool(_OPS_DETERMINISTIC_ROUTINE_RE.search(text))
 
 
+def _apply_aiden_61_dynamic_route(routed, *, action, is_revision):
+    """Route Codex @1-2 (ops / first-round code) and @qa through Aiden 6.1 when configured."""
+    if routed.get('host') != 'codex':
+        return routed
+    base_id = teams.base_role_id(routed.get('id') or '')
+    if base_id not in {'1-2', 'qa'}:
+        return routed
+    current_model = (routed.get('model') or '').strip()
+    if current_model not in {'', 'gpt-6.2-sol'}:
+        return routed
+    if base_id == '1-2' and action == 'code' and bool(is_revision):
+        if app_server_bridge._read_aiden_gw_config():
+            routed['model'] = current_model or 'gpt-6.2-sol'
+            routed['aiden_61_rework_escalated'] = True
+        return routed
+    route = app_server_bridge.resolve_aiden_61_route(official_model=current_model or 'gpt-6.2-sol')
+    if isinstance(route, dict) and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER and route.get('model'):
+        routed['model'] = route['model']
+        routed['aiden_route_tier'] = route.get('tier')
+        if route.get('fallback_from'):
+            routed['aiden_fallback_from'] = route['fallback_from']
+    elif isinstance(route, dict) and route.get('fallback_from'):
+        routed['aiden_route_tier'] = 'official'
+        routed['aiden_fallback_from'] = route['fallback_from']
+    return routed
+
+
 def _route_dynamic_delegation(
     item,
     coordinator_id,
@@ -7532,6 +7649,7 @@ def _route_dynamic_delegation(
         routed['review_routed_from'] = review_routed_from
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
+    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_revision=is_revision)
     return routed
 
 

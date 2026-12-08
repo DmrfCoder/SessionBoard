@@ -257,14 +257,32 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
         'claude': 'opus',
         'antigravity': f'gemini-4-neon-{effort}',
     }[host]
+    selected_model = model or default_model
+    extra = {}
+    if tier == 'light' and host == 'codex' and not model:
+        route_fn = getattr(app_server_bridge, 'resolve_aiden_61_route', None)
+        route = route_fn(official_model=default_model) if callable(route_fn) else None
+        if isinstance(route, dict) and route.get('provider') == 'aiden_gw' and route.get('model'):
+            selected_model = route['model']
+            extra['model_provider'] = 'aiden_gw'
+            if route.get('tier'):
+                extra['aiden_route_tier'] = route['tier']
+            if route.get('fallback_from'):
+                extra['aiden_fallback_from'] = route['fallback_from']
+        elif isinstance(route, dict) and route.get('reason') != 'no_aiden_gw':
+            if route.get('tier'):
+                extra['aiden_route_tier'] = route['tier']
+            if route.get('fallback_from'):
+                extra['aiden_fallback_from'] = route['fallback_from']
     return {
         'host': host,
         # Antigravity gates run in the Gemini desktop App (hidden conversation), never its CLI.
         'harness': 'app' if host == 'antigravity' else 'cli',
-        'model': model or default_model,
+        'model': selected_model,
         'effort': effort,
         'gate_tier': tier,
         'same_family_fallback': config['host'] == 'auto' and host == lead_host,
+        **extra,
     }
 
 
@@ -1120,7 +1138,9 @@ def _gate_command(target, cwd, temp, prompt):
         if supported:
             config.append('--ignore-rules')
         schema.write_text(json.dumps(OUTPUT_SCHEMA), encoding='utf-8')
-        provider = app_server_bridge.resolve_model_provider(model)
+        parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
+        explicit_provider, wire_model = parse_spec(model) if callable(parse_spec) else (None, model)
+        provider = explicit_provider or app_server_bridge.resolve_model_provider(model)
         if provider == 'aiden_gw':
             gateway = app_server_bridge._read_aiden_gw_config()
             if not gateway or not app_server_bridge._ensure_aiden_gateway_running(gateway):
@@ -1130,7 +1150,7 @@ def _gate_command(target, cwd, temp, prompt):
             config += ['--ignore-user-config']
         out = temp / 'verdict.json'
         return [
-            codex, 'exec', '--ephemeral', '-s', 'read-only', '-C', str(temp), '-m', model,
+            codex, 'exec', '--ephemeral', '-s', 'read-only', '-C', str(temp), '-m', wire_model or model,
             '-c', f'model_reasoning_effort="{effort}"', *config,
             '--skip-git-repo-check', '--output-schema', str(schema), '-o', str(out), '-',
         ], prompt, out
@@ -1263,7 +1283,12 @@ def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None):
     if host == 'codex' and permitted(host) and (
         target.get('effort') != 'low' or target.get('gate_tier', 'full') == 'full'
     ):
-        return compact(host, target['model'])
+        parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
+        explicit_provider = parse_spec(target.get('model'))[0] if callable(parse_spec) else None
+        fallback_model = 'gpt-6.2-sol' if (
+            explicit_provider == 'aiden_gw' or target.get('model_provider') == 'aiden_gw'
+        ) else target['model']
+        return compact(host, fallback_model)
     if host != 'codex' and permitted('codex'):
         try:
             if app_server_bridge.resolve_codex_cli():
@@ -1326,8 +1351,49 @@ def evaluate(
         duration_ms=0, prompt_chars=0, guidance_chars=0, ledger_chars=0, gate_tier=effective_tier,
         active_rule_packs=[], attempt_count=0, fallback_used=False, fallback_target=None,
         timed_out=False, error_detail_tail='',
+        model=target.get('model'),
+        model_provider=target.get('model_provider'),
+        aiden_route_tier=target.get('aiden_route_tier'),
+        aiden_fallback_from=target.get('aiden_fallback_from'),
     )
     errors = []
+
+    def _is_aiden_target(t):
+        if t.get('host') != 'codex':
+            return False
+        parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
+        explicit_provider = parse_spec(t.get('model'))[0] if callable(parse_spec) else None
+        return explicit_provider == 'aiden_gw' or t.get('model_provider') == 'aiden_gw'
+
+    excluded_aiden = set()
+
+    def _failover_aiden_target(current_target, reason):
+        current_model = current_target.get('model')
+        if current_model:
+            mark_fn = getattr(app_server_bridge, 'mark_aiden_model_cooldown', None)
+            if callable(mark_fn):
+                mark_fn(current_model, reason=str(reason)[:160])
+            excluded_aiden.add(current_model)
+        route_fn = getattr(app_server_bridge, 'resolve_aiden_61_route', None)
+        next_route = route_fn(exclude_models=excluded_aiden, official_model='gpt-6.2-sol') if callable(route_fn) else None
+        if not isinstance(next_route, dict) or not next_route.get('model'):
+            next_route = {'model': 'gpt-6.2-sol', 'provider': None, 'tier': 'official'}
+        next_target = dict(
+            current_target,
+            model=next_route['model'],
+            aiden_route_tier=next_route.get('tier'),
+            aiden_fallback_from=current_model,
+        )
+        if next_route.get('provider') == 'aiden_gw':
+            next_target['model_provider'] = 'aiden_gw'
+        else:
+            next_target.pop('model_provider', None)
+        telemetry.update(
+            fallback_used=True,
+            fallback_target=next_target,
+            aiden_fallback_from=current_model,
+        )
+        return next_target
 
     def run_attempt(attempt_target, attempt_timeout, prompt_meta):
         if stop_event is not None and stop_event.is_set():
@@ -1358,9 +1424,14 @@ def evaluate(
             return _normalize_result(value, items)
 
     attempt_target, attempt_timeout = target, effective_timeout
+    aiden_hops, non_aiden_attempts, attempt = 0, 0, 0
     try:
-        for attempt in (1, 2):
+        while attempt < 4:
+            attempt += 1
             telemetry['attempt_count'] = attempt
+            telemetry['model'] = attempt_target.get('model')
+            telemetry['model_provider'] = attempt_target.get('model_provider')
+            telemetry['aiden_route_tier'] = attempt_target.get('aiden_route_tier')
             try:
                 # Keep the primary prompt measurement aligned with the original gate tier.
                 return run_attempt(attempt_target, attempt_timeout, telemetry if attempt == 1 else None)
@@ -1368,21 +1439,41 @@ def evaluate(
                 raise
             except subprocess.TimeoutExpired as exc:
                 telemetry['timed_out'] = True
-                errors.append(_gate_error_detail(exc, attempt_target, attempt))
+                detail = _gate_error_detail(exc, attempt_target, attempt)
+                errors.append(detail)
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError('协同任务已停止') from exc
+                if allow_fallback and _is_aiden_target(attempt_target) and aiden_hops < 2:
+                    aiden_hops += 1
+                    attempt_target = _failover_aiden_target(attempt_target, exc)
+                    attempt_timeout = min(FALLBACK_GATE_TIMEOUT, effective_timeout) if effective_timeout > 5 else effective_timeout
+                    continue
                 fallback = None
-                if attempt == 1 and allow_fallback and effective_timeout > 5:
-                    fallback = _resolve_timeout_fallback(target, cwd=cwd, coordinator_host=coordinator_host)
+                if non_aiden_attempts == 0 and allow_fallback and effective_timeout > 5:
+                    fallback = _resolve_timeout_fallback(attempt_target, cwd=cwd, coordinator_host=coordinator_host)
+                non_aiden_attempts += 1
                 if not fallback:
                     return {'verdict': 'ERROR', 'error': f'审查命令超过 {attempt_timeout} 秒'}
                 telemetry.update(fallback_used=True, fallback_target=fallback)
                 attempt_target, attempt_timeout = fallback, min(FALLBACK_GATE_TIMEOUT, effective_timeout)
             except (app_server_bridge.BridgeError, OSError, ValueError, RuntimeError) as exc:
-                errors.append(_gate_error_detail(exc, attempt_target, attempt))
+                detail = _gate_error_detail(exc, attempt_target, attempt)
+                errors.append(detail)
+                is_queue_err = getattr(app_server_bridge, 'is_aiden_queue_or_quota_error', None)
+                if (
+                    allow_fallback
+                    and _is_aiden_target(attempt_target)
+                    and aiden_hops < 2
+                    and callable(is_queue_err)
+                    and is_queue_err(detail)
+                ):
+                    aiden_hops += 1
+                    attempt_target = _failover_aiden_target(attempt_target, exc)
+                    continue
                 if isinstance(exc, (OSError, json.JSONDecodeError)):
                     return {'verdict': 'ERROR', 'error': '无法启动审查命令或读取结构化裁决'}
                 return {'verdict': 'ERROR', 'error': str(exc)[:300]}
+        return {'verdict': 'ERROR', 'error': errors[-1] if errors else '审查未返回结果'}
     finally:
         telemetry.update(
             duration_ms=round((time.monotonic() - started) * 1000),

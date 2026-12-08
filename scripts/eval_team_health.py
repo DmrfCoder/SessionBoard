@@ -149,6 +149,24 @@ def _has_model_metadata(meta: dict[str, Any]) -> bool:
     )
 
 
+TRACKED_MODEL_BUCKETS = ('gpt-6.1-sol', 'team-gpt-6.1', 'gpt-6.2-sol')
+
+
+def _model_family_bucket(raw_model: Any) -> str:
+    """Normalize provider-prefixed model names into comparison family buckets."""
+    text = str(raw_model or '').strip()
+    if not text:
+        return 'unknown'
+    lowered = text.lower()
+    if lowered in ('aiden_gw/gpt-6.1-sol', 'gpt-6.1-sol'):
+        return 'gpt-6.1-sol'
+    if lowered in ('aiden_gw/team-gpt-6.1', 'team-gpt-6.1'):
+        return 'team-gpt-6.1'
+    if lowered == 'gpt-6.2-sol':
+        return 'gpt-6.2-sol'
+    return text
+
+
 def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
     """Classify a reply into 'high' or 'low' tier by role_id first, then effort fallback."""
     rid = (role_id or '').strip().lower()
@@ -481,6 +499,24 @@ def evaluate_window(
     total_human_wait_ms = 0.0
     human_wait_turns = 0
 
+    bucket_acc: dict[str, dict[str, Any]] = {
+        b: {
+            'code_1_2_steps': 0,
+            'code_1_2_revise_steps': 0,
+            'ops_1_2_steps': 0,
+            'ops_1_2_durations_sec': [],
+            'qa_steps': 0,
+            'qa_durations_sec': [],
+            'light_gate_total': 0,
+            'light_gate_pass': 0,
+            'light_gate_reject': 0,
+            'light_gate_error': 0,
+        }
+        for b in TRACKED_MODEL_BUCKETS
+    }
+    aiden_61_rework_escalated_count = 0
+    aiden_fallback_count = 0
+
     for turn in selected:
         info = _analyze_turn(turn)
         if info['human_wait_ms'] > 0.0:
@@ -516,6 +552,8 @@ def evaluate_window(
 
         # Sequence scan inside turn for rework attribution + reply/gate aggregation
         in_rework = False
+        pending_1_2_code_buckets: list[str] = []
+        pending_sys_aiden_fallback_roles: set[str] = set()
         for entry in turn['entries']:
             ek = entry['entry_kind']
             meta = entry['meta']
@@ -523,9 +561,21 @@ def evaluate_window(
 
             if ek == 'gate':
                 total_gates += 1
+                g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
+                if meta.get('aiden_fallback_from'):
+                    aiden_fallback_count += 1
                 if str(meta.get('gate_tier') or '').strip().lower() == 'light':
                     light_gates += 1
-                g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
+                    g_bucket = _model_family_bucket(meta.get('model') or meta.get('effective_model'))
+                    if g_bucket in bucket_acc:
+                        b_stat = bucket_acc[g_bucket]
+                        b_stat['light_gate_total'] += 1
+                        if g_verdict == 'PASS':
+                            b_stat['light_gate_pass'] += 1
+                        elif g_verdict in GATE_REJECT_VERDICTS:
+                            b_stat['light_gate_reject'] += 1
+                        elif g_verdict == 'ERROR':
+                            b_stat['light_gate_error'] += 1
                 if g_verdict == 'REJECT':
                     in_rework = True
                 continue
@@ -535,6 +585,10 @@ def evaluate_window(
                     missing_review_guard_count += 1
                 if meta.get('missing_terminal_verification_guard'):
                     missing_verification_guard_count += 1
+                if meta.get('kind') == 'aiden_model_fallback':
+                    aiden_fallback_count += 1
+                    if rid:
+                        pending_sys_aiden_fallback_roles.add(rid.lower())
                 continue
 
             if ek != 'role_reply':
@@ -586,6 +640,27 @@ def evaluate_window(
                     low_risk_asset_demoted_count += 1
             if meta.get('review_routed_from'):
                 review_routed_from_count += 1
+            if meta.get('aiden_61_rework_escalated'):
+                aiden_61_rework_escalated_count += 1
+            if meta.get('aiden_fallback_from'):
+                rid_low = rid.lower()
+                if rid_low in pending_sys_aiden_fallback_roles:
+                    pending_sys_aiden_fallback_roles.discard(rid_low)
+                else:
+                    aiden_fallback_count += 1
+
+            m_bucket = _model_family_bucket(meta.get('effective_model') or meta.get('model'))
+            if m_bucket in bucket_acc:
+                b_stat = bucket_acc[m_bucket]
+                if rid == '1-2' and action_mode == 'code':
+                    b_stat['code_1_2_steps'] += 1
+                    pending_1_2_code_buckets.append(m_bucket)
+                elif rid == '1-2' and action_mode == 'ops':
+                    b_stat['ops_1_2_steps'] += 1
+                    b_stat['ops_1_2_durations_sec'].append(dur / 1000.0)
+                if rid == 'qa':
+                    b_stat['qa_steps'] += 1
+                    b_stat['qa_durations_sec'].append(dur / 1000.0)
 
             rot_reason = str(meta.get('rotation_reason') or '').strip()
             if meta.get('session_rotated'):
@@ -606,6 +681,10 @@ def evaluate_window(
 
             is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
             if is_review_step:
+                if verdict in REVIEW_REVISE_VERDICTS and pending_1_2_code_buckets:
+                    for code_b in pending_1_2_code_buckets:
+                        bucket_acc[code_b]['code_1_2_revise_steps'] += 1
+                pending_1_2_code_buckets.clear()
                 review_uncached_all.append(unc)
                 if meta.get('auto_sharded_review'):
                     auto_review_sharded_count += 1
@@ -735,6 +814,31 @@ def evaluate_window(
         'human_wait_turns': human_wait_turns,
     }
 
+    model_comparison = {
+        'buckets': {
+            b: {
+                'code_1_2_steps': st['code_1_2_steps'],
+                'code_1_2_revise_steps': st['code_1_2_revise_steps'],
+                'code_1_2_revise_rate': _safe_div(st['code_1_2_revise_steps'], st['code_1_2_steps']),
+                'ops_1_2_steps': st['ops_1_2_steps'],
+                'ops_1_2_median_duration_sec': (
+                    statistics.median(st['ops_1_2_durations_sec']) if st['ops_1_2_durations_sec'] else None
+                ),
+                'qa_steps': st['qa_steps'],
+                'qa_median_duration_sec': (
+                    statistics.median(st['qa_durations_sec']) if st['qa_durations_sec'] else None
+                ),
+                'light_gate_total': st['light_gate_total'],
+                'light_gate_pass': st['light_gate_pass'],
+                'light_gate_reject': st['light_gate_reject'],
+                'light_gate_error': st['light_gate_error'],
+            }
+            for b, st in bucket_acc.items()
+        },
+        'aiden_61_rework_escalated_count': aiden_61_rework_escalated_count,
+        'aiden_fallback_count': aiden_fallback_count,
+    }
+
     return {
         'counts': counts,
         'meta': meta,
@@ -742,6 +846,7 @@ def evaluate_window(
         'layer2_efficiency': layer2,
         'layer3_guardrails': layer3,
         'unit_normalized': unit_normalized,
+        'model_comparison': model_comparison,
     }
 
 
@@ -1130,6 +1235,46 @@ def render_markdown(report: dict[str, Any]) -> str:
             'uncached_tokens_per_changed_file_mean',
         ],
     )
+
+    mc = report['current'].get('model_comparison') or {}
+    buckets = mc.get('buckets') or {}
+    has_61_activity = any(
+        (buckets.get(b) or {}).get(k, 0) > 0
+        for b in ('gpt-6.1-sol', 'team-gpt-6.1')
+        for k in ('code_1_2_steps', 'ops_1_2_steps', 'qa_steps', 'light_gate_total')
+    )
+    rework_esc = int(mc.get('aiden_61_rework_escalated_count') or 0)
+    aiden_fb = int(mc.get('aiden_fallback_count') or 0)
+    if has_61_activity or rework_esc > 0 or aiden_fb > 0:
+        lines.extend([
+            '',
+            '## 模型分层对照（6.1-sol vs 6.2-sol）',
+            '',
+            '| 模型桶 | 1-2:code (打回率) | 1-2:ops (中位耗时) | @qa (中位耗时) | Light Gate (通过/打回/报错) |',
+            '|---|---:|---:|---:|---:|',
+        ])
+        for b in TRACKED_MODEL_BUCKETS:
+            st = buckets.get(b) or {}
+            rev_rate = _fmt_val(st.get('code_1_2_revise_rate'), 'pct')
+            ops_med = (
+                f"{st['ops_1_2_median_duration_sec']:.1f}s"
+                if st.get('ops_1_2_median_duration_sec') is not None else '-'
+            )
+            qa_med = (
+                f"{st['qa_median_duration_sec']:.1f}s"
+                if st.get('qa_median_duration_sec') is not None else '-'
+            )
+            lines.append(
+                f"| {b} | {st.get('code_1_2_steps', 0)} ({rev_rate}) | "
+                f"{st.get('ops_1_2_steps', 0)} ({ops_med}) | "
+                f"{st.get('qa_steps', 0)} ({qa_med}) | "
+                f"{st.get('light_gate_total', 0)} ({st.get('light_gate_pass', 0)}/"
+                f"{st.get('light_gate_reject', 0)}/{st.get('light_gate_error', 0)}) |"
+            )
+        lines.append(
+            f"\n> ℹ️ Aiden 6.1 分层策略: 返工自动升阶至 6.2 (`aiden_61_rework_escalated`) {rework_esc} 次 | "
+            f"网关模型降级 (`aiden_fallback`) {aiden_fb} 次"
+        )
 
     return '\n'.join(lines) + '\n'
 
