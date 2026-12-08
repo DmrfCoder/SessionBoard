@@ -40,6 +40,7 @@ from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
+from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
@@ -48,7 +49,7 @@ from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.app import direct_bridge_available
+from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready, direct_bridge_available
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
@@ -461,6 +462,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
+    agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     pinned_map = load_pinned_sessions(server)
     custom_titles = load_custom_titles(server)
     board_state = _board_state(server)
@@ -498,6 +500,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             return []
         for task in summaries:
             if task.get('is_repo_integrator'):
+                task['supports_mid_turn_followup'] = False
                 task['content_stamp'] = content_stamp(
                     server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
                     team_flags=team_flags, deploy_records=deployments,
@@ -567,6 +570,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
             if pcount > 0:
                 task['needs_approval'] = True
+            team_info = tpub = None
             if sid in team_ids or sid in history_ids:
                 team_info = teams.get_team_session(sid)
                 tpub = teams.serialize_team_session(team_info, slim=slim)
@@ -627,6 +631,15 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                         if total_wpcount > 0:
                             task['pending_approvals'] = pcount + total_wpcount
                             task['needs_approval'] = True
+            task['supports_mid_turn_followup'] = session_supports_mid_turn_followup(
+                server, sid, task=task, team_info=team_info if tpub else None,
+                antigravity_mode=agy_mode, transcript_path=tpath_hint, antigravity_bridge_ready=agy_bridge_ready,
+            ) and not any(
+                session_followup_wait_reason(
+                    server, question_sid, server.sessions.get(question_sid) or {}, followups.get(question_sid) or {},
+                )
+                for question_sid in question_sids if question_sid != sid
+            )
             question_views.append((task, question_sids))
         question_sources = _snapshot_question_sources(
             server, {sid for _, sids in question_views for sid in sids}
@@ -634,6 +647,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     for task, question_sids in question_views:
         _, data, deadline = _find_session_questions(server, question_sids, question_sources)
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
+        if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
+            task['supports_mid_turn_followup'] = False
     worktree.annotate_sessions(server, sessions)
     for task in summaries:
         sid = task['session_id']

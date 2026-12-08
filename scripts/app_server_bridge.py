@@ -32,6 +32,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
 from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
+from tatai.core.prompts import BOARD_IMAGES_MARKER, image_prompt
 
 STOPPED_ERROR = "这条追问已在看板上停止，没有执行完"
 DENY_STOPPED_ERROR = "已在看板上拒绝这次操作并停止这一轮"
@@ -876,6 +877,10 @@ class AppServerBridge:
         self.tickets = []
         self.auto_approvals = []
         self._send_lock = threading.Lock()
+        self._steer_lock = threading.Lock()
+        self._steer_closed = False
+        self._pending_steers = {}
+        self.steered_prompts = []
         self._open_lock = threading.Lock()
         self._open_approvals = {}       # rpc_id -> dict
         self._file_changes_by_item = {}  # itemId -> normalized list of file dicts
@@ -989,9 +994,7 @@ class AppServerBridge:
                 + json.dumps(replies, ensure_ascii=False)
                 + "\n</send_user_message_question_reply>"
             )
-            with self._send_lock:
-                self.next_id += 1
-                steer_id = self.next_id
+            steer_id = self._next_request_id()
             self.send({
                 "id": steer_id,
                 "method": "turn/steer",
@@ -1008,6 +1011,67 @@ class AppServerBridge:
         except queue.Full as exc:
             raise BridgeError("答案正在提交中，请稍候") from exc
         return {"ok": True, "resolved": True, "notice": "答案已提交，任务继续执行"}
+
+    def _next_request_id(self):
+        with self._send_lock:
+            self.next_id += 1
+            return self.next_id
+
+    def can_steer(self) -> bool:
+        return bool(
+            not self._steer_closed
+            and not self.completed
+            and not self._stopped_by_user
+            and not self.denied_and_stopped
+            and not self.interrupt_requested.is_set()
+            and not self.waiting_on_approval
+            and not self._open_approvals
+            and (self._pending_question or {}).get("kind") != "blocking"
+            and self.active_turn_id
+            and self.process is not None
+            and self.process.poll() is None
+        )
+
+    def steer(self, text: str, image_paths=None, timeout: float = 15.0) -> dict:
+        """Send an additional user message to the active turn and wait for its RPC result."""
+        prompt = text if BOARD_IMAGES_MARKER in text else image_prompt(text, image_paths)
+        request_id = self._next_request_id()
+        event = threading.Event()
+        pending = {"event": event, "text": text}
+        with self._steer_lock:
+            if not self.can_steer():
+                raise BridgeError("Codex 当前回合无法直接接收追问")
+            turn_id = self.active_turn_id
+            self._pending_steers[request_id] = pending
+        try:
+            self.send({
+                "id": request_id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": self.task_id,
+                    "expectedTurnId": turn_id,
+                    "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                },
+            })
+            if not event.wait(timeout):
+                with self._steer_lock:
+                    if not event.is_set():
+                        self._pending_steers.pop(request_id, None)
+                        raise BridgeError("等待 Codex 中途追问响应超时")
+            if "error" in pending:
+                raise BridgeError(pending["error"])
+            return {"ok": True, "turn_id": turn_id}
+        finally:
+            with self._steer_lock:
+                self._pending_steers.pop(request_id, None)
+
+    def _close_steers(self):
+        with self._steer_lock:
+            self._steer_closed = True
+            for pending in self._pending_steers.values():
+                pending["error"] = CODEX_PROCESS_GONE_REASON
+                pending["event"].set()
+            self._pending_steers.clear()
 
     def send(self, message):
         data = (json.dumps(message, ensure_ascii=False) + "\n").encode()
@@ -1044,8 +1108,7 @@ class AppServerBridge:
             self.buffer += chunk
 
     def request(self, method, params, timeout=60):
-        self.next_id += 1
-        request_id = self.next_id
+        request_id = self._next_request_id()
         self.send({"id": request_id, "method": method, "params": params})
         while True:
             message = self.receive(timeout=timeout)
@@ -1468,6 +1531,23 @@ class AppServerBridge:
 
     def handle_message(self, message):
         method = message.get("method")
+        if not method:
+            rpc_id = message.get("id")
+            if type(rpc_id) is int:
+                with self._steer_lock:
+                    pending = self._pending_steers.pop(rpc_id, None)
+                    if pending is not None:
+                        if "error" in message:
+                            error = message["error"]
+                            detail = error.get("message") if isinstance(error, dict) else None
+                            pending["error"] = str(detail or error)
+                        elif "result" in message:
+                            self.steered_prompts.append(pending["text"])
+                            self._turn_had_items = True
+                        else:
+                            pending["error"] = "Codex 中途追问响应缺少结果"
+                        pending["event"].set()
+            return
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
         if method in APPROVAL_METHODS and "id" in message:
             self._handle_approval_request(message)
@@ -1671,6 +1751,8 @@ class AppServerBridge:
                 retry_delays = tuple(self.TRANSIENT_TURN_RETRY_DELAYS or ())
                 attempt = 0
                 while True:
+                    with self._steer_lock:
+                        self.active_turn_id = None
                     self.completed = False
                     self.turn_error = None
                     self._turn_error_code = ""
@@ -1787,6 +1869,7 @@ class AppServerBridge:
                     except Exception:
                         pass
         except Exception as exc:
+            self._close_steers()
             message = str(exc)
             if self.start_params and not self.thread_ready.is_set():
                 self.start_error = message[:300]
@@ -1818,6 +1901,7 @@ class AppServerBridge:
                     error=message[:1000],
                 )
         finally:
+            self._close_steers()
             with self._question_lock:
                 self._pending_question = None
             end_state = amodel.SUPERSEDED if self.completed else amodel.CANCELLED

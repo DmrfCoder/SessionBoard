@@ -37,18 +37,22 @@ from tatai.core.followup_state import (
     remove_queued_cli_followup,
     update_queued_cli_followup,
 )
+from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox
+from tatai.core.permissions import board_approvals
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.transcripts import read_transcript
 from tatai.core.uploads import MAX_MESSAGE_IMAGES, followup_image_paths, uploaded_image_path
 from tatai.web.handlers import workflow as workflow_api
 from tatai.hosts.antigravity.app import (
+    antigravity_mid_turn_bridge_ready,
     direct_bridge_available,
+    send_antigravity_mid_turn_followup,
     start_direct_antigravity_send,
     wake_antigravity_app,
     wake_antigravity_app_async,
 )
-from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, antigravity_waits, effective_antigravity_transport, restore_antigravity_followup
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
@@ -59,6 +63,8 @@ from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHA
 
 CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
 CODEX_MISSING_OWNER_STOP_HINT = '未找到接管该会话的 Codex 桌面端客户端（若正在终端命令行中运行，请在对应终端按 Ctrl+C 停止）'
+MID_TURN_UNSUPPORTED = '当前对话不支持运行中直接追问，请等待本轮结束或先手动停止当前任务'
+QUEUED_SEND_IN_PROGRESS = '排队消息正在发送，请稍候'
 _GUEST_READONLY_GUIDANCE = (
     '<tower-guest-policy>\n'
     '当前追问来自共享链接访客（只读问答模式）：请仅基于现有上下文回答和讨论，'
@@ -78,7 +84,9 @@ def _decorate_guest_prompt(prompt, guest_name):
 def _public_followup_state(state):
     if not state:
         return None
-    public = {key: value for key, value in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}}
+    public = {key: value for key, value in state.items() if key not in {
+        'bridge', 'image_paths', 'dismissed', 'steered_prompts', 'steered_request_ids',
+    }}
     if 'original_prompt' in public:
         public['original_prompt'] = editable_prompt(public['original_prompt'])
     return public
@@ -97,6 +105,45 @@ def _is_missing_codex_app_owner(exc):
         '找不到所属', '未找到所属',
     )
     return any(marker in text for marker in markers)
+
+
+def _queued_send_state(board, sid, task, state, team_state, *, team_active):
+    """Return the dispatch state and any blocking error while holding board.lock."""
+    if team_state.get('status') == 'paused_checkpoint':
+        return 'blocked', '协同任务已暂停在检查点，请先继续或手动停止当前任务'
+    sessions = {sid: (task, state)}
+    if team_active or team_state.get('status') == 'running':
+        worker_sids = [slot.get('worker_sid') for slot in (team_state.get('active_roles') or [])
+                       if isinstance(slot, dict)]
+        worker_sids.append(team_state.get('active_worker_sid'))
+        for worker_sid in worker_sids:
+            if worker_sid and worker_sid not in sessions:
+                sessions[worker_sid] = (
+                    board.sessions.get(worker_sid) or {}, board.followups.get(worker_sid) or {},
+                )
+    approvals = board_approvals(board)
+    for check_sid, (check_task, check_state) in sessions.items():
+        wait_reason = session_followup_wait_reason(board, check_sid, check_task, check_state)
+        if (wait_reason == 'approval' or approvals.pending(check_sid)
+                or (pending_board_request(check_sid) or {}).get('phase') == 'awaiting'):
+            return 'blocked', '当前对话正在等待批准或确认，请先处理后再发送排队消息'
+        if wait_reason == 'question':
+            return 'blocked', '当前对话正在等待回答问题，请先处理后再发送排队消息'
+    if (team_active or team_state.get('status') == 'running' or task.get('status') == 'running'
+            or state.get('status') in {'starting', 'running', 'waiting_relay'}):
+        return 'running', None
+    if task.get('status') in {'completed', 'idle', 'stopped', 'failed'}:
+        return 'idle', None
+    return 'blocked', MID_TURN_UNSUPPORTED
+
+
+def _set_waiting_followup_head(state, head):
+    state.update(
+        client_request_id=head.get('request_id'),
+        original_prompt=head.get('clean_prompt') or '',
+        image_paths=[str(p) for p in (head.get('image_paths') or [])],
+        updated_at=time.time(),
+    )
 
 
 def _normalize_question_answers_payload(payload):
@@ -433,6 +480,13 @@ class FollowupHandlers:
     def _cancel_queued_cli_followup(self, session_id, provider, request_id=None):
         explicit_id = request_id if isinstance(request_id, str) and request_id.strip() else None
         with self.server.lock:
+            in_flight = getattr(self.server, '_mid_turn_followups', {}).get(session_id)
+            if in_flight:
+                queued = queued_followups_list(self.server, session_id)
+                target_id = explicit_id or (queued[0].get('request_id') if queued else None)
+                if in_flight == target_id:
+                    self.send_json(409, {'error': QUEUED_SEND_IN_PROGRESS})
+                    return
             spec, remaining = remove_queued_cli_followup(self.server, session_id, request_id=explicit_id)
             canceled_id = spec['request_id'] if spec else None
             if canceled_id is None and explicit_id is None and provider == 'antigravity':
@@ -462,13 +516,7 @@ class FollowupHandlers:
             state = self.server.followups.get(session_id)
             if state and state.get('status') == 'waiting_session':
                 if remaining:
-                    head = remaining[0]
-                    state.update(
-                        client_request_id=head.get('request_id'),
-                        original_prompt=head.get('clean_prompt') or '',
-                        image_paths=[str(p) for p in (head.get('image_paths') or [])],
-                        updated_at=time.time(),
-                    )
+                    _set_waiting_followup_head(state, remaining[0])
                 elif state.get('client_request_id') == canceled_id:
                     state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
             followup_outbox.sync_from_followup(session_id, canceled_id, status='canceled')
@@ -497,6 +545,9 @@ class FollowupHandlers:
         cleaned = new_prompt.strip()
         image_tool = 'Read' if provider == 'claude' else ('read_file' if provider == 'antigravity' else None)
         with self.server.lock:
+            if getattr(self.server, '_mid_turn_followups', {}).get(session_id) == req_id:
+                self.send_json(409, {'error': QUEUED_SEND_IN_PROGRESS})
+                return
             existing = next((s for s in queued_followups_list(self.server, session_id) if s.get('request_id') == req_id), None)
             if existing is None:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
@@ -575,6 +626,13 @@ class FollowupHandlers:
             'outbox': outbox_items,
         })
 
+    def _promote_idle_queued_followup(self, session_id, req_id):
+        promoted = promote_queued_cli_followup(self.server, session_id, req_id)
+        state = self.server.followups.get(session_id) or {}
+        if promoted and state.get('status') == 'waiting_session':
+            _set_waiting_followup_head(state, promoted)
+        return promoted is not None
+
     def _send_now_queued_cli_followup(self, session_id, provider, payload):
         from tatai.core import team_orchestrator
 
@@ -582,66 +640,129 @@ class FollowupHandlers:
         if not isinstance(req_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', req_id):
             self.send_json(400, {'error': '无效的排队消息 ID'})
             return
-        dispatch_now = False
-        with self.server.lock:
-            if provider == 'team':
-                specs = queued_followups_list(self.server, session_id)
-                if any(spec.get('request_id') == req_id for spec in specs):
-                    for spec in specs:
-                        if spec.get('request_id') == req_id:
-                            spec['auto_dispatch_on_stop'] = True
-                        else:
-                            spec.pop('auto_dispatch_on_stop', None)
-            promoted = promote_queued_cli_followup(self.server, session_id, req_id)
-            if promoted is None:
+        board = self.server
+        agy_mode = agy_bridge_ready = None
+        if provider in {'antigravity', 'team'}:
+            agy_mode = get_antigravity_transport_mode()
+            agy_bridge_ready = antigravity_mid_turn_bridge_ready(board, probe_direct=True)
+
+        with board.lock:
+            spec = next((item for item in queued_followups_list(board, session_id)
+                         if item.get('request_id') == req_id), None)
+            if spec is None:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
                 return
-            state = self.server.followups.get(session_id)
-            task = self.server.sessions.get(session_id)
-            if state and state.get('status') == 'waiting_session':
-                state.update(
-                    client_request_id=promoted.get('request_id'),
-                    original_prompt=promoted.get('clean_prompt') or '',
-                    image_paths=[str(p) for p in (promoted.get('image_paths') or [])],
-                    updated_at=time.time(),
-                )
-            busy_followup = bool(
-                isinstance(state, dict)
-                and (state.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'} or state.get('confirmation_pending'))
+            in_flight = getattr(board, '_mid_turn_followups', None)
+            if in_flight is None:
+                in_flight = board._mid_turn_followups = {}
+            if session_id in in_flight or session_id in getattr(board, '_dispatching_cli_followups', ()):
+                self.send_json(409, {'error': QUEUED_SEND_IN_PROGRESS})
+                return
+            task = board.sessions.get(session_id) or {}
+            fstate = board.followups.get(session_id) or {}
+            team_info = teams.get_team_session(session_id) if provider == 'team' else None
+            session_state, error = _queued_send_state(
+                board, session_id, task, fstate, (team_info or {}).get('state') or {},
+                team_active=provider == 'team' and team_orchestrator.is_team_run_active(session_id),
             )
-            if provider == 'team':
-                tstate = (teams.get_team_session(session_id) or {}).get('state') or {}
-                dispatch_now = (
-                    not team_orchestrator.is_team_run_active(session_id)
-                    and tstate.get('status') not in {'running', 'paused_checkpoint'}
-                    and (task or {}).get('status') != 'running'
-                )
+            if session_state == 'blocked':
+                self.send_json(409, {'error': error})
+                return
+            mid_turn = session_state == 'running'
+            if mid_turn:
+                if not session_supports_mid_turn_followup(
+                    board, session_id, task=task, team_info=team_info,
+                    antigravity_mode=agy_mode, antigravity_bridge_ready=agy_bridge_ready,
+                ):
+                    self.send_json(409, {'error': MID_TURN_UNSUPPORTED})
+                    return
+                # These requests need the approval or permissions of their own turn.
+                if (spec.get('stage') or spec.get('workflow_read_only')
+                        or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+                        or fstate.get('confirmation_stage') == 'restating'):
+                    self.send_json(409, {'error': '这条追问需要单独开启一轮，请等待当前任务结束'})
+                    return
+                in_flight[session_id] = req_id
+                bridge = fstate.get('bridge')
             else:
-                dispatch_now = bool(task and task.get('status') == 'completed' and not busy_followup)
-        if dispatch_now:
-            if provider == 'team':
-                dispatch_ready_cli_followups(self.server, team_session_id=session_id)
+                self._promote_idle_queued_followup(session_id, req_id)
+
+        if mid_turn:
+            try:
+                if provider == 'team':
+                    result = team_orchestrator.send_team_mid_turn_followup(board, session_id, spec)
+                elif provider == 'codex':
+                    result = bridge.steer(spec['prompt'], image_paths=spec.get('image_paths'))
+                else:
+                    agy_spec = spec
+                    if spec.get('transport') != 'app_sidecar':
+                        agy_spec = dict(spec, prompt=antigravity_queue.delivery_text(spec['prompt'], req_id))
+                    result = send_antigravity_mid_turn_followup(board, session_id, agy_spec)
+                if not result.get('ok'):
+                    raise RuntimeError('宿主未确认收到追问')
+            except (BridgeError, RuntimeError, ValueError) as exc:
+                error = str(exc)[:400] or MID_TURN_UNSUPPORTED
             else:
-                dispatch_ready_cli_followups(self.server)
-        if provider == 'team':
-            self.server.bump_event_seq()
+                with board.lock:
+                    if provider == 'codex':
+                        fstate = board.followups.get(session_id) or {}
+                        same_turn = fstate.get('bridge') is bridge
+                        if same_turn:
+                            fstate.setdefault('steered_request_ids', []).append(req_id)
+                            fstate.setdefault('steered_prompts', []).append(spec.get('clean_prompt') or spec['prompt'])
+                        # The completion notification may beat the HTTP thread reacquiring the lock.
+                        status = fstate.get('status') if same_turn else 'completed'
+                        followup_outbox.sync_from_followup(
+                            session_id, req_id, status=status,
+                            stopped=same_turn and bool(fstate.get('stopped')),
+                            error=fstate.get('error') if same_turn else None,
+                        )
+                    _, remaining = remove_queued_cli_followup(board, session_id, request_id=req_id)
+                    waiting = board.followups.get(session_id)
+                    if waiting and waiting.get('status') == 'waiting_session':
+                        if remaining:
+                            _set_waiting_followup_head(waiting, remaining[0])
+                        else:
+                            board.followups.pop(session_id, None)
+            finally:
+                with board.lock:
+                    if error:
+                        task = board.sessions.get(session_id) or {}
+                        team_info = teams.get_team_session(session_id) if provider == 'team' else None
+                        state, _ = _queued_send_state(
+                            board, session_id, task, board.followups.get(session_id) or {},
+                            (team_info or {}).get('state') or {},
+                            team_active=provider == 'team' and team_orchestrator.is_team_run_active(session_id),
+                        )
+                        if state == 'idle' and task.get('status') in {'completed', 'idle'}:
+                            mid_turn = not self._promote_idle_queued_followup(session_id, req_id)
+                    in_flight.pop(session_id, None)
+
+            if error and mid_turn:
+                self.send_json(409, {'error': error})
+                return
+
+        if not mid_turn:
+            dispatch_ready_cli_followups(board, send_now=(session_id, req_id))
+        board.bump_event_seq()
         public_followup, outbox_items, _ = self._session_followup_payload(session_id)
         queued = self._public_queued_messages(session_id)
-        if provider == 'team':
-            still_queued = any(item['request_id'] == req_id for item in queued)
-            receipt = followup_outbox.request_status(session_id, req_id) or {}
-            dispatched = not still_queued and receipt.get('status') == 'delivered'
-            need_interrupt = still_queued and (
-                not dispatch_now or team_orchestrator.is_team_run_active(session_id)
-            )
-        else:
-            dispatched = dispatch_now
-            need_interrupt = not dispatch_now
+        receipt = followup_outbox.request_status(session_id, req_id) or {}
+        waiting_relay = (
+            isinstance(public_followup, dict)
+            and public_followup.get('client_request_id') == req_id
+            and public_followup.get('status') == 'waiting_relay'
+        )
+        if not mid_turn and (any(item['request_id'] == req_id for item in queued)
+                             or (receipt.get('status') != 'delivered' and not waiting_relay)):
+            self.send_json(409, {'error': '排队消息未能发出，请刷新会话后重试'})
+            return
         self.send_json(200, {
             'ok': True,
             'promoted': req_id,
-            'dispatched': dispatched,
-            'need_interrupt': need_interrupt,
+            'dispatched': True,
+            'mid_turn': mid_turn,
+            'need_interrupt': False,
             'followup': public_followup,
             'queued_messages': queued,
             'outbox': outbox_items,
@@ -1300,9 +1421,12 @@ class FollowupHandlers:
                 return
             self._edit_queued_cli_followup(session_id, 'codex', payload)
             return
-        if 'send_now' in payload and provider == 'codex':
+        if 'send_now' in payload:
             if guest_ctx is not None:
                 self.send_json(403, {'error': '访客无权插队发送'})
+                return
+            if provider != 'codex':
+                self.send_json(409, {'error': MID_TURN_UNSUPPORTED})
                 return
             with self.server.lock:
                 known = session_id in self.server.sessions

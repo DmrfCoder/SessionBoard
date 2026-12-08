@@ -518,7 +518,7 @@ def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
     return launch_cli_followup_spec(board, sid, spec)
 
 
-def _dispatch_ready_team_followup(board, sid, task, head):
+def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
     """Start a ready team queue head under board.lock, preserving it if admission races."""
     from tatai.core import team_orchestrator
 
@@ -528,7 +528,6 @@ def _dispatch_ready_team_followup(board, sid, task, head):
     status = state.get('status')
     if not state.get('enabled', True) or status in {'running', 'paused_checkpoint'} or task.get('status') == 'running':
         return
-    send_now = head.get('auto_dispatch_on_stop') is True
     if not (status == 'idle' and task.get('status') == 'completed'
             or send_now and status in {'idle', 'stopped', 'failed'}):
         return
@@ -560,8 +559,8 @@ def _dispatch_ready_team_followup(board, sid, task, head):
     _bump_board_events(board)
 
 
-def dispatch_ready_cli_followups(board, *, team_session_id=None):
-    """Auto-start the next queued follow-up for any session whose active turn has finished."""
+def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
+    """Start ready queue heads. A send_now pair identifies a manually selected session and request."""
     ready = []
     with board.lock:
         dispatching = getattr(board, '_dispatching_cli_followups', None)
@@ -569,9 +568,11 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
             dispatching = board._dispatching_cli_followups = set()
         queued = pending_cli_followups(board)
         pruned = False
-        session_ids = list(queued) if team_session_id is None else [team_session_id]
+        mid_turn_requests = getattr(board, '_mid_turn_followups', {})
+        target_sid = send_now[0] if send_now else team_session_id
+        session_ids = [target_sid] if target_sid else list(queued)
         for sid in session_ids:
-            if sid not in queued or sid in dispatching:
+            if sid not in queued or sid in dispatching or sid in mid_turn_requests:
                 continue
             task = board.sessions.get(sid)
             if not task:
@@ -581,8 +582,10 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
             pending = queued_followups_list(board, sid)
             if pending:
                 head = pending[0]
+                if send_now and head.get('request_id') != send_now[1]:
+                    continue
                 if head.get('team_turn') or head.get('provider') == 'team' or teams.is_team_session(sid):
-                    _dispatch_ready_team_followup(board, sid, task, head)
+                    _dispatch_ready_team_followup(board, sid, task, head, send_now=bool(send_now))
                     continue
             if team_session_id is not None:
                 continue
@@ -592,7 +595,9 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
                 or fstate.get('confirmation_pending')
             ):
                 continue
-            if task.get('status') == 'completed':
+            if task.get('status') == 'completed' or (
+                send_now and task.get('status') in {'idle', 'stopped', 'failed'}
+            ):
                 spec, _rest = pop_next_cli_followup(board, sid)
                 if spec is not None:
                     dispatching.add(sid)

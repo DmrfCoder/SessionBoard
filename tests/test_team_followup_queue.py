@@ -1,6 +1,6 @@
 """Exercise team queue actions through HTTP and relay admission with fake team workers."""
 import base64
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import http.client
 import json
@@ -30,20 +30,22 @@ SESSION_API = f'/api/sessions/{SID}'
 
 class TeamFollowupQueueTests(unittest.TestCase):
     def setUp(self):
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         data = Path(temp.name)
-        self.enterContext(patch.multiple(
+        contexts.enter_context(patch.multiple(
             paths, DATA_DIR=data, CREATED_THREADS_FILE=data / 'created-threads.json',
             ARCHIVED_FILE=data / 'archived.json', READ_MARKERS_FILE=data / 'read-markers.json',
             FOLLOWUP_REQUESTS_FILE=data / 'followup-requests.json', UPLOADS_DIR=data / 'uploads',
         ))
-        self.enterContext(patch.multiple(session_hosts, DATA_DIR=data, DB=data / 'session-hosts.sqlite3'))
-        self.enterContext(patch.object(team_orchestrator, '_notify_completed_turn_archive'))
+        contexts.enter_context(patch.multiple(session_hosts, DATA_DIR=data, DB=data / 'session-hosts.sqlite3'))
+        contexts.enter_context(patch.object(team_orchestrator, '_notify_completed_turn_archive'))
         self.board = core_board.Board(('127.0.0.1', 0), handler.Handler)
         self.addCleanup(self.board.server_close)
         self.port = self.board.server_address[1]
-        self.enterContext(patch.object(paths, 'PORT', self.port))
+        contexts.enter_context(patch.object(paths, 'PORT', self.port))
         self.board.sessions[SID] = {
             'session_id': SID, 'provider': 'codex', 'is_team_root': True,
             'title': '协同排队测试', 'status': 'completed', 'updated_at': 1,
@@ -52,7 +54,7 @@ class TeamFollowupQueueTests(unittest.TestCase):
         self.started = Queue()
         self.first_finished = threading.Event()
         self.workers = []
-        self.enterContext(patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=self.run_turn))
+        contexts.enter_context(patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=self.run_turn))
         thread = threading.Thread(target=self.board.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
@@ -133,7 +135,7 @@ class TeamFollowupQueueTests(unittest.TestCase):
         self.assertEqual(followup_outbox.request_status(SID, 'queued_first'), {'status': 'delivered', 'landed': True})
         self.assertTrue(self.send('queued_first')[1]['duplicate'])
 
-    def test_actions_edit_cancel_and_promote_with_relay_and_guest_principals(self):
+    def test_actions_edit_cancel_and_send_now_with_relay_and_guest_principals(self):
         self.start_first()
         quote = {'role': 'user', 'text': '正在执行', 'timestamp': '2026-12-05T01:59:12Z'}
         self.send('keep_request', '保留队首')
@@ -163,12 +165,20 @@ class TeamFollowupQueueTests(unittest.TestCase):
         status, canceled = self.call('/followup', actions[1], headers=relay_headers)
         self.assertEqual((status, canceled['canceled']), (200, 'drop_request'))
         self.assertNotIn('drop_request', [m['requestId'] for m in canceled['outbox']])
-        status, promoted = self.call('/followup', actions[2], headers=relay_headers)
-        self.assertEqual(status, 200)
-        self.assertTrue(promoted['need_interrupt'])
-        self.assert_queue('edit_request', 'keep_request')
+        status, rejected = self.call('/followup', actions[2], headers=relay_headers)
+        self.assertEqual(status, 409)
+        self.assertIn('不支持运行中直接追问', rejected['error'])
+        self.assertNotIn('need_interrupt', rejected)
+        self.assert_queue('keep_request', 'edit_request')
         self.assertEqual(self.call('/interrupt', {}, headers=relay_headers)[0], 200)
-        self.first_finished.set()
+        self.drain_workers()
+        self.assert_queue('keep_request', 'edit_request')
+        self.assertTrue(self.started.empty())
+        status, promoted = self.call('/followup', actions[2], headers=relay_headers)
+        self.assertEqual(status, 200, promoted)
+        self.assertTrue(promoted['dispatched'])
+        self.assertFalse(promoted['need_interrupt'])
+        self.assertFalse(promoted['mid_turn'])
         req_id, executed = self.started.get(timeout=3)
         self.assertEqual(req_id, 'edit_request')
         self.assertIn('用户新问题：\n修改后的追问', executed)
@@ -187,13 +197,20 @@ class TeamFollowupQueueTests(unittest.TestCase):
                 self.assert_queue(req_id)
                 self.assertTrue(self.started.empty())
                 status, promoted = self.call('/followup', {'send_now': req_id})
-                self.assertEqual(status, 200)
-                self.assertEqual(promoted['need_interrupt'], blocked == 'paused_checkpoint')
                 if blocked == 'paused_checkpoint':
+                    self.assertEqual(status, 409, promoted)
+                    self.assertIn('检查点', promoted['error'])
                     dispatch.dispatch_ready_cli_followups(self.board)
                     self.assert_queue(req_id)
                     self.assertTrue(self.started.empty())
                     self.assertEqual(self.call('/interrupt', {})[0], 200)
+                    self.assert_queue(req_id)
+                    self.assertTrue(self.started.empty())
+                    status, promoted = self.call('/followup', {'send_now': req_id})
+                self.assertEqual(status, 200, promoted)
+                self.assertTrue(promoted['dispatched'])
+                self.assertFalse(promoted['need_interrupt'])
+                self.assertFalse(promoted['mid_turn'])
                 self.assertEqual(self.started.get(timeout=3)[0], req_id)
                 self.drain_workers()
                 self.assert_queue()

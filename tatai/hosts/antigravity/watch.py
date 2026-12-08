@@ -33,6 +33,7 @@ from tatai.hosts.origins import apply_session_origin
 
 
 COMPLETION_GRACE_SECONDS = 20
+MID_TURN_IDLE_GRACE_SECONDS = 8.0
 SIDECAR_UNREPLIED_IDLE_SECONDS = 45.0
 SIDECAR_UNREPLIED_IDLE_POLLS = 3
 _COMPLETION_EVENTS = frozenset({
@@ -380,6 +381,15 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 and not item.get('status_unknown')
                 and not item.get('running')
             )
+            mid_turn_sent_at = fstate.get('mid_turn_sent_at') or current.get('mid_turn_sent_at')
+            mid_turn_grace = bool(
+                isinstance(mid_turn_sent_at, (int, float))
+                and now - mid_turn_sent_at < MID_TURN_IDLE_GRACE_SECONDS
+                and current.get('last_event') != 'board_stopped'
+                and sid not in antigravity_stops(board)
+            )
+            if mid_turn_grace:
+                idle_verified = False
             if current.get('status_pending') and idle_verified and not active_hook and not active_bridge and not sidecar_running:
                 started = current.pop('turn_started_at', None)
                 if isinstance(item.get('last_turn_duration_ms'), int):

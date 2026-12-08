@@ -6,8 +6,12 @@ worker sessions, cursor-based delta context sync, sequential pipelines with
 `PASS`/`REVISE` review bounce-backs and human confirmation checkpoints, dynamic
 `<tower-delegate>` fan-out/handoffs, and direct `@role` user routing.
 """
+from __future__ import annotations
+
 import concurrent.futures
+from collections import deque
 from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import inspect
@@ -88,6 +92,7 @@ from tatai.hosts.codex.turns import launch_codex_followup
 
 _active_runs_lock = threading.Lock()
 _active_stop_events = {}  # root_session_id -> threading.Event
+_active_runs = {}  # root_session_id -> _TeamRunContext
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
 _CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
@@ -213,6 +218,251 @@ class _QuotaOnFallbackHost(RuntimeError):
 
 class TeamBusyError(RuntimeError):
     pass
+
+
+class MidTurnUnsupportedError(RuntimeError):
+    pass
+
+
+class _SubtaskCanceledByCoordinator(Exception):
+    def __init__(self, step_changes=None):
+        super().__init__()
+        self.step_changes = step_changes or {}
+
+
+@dataclass
+class _SubtaskHandle:
+    slot_id: str
+    role: dict
+    brief: str
+    slice_label: str | None = None
+    task_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    worker_sid: str | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    canceled_by_coordinator: bool = False
+    cancel_reason: str = ''
+    started_at: float = field(default_factory=time.monotonic)
+    future: concurrent.futures.Future | None = None
+
+    def matches(self, target, selector):
+        values = {
+            'target': (self.task_id, self.slot_id, self.role['id'], self.role['mention'], self.slice_label),
+            'slot': (self.task_id, self.slot_id),
+            'role': (self.role['id'], self.role['mention']),
+            'slice': (self.slice_label,),
+        }
+        return (selector == 'target' and target == 'all') or any(
+            target == value.lstrip('@').casefold() for value in values[selector] if value
+        )
+
+
+@dataclass
+class _MidTurnInjectionGuard:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    pending: bool = False
+    closed: bool = False
+    baseline: int | None = None
+
+    def accepts(self, cursor):
+        return not self.pending and (self.baseline is None or cursor > self.baseline)
+
+
+@dataclass
+class _TeamRunContext:
+    stop_event: threading.Event
+    mode: str
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    wakeup_event: threading.Event = field(default_factory=threading.Event)
+    phase: str = 'settling'
+    coordinator_busy: bool = False
+    coordinator_worker_sid: str | None = None
+    mid_turn_inject_guard: _MidTurnInjectionGuard | None = None
+    mid_turn_inbox: deque = field(default_factory=deque)
+    subtasks: list = field(default_factory=list)
+    delivered: dict = field(default_factory=dict)
+    canceled_worker_sids: set = field(default_factory=set)
+
+
+_MID_TURN_UNSUPPORTED = '当前对话不支持运行中直接追问，请等待本轮结束或先手动停止当前任务'
+_CANCEL_TASK_RE = re.compile(
+    r'<tower-cancel-task\b(?P<attrs>(?:"[^"]*"|\'[^\']*\'|[^\'"<>])*)'
+    r'(?:/\s*>|(?<!/)>(?P<body>.*?)</tower-cancel-task\s*>)',
+    re.IGNORECASE | re.DOTALL,
+)
+_CANCEL_TASK_ATTR_RE = re.compile(r'''(\w+)\s*=\s*(["'])(.*?)\2''', re.DOTALL)
+
+
+def _parse_cancel_tasks(text):
+    directives = []
+    for match in _CANCEL_TASK_RE.finditer(text or ''):
+        attrs = {key.lower(): value.strip() for key, _, value in _CANCEL_TASK_ATTR_RE.findall(match['attrs'])}
+        for selector in ('target', 'role', 'slot', 'slice'):
+            if target := attrs.get(selector, '').lstrip('@').casefold():
+                reason = attrs.get('reason') or (match['body'] or '').strip() or '主控取消'
+                directives.append((selector, target, reason[:300]))
+                break
+    return directives
+
+
+def _check_step_cancellation(stop_event, cancel_event=None):
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError('协同任务已停止')
+    if cancel_event is not None and cancel_event.is_set():
+        raise _SubtaskCanceledByCoordinator()
+
+
+def _active_run(root_session_id):
+    with _active_runs_lock:
+        return _active_runs.get(root_session_id)
+
+
+def is_team_stopping(root_session_id):
+    with _active_runs_lock:
+        event = _active_stop_events.get(root_session_id)
+        return event is not None and event.is_set()
+
+
+def _has_running_subtasks(ctx):
+    return any(handle.future is not None and not handle.future.done() for handle in ctx.subtasks)
+
+
+def can_wake_coordinator_mid_turn(root_session_id):
+    ctx = _active_run(root_session_id)
+    if ctx is None:
+        return False
+    with ctx.lock:
+        return (
+            ctx.mode == 'dynamic' and ctx.phase == 'workers' and not ctx.stop_event.is_set()
+            and not ctx.coordinator_busy and _has_running_subtasks(ctx)
+        )
+
+
+def _mid_turn_mode(board, ctx, state, *, antigravity_mode=None, antigravity_bridge_ready=None):
+    if (ctx.mode != 'dynamic' or ctx.phase not in {'workers', 'coordinator'}
+            or ctx.stop_event.is_set() or state.get('status') != 'running'
+            or (state.get('final_gate_state') or {}).get('status') == 'running'):
+        return None
+    if not ctx.coordinator_busy:
+        return 'wake_coordinator' if ctx.phase == 'workers' and _has_running_subtasks(ctx) else None
+    worker_sid = ctx.coordinator_worker_sid
+    guard = ctx.mid_turn_inject_guard
+    if not worker_sid or guard is None:
+        return None
+    with guard.lock:
+        if guard.closed or guard.pending:
+            return None
+    try:
+        from tatai.core.mid_turn import single_session_supports_mid_turn_followup
+    except ImportError:
+        return None
+    if single_session_supports_mid_turn_followup(
+        board, worker_sid, antigravity_mode=antigravity_mode, antigravity_bridge_ready=antigravity_bridge_ready,
+    ):
+        return 'inject_coordinator'
+    return None
+
+
+def team_mid_turn_capability(
+    board, root_session_id, *, team_info=None, antigravity_mode=None, antigravity_bridge_ready=None,
+):
+    ctx = _active_run(root_session_id)
+    if ctx is None:
+        return False
+    with board.lock, ctx.lock:
+        info = team_info if team_info is not None else teams.get_team_session(root_session_id)
+        return bool(_mid_turn_mode(
+            board, ctx, (info or {}).get('state') or {},
+            antigravity_mode=antigravity_mode, antigravity_bridge_ready=antigravity_bridge_ready,
+        ))
+
+
+def _record_mid_turn_followup(board, root_sid, spec):
+    request_id = spec['request_id']
+    text = spec.get('clean_prompt', spec.get('prompt')) or '（查看图片）'
+    image_ids = list(spec.get('image_ids') or [])
+    quote = spec.get('quote')
+    meta = {'mid_turn': True, 'request_id': request_id}
+    if image_ids:
+        meta['image_ids'] = image_ids
+    if quote:
+        meta['quote'] = quote
+    teams.append_ledger_entry(root_sid, 'user', text, meta=meta)
+    followup_outbox.upsert(request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote, state='delivered')
+    followup_outbox.reconcile(root_sid, [{'role': 'user', 'request_id': request_id}])
+    board.record_followup_request(root_sid, request_id)
+
+
+def _inject_team_coordinator(board, worker_sid, spec):
+    with board.lock:
+        task = board.sessions.get(worker_sid) or {}
+        provider = task.get('provider')
+        bridge = (board.followups.get(worker_sid) or {}).get('bridge')
+    if provider == 'antigravity':
+        from tatai.hosts.antigravity.app import send_antigravity_mid_turn_followup
+        return send_antigravity_mid_turn_followup(
+            board, worker_sid, dict(spec, prompt=image_prompt(
+                spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths') or [], tool='read_file',
+            )),
+        )
+    if provider == 'codex' and callable(getattr(bridge, 'steer', None)):
+        try:
+            return bridge.steer(spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths'))
+        except BridgeError as exc:
+            raise RuntimeError(str(exc)) from exc
+    raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
+
+
+def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
+    """Accept a queued message for the active controller without stopping its team."""
+    request_id = spec['request_id']
+    ctx = _active_run(root_session_id)
+    if not request_id or ctx is None:
+        raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
+    with board.lock, ctx.lock:
+        antigravity = (board.sessions.get(ctx.coordinator_worker_sid) or {}).get('provider') == 'antigravity'
+    agy_mode = bridge_ready = None
+    if antigravity:
+        from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready
+        agy_mode = get_antigravity_transport_mode()
+        bridge_ready = antigravity_mid_turn_bridge_ready(board)
+    with board.lock, ctx.lock:
+        if request_id in ctx.delivered:
+            return dict(ctx.delivered[request_id])
+        state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+        mode = _mid_turn_mode(board, ctx, state, antigravity_mode=agy_mode, antigravity_bridge_ready=bridge_ready)
+        if not mode:
+            raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
+        result = {'ok': True, 'mid_turn': True, 'mode': mode, 'request_id': request_id}
+        if mode == 'wake_coordinator':
+            _record_mid_turn_followup(board, root_session_id, spec)
+            ctx.delivered[request_id] = result
+            ctx.mid_turn_inbox.append(dict(spec))
+            ctx.wakeup_event.set()
+        else:
+            worker_sid = ctx.coordinator_worker_sid
+            guard = ctx.mid_turn_inject_guard
+            with guard.lock:
+                if guard.closed or guard.pending:
+                    raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
+                guard.pending = True
+    if mode == 'inject_coordinator':
+        baseline = None
+        try:
+            messages = (read_raw_host_transcript(board, worker_sid) or {}).get('messages') or []
+            after_send = (inject or _inject_team_coordinator)(board, worker_sid, spec)
+            if not after_send.get('ok'):
+                raise RuntimeError('主控宿主未确认收到追问')
+            baseline = len(messages)
+            with board.lock, ctx.lock:
+                _record_mid_turn_followup(board, root_session_id, spec)
+                ctx.delivered[request_id] = result
+        finally:
+            with guard.lock:
+                if baseline is not None:
+                    guard.baseline = max(baseline, guard.baseline or 0)
+                guard.pending = False
+    board.bump_event_seq()
+    return dict(result)
 
 
 def is_team_run_active(session_id):
@@ -349,12 +599,14 @@ def _save_inflight_checkpoint(root_sid, checkpoint_data, *, state_lock=None, pre
         teams.update_team_state(root_sid, inflight_checkpoint=cp)
 
 
-def _record_inflight_worker_attach(root_sid, attach_key, attach_info, *, state_lock=None):
+def _record_inflight_worker_attach(root_sid, attach_key, attach_info, *, state_lock=None, cancel_event=None):
     """Attach a live worker session ID and baseline to the current inflight checkpoint."""
     if not root_sid or not attach_key or not isinstance(attach_info, dict) or not attach_info.get('worker_sid'):
         return
     lock = state_lock or _parallel_state_lock
     with lock:
+        if cancel_event is not None and cancel_event.is_set():
+            return
         cur = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('inflight_checkpoint')
         if not isinstance(cur, dict):
             return
@@ -3441,7 +3693,7 @@ def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
 
 def _await_worker_completion(
     board, worker_sid, stop_event, *, is_root_worker=False, after_settle=None, deadline=None,
-    wait_stats=None,
+    wait_stats=None, cancel_event=None,
 ):
     """Wait for `worker_sid` to settle into `completed` or `failed`, respecting stop_event."""
     active_elapsed = 0.0
@@ -3456,8 +3708,7 @@ def _await_worker_completion(
     time.sleep(0.35)
     try:
         while True:
-            if stop_event.is_set():
-                raise InterruptedError('协同任务已停止')
+            _check_step_cancellation(stop_event, cancel_event)
             now_m = time.monotonic()
             dt = now_m - last_tick
             last_tick = now_m
@@ -3541,7 +3792,7 @@ def _await_worker_completion(
                 reply = after_settle()
                 if reply is not None:
                     return reply
-            stop_event.wait(0.35)
+            (cancel_event or stop_event).wait(0.35)
     finally:
         if isinstance(wait_stats, dict):
             wait_stats['human_wait_secs'] = float(wait_stats.get('human_wait_secs') or 0.0) + human_wait_secs
@@ -3738,8 +3989,10 @@ def _reverify_empty_antigravity_reply(
     is_root_worker=False,
     deadline=None,
     wait_stats=None,
+    cancel_event=None,
 ):
     """Guard against premature Antigravity App completion before the reply flushes to disk."""
+    _check_step_cancellation(None, cancel_event)
     if stop_event is not None and stop_event.is_set():
         return '', baseline
     with board.lock:
@@ -3784,6 +4037,7 @@ def _reverify_empty_antigravity_reply(
     completion_kw = {'wait_stats': wait_stats} if _accepts_kwarg(_await_worker_completion, 'wait_stats') else {}
 
     while True:
+        _check_step_cancellation(None, cancel_event)
         if stop_event is not None and stop_event.is_set():
             return '', baseline
         reply, cursor = _extract_latest_assistant_reply(
@@ -3805,6 +4059,7 @@ def _reverify_empty_antigravity_reply(
         if cur_wtask.get('status') == 'running' or cur_fstate.get('status') in {'starting', 'running'}:
             _await_worker_completion(
                 board, worker_sid, stop_event, is_root_worker=is_root_worker,
+                **({'cancel_event': cancel_event} if cancel_event is not None else {}),
                 deadline=deadline, **completion_kw,
             )
             reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
@@ -3841,8 +4096,8 @@ def _reverify_empty_antigravity_reply(
         if remaining <= 0:
             break
         wait_secs = min(max(0.0, float(ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL)), remaining)
-        if stop_event is not None:
-            stop_event.wait(wait_secs)
+        if cancel_event is not None or stop_event is not None:
+            (cancel_event or stop_event).wait(wait_secs)
         else:
             time.sleep(wait_secs)
 
@@ -3869,41 +4124,70 @@ def _await_worker_reply(
     allow_wait=True,
     wait_stats=None,
     deadline=None,
+    cancel_event=None,
+    on_worker_bound=None,
+    preserve_active_roles=False,
+    mid_turn_inject_guard=None,
 ):
     """Collect the reply for one role, including any explicit pauses before its final result."""
     deadline = deadline if deadline is not None else (time.monotonic() + WORKER_STEP_TIMEOUT)
     is_root_worker = worker_sid == root_sid
+    if on_worker_bound is not None:
+        on_worker_bound(worker_sid)
     completion_kw = {'wait_stats': wait_stats} if _accepts_kwarg(_await_worker_completion, 'wait_stats') else {}
+    if cancel_event is not None:
+        completion_kw['cancel_event'] = cancel_event
     deadline_kw = {'deadline': deadline} if _accepts_kwarg(_await_worker_completion, 'deadline') else {}
     _await_worker_completion(
         board, worker_sid, stop_event, is_root_worker=is_root_worker, **deadline_kw, **completion_kw,
     )
+    guard = mid_turn_inject_guard
     reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
     if not (reply or '').strip():
         reply, cursor = _reverify_empty_antigravity_reply(
             board, worker_sid, baseline, stop_event,
             is_root_worker=is_root_worker, deadline=deadline, wait_stats=wait_stats,
+            **({'cancel_event': cancel_event} if cancel_event is not None else {}),
         )
-    if not allow_wait:
-        brief = teams.parse_wait_directive(reply)
-        if brief is None:
-            return reply
-        cleaned = teams.WAIT_TAG_RE.sub('', reply or '').strip()
-        note = f'（注：当前执行通道不支持回合结束后自动异步唤醒，已将阶段进度直接交回继续推进；未完等待项：{brief}）'
-        return f'{cleaned}\n\n{note}' if cleaned else note
     waits = 0
+    validated_injection = None
     while True:
-        if stop_event.is_set():
-            raise InterruptedError('协同任务已停止')
+        _check_step_cancellation(stop_event, cancel_event)
         brief = teams.parse_wait_directive(reply)
+        if guard is not None:
+            with guard.lock:
+                accepted = guard.accepts(cursor) and guard.baseline == validated_injection
+                if accepted and (brief is None or not allow_wait):
+                    guard.closed = True
+            if not accepted:
+                def read_injected_reply():
+                    with guard.lock:
+                        if guard.pending:
+                            return None
+                        injection_baseline = guard.baseline
+                        minimum = max(baseline, injection_baseline or 0)
+                    candidate = _extract_latest_assistant_reply(
+                        board, worker_sid, minimum, flush_wait=0.0, final_only=True, with_cursor=True,
+                    )
+                    return (*candidate, injection_baseline) if candidate[0] else None
+
+                reply, cursor, validated_injection = _await_worker_completion(
+                    board, worker_sid, stop_event, is_root_worker=is_root_worker,
+                    after_settle=read_injected_reply, deadline=deadline, **completion_kw,
+                )
+                continue
         if brief is None:
             return reply
+        if not allow_wait:
+            cleaned = teams.WAIT_TAG_RE.sub('', reply or '').strip()
+            note = f'（注：当前执行通道不支持回合结束后自动异步唤醒，已将阶段进度直接交回继续推进；未完等待项：{brief}）'
+            return f'{cleaned}\n\n{note}' if cleaned else note
         waits += 1
         if waits > MAX_WORKER_WAITS:
             raise RuntimeError('当前角色等待后台回执次数已达上限')
         # Advance only through the wait reply we actually consumed. A later wakeup may already be on disk.
         wait_brief = '等待后台 · ' + brief
-        if parallel_group and (slot_id or role_id):
+        if (parallel_group or preserve_active_roles or cancel_event is not None) and (slot_id or role_id):
             _update_parallel_role_slot(
                 root_sid,
                 role_id,
@@ -4243,7 +4527,7 @@ def _extract_step_turn_metrics(
     return metrics
 
 
-def _wait_workspace_accessible(board, root_sid, cwd, stop_event):
+def _wait_workspace_accessible(board, root_sid, cwd, stop_event, cancel_event=None):
     """Hold a step until its workspace is readable, showing why instead of hanging silently."""
     accessible, reason = probe_workspace_access(cwd)
     if accessible or reason != 'blocked':
@@ -4253,15 +4537,14 @@ def _wait_workspace_accessible(board, root_sid, cwd, stop_event):
     teams.update_team_state(root_sid, phase_label='等待访问工作目录', active_task_brief=hint[:240])
     board.bump_event_seq()
     while True:
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError('已停止')
+        _check_step_cancellation(stop_event, cancel_event)
         accessible, reason = probe_workspace_access(cwd)
         if accessible or reason != 'blocked':
             teams.update_team_state(root_sid, phase_label=None)
             board.bump_event_seq()
             return
-        if stop_event is not None:
-            stop_event.wait(WORKSPACE_WAIT_INTERVAL)
+        if cancel_event is not None or stop_event is not None:
+            (cancel_event or stop_event).wait(WORKSPACE_WAIT_INTERVAL)
         else:
             time.sleep(WORKSPACE_WAIT_INTERVAL)
 
@@ -4283,6 +4566,9 @@ def _try_attach_inflight_worker(
     clean_slice_label=None,
     norm_scope_paths=None,
     phase_label='',
+    cancel_event=None,
+    on_worker_bound=None,
+    mid_turn_inject_guard=None,
 ):
     """Try to recover an already-dispatched worker turn after a Tower service restart.
 
@@ -4393,6 +4679,12 @@ def _try_attach_inflight_worker(
         if attach_deadline is not None and _accepts_kwarg(_await_worker_reply, 'deadline')
         else {}
     )
+    if cancel_event is not None:
+        deadline_kw['cancel_event'] = cancel_event
+    if on_worker_bound is not None:
+        deadline_kw['on_worker_bound'] = on_worker_bound
+    if mid_turn_inject_guard is not None and _accepts_kwarg(_await_worker_reply, 'mid_turn_inject_guard'):
+        deadline_kw['mid_turn_inject_guard'] = mid_turn_inject_guard
     try:
         if parallel_group:
             raw_reply = _await_worker_reply(
@@ -4414,9 +4706,11 @@ def _try_attach_inflight_worker(
             raw_reply = _await_worker_reply(
                 board, root_sid, worker_sid, baseline, stop_event, allow_wait=False, **deadline_kw,
             )
-    except InterruptedError:
+    except (InterruptedError, _SubtaskCanceledByCoordinator):
         raise
     except Exception:
+        if on_worker_bound is not None:
+            on_worker_bound(None)
         _LOG.exception('Failed to await in-flight worker %s during restart recovery; falling back to dispatch', worker_sid)
         return None, None, 0, None, False
     if (raw_reply or '').strip():
@@ -4544,10 +4838,12 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     excluded_aiden_models = set()
     aiden_fallback_hops = 0
     while True:
+        _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
             return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
         except RuntimeError as exc:
             stop_event = kwargs.get('stop_event')
+            _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
@@ -4660,6 +4956,7 @@ def _build_readonly_codex_failover_role(role, *, reason):
 
 def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **options):
     """Run one role step, retrying eligible Antigravity failures once on Codex CLI."""
+    _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
     attach = options.get('resume_attach')
     attach = attach if isinstance(attach, dict) else {}
     prior_failover = attach.get('failover') or {}
@@ -4675,9 +4972,7 @@ def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, *
         except _ReadonlyCodexFailover as retry:
             failed_role, reason = retry.role, str(retry)
 
-    stop_event = options.get('stop_event')
-    if stop_event is not None and stop_event.is_set():
-        raise InterruptedError('协同任务已停止')
+    _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
     fallback_role = _build_readonly_codex_failover_role(failed_role, reason=reason)
     binding_id = fallback_role['worker_binding_role_id']
     if options.get('slot_id') and options.get('parallel_batch_id'):
@@ -4860,10 +5155,14 @@ def _execute_role_attempt(
     review_warm_reuse=False,
     review_round=1,
     prior_review_findings=None,
+    cancel_event=None,
+    on_worker_bound=None,
+    preserve_active_roles=False,
+    mid_turn_inject_guard=None,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
-    if stop_event is not None and stop_event.is_set():
-        raise InterruptedError('协同任务已停止')
+    _check_step_cancellation(stop_event, cancel_event)
+    update_slot = parallel_group or preserve_active_roles or cancel_event is not None
     info = teams.get_team_session(root_sid)
     state = (info or {}).get('state', {})
     turn_read_only = bool(state.get('turn_read_only'))
@@ -4945,6 +5244,11 @@ def _execute_role_attempt(
     effective_model, effective_effort = codex_options or (role['model'], role['effort'])
     if existing_worker and (existing_worker.get('provider') or '').strip().lower() != role.get('host'):
         existing_worker = None
+    if cancel_event is not None and existing_worker:
+        run = _active_run(root_sid)
+        if run is not None:
+            with run.lock:
+                force_fresh = force_fresh or existing_worker.get('worker_session_id') in run.canceled_worker_sids
     is_root_worker = bool(existing_worker and existing_worker.get('worker_session_id') == root_sid)
     if review_warm_reuse and not force_fresh:
         session_policy = 'reuse_within_turn'
@@ -5151,7 +5455,7 @@ def _execute_role_attempt(
     reusing_antigravity_cli = (
         host == 'antigravity' and is_reused_worker and pre_wtask.get('endpoint') == 'antigravity_cli'
     )
-    planned_async_wait = not reusing_antigravity_cli and teams.supports_async_wait(
+    planned_async_wait = not preserve_active_roles and not reusing_antigravity_cli and teams.supports_async_wait(
         host,
         planned_harness,
         antigravity_transport_mode=get_antigravity_transport_mode(),
@@ -5203,7 +5507,9 @@ def _execute_role_attempt(
     )
     full_prompt = worktree_deploy_prompt(full_prompt, checkout)
 
-    _wait_workspace_accessible(board, root_sid, cwd, stop_event)
+    _wait_workspace_accessible(
+        board, root_sid, cwd, stop_event, **({'cancel_event': cancel_event} if cancel_event is not None else {}),
+    )
     norm_scope_paths = teams.normalize_delegate_scope(scope_paths)
     step_is_read_only = bool(turn_read_only or str(role.get('permission_mode') or '').strip().lower() == 'read_only')
     if not step_is_read_only:
@@ -5244,7 +5550,7 @@ def _execute_role_attempt(
         phase_label=phase_label,
         started_at=step_started_at,
     )
-    if parallel_group:
+    if update_slot:
         _update_parallel_role_slot(
             root_sid,
             role['id'],
@@ -5252,7 +5558,7 @@ def _execute_role_attempt(
             slot_id=clean_slot_id,
             slot=role_slot,
             worker_baseline=0,
-            extra_updates={
+            extra_updates=None if preserve_active_roles else {
                 'status': 'running',
                 'hold_coordinator_draft': False,
                 'active_role_can_delegate': bool(allow_delegation),
@@ -5274,7 +5580,7 @@ def _execute_role_attempt(
             phase_label=phase_label or None,
             active_worker_sid=None,
             active_worker_baseline=0,
-            hold_coordinator_draft=defer_terminal_commit or defer_commit or not allow_terminal_mermaid,
+            hold_coordinator_draft=defer_terminal_commit or (defer_commit and cancel_event is None) or not allow_terminal_mermaid,
             active_role_can_delegate=bool(allow_delegation),
             active_role_is_coordinator=is_coordinator,
             active_harness=planned_harness,
@@ -5290,11 +5596,15 @@ def _execute_role_attempt(
     baseline_count = 0
     pre_transcript_msgs = None
     notified_delegation = None
-    attach_key = inflight_attach_key or _worker_attach_key(role['id'], slice_label=clean_slice_label, slot_id=clean_slot_id)
+    attach_key = None if preserve_active_roles else (
+        inflight_attach_key or _worker_attach_key(role['id'], slice_label=clean_slice_label, slot_id=clean_slot_id)
+    )
     failover = _role_routing_metadata(role).get('failover')
     attach_failover = {'failover': failover, 'worker_binding_role_id': binding_role_id} if failover else {}
     worker_sid = pre_worker_sid
+    canceled = False
     try:
+        _check_step_cancellation(stop_event, cancel_event)
         attached = False
         if isinstance(resume_attach, dict):
             att_reply, att_wsid, att_base, att_harness, attached = _try_attach_inflight_worker(
@@ -5304,7 +5614,7 @@ def _execute_role_attempt(
                 resume_attach,
                 stop_event,
                 effective_model=effective_model,
-                parallel_group=parallel_group,
+                parallel_group=update_slot,
                 slot_id=clean_slot_id,
                 state_lock=state_lock,
                 active_brief=active_brief,
@@ -5313,6 +5623,9 @@ def _execute_role_attempt(
                 clean_slice_label=clean_slice_label,
                 norm_scope_paths=norm_scope_paths,
                 phase_label=phase_label,
+                **({'cancel_event': cancel_event} if cancel_event is not None else {}),
+                **({'on_worker_bound': on_worker_bound} if on_worker_bound is not None else {}),
+                **({'mid_turn_inject_guard': mid_turn_inject_guard} if mid_turn_inject_guard is not None else {}),
             )
             if attached:
                 raw_reply = att_reply
@@ -5331,7 +5644,13 @@ def _execute_role_attempt(
                 except Exception:
                     pre_transcript_msgs = None
                     baseline_count = 0
-            raw_reply, worker_sid = worker_executor(role, full_prompt, instruction_text)
+            executor_kw = {}
+            if cancel_event is not None and _accepts_kwarg(worker_executor, 'cancel_event'):
+                executor_kw['cancel_event'] = cancel_event
+            if on_worker_bound is not None and _accepts_kwarg(worker_executor, 'on_worker_bound'):
+                executor_kw['on_worker_bound'] = on_worker_bound
+            raw_reply, worker_sid = worker_executor(role, full_prompt, instruction_text, **executor_kw)
+            _check_step_cancellation(stop_event, cancel_event)
             if worker_sid != pre_worker_sid:
                 baseline_count = 0
                 is_reused_worker = False
@@ -5354,8 +5673,9 @@ def _execute_role_attempt(
                         **attach_failover,
                     },
                     state_lock=state_lock,
+                    **({'cancel_event': cancel_event} if cancel_event is not None else {}),
                 )
-                if parallel_group:
+                if update_slot:
                     _update_parallel_role_slot(
                         root_sid,
                         role['id'],
@@ -5402,6 +5722,9 @@ def _execute_role_attempt(
             else:
                 raise RuntimeError(f'不支持的角色宿主：{host}')
 
+            if on_worker_bound is not None and worker_sid:
+                on_worker_bound(worker_sid)
+            _check_step_cancellation(stop_event, cancel_event)
             if worker_sid:
                 _record_inflight_worker_attach(
                     root_sid,
@@ -5415,9 +5738,10 @@ def _execute_role_attempt(
                         **attach_failover,
                     },
                     state_lock=state_lock,
+                    **({'cancel_event': cancel_event} if cancel_event is not None else {}),
                 )
 
-            if parallel_group:
+            if update_slot:
                 _update_parallel_role_slot(
                     root_sid,
                     role['id'],
@@ -5475,13 +5799,17 @@ def _execute_role_attempt(
                 )
 
         if not attached and not callable(worker_executor):
-            wait_supported = teams.supports_async_wait(
+            wait_supported = not preserve_active_roles and teams.supports_async_wait(
                 host,
                 actual_harness,
                 antigravity_transport_mode=get_antigravity_transport_mode(),
             )
             wait_kw = {'wait_stats': step_wait_stats} if _accepts_kwarg(_await_worker_reply, 'wait_stats') else {}
-            if parallel_group:
+            if cancel_event is not None:
+                wait_kw['cancel_event'] = cancel_event
+            if mid_turn_inject_guard is not None and _accepts_kwarg(_await_worker_reply, 'mid_turn_inject_guard'):
+                wait_kw['mid_turn_inject_guard'] = mid_turn_inject_guard
+            if update_slot:
                 raw_reply = _await_worker_reply(
                     board,
                     root_sid,
@@ -5490,7 +5818,8 @@ def _execute_role_attempt(
                     stop_event,
                     role_id=role['id'],
                     slot_id=clean_slot_id,
-                    parallel_group=True,
+                    parallel_group=parallel_group,
+                    **({'preserve_active_roles': True} if preserve_active_roles else {}),
                     state_lock=state_lock,
                     **({} if wait_supported else {'allow_wait': False}),
                     **wait_kw,
@@ -5501,33 +5830,43 @@ def _execute_role_attempt(
                 raw_reply = _await_worker_reply(
                     board, root_sid, worker_sid, baseline_count, stop_event, allow_wait=False, **wait_kw,
                 )
-    except (_HarnessUnavailablePause, RuntimeError) as exc:
-        retryable = (
-            exc.host == 'antigravity' if isinstance(exc, _HarnessUnavailablePause)
-            else bool(_ANTIGRAVITY_RETRYABLE_ERROR.search(str(exc)))
-        )
-        # An unqualified 429 from a read-only App step can be transient. Explicit
-        # subscription limits go to the shared cooldown and same-level host selection.
-        subscription_limit = is_quota_exhausted_error(exc) and not _ANTIGRAVITY_TRANSIENT_QUOTA_RE.fullmatch(str(exc))
-        if (
-            retryable and not subscription_limit and host == 'antigravity' and not is_coordinator and not is_root_worker
-            and not direct_user_target and team_cfg.get('mode') != 'pipeline' and not failover
-            and (role.get('permission_mode') == 'read_only' or role.get('action_mode') in {'research', 'review', 'plan'})
-            and (stop_event is None or not stop_event.is_set())
-            and not host_quota_exhausted('codex') and _is_codex_cli_available()
-        ):
-            raise _ReadonlyCodexFailover(dict(role, phase_label=phase_label), str(exc)) from exc
-        raise
+    except _SubtaskCanceledByCoordinator:
+        canceled = True
+    except (_HarnessUnavailablePause, RuntimeError, InterruptedError) as exc:
+        _check_step_cancellation(stop_event)
+        if cancel_event is not None and cancel_event.is_set():
+            canceled = True
+        else:
+            retryable = (
+                exc.host == 'antigravity' if isinstance(exc, _HarnessUnavailablePause)
+                else bool(_ANTIGRAVITY_RETRYABLE_ERROR.search(str(exc)))
+            )
+            # An unqualified 429 from a read-only App step can be transient. Explicit
+            # subscription limits go to the shared cooldown and same-level host selection.
+            subscription_limit = is_quota_exhausted_error(exc) and not _ANTIGRAVITY_TRANSIENT_QUOTA_RE.fullmatch(str(exc))
+            if (
+                retryable and not subscription_limit and host == 'antigravity' and not is_coordinator and not is_root_worker
+                and not direct_user_target and team_cfg.get('mode') != 'pipeline' and not failover
+                and (role.get('permission_mode') == 'read_only' or role.get('action_mode') in {'research', 'review', 'plan'})
+                and (stop_event is None or not stop_event.is_set())
+                and not host_quota_exhausted('codex') and _is_codex_cli_available()
+            ):
+                raise _ReadonlyCodexFailover(dict(role, phase_label=phase_label), str(exc)) from exc
+            raise
     finally:
+        if on_worker_bound is not None:
+            on_worker_bound(None)
         if worker_sid:
             _record_worker_hook_diagnostics(board, root_sid, role, worker_sid)
-        if parallel_group:
+        if update_slot:
             _update_parallel_role_slot(root_sid, role['id'], state_lock, slot_id=clean_slot_id, remove=True)
             board.bump_event_seq()
         else:
             teams.update_team_state(root_sid, active_roles=[])
 
-    if not (raw_reply or '').strip():
+    _check_step_cancellation(stop_event)
+    canceled = canceled or (cancel_event is not None and cancel_event.is_set())
+    if not canceled and not (raw_reply or '').strip():
         f_err = ''
         if worker_sid:
             with board.lock:
@@ -5551,6 +5890,14 @@ def _execute_role_attempt(
             snapshot_started_at=snapshot_started_at, external_changed_files=external_changed_files,
         )
         ActiveWorkspaceClaims.record_touched(cwd, root_sid, changed_files)
+    if canceled or (cancel_event is not None and cancel_event.is_set()):
+        raise _SubtaskCanceledByCoordinator({
+            'changed_files': changed_files,
+            'scoped_changed_files': scoped_changed_files,
+            'external_changed_files': external_changed_files,
+        })
+    cancel_tasks = _parse_cancel_tasks(raw_reply) if is_coordinator else []
+    raw_reply = _CANCEL_TASK_RE.sub('', raw_reply).strip()
     reply_without_notes = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
     spec_text, reply_without_spec = teams.extract_and_strip_spec(reply_without_notes)
     step_status, reply_without_status = teams.extract_and_strip_step_status(reply_without_spec)
@@ -5685,8 +6032,9 @@ def _execute_role_attempt(
         **({'slice_label': clean_slice_label} if clean_slice_label else {}),
         **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
         **({'parallel_batch_id': parallel_batch_id, 'parallel_size': parallel_size} if parallel_batch_id is not None else {}),
-        'is_intermediate': is_intermediate_reply,
+        'is_intermediate': is_intermediate_reply and not (preserve_active_roles and is_coordinator),
         'is_coordinator': bool(is_coordinator),
+        **({'is_mid_turn_reply': True} if preserve_active_roles and is_coordinator else {}),
         **({'delegated_to': delegated_to} if '<tower-delegate' in control_reply.lower() else {}),
         'phase_label': phase_label or '',
         **_role_routing_metadata(role, phase_label),
@@ -5710,6 +6058,7 @@ def _execute_role_attempt(
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
+        'cancel_tasks': cancel_tasks,
         'worker_sid': worker_sid,
         'actual_harness': actual_harness,
         'archive_mode': eff_archive_mode,
@@ -5722,9 +6071,12 @@ def _execute_role_attempt(
         antigravity_transport_mode=get_antigravity_transport_mode(),
     )
     terminal_reply = not delegations and not (actual_wait_supported and teams.parse_wait_directive(control_reply))
+    _check_step_cancellation(stop_event)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _SubtaskCanceledByCoordinator(reply_meta)
     if not defer_commit and not (defer_terminal_commit and terminal_reply):
         _commit_role_reply(
-            board, root_sid, role, result, clear_active_worker=not parallel_group,
+            board, root_sid, role, result, clear_active_worker=not update_slot,
             allow_mermaid=allow_terminal_mermaid or not terminal_reply,
         )
     if worker_sid == root_sid and not callable(worker_executor):
@@ -8152,6 +8504,84 @@ def _persist_recent_review_history(root_sid, review_history):
     teams.update_team_state(root_sid, recent_review_history=recent)
 
 
+def _bind_subtask_worker(board, ctx, handle, worker_sid):
+    with ctx.lock:
+        handle.worker_sid = worker_sid
+        canceled = handle.canceled_by_coordinator
+        stopping = ctx.stop_event.is_set()
+        if worker_sid and canceled:
+            ctx.canceled_worker_sids.add(worker_sid)
+    if worker_sid and (canceled or stopping):
+        _abort_single_worker(board, worker_sid)
+
+
+def _cancel_running_subtasks(board, root_sid, ctx, coordinator, directives):
+    for selector, target, reason in directives:
+        to_abort = []
+        with ctx.lock:
+            for handle in ctx.subtasks:
+                if (handle.future.done() or handle.canceled_by_coordinator
+                        or not handle.matches(target, selector)):
+                    continue
+                handle.canceled_by_coordinator = True
+                handle.cancel_reason = reason
+                handle.cancel_event.set()
+                if handle.worker_sid:
+                    ctx.canceled_worker_sids.add(handle.worker_sid)
+                to_abort.append((handle, handle.worker_sid))
+        for handle, worker_sid in to_abort:
+            if worker_sid:
+                _abort_single_worker(board, worker_sid)
+            teams.append_ledger_entry(
+                root_sid, 'system', f"主控已取消 @{handle.role['mention']} 的子任务 {handle.task_id}。{reason}",
+                role_id=coordinator['id'],
+                meta={
+                    'kind': 'subtask_canceled', 'task_id': handle.task_id, 'slot_id': handle.slot_id,
+                    'target_role_id': handle.role['id'], 'slice_label': handle.slice_label, 'reason': reason,
+                },
+            )
+        if to_abort:
+            board.bump_event_seq()
+
+
+def _canceled_subtask_feedback(handle):
+    return f"[@{handle.role['mention']} 子任务 {handle.task_id} 已由主控取消]\n{handle.cancel_reason}"
+
+
+def _run_team_subtasks(ctx, handles, run_worker, respond):
+    """Wait for worker completion or a follow-up without leaving the orchestration thread."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(handles)) as pool:
+        with ctx.lock:
+            ctx.subtasks = handles
+            for idx, handle in enumerate(handles):
+                handle.future = pool.submit(run_worker, idx, handle)
+                handle.future.add_done_callback(lambda _: ctx.wakeup_event.set())
+            ctx.phase = 'workers'
+        try:
+            while True:
+                with ctx.lock:
+                    ctx.wakeup_event.clear()
+                    if ctx.stop_event.is_set():
+                        ctx.mid_turn_inbox.clear()
+                    if ctx.mid_turn_inbox:
+                        spec = ctx.mid_turn_inbox.popleft()
+                        # Claim the coordinator before dropping the lock so this admission cannot race a new wake.
+                        ctx.coordinator_busy = True
+                    elif not _has_running_subtasks(ctx):
+                        ctx.phase = 'settling'
+                        break
+                    else:
+                        spec = None
+                if spec is None:
+                    ctx.wakeup_event.wait()
+                else:
+                    respond(spec)
+        finally:
+            with ctx.lock:
+                ctx.phase = 'settling'
+                ctx.subtasks = []
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -8171,6 +8601,8 @@ def _run_dynamic_flow(
     worker_executor=None,
     direct_mention=False,
 ):
+    stop_event = stop_event if stop_event is not None else threading.Event()
+    ctx = _active_run(root_sid) or _TeamRunContext(stop_event, 'dynamic')
     base_max_hops = max(1, int(team_cfg.get('max_hops', 12) or 12))
     raw_cycle_limit = team_cfg.get('max_role_cycles', CONVERGENCE_ROLE_CYCLE_LIMIT)
     try:
@@ -8350,6 +8782,148 @@ def _run_dynamic_flow(
     allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
     mermaid_guard_bounces = _mermaid_guard_bounce_count(root_sid, turn_start_seq)
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
+    unanswered_followups = []
+
+    def execute_coordinator(role, prompt, *, during_workers=False, **options):
+        guard = _MidTurnInjectionGuard()
+        is_controller = role['id'] in {coord_id, entry_id}
+
+        def on_bound(worker_sid):
+            with ctx.lock:
+                ctx.coordinator_worker_sid = worker_sid
+            if worker_sid:
+                if ctx.stop_event.is_set():
+                    _abort_single_worker(board, worker_sid)
+                board.bump_event_seq()
+
+        with ctx.lock:
+            ctx.phase = 'workers' if during_workers else 'coordinator'
+            ctx.coordinator_busy = is_controller
+            ctx.mid_turn_inject_guard = guard
+        try:
+            return _execute_role_step(
+                board, root_sid, team_cfg, role, prompt,
+                **({'on_worker_bound': on_bound, 'mid_turn_inject_guard': guard} if is_controller else {}),
+                **options,
+            )
+        finally:
+            with ctx.lock, guard.lock:
+                guard.closed = True
+                ctx.coordinator_worker_sid = None
+                ctx.coordinator_busy = False
+                ctx.mid_turn_inject_guard = None
+                ctx.phase = 'workers' if during_workers else 'settling'
+            board.bump_event_seq()
+
+    def respond_mid_turn(spec, delegations, feedback_blocks):
+        coordinator = current_role if current_role['id'] in {coord_id, entry_id} else roles_by_id[coord_id]
+        with ctx.lock:
+            active = [
+                f"- {handle.task_id}（槽位 {handle.slot_id}） @{handle.role['mention']} "
+                f"切片 {handle.slice_label or '无'}，已运行 {int(time.monotonic() - handle.started_at)} 秒。"
+                f"{' '.join(handle.brief.split())[:180]}"
+                for handle in ctx.subtasks if not handle.future.done() and not handle.canceled_by_coordinator
+            ]
+        question = spec.get('prompt') or spec.get('clean_prompt') or '请查看上传的图片。'
+        prompt = (
+            '这是后台子任务在途期间的中途追问。请直接回复用户，回复后编队仍会继续执行整轮任务。\n'
+            '若要取消在途任务，输出 <tower-cancel-task target="任务 ID" reason="原因" />，'
+            '其中 target="all" 会取消全部在途子任务。'
+            '如需新增或改派，可以同时输出 <tower-delegate>，新工单在当前批次结束后派发。\n\n'
+            '在途子任务\n' + ('\n'.join(active) if active else '当前批次已结清，等待汇总。')
+            + '\n\n用户最新中途追问\n' + question
+        )
+        try:
+            result = execute_coordinator(
+                coordinator, prompt, during_workers=True,
+                image_paths=spec.get('image_paths'), allow_delegation=True, dynamic_controller=True,
+                allow_escalation=False, expect_verdict=False, step_index=total_hops + 1, user_goal=user_goal,
+                role_mandates=role_mandates, root_req_id=root_req_id, stop_event=stop_event,
+                worker_executor=worker_executor, defer_terminal_commit=False, allow_terminal_mermaid=allow_mermaid,
+                turn_start_seq=turn_start_seq, state_lock=state_lock, preserve_active_roles=True,
+                slot_id=f"mid-turn:{coordinator['id']}",
+            )
+        except (_HarnessUnavailablePause, RuntimeError) as exc:
+            unanswered_followups.append(image_prompt(question, spec.get('image_paths') or []))
+            teams.append_ledger_entry(
+                root_sid, 'system', '主控暂未能即时回应，已将追问留待本轮汇总处理。',
+                role_id=coordinator['id'], meta={'kind': 'mid_turn_reply_deferred', 'error': str(exc)[:240]},
+            )
+            board.bump_event_seq()
+            return
+        _accumulate_stage_usage([result], 0.0)  # The worker batch already measures the overlapping wall time.
+        track_step_writer(coordinator, result)
+        _cancel_running_subtasks(board, root_sid, ctx, coordinator, result.get('cancel_tasks') or ())
+        new_delegations = [
+            _normalize_delegation_tuple(item, include_routing=True) for item in result['delegations']
+        ]
+        new_delegations = _expand_oversized_review_delegations(
+            new_delegations, root_sid=root_sid, turn_start_seq=turn_start_seq, cwd=gate_cwd,
+            turn_start_head=turn_start_head, review_history=review_history, write_role_ids=write_role_ids,
+        )
+        delegations.extend(new_delegations)
+        for target, *_, routing in new_delegations:
+            action = routing.get('action_mode')
+            if action == 'review':
+                batch_review_role_ids.add(target['id'])
+            if action in {'code', 'ops'} or (not action and target.get('permission_mode') in {'write', 'standard'}):
+                batch_write_role_ids.add(target['id'])
+        if result['clean_reply']:
+            feedback_blocks.append(f"主控对中途追问的回复：\n{result['clean_reply'][:3000]}")
+
+    def persist_mid_turn_checkpoint(original, batch_size, additions, feedback):
+        canceled = {idx: handle for idx, handle in enumerate(ctx.subtasks) if handle.canceled_by_coordinator}
+        canceled_keys = {
+            _worker_attach_key(
+                handle.role['id'], slice_label=handle.slice_label,
+                slot_id=handle.slot_id if handle.slot_id != handle.role['id'] else None,
+            )
+            for handle in canceled.values()
+        }
+        # The restart frame stores its first worker separately from the rest of the batch.
+        option_keys = ('allow_cli_fallback', 'effort_override', 'force_fresh', 'verify_mode',
+                       'slice', 'scope', 'parallel', 'routing_meta')
+        first = {key: original[key] for key in option_keys if key in original}
+        first.update(role_id=original['dynamic_resume_role_id'], brief=original['pending_instruction'],
+                     handoff_logged=original.get('dynamic_handoff_logged', True))
+        remaining = [
+            item for idx, item in enumerate([first, *(original.get('dynamic_remaining_delegations') or [])])
+            if idx >= batch_size or idx not in canceled
+        ]
+        remaining.extend(_serialize_delegation_item(item) for item in additions)
+        saved_feedback = [*feedback, *(_canceled_subtask_feedback(handle) for handle in canceled.values())]
+        with state_lock:
+            if stop_event.is_set():
+                return
+            checkpoint = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('inflight_checkpoint')
+            if not isinstance(checkpoint, dict):
+                return
+            updated = dict(checkpoint, **checkpoint_progress())
+            for key in option_keys:
+                updated.pop(key, None)
+            if remaining:
+                next_task, *remaining = remaining
+                updated.update(
+                    dynamic_resume_role_id=next_task['role_id'], pending_instruction=next_task['brief'],
+                    dynamic_coordinator_role_id=original['dynamic_coordinator_role_id'],
+                    pending_coordinator_summary=bool(original.get('pending_coordinator_summary')),
+                    dynamic_handoff_logged=bool(next_task.get('handoff_logged')),
+                    **{key: next_task[key] for key in option_keys if key in next_task},
+                )
+            else:
+                updated.update(
+                    dynamic_resume_role_id=current_role['id'], dynamic_coordinator_role_id=None,
+                    pending_coordinator_summary=True,
+                    pending_instruction='请根据已结束的子任务和中途追问汇总本轮。\n\n' + '\n\n'.join(saved_feedback),
+                )
+            updated.update(
+                dynamic_remaining_delegations=remaining, dynamic_feedback_blocks=saved_feedback,
+                worker_attaches={
+                    key: value for key, value in (checkpoint.get('worker_attaches') or {}).items()
+                    if key not in canceled_keys
+                },
+            )
+            _save_inflight_checkpoint(root_sid, updated, state_lock=state_lock)
 
     while budget_hops <= hop_budget or pending_coordinator_summary:
         closing_step = pending_coordinator_summary
@@ -8402,10 +8976,7 @@ def _run_dynamic_flow(
             coord_attach = _pop_resume_worker_attach(resume_worker_attaches, current_role['id'])
             coord_t0 = time.monotonic()
             try:
-                res = _execute_role_step(
-                    board,
-                    root_sid,
-                    team_cfg,
+                res = execute_coordinator(
                     exec_role,
                     current_prompt,
                     image_paths=image_paths if first_step else None,
@@ -8455,6 +9026,8 @@ def _run_dynamic_flow(
             if not delegations:
                 if res['seq'] is not None:
                     return 'completed'
+                with ctx.lock:
+                    ctx.phase = 'final_gate'
                 if gate_enabled and budget_hops < hop_budget and not _stage_budget_reached():
                     missing_review = _entry_coordinator_missing_review_bounce(
                         root_sid,
@@ -8924,6 +9497,45 @@ def _run_dynamic_flow(
                             batch_end += 1
 
             batch = delegations[pos:batch_end]
+            original_checkpoint = None
+            existing_delegation_count = len(delegations)
+
+            def respond(spec):
+                nonlocal original_checkpoint
+                if original_checkpoint is None:
+                    state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+                    original_checkpoint = state.get('inflight_checkpoint')
+                respond_mid_turn(spec, delegations, feedback_blocks)
+                if isinstance(original_checkpoint, dict):
+                    persist_mid_turn_checkpoint(
+                        original_checkpoint, len(batch), delegations[existing_delegation_count:], feedback_blocks,
+                    )
+
+            def record_canceled(handle, changes=None):
+                nonlocal last_executed_role
+                last_executed_role = handle.role
+                note = _canceled_subtask_feedback(handle)
+                feedback_blocks.append(note)
+                changes = changes or {}
+                files = changes.get('scoped_changed_files')
+                if files is None:
+                    files = changes.get('changed_files') or []
+                external = changes.get('external_changed_files') or []
+                if files or external:
+                    role = handle.role
+                    track_writer(role['id'], role['permission_mode'], [*files, *external])
+                    teams.append_ledger_entry(
+                        root_sid, 'role_reply', note, role_id=role['id'],
+                        meta={
+                            'is_intermediate': True, 'canceled_by_coordinator': True,
+                            'slot_id': handle.slot_id, 'task_id': handle.task_id,
+                            'permission_mode': role['permission_mode'],
+                            'changed_files': changes.get('changed_files') or [],
+                            'scoped_changed_files': files, 'external_changed_files': external,
+                        },
+                    )
+                    board.bump_event_seq()
+
             if not skip_handoff_log:
                 wave_budget_charged = False
             if len(batch) == 1:
@@ -8991,8 +9603,10 @@ def _run_dynamic_flow(
                 }, state_lock=state_lock)
                 sub_attach = _pop_resume_worker_attach(resume_worker_attaches, step_role['id'], slice_label=single_slice)
                 sub_t0 = time.monotonic()
-                try:
-                    sub_res = _execute_role_step(
+                subtask = _SubtaskHandle(step_role['id'], step_role, brief, single_slice)
+
+                def run_single(_, handle):
+                    return _execute_role_step(
                         board,
                         root_sid,
                         team_cfg,
@@ -9025,7 +9639,22 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        cancel_event=handle.cancel_event,
+                        on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
+                        defer_commit=True,
                     )
+
+                _run_team_subtasks(ctx, [subtask], run_single, respond)
+                _check_step_cancellation(stop_event)
+                try:
+                    sub_res = subtask.future.result()
+                    if subtask.canceled_by_coordinator:
+                        raise _SubtaskCanceledByCoordinator(sub_res['reply_meta'])
+                except _SubtaskCanceledByCoordinator as canceled:
+                    record_canceled(subtask, canceled.step_changes)
+                    _accumulate_stage_usage([], time.monotonic() - sub_t0)
+                    pos = batch_end
+                    continue
                 except _HarnessUnavailablePause as pause:
                     remaining_ser = [
                         _serialize_delegation_item(delegations[k], handoff_logged=(k in prelogged_indices))
@@ -9052,6 +9681,7 @@ def _run_dynamic_flow(
                         user_goal=user_goal,
                         role_mandates=role_mandates,
                     )
+                _commit_role_reply(board, root_sid, step_role, sub_res, clear_active_worker=True)
                 _accumulate_stage_usage([sub_res], time.monotonic() - sub_t0)
                 _record_review_history_entry(
                     review_history, rev_ctx['rkey'], sub_res, step_role,
@@ -9227,7 +9857,7 @@ def _run_dynamic_flow(
                 'role_mandates': role_mandates or {},
             }, state_lock=state_lock)
 
-            def _run_parallel_item(b_idx):
+            def _run_parallel_item(b_idx, handle):
                 _, b_brief, b_fallback, b_effort, b_fresh, _, _, _ = batch[b_idx]
                 s_role, c_opts = prepared[b_idx]
                 rev_ctx = batch_review_ctx[b_idx]
@@ -9286,6 +9916,8 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        cancel_event=handle.cancel_event,
+                        on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
                     )
                     return (b_idx, sub_res, None, None)
                 except _HarnessUnavailablePause as pause_exc:
@@ -9294,19 +9926,27 @@ def _run_dynamic_flow(
                     return (b_idx, None, None, err_exc)
 
             batch_t0 = time.monotonic()
-            outcomes = [None] * batch_size
-            with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futures = [pool.submit(_run_parallel_item, b_idx) for b_idx in range(batch_size)]
-                for fut in concurrent.futures.as_completed(futures):
-                    b_idx, sub_res, pause_exc, err_exc = fut.result()
-                    outcomes[b_idx] = (b_idx, sub_res, pause_exc, err_exc)
+            handles = [
+                _SubtaskHandle(
+                    slot_info['slot_id'] or prepared[idx][0]['id'],
+                    prepared[idx][0], batch[idx][1], slot_info['slice_label'],
+                )
+                for idx, slot_info in enumerate(batch_slot_infos)
+            ]
+            _run_team_subtasks(ctx, handles, _run_parallel_item, respond)
+            _check_step_cancellation(stop_event)
             batch_wall_secs = time.monotonic() - batch_t0
 
             paused_items = []
             fatal_errors = []
             wave_steps = []
             review_updated = False
-            for b_idx, sub_res, pause_exc, err_exc in outcomes:
+            for handle in handles:
+                b_idx, sub_res, pause_exc, err_exc = handle.future.result()
+                if handle.canceled_by_coordinator or isinstance(err_exc, _SubtaskCanceledByCoordinator):
+                    changes = sub_res['reply_meta'] if sub_res else getattr(err_exc, 'step_changes', None)
+                    record_canceled(handle, changes)
+                    continue
                 b_role = prepared[b_idx][0]
                 s_info = batch_slot_infos[b_idx]
                 rev_ctx = batch_review_ctx[b_idx]
@@ -9459,6 +10099,9 @@ def _run_dynamic_flow(
 
             pos = batch_end
 
+        if unanswered_followups:
+            feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
+            unanswered_followups.clear()
         if not feedback_blocks:
             return 'completed'
         # Returning results to the coordinator does not consume a delegation hop.
@@ -9586,6 +10229,7 @@ def start_team_turn(
                 raise TeamBusyError('当前协同编队正在执行中，请等待本轮完成或先点击停止')
             stop_event = threading.Event()
             _active_stop_events[root_session_id] = stop_event
+            _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
     checkpoint = checkpoint or {}
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
@@ -10040,6 +10684,10 @@ def start_team_turn(
             outcome = 'failed'
             err_msg = str(exc)[:400] or type(exc).__name__
         finally:
+            ctx = _active_run(root_session_id)
+            if ctx is not None:
+                with ctx.lock:
+                    ctx.phase = 'settling'
             if outcome == 'paused_checkpoint' and checkpoint.get('kind') == 'service_restart':
                 current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
                 next_checkpoint = current_state.get('checkpoint') or {}
@@ -10125,11 +10773,8 @@ def start_team_turn(
                             updated_at=done_at,
                         )
                 finally:
-                    with _active_runs_lock:
-                        antigravity_stops(board).pop(root_session_id, None)
-                        claude_stops(board).pop(root_session_id, None)
-                        if _active_stop_events.get(root_session_id) is stop_event:
-                            _active_stop_events.pop(root_session_id, None)
+                    antigravity_stops(board).pop(root_session_id, None)
+                    claude_stops(board).pop(root_session_id, None)
             for claim_cwd in claim_workspaces:
                 ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
             try:
@@ -10141,14 +10786,41 @@ def start_team_turn(
                 )
             except Exception:
                 pass
+            if stop_event.is_set():
+                outcome = 'stopped'
             try:
-                persist_observed(board)
-            except Exception:
-                pass
-            if outcome == 'paused_checkpoint':
-                paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
-                if _is_auto_resumable(paused_state, time.time()):
-                    _ensure_native_resume_watcher(board, [root_session_id])
+                try:
+                    persist_observed(board)
+                except Exception:
+                    pass
+                if stop_event.is_set():
+                    outcome = 'stopped'
+                if outcome == 'paused_checkpoint':
+                    try:
+                        paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                        if _is_auto_resumable(paused_state, time.time()):
+                            _ensure_native_resume_watcher(board, [root_session_id])
+                    except Exception:
+                        _LOG.exception('Unable to check automatic checkpoint recovery for %s', root_session_id)
+                elif outcome == 'failed' and checkpoint.get('kind') == 'service_restart':
+                    try:
+                        from tatai.core.dispatch import wake_worktree_waiters
+                        wake_worktree_waiters(board)
+                    except Exception:
+                        _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
+                elif outcome == 'completed' and not gate_warning:
+                    try:
+                        from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
+                        dispatch_ready_worktree_auto_merges(board)
+                    except Exception:
+                        _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
+            finally:
+                with _active_runs_lock:
+                    if stop_event.is_set():
+                        outcome = 'stopped'
+                    if _active_stop_events.get(root_session_id) is stop_event:
+                        _active_stop_events.pop(root_session_id, None)
+                        _active_runs.pop(root_session_id, None)
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
             if notify is not None:
@@ -10159,15 +10831,6 @@ def start_team_turn(
                     pass
             if outcome in {'completed', 'stopped'}:
                 _dispatch_next_team_followup(board, root_session_id)
-            elif outcome == 'failed' and checkpoint.get('kind') == 'service_restart':
-                from tatai.core.dispatch import wake_worktree_waiters
-                wake_worktree_waiters(board)
-            if outcome == 'completed' and not gate_warning:
-                try:
-                    from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
-                    dispatch_ready_worktree_auto_merges(board)
-                except Exception:
-                    logging.getLogger(__name__).exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
 
     try:
         threading.Thread(target=_orchestrate, daemon=True, name=f'team-orch-{root_session_id[:8]}').start()
@@ -10197,6 +10860,7 @@ def _abort_team_start(board, root_session_id, req_id, stop_event, error):
         finally:
             if _active_stop_events.get(root_session_id) is stop_event:
                 _active_stop_events.pop(root_session_id, None)
+                _active_runs.pop(root_session_id, None)
     if req_id.startswith('workflow_'):
         followup_outbox.sync_from_followup(
             root_session_id, req_id, status='canceled' if stopped else 'failed', error=reason,
@@ -10214,6 +10878,51 @@ def _dispatch_next_team_followup(board, root_session_id):
         logging.getLogger(__name__).exception('Unable to dispatch queued team follow-up for %s', root_session_id)
 
 
+def _abort_single_worker(board, worker_sid, *, force=False):
+    """Signal one host worker. Return whether an Antigravity desktop invocation was canceled."""
+    now = time.time()
+    with board.lock:
+        wtask = board.sessions.get(worker_sid) or {}
+        fstate = board.followups.get(worker_sid) or {}
+        bridge = fstate.get('bridge')
+        wprovider = wtask.get('provider')
+        wturn = wtask.get('turn_id')
+        wnative_id = wtask.get('native_session_id') or worker_sid
+        if force and isinstance(wtask, dict) and wtask.get('status') == 'running':
+            wtask.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now, completed_at=now)
+    for method_name in ('interrupt', 'stop', 'cancel'):
+        fn = getattr(bridge, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+                break
+            except Exception:
+                pass
+    if wprovider == 'antigravity':
+        if force:
+            antigravity_stops(board).pop(worker_sid, None)
+            antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
+        else:
+            antigravity_stops(board)[worker_sid] = now
+        try:
+            if cancel_antigravity_invocation(wnative_id):
+                return True
+        except Exception:
+            pass
+    elif wprovider == 'claude':
+        if force:
+            claude_stops(board).pop(worker_sid, None)
+        else:
+            claude_stops(board)[worker_sid] = now
+        mark_claude_stopped(worker_sid)
+    elif wprovider == 'codex' and wturn:
+        try:
+            interrupt_app_turn(worker_sid, wturn)
+        except Exception:
+            pass
+    return False
+
+
 def interrupt_team_session(board, root_session_id, *, force=False):
     """Stop the active Team Orchestrator loop AND interrupt its currently executing host worker(s)."""
     now = time.time()
@@ -10221,11 +10930,16 @@ def interrupt_team_session(board, root_session_id, *, force=False):
     request_id = None
     with board.lock, _active_runs_lock:
         ev = _active_stop_events.get(root_session_id)
+        ctx = _active_runs.get(root_session_id)
         info = teams.get_team_session(root_session_id)
         state = (info or {}).get('state') or {}
+        context_workers = []
+        if ctx is not None:
+            with ctx.lock:
+                context_workers = [ctx.coordinator_worker_sid, *(handle.worker_sid for handle in ctx.subtasks)]
         worker_sids = []
         seen_wsids = set()
-        for wsid in [state.get('active_worker_sid'), *[
+        for wsid in [*context_workers, state.get('active_worker_sid'), *[
             slot.get('worker_sid')
             for slot in (state.get('active_roles') or [])
             if isinstance(slot, dict)
@@ -10239,6 +10953,8 @@ def interrupt_team_session(board, root_session_id, *, force=False):
             seen_wsids.add(root_session_id)
         if ev is not None:
             ev.set()
+        if ctx is not None:
+            ctx.wakeup_event.set()
         checkpoint = state.get('checkpoint')
         if not isinstance(checkpoint, dict):
             checkpoint = {}
@@ -10281,45 +10997,7 @@ def interrupt_team_session(board, root_session_id, *, force=False):
         followup_outbox.sync_from_followup(root_session_id, request_id, status='canceled')
     canceled_agy_remote = False
     for worker_sid in worker_sids:
-        with board.lock:
-            wtask = board.sessions.get(worker_sid) or {}
-            fstate = board.followups.get(worker_sid) or {}
-            bridge = fstate.get('bridge')
-            wprovider = wtask.get('provider')
-            wturn = wtask.get('turn_id')
-            wnative_id = wtask.get('native_session_id') or worker_sid
-            if force and isinstance(wtask, dict) and wtask.get('status') == 'running':
-                wtask.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now, completed_at=now)
-        for method_name in ('interrupt', 'stop', 'cancel'):
-            fn = getattr(bridge, method_name, None)
-            if callable(fn):
-                try:
-                    fn()
-                    break
-                except Exception:
-                    pass
-        if wprovider == 'antigravity':
-            if force:
-                antigravity_stops(board).pop(worker_sid, None)
-                antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
-            else:
-                antigravity_stops(board)[worker_sid] = now
-            try:
-                if cancel_antigravity_invocation(wnative_id):
-                    canceled_agy_remote = True
-            except Exception:
-                pass
-        elif wprovider == 'claude':
-            if force:
-                claude_stops(board).pop(worker_sid, None)
-            else:
-                claude_stops(board)[worker_sid] = now
-            mark_claude_stopped(worker_sid)
-        elif wprovider == 'codex' and wturn:
-            try:
-                interrupt_app_turn(worker_sid, wturn)
-            except Exception:
-                pass
+        canceled_agy_remote = _abort_single_worker(board, worker_sid, force=force) or canceled_agy_remote
     if force or ev is None:
         try:
             persist_observed(board)
@@ -10800,7 +11478,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                             continue
                         copied.update(text='', phase='commentary', images=[])
                 if copied.get('text'):
-                    copied['text'] = teams.clean_display_reply(copied['text'])
+                    copied['text'] = teams.clean_display_reply(_CANCEL_TASK_RE.sub('', copied['text']))
                 if asks_question and (copied.get('text') or copied.get('images')):
                     copied['asks_question'] = True
                     live_question_count += 1

@@ -321,6 +321,7 @@ function slimTaskForCache(t){
   if(t.model)out.model=t.model;
   if(t.effort)out.effort=t.effort;
   if(t.effective_transport)out.effective_transport=t.effective_transport;
+  if(typeof t.supports_mid_turn_followup==='boolean')out.supports_mid_turn_followup=t.supports_mid_turn_followup;
   if(t.last_error)out.last_error=t.last_error;
   if(t.origin)out.origin=t.origin;
   if(t.endpoint)out.endpoint=t.endpoint;

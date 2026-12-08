@@ -387,14 +387,16 @@ test('service restart recovery appears only for the current paused checkpoint', 
       fetch: async (url, {body}) => {
         const payload = JSON.parse(body);
         requests.push([url, payload]);
-        if (url.endsWith('/interrupt')) return {ok: true, _json: {ok: true}};
+        assert.equal(url, '/api/sessions/queue-team/followup');
         const text = payload.prompt || '改后追问';
+        const queued = !payload.cancel && !payload.send_now;
         followupState = {
-          queued: !payload.cancel,
-          queued_messages: payload.cancel ? [] : [{request_id: itemId, text}],
-          need_interrupt: !!payload.send_now,
+          queued,
+          queued_messages: queued ? [{request_id: itemId, text}] : [],
+          mid_turn: !!payload.send_now,
+          dispatched: !!payload.send_now,
           followup: {status: 'running'},
-          outbox: payload.cancel ? [] : [{requestId: itemId, state: 'queued', text}],
+          outbox: payload.cancel ? [] : [{requestId: itemId, state: queued ? 'queued' : 'sent', text}],
         };
         return {ok: true, _json: followupState};
       },
@@ -434,22 +436,30 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(requests[0][0], '/api/sessions/queue-team/followup');
     assert.equal(requests[0][1].prompt, '追加排队追问');
     assert.equal(getEl('queued-count').textContent, '1');
-    assert.equal(getEl('queued-sub').textContent, '本轮结束后自动发送');
+    assert.equal(getEl('queued-sub').textContent, '本轮结束后自动发送（如需插队请先停止当前任务）');
     const actions = collectButtons(getEl('queued-list'));
     assert.deepEqual(actions.map((btn) => [btn.dataset.queuedAct, btn.disabled]), [
-      ['send-now', false], ['edit', false], ['delete', false],
+      ['edit', false], ['delete', false],
     ]);
-    actions[1].click();
+    actions[0].click();
     assert.equal(findElement(getEl('queued-list'), (el) => el.tagName === 'TEXTAREA').value, '追加排队追问');
     await scope.saveEditedQueuedMessage(itemId, '改后追问');
     assert.equal(requests[1][1].edit_queued, itemId);
     assert.match(collectText(getEl('queued-list')), /改后追问/);
-    await scope.sendQueuedMessageNow(itemId);
-    assert.equal(requests[2][1].send_now, itemId);
-    assert.equal(requests[3][0], '/api/sessions/queue-team/interrupt');
-    assert.equal(requests.filter(([url]) => url.endsWith('/interrupt')).length, 1);
-    await scope.deleteQueuedMessage(itemId);
-    assert.deepEqual(requests[4][1], {cancel: true, request_id: itemId});
+
+    scope.followup = null;
+    task.team.status = 'paused_checkpoint';
+    scope.renderQueuedPanel(task);
+    assert.deepEqual(collectButtons(getEl('queued-list')).map(btn => btn.dataset.queuedAct), ['edit', 'delete']);
+
+    task.team.status = 'running';
+    task.supports_mid_turn_followup = true;
+    scope.renderQueuedPanel(task);
+    const sendNow = collectButtons(getEl('queued-list')).find(btn => btn.dataset.queuedAct === 'send-now');
+    assert.equal(sendNow.title, '直接追问（不停止当前任务）');
+    await sendNow.click();
+    assert.deepEqual(requests.slice(2), [['/api/sessions/queue-team/followup', {send_now: itemId}]]);
+    assert.equal(scope.queuedMessages.length, 0);
     assert.equal(getEl('queued-panel').hidden, true);
   }
 
