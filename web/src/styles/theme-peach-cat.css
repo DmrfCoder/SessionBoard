@@ -238,6 +238,13 @@ html[data-theme="peach-cat"] :is(.worktree-status, .worktree-badge) {
   border-radius: 8px;
 }
 
+/* Neutral lifecycle cards stay neutral in both system color schemes. */
+html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
+  background: var(--peach-surface);
+  border-color: var(--border-default);
+  color: var(--peach-ink-soft);
+}
+
 @media (prefers-color-scheme: dark) {
   html[data-theme="peach-cat"] :is(
     .tatai-overlay, .tatai-card, .tatai-input, .tatai-pin-input, .tatai-relay,
@@ -289,6 +296,24 @@ html[data-theme="peach-cat"] :is(.worktree-status, .worktree-badge) {
     background: var(--peach-mac-mint);
     border-color: var(--peach-ink-soft);
     color: var(--peach-ink);
+  }
+
+  /* This theme keeps pastel surfaces even when the system requests dark mode. */
+  html[data-theme="peach-cat"] .worktree-deploy-event:is(.worktree-integration-event, .worktree-batch-event) {
+    --change-ink: var(--peach-ink);
+    --change-muted: var(--peach-ink-soft);
+    --change-line: #6D4E6738;
+    --change-hover: #6D4E6712;
+    --change-link: #1D4ED8;
+    --change-focus: var(--peach-ink);
+    --change-explicit-bg: var(--peach-mac-sky);
+    --change-explicit-ink: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
+    background: var(--peach-surface);
+    border-color: var(--border-default);
+    color: var(--peach-ink-soft);
   }
 
   html[data-theme="peach-cat"] .quota-usage-modal .quota-window.alert strong {

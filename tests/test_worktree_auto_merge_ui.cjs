@@ -1788,3 +1788,61 @@ test('integration summaries, commit subjects and source titles remain text witho
   assert.equal(merge.querySelector('.worktree-event-kicker').textContent, markup);
   assert.equal(batch.querySelector('.worktree-source-label').textContent, markup);
 });
+
+
+test('peach-cat preserves readable three-layer cards and neutral surfaces in both color schemes', () => {
+  const styles = name => readFileSync(path.join(__dirname, '../web/src/styles', name), 'utf8');
+  const theme = styles('theme-peach-cat.css');
+  const worktree = styles('worktree.css');
+  // Extract the media body with balanced braces so assertions cannot match later light rules.
+  const darkBody = css => {
+    const start = css.indexOf('@media (prefers-color-scheme: dark) {');
+    assert.ok(start >= 0);
+    let depth = 1;
+    const open = css.indexOf('{', start);
+    let end = open + 1;
+    for (; depth && end < css.length; end++) {
+      if (css[end] === '{') depth++;
+      if (css[end] === '}') depth--;
+    }
+    assert.equal(depth, 0);
+    return css.slice(open + 1, end - 1);
+  };
+  const rule = (css, selector) => {
+    const start = css.indexOf(selector + ' {');
+    assert.ok(start >= 0, 'missing rule: ' + selector);
+    return css.slice(css.indexOf('{', start) + 1, css.indexOf('}', start));
+  };
+  const card = '.worktree-deploy-event:is(.worktree-integration-event, .worktree-batch-event)';
+  const overrides = rule(darkBody(theme), 'html[data-theme="peach-cat"] ' + card);
+  const variables = css => [...css.matchAll(/(--change-[\w-]+)\s*:/g)].map(match => match[1]).sort();
+  assert.deepEqual(variables(overrides), variables(rule(darkBody(worktree), card)),
+    'every dark card token must have a pastel-compatible theme override');
+  const declarations = css => Object.fromEntries([...css.matchAll(/([\w-]+)\s*:\s*([^;]+);/g)]
+    .map(match => [match[1], match[2].trim()]));
+  const tokens = declarations(rule(theme, 'html[data-theme="peach-cat"]'));
+  const resolve = value => value.startsWith('var(') ? resolve(tokens[value.slice(4, -1)]) : value;
+  const luminance = color => {
+    const rgb = color.slice(1).match(/../g).map(hex => parseInt(hex, 16) / 255)
+      .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return rgb.reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  };
+  const contrast = (a, b) => {
+    const values = [a, b].map(value => luminance(resolve(value))).sort((x, y) => y - x);
+    return (values[0] + 0.05) / (values[1] + 0.05);
+  };
+  const foregrounds = declarations(overrides);
+  for (const surface of ['--peach-surface', '--peach-mac-mint', '--peach-mac-lemon']) {
+    for (const ink of ['--change-ink', '--change-muted', '--change-link']) {
+      assert.ok(contrast(foregrounds[ink], tokens[surface]) >= 4.5, ink + ' on ' + surface);
+    }
+    assert.ok(contrast(foregrounds['--change-focus'], tokens[surface]) >= 3);
+  }
+  assert.ok(contrast(foregrounds['--change-explicit-ink'], foregrounds['--change-explicit-bg']) >= 4.5);
+  const neutral = 'html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral';
+  for (const css of [theme.slice(0, theme.indexOf('@media (prefers-color-scheme: dark)')), darkBody(theme)]) {
+    assert.deepEqual(declarations(rule(css, neutral)), {
+      background: 'var(--peach-surface)', 'border-color': 'var(--border-default)', color: 'var(--peach-ink-soft)',
+    });
+  }
+});
