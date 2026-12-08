@@ -740,7 +740,6 @@ function groupedListRows(shown,recentFinished){
     }
     head.append(count);
     head.addEventListener('click',()=>toggleProject(key,name));
-    const latest=items[0];
     const root=items.find(task=>task.project_root)?.project_root||items.find(task=>task.cwd)?.cwd||'';
     const add=document.createElement('button');
     add.type='button';
@@ -750,7 +749,7 @@ function groupedListRows(shown,recentFinished){
     add.setAttribute('aria-label',add.title);
     add.addEventListener('click',event=>{
       event.stopPropagation();
-      const preferredHost=['claude','antigravity'].includes(latest?.provider)?latest.provider:'codex';
+      const preferredHost='team';
       if(root)navigateToDraft({host:preferredHost,root,name});else openNewTask({host:preferredHost})
     });
     const archivable=items.filter(task=>!task.is_draft_creating);

@@ -201,6 +201,43 @@ for (const [method, path, payload, current] of [
   });
 }
 
+test('新建会话各入口默认选中多 Agent 协同模式，显式指定宿主仍生效', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'assets', 'dashboard.html'), 'utf8');
+  assert.match(html, /data-host="team"[^>]*aria-pressed="true"/);
+  assert.match(html, /data-host="codex"[^>]*aria-pressed="false"/);
+
+  const {ctx, get} = legacyFixture(['new-task-bindings.js', 'new-task.js', 'draft.js']);
+  ctx.document.body = element('body');
+  Object.assign(ctx, {
+    Event, Option: function Option(text, value) { Object.assign(this, {text, value}); },
+    newTaskWorktree: null, folderView: null,
+    disposeWorktreeChoice() {}, updateWorktreeChoice() {}, worktreeEpoch: () => ctx.epoch,
+    saveListScroll() {}, select() {}, showTask() {}, schedulePromptResize() {},
+    promptDrafts: {load: () => '', save() {}},
+    renderDraftIntro() {}, renderDraftComposer() {},
+    crypto: {randomUUID: () => '11111111-2222-4333-8444-555555555555'},
+  });
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'team');
+
+  // 即使之前改选了 codex，无参重新打开新建弹窗也会默认回到 team
+  vm.runInContext("newTaskHost = 'codex'", ctx);
+  ctx.openNewTask();
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'team');
+  assert.match(get('new-task-note').textContent, /多 Agent 跨宿主协同模式/);
+
+  // 显式指定 preset.host 时仍尊重指定宿主
+  ctx.openNewTask({host: 'claude'});
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'claude');
+
+  // startDraft 未指定 host 时默认 team；显式指定 codex 时保留 codex
+  ctx.startDraft({root: '/work/demo', name: 'Demo'});
+  assert.equal(vm.runInContext('draft.host', ctx), 'team');
+  ctx.startDraft({host: 'codex', root: '/work/demo', name: 'Demo'});
+  assert.equal(vm.runInContext('draft.host', ctx), 'codex');
+});
+
 test('新建弹窗冷启动可选纯聊天，换宿主取消旧 GET，重开即时复用项目', async () => {
   const {ctx, get, requests} = legacyFixture(['new-task.js']);
   Object.assign(ctx, {

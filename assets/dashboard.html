@@ -3237,7 +3237,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       <div class="compose-note" title="模型和思考深度默认沿用当前任务；点击左下角模型胶囊可调整本轮设置">Enter 发送 · Shift + Enter 换行</div>
     </div></div></section>
 </main>
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><div class="lightbox-visual" id="lightbox-visual" hidden></div><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><div class="lightbox-visual" id="lightbox-visual" hidden></div><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="false">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="true">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <div id="console-modal-root"></div>
 <dialog class="modal worktree-dialog" id="worktree-disk-confirm-modal" aria-labelledby="worktree-disk-title">
   <header class="worktree-dialog-head">
@@ -25026,7 +25026,6 @@ function groupedListRows(shown,recentFinished){
     }
     head.append(count);
     head.addEventListener('click',()=>toggleProject(key,name));
-    const latest=items[0];
     const root=items.find(task=>task.project_root)?.project_root||items.find(task=>task.cwd)?.cwd||'';
     const add=document.createElement('button');
     add.type='button';
@@ -25036,7 +25035,7 @@ function groupedListRows(shown,recentFinished){
     add.setAttribute('aria-label',add.title);
     add.addEventListener('click',event=>{
       event.stopPropagation();
-      const preferredHost=['claude','antigravity'].includes(latest?.provider)?latest.provider:'codex';
+      const preferredHost='team';
       if(root)navigateToDraft({host:preferredHost,root,name});else openNewTask({host:preferredHost})
     });
     const archivable=items.filter(task=>!task.is_draft_creating);
@@ -32868,7 +32867,7 @@ async function awaitNewSession(data,stillCurrent=()=>true,onProgress=()=>{}){
 function openNewTask(preset={}){
   disposeWorktreeChoice(newTaskWorktree);
   newTaskWorktree=null;
-  if(preset.host)newTaskHost=preset.host;
+  newTaskHost=preset.host||'team';
   newTaskRoot=preset.root||'';
   folderView=null;
   newTaskFolderRequest?.abort();
@@ -34435,7 +34434,7 @@ async function removeSessionWorktree(state){
 }
 // State and event wiring of the new task dialog and the brand icon.
 
-let newTaskHost='codex',newTaskRoot='',newTaskProjects=[];
+let newTaskHost='team',newTaskRoot='',newTaskProjects=[];
 
 for(const button of document.querySelectorAll('.host-choice button'))button.addEventListener('click',()=>{
   if(newTaskHost===button.dataset.host)return;
@@ -34563,7 +34562,7 @@ function startDraft(preset,pendingDraft=null){
   if(!pendingDraft||draft!==pendingDraft){
     saveListScroll();
     select(null);
-    draft=pendingDraft||{host:['claude','antigravity','team','trae'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
+    draft=pendingDraft||{host:['codex','claude','antigravity','team','trae'].includes(preset?.host)?preset.host:'team',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
     $('prompt').value=pendingDraft?'':promptDrafts.load('new:'+draft.root);
     if(!pendingDraft&&typeof switchPendingPhotos==='function')switchPendingPhotos(null,'new:'+(draft.root||''));
     if(!pendingDraft&&draft.host==='team'&&typeof loadTeamCatalog==='function'){ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
