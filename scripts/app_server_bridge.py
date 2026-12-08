@@ -109,6 +109,29 @@ def _ensure_aiden_gateway_running(base_url):
 
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
 AIDEN_NEON_MODEL = "gemini-4-neon"
+AIDEN_GW_PROVIDER = "aiden_gw"
+AIDEN_61_PRIMARY_MODEL = "aiden_gw/gpt-6.1-sol"
+AIDEN_61_FALLBACK_MODEL = "aiden_gw/team-gpt-6.1"
+AIDEN_61_MIN_QUOTA_PERCENT = 2.0
+AIDEN_61_COOLDOWN_SECS = 600.0
+_AIDEN_ROUTE_LOCK = threading.Lock()
+_AIDEN_RAW_IDS_CACHE = {"ts": 0.0, "ids": frozenset(), "ttl": 0.0}
+_AIDEN_QUOTA_PCT_CACHE = {}
+_AIDEN_MODEL_COOLDOWNS = {}
+_AIDEN_QUEUE_OR_QUOTA_ERROR_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"queu(?:e|ed|ing)|busy|overload(?:ed|ing)?"
+    r"|rate[\s_-]*limit(?:ed|ing|s)?|too\s+many\s+requests"
+    r"|429|502|503|504"
+    r"|quota|balance|credits?|insufficient|exhausted"
+    r"|timed?\s*out|timeout"
+    r"|connection[\s_-]*refused|econnrefused"
+    r"|bad[\s_-]*gateway|service[\s_-]*unavailable|gateway[\s_-]*timeout"
+    r"|aiden[\s_-]*(?:gateway|gw)[\s_-]*(?:unavailable|unconfigured|offline|down)"
+    r")(?![a-z0-9])"
+    r"|排队|拥堵|繁忙|过载|余额不足|额度不足|额度已用完|配额|限流|网关不可用|网关未配置",
+    re.IGNORECASE,
+)
 
 
 def _aiden_gateway_origin(base_url):
@@ -349,21 +372,249 @@ def aiden_gateway_models(existing_ids=()):
     return out
 
 
+def parse_model_spec(model_spec):
+    """Split optional `'aiden_gw/<wire_model>'` prefix into `(provider, wire_model)`."""
+    mid = (model_spec or "").strip() if isinstance(model_spec, str) else str(model_spec or "").strip()
+    if not mid:
+        return (None, "")
+    if mid.lower().startswith(f"{AIDEN_GW_PROVIDER}/"):
+        wire = mid.split("/", 1)[1].strip()
+        if wire:
+            return (AIDEN_GW_PROVIDER, wire)
+        return (None, "")
+    return (None, mid)
+
+
 def resolve_model_provider(model_id):
     """Return `'aiden_gw'` when `model_id` should route through the optional Aiden Gateway."""
-    mid = (model_id or "").strip()
-    if not mid:
+    explicit_provider, wire_model = parse_model_spec(model_id)
+    if not wire_model:
         return None
     if not _read_aiden_gw_config():
         return None
-    low = mid.lower()
+    if explicit_provider == AIDEN_GW_PROVIDER:
+        return AIDEN_GW_PROVIDER
+    low = wire_model.lower()
     if low.startswith(("gpt-", "o1", "o3", "o4", "codex-")):
         return None
     if low.startswith(("gemini-", "doubao-", "ark-", "dycoder", "aiu-", "team-gpt-")):
         return "aiden_gw"
-    if mid in _AIDEN_MODEL_CACHE["ids"]:
+    if wire_model in _AIDEN_MODEL_CACHE["ids"]:
         return "aiden_gw"
     return None
+
+
+def resolve_model_provider_and_wire_model(model_id):
+    """Return `(provider, wire_model)` for `model_id`."""
+    return (resolve_model_provider(model_id), parse_model_spec(model_id)[1])
+
+
+def aiden_gateway_raw_model_ids(force=False):
+    """Return raw model IDs advertised by `[model_providers.aiden_gw]` `/models` without filtering official IDs."""
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return frozenset()
+    now = time.time()
+    with _AIDEN_ROUTE_LOCK:
+        if (
+            not force
+            and _AIDEN_RAW_IDS_CACHE["ttl"] > 0.0
+            and (now - _AIDEN_RAW_IDS_CACHE["ts"]) < _AIDEN_RAW_IDS_CACHE["ttl"]
+        ):
+            return _AIDEN_RAW_IDS_CACHE["ids"]
+    if _is_loopback_base_url(base_url) and not _loopback_listening(base_url):
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_RAW_IDS_CACHE["ts"] = time.time()
+            _AIDEN_RAW_IDS_CACHE["ids"] = frozenset()
+            _AIDEN_RAW_IDS_CACHE["ttl"] = 15.0
+        return frozenset()
+    ids = frozenset()
+    try:
+        data = _fetch_aiden_json(f"{base_url}/models", timeout=1.5)
+        rows = data.get("data") if isinstance(data, dict) else None
+        if isinstance(rows, list):
+            ids = frozenset(
+                item["id"].strip()
+                for item in rows
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+            )
+    except Exception:
+        ids = frozenset()
+    ttl = 60.0 if ids else 15.0
+    with _AIDEN_ROUTE_LOCK:
+        _AIDEN_RAW_IDS_CACHE["ts"] = time.time()
+        _AIDEN_RAW_IDS_CACHE["ids"] = ids
+        _AIDEN_RAW_IDS_CACHE["ttl"] = ttl
+    return ids
+
+
+def _aiden_model_quota_available_percent(base_url, wire_model, *, force=False):
+    """Return available quota percent for `wire_model`, or `None` on fail-open / missing endpoint."""
+    wire = (wire_model or "").strip()
+    if not base_url or not wire:
+        return None
+    cache_key = (str(base_url).strip(), wire.lower())
+    now = time.time()
+    with _AIDEN_ROUTE_LOCK:
+        cached = _AIDEN_QUOTA_PCT_CACHE.get(cache_key)
+        if not force and cached is not None and (now - cached["ts"]) < 60.0:
+            return cached["pct"]
+
+    pct = None
+    try:
+        origin = _aiden_gateway_origin(base_url)
+        payload = _fetch_aiden_json(f"{origin}/v2/quota?model={quote(wire, safe='')}", timeout=1.5)
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(rows, dict):
+            rows = [rows]
+        elif rows is None and isinstance(payload, dict) and (payload.get("model") or payload.get("id")):
+            rows = [payload]
+        if isinstance(rows, list):
+            wire_lower = wire.lower()
+            match = None
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("model") or row.get("id") or "").strip().lower()
+                if name == wire_lower:
+                    match = row
+                    break
+            if match is not None:
+                for key in ("quota_available_percent", "remaining_percent", "available_percent"):
+                    num = _finite_number(match.get(key))
+                    if num is not None:
+                        pct = float(num)
+                        break
+                if pct is None:
+                    win = _extract_aiden_quota_window(match)
+                    if isinstance(win, dict):
+                        rem = _finite_number(win.get("remainingPercent"))
+                        if rem is not None:
+                            pct = float(rem)
+                        else:
+                            used = _finite_number(win.get("usedPercent"))
+                            if used is not None:
+                                pct = max(0.0, 100.0 - float(used))
+    except Exception:
+        pct = None
+
+    with _AIDEN_ROUTE_LOCK:
+        _AIDEN_QUOTA_PCT_CACHE[cache_key] = {"ts": time.time(), "pct": pct}
+    return pct
+
+
+def mark_aiden_model_cooldown(model_spec, *, reason="", ttl_secs=AIDEN_61_COOLDOWN_SECS):
+    """Put `model_spec` into temporary cooldown and return the expiry epoch timestamp."""
+    key = str(model_spec or "").strip().lower()
+    until = time.time() + max(1.0, float(ttl_secs))
+    if key:
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_MODEL_COOLDOWNS[key] = {"until": until, "reason": str(reason or "")}
+    return until
+
+
+def is_aiden_model_in_cooldown(model_spec):
+    """Return True if `model_spec` is currently in cooldown, pruning expired entries."""
+    key = str(model_spec or "").strip().lower()
+    if not key:
+        return False
+    now = time.time()
+    with _AIDEN_ROUTE_LOCK:
+        entry = _AIDEN_MODEL_COOLDOWNS.get(key)
+        if not entry:
+            return False
+        if entry["until"] > now:
+            return True
+        _AIDEN_MODEL_COOLDOWNS.pop(key, None)
+        return False
+
+
+def clear_aiden_model_cooldowns():
+    """Clear all Aiden model cooldowns and route discovery/quota caches."""
+    with _AIDEN_ROUTE_LOCK:
+        _AIDEN_MODEL_COOLDOWNS.clear()
+        _AIDEN_RAW_IDS_CACHE["ts"] = 0.0
+        _AIDEN_RAW_IDS_CACHE["ids"] = frozenset()
+        _AIDEN_RAW_IDS_CACHE["ttl"] = 0.0
+        _AIDEN_QUOTA_PCT_CACHE.clear()
+
+
+def is_aiden_queue_or_quota_error(error_text):
+    """Return True when `error_text` indicates gateway queue, rate-limit, quota, or availability failure."""
+    if not error_text:
+        return False
+    text = error_text if isinstance(error_text, str) else str(error_text)
+    if not text.strip():
+        return False
+    return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(text))
+
+
+def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
+    """Select the active route for Codex 6.1: Aiden primary -> Aiden fallback -> official."""
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return {
+            "model": official_model,
+            "wire_model": official_model,
+            "provider": None,
+            "tier": "official",
+            "fallback_from": None,
+            "reason": "no_aiden_gw",
+        }
+    available = aiden_gateway_raw_model_ids()
+    if not available:
+        return {
+            "model": official_model,
+            "wire_model": official_model,
+            "provider": None,
+            "tier": "official",
+            "fallback_from": None,
+            "reason": "aiden_gw_unavailable",
+        }
+    excluded = {str(m).strip().lower() for m in (exclude_models or ()) if str(m).strip()}
+
+    def _check_candidate(spec, wire):
+        if wire not in available:
+            return (False, "model_missing")
+        if spec.lower() in excluded or wire.lower() in excluded:
+            return (False, "excluded")
+        if is_aiden_model_in_cooldown(spec) or is_aiden_model_in_cooldown(wire):
+            return (False, "cooldown")
+        pct = _aiden_model_quota_available_percent(base_url, wire)
+        if pct is not None and pct < AIDEN_61_MIN_QUOTA_PERCENT:
+            return (False, "low_quota")
+        return (True, "available")
+
+    primary_ok, primary_reason = _check_candidate(AIDEN_61_PRIMARY_MODEL, "gpt-6.1-sol")
+    if primary_ok:
+        return {
+            "model": AIDEN_61_PRIMARY_MODEL,
+            "wire_model": "gpt-6.1-sol",
+            "provider": AIDEN_GW_PROVIDER,
+            "tier": "aiden_primary",
+            "fallback_from": None,
+            "reason": "aiden_primary_available",
+        }
+
+    fallback_ok, fallback_reason = _check_candidate(AIDEN_61_FALLBACK_MODEL, "team-gpt-6.1")
+    if fallback_ok:
+        return {
+            "model": AIDEN_61_FALLBACK_MODEL,
+            "wire_model": "team-gpt-6.1",
+            "provider": AIDEN_GW_PROVIDER,
+            "tier": "aiden_fallback",
+            "fallback_from": AIDEN_61_PRIMARY_MODEL,
+            "reason": f"primary_{primary_reason}",
+        }
+
+    return {
+        "model": official_model,
+        "wire_model": official_model,
+        "provider": None,
+        "tier": "official",
+        "fallback_from": AIDEN_61_FALLBACK_MODEL if "team-gpt-6.1" in available else AIDEN_61_PRIMARY_MODEL,
+        "reason": f"aiden_all_unavailable:{primary_reason},{fallback_reason}",
+    }
 
 
 def resolve_codex_cli():
@@ -1310,8 +1561,9 @@ class AppServerBridge:
             }
             if self.cwd:
                 fork_params["cwd"] = self.cwd
-            if self.model:
-                fork_params["model"] = self.model
+            _, fork_wire_model = parse_model_spec(self.model)
+            if fork_wire_model:
+                fork_params["model"] = fork_wire_model
             return fork_params
 
         forked = self._request_with_policy_fallback("thread/fork", _build_fork).get("thread") or {}
@@ -1331,12 +1583,15 @@ class AppServerBridge:
             env["SESSION_BOARD_CLI_RUNNER"] = "1"
             if self.board_session_id:
                 env["SESSION_BOARD_ROOT_SESSION"] = str(self.board_session_id)
-            model_provider = resolve_model_provider(self.model)
+            model_provider, wire_model = resolve_model_provider_and_wire_model(self.model)
+            explicit_provider, _ = parse_model_spec(self.model)
+            if explicit_provider == AIDEN_GW_PROVIDER and model_provider != AIDEN_GW_PROVIDER:
+                raise BridgeError("Aiden 网关未配置或不可用")
             cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
             if model_provider == "aiden_gw":
                 gw_url = _read_aiden_gw_config()
-                if gw_url:
-                    _ensure_aiden_gateway_running(gw_url)
+                if not gw_url or not _ensure_aiden_gateway_running(gw_url):
+                    raise BridgeError("Aiden 网关不可用")
                 cmd.extend(["-c", 'model_provider="aiden_gw"'])
             cmd.extend(["app-server", "--listen", "stdio://"])
             with self.log_path.open("ab") as errors:
@@ -1358,8 +1613,13 @@ class AppServerBridge:
                             "sandbox": self._sandbox_mode,
                             **self.start_params,
                         }
-                        if self.model:
-                            start_req.setdefault("model", self.model)
+                        if wire_model:
+                            start_req["model"] = wire_model
+                        elif (
+                            isinstance(start_req.get("model"), str)
+                            and parse_model_spec(start_req["model"])[0] == AIDEN_GW_PROVIDER
+                        ):
+                            start_req["model"] = parse_model_spec(start_req["model"])[1]
                         return start_req
 
                     thread = self._request_with_policy_fallback("thread/start", _build_start).get("thread") or {}
@@ -1381,8 +1641,8 @@ class AppServerBridge:
                         }
                         if self.cwd:
                             resume_req["cwd"] = self.cwd
-                        if self.model:
-                            resume_req["model"] = self.model
+                        if wire_model:
+                            resume_req["model"] = wire_model
                         return resume_req
 
                     try:
@@ -1401,8 +1661,8 @@ class AppServerBridge:
                     }
                     if self.cwd:
                         params["cwd"] = self.cwd
-                    if self.model:
-                        params["model"] = self.model
+                    if wire_model:
+                        params["model"] = wire_model
                     if self.effort:
                         params["effort"] = self.effort
                     return params
