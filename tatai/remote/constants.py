@@ -4,7 +4,7 @@ web/src/relay/constants.js mirrors every value here; keep the two in sync.
 """
 
 PROTOCOL_VERSION = 1
-SUPPORTED_VERSIONS = (1,)
+SUPPORTED_VERSIONS = (2, 1)
 ENVELOPE_VERSION = 1
 
 # Domain separation. Every label below is ASCII and is never reused across purposes.
@@ -80,9 +80,21 @@ MAX_PATH_BYTES = 2048
 MAX_HEADERS = 8
 MAX_HEADER_NAME = 32
 MAX_HEADER_VALUE = 512
-REQUEST_HEADERS = ('accept', 'content-type', 'last-event-id')
-RESPONSE_HEADERS = ('cache-control', 'content-length', 'content-type', 'retry-after')
+REQUEST_HEADERS_V1 = ('accept', 'content-type', 'last-event-id')
+RESPONSE_HEADERS_V1 = ('cache-control', 'content-length', 'content-type', 'retry-after')
+REQUEST_HEADERS_V2 = REQUEST_HEADERS_V1 + ('accept-encoding', 'if-none-match')
+RESPONSE_HEADERS_V2 = RESPONSE_HEADERS_V1 + ('content-encoding', 'etag')
+REQUEST_HEADERS = REQUEST_HEADERS_V1
+RESPONSE_HEADERS = RESPONSE_HEADERS_V1
 EVENT_STREAM_TYPE = 'text/event-stream'
+
+
+def request_headers_for(version):
+    return REQUEST_HEADERS_V2 if version >= 2 else REQUEST_HEADERS_V1
+
+
+def response_headers_for(version):
+    return RESPONSE_HEADERS_V2 if version >= 2 else RESPONSE_HEADERS_V1
 
 # Relay-provided defaults (the relay may announce tighter values in AGENT_READY).
 DEFAULT_MAX_DEVICES = 5

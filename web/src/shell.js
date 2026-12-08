@@ -26,6 +26,7 @@ import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
 import { parseShareLink } from './relay/share_auth.js';
 import { createComputerPool } from './remote/computer-pool.js';
+import { createTabRelay } from './remote/tab-relay.js';
 import { COPY } from './remote/copy.js';
 import { RelayConnection } from './remote/connection.js';
 import { h, overlay } from './remote/dom.js';
@@ -88,15 +89,17 @@ function saveShareNickname(name) {
   return cleaned;
 }
 
-const primaryConnection = isShareRoute
+const tabRelay = !isShareRoute ? createTabRelay({endpoint, keys, doc, win}) : null;
+const managedPrimary = tabRelay?.createManagedRelay();
+const primaryConnection = managedPrimary?.connection ?? (isShareRoute
   ? new ShareRelayConnection({
       url: endpoint,
       link: parsedShareLink,
       nickname: readSavedShareNickname(),
     })
-  : new RelayConnection({url: endpoint, store: keys});
+  : new RelayConnection({url: endpoint, store: keys}));
 let activeConnection = primaryConnection;
-const primaryTransport = createRelayTransport({connection: primaryConnection, document: doc});
+const primaryTransport = managedPrimary?.transport ?? createRelayTransport({connection: primaryConnection, document: doc});
 
 const capabilities = createCapabilities({isRelay: true});
 const net = createNet(primaryTransport);
@@ -120,6 +123,7 @@ if (!isShareRoute) {
     initialScopeId,
     primaryConnection,
     primaryTransport,
+    tabRelay,
     net,
     onActiveConnectionChange(conn, rec) {
       activeConnection = conn;
@@ -209,8 +213,12 @@ function resumeRelay(options) {
 }
 
 listenForWake(doc, win, (options) => {
+  pool?.resumeBackgroundProbes();
   if (typeof win.resume === 'function') win.resume(options);
   else resumeRelay(options);
+}, () => {
+  win.pauseLiveUpdates?.();
+  pool?.pauseBackgroundProbes();
 });
 win.addEventListener('pagehide', (event) => {
   if (!event.persisted) {
@@ -226,6 +234,7 @@ win.addEventListener('pagehide', (event) => {
     toast.dispose();
     if (pool) pool.dispose();
     else primaryTransport.dispose();
+    tabRelay?.dispose();
   }
 });
 

@@ -220,6 +220,23 @@ class TeamHandlers:
         }
         respond(201, body if launch else _with_session_summary(self, body))
 
+    def handle_get_session_team(self, session_id):
+        with self.server.lock:
+            exists = session_id in self.server.sessions
+        info = teams.get_team_session(session_id)
+        if not exists and info is None and not teams.has_team_history(session_id):
+            self.send_json(404, {'error': '会话不存在'})
+            return
+        full_team = teams.serialize_team_session(info)
+        resume_cfg = info['config'] if info and full_team is None else None
+        self.send_json(200, {
+            'ok': True,
+            'session_id': session_id,
+            'team': full_team,
+            'team_resume_config': resume_cfg,
+            'has_team_resume_config': bool(resume_cfg),
+        })
+
     def handle_session_team_action(self, session_id):
         try:
             payload = self.read_browser_json(MAX_PROMPT_BODY)
@@ -252,7 +269,7 @@ class TeamHandlers:
                         return
                 already_team = teams.is_team_session(session_id)
                 if already_team:
-                    info = teams.update_team_session_config(session_id, team_cfg)
+                    info = teams.update_team_session_config(session_id, raw_team)
                 else:
                     previous = teams.get_team_session(session_id)
                     target_sid = teams.resolve_single_model_target(session_id) or session_id

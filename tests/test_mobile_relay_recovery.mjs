@@ -210,6 +210,21 @@ test('pagehide and hidden changes share a clock and four wake events coalesce', 
   assert.deepEqual(wakes.at(-1), {hiddenMs: 0, forceProbe: true});
 });
 
+test('the optional hide callback fires once per hidden cycle, including pagehide', () => {
+  const doc = Object.assign(new EventTarget(), {visibilityState: 'visible'});
+  const win = new EventTarget();
+  const calls = [];
+  listenForWake(doc, win, () => calls.push('wake'), () => calls.push('hide'));
+  doc.visibilityState = 'hidden';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  win.dispatchEvent(new Event('pagehide'));
+  doc.visibilityState = 'visible';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  win.dispatchEvent(new Event('pagehide'));
+  win.dispatchEvent(new Event('pageshow'));
+  assert.deepEqual(calls, ['hide', 'wake', 'hide', 'wake']);
+});
+
 function legacyFixture(relay) {
   const timers = fakeTimers();
   const calls = [];

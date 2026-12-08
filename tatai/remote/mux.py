@@ -4,7 +4,7 @@ import re
 
 from .constants import (ErrorCode, FLAG_END_STREAM, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATH_BYTES,
                         MAX_RECORD_PLAINTEXT, MAX_STREAM_ID, MAX_WINDOW, METHOD_NAMES, METHODS, MuxType, PING_SIZE,
-                        REQUEST_HEADERS, RESPONSE_HEADERS)
+                        request_headers_for, response_headers_for)
 from .errors import RelayProtocolError
 from .wire import Reader, name_field, read_name, u8, u16, u32, u64
 
@@ -100,19 +100,19 @@ def encode_window(stream_id, increment):
     return _head(MuxType.WINDOW, stream_id) + u32(increment)
 
 
-def encode_request(stream_id, method, path, headers, body_length):
+def encode_request(stream_id, method, path, headers, body_length, version=1):
     path_bytes = path.encode('ascii')
     if method not in METHODS or not _check_path(path_bytes) or not 1 <= stream_id <= MAX_STREAM_ID:
         raise ValueError('invalid request')
     return (_head(MuxType.REQUEST, stream_id) + u8(METHODS[method]) + u32(body_length) + u16(len(path_bytes))
-            + path_bytes + _encode_headers(headers, REQUEST_HEADERS))
+            + path_bytes + _encode_headers(headers, request_headers_for(version)))
 
 
-def encode_response(stream_id, status, headers, end_stream):
+def encode_response(stream_id, status, headers, end_stream, version=1):
     if not 100 <= status <= 599:
         raise ValueError('invalid status')
     return (_head(MuxType.RESPONSE, stream_id) + u16(status) + u8(FLAG_END_STREAM if end_stream else 0)
-            + _encode_headers(headers, RESPONSE_HEADERS))
+            + _encode_headers(headers, response_headers_for(version)))
 
 
 def encode_data(stream_id, data, end_stream):
@@ -130,7 +130,7 @@ def _flags(reader):
     return bool(flags & FLAG_END_STREAM)
 
 
-def parse_frame(data):
+def parse_frame(data, version=1):
     if len(data) > MAX_RECORD_PLAINTEXT:
         raise RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'record plaintext too large')
     reader = Reader(data)
@@ -164,14 +164,14 @@ def parse_frame(data):
         if method is None or not _check_path(path_bytes):
             raise _protocol_error('invalid request line')
         frame = Frame(type_, stream_id, method=method, body_length=body_length, path=path_bytes.decode('ascii'),
-                      headers=_read_headers(reader, REQUEST_HEADERS))
+                      headers=_read_headers(reader, request_headers_for(version)))
     elif type_ == MuxType.RESPONSE:
         status = reader.u16()
         if not 100 <= status <= 599:
             raise _protocol_error('invalid status')
         end_stream = _flags(reader)
         frame = Frame(type_, stream_id, status=status, end_stream=end_stream,
-                      headers=_read_headers(reader, RESPONSE_HEADERS))
+                      headers=_read_headers(reader, response_headers_for(version)))
     elif type_ == MuxType.DATA:
         end_stream = _flags(reader)
         return Frame(type_, stream_id, end_stream=end_stream, data=reader.rest())

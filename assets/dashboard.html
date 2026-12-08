@@ -18235,10 +18235,13 @@ function slimTaskForCache(t){
   if(t.origin)out.origin=t.origin;
   if(t.endpoint)out.endpoint=t.endpoint;
   if(t.permission_tier)out.permission_tier=t.permission_tier;
+  if(t.has_team_resume_config||t.team_resume_config)out.has_team_resume_config=true;
   if(t.team?.enabled){
     const team=t.team;
     out.team={
       enabled:true,
+      slim:true,
+      role_count:team.roles?.length||team.role_count||0,
       name:team.name||'',
       mode:team.mode||'',
       status:team.status||'',
@@ -18339,6 +18342,8 @@ function createBoardSnapshotCache(storage){
       for(const task of tasks){
         delete task.pending_questions;
         delete task.questions_connected
+        // Snapshots saved before the slim marker also omitted role prompts.
+        if(task.team?.enabled)task.team.slim=true;
       }
       return {
         tasks,
@@ -19383,6 +19388,234 @@ function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
 
+const sessionTeamDetailCache = new Map();
+const SESSION_TEAM_DETAIL_LIMIT = 32;
+const SESSION_TEAM_DETAIL_FIELDS = [
+  'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
+  'max_role_cycles', 'auto_resume_on_restart',
+];
+const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
+const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
+let sessionTeamDetailRequest = null;
+let pendingSessionTeamModal = null;
+
+function sessionTeamDetailKey(sid) {
+  return JSON.stringify([activeTeamCatalogComputerId(), sid]);
+}
+
+function teamDetailViewIsCurrent(view) {
+  return view.computer === activeTeamCatalogComputerId() && view.selected === selected &&
+    (typeof selectionGeneration === 'undefined' || selectionGeneration === view.selectionGeneration) &&
+    (typeof draft === 'undefined' || !draft) &&
+    (typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(view.epoch));
+}
+
+function sessionTeamDetailView() {
+  return {
+    computer: activeTeamCatalogComputerId(), selected,
+    selectionGeneration: typeof selectionGeneration === 'undefined' ? null : selectionGeneration,
+    epoch: typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '',
+  };
+}
+
+function abortSessionTeamDetailFetch() {
+  const request = sessionTeamDetailRequest;
+  sessionTeamDetailRequest = null;
+  request?.controller?.abort();
+}
+
+function touchSessionTeamDetail(key, detail) {
+  sessionTeamDetailCache.delete(key);
+  sessionTeamDetailCache.set(key, detail);
+  if (sessionTeamDetailCache.size > SESSION_TEAM_DETAIL_LIMIT) {
+    sessionTeamDetailCache.delete(sessionTeamDetailCache.keys().next().value);
+  }
+}
+
+function sessionTeamStateSignature(team) {
+  if (!team?.enabled) return '';
+  return JSON.stringify([
+    team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
+    team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
+    team.stage_index, team.total_stages, team.checkpoint, team.last_error, team.revision_count,
+    team.hop_count, team.budget_hop_count, team.final_gate_state?.status, team.final_gate_state?.round,
+    (team.roles || []).map(role => SESSION_TEAM_ROLE_FIELDS.map(field => role[field])),
+  ]);
+}
+
+function teamDetailListFields(value, fields) {
+  return Object.fromEntries(fields.filter(field => Object.hasOwn(value, field)).map(field => [field, value[field]]));
+}
+
+function mergeSessionTeamDetail(task, detail) {
+  const team = task.team;
+  const full = detail.team;
+  if (team?.enabled && team.slim !== undefined && full?.enabled && !full.slim) {
+    const roles = Array.isArray(team.roles) ? team.roles : [];
+    const fullRoles = new Map((full.roles || []).map(role => [role.id, role]));
+    const rosterMatches = roles.length === (team.role_count ?? roles.length) &&
+      roles.length === fullRoles.size &&
+      roles.every(role => typeof fullRoles.get(role.id)?.prompt === 'string');
+    const merged = {...team};
+    for (const field of SESSION_TEAM_DETAIL_FIELDS) {
+      if (Object.hasOwn(full, field)) merged[field] = full[field];
+    }
+    merged.roles = roles.map(role => {
+      const saved = fullRoles.get(role.id);
+      return saved ? {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)} : role;
+    });
+    const gate = team.final_gate_state;
+    const fullGate = full.final_gate_state;
+    if (gate && fullGate && gate.status === fullGate.status && gate.round === fullGate.round) {
+      merged.final_gate_state = {...fullGate, ...teamDetailListFields(gate, SESSION_TEAM_GATE_FIELDS)};
+    }
+    merged.slim = !rosterMatches || detail.stamp.content !== (task.content_stamp ?? null) ||
+      sessionTeamStateSignature(team) !== sessionTeamStateSignature(full);
+    task.team = merged;
+  } else if (!team?.enabled && task.has_team_resume_config && detail.team_resume_config && !task.team_resume_config) {
+    task.team_resume_config = detail.team_resume_config;
+  }
+}
+
+function hydrateTasksWithTeamDetails(taskList) {
+  for (const task of taskList) {
+    if (!task?.team?.slim && !(task?.has_team_resume_config && !task.team_resume_config)) continue;
+    const key = sessionTeamDetailKey(task.session_id);
+    const detail = sessionTeamDetailCache.get(key);
+    if (!detail) continue;
+    touchSessionTeamDetail(key, detail);
+    mergeSessionTeamDetail(task, detail);
+  }
+}
+
+function refreshSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || (typeof isShareGuest === 'function' && isShareGuest())) return Promise.resolve(null);
+  const key = sessionTeamDetailKey(sid);
+  const view = sessionTeamDetailView();
+  if (!teamDetailViewIsCurrent(view)) return Promise.resolve(null);
+  const pending = sessionTeamDetailRequest;
+  if (pending?.key === key && teamDetailViewIsCurrent(pending.view)) {
+    if (!force || pending.force) return pending.promise;
+    // A modal may need a request started after the list read that triggered background hydration.
+  }
+  abortSessionTeamDetailFetch();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const request = {key, view, force, controller};
+  sessionTeamDetailRequest = request;
+  const stale = () => sessionTeamDetailRequest !== request || controller?.signal.aborted ||
+    !teamDetailViewIsCurrent(view);
+
+  const load = async () => {
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+    try {
+      let baseline = task;
+      for (let attempt = 0; !stale(); attempt++) {
+        const requestedTeam = baseline.team;
+        const stamp = {content: baseline.content_stamp ?? null};
+        const cached = sessionTeamDetailCache.get(key);
+        const etag = cached?.stamp.etag;
+        const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/team', {
+          cache: 'no-store', signal: controller?.signal,
+          ...(etag && {headers: {'If-None-Match': etag}}),
+        });
+        if (stale()) return null;
+        let detail;
+        if (response.status === 304 && cached && etag) {
+          detail = {...cached, stamp: {...stamp, etag}, fetchedAt: Date.now()};
+        } else {
+          // Older boards and gateways may not expose the endpoint.
+          if (!response.ok) return null;
+          const data = await readJson(response);
+          if (stale() || !data?.ok || data.session_id !== sid) return null;
+          detail = {
+            team: data.team ?? null,
+            team_resume_config: data.team_resume_config ?? null,
+            has_team_resume_config: !!data.has_team_resume_config,
+            stamp: {...stamp, etag: response.headers?.get('etag') || null},
+            fetchedAt: Date.now(),
+          };
+        }
+        const index = tasks.findIndex(item => item.session_id === sid);
+        if (index < 0) return null;
+        const latest = tasks[index];
+        const listChangedInFlight = latest.team !== requestedTeam || (latest.content_stamp ?? null) !== stamp.content;
+        touchSessionTeamDetail(key, detail);
+        if (listChangedInFlight) {
+          mergeSessionTeamDetail(latest, detail);
+        } else if (detail.team?.enabled && !detail.team.slim) {
+          const team = {...detail.team, slim: false};
+          if (pendingTeamGateRulings.has(teamGateRulingKey(sid, view.epoch))) {
+            const [confirmed] = teamGateSnapshotTasks([latest]);
+            [tasks[index]] = applyPendingTeamGateRulings([{...confirmed, team}], view.epoch);
+          } else {
+            latest.team = team;
+          }
+        } else if (!detail.team?.enabled && detail.team_resume_config) {
+          latest.team_resume_config = detail.team_resume_config;
+          latest.has_team_resume_config = true;
+        } else {
+          mergeSessionTeamDetail(latest, detail);
+        }
+        // A forced read for the editor can retry once if a newer list arrived in flight.
+        const retry = force && attempt === 0 && listChangedInFlight && needsSessionTeamDetail(latest);
+        if (selected === sid && typeof showTask === 'function') showTask();
+        if (!retry) return detail;
+        baseline = latest;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (sessionTeamDetailRequest === request) sessionTeamDetailRequest = null;
+    }
+  };
+  request.promise = load();
+  return request.promise;
+}
+
+function needsSessionTeamDetail(task) {
+  return task?.team?.enabled ? !!task.team.slim : !!(task?.has_team_resume_config && !task.team_resume_config);
+}
+
+function ensureSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (task && !force) {
+    hydrateTasksWithTeamDetails([task]);
+    if (!needsSessionTeamDetail(task)) return Promise.resolve(sessionTeamDetailCache.get(sessionTeamDetailKey(sid)) || null);
+  }
+  return refreshSessionTeamDetail(sid, {force});
+}
+
+function cacheSessionTeamMutation(sid, data) {
+  if (!data || !Object.hasOwn(data, 'team')) return;
+  const key = sessionTeamDetailKey(sid);
+  if (sessionTeamDetailRequest?.key === key) abortSessionTeamDetailFetch();
+  const task = tasks.find(item => item.session_id === sid);
+  const detail = {
+    team: data.team,
+    team_resume_config: data.team_resume_config ?? null,
+    has_team_resume_config: data.has_team_resume_config ?? !data.team,
+    stamp: {content: task?.content_stamp ?? null, etag: null},
+    fetchedAt: Date.now(),
+  };
+  touchSessionTeamDetail(key, detail);
+  return detail;
+}
+
+function applySessionTeamConfigMutation(sid, data) {
+  const detail = cacheSessionTeamMutation(sid, data);
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || !detail) return;
+  task.team = detail.team;
+  task.has_team_resume_config = detail.has_team_resume_config;
+  if (detail.team_resume_config) task.team_resume_config = detail.team_resume_config;
+  else delete task.team_resume_config;
+  if (selected === sid && typeof showTask === 'function') showTask();
+}
+
 function resetTeamCatalogForActiveComputer() {
   const compId = activeTeamCatalogComputerId();
   if (activeTeamModal && typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(activeTeamModal.epoch)) {
@@ -19956,6 +20189,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
 let activeTeamModal = null;
 
 function closeSessionTeamModal() {
+  pendingSessionTeamModal = null;
   if (activeTeamModal) {
     activeTeamModal.remove();
     activeTeamModal = null;
@@ -19973,10 +20207,32 @@ async function openSessionTeamModal(sessionId) {
     }
     return activeTeamModal.catalogRefresh;
   }
-  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  let task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
   if (!task) return;
+  if (pendingSessionTeamModal?.sid === sessionId && teamDetailViewIsCurrent(pendingSessionTeamModal.view)) return;
   closeSessionTeamModal();
   if (teamCatalogComputerId !== activeTeamCatalogComputerId()) resetTeamCatalogForActiveComputer();
+  if (needsSessionTeamDetail(task)) {
+    const pending = {sid: sessionId, view: sessionTeamDetailView()};
+    pendingSessionTeamModal = pending;
+    try {
+      await ensureSessionTeamDetail(sessionId, {force: true});
+      if (pendingSessionTeamModal !== pending || !teamDetailViewIsCurrent(pending.view)) return;
+      task = tasks.find(item => item.session_id === sessionId);
+      if (!task) return;
+      if (needsSessionTeamDetail(task)) {
+        const message = task.team?.enabled
+          ? '无法加载完整的编队配置，请刷新会话后重试。'
+          : '无法加载上次的编队配置，请刷新会话后重试。';
+        const toast = globalThis.Tatai?.toast;
+        if (toast?.show) toast.show(message, 'error');
+        else if (typeof showListNotice === 'function') showListNotice(message);
+        return;
+      }
+    } finally {
+      if (pendingSessionTeamModal === pending) pendingSessionTeamModal = null;
+    }
+  }
 
   const isAlreadyTeam = !!task.team?.enabled;
   let workingCfg = isAlreadyTeam
@@ -20118,6 +20374,7 @@ async function openSessionTeamModal(sessionId) {
           const data = await readJson(res);
           if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
           if (!sameComputer()) return;
+          applySessionTeamConfigMutation(sessionId, data);
           if (current()) closeSessionTeamModal();
           if (selected === sessionId) fullReload = true;
           if (typeof refresh === 'function') void refresh({silent: true});
@@ -20160,6 +20417,7 @@ async function openSessionTeamModal(sessionId) {
         const data = await readJson(res);
         if (!res.ok) throw Error(data.error || '操作失败');
         if (!sameComputer()) return;
+        applySessionTeamConfigMutation(sessionId, data);
         if (current()) closeSessionTeamModal();
         if (selected === sessionId) {
           shownRevision = -1;
@@ -20311,6 +20569,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
       pendingTeamActions.delete(key);
       return;
     }
+    cacheSessionTeamMutation(sessionId, data);
     attempt.until = Date.now() + TEAM_ACTION_SETTLE_MS;
     const at = findIndex();
     if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
@@ -21742,6 +22001,14 @@ function applyTeamGateRuling(task, ruling) {
   if (ruling.team.status === 'running') task.status = 'running';
 }
 
+function optimisticTeamGateRuling(team, action) {
+  const optimistic = {...team, final_gate_state: action === 'accept'
+    ? {...team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+  if (String(optimistic.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimistic.last_error;
+  if (action === 'rework') optimistic.status = 'running';
+  return optimistic;
+}
+
 function applyPendingTeamGateRulings(list, epoch) {
   if (pendingTeamActions.size) list = applyPendingTeamActions(list, epoch);
   if (!pendingTeamGateRulings.size) return list;
@@ -21763,7 +22030,8 @@ function applyPendingTeamGateRulings(list, epoch) {
     // Keep the latest server fields for rollback and cache writes while the POST is pending.
     if (!ruling.settled) ruling.previous = task;
     const effective = {...task};
-    applyTeamGateRuling(effective, ruling);
+    applyTeamGateRuling(effective, ruling.settled
+      ? ruling : {...ruling, team: optimisticTeamGateRuling(task.team, ruling.action)});
     return effective;
   });
 }
@@ -21928,10 +22196,7 @@ function renderTeamGateRulingBar(task) {
     const current = findTask();
     if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
         pendingTeamGateRulings.has(requestKey) || !current) return;
-    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
-      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
-    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
-    if (action === 'rework') optimisticTeam.status = 'running';
+    const optimisticTeam = optimisticTeamGateRuling(current.team, action);
     const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
       at: Date.now(), settled: false, previous: {...current}};
     pendingTeamGateRulings.set(requestKey, ruling);
@@ -21970,6 +22235,7 @@ function renderTeamGateRulingBar(task) {
       if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
       return;
     }
+    cacheSessionTeamMutation(sid, data);
     if (pendingTeamGateRulings.get(requestKey) === ruling) {
       Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
       delete ruling.previous;
@@ -22804,6 +23070,7 @@ async function submitTeamAcceptance(task, state, payload) {
     });
     const data = await readJson(response);
     if (!response.ok || !data?.ok || !data.team) throw new Error(data?.error || '更新验收清单失败');
+    if (sameComputer()) cacheSessionTeamMutation(sid, data);
     const current = currentTask();
     if (current) {
       current.team = data.team;
@@ -22845,7 +23112,7 @@ function renderTeamAcceptanceBar(task) {
   const cached = teamAcceptanceBySession.get(key);
   const source = task?.team?.acceptance_items || task?.acceptance_items;
   const syncing = source === undefined && !cached?.acknowledgedItems
-    && typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache;
+    && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
   if (!sid || (!task?.team?.enabled && !items.length)) {
@@ -26101,8 +26368,8 @@ function showTask(){
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    const roleCount=task?.team?.roles?.length||0;
-    const reopen=!!task?.team_resume_config;
+    const roleCount=task?.team?.roles?.length||task?.team?.role_count||0;
+    const reopen=!!(task?.team_resume_config||task?.has_team_resume_config);
     const teamLabel=isTeam?('协同编队 ('+roleCount+')'):reopen?'重新开启多 Agent':'开启多 Agent';
     const teamTip=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':teamLabel;
     teamBtn.hidden=guest||!task||(task.provider==='trae'&&!isTeam&&!reopen);
@@ -30571,7 +30838,14 @@ function refreshQuestions(opts={}){
 }
 // Pushed change events and the fallback poll.
 
-let lastHiddenKickAt=0,readSyncChannel=null;
+let readSyncChannel=null;
+let streamErrorTimer=null;
+let hiddenSummaryTimer=null,hiddenSummaryAbort=null,lastHiddenSummaryAt=-Infinity,hiddenSummaryDirty=false;
+const LIVE_POLL_MS=60000,FALLBACK_POLL_MS=3000,STREAM_ERROR_GRACE_MS=5000,HIDDEN_SUMMARY_INTERVAL_MS=5000;
+
+function boardUpdatesHidden(){
+  return globalThis.document?.visibilityState==='hidden'
+}
 
 function ensureReadSyncChannel(){
   if(readSyncChannel||typeof BroadcastChannel!=='function')return readSyncChannel;
@@ -30603,29 +30877,73 @@ function broadcastSessionRead(sessionId,stamp){
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
+  pollTimer=null;
+  if(boardUpdatesHidden())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  pollTimer=setTimeout(async()=>{
+  const timer=pollTimer=setTimeout(async()=>{
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    if(!resumeQueued)await refresh();
-    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    schedulePoll()
-  },liveEvents?10000:2000)
+    if(!boardUpdatesHidden()&&!resumeQueued)await refresh();
+    if(pollTimer===timer)schedulePoll()
+  },liveEvents?LIVE_POLL_MS:FALLBACK_POLL_MS)
+}
+
+function pauseLiveUpdates(){
+  clearTimeout(pollTimer);
+  clearTimeout(kickTimer);
+  pollTimer=kickTimer=null
+}
+
+function cancelHiddenSummary(){
+  clearTimeout(hiddenSummaryTimer);
+  hiddenSummaryTimer=null;
+  hiddenSummaryDirty=false;
+  hiddenSummaryAbort?.abort();
+  hiddenSummaryAbort=null
+}
+
+function queueHiddenSummary(){
+  hiddenSummaryDirty=true;
+  if(Tatai.shareGuest?.active||(typeof isShareGuest==='function'&&isShareGuest()))return;
+  if(hiddenSummaryTimer!==null||hiddenSummaryAbort)return;
+  const delay=HIDDEN_SUMMARY_INTERVAL_MS-(Date.now()-lastHiddenSummaryAt);
+  if(delay<=0)void syncHiddenSummary();
+  else hiddenSummaryTimer=setTimeout(()=>{
+    hiddenSummaryTimer=null;
+    void syncHiddenSummary()
+  },delay)
+}
+
+async function syncHiddenSummary(){
+  if(!boardUpdatesHidden()||!hiddenSummaryDirty)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=hiddenSummaryAbort=new AbortController();
+  lastHiddenSummaryAt=Date.now();
+  hiddenSummaryDirty=false;
+  try{
+    const data=await fetchBoardJson('/api/summary',{signal:controller.signal});
+    if(controller.signal.aborted||!boardUpdatesHidden()||
+      (typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    const metrics=summarizeComputerCounts(data);
+    Tatai.computers?.reportActiveMetrics?.(metrics);
+    const peers=Tatai.computers?.list?.();
+    if(peers?.length)Tatai.tabBadge?.syncFromComputers?.(peers,Tatai.computers.activeId?.());
+    else Tatai.tabBadge?.setCount?.(metrics.attention)
+  }catch(e){
+    // The next change or foreground refresh will retry.
+  }finally{
+    if(hiddenSummaryAbort===controller){
+      hiddenSummaryAbort=null;
+      if(hiddenSummaryDirty&&boardUpdatesHidden())queueHiddenSummary()
+    }
+  }
 }
 
 function kick(){
-  if(resumeQueued)return;
+  if(resumeQueued||boardUpdatesHidden())return;
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden'){
-    const now=Date.now();
-    if(now-lastHiddenKickAt>=250){
-      lastHiddenKickAt=now;
-      refresh();
-      return
-    }
-  }
-  kickTimer=setTimeout(()=>{refresh()},120)
+  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},120)
 }
 
 let lastEventAt=0,resumeQueued=null;
@@ -30633,31 +30951,59 @@ const RELAY_RESUME_LIMIT_MS=3500;
 
 function connectEvents(){
   ensureReadSyncChannel();
+  clearTimeout(streamErrorTimer);
+  streamErrorTimer=null;
+  cancelHiddenSummary();
   if(!Tatai.net.canStream())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
-    let last=null,missed=false;
+    let last=null;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
-    source.onopen=()=>{if(stale(source))return;lastEventAt=Date.now()};
-    source.addEventListener?.('ping',()=>{if(stale(source))return;lastEventAt=Date.now()});
-    source.onmessage=e=>{
-      if(stale(source))return;
+    const markLive=()=>{
+      clearTimeout(streamErrorTimer);
+      streamErrorTimer=null;
       lastEventAt=Date.now();
       const wasLive=liveEvents;
       liveEvents=true;
-      if((last!==null&&e.data!==last)||missed)kick();
-      missed=false;
-      last=e.data;
       if(!wasLive)schedulePoll()
     };
-    source.onerror=()=>{if(stale(source))return;if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
-  }catch(e){liveEvents=false}
+    source.onopen=()=>{if(!stale(source))markLive()};
+    source.addEventListener?.('ping',()=>{if(!stale(source))markLive()});
+    source.onmessage=e=>{
+      if(stale(source))return;
+      markLive();
+      const changed=last!==null&&e.data!==last;
+      last=e.data;
+      if(changed){
+        if(boardUpdatesHidden())queueHiddenSummary();
+        else kick()
+      }
+    };
+    source.onerror=()=>{
+      if(stale(source)||!liveEvents||streamErrorTimer!==null)return;
+      streamErrorTimer=setTimeout(()=>{
+        streamErrorTimer=null;
+        if(stale(source))return;
+        liveEvents=false;
+        schedulePoll()
+      },STREAM_ERROR_GRACE_MS)
+    }
+  }catch(e){
+    liveEvents=false;
+    schedulePoll()
+  }
 }
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
+  if(boardUpdatesHidden()){
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    return
+  }
+  cancelHiddenSummary();
+  schedulePoll();
   clearTimeout(kickTimer);
   kickTimer=null;
   const relay=Tatai.relay;
@@ -30684,7 +31030,9 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(!ready&&!job.relayReady)return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    if(boardUpdatesHidden())return;
     if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    schedulePoll();
     if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -30695,6 +31043,10 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
     }
   }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
   return job.promise
+}
+
+if(typeof document!=='undefined'&&(typeof Tatai==='undefined'||!Tatai.relay?.resume)){
+  document.addEventListener?.('visibilitychange',()=>{if(boardUpdatesHidden())pauseLiveUpdates()})
 }
 
 let runningStaleTickTimer=null;
@@ -31519,15 +31871,16 @@ async function sendFollowup(item){
 // Refreshing the session list.
 
 function refresh(){
+  if(globalThis.document?.visibilityState==='hidden')return;
   if(refreshBusy){refreshAgain=true;return refreshBusy}
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const job=(async()=>{
     try{
       do{
         refreshAgain=false;
-        await refreshOnce(myEpoch);
+        await refreshOnce(myEpoch,{visibleOnly:true});
         if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
-      }while(refreshAgain)
+      }while(refreshAgain&&globalThis.document?.visibilityState!=='hidden')
     }finally{if(refreshBusy===job)refreshBusy=null}
   })();
   refreshBusy=job;
@@ -31535,6 +31888,20 @@ function refresh(){
 }
 
 let lastSelectedSyncSig='';
+
+function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged}){
+  const isEffectiveRunning=!!(current?.team
+    ?current.team.status==='running'
+    :current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
+  const active=isEffectiveRunning||!!(current&&(
+    typeof taskNeedsLiveMessageSync==='function'&&taskNeedsLiveMessageSync(current)));
+  const changed=!!(current?.content_stamp&&current.content_stamp!==shownStamp)
+    ||cachedBehind||syncSigChanged||statusChanged;
+  const behind=!current?.content_stamp||changed||syncFailed||(active&&Date.now()-lastMessagesAt>10000);
+  const questions=active||changed||!!current?.pending_questions?.length
+    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0);
+  return {isEffectiveRunning,behind,questions,followupActive:active&&!behind}
+}
 
 function saveSessionListSnapshot(installedHosts=null){
   if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
@@ -31567,22 +31934,25 @@ function renderRelayConnectionStatus(state){
   dot?.classList?.toggle?.('recovering',recovering)
 }
 
-async function refreshOnce(expectedEpoch){
+async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
   const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
   const relaySession=relay?.connection?.status?.session;
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const paused=()=>visibleOnly&&globalThis.document?.visibilityState==='hidden';
   const showRefreshError=()=>{
-    if(staleComputer())return;
+    if(staleComputer()||paused())return;
     const status=relay?.connection?.status;
     if(status?.state==='connected'&&status.session!==relaySession)return;
     renderRelayConnectionStatus(relay?.isRecovering?.()?'loading':'error')
   };
+  if(paused())return;
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
-      if(staleComputer())return;
+      if(staleComputer()||paused())return;
+      const previous=tasks[0];
       if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
         Tatai.shareGuest.updateShare(data.share);
       }
@@ -31608,9 +31978,10 @@ async function refreshOnce(expectedEpoch){
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(current.session_id):null;
       const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
-      const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      const statusChanged=previous?.session_id===current.session_id&&previous.status!==current.status;
+      const sync=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
       if(outboxChanged)renderConversation();
-      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
+      await Promise.all([sync.questions?refreshQuestions():null,sync.behind?refreshMessages():null,sync.followupActive?refreshFollowup():null]);
       if(staleComputer())return;
       showSync();
     }catch(e){showRefreshError()}
@@ -31618,12 +31989,14 @@ async function refreshOnce(expectedEpoch){
   }
   try{
     const data=await fetchBoardJson('/api/sessions');
-    if(staleComputer())return;
+    if(staleComputer()||paused())return;
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
+    const previousSelected=selected&&!draft?tasks.find(task=>task.session_id===selected):null;
     if(typeof syncScopedSessionReads==='function')syncScopedSessionReads();
     tasks=typeof applySessionListOverrides==='function'?applySessionListOverrides(data.sessions,{startedAt}):data.sessions;
     if(typeof applySessionListOverrides!=='function'&&typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
     if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
+    if(typeof hydrateTasksWithTeamDetails==='function')hydrateTasksWithTeamDetails(tasks);
     if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
     const completedChanges=tasks.filter(task=>{
       const previous=previousStates.get(task.session_id);
@@ -31636,6 +32009,11 @@ async function refreshOnce(expectedEpoch){
       for(const task of tasks)pruneAnsweredQuestionsFromTask(task)
     }
     const current=selected&&!draft?tasks.find(x=>x.session_id===selected):null;
+    // Full lists from older boards already include the details this view needs.
+    if(current?.team?.enabled&&typeof current.team.slim==='boolean'&&typeof refreshSessionTeamDetail==='function'&&(
+      current.team.slim||previousSelected?.content_stamp!==current.content_stamp||
+      sessionTeamStateSignature(previousSelected?.team)!==sessionTeamStateSignature(current.team)
+    ))void refreshSessionTeamDetail(selected);
     if(current&&typeof reconcileTeamGateFromMessages==='function')reconcileTeamGateFromMessages(current);
     if(current&&typeof hydratePendingQuestionsFromTask==='function'){
       hydratePendingQuestionsFromTask(selected,current,{fromListRefresh:true})
@@ -31675,16 +32053,22 @@ async function refreshOnce(expectedEpoch){
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=selected&&typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(selected):null;
       const cachedBehind=!!(cachedSel?.stamp&&current?.content_stamp&&cachedSel.stamp!==current.content_stamp);
-      const behind=!current?.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      const previous=current&&previousStates.get(current.session_id);
+      const statusChanged=!!(previous&&previous.status!==current.status);
+      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
       const staleMin=current&&typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(current,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(current):0)/60):0;
-      const isEffectiveRunning=current?.team?(current.team.status==='running'):(current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
       const subSig=(isEffectiveRunning&&Array.isArray(current?.active_subagents)?current.active_subagents:[]).map(s=>(s?.id||'')+':'+(s?.name||'')+':'+(s?.summary||'')+':'+Math.floor(Number(s?.updated_at||0))).join('|');
       const curRunKey=selected?(selected+':'+isEffectiveRunning+':'+staleMin+':'+subSig):'';
       const staleLiveDom=!isEffectiveRunning&&(messageNodes?.has?.('live-thinking')||messageNodes?.has?.('live-subagents'));
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
-      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      await Promise.all([
+        selected&&!draft&&questions?refreshQuestions():null,
+        selected&&!draft&&behind?refreshMessages():null,
+        selected&&!draft&&followupActive?refreshFollowup():null,
+        current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null
+      ]);
       if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
@@ -36923,6 +37307,8 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
+  if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
   const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
@@ -37056,6 +37442,9 @@ function select(id,markAsRead=false,opts=null){
     }
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
+        void refreshSessionTeamDetail(id,{force:!!task.team.slim});
+      }
       if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
@@ -37827,15 +38216,13 @@ $('create-new-task').addEventListener('click',()=>{
   }
 })();
 // Bridge between Tatai.computers and legacy UI state:
-// concurrent background multi-device live sync + zero-flicker hot-swap with isolated per-computer snapshots.
+// lightweight background metrics and hot-swap with isolated per-computer snapshots.
 
 const computerSnapshots=new Map();
 const sessionNodeCachesByComputer=new Map();
 const bgSyncEntries=new Map();
 const MAX_BG_SYNC_COMPUTERS=3;
-const BG_FRESH_MS=15000;
-const BG_POLL_LIVE_MS=12000;
-const BG_POLL_FALLBACK_MS=4000;
+const BG_POLL_INTERVAL_MS=60000;
 const MAX_NODE_CACHE_COMPUTERS=4;
 let computerSwitchTimer=0;
 let computerSwitchGen=0;
@@ -37879,6 +38266,15 @@ function summarizeTaskMetrics(listItems){
   return {total:active.length,running,unread,pending,attention};
 }
 
+function summarizeComputerCounts(data){
+  const unread=data.unread_count??0;
+  const pending=data.pending_count??data.needs_action_count??0;
+  return {
+    total:data.total_count??0,running:data.active_running_count??data.running_count??0,
+    unread,pending,attention:data.attention_count??unread+pending
+  };
+}
+
 function captureComputerSnapshot(compId){
   if(!compId)return;
   if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
@@ -37910,7 +38306,6 @@ function captureComputerSnapshot(compId){
     totalCount:metrics.total,
     hydratedFromCache,
     savedAt:Date.now(),
-    syncedAt:hydratedFromCache?0:Date.now(),
   });
 }
 
@@ -37964,7 +38359,8 @@ function syncTabBadgeTotal(){
   if(typeof Tatai==='undefined'||!Tatai.tabBadge)return;
   const compList=typeof Tatai.computers?.list==='function'?Tatai.computers.list():null;
   const activeNow=currentActiveComputerId();
-  const hasOwnedTasks=Array.isArray(tasks)&&(!tasksOwnerComputerId||!activeNow||tasksOwnerComputerId===activeNow);
+  const useTasks=globalThis.document?.visibilityState!=='hidden';
+  const hasOwnedTasks=useTasks&&Array.isArray(tasks)&&(!tasksOwnerComputerId||!activeNow||tasksOwnerComputerId===activeNow);
   if(Array.isArray(compList)&&compList.length&&typeof Tatai.tabBadge.syncFromComputers==='function'){
     Tatai.tabBadge.syncFromComputers(compList,activeNow,hasOwnedTasks?tasks:null);
     return;
@@ -37987,10 +38383,8 @@ function stopBackgroundSync(compId){
   const entry=bgSyncEntries.get(compId);
   if(!entry)return;
   entry.stopped=true;
-  if(entry.kickTimer){clearTimeout(entry.kickTimer);entry.kickTimer=0;}
   if(entry.pollTimer){clearTimeout(entry.pollTimer);entry.pollTimer=0;}
-  try{entry.es?.close?.();}catch(e){}
-  entry.es=null;
+  entry.abort?.abort();
   bgSyncEntries.delete(compId);
 }
 
@@ -37998,221 +38392,63 @@ function stopAllBackgroundSync(){
   for(const id of [...bgSyncEntries.keys()])stopBackgroundSync(id);
 }
 
-async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
-  if(typeof messageCache==='undefined'||typeof messageCache?.saveFor!=='function')return;
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const isNowActive=()=>currentActiveComputerId()===compId;
-  if(isNowActive())return;
-  const visible=(Array.isArray(sessionList)?sessionList:[]).filter(t=>t&&t.session_id&&!t.board_archived);
-  const scope=computerCacheScope(compId);
-  await messageCache.syncSources?.(sessionList,scope);
-  const priority=task=>{
-    if(isActiveConversation(task)||messageCache.openedAt?.(task.session_id,scope))return 0;
-    if(task.unread)return 1;
-    return task.session_id===snap?.selected?2:3
-  };
-  const wanted=visible.sort((a,b)=>priority(a)-priority(b)).slice(0,2);
-  let freeBudget=messageCache.freeSlots?.()??wanted.length;
-  for(const task of wanted){
-    if(isNowActive())break;
-    const sid=task.session_id;
-    const source=isActiveConversation(task)?'active':'prefetch';
-    let cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
-    const prefetchScope=source==='prefetch'&&!messageCache.openedAt?.(sid,scope)?null:undefined;
-    const needsSlot=prefetchScope===null&&!cached;
-    if(needsSlot&&freeBudget<=0)continue;
-    const releaseSlot=needsSlot?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
-    if(releaseSlot===null)continue;
-    if(needsSlot)freeBudget--;
-    try{
-      if((!cached||cached.source!==effectiveMessageCacheSource(cached.source,source))&&typeof messageCache.loadFor==='function'){
-        try{cached=await messageCache.loadFor(compId,sid,{source,prefetchScope})}catch(e){cached=null}
-      }
-      if(isNowActive())break;
-      if(cached?.revision>=0&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
-      const old=Array.isArray(cached?.messages)?cached.messages:[];
-      let url='/api/sessions/'+sid+'/messages';
-      if(old.length){
-        url+='?since='+old.length;
-        if(cached?.revision>=0)url+='&rev='+encodeURIComponent(String(cached.revision));
-        if(cached?.stamp)url+='&stamp='+encodeURIComponent(String(cached.stamp));
-      }
-      const res=await transport.request(url,{method:'GET',cache:'no-store'});
-      if(!res?.ok)continue;
-      let data=await res.json();
-      let merged=typeof mergeMessages==='function'?mergeMessages(old,data):(data.messages||[]);
-      if(merged===null&&old.length){
-        const fullRes=await transport.request('/api/sessions/'+sid+'/messages',{method:'GET',cache:'no-store'});
-        if(!fullRes?.ok)continue;
-        data=await fullRes.json();
-        merged=typeof mergeMessages==='function'?mergeMessages([],data):(data.messages||[]);
-      }
-      if(isNowActive())break;
-      if(Array.isArray(merged)){
-        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null,{source,prefetchScope});
-      }
-    }catch(e){}finally{releaseSlot?.()}
-  }
-}
-
 async function syncBackgroundComputer(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.busy){entry.again=true;return;}
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const activeIdNow=typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.();
-  if(activeIdNow===compId){stopBackgroundSync(compId);return;}
-  const transport=typeof Tatai!=='undefined'&&typeof Tatai.computers?.transportFor==='function'?Tatai.computers.transportFor(compId):null;
+  if(!entry||entry.stopped||entry.busy||globalThis.document?.visibilityState==='hidden')return;
+  const computers=Tatai.computers;
+  if(computers.activeId?.()===compId){stopBackgroundSync(compId);return;}
+  const transport=computers.transportFor(compId);
   if(!transport)return;
 
+  const current=()=>!entry.stopped&&globalThis.document?.visibilityState!=='hidden'&&
+    computers.activeId?.()!==compId&&computers.transportFor(compId)===transport;
   entry.busy=true;
   try{
-    do{
-      entry.again=false;
-      if(entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
-      const startedAt=Date.now();
-      const res=await transport.request('/api/sessions',{method:'GET',cache:'no-store'});
-      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
-      const data=await res.json();
-      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
+    if(typeof computers.syncBackgroundMetrics==='function'){
+      await computers.syncBackgroundMetrics(compId,{force:false});
+      return;
+    }
 
-      const prev=computerSnapshots.get(compId);
-      const sessions=data.sessions;
-      const compScope=computerCacheScope(compId);
-      let visible=typeof applySessionListOverrides==='function'
-        ?applySessionListOverrides(sessions,{scope:compScope,startedAt})
-        :sessions;
-      if(typeof applyPendingNewSessions==='function'){
-        visible=applyPendingNewSessions(visible,{scope:compScope,authoritative:true});
-      }
-      const metrics=summarizeTaskMetrics(visible);
-      const nextSelected=prev?.selected&&visible.some(x=>x&&x.session_id===prev.selected)
-        ?prev.selected
-        :(visible.find(x=>x&&!x.board_archived)?.session_id||visible[0]?.session_id||null);
-      const visibleById=new Map(visible.map(task=>[task.session_id,task]));
-      const snapshotTasks=sessions.map(task=>visibleById.get(task.session_id)||task);
-      const confirmed=typeof archiveSnapshotTasks==='function'
-        ?archiveSnapshotTasks(snapshotTasks,compScope):snapshotTasks.map(task=>({...task}));
-      const nextSnap={
-        ...(prev||{}),
-        tasks:confirmed,
-        selected:nextSelected,
-        hostFilter:prev?.hostFilter||'all',
-        statusFilter:prev?.statusFilter||'all',
-        taskSearchQuery:prev?.taskSearchQuery||'',
-        listScrollTop:prev?.listScrollTop||0,
-        antigravityStatus:data.antigravity||prev?.antigravityStatus||null,
-        installedHosts:data.installed_hosts||prev?.installedHosts||null,
-        modelCatalog:Array.isArray(prev?.modelCatalog)?prev.modelCatalog:[],
-        runningCount:metrics.running,
-        unreadCount:metrics.unread,
-        totalCount:metrics.total,
-        hydratedFromCache:false,
-        savedAt:prev?.savedAt||Date.now(),
-        syncedAt:Date.now(),
-      };
-      computerSnapshots.set(compId,nextSnap);
-      if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'&&typeof computerCacheScope==='function'){
-        boardSnapshotCache.save(compScope,{tasks:confirmed,selected:nextSelected,installedHosts:data.installed_hosts||null});
-      }
-      if(typeof Tatai!=='undefined'&&typeof Tatai.computers?.reportMetrics==='function'){
-        Tatai.computers.reportMetrics(compId,metrics);
-      }
-      if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
-        Tatai.computers.syncPreferences(data.ui_preferences,compId);
-      }
-      await prefetchBackgroundMessages(compId,transport,sessions,nextSnap);
-      if(!nextSnap.modelCatalog.length&&!entry.modelsLoaded){
-        entry.modelsLoaded=true;
-        try{
-          const mres=await transport.request('/api/models',{method:'GET',cache:'no-store'});
-          if(mres?.ok){
-            const mdata=await mres.json();
-            const curSnap=computerSnapshots.get(compId);
-            if(curSnap&&Array.isArray(mdata?.models))curSnap.modelCatalog=mdata.models;
-          }
-        }catch(e){}
-      }
-    }while(entry.again&&!entry.stopped);
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    entry.abort=controller;
+    const options={method:'GET',cache:'no-store'};
+    if(controller)options.signal=controller.signal;
+    let res=await transport.request('/api/summary',options);
+    if(!current())return;
+    const legacy=res?.status===404||res?.status===403;
+    if(legacy)res=await transport.request('/api/sessions',options);
+    if(!res?.ok||!current())return;
+    const data=await res.json();
+    if(!data||!current()||(legacy&&!Array.isArray(data.sessions)))return;
+    computers.reportMetrics?.(compId,legacy?summarizeTaskMetrics(data.sessions):summarizeComputerCounts(data));
   }catch(e){
-    // background sync is strictly best-effort
+    // Background metrics are best effort.
   }finally{
     entry.busy=false;
+    entry.abort=null;
   }
 }
 
 function scheduleBgPoll(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.pollTimer)clearTimeout(entry.pollTimer);
-  const delay=entry.live?BG_POLL_LIVE_MS:BG_POLL_FALLBACK_MS;
-  entry.pollTimer=setTimeout(()=>{
+  if(!entry||entry.stopped||globalThis.document?.visibilityState==='hidden')return;
+  entry.pollTimer=setTimeout(async()=>{
     entry.pollTimer=0;
-    if(entry.stopped)return;
-    Promise.resolve(syncBackgroundComputer(compId)).finally(()=>scheduleBgPoll(compId));
-  },delay);
-}
-
-function kickBgSync(compId){
-  const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.kickTimer)clearTimeout(entry.kickTimer);
-  entry.kickTimer=setTimeout(()=>{
-    entry.kickTimer=0;
-    syncBackgroundComputer(compId);
-  },180);
-}
-
-function connectBackgroundEvents(compId){
-  const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  const transport=typeof Tatai!=='undefined'&&typeof Tatai.computers?.transportFor==='function'?Tatai.computers.transportFor(compId):null;
-  if(!transport||typeof transport.canStream!=='function'||!transport.canStream())return;
-  if(entry.es&&entry.es.readyState!==2)return;
-  try{
-    entry.es?.close?.();
-    let last=null,missed=false;
-    const es=entry.es=transport.events('/api/events');
-    es.onmessage=e=>{
-      if(entry.stopped)return;
-      const wasLive=entry.live;
-      entry.live=true;
-      if((last!==null&&e.data!==last)||missed)kickBgSync(compId);
-      missed=false;
-      last=e.data;
-      if(!wasLive)scheduleBgPoll(compId);
-    };
-    es.onerror=()=>{
-      if(entry.stopped)return;
-      if(entry.live){entry.live=false;scheduleBgPoll(compId);}
-      missed=true;
-    };
-  }catch(e){
-    entry.live=false;
-  }
+    await syncBackgroundComputer(compId);
+    if(bgSyncEntries.get(compId)===entry)scheduleBgPoll(compId);
+  },BG_POLL_INTERVAL_MS);
 }
 
 function ensureBackgroundSync(compId){
   if(!compId||bgSyncEntries.has(compId))return;
-  const entry={
-    id:compId,
-    es:null,
-    live:false,
-    busy:false,
-    again:false,
-    stopped:false,
-    modelsLoaded:false,
-    kickTimer:0,
-    pollTimer:0,
-  };
-  bgSyncEntries.set(compId,entry);
-  connectBackgroundEvents(compId);
+  bgSyncEntries.set(compId,{busy:false,stopped:false,abort:null,pollTimer:0});
   syncBackgroundComputer(compId);
-  scheduleBgPoll(compId);
+  // The relay pool already polls all warm peers on its own timer.
+  if(typeof Tatai.computers.syncBackgroundMetrics!=='function')scheduleBgPoll(compId);
 }
 
 function reconcileBackgroundSync(computers,currentActiveId){
-  if(typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.transportFor!=='function')return;
+  if(globalThis.document?.visibilityState==='hidden'||typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.transportFor!=='function')return;
   const activeIdNow=currentActiveId||Tatai.computers.activeId?.()||'';
   const items=Array.isArray(computers)?computers:(Tatai.computers.list?.()||[]);
   const desired=new Set();
@@ -38241,7 +38477,7 @@ function handleComputerSwitched(detail){
   computerSwitchGen++;
   const epoch=currentComputerEpoch();
 
-  // Hand off live background sync: nextId becomes foreground, prevId moves into live background sync.
+  // The new active computer no longer needs background summary polling.
   stopBackgroundSync(nextId);
 
   // Cancel all in-flight streams, timers, and transient overlays from the previous computer.
@@ -38304,7 +38540,6 @@ function handleComputerSwitched(detail){
         modelCatalog:[],
         hydratedFromCache:true,
         savedAt:persisted.savedAt||0,
-        syncedAt:0,
       };
     }
   }
@@ -38313,7 +38548,6 @@ function handleComputerSwitched(detail){
   if(typeof applySessionListOverrides==='function')cachedTasks=applySessionListOverrides(cachedTasks,{scope:targetScope,authoritative:false});
   if(typeof applyPendingNewSessions==='function')cachedTasks=applyPendingNewSessions(cachedTasks,{scope:targetScope,authoritative:false});
   const hasWarmSnap=Boolean(snap||cachedTasks.length);
-  const isFreshSnap=Boolean(snap&&snap.syncedAt>0&&(Date.now()-snap.syncedAt)<BG_FRESH_MS);
   const shellEl=$('shell');
   clearTimeout(computerSwitchTimer);
   if(shellEl){
@@ -38361,7 +38595,7 @@ function handleComputerSwitched(detail){
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
     const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
     if(wanted&&matchMedia('(min-width:761px)').matches){
-      select(wanted,false,{skipNetworkIfFresh:isFreshSnap});
+      select(wanted,false,{skipNetworkIfFresh:true});
     }else{
       select(null,false);
     }
@@ -38414,7 +38648,7 @@ function handleComputerSwitched(detail){
 
   connectEvents();
   schedulePoll();
-  if(!isFreshSnap){
+  if(globalThis.document?.visibilityState!=='hidden'){
     Promise.resolve(refresh()).finally(()=>{
       if(!isCurrentComputerEpoch(epoch))return;
       clearTimeout(computerSwitchTimer);
@@ -38450,18 +38684,18 @@ if(typeof Tatai!=='undefined'&&Tatai.computers){
 if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
   document.addEventListener('visibilitychange',()=>{
     if(document.visibilityState==='visible'){
-      for(const id of bgSyncEntries.keys()){
-        connectBackgroundEvents(id);
-        kickBgSync(id);
-      }
+      reconcileBackgroundSync();
       if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog(true);
+    }else if(document.visibilityState==='hidden'){
+      stopAllBackgroundSync();
     }
   });
 }
 
 if(typeof addEventListener==='function'){
-  addEventListener('pagehide',event=>{
-    if(!event?.persisted)stopAllBackgroundSync();
+  addEventListener('pagehide',stopAllBackgroundSync);
+  addEventListener('pageshow',event=>{
+    if(event?.persisted)reconcileBackgroundSync();
   });
 }
 // Start-up: instant cache hydration, navigation, prioritized first loads, event stream and periodic reloads.

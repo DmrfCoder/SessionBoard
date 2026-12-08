@@ -58,7 +58,8 @@ export class ShareRelayConnection {
     this.#available = available;
     this.#status = Object.freeze({
       state: 'idle', reason: null, code: null, agentOnline: null, agentName: null,
-      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0, canChat: false,
+      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null,
+      maxStreams: 0, canChat: false, protocolVersion: 1,
     });
   }
 
@@ -74,6 +75,7 @@ export class ShareRelayConnection {
   #set(changes) {
     const next = { ...this.#status, ...changes };
     next.terminal = next.state === 'stopped';
+    next.protocolVersion = next.state === 'connected' ? this.#client?.version ?? 1 : 1;
     this.#status = Object.freeze(next);
     for (const listener of [...this.#listeners]) {
       try { listener(this.#status); } catch { /* ignore listener errors */ }

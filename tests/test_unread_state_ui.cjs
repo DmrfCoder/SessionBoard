@@ -296,7 +296,7 @@ test('Bug 2a: visible open session completing a turn marks itself read automatic
   assert.equal(h.scope.tasks[0].unread, false);
 });
 
-test('Bug 2b: hidden tab does not mark completed session read until tab returns via resume()', async () => {
+test('Bug 2b: hidden tab defers the list and marks the completed session read on resume()', async (t) => {
   const turnMsgs = [{role: 'user', text: 'q'}, {role: 'assistant', text: 'a', phase: 'final_answer'}];
   const h = createBoardHarness({
     visibilityState: 'hidden',
@@ -316,18 +316,19 @@ test('Bug 2b: hidden tab does not mark completed session read until tab returns 
   });
 
   h.scope.selected = SID_A;
+  t.after(() => h.scope.pauseLiveUpdates());
   h.scope.shownRevision = 2;
   h.scope.shownStamp = '50:running';
   h.scope.serverMessages = [{role: 'user', text: 'q'}];
 
-  await h.scope.refreshOnce();
-  await tick();
+  await h.scope.refresh();
   assert.deepEqual(h.readPosts, []);
-  assert.equal(h.scope.tasks[0].unread, true);
+  assert.deepEqual(h.messageGets, []);
+  assert.equal(h.scope.tasks[0].status, 'running');
 
   h.scope.document.visibilityState = 'visible';
-  h.scope.resume();
-  clearTimeout(h.scope.kickTimer);
+  await h.scope.resume();
+  await h.scope.refreshBusy;
   await tick();
 
   assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
@@ -568,12 +569,7 @@ test('Browser tab badge dynamically updates SVG favicon red badge (1..9, 9+) and
   assert.equal(doc.title, 'Tower');
 });
 
-test('Cross-tab BroadcastChannel and hidden-tab SSE push immediately sync read state without timer throttling', async () => {
-  const vm = require('node:vm');
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const liveUpdatesCode = fs.readFileSync(path.join(__dirname, '..', 'web/src/legacy/live-updates.js'), 'utf8');
-
+test('cross-tab reads update the hidden list and badge locally while visible tabs refresh', async () => {
   const channels = [];
   class FakeBroadcastChannel {
     constructor(name) {
@@ -593,48 +589,78 @@ test('Cross-tab BroadcastChannel and hidden-tab SSE push immediately sync read s
 
   let tabBRendered = 0;
   let tabBRefreshed = 0;
-  let tabBTimeoutScheduled = 0;
-  const tabBTasks = [{session_id: SID_A, unread: true, content_stamp: 's1'}];
+  let tabBAttention = 0;
+  const tabBTimers = [];
+  const tabBBadges = [];
+  const tabBTasks = [{session_id: SID_A, status: 'completed', unread: true, content_stamp: 's1'}];
 
   const makeCtx = (extra) => {
     const ctx = vm.createContext({
       BroadcastChannel: FakeBroadcastChannel,
-      Tatai: {net: {canStream: () => false}},
+      Tatai: {net: {canStream: () => false}, computers: {activeId: () => 'computer'}},
+      readingIds: new Set(),
       pollTimer: null,
       kickTimer: null,
       liveEvents: true,
       eventSource: null,
       clearTimeout: () => {},
-      setTimeout: () => { extra.onTimeout?.(); return 1; },
+      setTimeout: (fn, ms) => { extra.onTimeout?.(fn, ms); return 1; },
       Date,
       Array,
       ...extra,
     });
-    vm.runInContext(liveUpdatesCode, ctx);
+    vm.runInContext(legacy('conversation.js', 'computer-switch.js', 'live-updates.js'), ctx);
     return ctx;
   };
 
   const tabA = makeCtx({
-    tasks: [{session_id: SID_A, unread: false, content_stamp: 's1'}],
+    tasks: [{session_id: SID_A, status: 'completed', unread: true, content_stamp: 's1'}],
     document: {visibilityState: 'visible'},
     renderList: () => {},
     refresh: async () => {},
+    fetch: async () => ({ok: true}),
   });
   const tabB = makeCtx({
     tasks: tabBTasks,
     document: {visibilityState: 'hidden'},
+    Tatai: {
+      net: {canStream: () => false},
+      computers: {
+        activeId: () => 'computer',
+        list: () => [{id: 'computer', attentionCount: tabBAttention}],
+        reportActiveMetrics: ({attention}) => { tabBAttention = attention; },
+      },
+      tabBadge: {syncFromComputers: ([computer]) => tabBBadges.push(computer.attentionCount)},
+    },
     renderList: () => { tabBRendered += 1; },
     refresh: async () => { tabBRefreshed += 1; },
-    onTimeout: () => { tabBTimeoutScheduled += 1; },
+    onTimeout: (fn, ms) => tabBTimers.push({fn, ms}),
   });
 
   tabA.connectEvents();
   tabB.connectEvents();
+  tabB.syncScopedSessionReads();
 
-  // Tab A marks SID_A read -> Tab B (even while hidden!) clears unread immediately and refreshes synchronously
-  tabA.broadcastSessionRead(SID_A, 's1');
+  tabB.syncActiveComputerMetrics();
+  assert.equal(await tabA.markRead(SID_A), true);
   assert.equal(tabBTasks[0].unread, false);
   assert.equal(tabBRendered, 1);
+  assert.deepEqual(tabBBadges, [1, 0]);
+  assert.equal(tabBRefreshed, 0);
+  assert.deepEqual(tabBTimers, []);
+
+  tabBTasks.push({session_id: SID_B, unread: true, content_stamp: 's2'});
+  tabA.broadcastSessionRead(SID_B, 's2');
+  assert.equal(tabBTasks[1].unread, false);
+  assert.equal(tabBRendered, 2);
+  assert.equal(tabBRefreshed, 0);
+
+  tabBTasks[1].unread = true;
+  tabB.document.visibilityState = 'visible';
+  tabA.broadcastSessionRead(SID_B, 's2');
+  assert.equal(tabBTasks[1].unread, false);
+  assert.equal(tabBRendered, 3);
+  assert.deepEqual(tabBTimers.map(({ms}) => ms), [120]);
+  await tabBTimers[0].fn();
   assert.equal(tabBRefreshed, 1);
-  assert.equal(tabBTimeoutScheduled, 0);
 });

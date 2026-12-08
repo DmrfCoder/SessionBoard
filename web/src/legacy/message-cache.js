@@ -325,10 +325,13 @@ function slimTaskForCache(t){
   if(t.origin)out.origin=t.origin;
   if(t.endpoint)out.endpoint=t.endpoint;
   if(t.permission_tier)out.permission_tier=t.permission_tier;
+  if(t.has_team_resume_config||t.team_resume_config)out.has_team_resume_config=true;
   if(t.team?.enabled){
     const team=t.team;
     out.team={
       enabled:true,
+      slim:true,
+      role_count:team.roles?.length||team.role_count||0,
       name:team.name||'',
       mode:team.mode||'',
       status:team.status||'',
@@ -429,6 +432,8 @@ function createBoardSnapshotCache(storage){
       for(const task of tasks){
         delete task.pending_questions;
         delete task.questions_connected
+        // Snapshots saved before the slim marker also omitted role prompts.
+        if(task.team?.enabled)task.team.slim=true;
       }
       return {
         tasks,
