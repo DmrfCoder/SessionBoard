@@ -43,11 +43,9 @@ def _status(board, requested_sid):
             task = board.sessions.get(sid)
         if team and root_sid != sid:
             config = (team or {}).get('config') or {}
-            coord = config.get('coordinator_role')
             coordinator_worker = config.get('mode') == 'dynamic' and any(
-                coord in {role['id'], role['mention']}
-                and team['workers'].get(role['id'], {}).get('worker_session_id') == sid
-                for role in config.get('roles', [])
+                team['workers'].get(role_id, {}).get('worker_session_id') == sid
+                for role_id in {teams.coordinator_role_id(config), teams.entry_role_id(config)}
             )
             if not coordinator_worker:
                 sid = root_sid

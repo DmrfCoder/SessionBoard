@@ -9428,6 +9428,17 @@ def _run_dynamic_flow(
     return 'completed'
 
 
+def _workflow_entry_role_id(info, actor_sid):
+    cfg = info['config']
+    coordinator_id = teams.coordinator_role_id(cfg)
+    if actor_sid:
+        entry_id = teams.entry_role_id(cfg)
+        for role_id in (coordinator_id, entry_id):
+            if info['workers'].get(role_id, {}).get('worker_session_id') == actor_sid:
+                return role_id
+    return coordinator_id
+
+
 def start_team_turn(
     board,
     root_session_id,
@@ -9539,9 +9550,14 @@ def start_team_turn(
         if resume_checkpoint and isinstance(checkpoint, dict):
             initial_inflight = dict(checkpoint, updated_at=now)
         elif clean_text or state.get('last_user_prompt'):
-            entry_rid = teams.entry_role_id(current['config'])
+            cfg = current['config']
+            entry_rid = (
+                _workflow_entry_role_id(current, workflow_actor_sid)
+                if cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
+                else teams.entry_role_id(cfg)
+            )
             initial_inflight = {
-                'dynamic_resume_role_id': entry_rid if current['config'].get('mode') != 'pipeline' else None,
+                'dynamic_resume_role_id': entry_rid if cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
                 'pending_instruction': clean_text or state.get('last_user_prompt') or '',
                 'user_goal': clean_text or state.get('last_user_prompt') or '',
@@ -9644,6 +9660,8 @@ def start_team_turn(
                             r['review_gate'] = False
             cur_roles = teams.active_roles(cfg) or roles
             st = fresh_info['state'] or {}
+            coordinated_workflow = cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
+            actor_sid = st.get('workflow_actor_sid') if coordinated_workflow else None
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)
             prior_goals = [
                 dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
@@ -9651,7 +9669,7 @@ def start_team_turn(
             ]
 
             retry_upgrade = None
-            if not record_user_entry and not resume_checkpoint:
+            if not record_user_entry and not resume_checkpoint and not actor_sid:
                 retry_upgrade = next((
                     entry for entry in reversed(prior_entries)
                     if entry['seq'] > turn_start_seq and entry['entry_kind'] == 'handoff' and entry['meta'].get('escalated')
@@ -9659,7 +9677,8 @@ def start_team_turn(
             retry_architect = next(
                 (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)), None,
             ) if retry_upgrade else None
-            if not resume_checkpoint and (mentioned_role is not None or retry_architect):
+            # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
+            if not resume_checkpoint and not actor_sid and (mentioned_role is not None or retry_architect):
                 retry_frame = None
                 instruction = stripped_prompt
                 if retry_architect:
@@ -9891,8 +9910,10 @@ def start_team_turn(
                         worker_executor=worker_executor,
                     )
                 else:
-                    # Managed workflows already bind an explicit native actor.
-                    entry_id = teams.coordinator_role_id(cfg) if req_id.startswith('workflow_') else teams.entry_role_id(cfg)
+                    entry_id = (
+                        _workflow_entry_role_id(fresh_info, actor_sid)
+                        if coordinated_workflow else teams.entry_role_id(cfg)
+                    )
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
                     outcome = _run_dynamic_flow(
                         board,

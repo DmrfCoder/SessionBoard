@@ -220,6 +220,109 @@ class WorkflowHTTPTests(TestCase):
         self.assertTrue(self.call(status_path + '&request_id=dispatch-1')[1]['request'])
         self.assertEqual(len([x for x in teams.list_ledger_entries(SID) if x['entry_kind'] == 'user']), 1)
 
+    def _enable_tiered_workflow_team(self, *, use_role_aliases=False):
+        cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+        self.assertEqual((cfg['entry_role'], cfg['coordinator_role']), ('2-2', '3-1'))
+        if use_role_aliases:
+            aliases = {'2-2': 'triage', '3-1': 'architect'}
+            for role in cfg['roles']:
+                role['mention'] = aliases.get(role['id'], role['mention'])
+            cfg['entry_role'] = 'triage'
+        self.board.sessions[SID].update(provider='codex', native_session_id='tiered-root-native')
+        teams.enable_team_session(SID, cfg, virtual_root=True)
+        workers = {}
+        for role in cfg['roles']:
+            role_id = role['id']
+            sid = f'tiered-worker-{role_id}'
+            native = f'tiered-native-{role_id}'
+            self.board.sessions[sid] = {
+                'provider': 'codex', 'native_session_id': native, 'model': 'actor-model',
+                'effort': 'high', 'status': 'completed', 'cwd': str(self.folder),
+            }
+            teams.bind_worker_session(SID, role_id, sid, 'codex', native)
+            workers[role_id] = sid
+        return workers
+
+    def test_tiered_status_preserves_controller_identity_and_folds_child_roles(self):
+        workers = self._enable_tiered_workflow_team(use_role_aliases=True)
+        for role_id, sid in workers.items():
+            native = self.board.sessions[sid]['native_session_id']
+            for requested_sid in (sid, native):
+                with self.subTest(role_id=role_id, requested_sid=requested_sid):
+                    code, status = self.call(STATUS + '?session_id=' + requested_sid)
+                    self.assertEqual(code, 200, status)
+                    self.assertTrue(status['team_enabled'])
+                    self.assertEqual(status['team_root_session_id'], SID)
+                    expected = (sid, native) if role_id in {'2-2', '3-1'} else (SID, 'tiered-root-native')
+                    self.assertEqual((status['session_id'], status['native_session_id']), expected)
+
+    def test_tiered_trigger_executes_bound_entry_coordinator_or_root(self):
+        workers = self._enable_tiered_workflow_team()
+        for target, expected_role, expected_actor, prompt in (
+            (workers['2-2'], '2-2', workers['2-2'], '@3-1 请执行当前节点'),
+            (workers['3-1'], '3-1', workers['3-1'], '请执行当前节点'),
+            (SID, '3-1', None, '请执行当前节点'),
+        ):
+            with (
+                self.subTest(target=target),
+                patch.object(team_orchestrator, 'start_team_turn', wraps=team_orchestrator.start_team_turn) as start,
+                patch.object(team_orchestrator, '_launch_or_resume_codex_worker',
+                             return_value=(target, 0, 'app')) as launch,
+                patch.object(team_orchestrator, '_await_worker_reply', return_value=(
+                    '节点已完成。<tower-delegate to="3-1" escalate="true">请求换主控</tower-delegate>'
+                )),
+                patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            ):
+                code, result = self.trigger(request_id=target, session_id=target, stage_mode='readonly', prompt=prompt)
+                self.assertEqual(code, 202, result)
+                self.assertEqual(result['session_id'], target)
+                self.assertEqual(start.call_args.args[1], SID)
+                self.assertEqual(start.call_args.kwargs['workflow_actor_sid'], expected_actor)
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(SID)))
+                state = teams.get_team_session(SID)['state']
+                self.assertEqual(state['status'], 'idle', state)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[2]['id'], expected_role)
+                worker = launch.call_args.args[-1]
+                self.assertEqual(worker['worker_session_id'], target)
+                self.assertEqual(worker['native_session_id'], self.board.sessions[target]['native_session_id'])
+
+    def test_tiered_entry_resume_keeps_workflow_actor(self):
+        actor = self._enable_tiered_workflow_team()['2-2']
+        actual_start = team_orchestrator.start_team_turn
+        executed = []
+
+        def execute(role, _prompt, _instruction):
+            state = teams.get_team_session(SID)['state']
+            executed.append((role['id'], state['workflow_actor_sid'], state['turn_id']))
+            if len(executed) == 1:
+                raise team_orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='宿主暂离线')
+            return '原会话已续跑。', actor
+
+        def start(*args, **kwargs):
+            return actual_start(*args, worker_executor=execute, **kwargs)
+
+        with (
+            patch.object(team_orchestrator, 'start_team_turn', side_effect=start),
+            patch.object(team_orchestrator, '_ensure_native_resume_watcher'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+        ):
+            code, result = self.trigger(session_id=actor, stage_mode='readonly')
+            self.assertEqual(code, 202, result)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(SID)))
+            state = teams.get_team_session(SID)['state']
+            self.assertEqual(state['status'], 'paused_checkpoint', state)
+            checkpoint = state['checkpoint']
+            self.assertEqual(checkpoint['dynamic_resume_role_id'], '2-2')
+            self.assertEqual(checkpoint['workflow_actor_sid'], actor)
+            self.assertEqual(checkpoint['workflow_turn_id'], result['client_request_id'])
+            actual_start(self.board, SID, resume_checkpoint=True, record_user_entry=False,
+                         expected_checkpoint_id=checkpoint['checkpoint_id'], worker_executor=execute)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(SID)))
+        state = teams.get_team_session(SID)['state']
+        self.assertEqual(state['status'], 'idle', state)
+        self.assertEqual(executed, [('2-2', actor, result['client_request_id'])] * 2)
+
     def test_team_read_only_state_clears_after_failure_and_interrupt(self):
         cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(SID, cfg)
