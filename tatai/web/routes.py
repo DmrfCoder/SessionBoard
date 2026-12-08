@@ -654,6 +654,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     worktree.annotate_sessions(server, sessions)
     for task in summaries:
         sid = task['session_id']
+        if task.get('worktree_conflict_running'):
+            task['supports_mid_turn_followup'] = False
         task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
         for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread'):
             task.pop(key, None)

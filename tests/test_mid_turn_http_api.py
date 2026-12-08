@@ -307,6 +307,66 @@ class MidTurnHttpApiTests(unittest.TestCase):
         self.assertFalse(ctx.mid_turn_inbox)
         self.assertFalse(ctx.stop_event.is_set())
 
+    def test_finished_worktree_conflict_allows_send_now_in_new_desktop_turn(self):
+        sid = self.session('antigravity', origin='app', endpoint='antigravity_app')
+        receipt = {'status': 'completed', 'transport': 'app_sidecar', 'client_request_id': 'worktree_conflict_old'}
+        self.board.followups[sid] = dict(receipt)
+        self.queue_followup(sid, 'new_desktop_followup')
+
+        with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
+                patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True}) as send:
+            with self.subTest(endpoint='sessions'):
+                self.assertTrue(self.capabilities()[sid])
+            with self.subTest(endpoint='send_now'):
+                self.assert_sent(self.send_now(sid, 'new_desktop_followup'), 'new_desktop_followup', mid_turn=True)
+                send.assert_called_once()
+        self.assertEqual(self.board.followups[sid], receipt)
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+
+    def test_persisted_worktree_conflict_blocks_send_now_without_in_memory_followup(self):
+        repo = paths.DATA_DIR / 'repo'
+        checkout = paths.DATA_DIR / 'checkout'
+        checkout.mkdir()
+        sid = self.session('antigravity', origin='app', endpoint='antigravity_app', cwd=str(checkout))
+        self.board.worktree_store.create_worktree(
+            'checkout_reservation', repo_root=str(repo), worktree_path=str(checkout),
+            branch_name='tower/test-conflict', base_ref='main', base_commit='a' * 40,
+            host='antigravity', managed_by_tower=True, status='active',
+            meta={
+                'bound_session_id': sid,
+                'conflict_activity_guard': {
+                    'active': True, 'request_id': 'worktree_conflict_active', 'started_at': 9,
+                    'baseline': {'last_activity_at': 8},
+                },
+            },
+        )
+        self.queue_followup(sid, 'queued_after_restart')
+        self.assertEqual(self.board.followups, {})
+
+        with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
+                patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True}) as send:
+            with self.subTest(endpoint='sessions'):
+                self.assertFalse(self.capabilities()[sid])
+            with self.subTest(endpoint='send_now'):
+                status, body = self.send_now(sid, 'queued_after_restart')
+                self.assertEqual(status, 409, body)
+                send.assert_not_called()
+                self.assert_queue(sid, 'queued_after_restart')
+
+            with self.subTest(endpoint='send_now', routed_to_coordinator=True):
+                target = self.session('antigravity', origin='app', endpoint='antigravity_app')
+                config = teams.daily_dev_preset()
+                teams.enable_team_session(sid, config)
+                teams.bind_worker_session(sid, teams.coordinator_role_id(config), target, 'antigravity')
+                self.assertTrue(teams.disable_team_session(sid))
+                self.queue_followup(target, 'queued_on_coordinator')
+
+                self.assertFalse(self.capabilities()[sid])
+                status, body = self.send_now(sid, 'queued_on_coordinator')
+                self.assertEqual(status, 409, body)
+                send.assert_not_called()
+                self.assert_queue(target, 'queued_on_coordinator')
+
     def test_native_antigravity_updates_waiting_head_and_accepts_next_turn(self):
         sid = self.session('antigravity', origin='app', endpoint='antigravity_app')
         path = f'/api/sessions/{sid}/followup'

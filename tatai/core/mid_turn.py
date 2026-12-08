@@ -129,6 +129,8 @@ def session_supports_mid_turn_followup(
     sessions = getattr(board, 'sessions', {})
     if task_missing:
         task = sessions.get(session_id) or {}
+    if task.get('worktree_conflict_running') is True:
+        return False
     is_team = (
         (isinstance(team_info, dict) and (team_info.get('state') or {}).get('enabled', True))
         or isinstance(task.get('team'), dict)
@@ -137,6 +139,8 @@ def session_supports_mid_turn_followup(
     target_sid = session_id if is_team else (teams.resolve_single_model_target(session_id) or session_id)
     if task_missing and target_sid != session_id:
         task = sessions.get(target_sid) or {}
+        if task.get('worktree_conflict_running') is True:
+            return False
     state = getattr(board, 'followups', {}).get(target_sid) or {}
     if session_followup_wait_reason(board, target_sid, task, state):
         return False
@@ -146,7 +150,8 @@ def session_supports_mid_turn_followup(
             board, session_id, team_info=team_info, antigravity_mode=antigravity_mode,
             antigravity_bridge_ready=antigravity_bridge_ready,
         ))
-    if is_worktree_conflict_request({'request_id': state.get('client_request_id')}):
+    if (state.get('status') in {'starting', 'waiting_relay', 'running', 'needs_approval'}
+            and is_worktree_conflict_request({'request_id': state.get('client_request_id')})):
         return False
     return single_session_supports_mid_turn_followup(
         board, target_sid,

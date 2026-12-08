@@ -57,7 +57,8 @@ from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.worktree import (
-    antigravity_worktree_prompt, bound_worktree, restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
+    antigravity_worktree_prompt, apply_conflict_activity_guard, bound_worktree, conflict_records,
+    restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
@@ -111,6 +112,17 @@ def _queued_send_state(board, sid, task, state, team_state, *, team_active):
     """Return the dispatch state and any blocking error while holding board.lock."""
     if team_state.get('status') == 'paused_checkpoint':
         return 'blocked', '协同任务已暂停在检查点，请先继续或手动停止当前任务'
+    guard_tasks = [task]
+    if (root_sid := teams.root_for_worker_session(sid)) and teams.resolve_single_model_target(root_sid) == sid:
+        guard_tasks.append(board.sessions.get(root_sid) or {})
+    records = conflict_records(board)
+    if any(
+        guard_task.get('worktree_conflict_running') is True or apply_conflict_activity_guard(
+            board, guard_task, records.get(guard_task.get('session_id')) or {},
+        )['worktree_conflict_running']
+        for guard_task in guard_tasks
+    ):
+        return 'blocked', '当前会话正在处理 Worktree 合并冲突，请等待本轮结束'
     sessions = {sid: (task, state)}
     if team_active or team_state.get('status') == 'running':
         worker_sids = [slot.get('worker_sid') for slot in (team_state.get('active_roles') or [])
