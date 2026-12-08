@@ -1330,6 +1330,117 @@ class AntigravityHttpTests(unittest.TestCase):
         with self.board.lock:
             self.assertNotIn('answered_desktop_question_step', self.board.sessions[sid])
 
+    def test_resolve_agy_finds_gemini_app_helper(self):
+        import antigravity_launch
+        fake_home = self.root / 'home'
+        fake_home.mkdir(parents=True, exist_ok=True)
+        gemini_helper = self.root / 'Gemini.app' / 'Contents' / 'Helpers' / 'agy'
+        gemini_helper.parent.mkdir(parents=True, exist_ok=True)
+        gemini_helper.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        gemini_helper.chmod(0o755)
+        missing_usr_local = self.root / 'missing-usr-local-agy'
+
+        with patch.object(antigravity_launch.shutil, 'which', return_value=None), \
+                patch.object(antigravity_launch.Path, 'home', return_value=fake_home), \
+                patch.object(antigravity_launch, 'APP_AGY_CANDIDATES', (gemini_helper,)), \
+                patch.object(
+                    antigravity_launch,
+                    '_agy_candidates',
+                    return_value=(fake_home / '.local/bin/agy', missing_usr_local, gemini_helper),
+                ):
+            self.assertEqual(antigravity_launch.resolve_agy(), str(gemini_helper))
+
+        # Also verify the real _agy_candidates() includes Gemini.app and Antigravity.app helpers
+        with patch.object(antigravity_launch.Path, 'home', return_value=fake_home):
+            cands = [str(p) for p in antigravity_launch._agy_candidates()]
+        self.assertIn('/Applications/Gemini.app/Contents/Helpers/agy', cands)
+        self.assertIn(str(fake_home / 'Applications/Gemini.app/Contents/Helpers/agy'), cands)
+        self.assertIn('/Applications/Antigravity.app/Contents/Resources/app/bin/agy', cands)
+
+    def test_pre_tool_use_ask_question_falls_back_to_find_transcript_after_restart(self):
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        records = [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER_EXPLICIT',
+                'status': 'DONE',
+                'content': '【看板追问】\n<session-board-request>launch_restart_01</session-board-request>\n帮我处理这个问题',
+            },
+        ]
+        tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+        q_payload = json.dumps([{
+            'question': '是否继续？',
+            'options': ['(Recommended) 继续', '暂停'],
+            'is_multi_select': False,
+        }], ensure_ascii=False)
+
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))
+            sid = session_hosts.canonical('antigravity', self.native)
+            # Simulate Tower restart: in-memory followups, transcript cache, and board_driven_turn are gone,
+            # and the replayed PreToolUse hook event carries neither transcriptPath nor raw_last_user_input.
+            with self.board.lock:
+                self.board.followups.clear()
+                self.board.antigravity_transcripts.pop(sid, None)
+                self.board.sessions[sid].pop('board_driven_turn', None)
+            res_hook = self.hook(
+                'PreToolUse',
+                toolCall={'name': 'ask_question', 'args': {'questions': q_payload}},
+            )
+            self.assertIsNotNone(
+                res_hook.get('wait'),
+                'PreToolUse(ask_question) without transcriptPath must still detect board turn via find_transcript',
+            )
+            self.assertEqual(res_hook['wait']['kind'], 'question')
+
+    def test_force_stop_denies_pending_question_wait_instead_of_releasing_desktop_popup(self):
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(json.dumps({
+            'step_index': 0,
+            'type': 'USER_INPUT',
+            'source': 'USER_EXPLICIT',
+            'status': 'DONE',
+            'content': '【看板追问】\n<session-board-request>launch_stop_01</session-board-request>\n帮我排查',
+        }, ensure_ascii=False) + '\n', encoding='utf-8')
+        q_payload = json.dumps([{
+            'question': '确认执行？',
+            'options': ['(Recommended) 执行', '取消'],
+            'is_multi_select': False,
+        }], ensure_ascii=False)
+
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))
+            sid = session_hosts.canonical('antigravity', self.native)
+            res_hook = self.hook(
+                'PreToolUse',
+                transcriptPath=str(tpath),
+                toolCall={'name': 'ask_question', 'args': {'questions': q_payload}},
+            )
+            wait = res_hook.get('wait') or {}
+            ticket_id = wait.get('ticket')
+            self.assertTrue(ticket_id)
+
+            with patch.object(antigravity_handler, 'cancel_antigravity_invocation', return_value=True):
+                st, body = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'force': True})
+            self.assertEqual(st, 200, body)
+
+            # Pending question card disappears from the board immediately
+            waits = antigravity_state.antigravity_waits(self.board)
+            self.assertEqual(waits.pending(sid, 'question'), [])
+
+            # Polling the wait ticket via HTTP delivers an explicit deny decision rather than done/None (which falls back to allow)
+            polled = self.poll_wait(ticket_id)
+            self.assertIsNotNone(polled)
+            self.assertTrue(polled.get('done'))
+            output = polled.get('output')
+            self.assertIsInstance(output, dict)
+            self.assertEqual(output.get('decision'), 'deny')
+
 
 if __name__ == '__main__':
     unittest.main()

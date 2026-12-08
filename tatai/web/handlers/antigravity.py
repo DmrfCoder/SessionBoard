@@ -811,7 +811,15 @@ class AntigravityHandlers:
             if force:
                 now = time.time()
                 antigravity_stops(self.server).pop(session_id, None)
-                antigravity_waits(self.server).drop_session(session_id, {'permission', 'question', 'standby'})
+                waits = antigravity_waits(self.server)
+                for ticket in waits.pending(session_id, 'question'):
+                    waits.resolve(
+                        session_id,
+                        'question',
+                        ticket['id'],
+                        antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON),
+                    )
+                waits.drop_session(session_id, {'permission', 'standby'})
                 started = task.pop('turn_started_at', None)
                 if isinstance(started, (int, float)):
                     task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1485,6 +1493,10 @@ class AntigravityHandlers:
             board_driven = cli_runner or app_sidecar_active or bool(task.get('board_driven_turn')) or input_is_board
             if not board_driven and event.get('tool_name') == 'ask_question':
                 tpath_q = event.get('transcript_path') or (getattr(self.server, 'antigravity_transcripts', None) or {}).get(root_sid)
+                if not tpath_q:
+                    native_id_q = event.get('native_session_id') or task.get('native_session_id')
+                    if native_id_q:
+                        tpath_q = antigravity_sessions.find_transcript(native_id_q)
                 if tpath_q and antigravity_sessions.last_turn_is_board_followup(tpath_q):
                     board_driven = True
             if board_driven and fstate.get('confirmation_stage') == 'restating' and (pending_board_request(root_sid) or {}).get('phase') == 'restating':
