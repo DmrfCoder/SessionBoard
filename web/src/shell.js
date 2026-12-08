@@ -43,9 +43,11 @@ import { createSettings } from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import { createTabBadge } from './tab-badge.js';
+import { createThemeManager } from './themes/index.js';
 
 const win = globalThis;
 const doc = win.document;
+const themes = createThemeManager({document: doc, window: win});
 const loc = win.location;
 
 const explicitBase = readShellBase(doc, loc.pathname || '');
@@ -140,6 +142,7 @@ const settings = createSettings({
   isRelay: true,
   activeComputerName: () => pool?.active?.()?.name || '',
   document: doc,
+  themes,
 });
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc, onNotify: toast.show})
 const onboarding = createOnboarding({net, i18n, isRelay: true, document: doc, onNotify: toast.show});
@@ -192,6 +195,7 @@ win.Tatai = {
   visual,
   approvals,
   settings,
+  themes,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
@@ -221,6 +225,7 @@ win.addEventListener('pagehide', (event) => {
     mermaid.dispose();
     visual.dispose();
     settings.close();
+    themes.dispose();
     health.destroy();
     onboarding.close();
     toast.dispose();
