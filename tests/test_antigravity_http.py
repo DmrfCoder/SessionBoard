@@ -1440,6 +1440,8 @@ class AntigravityHttpTests(unittest.TestCase):
             output = polled.get('output')
             self.assertIsInstance(output, dict)
             self.assertEqual(output.get('decision'), 'deny')
+            self.assertEqual(output.get('reason'), antigravity_handler.CLAUDE_STOP_REASON)
+            self.assertNotIn('已回答', output.get('reason') or '')
 
 
 if __name__ == '__main__':
