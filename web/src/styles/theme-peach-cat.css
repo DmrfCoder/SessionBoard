@@ -239,7 +239,7 @@ html[data-theme="peach-cat"] :is(.worktree-status, .worktree-badge) {
 }
 
 /* Neutral lifecycle cards stay neutral in both system color schemes. */
-html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
+html[data-theme="peach-cat"] :is(.worktree-batch-event, .worktree-integration-event).worktree-lifecycle-neutral {
   background: var(--peach-surface);
   border-color: var(--border-default);
   color: var(--peach-ink-soft);
@@ -310,7 +310,7 @@ html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
     --change-explicit-ink: var(--peach-ink);
   }
 
-  html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
+  html[data-theme="peach-cat"] :is(.worktree-batch-event, .worktree-integration-event).worktree-lifecycle-neutral {
     background: var(--peach-surface);
     border-color: var(--border-default);
     color: var(--peach-ink-soft);
@@ -320,6 +320,23 @@ html[data-theme="peach-cat"] .worktree-batch-event.worktree-lifecycle-neutral {
     background: var(--peach-mac-lemon);
     color: var(--peach-ink);
   }
+}
+
+/* These colors work with the theme's light surfaces in either system scheme. */
+html[data-theme="peach-cat"] .worktree-integrator-notice:not(.worktree-lifecycle-neutral) {
+  background: var(--peach-mac-lemon);
+  border-color: var(--peach-gold-deep);
+  color: var(--peach-ink);
+}
+html[data-theme="peach-cat"] .worktree-integration-actions .worktree-action-primary:not(:disabled) {
+  background: var(--peach-pink-main);
+  border-color: var(--peach-ink);
+  color: var(--peach-ink);
+}
+html[data-theme="peach-cat"] .worktree-error-pre {
+  background: var(--peach-bg-canvas);
+  border-color: var(--border-default);
+  color: var(--peach-ink);
 }
 
 html[data-theme="peach-cat"] :is(.message.user, .message.assistant:not(.process)) .bubble {
