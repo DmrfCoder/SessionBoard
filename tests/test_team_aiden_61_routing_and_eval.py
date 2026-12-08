@@ -121,14 +121,32 @@ class PlanADynamicRoutingTests(_IsolatedAidenTestCase):
             self.assertEqual(routed_qa['model'], 'aiden_gw/gpt-6.1-sol')
             self.assertEqual(routed_qa.get('aiden_route_tier'), 'aiden_primary')
 
-            # Rework escalation safety valve: 1-2:code with is_revision=True stays on gpt-6.2-sol
+            # Rework escalation safety valve: 1-2:code with explicit is_rework=True stays on gpt-6.2-sol
             routed_rework = team_orchestrator._route_dynamic_delegation(
                 (roles['1-2'], '按 Review 意见返修', False, None, False, None, {}, {'action_mode': 'code'}),
-                '3-1', '2-2', team_cfg=cfg, is_revision=True,
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=True,
             )
             self.assertEqual(routed_rework['model'], 'gpt-6.2-sol')
             self.assertTrue(routed_rework.get('aiden_61_rework_escalated'))
             self.assertNotIn('aiden_route_tier', routed_rework)
+
+            # Plan A narrowing: prior ops or another independent slice (is_revision=True, is_rework=False)
+            # MUST stay on aiden_gw/gpt-6.1-sol instead of falsely escalating to gpt-6.2-sol
+            routed_new_slice = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], '实现 Slice F 离线契约测试', False, None, False, None, {}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=False,
+            )
+            self.assertEqual(routed_new_slice['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_new_slice.get('aiden_route_tier'), 'aiden_primary')
+            self.assertFalse(routed_new_slice.get('aiden_61_rework_escalated'))
+
+            # _has_active_review_revise tracks unresolved REVISE vs PASS cleanly
+            self.assertFalse(team_orchestrator._has_active_review_revise({}))
+            self.assertFalse(team_orchestrator._has_active_review_revise({'s1': {'verdict': 'PASS'}}))
+            self.assertTrue(team_orchestrator._has_active_review_revise({
+                's1': {'verdict': 'PASS'},
+                's2': {'verdict': 'REVISE'},
+            }))
 
             # 2-1:code NEVER routed to Aiden 6.1 (stays gpt-6.2-sol, effort=high)
             routed_21 = team_orchestrator._route_dynamic_delegation(
