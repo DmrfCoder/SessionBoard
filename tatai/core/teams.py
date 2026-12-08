@@ -4851,6 +4851,20 @@ _ACTION_DISCIPLINES = {
         '输出严格收口：PASS 仅用 3–5 行确认已查范围与结论；REVISE 仅按严重程度列真实阻塞缺陷（文件行号 + 触发条件 + 最小改点），禁止代码复述或非阻塞风格挑刺。'
     ),
 }
+_OPS_COMPACT_OUTPUT_RULE = (
+    '精简输出与阻塞等待纪律：执行测试、构建或批跑脚本时优先使用静默/摘要参数，'
+    '通过时仅回传命令、通过/跳过计数与退出码，严禁把大段绿色日志粘贴进上下文；'
+    '长耗时命令尽量单次阻塞等待至结束，避免高频短间隔轮询。'
+)
+_LOG_TO_FILE_BATCH_RULE = (
+    '长日志落盘与分批执行纪律：真机 `logcat`、抓包或长日志先重定向写入临时文件，'
+    '仅用关键词/时间窗提取关键片段，严禁将原始长日志直接输出到对话；'
+    '多项用例按小组分批执行，保持上下文精炼。'
+)
+_CODE_TARGETED_VERIFY_RULE = (
+    '定向验证边界纪律：编码完成后仅运行与本次改动直接相关的最小定向单测确认实现成立即交卷，'
+    '勿在编码步骤内反复跑全仓慢测试或压测（全量回归与构建由运维角色统一执行）。'
+)
 
 
 def _worker_visual_guidance(role_spec):
@@ -5067,6 +5081,13 @@ def build_worker_prompt_with_delta(
             'full': '本单验证档位【全量回归 L2】：当前为交付/收口前完整验证，请执行完整回归测试套件并汇报客观的通过/跳过/失败统计。',
         }
         parts.append(verify_contracts[norm_verify])
+    if not is_coordinator:
+        if action == 'ops':
+            parts.append(_OPS_COMPACT_OUTPUT_RULE)
+        if action == 'ops' or base_role_id(role_spec.get('id') or '') == 'qa':
+            parts.append(_LOG_TO_FILE_BATCH_RULE)
+        if action == 'code' and norm_verify != 'full':
+            parts.append(_CODE_TARGETED_VERIFY_RULE)
     if archive_mode == 'coordinator_write' and effective_harness != 'cli':
         workflow_note = (
             "用户未明确要求进入研发工作流时，按独立直通执行（direct / 不进入外部多阶段交付工作流），"

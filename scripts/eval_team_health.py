@@ -422,11 +422,14 @@ def evaluate_window(
     ops_1_2_calls = 0
     ops_2_1_calls = 0
     ops_demoted_count = 0
+    ops_low_effort_count = 0
     code_demoted_from_count = 0
     low_risk_asset_demoted_count = 0
     review_routed_from_count = 0
     coordinator_rotations_count = 0
     coordinator_intra_turn_rotations_count = 0
+    ops_qa_lean_rotations_count = 0
+    disjoint_code_rotations_count = 0
     review_round_ge2_revise_count = 0
     auto_review_sharded_count = 0
     missing_review_guard_count = 0
@@ -575,6 +578,8 @@ def evaluate_window(
 
             if meta.get('ops_demoted_from'):
                 ops_demoted_count += 1
+            if meta.get('ops_effort_optimized') == 'low':
+                ops_low_effort_count += 1
             if meta.get('code_demoted_from'):
                 code_demoted_from_count += 1
                 if meta.get('code_demote_reason') == 'low_risk_assets':
@@ -583,10 +588,15 @@ def evaluate_window(
                 review_routed_from_count += 1
 
             rot_reason = str(meta.get('rotation_reason') or '').strip()
-            if meta.get('session_rotated') and rot_reason.startswith('coordinator_'):
-                coordinator_rotations_count += 1
-                if rot_reason.startswith('coordinator_intra_turn_'):
-                    coordinator_intra_turn_rotations_count += 1
+            if meta.get('session_rotated'):
+                if rot_reason.startswith('coordinator_'):
+                    coordinator_rotations_count += 1
+                    if rot_reason.startswith('coordinator_intra_turn_'):
+                        coordinator_intra_turn_rotations_count += 1
+                elif rot_reason == 'ops_qa_lean_context_rotate':
+                    ops_qa_lean_rotations_count += 1
+                elif rot_reason == 'disjoint_code_slice_fresh':
+                    disjoint_code_rotations_count += 1
 
             verdict = str(meta.get('verdict') or '').strip().upper()
             if verdict in REVIEW_PASS_VERDICTS:
@@ -646,6 +656,7 @@ def evaluate_window(
         'ops_1_2_calls': ops_1_2_calls,
         'ops_2_1_calls': ops_2_1_calls,
         'ops_demoted_count': ops_demoted_count,
+        'ops_low_effort_count': ops_low_effort_count,
         'code_demoted_from_count': code_demoted_from_count,
         'low_risk_asset_demoted_count': low_risk_asset_demoted_count,
         'review_routed_from_count': review_routed_from_count,
@@ -668,6 +679,8 @@ def evaluate_window(
         'pure_query_gate_misfires': pure_query_gate_misfires,
         'coordinator_rotations_count': coordinator_rotations_count,
         'coordinator_intra_turn_rotations_count': coordinator_intra_turn_rotations_count,
+        'ops_qa_lean_rotations_count': ops_qa_lean_rotations_count,
+        'disjoint_code_rotations_count': disjoint_code_rotations_count,
         'review_round_ge2_revise_count': review_round_ge2_revise_count,
         'auto_review_sharded_count': auto_review_sharded_count,
         'missing_review_guard_count': missing_review_guard_count,
@@ -1047,6 +1060,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     l1 = report['current']['layer1_pyramid']
     lines.append(
         f"\n> ℹ️ 角色降阶/分流记录: 运维降阶 (`ops_demoted_from`) {l1['ops_demoted_count']} 次 | "
+        f"运维低档优化 (`ops_effort_optimized=low`) {l1.get('ops_low_effort_count', 0)} 次 | "
         f"编码降阶 (`code_demoted_from`) {l1['code_demoted_from_count']} 次 | "
         f"低风险资产降阶 (`low_risk_assets`) {l1['low_risk_asset_demoted_count']} 次 | "
         f"Review 分流 (`review_routed_from`) {l1['review_routed_from_count']} 次"
@@ -1084,6 +1098,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次"
         f" (回合内 {l2['coordinator_intra_turn_rotations_count']} 次) | "
+        f"运维/QA瘦身轮换 (`ops_qa_lean_context_rotate`) {l2.get('ops_qa_lean_rotations_count', 0)} 次 | "
+        f"独立切片编码轮换 (`disjoint_code_slice_fresh`) {l2.get('disjoint_code_rotations_count', 0)} 次 | "
         f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
     )
     lines.append(

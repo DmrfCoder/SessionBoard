@@ -156,6 +156,74 @@ class ReceiptSignalsTests(unittest.TestCase):
         self.assertTrue(signals['uncontrollable_env_signal'])
         self.assertEqual(signals['heavy_ops_evidenced'], [])
 
+    def test_benign_conditional_skips_in_large_passing_suite_do_not_fail_up(self):
+        for reply in (
+            '五个关联 Go 包以相同参数重跑竞态回归，2,452 项通过、8 项跳过、无失败。',
+            '286 passed, 2 skipped, 0 failed',
+            '286 passed, 2 skipped',
+            'Ran 286 tests ... OK (skipped=2)',
+            'Ran 286 tests in 1.23s\n\nOK (skipped=2)',
+            '20 passed, 2 skipped',
+        ):
+            with self.subTest(reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertFalse(signals['has_skip_or_warning_signal'])
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertTrue(signals['has_passing_verification'])
+                self.assertEqual(signals['negative_excerpts'], [])
+
+    def test_small_suite_or_explicit_skips_and_warnings_keep_fail_up(self):
+        for reply in (
+            '5 passed, 2 skipped',
+            '20 passed, 3 skipped',
+            '2 skipped',
+            '286 passed, 2 skipped，移动端场景未覆盖',
+            '286 passed, 2 skipped，存在告警',
+            '286 passed, 2 skipped，存在风险',
+            '286 passed, 2 skipped, WARNING: fixtures excluded',
+        ):
+            with self.subTest(reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertTrue(signals['has_skip_or_warning_signal'])
+                self.assertTrue(signals['negative_excerpts'])
+
+    def test_isolated_deprecation_warning_in_passing_verification_is_benign(self):
+        for reply in (
+            'Ran 50 tests in 0.8s\n\nOK\nDeprecationWarning: deprecated target API',
+            '30 passed\nDeprecationWarning: old API',
+        ):
+            with self.subTest(reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertFalse(signals['has_skip_or_warning_signal'])
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertTrue(signals['has_passing_verification'])
+        mixed = evidence.extract_receipt_signals([{
+            'seq': 3, 'role': 'qa', 'reply': '30 passed\nDeprecationWarning: old API\nWARNING: missing env',
+        }])
+        self.assertTrue(mixed['has_skip_or_warning_signal'])
+        failing = evidence.extract_receipt_signals([{
+            'seq': 3, 'role': 'qa', 'reply': '2 failed, 30 passed\nDeprecationWarning: old API',
+        }])
+        self.assertTrue(failing['has_skip_or_warning_signal'])
+        self.assertTrue(failing['has_failure_signal'])
+
+    def test_pre_write_narrow_verify_superseded_by_clean_post_write_verification(self):
+        wave1 = {'seq': 1, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '仅跑了单测'}
+        wave2 = {'seq': 3, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '已修复边界问题'}
+        wave3 = {'seq': 5, 'role': 'ops', 'reply': '全量回归 200 passed，无失败'}
+        superseded = evidence.extract_receipt_signals([wave1, wave2, wave3])
+        self.assertFalse(superseded['has_skip_or_warning_signal'])
+        self.assertTrue(superseded['has_passing_verification'])
+        self.assertEqual(superseded['negative_excerpts'], [{
+            'seq': 1, 'role': 'coder', 'kind': 'skip_or_warning', 'text': '仅跑了单测',
+        }])
+        without_post_verify = evidence.extract_receipt_signals([wave1, wave2])
+        self.assertTrue(without_post_verify['has_skip_or_warning_signal'])
+        self.assertFalse(without_post_verify['has_passing_verification'])
+        explicit_skip = {'seq': 1, 'role': 'qa', 'reply': '2 skipped'}
+        not_superseded = evidence.extract_receipt_signals([explicit_skip, wave2, wave3])
+        self.assertTrue(not_superseded['has_skip_or_warning_signal'])
+
 
 class HeavyOperationsTests(unittest.TestCase):
     def test_each_category_and_shared_results(self):
