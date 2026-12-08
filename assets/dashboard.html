@@ -311,7 +311,7 @@
 .message.is-question-prompt .tool-steps-fold{margin:8px 0 0}
 .message.user-confirmation-card{align-self:flex-end;width:fit-content;max-width:min(88%,620px);padding:9px 12px 10px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--bg-canvas);color:var(--text-primary)}
 .user-confirmation-head{margin-bottom:6px;gap:4px 8px}
-.user-confirmation-time{font-variant-numeric:tabular-nums}
+.message-time,.user-confirmation-time{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
 .user-confirmation-head .copy-button{margin-inline-start:auto;opacity:1}
 .user-confirmation-head .copy-button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
 .user-confirmation-body{min-width:0;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
@@ -357,7 +357,7 @@
 .process-details[open] .process-pill-chev{transform:rotate(90deg)}
 .process-details[open]>summary.process-summary{margin-bottom:8px;border-color:var(--border-default)}
 .process-list{min-width:0;font-size:12.5px;line-height:1.55;margin-left:10px;padding:4px 0 4px 12px;border-left:2px solid var(--border-subtle)}
-.process-entry,.process-entry+.process-entry{position:relative;display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;margin:0;padding:4px 6px;border:0;border-radius:6px}
+.process-entry{position:relative;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;margin:0;padding:4px 6px;border:0;border-radius:6px}
 .process-entry:hover,.process-entry:focus-within{background:var(--bg-canvas);outline:0}
 .process-time{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--text-tertiary);padding-top:1px;white-space:nowrap}
 .process-content{min-width:0;overflow-wrap:anywhere;color:var(--text-secondary)}
@@ -370,7 +370,7 @@
 .subagent-live-list{margin:6px 0 2px 10px;padding:7px 10px;border-radius:10px;background:var(--blue-50);border:1px solid #DBEAFE;display:flex;flex-direction:column;gap:5px;font-size:12.5px;line-height:1.5}
 .subagent-live-card{width:100%}
 .subagent-live-card .subagent-live-list{margin-left:0}
-.subagent-live-row{display:grid;grid-template-columns:46px minmax(0,1fr);gap:8px;align-items:baseline}
+.subagent-live-row{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;align-items:baseline}
 .subagent-live-time{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#3B82F6;white-space:nowrap;font-variant-numeric:tabular-nums}
 .subagent-live-body{min-width:0;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .subagent-live-dot{width:10px;height:10px;border-width:1.6px;flex:none}
@@ -27425,9 +27425,41 @@ function processSnippet(text){
   return clean.length>52?clean.slice(0,51)+'…':clean
 }
 
-function formatMessageTime(ts){
-  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):Date.parse(ts);
-  return ms?dateTime.format(new Date(ms)):''
+const messageDateFormatters=new Map();
+
+function messageDateParts(date,formatter){
+  if(!formatter)return [date.getFullYear(),date.getMonth()+1,date.getDate()];
+  const parts=formatter.formatToParts(date);
+  return ['year','month','day'].map(type=>Number(parts.find(part=>part.type===type).value));
+}
+
+function formatMessageTime(ts,now=Date.now()){
+  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):
+    (typeof ts==='number'?ts:Date.parse(ts));
+  const date=new Date(ms);
+  if(!ms||!Number.isFinite(date.getTime()))return '';
+  const time=dateTime.format(date);
+  if(!time)return '';
+
+  const timeZone=dateTime.resolvedOptions?.().timeZone;
+  let formatter=messageDateFormatters.get(timeZone);
+  if(timeZone&&!formatter){
+    formatter=new Intl.DateTimeFormat('en-US',{
+      timeZone,calendar:'gregory',year:'numeric',month:'2-digit',day:'2-digit'
+    });
+    messageDateFormatters.set(timeZone,formatter);
+  }
+  const [year,month,day]=messageDateParts(date,formatter);
+  const [currentYear,currentMonth,currentDay]=messageDateParts(new Date(now),formatter);
+  if(year===currentYear&&month===currentMonth&&day===currentDay)return '今天 '+time;
+
+  // Use UTC only for calendar arithmetic so a DST transition cannot shift the date.
+  const yesterday=new Date(0);
+  yesterday.setUTCFullYear(currentYear,currentMonth-1,currentDay-1);
+  if(year===yesterday.getUTCFullYear()&&month===yesterday.getUTCMonth()+1&&day===yesterday.getUTCDate()){
+    return '昨天 '+time;
+  }
+  return String(month).padStart(2,'0')+'-'+String(day).padStart(2,'0')+' '+time;
 }
 
 function formatSubagentTime(ts){
@@ -28052,6 +28084,7 @@ function messageNode(item,msgKey=''){
     const time=formatMessageTime(item.timestamp);
     if(time){
       const when=document.createElement('span');
+      when.className='message-time';
       when.textContent=time;
       head.append(when)
     }
@@ -29398,12 +29431,17 @@ function optimisticNode(item){
   section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
   if(item.state==='sending')section.setAttribute('aria-busy','true');
   head.append(label,state);
-  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
+  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
     if(!Number.isNaN(d.getTime())){
-      const when=document.createElement('span');
-      when.textContent=dateTime.format(d);
-      head.append(when)
+      const time=typeof formatMessageTime==='function'?formatMessageTime(d.getTime()):
+        (typeof dateTime!=='undefined'?dateTime?.format?.(d):'');
+      if(time){
+        const when=document.createElement('span');
+        when.className='message-time';
+        when.textContent=time;
+        head.append(when)
+      }
     }
   }
   if(item.state==='moved'&&item.movedTo){
