@@ -36,7 +36,6 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from tatai import identity, paths
-from tatai.web.local_skins import LOCAL_SKIN_ASSET_RE, SKIN_PAGE_RE, SKIN_TASK_PAGE_RE
 
 HEADER_BOARD_TOKEN = 'X-Board-Token'
 HEADER_CONNECTOR_TOKEN = 'X-Tatai-Connector-Token'
@@ -403,16 +402,8 @@ def remote_path_allowed(path):
     return True
 
 
-def is_skin_page_path(path):
-    return bool(SKIN_PAGE_RE.fullmatch(path) or SKIN_TASK_PAGE_RE.fullmatch(path))
-
-
-def is_local_skin_asset_path(path):
-    return bool(LOCAL_SKIN_ASSET_RE.fullmatch(path))
-
-
 def is_page_path(path):
-    return path == '/' or bool(_TASK_PAGE_RE.fullmatch(path)) or is_skin_page_path(path)
+    return path == '/' or bool(_TASK_PAGE_RE.fullmatch(path))
 
 
 def is_preview_frame_path(path):
@@ -732,11 +723,6 @@ def authorize_request(method, path, principal, enforce):
     if method == 'GET' and path == '/auth/bootstrap':
         return None
 
-    if method in {'GET', 'HEAD'} and is_local_skin_asset_path(path):
-        if principal.authenticated and principal.kind == 'browser':
-            return None
-        return AuthError(401, 'authentication_required', '访问本机皮肤资源需要浏览器鉴权')
-
     # Public static assets and sandbox frames contain no user data.
     if method in {'GET', 'HEAD'} and is_visual_sandbox_path(path):
         return None
@@ -772,7 +758,7 @@ def authorize_request(method, path, principal, enforce):
         )
 
     # HTML dashboard entry requires an authenticated local browser cookie.
-    if method in {'GET', 'HEAD'} and is_page_path(path):
+    if method == 'GET' and is_page_path(path):
         if principal.authenticated and principal.kind == 'browser':
             return None
         return AuthError(401, 'authentication_required', unauthorized_page_html(), html=True)
