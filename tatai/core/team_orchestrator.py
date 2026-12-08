@@ -179,6 +179,9 @@ PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
 STAGE_SOFT_GATE_DURATION_SECS = 90 * 60
 STAGE_SOFT_GATE_UNCACHED_TOKENS = 3_500_000
+OPS_QA_ROTATE_CONTEXT_TOKENS = 90_000
+OPS_QA_ROTATE_TOTAL_TOKENS = 3_000_000
+DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
 
 
 class _HarnessUnavailablePause(Exception):
@@ -3550,6 +3553,7 @@ def _role_routing_metadata(role, phase_label=''):
         **({'action_mode': role['action_mode']} if role.get('action_mode') else {}),
         **({'phase_label': phase} if phase else {}),
         **({'ops_demoted_from': role['ops_demoted_from']} if role.get('ops_demoted_from') else {}),
+        **({'ops_effort_optimized': role['ops_effort_optimized']} if role.get('ops_effort_optimized') else {}),
         **({'review_routed_from': role['review_routed_from']} if role.get('review_routed_from') else {}),
         **({'code_demoted_from': role['code_demoted_from']} if role.get('code_demoted_from') else {}),
         **({'code_demote_reason': role['code_demote_reason']} if role.get('code_demote_reason') else {}),
@@ -4687,6 +4691,54 @@ def _coordinator_last_step_cold_miss(wsession, root_sid, role_id, turn_start_seq
     return (fallback_ctx_tokens, suffered_cold_miss)
 
 
+def _previous_worker_code_scope_files(root_sid, role_id, turn_start_seq) -> set[str]:
+    """Return normalized scope and changed file paths from the latest non-coordinator code reply."""
+    valid_start = (
+        turn_start_seq
+        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
+        else 0
+    )
+    for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=valid_start) or ()):
+        if entry.get('entry_kind') != 'role_reply' or entry.get('role_id') != role_id:
+            continue
+        meta = entry.get('meta') or {}
+        if meta.get('is_coordinator'):
+            continue
+        if teams.normalize_action_mode(meta.get('action_mode')) != 'code':
+            continue
+        raw_paths = []
+        raw_scope = meta.get('scope_paths')
+        if isinstance(raw_scope, str):
+            raw_paths.extend(teams.normalize_delegate_scope(raw_scope))
+        elif isinstance(raw_scope, (list, tuple, set)):
+            raw_paths.extend(teams.normalize_delegate_scope(list(raw_scope)))
+        changed = [
+            p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p
+            for p in _step_changed_files(meta)
+        ]
+        raw_paths.extend(teams.normalize_delegate_scope(changed))
+        return set(raw_paths)
+    return set()
+
+
+def _scopes_disjoint(scope_a: set[str], scope_b: set[str]) -> bool:
+    """Return True when both non-empty path sets are concrete and share no file or parent directory."""
+    if not scope_a or not scope_b:
+        return False
+    wildcards = {'.', '..', '/', '*', '**'}
+    if (scope_a & wildcards) or (scope_b & wildcards):
+        return False
+    for a in scope_a:
+        if '*' in a or '?' in a:
+            return False
+        for b in scope_b:
+            if '*' in b or '?' in b:
+                return False
+            if a == b or b.startswith(a + '/') or a.startswith(b + '/'):
+                return False
+    return True
+
+
 def _execute_role_attempt(
     board,
     root_sid,
@@ -4850,7 +4902,19 @@ def _execute_role_attempt(
             ctx_window = _safe_nonneg_int(wsession.get('context_window'))
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
             total_tokens = _safe_nonneg_int(wsession.get('total_tokens'))
-            if (
+            is_log_heavy_worker = (
+                teams.base_role_id(role.get('id') or '') in {'qa', 'ops', 'operator'}
+                or teams.normalize_action_mode(role.get('action_mode')) == 'ops'
+            )
+            if is_log_heavy_worker and (
+                ctx_tokens >= OPS_QA_ROTATE_CONTEXT_TOKENS
+                or total_tokens >= OPS_QA_ROTATE_TOTAL_TOKENS
+                or compaction_cnt >= 1
+            ):
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'ops_qa_lean_context_rotate'
+            elif (
                 isinstance(turn_start_seq, int)
                 and not isinstance(turn_start_seq, bool)
                 and turn_start_seq > 0
@@ -4868,6 +4932,18 @@ def _execute_role_attempt(
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'intra_turn_high_context'
+            if (
+                not session_rotated
+                and not is_log_heavy_worker
+                and teams.normalize_action_mode(role.get('action_mode')) == 'code'
+                and ctx_tokens >= DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS
+            ):
+                incoming_scope = set(teams.normalize_delegate_scope(scope_paths))
+                prev_scope = _previous_worker_code_scope_files(root_sid, role['id'], turn_start_seq)
+                if _scopes_disjoint(incoming_scope, prev_scope):
+                    existing_worker = None
+                    session_rotated = True
+                    rotation_reason = 'disjoint_code_slice_fresh'
     elif (
         is_coordinator
         and not is_root_worker
@@ -7310,6 +7386,29 @@ def _extract_micro_code_scope_paths(parallel_meta, brief):
     return found
 
 
+_OPS_DIAGNOSTIC_SIGNAL_RE = re.compile(
+    r'排查|定位|根因|复现|抓包|报错原因|分析原因|日志分析|为什么'
+    r'|debug|diagnos|investigat|root.?cause|stacktrace|异常原因',
+    re.IGNORECASE,
+)
+_OPS_DETERMINISTIC_ROUTINE_RE = re.compile(
+    r'单测|回归|测试|pytest|unittest|go\s+test|vitest|jest'
+    r'|构建|编译|build|打包|签名|安装|部署|发布|合回|合并'
+    r'|commit|push|git\s+|批跑|批量|脚本|wave\s*\d|建卡|提纯|重洗|验签|哈希|lint|check',
+    re.IGNORECASE,
+)
+
+
+def _is_deterministic_routine_ops(brief: str, *, is_revision: bool = False) -> bool:
+    """Return True when an ops brief is deterministic routine execution without diagnostic signals."""
+    if is_revision:
+        return False
+    text = str(brief or '').strip()
+    if not text or _OPS_DIAGNOSTIC_SIGNAL_RE.search(text):
+        return False
+    return bool(_OPS_DETERMINISTIC_ROUTINE_RE.search(text))
+
+
 def _route_dynamic_delegation(
     item,
     coordinator_id,
@@ -7410,6 +7509,19 @@ def _route_dynamic_delegation(
             routed['code_demoted_from'] = code_demoted_from
             if code_demote_reason:
                 routed['code_demote_reason'] = code_demote_reason
+    elif (
+        action == 'ops'
+        and role['id'] == '1-2'
+        and not ops_demoted_from
+        and not explicit_effort
+        and (not explicit_level or explicit_level == '1-2')
+        and _is_deterministic_routine_ops(brief, is_revision=is_revision)
+    ):
+        prev_model = routed.get('model')
+        routed = apply_step_effort_override(routed, 'low')
+        if routed.get('host') == 'antigravity' and routed.get('model') != prev_model:
+            routed['level_model_override'] = True
+        routed['ops_effort_optimized'] = 'low'
     if routing.get('auto_sharded_review'):
         routed['auto_sharded_review'] = True
     auto_shards = _safe_nonneg_int(routing.get('auto_review_shards'))
