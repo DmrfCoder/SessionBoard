@@ -5,11 +5,14 @@ Each route is one branch of the if/elif chain the do_* method had before (backen
 moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
+import faulthandler
 from ipaddress import ip_address
 import json
 import logging
 import os
 import re
+import sys
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -274,7 +277,52 @@ def get_apple_touch_icon(self, path, match):
     self.send_bytes(200, APPLE_TOUCH_ICON_PNG, 'image/png', cache='public, max-age=86400')
 
 
+HEALTH_LOCK_TIMEOUT = 2.0
+_HEALTH_DUMP_INTERVAL = 30.0
+_health_dump_guard = threading.Lock()
+_last_health_dump_at = 0.0
+
+
+def _probe_board_lock(server, timeout=None):
+    """Verify board.lock can be acquired promptly so deadlocks fail health probes."""
+    global _last_health_dump_at
+    lock = getattr(server, 'lock', None)
+    acquire = getattr(lock, 'acquire', None)
+    release = getattr(lock, 'release', None)
+    if not callable(acquire) or not callable(release):
+        return True
+    wait = HEALTH_LOCK_TIMEOUT if timeout is None else float(timeout)
+    try:
+        acquired = acquire(timeout=wait)
+    except TypeError:
+        acquired = acquire()
+    if acquired:
+        release()
+        return True
+    now = time.monotonic()
+    should_dump = False
+    with _health_dump_guard:
+        if now - _last_health_dump_at >= _HEALTH_DUMP_INTERVAL:
+            _last_health_dump_at = now
+            should_dump = True
+    if should_dump:
+        try:
+            sys.stderr.write(f'\n[health] board.lock acquire timed out after {wait:.1f}s; dumping all threads:\n')
+            sys.stderr.flush()
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception:
+            pass
+    return False
+
+
 def get_health(self, path, match):
+    if not _probe_board_lock(self.server):
+        self.send_json(503, {
+            'error': 'board_lock_timeout',
+            'service': identity.SERVICE,
+            'pid': RUNTIME['pid'],
+        })
+        return
     status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
         'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
         'observed_since': self.server.observed_since}

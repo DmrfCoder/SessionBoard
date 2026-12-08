@@ -1388,15 +1388,23 @@ def _latest_deploy_handoff(board, sid, armed_at):
     return ''
 
 
-def _record_agent_deploy_handoff(board, sid, store, record, result):
+def _read_agent_deploy_handoff(board, sid, record):
+    meta = record['meta']
+    if not meta.get('auto_merge_armed_at') or meta.get('auto_merge_internal') or meta.get('deploy_declined'):
+        return ''
+    try:
+        return _latest_deploy_handoff(board, sid, meta['auto_merge_armed_at']) or ''
+    except Exception:
+        _LOG.warning('Unable to read assistant deployment handoff for %s', sid, exc_info=True)
+        return ''
+
+
+def _record_agent_deploy_handoff(board, sid, store, record, result, *, summary=None):
     meta = record['meta']
     if not meta.get('auto_merge_armed_at') or meta.get('auto_merge_internal') or meta.get('deploy_declined'):
         return
-    try:
-        summary = _latest_deploy_handoff(board, sid, meta['auto_merge_armed_at'])
-    except Exception:
-        _LOG.warning('Unable to read assistant deployment handoff for %s', sid, exc_info=True)
-        return
+    if summary is None:
+        summary = _read_agent_deploy_handoff(board, sid, record)
     if not summary:
         return
     with board.lock:
@@ -1505,6 +1513,11 @@ def _run_auto_merge(board, sid, record, store, job, lease):
                 blocker = 'git_error'
             if blocker not in {'main_repo_dirty', 'main_checkout_busy'}:
                 meta.update(dirty_files=[], dirty_count=0, busy_sessions=[])
+            # Read transcript handoff outside board.lock to preserve lock order
+            # (_session_transcript_lock -> board.lock) and avoid AB-BA deadlocks.
+            handoff_summary = ''
+            if state == 'merged' or result.get('reason') == 'no_changes' or blocker == 'merge_conflict':
+                handoff_summary = _read_agent_deploy_handoff(board, sid, record)
             with board.lock:
                 current_lease = store.get_repo_lease(root)
                 if not current_lease or _merge_lease_keys(current_lease) != _merge_lease_keys(lease):
@@ -1516,9 +1529,9 @@ def _run_auto_merge(board, sid, record, store, job, lease):
                         state, blocker, message = 'blocked', cause, _TURN_BLOCK_MESSAGES[cause]
                     elif phase in {'waiting_input', 'completed'}:
                         state, message = 'pending', '等待本轮输入或确认完成后继续合回'
-                if same_turn and (state == 'merged' or result.get('reason') == 'no_changes'
-                                  or blocker == 'merge_conflict'):
-                    _record_agent_deploy_handoff(board, sid, store, record, result)
+                if same_turn and handoff_summary and (state == 'merged' or result.get('reason') == 'no_changes'
+                                                      or blocker == 'merge_conflict'):
+                    _record_agent_deploy_handoff(board, sid, store, record, result, summary=handoff_summary)
                 current_meta = store.get_worktree(record_id)['meta'] if same_turn else {}
                 deferred = current_meta.get('deferred_deploy') or {}
                 deploy = job['deploy_requested'] or bool(
