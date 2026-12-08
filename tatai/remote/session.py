@@ -276,7 +276,7 @@ class SecureSession:
         if self._last_stream >= MAX_STREAM_ID:
             raise ValueError('stream ids exhausted; reconnect')
         stream_id = self._last_stream + 1
-        frame = mux.encode_request(stream_id, method, path, headers, body_length)
+        frame = mux.encode_request(stream_id, method, path, headers, body_length, self.version)
         self._last_stream = stream_id
         stream = _Stream(stream_id)
         stream.body_length = body_length
@@ -290,7 +290,7 @@ class SecureSession:
         stream = self._stream(stream_id)
         if self.role != 'agent' or stream.responded:
             raise ValueError('response already sent')
-        self._queue.append(mux.encode_response(stream_id, status, headers, end_stream))
+        self._queue.append(mux.encode_response(stream_id, status, headers, end_stream, self.version))
         stream.responded = True
         if end_stream:
             stream.local_end = True
@@ -404,7 +404,7 @@ class SecureSession:
         if self.state == 'closed':
             return []
         try:
-            frame = mux.parse_frame(self._records.open(record))
+            frame = mux.parse_frame(self._records.open(record), self.version)
             self._last_received = now
             return self._handle(frame)
         except RelayProtocolError as exc:

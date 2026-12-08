@@ -7,6 +7,8 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
+  if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
   const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
@@ -140,6 +142,9 @@ function select(id,markAsRead=false,opts=null){
     }
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
+        void refreshSessionTeamDetail(id,{force:!!task.team.slim});
+      }
       if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);

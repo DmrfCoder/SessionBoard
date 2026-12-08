@@ -949,6 +949,30 @@ test('hidden deployment shows the live phase, locks Git actions, and can retry w
   assert.match(detail.textContent, /等待主干空闲后在主干目录自动部署/);
 });
 
+test('deployment events show remote sync receipts and whether the post-deploy commit was pushed', () => {
+  const {context} = setup(() => reply({ok: true}), {session_id: 'parent'});
+  vm.runInContext(legacy('messages.js'), context);
+  const event = {batch_id: 'batch', batch_seq: 1, event_state: 'completed'};
+  const syncReceipt = pre_deploy_sync => context.worktreeDeployEventNode({...event, pre_deploy_sync})
+    .querySelector('.worktree-pre-deploy-sync');
+  for (const [receipt, message, role] of [
+    [{state: 'synced', message: '已合并并推送上游'}, '已合并并推送上游', undefined],
+    [{state: 'pushed'}, '部署前已推送远端', undefined],
+    [{state: 'up_to_date'}, '部署前已与远端对齐', undefined],
+    [{state: 'blocked', message: '合并冲突 <请检查>'}, '合并冲突 <请检查>', 'alert'],
+    [{state: 'skipped', reason: 'no_upstream'}, '已跳过部署前远端同步', undefined],
+  ]) {
+    const node = syncReceipt(receipt);
+    assert.equal(node.textContent, message);
+    assert.equal(node.attributes.role, role);
+  }
+  assert.ok(!syncReceipt({state: 'skipped', reason: 'disabled', message: '已关闭'}));
+  assert.ok(!syncReceipt(undefined));
+  const postCommit = {state: 'committed', branch: 'main', commit: '1234567890abcdef'};
+  assert.match(context.worktreePostDeployCommit({...postCommit, pushed: true}).textContent, /12345678，已推送远端/);
+  assert.match(context.worktreePostDeployCommit(postCommit).textContent, /12345678，未自动推送远端/);
+});
+
 test('deployment milestones and conclusions stay visible while child steps fold by deployment', () => {
   const task = {session_id: 'parent', status: 'completed', team: {enabled: true, status: 'idle'}};
   const {context} = setup(() => reply({ok: true}), task);
@@ -1359,7 +1383,7 @@ test('post-deploy commit defaults to on, saves independently, and reports a remo
     const button = label => commitCard().findAll(withText('button', label))[0];
     assert.equal(root.children.indexOf(commitCard()), root.children.indexOf(mergeCard()) + 1);
     assert.ok(commitCard().findAll(withText('h4', '全量部署后自动提交主干'))[0]);
-    assert.match(commitCard().textContent, /默认开启.*不自动推送远端/);
+    assert.match(commitCard().textContent, /默认开启.*开启远端同步时自动推送，关闭时仅保留本地提交/);
     assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
     assert.equal(requests.filter(request => request.url === '/api/worktrees' && request.method === 'GET').length, 1);
 
@@ -1384,6 +1408,49 @@ test('post-deploy commit defaults to on, saves independently, and reports a remo
         ['已开启 全量部署后自动提交主干', 'ok'],
       ]);
     }
+    tab.destroy();
+  }
+});
+
+test('pre-deploy sync defaults to on, saves independently, and rolls back a denied relay change', async () => {
+  const {createHostsTab} = await import('../web/src/settings/hosts-tab.js');
+  for (const isRelay of [false, true]) {
+    const root = new Element('div');
+    const writes = [];
+    const settings = {auto_merge_on_complete: false, auto_commit_main_after_deploy: false};
+    const net = {
+      async request(url, options) {
+        if (url === '/api/worktrees/settings') {
+          assert.equal(options.method, 'POST');
+          writes.push(JSON.parse(options.body));
+          if (isRelay) return reply({ok: false, error: 'remote_cap'}, 403);
+          Object.assign(settings, writes.at(-1));
+        }
+        return reply({ok: true, settings});
+      },
+    };
+    const tab = createHostsTab({net, doc: document, isRelay});
+    await tab.mount(root);
+    const card = section => root.findAll(node => node.dataset.section === section)[0];
+    const commitCard = () => card('worktree-auto-commit-deploy');
+    const syncCard = () => card('worktree-sync-remote-deploy');
+    const button = label => syncCard().findAll(withText('button', label))[0];
+    assert.equal(root.children.indexOf(syncCard()), root.children.indexOf(commitCard()) + 1);
+    assert.ok(syncCard().findAll(withText('h4', '部署前同步并推送远端'))[0]);
+    assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
+    await button('关闭').fire('click');
+    assert.deepEqual(writes, [{sync_remote_before_deploy: false}]);
+    assert.match(commitCard().textContent, /默认关闭/);
+    assert.match(card('worktree-auto-merge').textContent, /默认关闭/);
+    if (isRelay) {
+      const error = syncCard().findAll(node => node.attributes.role === 'alert')[0];
+      assert.match(error.textContent, /当前设备无权修改全局 Worktree 设置/);
+    } else {
+      assert.equal(button('关闭').attributes['aria-pressed'], 'true');
+      await button('开启（默认）').fire('click');
+      assert.deepEqual(writes.at(-1), {sync_remote_before_deploy: true});
+    }
+    assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
     tab.destroy();
   }
 });

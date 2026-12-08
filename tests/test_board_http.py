@@ -1,6 +1,8 @@
 """Run the standalone HTTP surface without opening a real host or sending messages."""
 import base64
 from contextlib import closing
+import gzip
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -91,6 +93,56 @@ class BoardHTTPTest(unittest.TestCase):
     def messages(self, sid=SID, query=''):
         status, payload = self.call(f'/api/sessions/{sid}/messages{query}')
         return status, json.loads(payload)
+
+    def test_session_json_etag_revalidates_before_compression(self):
+        def fetch(method='GET', **headers):
+            with closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+                conn.request(method, '/api/sessions', headers=headers)
+                response = conn.getresponse()
+                return response.status, dict(response.getheaders()), response.read()
+
+        self.board.sessions[SID]['title'] = '会话' * 1024
+        status, headers, plain = fetch()
+        self.assertEqual(status, 200)
+        tag = '"' + hashlib.sha256(plain).hexdigest()[:24] + '"'
+        self.assertEqual(headers['ETag'], tag)
+        status, headers, body = fetch(**{'Accept-Encoding': 'gzip'})
+        self.assertEqual((status, headers['ETag'], headers['Content-Encoding']), (200, tag, 'gzip'))
+        self.assertEqual(gzip.decompress(body), plain)
+        for method in ('GET', 'HEAD'):
+            with self.subTest(method=method):
+                with patch.object(web_handler.gzip, 'compress', side_effect=AssertionError('304 ran gzip')):
+                    status, headers, body = fetch(method, **{'If-None-Match': f'"other", W/{tag}', 'Accept-Encoding': 'gzip'})
+                self.assertEqual((status, body), (304, b''))
+                self.assertEqual(headers['ETag'], tag)
+                self.assertEqual(headers['Cache-Control'], 'no-store')
+                self.assertEqual(headers['Vary'], 'Accept-Encoding')
+                self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                self.assertNotIn('Content-Encoding', headers)
+        self.board.sessions[SID]['title'] = '已更新'
+        status, headers, body = fetch(**{'If-None-Match': tag})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(headers['ETag'], tag)
+        self.assertEqual(json.loads(body)['sessions'][0]['title'], '已更新')
+
+    def test_summary_badge_metrics_count_pending_and_attention_once(self):
+        self.board.sessions.update({
+            NATIVE_SID: {'session_id': NATIVE_SID, 'created_by_board': True, 'status': 'running'},
+            WORKER_SID: {'session_id': WORKER_SID, 'created_by_board': True, 'status': 'running', 'needs_input': True},
+            'waiting': {'session_id': 'waiting', 'created_by_board': True, 'status': 'completed', 'awaiting': 'other'},
+            'archived': {'session_id': 'archived', 'created_by_board': True, 'status': 'completed', 'needs_input': True},
+        })
+        self.board.sessions[SID]['awaiting'] = 'question'
+        self.board.archived_sessions['archived'] = 2
+        status, raw = self.call('/api/summary')
+        self.assertEqual(status, 200)
+        doc = json.loads(raw)
+        self.assertEqual(
+            {k: doc[k] for k in ('total_count', 'running_count', 'unread_count', 'pending_count',
+                                  'active_running_count', 'attention_count')},
+            {'total_count': 4, 'running_count': 2, 'unread_count': 1, 'pending_count': 2,
+             'active_running_count': 1, 'attention_count': 3},
+        )
 
     def test_teams_catalog_returns_only_the_current_default_preset_and_role_templates(self):
         status, body = self.call('/api/teams/catalog')

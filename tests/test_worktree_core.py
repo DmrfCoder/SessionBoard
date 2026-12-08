@@ -219,19 +219,27 @@ class WorktreeCoreTests(GitWorktreeFixture):
         merge = 'auto_merge_on_complete'
         commit = 'auto_commit_main_after_deploy'
         isolated = 'enforce_isolated_writes'
-        self.assertEqual(self.store.get_settings(), {merge: True, commit: True, isolated: True})
-        self.assertEqual(self.store.set_settings({merge: False}), {merge: False, commit: True, isolated: True})
-        self.assertEqual(self.store.set_settings({commit: False}), {merge: False, commit: False, isolated: True})
+        sync = 'sync_remote_before_deploy'
+        self.assertEqual(self.store.get_settings(), {merge: True, commit: True, isolated: True, sync: True})
         self.assertEqual(
-            self.store.set_settings({merge: True, commit: False}), {merge: True, commit: False, isolated: True},
+            self.store.set_settings({merge: False}), {merge: False, commit: True, isolated: True, sync: True},
         )
-        for key in (merge, commit):
+        self.assertEqual(
+            self.store.set_settings({commit: False}), {merge: False, commit: False, isolated: True, sync: True},
+        )
+        self.assertEqual(
+            self.store.set_settings({merge: True, commit: False, sync: False}),
+            {merge: True, commit: False, isolated: True, sync: False},
+        )
+        for key in (merge, commit, sync):
             for invalid in (None, 0, 1, 'false', [], {}):
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     self.store.set_settings({key: invalid})
         with self.assertRaises(ValueError):
             self.store.set_settings({merge: False, 'unknown': True})
-        self.assertEqual(get_worktree_store(self.data).get_settings(), {merge: True, commit: False, isolated: True})
+        self.assertEqual(
+            get_worktree_store(self.data).get_settings(), {merge: True, commit: False, isolated: True, sync: False},
+        )
 
     def test_auto_merge_no_changes_and_disabled_recheck_do_not_commit(self):
         row, path = self.create()

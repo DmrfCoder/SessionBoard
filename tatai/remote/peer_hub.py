@@ -7,6 +7,7 @@ proxying HTTP and SSE streams transparently under ``/api/peers/<agent_id>/api/..
 """
 
 import asyncio
+from collections import OrderedDict
 import concurrent.futures
 import errno
 import json
@@ -19,6 +20,7 @@ import stat
 import threading
 import time
 from urllib.parse import urlsplit
+import zlib
 
 from . import envelope
 from .backend import available as crypto_available
@@ -27,9 +29,11 @@ from .constants import (
     ErrorCode,
     ID_SIZE,
     MAX_ENVELOPE_SIZE,
+    MAX_RESPONSE_BODY,
     PING_SIZE,
     PUBLIC_KEY_SIZE,
-    REQUEST_HEADERS,
+    SUPPORTED_VERSIONS,
+    request_headers_for,
 )
 from .errors import RelayProtocolError
 from .handshake import DeviceHandshake
@@ -57,7 +61,9 @@ PEERS_FILE_VERSION = 1
 MAX_BOUND_PEERS = 16
 HANDSHAKE_TIMEOUT = 15.0
 OPEN_TIMEOUT = 12.0
-SUMMARY_PROBE_INTERVAL = 25.0
+SUMMARY_PROBE_INTERVAL = 60.0
+ETAG_CACHE_ENTRIES = 32
+ETAG_CACHE_BYTES = 2 * 1024 * 1024
 IDLE_PING_SECONDS = 25.0
 IDLE_TIMEOUT_SECONDS = 75.0
 
@@ -231,7 +237,7 @@ class PeerStore:
 
 
 class _StreamState:
-    __slots__ = ('stream_id', 'sse_queue', 'response_future', 'status', 'headers', 'body', 'done')
+    __slots__ = ('stream_id', 'sse_queue', 'response_future', 'status', 'headers', 'body', 'inflater', 'done')
 
     def __init__(self, stream_id, *, sse_queue=None, response_future=None):
         self.stream_id = stream_id
@@ -240,6 +246,7 @@ class _StreamState:
         self.status = None
         self.headers = ()
         self.body = bytearray()
+        self.inflater = None
         self.done = False
 
 
@@ -276,9 +283,10 @@ class _PeerWorker:
         self._ws = None
         self._session = None
         self._streams = {}
+        self._etag_cache = OrderedDict()
+        self._etag_cache_bytes = 0
         self._connected_event = None
         self._window_event = None
-        self._last_probe_at = 0.0
 
     def snapshot(self):
         with self._lock:
@@ -400,6 +408,8 @@ class _PeerWorker:
             finally:
                 self._session = None
                 self._ws = None
+                self._etag_cache.clear()
+                self._etag_cache_bytes = 0
                 if self._connected_event is not None:
                     self._connected_event.clear()
                 if self._window_event is not None:
@@ -461,7 +471,8 @@ class _PeerWorker:
             if env.type != EnvelopeType.CLIENT_OPENED:
                 return 'interrupted', False
 
-            hs = DeviceHandshake(self.agent_id, self.agent_public, self.identity, SystemRandomness())
+            hs = DeviceHandshake(self.agent_id, self.agent_public, self.identity, SystemRandomness(),
+                                 versions=SUPPORTED_VERSIONS)
             await ws.send(envelope.encode_client_data(hs.start()))
 
             reply_payload = await self._recv_client_data(ws, timeout=HANDSHAKE_TIMEOUT)
@@ -596,6 +607,9 @@ class _PeerWorker:
                         st.sse_queue.put_nowait(('head', (ev.status, ev.headers)))
                     except asyncio.QueueFull:
                         pass
+                elif session.version >= 2 and not ev.end_stream and dict(ev.headers).get('content-encoding') == 'gzip':
+                    st.inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    st.headers = tuple((k, v) for k, v in ev.headers if k not in ('content-encoding', 'content-length'))
                 if ev.end_stream:
                     self._finish_stream(st)
             elif isinstance(ev, DataReceived):
@@ -616,8 +630,14 @@ class _PeerWorker:
                     if ev.end_stream:
                         self._finish_stream(st)
                 else:
-                    if ev.data:
-                        st.body.extend(ev.data)
+                    try:
+                        self._append_response_data(st, ev.data, ev.end_stream)
+                    except PeerError as err:
+                        session.cancel(ev.stream_id)
+                        self._streams.pop(ev.stream_id, None)
+                        if not st.response_future.done():
+                            st.response_future.set_exception(err)
+                        continue
                     if ev.end_stream:
                         self._finish_stream(st)
             elif isinstance(ev, StreamCancelled):
@@ -633,6 +653,20 @@ class _PeerWorker:
                         except asyncio.QueueFull:
                             pass
         return False, None
+
+    @staticmethod
+    def _append_response_data(st, data, end_stream):
+        remaining = MAX_RESPONSE_BODY - len(st.body)
+        if st.inflater is not None:
+            try:
+                data = st.inflater.decompress(data, remaining + 1)
+            except zlib.error:
+                raise PeerError('远程 gzip 响应无效', status=502, code='invalid_gzip') from None
+        if len(data) > remaining:
+            raise PeerError('远程响应超过大小上限', status=502, code='response_too_large')
+        if st.inflater is not None and (st.inflater.unused_data or (end_stream and not st.inflater.eof)):
+            raise PeerError('远程 gzip 响应无效', status=502, code='invalid_gzip')
+        st.body.extend(data)
 
     def _finish_stream(self, st):
         self._streams.pop(st.stream_id, None)
@@ -665,8 +699,20 @@ class _PeerWorker:
 
     async def request_http(self, method, path_with_query, headers=(), body=b'', timeout=25.0):
         session = await self._ensure_connected(timeout=min(8.0, timeout))
-        clean_headers = tuple((k.lower(), str(v)) for k, v in headers if k.lower() in REQUEST_HEADERS)
+        allowed = request_headers_for(session.version)
+        clean_headers = [(k.lower(), str(v)) for k, v in headers if k.lower() in allowed]
         body_bytes = bytes(body or b'')
+        cache_key = cached = None
+        if session.version >= 2:
+            names = {k for k, _ in clean_headers}
+            if 'accept-encoding' not in names:
+                clean_headers.append(('accept-encoding', 'gzip'))
+            if method == 'GET' and not body_bytes and 'if-none-match' not in names:
+                cache_key = (path_with_query, tuple(sorted(clean_headers)))
+                cached = self._etag_cache.get(cache_key)
+                if cached is not None:
+                    self._etag_cache.move_to_end(cache_key)
+                    clean_headers.append(('if-none-match', cached[0]))
         try:
             stream_id = session.open_request(method, path_with_query, clean_headers, len(body_bytes))
         except ValueError as exc:
@@ -705,8 +751,18 @@ class _PeerWorker:
                 await self._flush_session()
                 remaining = timeout
             status, resp_headers, resp_body = await asyncio.wait_for(fut, timeout=remaining)
+            if cache_key is not None:
+                tag = dict(resp_headers).get('etag')
+                if status == 304:
+                    if cached is None or tag != cached[0]:
+                        raise PeerError('远程缓存校验响应无效', status=502, code='invalid_etag_response')
+                    status, resp_headers, resp_body = 200, cached[1], cached[2]
+                elif self._session is session:
+                    self._remember_response(cache_key, tag if status == 200 else None, resp_headers, resp_body)
             if path_with_query == '/api/sessions' and status == 200:
                 self._ingest_sessions_metrics(resp_body)
+            if path_with_query == '/api/summary' and status == 200:
+                self._ingest_summary_metrics(resp_body)
             return status, resp_headers, resp_body
         except asyncio.TimeoutError:
             self._streams.pop(stream_id, None)
@@ -716,6 +772,18 @@ class _PeerWorker:
             except Exception:
                 pass
             raise PeerError('远程电脑响应超时', status=504, code='peer_timeout') from None
+
+    def _remember_response(self, key, tag, headers, body):
+        old = self._etag_cache.pop(key, None)
+        if old is not None:
+            self._etag_cache_bytes -= len(old[2])
+        if not tag or len(body) > ETAG_CACHE_BYTES:
+            return
+        self._etag_cache[key] = (tag, headers, body)
+        self._etag_cache_bytes += len(body)
+        while len(self._etag_cache) > ETAG_CACHE_ENTRIES or self._etag_cache_bytes > ETAG_CACHE_BYTES:
+            _, (_, _, evicted) = self._etag_cache.popitem(last=False)
+            self._etag_cache_bytes -= len(evicted)
 
     async def open_sse(self, path_with_query):
         session = await self._ensure_connected(timeout=8.0)
@@ -770,11 +838,28 @@ class _PeerWorker:
 
     async def _probe_summary_quiet(self):
         try:
-            status, _, body = await self.request_http('GET', '/api/sessions', (('accept', 'application/json'),), b'', timeout=12.0)
-            if status == 200:
-                self._ingest_sessions_metrics(body)
+            headers = (('accept', 'application/json'),)
+            status, _, _ = await self.request_http('GET', '/api/summary', headers, timeout=12.0)
+            if status in (403, 404):
+                await self.request_http('GET', '/api/sessions', headers, timeout=12.0)
         except Exception:
             pass
+
+    def _ingest_summary_metrics(self, body):
+        try:
+            doc = json.loads(body)
+            total = doc['total_count']
+            unread = doc['unread_count']
+            pending = doc.get('pending_count', doc.get('needs_action_count'))
+            running = doc.get('active_running_count', doc.get('running_count'))
+            attention = doc.get('attention_count', unread + pending)
+            metrics = {'total': total, 'running': running, 'unread': unread, 'pending': pending, 'attention': attention}
+            if all(type(value) is int and value >= 0 for value in metrics.values()):
+                with self._lock:
+                    self.metrics = metrics
+                    self.last_sync_at = time.time()
+        except (ValueError, TypeError, KeyError):
+            return
 
 
 class PeerHub:
@@ -1061,7 +1146,7 @@ class PeerHub:
             timeout=timeout + 2.0,
         )
 
-    def stream_sse(self, agent_id, path_with_query, write_chunk, *, max_seconds=300.0):
+    def stream_sse(self, agent_id, path_with_query, write_chunk, *, max_seconds=1800.0):
         """Bridge a peer's encrypted ``/api/events`` SSE stream to a blocking HTTP handler callback."""
         with self._lock:
             worker = self._workers.get(agent_id)

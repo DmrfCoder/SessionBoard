@@ -248,11 +248,13 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
             'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit',
         )}
         base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
-                'deploy_session_id': child_sid, 'source_sessions': _integrator_batch_sources(batch, latest_title)}
+                'deploy_session_id': child_sid, 'source_sessions': _integrator_batch_sources(batch, latest_title),
+                'pre_deploy_sync': batch.get('pre_deploy_sync')}
         if batch['started_at'] or batch['state'] == 'queued':
             events.append({
                 **base, 'event_state': 'running' if batch['started_at'] else 'queued',
-                'timestamp': batch['started_at'] or batch['queued_at'], 'text': '正在准备或执行主干部署',
+                'timestamp': batch['started_at'] or batch['queued_at'],
+                'text': (batch['message'] if batch['state'] == 'queued' else None) or '正在准备或执行主干部署',
             })
         if batch['completed_at']:
             events.append({

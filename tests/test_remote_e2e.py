@@ -178,6 +178,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/approvals', True),
         ('/api/approvals/' + TICKET_SAMPLE, True),
         ('/api/sessions', True),
+        ('/api/sessions?detail=full', True),
         ('/api/sessions/search?q=hello&limit=50&include_archived=0', True),
         ('/api/events', True),
         ('/api/models', True),
@@ -212,6 +213,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/worktrees', True),
         (f'/api/sessions/{SID}/worktree/status', True),
         (f'/api/sessions/{SID}/worktree/diff?file=src%2FREADME.md', True),
+        (f'/api/sessions/{SID}/team', True),
         ('/api/shares', True),
         ('/api/share/session', False),
         ('/api/feishu/status', True),
@@ -1418,6 +1420,7 @@ if DEPS:
             self.devices.append(dev)
             accepted = dev.handshake(identity, pair_res.agent_public)
             self.assertEqual(accepted.agent_name, '塔台联调机')
+            self.assertEqual(dev.session.version, 2)
 
             # 3. Sessions, summary, messages (?since=), inline transcript image, file preview & raw download.
             st, _, raw = dev.request('GET', '/api/sessions')
@@ -1432,12 +1435,16 @@ if DEPS:
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(raw)['remote']['state'], 'online')
 
-            st, _, raw = dev.request('GET', f'/api/sessions/{SID}/messages')
+            messages_path = f'/api/sessions/{SID}/messages'
+            st, headers, raw = dev.request('GET', messages_path)
             self.assertEqual(st, 200)
             msg_payload = json.loads(raw)
             self.assertEqual(len(msg_payload['messages']), 2)
             self.assertIn(SECRET_MSG, msg_payload['messages'][0]['text'])
             self.assertEqual(msg_payload['messages'][0]['images'][0]['url'], f'/api/sessions/{SID}/images/0/0')
+            tag = headers['etag']
+            st, headers, raw = dev.request('GET', messages_path, [('if-none-match', tag)])
+            self.assertEqual((st, headers['etag'], raw), (304, tag, b''))
 
             st, _, raw = dev.request('GET', f'/api/sessions/{SID}/messages?since=1')
             self.assertEqual(st, 200)
@@ -1600,6 +1607,7 @@ if DEPS:
             self.assertEqual(json.loads(raw)['settings'], {
                 'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': False,
                 'enforce_isolated_writes': True,
+                'sync_remote_before_deploy': True,
             })
             st, _, raw = dev.request('GET', '/api/worktrees')
             self.assertEqual(st, 200, raw)

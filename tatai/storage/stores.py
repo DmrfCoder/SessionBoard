@@ -670,6 +670,7 @@ class WorktreeStore:
     _SETTINGS_KEY = 'worktree_settings'
     _SETTINGS_DEFAULTS = {
         'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
+        'sync_remote_before_deploy': True,
     }
     _WORKTREE_FIELDS = frozenset({
         'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',
@@ -1136,16 +1137,19 @@ class WorktreeStore:
             return self._cleanup_expired_leases_in_tx(conn, time.time(), str(repo_root) if repo_root is not None else None)
 
     def renew_repo_lease(self, repo_root, *, holder_kind, holder_id, lease_ttl=120.0, acquired_at=None):
-        ttl = self._lease_ttl(lease_ttl)
         with self._write() as conn:
-            now = time.time()
-            sql = """UPDATE worktree_repo_leases SET heartbeat_at=?, expires_at=?
-                     WHERE repo_root=? AND holder_kind=? AND holder_id=? AND expires_at>?"""
-            params = (now, now + ttl, str(repo_root), holder_kind, holder_id, now)
-            if acquired_at is not None:
-                sql += ' AND acquired_at=?'
-                params += (acquired_at,)
-            return conn.execute(sql, params).rowcount == 1
+            return self._renew_repo_lease_in_tx(conn, repo_root, holder_kind=holder_kind, holder_id=holder_id,
+                                                lease_ttl=lease_ttl, acquired_at=acquired_at)
+
+    def _renew_repo_lease_in_tx(self, conn, repo_root, *, holder_kind, holder_id, lease_ttl, acquired_at=None):
+        now = time.time()
+        sql = """UPDATE worktree_repo_leases SET heartbeat_at=?, expires_at=?
+                 WHERE repo_root=? AND holder_kind=? AND holder_id=? AND expires_at>?"""
+        params = (now, now + self._lease_ttl(lease_ttl), str(repo_root), holder_kind, holder_id, now)
+        if acquired_at is not None:
+            sql += ' AND acquired_at=?'
+            params += (acquired_at,)
+        return conn.execute(sql, params).rowcount == 1
 
     def release_repo_lease(self, repo_root, *, holder_kind, holder_id, acquired_at=None):
         with self._write() as conn:

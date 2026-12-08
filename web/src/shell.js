@@ -26,6 +26,7 @@ import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
 import { parseShareLink } from './relay/share_auth.js';
 import { createComputerPool } from './remote/computer-pool.js';
+import { createTabRelay } from './remote/tab-relay.js';
 import { COPY } from './remote/copy.js';
 import { RelayConnection } from './remote/connection.js';
 import { h, overlay } from './remote/dom.js';
@@ -43,9 +44,11 @@ import { createSettings } from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import { createTabBadge } from './tab-badge.js';
+import { createThemeManager } from './themes/index.js';
 
 const win = globalThis;
 const doc = win.document;
+const themes = createThemeManager({document: doc, window: win});
 const loc = win.location;
 
 const explicitBase = readShellBase(doc, loc.pathname || '');
@@ -88,15 +91,17 @@ function saveShareNickname(name) {
   return cleaned;
 }
 
-const primaryConnection = isShareRoute
+const tabRelay = !isShareRoute ? createTabRelay({endpoint, keys, doc, win}) : null;
+const managedPrimary = tabRelay?.createManagedRelay();
+const primaryConnection = managedPrimary?.connection ?? (isShareRoute
   ? new ShareRelayConnection({
       url: endpoint,
       link: parsedShareLink,
       nickname: readSavedShareNickname(),
     })
-  : new RelayConnection({url: endpoint, store: keys});
+  : new RelayConnection({url: endpoint, store: keys}));
 let activeConnection = primaryConnection;
-const primaryTransport = createRelayTransport({connection: primaryConnection, document: doc});
+const primaryTransport = managedPrimary?.transport ?? createRelayTransport({connection: primaryConnection, document: doc});
 
 const capabilities = createCapabilities({isRelay: true});
 const net = createNet(primaryTransport);
@@ -120,6 +125,7 @@ if (!isShareRoute) {
     initialScopeId,
     primaryConnection,
     primaryTransport,
+    tabRelay,
     net,
     onActiveConnectionChange(conn, rec) {
       activeConnection = conn;
@@ -140,6 +146,7 @@ const settings = createSettings({
   isRelay: true,
   activeComputerName: () => pool?.active?.()?.name || '',
   document: doc,
+  themes,
 });
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc, onNotify: toast.show})
 const onboarding = createOnboarding({net, i18n, isRelay: true, document: doc, onNotify: toast.show});
@@ -192,6 +199,7 @@ win.Tatai = {
   visual,
   approvals,
   settings,
+  themes,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
@@ -209,8 +217,12 @@ function resumeRelay(options) {
 }
 
 listenForWake(doc, win, (options) => {
+  pool?.resumeBackgroundProbes();
   if (typeof win.resume === 'function') win.resume(options);
   else resumeRelay(options);
+}, () => {
+  win.pauseLiveUpdates?.();
+  pool?.pauseBackgroundProbes();
 });
 win.addEventListener('pagehide', (event) => {
   if (!event.persisted) {
@@ -221,11 +233,13 @@ win.addEventListener('pagehide', (event) => {
     mermaid.dispose();
     visual.dispose();
     settings.close();
+    themes.dispose();
     health.destroy();
     onboarding.close();
     toast.dispose();
     if (pool) pool.dispose();
     else primaryTransport.dispose();
+    tabRelay?.dispose();
   }
 });
 

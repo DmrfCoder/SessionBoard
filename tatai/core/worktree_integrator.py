@@ -208,7 +208,7 @@ def _update_sources(store, conn, row, batch):
         )
 
 
-def _save_batch(store, conn, row, batch, *, new=False):
+def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
     meta = row['meta']
     batches = [*(_batches(row)[:-1] if not new else _batches(row)), batch]
     meta = {**meta, 'batches': batches, 'manual_request': None,
@@ -219,7 +219,7 @@ def _save_batch(store, conn, row, batch, *, new=False):
                   active_batch_id=batch['batch_id'] if active else None,
                   active_run_session_id=batch['run_session_id'] if active else None)
     if state == 'settled':
-        fields['last_deployed_commit'] = batch['target_commit']
+        fields['last_deployed_commit'] = deployed_commit or batch['target_commit']
     _save_integrator(store, conn, row, **fields)
     _update_sources(store, conn, row, batch)
     if not active:
@@ -230,7 +230,8 @@ def _save_batch(store, conn, row, batch, *, new=False):
         )
 
 
-def _finish(board, root, batch_id, *, error=None, receipt=None, restart_lost=False):
+def _finish(board, root, batch_id, *, error=None, receipt=None, pre_deploy_sync=None, deployed_commit=None,
+            restart_lost=False):
     store = _store(board)
     with board.lock, store._write() as conn:
         row = _read_integrator(store, conn, root)
@@ -248,7 +249,9 @@ def _finish(board, root, batch_id, *, error=None, receipt=None, restart_lost=Fal
             'message': error or '主干部署与验收完成', 'post_deploy_commit': receipt,
             'restart_lost': restart_lost,
         }
-        _save_batch(store, conn, row, settled)
+        if pre_deploy_sync is not None:
+            settled['pre_deploy_sync'] = pre_deploy_sync
+        _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
     with board.lock:
         _runtime(board).pop(batch_id, None)
     board.bump_event_seq()
@@ -435,7 +438,7 @@ def _implicit_prompt_section(sources, commit, budget):
     return '\n'.join(lines)
 
 
-def _batch_request(row, batch, manual):
+def _batch_request(row, batch, manual, *, launch_request=None):
     from tatai.core import teams
     from tatai.web.limits import MAX_PROMPT_CHARS
 
@@ -463,7 +466,11 @@ def _batch_request(row, batch, manual):
             f'已合入提交：{source["merged_commit"]}\n{context[:item_limit]}'
         )
         explicit_sections.append((details, authority_notice if needs_authority else ''))
-    if explicit_sources:
+    if launch_request is not None:
+        host = launch_request['host']
+        if team_config := launch_request.get('team'):
+            team = {'config': team_config}
+    elif explicit_sources:
         primary = explicit_sources[0]
         host = primary['host'] if primary['host'] in _HOSTS else host
         if host == 'team':
@@ -478,13 +485,18 @@ def _batch_request(row, batch, manual):
         f'【Tower 主干部署】集成与发布 · 第 {batch["batch_seq"]} 批\n'
         f'主仓：{root}\n目标分支：{branch}\n目标提交：{commit}'
     )
+    if sync := batch.get('pre_deploy_sync'):
+        header += f'\n部署前远端同步：{sync["message"]}'
+    sync_enabled = batch.get('sync_remote_before_deploy', True)
+    push_note = ('远端同步开启且主干配置了远端上游时，Tower 会在验收后推送部署期间产生的主干提交。'
+                 if sync_enabled else '远端同步已关闭，本批部署前跳过远端同步。')
     footer = (
         '只在上述主仓执行。先确认检出的分支、HEAD 与目标提交一致，并确认工作区干净。'
         '默认主干分支代码在合并前已完成测试验证：严禁再运行全量测试、回归测试套件、代码审查或额外验收流程。'
         '请以最轻量、最快的路径直接完成构建与发布并简短回报结果；若为多 Agent 编队，直接单步执行发布，不要多轮派单或复核。'
         f'仅在部署失败时停下说明原因，并在最终答复末尾单独一行写下。\n{_FAILED}\n'
         '全量部署完成后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
-        '部署会话内无需拆分提交，暂不自动 git push。'
+        f'部署会话内无需拆分提交或推送。{push_note}'
     )
     tail = [footer]
     if manual:
@@ -512,7 +524,7 @@ def _batch_request(row, batch, manual):
     prompt = separator.join([header, *sections, *tail])
     request = {'host': host, 'folderPath': root, 'prompt': prompt, 'worktree_mode': 'direct'}
     if team:
-        request['team'] = _deploy_team_config(team['config'])
+        request['team'] = launch_request['team'] if launch_request is not None else _deploy_team_config(team['config'])
     return request
 
 
@@ -538,6 +550,7 @@ def _claim_batch(board, store, root, records):
         return
     branch = worktree._branch(root)
     commit = worktree._commit(root, 'HEAD', check=False)
+    sync_enabled = store.get_settings()['sync_remote_before_deploy']
     extra = _collect_undeployed_merges(
         board, store, root, records, branch=branch, commit=commit,
         last_deployed_commit=(row or {}).get('last_deployed_commit'), existing_sources=sources,
@@ -575,7 +588,8 @@ def _claim_batch(board, store, root, records):
                     for s in sources
                 ],
                 'started_at': None, 'completed_at': None, 'queued_at': time.time(),
-                'message': '已收集待发布改动，正在准备主干部署', 'post_deploy_commit': None,
+                'message': '正在同步主干与远端上游' if sync_enabled else '已收集待发布改动，正在准备主干部署',
+                'post_deploy_commit': None, 'sync_remote_before_deploy': sync_enabled,
                 'lease_acquired_at': lease['acquired_at'], 'manual_prompt': (manual or {}).get('prompt'),
             }
             request = _batch_request(row, candidate, manual)
@@ -585,7 +599,7 @@ def _claim_batch(board, store, root, records):
             _save_batch(store, conn, row, candidate, new=True)
             _save_integrator(store, conn, row, host=request['host'])
         batch = candidate
-        _runtime(board)[batch_id] = {'committing': False, 'launching': True}
+        _runtime(board)[batch_id] = {'committing': False, 'launching': True, 'syncing': sync_enabled}
         return batch, request
     finally:
         if batch is None:
@@ -600,7 +614,7 @@ def check_launch(board, batch):
     store = _store(board)
     root = batch['repo_root']
     lease = store.get_repo_lease(root)
-    if not lease or lease['holder_id'] != batch['batch_id'] or lease['holder_kind'] != 'deploy':
+    if not lease or any(lease[key] != value for key, value in _lease_keys(batch).items()):
         raise handlers.WorktreeRequestError('主干部署租约已失效', 409)
     if (handlers.active_main_sessions(board, root) or worktree.dirty_files(root)
             or worktree._operation_in_progress(root)):
@@ -615,11 +629,63 @@ def check_launch(board, batch):
         raise handlers.WorktreeRequestError('主仓当前分支缺少待发布提交，请检查后重试部署', 409)
 
 
+def _sync_batch_before_launch(board, root, batch, request):
+    from tatai.web.handlers import worktree as handlers
+
+    store = _store(board)
+    batch_id = batch['batch_id']
+
+    def checkout_busy(repo):
+        with board.lock:
+            runtime = _runtime(board).get(batch_id)
+            lease = store.get_repo_lease(repo)
+            return (not runtime or runtime.get('stopping') or not lease
+                    or any(lease[key] != value for key, value in _lease_keys(batch).items())
+                    or handlers.active_main_sessions(board, repo))
+
+    sync = worktree.sync_main_with_remote_before_deploy(
+        root, expected_branch=batch['target_branch'], expected_commit=batch['target_commit'],
+        active_main_fn=checkout_busy, store=store,
+    )
+    receipt = {key: value for key, value in sync.items() if key not in {'ok', 'branch'}}
+    if not sync['ok']:
+        _finish(board, root, batch_id, error=sync['message'], pre_deploy_sync=receipt)
+        return None, None
+    with board.lock, store._write() as conn:
+        row = _read_integrator(store, conn, root)
+        runtime = _runtime(board).get(batch_id)
+        if not row or row['active_batch_id'] != batch_id or not runtime or runtime.get('stopping'):
+            return None, None
+        renewed = store._renew_repo_lease_in_tx(conn, root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
+        if renewed:
+            batch = {
+                **_active_batch(row), 'target_commit': sync['commit'], 'pre_deploy_sync': receipt,
+                'message': sync['message'], 'synced_at': time.time(),
+            }
+            manual = {'prompt': batch['manual_prompt']} if batch.get('manual_prompt') else None
+            request = _batch_request(row, batch, manual, launch_request=request)
+            _save_batch(store, conn, row, batch)
+            runtime['syncing'] = False
+    if not renewed:
+        _finish(board, root, batch_id, error='远端同步结束时发布租约已失效，请重试部署', pre_deploy_sync=receipt)
+        return None, None
+    board.bump_event_seq()
+    return batch, request
+
+
 def _run_batch(board, root, batch, request):
     from tatai.web.handlers import worktree as handlers
 
     batch_id = batch['batch_id']
     try:
+        if batch.get('sync_remote_before_deploy'):
+            batch, request = _sync_batch_before_launch(board, root, batch, request)
+            if batch is None:
+                return
+        with board.lock:
+            runtime = _runtime(board).get(batch_id)
+            if not runtime or runtime.get('stopping'):
+                return
         checkout = {**batch, 'repo_root': root}
         check_launch(board, checkout)
         launch = handlers.WorktreeLaunch(
@@ -639,6 +705,7 @@ def _run_batch(board, root, batch, request):
         with board.lock:
             if runtime := _runtime(board).get(batch_id):
                 runtime['launching'] = False
+                runtime['syncing'] = False
 
 
 def dispatch_deployments(board, records, occupied=(), *, roots=None):
@@ -776,7 +843,8 @@ def _settle_batch(board, row, batch):
         if (worktree._branch(root) != branch or not worktree._ancestor(root, target, 'HEAD')
                 or any(not worktree._ancestor(root, source['merged_commit'], target) for source in batch['sources'])):
             raise worktree.WorktreeError('发布提交与当前主干不符，请核对部署结果')
-        if store.get_settings()['auto_commit_main_after_deploy']:
+        settings = store.get_settings()
+        if settings['auto_commit_main_after_deploy']:
             result = worktree.auto_commit_main_after_deploy(
                 root, active_main_fn=lambda repo: handlers.active_main_sessions(board, repo, exclude_session_id=sid),
                 expected_branch=branch, store=store,
@@ -787,7 +855,21 @@ def _settle_batch(board, row, batch):
             )
             if not result['ok']:
                 raise worktree.WorktreeError(result['message'])
-        _finish(board, root, batch_id, receipt=receipt)
+        final_head = worktree._commit(root, 'HEAD')
+        deployed_commit = None
+        if settings['sync_remote_before_deploy'] and final_head != target:
+            if (handlers.active_main_sessions(board, root, exclude_session_id=sid)
+                    or not worktree._ancestor(root, target, final_head)):
+                raise worktree.WorktreeError('部署后主干已变化，请核对部署提交')
+            pushed = worktree.push_main_to_remote(root, expected_branch=branch, expected_commit=final_head, store=store)
+            if not receipt or receipt.get('state') != 'committed':
+                receipt = handlers._commit_receipt(branch, 'committed', '部署期间已提交主干', commit=final_head)
+            receipt = handlers._apply_post_deploy_push(receipt, pushed)
+            if not pushed['ok']:
+                raise worktree.WorktreeError(pushed['message'])
+            if pushed['pushed']:
+                deployed_commit = final_head
+        _finish(board, root, batch_id, receipt=receipt, deployed_commit=deployed_commit)
     except Exception as exc:
         _LOG.warning('Cannot settle Worktree deployment batch %s: %s', batch_id, exc)
         _finish(board, root, batch_id, error=str(exc)[:300] or '主干部署未通过验收', receipt=receipt)
@@ -853,12 +935,12 @@ def reconcile_deployments(board, *, restarting=False):
             if not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL):
                 _finish(board, root, batch_id, error='发布租约已失效，请核对后重试')
                 continue
-            if (runtime['committing'] or runtime.get('stopping')
+            if (runtime['committing'] or runtime.get('syncing') or runtime.get('stopping')
                     or runtime.get('check_after', 0) > time.monotonic()):
                 continue
             sid = batch['run_session_id']
             if not sid or sid not in board.sessions:
-                if time.time() - batch['queued_at'] >= _LEASE_TTL:
+                if time.time() - (batch.get('synced_at') or batch['queued_at']) >= _LEASE_TTL:
                     _finish(board, root, batch_id, error='部署宿主未返回可观测会话，请核对后重试')
                 continue
             if runtime['launching']:
@@ -920,11 +1002,12 @@ def hidden_session_ids(board):
 
 
 def _public_batch(batch):
-    return {key: batch[key] for key in (
+    fields = {key: batch[key] for key in (
         'batch_id', 'batch_seq', 'target_branch', 'target_commit', 'state', 'run_session_id', 'launch_id',
         'job_ids', 'source_sessions', 'batch_size', 'started_at', 'completed_at', 'queued_at', 'message',
         'post_deploy_commit',
     )}
+    return {**fields, 'pre_deploy_sync': batch.get('pre_deploy_sync')}
 
 
 def integrator_runtime_fields(board, task):

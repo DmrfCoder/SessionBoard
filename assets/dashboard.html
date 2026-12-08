@@ -1678,6 +1678,59 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .cn-badge-info{background:var(--blue-50);color:#1D4ED8;border:1px solid #BFDBFE}
 .cn-badge-muted,.cn-badge-neutral{background:var(--bg-muted);color:var(--text-secondary);border:1px solid var(--border-subtle)}
 
+/* Appearance previews keep their own palettes. Cards follow the active theme. */
+.cn-theme-grid{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;
+}
+.cn-theme-card{
+  display:flex;flex-direction:column;gap:9px;min-width:0;padding:12px;
+  border:1px solid var(--border-default);border-radius:13px;
+  background:var(--bg-surface);color:var(--text-primary);box-shadow:var(--shadow-xs);
+  font:inherit;text-align:start;cursor:pointer;
+  transition:background .14s,border-color .14s,box-shadow .14s;
+}
+.cn-theme-card:disabled{cursor:default}
+.cn-theme-card:hover:not(:disabled){background:var(--bg-hover)}
+.cn-theme-card.is-active{border-color:var(--status-run);box-shadow:inset 0 0 0 1px var(--status-run),var(--shadow-xs)}
+.cn-theme-card:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+.cn-theme-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.cn-theme-name{font-size:14px;font-weight:680;overflow-wrap:anywhere}
+.cn-theme-desc{font-size:12.5px;line-height:1.55;color:var(--text-secondary);overflow-wrap:anywhere}
+
+.cn-theme-preview{
+  position:relative;display:grid;grid-template-columns:26% minmax(0,1fr);
+  grid-template-rows:13px minmax(0,1fr);gap:5px;height:84px;box-sizing:border-box;
+  padding:7px;overflow:hidden;border:1px solid var(--preview-outline,#d4d4d8);border-radius:9px;
+  background-color:var(--preview-base,#f4f4f5);
+}
+.cn-theme-swatch-classic{
+  --preview-base:#f4f4f5;--preview-outline:#d4d4d8;--preview-bar:#27272a;
+  --preview-sidebar:#e4e4e7;--preview-main:#fff;--preview-bubble:#e4e4e7;
+  --preview-dot-1:#fafafa;--preview-dot-2:#a1a1aa;--preview-dot-3:#27272a;
+}
+.cn-theme-swatch-peach-cat{
+  --preview-base:#fff2e5;--preview-outline:#543249;--preview-bar:#543249;
+  --preview-sidebar:#ffe0cc;--preview-main:#fff7ef;--preview-bubble:#f9bac7;
+  --preview-dot-1:#f9bac7;--preview-dot-2:#f4c35f;--preview-dot-3:#543249;
+  background-image:linear-gradient(#c9697d20 1px,transparent 1px),linear-gradient(90deg,#c9697d20 1px,transparent 1px);
+  background-size:10px 10px;
+}
+.cn-theme-preview-bar{grid-column:1/-1;border-radius:4px;background:var(--preview-bar,#27272a)}
+.cn-theme-preview-sidebar,.cn-theme-preview-main{border:1px solid var(--preview-outline,#d4d4d8);border-radius:5px}
+.cn-theme-preview-sidebar{background:var(--preview-sidebar,#e4e4e7)}
+.cn-theme-preview-main{display:flex;flex-direction:column;gap:4px;padding:6px 8px;background:var(--preview-main,#fff)}
+.cn-theme-preview-main::before,.cn-theme-preview-main::after{
+  content:"";width:50%;height:7px;border-radius:4px;background:var(--preview-bubble,#e4e4e7);
+}
+.cn-theme-preview-main::after{align-self:flex-end;width:34%}
+.cn-theme-preview-dots{position:absolute;inset-inline-end:14px;inset-block-end:12px;display:flex;gap:4px}
+.cn-theme-preview-dots span{
+  width:7px;height:7px;box-sizing:border-box;border:1px solid var(--preview-outline,#d4d4d8);
+  border-radius:50%;background:var(--preview-dot-1,#fafafa);
+}
+.cn-theme-preview-dots span:nth-child(2){background:var(--preview-dot-2,#a1a1aa)}
+.cn-theme-preview-dots span:nth-child(3){background:var(--preview-dot-3,#27272a)}
+
 /* Notice Banners */
 .cn-notice{padding:10px 13px;border-radius:10px;font-size:12.5px;line-height:1.55;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .cn-notice-info{background:var(--blue-50);border:1px solid #DBEAFE;color:#1E40AF}
@@ -1807,6 +1860,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   .cn-input,.cn-select{font-size:16px;min-height:38px}
   .cn-wizard-bar{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
+@media (max-width:540px){.cn-theme-grid{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){.cn-modal{animation:none}}
 .quota-usage-backdrop{--quota-track:var(--bg-muted);--quota-fill:#2563eb}
 .quota-usage-modal.cn-modal{width:min(880px,100%);background:var(--bg-canvas);color:var(--text-primary);font-variant-numeric:tabular-nums}
@@ -3351,6 +3405,816 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 }
 @media (prefers-reduced-motion: reduce) {
   .worktree-dialog { animation: none; }
+}
+html[data-theme="peach-cat"] {
+  --peach-ink: #3B2338;
+  --peach-ink-soft: #6D4E67;
+  --peach-ink-muted: #9D7F97;
+  --peach-bg-canvas: #FFF9F7;
+  --peach-bg-stage: #FFF0EB;
+  --peach-surface: #FFFFFF;
+  --peach-pink-main: #FF90B0;
+  --peach-pink-deep: #DF5E85;
+  --peach-pink-soft: #FFE0EA;
+  --peach-pink-pale: #FFF1F5;
+  --peach-gold-cat: #F5C078;
+  --peach-gold-deep: #D98E43;
+  --peach-mac-mint: #B9F3DC;
+  --peach-mac-lemon: #FFF2AD;
+  --peach-mac-lav: #E7DCFF;
+  --peach-mac-sky: #C4ECFF;
+  --peach-mac-peach: #FFE0C9;
+  --peach-code-bg: #2E2133;
+  --peach-grid-line: rgba(219, 92, 131, 0.13);
+  --peach-frame: 2.5px solid var(--peach-ink);
+  --peach-outline: 2px solid var(--peach-ink);
+  --peach-button-shadow: 2px 2px 0 var(--peach-ink);
+  --peach-card-shadow: 3px 3px 0 var(--peach-ink);
+  --peach-panel-shadow: 4px 4px 0 var(--peach-ink);
+  --bg-canvas: var(--peach-bg-canvas);
+  --bg-surface: var(--peach-surface);
+  --bg-muted: var(--peach-bg-stage);
+  --bg-hover: var(--peach-pink-pale);
+  --bg-selected: var(--peach-pink-soft);
+  --border-subtle: #F2DCE5;
+  --border-default: #DCC1D0;
+  --border-strong: #B891AA;
+  --text-primary: var(--peach-ink);
+  --text-secondary: var(--peach-ink-soft);
+  --text-tertiary: var(--peach-ink-soft);
+  --accent-ink: var(--peach-ink);
+  --accent-ink-hover: var(--peach-ink-soft);
+  color-scheme: light;
+  font-family: "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html[data-theme="peach-cat"] :is(aside.sidebar, .conversation, .tatai-overlay) {
+  background-color: var(--peach-bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--peach-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--peach-grid-line) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+html[data-theme="peach-cat"] aside.sidebar {
+  border-right: var(--peach-frame);
+}
+
+html[data-theme="peach-cat"] .mark.brand-icon {
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-button-shadow);
+  transform: rotate(-4deg);
+}
+
+html[data-theme="peach-cat"] :is(
+  .sidebar-search-toggle, .sidebar-icon-btn, .console-nav-btn, .pill-toggle,
+  .icon-more, .photo-picker, .settings-toggle, .permission-pill
+) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .pill-toggle[aria-pressed="true"] {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.new-task-button, .send) {
+  border: var(--peach-frame);
+  border-radius: 999px;
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.new-task-button, .send):hover:not(:disabled) {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] .send:disabled {
+  background: var(--peach-bg-stage);
+  color: var(--peach-ink-soft);
+  box-shadow: none;
+}
+
+html[data-theme="peach-cat"] :is(
+  .sidebar-search-toggle, .sidebar-icon-btn, .new-task-button, .send,
+  .console-nav-btn, .pill-toggle, .icon-more, .photo-picker, .settings-toggle
+):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: none;
+}
+
+html[data-theme="peach-cat"] :is(.list-mode, .host-filter, .status-filter, .quota-pill) {
+  border: var(--peach-outline);
+  border-radius: 999px;
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="codex"], .quota-pill[data-quota-host="codex"], .status-filter[data-status="running"]) {
+  background: var(--peach-mac-sky);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="claude"], .quota-pill[data-quota-host="claude"], .status-filter[data-status="unread"]) {
+  background: var(--peach-mac-mint);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="antigravity"], .host-filter[data-host="team"], .quota-pill[data-quota-host="antigravity"]) {
+  background: var(--peach-mac-lav);
+}
+
+html[data-theme="peach-cat"] :is(.list-mode button, .host-filter, .status-filter)[aria-pressed="true"] {
+  border-color: var(--peach-ink);
+  border-radius: 999px;
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .status-filter[aria-pressed="true"] .filter-count {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .task-list {
+  padding-bottom: 26px;
+}
+
+html[data-theme="peach-cat"] .task-swipe {
+  margin: 7px 4px 8px;
+  border-bottom: 0;
+}
+
+html[data-theme="peach-cat"] .task {
+  background: var(--peach-surface);
+  border: var(--peach-frame);
+  border-radius: 14px;
+}
+
+html[data-theme="peach-cat"] .task:hover {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .task.selected {
+  padding-top: 13px;
+  background: var(--peach-pink-soft);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .task-search-snippet {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] .task-search-hit-tag {
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .task-search-mark {
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .sidebar-footer {
+  background: var(--peach-bg-stage);
+  border-top: var(--peach-frame);
+  overflow: visible;
+}
+
+html[data-theme="peach-cat"] .sidebar-footer:has(#quota-bar-wrap:not([hidden])) {
+  margin-top: 24px;
+}
+
+html[data-theme="peach-cat"] .quota-bar-wrap[hidden] ~ .peach-cat-sleeping {
+  display: none;
+}
+
+html[data-theme="peach-cat"] .quota-strip {
+  gap: 3px;
+  border: var(--peach-outline);
+  background: var(--peach-bg-canvas);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .quota-pill {
+  gap: 2px;
+  padding-inline: 3px;
+  box-shadow: 1px 1px 0 var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .quota-pill.low {
+  background: var(--peach-pink-soft);
+  color: var(--status-err);
+}
+
+html[data-theme="peach-cat"] .detail-head {
+  border-bottom: var(--peach-frame);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(#worktree-detail, .worktree-detail, .quota-usage-backdrop) {
+  color-scheme: light;
+  --bg-canvas: var(--peach-bg-canvas);
+  --bg-surface: var(--peach-surface);
+  --bg-muted: var(--peach-bg-stage);
+  --bg-hover: var(--peach-pink-pale);
+  --border-subtle: #F2DCE5;
+  --border-default: #DCC1D0;
+  --border-strong: #B891AA;
+  --text-primary: var(--peach-ink);
+  --text-secondary: var(--peach-ink-soft);
+  --text-tertiary: var(--peach-ink-soft);
+  --status-run: var(--peach-ink);
+  --blue-50: var(--peach-mac-sky);
+  --quota-fill: var(--peach-pink-deep);
+}
+
+html[data-theme="peach-cat"] #worktree-detail {
+  background: var(--peach-mac-lemon);
+  border-bottom: var(--peach-frame);
+}
+
+html[data-theme="peach-cat"] :is(.worktree-status, .worktree-badge) {
+  background: var(--peach-mac-peach);
+  color: var(--peach-ink);
+  border: var(--peach-outline);
+  border-radius: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme="peach-cat"] :is(
+    .tatai-overlay, .tatai-card, .tatai-input, .tatai-pin-input, .tatai-relay,
+    .tatai-relay-banner, .tatai-share-bar, .computer-strip, .computer-popover,
+    .computer-bind-modal, .computer-status-banner, .cn-modal-backdrop, .cn-modal,
+    .worktree-detail, .quota-usage-backdrop
+  ) {
+    color-scheme: light;
+    --bg-canvas: var(--peach-bg-canvas);
+    --bg-surface: var(--peach-surface);
+    --bg-muted: var(--peach-bg-stage);
+    --bg-hover: var(--peach-pink-pale);
+    --bg-selected: var(--peach-pink-soft);
+    --border-subtle: #F2DCE5;
+    --border-default: #DCC1D0;
+    --border-strong: #B891AA;
+    --text-primary: var(--peach-ink);
+    --text-secondary: var(--peach-ink-soft);
+    --text-tertiary: var(--peach-ink-soft);
+    --accent-ink: var(--peach-ink);
+    --accent-ink-hover: var(--peach-ink-soft);
+    --status-run: var(--peach-ink);
+    --status-err: #8D2544;
+    --blue-50: var(--peach-mac-sky);
+    --amber-50: var(--peach-mac-lemon);
+    --red-50: var(--peach-pink-soft);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-badge {
+    background: var(--peach-mac-peach);
+    border-color: var(--peach-ink);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-badge-readonly {
+    background: var(--peach-bg-stage);
+    border-color: var(--peach-ink-soft);
+    color: var(--peach-ink-soft);
+  }
+
+  html[data-theme="peach-cat"] :is(.worktree-alert, .worktree-badge-warning) {
+    background: var(--peach-mac-lemon);
+    border-color: var(--peach-gold-deep);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-auto-merge-success {
+    background: var(--peach-mac-mint);
+    border-color: var(--peach-ink-soft);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .quota-usage-modal .quota-window.alert strong {
+    background: var(--peach-mac-lemon);
+    color: var(--peach-ink);
+  }
+}
+
+html[data-theme="peach-cat"] :is(.message.user, .message.assistant:not(.process)) .bubble {
+  color: var(--peach-ink);
+  border: var(--peach-frame);
+  border-radius: 18px;
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .message.user .bubble {
+  background: var(--peach-pink-soft);
+  border-bottom-right-radius: 6px;
+}
+
+html[data-theme="peach-cat"] .message.assistant:not(.process) .bubble {
+  background: var(--peach-surface);
+  padding: 13px 16px;
+}
+
+html[data-theme="peach-cat"] :is(
+  .message.process .process-details > summary.process-summary,
+  .msg-team-role-pill, .team-level-badge, .team-mode-divider span
+) {
+  border: var(--peach-outline);
+  background: var(--peach-mac-lav);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .message.process[data-stalled="1"] .process-details > summary.process-summary {
+  background: var(--peach-mac-lemon);
+}
+
+html[data-theme="peach-cat"] :is(.code-block-wrap, .markdown pre, .process-content pre) {
+  background: var(--peach-code-bg);
+  color: #FCECF4;
+}
+
+html[data-theme="peach-cat"] :is(
+  .code-block-wrap, .markdown pre:not(.code-block-wrap pre), .process-content pre:not(.code-block-wrap pre)
+) {
+  border: var(--peach-frame);
+  border-radius: 12px;
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.markdown, .process-content) pre code {
+  color: inherit;
+}
+
+html[data-theme="peach-cat"] :is(.markdown, .process-content) code:not(pre code, .file-code-ref) {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .message.user .bubble.markdown code:not(pre code, .file-code-ref) {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .code-block-bar {
+  background: #3A2940;
+  border-color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .code-block-lang {
+  color: #FCECF4;
+}
+
+html[data-theme="peach-cat"] :is(.code-copy-btn, .code-fold-toggle) {
+  background: var(--peach-pink-soft);
+  border-color: var(--peach-ink);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.code-copy-btn:hover, .code-fold-toggle:hover) {
+  background: var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] .code-copy-btn.copied {
+  background: var(--peach-mac-mint);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .code-block-wrap.is-collapsed pre::after {
+  background: linear-gradient(to bottom, transparent, var(--peach-code-bg));
+}
+
+html[data-theme="peach-cat"] :is(.question-panel, div.approval) {
+  position: relative;
+  background: var(--peach-mac-lemon);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .question-head {
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] .question-head::after {
+  content: "🐾 喵呜待确认";
+  flex: none;
+  padding: 2px 7px;
+  border: var(--peach-outline);
+  border-radius: 999px;
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] .question-close {
+  flex: none;
+  order: 1;
+}
+
+html[data-theme="peach-cat"] .composer-area {
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] #composer-card {
+  position: relative;
+  margin-top: 44px;
+  overflow: visible;
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .composer-toolbar {
+  background: var(--peach-bg-canvas);
+  border-radius: 13px 13px 0 0;
+}
+
+html[data-theme="peach-cat"] :is(.cn-modal, .modal, .settings, .more-menu) {
+  background: var(--peach-bg-canvas);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.cn-modal-header, .modal > h2, .settings > h3) {
+  background: var(--peach-bg-stage);
+  border-bottom: 1px solid var(--border-default);
+}
+
+html[data-theme="peach-cat"] .cn-modal-backdrop:not(.quota-usage-backdrop) {
+  background: rgba(59, 35, 56, .42);
+}
+
+html[data-theme="peach-cat"] .cn-tabs {
+  background: var(--peach-bg-stage);
+  border-color: var(--border-default);
+}
+
+html[data-theme="peach-cat"] .cn-tab-btn.active {
+  border: var(--peach-outline);
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-card {
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-card:not(.cn-card-highlight, .cn-card-danger),
+html[data-theme="peach-cat"] .cn-theme-card {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .cn-theme-card:hover {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .cn-theme-card.is-active {
+  border: var(--peach-outline);
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-btn-primary {
+  border: var(--peach-outline);
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-btn-primary:hover:not(:disabled) {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.cn-tab-btn, .cn-theme-card, .cn-btn-primary):focus-visible {
+  outline: 2px solid var(--peach-ink);
+  outline-offset: 2px;
+}
+
+html[data-theme="peach-cat"] :is(.task-list, .conversation) {
+  scrollbar-color: var(--peach-pink-main) var(--peach-bg-canvas);
+  scrollbar-width: thin;
+}
+
+html[data-theme="peach-cat"] :is(.task-list, .conversation)::-webkit-scrollbar-thumb {
+  background: var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] .peach-cat-peeking-wrap {
+  position: absolute;
+  top: -42px;
+  right: 22px;
+  width: 80px;
+  height: 42px;
+  z-index: 1;
+}
+
+html[data-theme="peach-cat"] .peach-cat-peeking {
+  display: block;
+  width: 100%;
+  pointer-events: none;
+  transition: transform .18s ease-out;
+}
+
+html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-peeking {
+  transform: translateY(-4px) rotate(-5deg);
+}
+
+html[data-theme="peach-cat"] .peach-cat-speech {
+  position: absolute;
+  right: 100%;
+  bottom: 9px;
+  visibility: hidden;
+  width: max-content;
+  max-width: min(220px, 46vw);
+  padding: 4px 8px;
+  border: var(--peach-outline);
+  border-radius: 12px;
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-speech {
+  visibility: visible;
+}
+
+html[data-theme="peach-cat"] .peach-cat-sleeping {
+  position: absolute;
+  right: 14px;
+  top: -33px;
+  width: 67px;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] .peach-cat-selected-badge {
+  position: absolute;
+  top: -11px;
+  right: 12px;
+  width: 28px;
+  height: 22px;
+  pointer-events: none;
+}
+
+/* Remote pairing and unlock screens */
+html[data-theme="peach-cat"] .tatai-overlay {
+  padding-block-start: max(56px, calc(44px + env(safe-area-inset-top)));
+}
+
+html[data-theme="peach-cat"] .tatai-card {
+  position: relative;
+  max-height: none;
+  margin-block-start: 0;
+  overflow: visible;
+  border: var(--peach-frame);
+  border-radius: 18px;
+  background: var(--peach-bg-canvas);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .peach-cat-overlay-cat {
+  position: absolute;
+  top: -42px;
+  right: 22px;
+  z-index: 1;
+  width: 80px;
+  height: 42px;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .tatai-pin-input, .computer-field-input, .computer-rename-input) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .computer-field-input, .computer-rename-input)::placeholder {
+  color: var(--peach-ink-soft);
+  opacity: 1;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .computer-field-input, .computer-rename-input):focus {
+  border-color: var(--peach-ink);
+  box-shadow: 0 0 0 3px var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .tatai-card button, .computer-popover button, .computer-bind-modal button):focus-visible {
+  outline: 2px solid var(--peach-ink);
+  outline-offset: 2px;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .tatai-warning, .computer-bind-lead.is-warn) {
+  border: var(--peach-outline);
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-others {
+  border-top: 1px solid var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .subtle-button, .tatai-relay-menu .subtle-button, .tatai-share-bar .subtle-button) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .subtle-button, .tatai-relay-menu .subtle-button, .tatai-share-bar .subtle-button):hover {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] .tatai-code {
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-spinner {
+  border-color: var(--peach-pink-soft);
+  border-top-color: var(--peach-ink);
+}
+
+/* Relay status, share controls and computer switcher */
+html[data-theme="peach-cat"] :is(.tatai-relay, .computer-tab, .computer-strip-act) {
+  color: var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] .tatai-relay-line {
+  border: 1px solid var(--peach-ink);
+  border-radius: 8px;
+  padding: 3px 7px;
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] .tatai-relay[data-tone="ok"] .tatai-relay-line {
+  background: var(--peach-mac-mint);
+  color: #14583B;
+}
+
+html[data-theme="peach-cat"] .tatai-relay[data-tone="warn"] .tatai-relay-line {
+  background: var(--peach-mac-lemon);
+  color: #6A420E;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay[data-tone="error"] .tatai-relay-line, .tatai-relay-menu .tatai-forget) {
+  background: var(--peach-pink-soft);
+  color: #8D2544;
+}
+
+html[data-theme="peach-cat"] .tatai-relay-menu {
+  padding: 7px;
+  border: var(--peach-outline);
+  border-radius: 9px;
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay-banner, .computer-status-banner) {
+  border-bottom: var(--peach-outline);
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay-banner[data-tone="error"], .computer-status-banner.is-error) {
+  background: var(--peach-pink-soft);
+  color: #8D2544;
+}
+
+html[data-theme="peach-cat"] .tatai-relay-banner[data-tone="busy"] {
+  background: var(--peach-mac-sky);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-share-bar {
+  border-bottom: var(--peach-outline);
+  background: var(--peach-bg-stage);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-share-brand, .tatai-share-pill, .tatai-share-pill[data-mode="view"]) {
+  border: 1px solid var(--peach-ink);
+  background: var(--peach-mac-mint);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-share-brand, .tatai-share-pill[data-mode="view"]) {
+  background: var(--peach-mac-lav);
+}
+
+html[data-theme="peach-cat"] .computer-strip {
+  border: var(--peach-outline);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(.computer-strip .computer-tab.is-active, .computer-tab.is-dragging) {
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: inset 0 0 0 1px var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-tab:hover:not(.is-active), .computer-strip-act:hover, .computer-strip-act.is-open) {
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-pill, .computer-banner-btn) {
+  border: 1px solid var(--peach-ink);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-pill:hover, .computer-banner-btn:hover) {
+  border-color: var(--peach-ink);
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.computer-popover, .computer-bind-modal) {
+  border: var(--peach-frame);
+  background: var(--peach-bg-canvas);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.computer-popover-head, .computer-popover-foot, .computer-bind-head) {
+  border-color: var(--peach-ink);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(.computer-item.is-active, .computer-item.is-editing) {
+  border-color: var(--peach-ink);
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.computer-item:hover, .computer-item:focus-visible) {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-btn, .computer-bind-submit, .computer-banner-btn.is-primary) {
+  border: var(--peach-outline);
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
+  border-color: var(--peach-ink);
+  background: var(--peach-mac-sky);
+  color: var(--peach-ink);
+}
+
+@media (min-width: 761px) {
+  html[data-theme="peach-cat"] .task-swipe {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 760px) {
+  html[data-theme="peach-cat"] aside.sidebar {
+    border-right: 0;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe {
+    border-radius: 14px;
+    overflow: hidden;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:has(.task.selected) {
+    margin-top: 14px;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:not(.swiping, .swiped) {
+    overflow: visible;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:not(.swiping, .swiped) .task-swipe-tray {
+    display: none;
+  }
+
+  html[data-theme="peach-cat"] .keyboard-open #composer-card {
+    margin-top: 0;
+  }
+
+  html[data-theme="peach-cat"] .keyboard-open .peach-cat-peeking-wrap {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="peach-cat"] :is(.peach-cat-peeking, .new-task-button, .send) {
+    transition: none;
+  }
+
+  html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-peeking {
+    transform: none;
+  }
 }
 </style>
 </head>
@@ -12572,6 +13436,149 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     };
   }
 
+  // web/src/settings/appearance-tab.js
+  var CLASSIC_PREVIEW = {
+    id: "classic",
+    name: "经典原版",
+    icon: "🧊",
+    badge: "默认",
+    description: "简洁清爽的 Tower 经典界面。",
+    swatchClass: "cn-theme-swatch-classic"
+  };
+  var ARROW_OFFSETS = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 };
+  function createAppearanceTab({ doc: doc2, themes: themes2 = null, onNotify = null } = {}) {
+    let root = null;
+    let cards = [];
+    let unsubscribe = null;
+    function render() {
+      if (!root) return;
+      const currentId = themes2?.current?.() ?? CLASSIC_PREVIEW.id;
+      const selected = cards.find(({ item }) => item.id === currentId) ?? cards[0];
+      for (const card of cards) {
+        const { item, button, status } = card;
+        const active = card === selected;
+        if (button.getAttribute("aria-checked") === String(active)) continue;
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-checked", String(active));
+        button.setAttribute("tabindex", active && !button.disabled ? "0" : "-1");
+        clear(status);
+        status.append(badge(doc2, active ? "使用中" : item.badge, active ? "ok" : "neutral"));
+      }
+    }
+    function createCard(item, index, canSwitch) {
+      const status = el(doc2, "span", { attrs: { "aria-hidden": "true" } });
+      const preview = el(
+        doc2,
+        "span",
+        {
+          className: ["cn-theme-preview", item.swatchClass].filter(Boolean).join(" "),
+          attrs: { "aria-hidden": "true" }
+        },
+        el(doc2, "span", { className: "cn-theme-preview-bar" }),
+        el(doc2, "span", { className: "cn-theme-preview-sidebar" }),
+        el(doc2, "span", { className: "cn-theme-preview-main" }),
+        el(
+          doc2,
+          "span",
+          { className: "cn-theme-preview-dots" },
+          el(doc2, "span"),
+          el(doc2, "span"),
+          el(doc2, "span")
+        )
+      );
+      const heading = el(
+        doc2,
+        "span",
+        { className: "cn-theme-head" },
+        el(doc2, "span", { attrs: { "aria-hidden": "true" }, text: item.icon }),
+        el(doc2, "span", { className: "cn-theme-name", text: item.name }),
+        status
+      );
+      const button = el(doc2, "button", {
+        type: "button",
+        className: "cn-theme-card",
+        disabled: !canSwitch,
+        attrs: { role: "radio", "aria-label": item.name },
+        dataset: { themeId: item.id },
+        on: {
+          click() {
+            if (!canSwitch || !root || button.getAttribute("aria-checked") === "true") return;
+            themes2.set(item.id);
+            render();
+            onNotify?.(`已切换为「${item.name}」皮肤`, "ok");
+          },
+          keydown(event) {
+            const offset = ARROW_OFFSETS[event.key];
+            if (!offset || !canSwitch || !root) return;
+            event.preventDefault();
+            const { button: nextButton } = cards[(index + offset + cards.length) % cards.length];
+            nextButton.focus();
+            nextButton.click();
+          }
+        }
+      }, preview, heading, el(doc2, "span", { className: "cn-theme-desc", text: item.description }));
+      return { item, button, status };
+    }
+    function destroy() {
+      const stop = unsubscribe;
+      unsubscribe = null;
+      clear(root);
+      root = null;
+      cards = [];
+      if (typeof stop === "function") stop();
+    }
+    return {
+      mount(container) {
+        destroy();
+        root = container;
+        clear(root);
+        const items = themes2?.list?.();
+        const hasThemes = Array.isArray(items) && items.length > 0;
+        const canSwitch = hasThemes && typeof themes2?.set === "function";
+        cards = (hasThemes ? items : [CLASSIC_PREVIEW]).map((item, index) => createCard(item, index, canSwitch));
+        root.append(
+          el(
+            doc2,
+            "div",
+            { className: "cn-section-head" },
+            el(
+              doc2,
+              "div",
+              {},
+              el(doc2, "h3", { className: "cn-section-title", text: "外观与皮肤" }),
+              el(doc2, "p", {
+                className: "cn-muted",
+                text: "切换当前浏览器的界面风格，即时生效且不影响其他设备或他人默认外观；所有新功能自动同步。"
+              })
+            )
+          ),
+          el(
+            doc2,
+            "div",
+            { className: "cn-theme-grid", attrs: { role: "radiogroup", "aria-label": "选择界面皮肤" } },
+            cards.map(({ button }) => button)
+          )
+        );
+        if (!canSwitch) root.append(noticeBox(doc2, "当前环境暂时只支持默认外观。"));
+        root.append(
+          el(
+            doc2,
+            "div",
+            { className: "cn-card" },
+            el(doc2, "p", {
+              className: "cn-muted",
+              text: "皮肤偏好保存在当前浏览器的 localStorage。本机与云端在各自设备上独立生效，新增皮肤会自动出现在此列表。"
+            })
+          )
+        );
+        render();
+        unsubscribe = themes2?.subscribe?.(render);
+      },
+      refresh: render,
+      destroy
+    };
+  }
+
   // web/src/settings/feishu-tab.js
   var CATEGORY_META = [
     { id: "completion", label: "任务完成通知", hint: "会话回复完成后发送结果摘要与直达链接" },
@@ -13675,8 +14682,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       section: "worktree-auto-commit-deploy",
       title: "全量部署后自动提交主干",
       label: "全量部署后自动提交主干",
-      description: "全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净；若检测到疑似敏感文件、未忽略临时目录或超大文件将整次阻断提醒，暂不自动执行 git push。",
-      note: "不自动推送远端"
+      description: "全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净。若检测到疑似敏感文件、未忽略临时目录或超大文件，将阻断自动提交并提示。",
+      note: "开启远端同步时自动推送，关闭时仅保留本地提交"
+    },
+    {
+      key: "sync_remote_before_deploy",
+      section: "worktree-sync-remote-deploy",
+      title: "部署前同步并推送远端",
+      label: "部署前同步并推送远端",
+      description: "主干部署前自动拉取远端更新，与本地主干合并并推送到远端上游，再部署同步后的提交。部署后产生的新提交也会推送。无远端或未配置上游分支时自动跳过，部署前合并冲突或推送失败时阻断部署。"
     },
     {
       key: "enforce_isolated_writes",
@@ -16882,6 +17896,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     { id: "hosts", label: "宿主接入", localOnly: false },
     { id: "teams", label: "多 Agent 编队", localOnly: false },
     { id: "permissions", label: "权限默认值", localOnly: false },
+    { id: "appearance", label: "外观与皮肤", localOnly: false },
     { id: "remote", label: "远程访问与设备", localOnly: false },
     { id: "feishu", label: "通知与集成", localOnly: false },
     { id: "storage", label: "数据与存储", localOnly: true },
@@ -16902,7 +17917,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     onHealthChanged = null,
     onPairingCountChanged = null,
     onDataCleared = null,
-    onOpenOnboarding = null
+    onOpenOnboarding = null,
+    themes: themes2 = null
   } = {}) {
     const remoteNow = () => typeof isRemote === "function" ? Boolean(isRemote()) : Boolean(isRelay);
     let modalEl = null;
@@ -16957,6 +17973,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
           return createPermissionsTab({ ...common, onPermissionsSaved: (s) => {
             if (sameComputer()) hooks.onPermissionsSaved?.(s);
           } });
+        case "appearance":
+          return createAppearanceTab({ doc: doc2, themes: themes2, onNotify: common.onNotify });
         case "remote":
           return createRemoteTab({
             ...common,
@@ -17137,10 +18155,10 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       activeTab: () => activeTabId,
       refreshActive() {
         if (!isOpen || !activeController?.refresh) return Promise.resolve();
+        if (activeTabId === "permissions" || activeTabId === "appearance" || activeTabId === "feishu") return Promise.resolve();
         const now = Date.now();
         if (now - lastAutoRefreshAt < 2500) return Promise.resolve();
         lastAutoRefreshAt = now;
-        if (activeTabId === "permissions" || activeTabId === "feishu") return Promise.resolve();
         return activeController.refresh({ background: true });
       }
     };
@@ -17363,8 +18381,331 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     };
   }
 
+  // web/src/themes/peach-cat.js
+  var SVG_NS2 = "http://www.w3.org/2000/svg";
+  var OVERLAY_CARD = ".tatai-overlay > .tatai-card";
+  var BOARD_ANCHORS = "#composer-card, .sidebar-footer, #list, .tatai-overlay";
+  var STICKER_HOSTS = `#composer-card, .sidebar-footer, ${OVERLAY_CARD}`;
+  function placeSticker(sticker, host) {
+    if (!host) sticker.remove();
+    else if (sticker.parentNode !== host) host.append(sticker);
+  }
+  function createPeachCatDecorations({ document: doc2 = globalThis.document, window: win = globalThis } = {}) {
+    function svgElement(tag, attributes, ...children) {
+      const element = doc2.createElementNS(SVG_NS2, tag);
+      for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+      element.append(...children);
+      return element;
+    }
+    function catFace() {
+      return [
+        svgElement("path", { d: "M22 26L19 7L35 17ZM61 17L77 7L74 26Z", fill: "#F5C078", stroke: "#3B2338", "stroke-width": "2.5", "stroke-linejoin": "round" }),
+        svgElement("path", { d: "M24 22L23 13L31 18ZM65 18L73 13L72 22Z", fill: "#FFB3C6" }),
+        svgElement("path", { d: "M18 46C18 24 29 14 48 14S78 24 78 46Z", fill: "#FFF8EE", stroke: "#3B2338", "stroke-width": "2.5", "stroke-linejoin": "round" }),
+        svgElement("path", { d: "M24 26C31 16 65 16 72 26C63 23 33 23 24 26Z", fill: "#F6C886" }),
+        svgElement("path", { d: "M43 16.5V22M48 15.5V22.5M53 16.5V22", stroke: "#D98E43", "stroke-width": "2.2", "stroke-linecap": "round" }),
+        svgElement(
+          "g",
+          { fill: "#52C7A4", stroke: "#3B2338", "stroke-width": "2" },
+          svgElement("circle", { cx: "35", cy: "31", r: "4.8" }),
+          svgElement("circle", { cx: "61", cy: "31", r: "4.8" })
+        ),
+        svgElement(
+          "g",
+          { fill: "#FFFFFF" },
+          svgElement("circle", { cx: "33.5", cy: "29.4", r: "1.7" }),
+          svgElement("circle", { cx: "59.5", cy: "29.4", r: "1.7" })
+        ),
+        svgElement(
+          "g",
+          { fill: "#FFA6C1", opacity: ".85" },
+          svgElement("ellipse", { cx: "26.5", cy: "36.5", rx: "4.2", ry: "2.2" }),
+          svgElement("ellipse", { cx: "69.5", cy: "36.5", rx: "4.2", ry: "2.2" })
+        ),
+        svgElement("polygon", { points: "45.8,33.5 50.2,33.5 48,36.2", fill: "#FF7EA8" }),
+        svgElement("path", { d: "M42.5 38.2C44 40.5 47 40.2 48 37.8C49 40.2 52 40.5 53.5 38.2", fill: "none", stroke: "#3B2338", "stroke-width": "2", "stroke-linecap": "round" })
+      ];
+    }
+    function peekingCat(position, speech) {
+      const wrapper = doc2.createElement("div");
+      wrapper.className = `peach-cat-sticker ${position}`;
+      wrapper.setAttribute("aria-hidden", "true");
+      const caption = doc2.createElement("span");
+      caption.className = "peach-cat-speech";
+      caption.textContent = speech;
+      wrapper.append(
+        svgElement(
+          "svg",
+          { class: "peach-cat-sticker peach-cat-peeking", "aria-hidden": "true", viewBox: "0 0 96 60" },
+          ...catFace(),
+          svgElement(
+            "g",
+            { fill: "#FFF8EE", stroke: "#3B2338", "stroke-width": "2.5" },
+            svgElement("ellipse", { cx: "24", cy: "48", rx: "9", ry: "6.5" }),
+            svgElement("ellipse", { cx: "72", cy: "48", rx: "9", ry: "6.5" })
+          ),
+          svgElement("path", { d: "M21 48V51M24 48.5V51.5M27 48V51M69 48V51M72 48.5V51.5M75 48V51", stroke: "#3B2338", "stroke-width": "1.6", "stroke-linecap": "round" }),
+          svgElement("path", { d: "M66 13L72 9L71 16Z", fill: "#FF90B0", stroke: "#3B2338", "stroke-width": "1.8", "stroke-linejoin": "round" }),
+          svgElement("circle", { cx: "66", cy: "13.5", r: "2.2", fill: "#FFF2AD", stroke: "#3B2338", "stroke-width": "1.6" })
+        ),
+        caption
+      );
+      return wrapper;
+    }
+    function sleepingCat() {
+      return svgElement(
+        "svg",
+        { class: "peach-cat-sticker peach-cat-sleeping", "aria-hidden": "true", viewBox: "0 0 88 52" },
+        svgElement("path", { d: "M70 39C79 39 84 31 80 25C77 21 71 24 72 30", fill: "#F5C078", stroke: "#3B2338", "stroke-width": "2.4", "stroke-linecap": "round" }),
+        svgElement("ellipse", { cx: "45", cy: "36", rx: "28", ry: "14", fill: "#FFF8EE", stroke: "#3B2338", "stroke-width": "2.4" }),
+        svgElement("path", { d: "M27 27C36 20 58 21 67 30C61 33 39 33 27 27Z", fill: "#F6C886" }),
+        svgElement("path", { d: "M40 24L42 29M47 23L48 29M54 25L53 30", fill: "none", stroke: "#D98E43", "stroke-width": "2", "stroke-linecap": "round" }),
+        svgElement("circle", { cx: "24", cy: "33", r: "13.5", fill: "#FFF8EE", stroke: "#3B2338", "stroke-width": "2.4" }),
+        svgElement("path", { d: "M13 24L11 12L21 19ZM27 19L35 12L35 24Z", fill: "#F5C078", stroke: "#3B2338", "stroke-width": "2.3", "stroke-linejoin": "round" }),
+        svgElement("path", { d: "M14 21L13.5 16L18 19.5ZM29.5 19.5L33 16L33 21.5Z", fill: "#FFB3C6" }),
+        svgElement("path", { d: "M21 22.5V25.5M24 22V25.5M27 22.5V25.5", stroke: "#D98E43", "stroke-width": "1.8", "stroke-linecap": "round" }),
+        svgElement("path", { d: "M16.5 32.5C18 34.5 20.5 34.5 21.5 32.5M26.5 32.5C28 34.5 30.5 34.5 31.5 32.5", fill: "none", stroke: "#3B2338", "stroke-width": "2", "stroke-linecap": "round" }),
+        svgElement(
+          "g",
+          { fill: "#FFB0C7", opacity: ".85" },
+          svgElement("ellipse", { cx: "15", cy: "36", rx: "2.6", ry: "1.5" }),
+          svgElement("ellipse", { cx: "33", cy: "36", rx: "2.6", ry: "1.5" })
+        ),
+        svgElement("polygon", { points: "22.8,35 25.2,35 24,36.8", fill: "#FF7CA3" }),
+        svgElement(
+          "text",
+          { x: "2", y: "13", fill: "#DF5E85", "font-size": "9", "font-weight": "900" },
+          "zZ"
+        )
+      );
+    }
+    const overlayCats = /* @__PURE__ */ new Map();
+    let composerCat;
+    let footerCat;
+    let badge2;
+    let list;
+    let listObserver;
+    let bodyObserver;
+    let frame = null;
+    function syncBadge() {
+      frame = null;
+      placeSticker(badge2, list?.querySelector(".task.selected"));
+    }
+    function cancelBadgeFrame() {
+      if (frame === null) return;
+      win.cancelAnimationFrame(frame);
+      frame = null;
+    }
+    function syncDecorations() {
+      placeSticker(composerCat, doc2.getElementById("composer-card"));
+      placeSticker(footerCat, doc2.querySelector(".sidebar-footer"));
+      const nextList = doc2.getElementById("list");
+      if (list !== nextList) {
+        listObserver.disconnect();
+        cancelBadgeFrame();
+        list = nextList;
+        if (list) {
+          listObserver.observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+        }
+        syncBadge();
+      }
+      const cards = new Set(doc2.querySelectorAll(OVERLAY_CARD));
+      for (const [card, sticker] of overlayCats) {
+        if (cards.has(card)) continue;
+        sticker.remove();
+        overlayCats.delete(card);
+      }
+      for (const card of cards) {
+        if (!overlayCats.has(card)) {
+          overlayCats.set(card, peekingCat("peach-cat-overlay-cat", "喵～门口我来守，PIN 你来输！"));
+        }
+        placeSticker(overlayCats.get(card), card);
+      }
+    }
+    function changesStickerHost({ target, addedNodes, removedNodes }) {
+      if (target.matches?.(STICKER_HOSTS)) {
+        return removedNodes.length > 0 || Array.from(addedNodes).some((node) => !node.matches?.(".peach-cat-sticker"));
+      }
+      if (target.matches?.(".tatai-overlay")) return true;
+      return [...addedNodes, ...removedNodes].some((node) => node.matches?.(BOARD_ANCHORS) || node.querySelector?.(BOARD_ANCHORS));
+    }
+    function observePage() {
+      bodyObserver.observe(doc2.body, { childList: true, subtree: true });
+      syncDecorations();
+    }
+    function pausePage() {
+      bodyObserver.disconnect();
+      listObserver.disconnect();
+      list = void 0;
+      cancelBadgeFrame();
+    }
+    function restorePage(event) {
+      if (event.persisted) observePage();
+    }
+    return {
+      mount() {
+        if (bodyObserver || !doc2?.body) return;
+        composerCat = peekingCat("peach-cat-peeking-wrap", "喵～今天也要写无 Bug 的代码！");
+        footerCat = sleepingCat();
+        badge2 = svgElement("svg", {
+          class: "peach-cat-sticker peach-cat-selected-badge",
+          "aria-hidden": "true",
+          viewBox: "17 4 62 48"
+        }, ...catFace());
+        listObserver = new win.MutationObserver((records) => {
+          const changed = records.some((record) => record.type === "attributes" ? record.target !== badge2 : [...record.addedNodes, ...record.removedNodes].some((node) => node !== badge2));
+          if (changed && frame === null) frame = win.requestAnimationFrame(syncBadge);
+        });
+        bodyObserver = new win.MutationObserver((records) => {
+          if (records.some(changesStickerHost)) syncDecorations();
+        });
+        observePage();
+        win.addEventListener("pagehide", pausePage);
+        win.addEventListener("pageshow", restorePage);
+      },
+      dispose() {
+        if (!bodyObserver) return;
+        pausePage();
+        win.removeEventListener("pagehide", pausePage);
+        win.removeEventListener("pageshow", restorePage);
+        composerCat.remove();
+        footerCat.remove();
+        badge2.remove();
+        for (const sticker of overlayCats.values()) sticker.remove();
+        overlayCats.clear();
+        composerCat = footerCat = badge2 = void 0;
+        listObserver = bodyObserver = void 0;
+      }
+    };
+  }
+
+  // web/src/themes/registry.js
+  var DEFAULT_THEME_ID = "classic";
+  var THEME_STORAGE_KEY = "tatai.ui.theme";
+  var THEMES = Object.freeze([
+    Object.freeze({
+      id: "classic",
+      name: "经典原版",
+      icon: "🧊",
+      badge: "默认",
+      description: "简洁克制的专业浅色界面，无额外装饰与样式覆盖。",
+      swatchClass: "cn-theme-swatch-classic",
+      createDecorations: null
+    }),
+    Object.freeze({
+      id: "peach-cat",
+      name: "蜜桃金点猫",
+      icon: "🍑",
+      badge: "手账插画",
+      description: "蜜桃奶油手账方格、深梅子描边与 3 枚轻量化金点猫贴纸。",
+      swatchClass: "cn-theme-swatch-peach-cat",
+      createDecorations: createPeachCatDecorations
+    })
+  ]);
+  function listThemes() {
+    return THEMES;
+  }
+  function getTheme(id) {
+    return THEMES.find((theme) => theme.id === id);
+  }
+  function normalizeThemeId(id) {
+    return getTheme(id)?.id ?? DEFAULT_THEME_ID;
+  }
+
+  // web/src/themes/index.js
+  function createThemeManager({
+    document: doc2 = globalThis.document,
+    window: win = globalThis,
+    storage = null
+  } = {}) {
+    const listeners = /* @__PURE__ */ new Set();
+    let decorations;
+    let disposed = false;
+    function initialThemeId() {
+      const search = win.location?.search;
+      if (search) {
+        const params = typeof URLSearchParams === "function" ? new URLSearchParams(search) : typeof URL === "function" ? new URL("/" + search, "https://t.invalid/").searchParams : null;
+        for (const name of ["theme", "skin"]) {
+          for (const id of params?.getAll(name) ?? []) {
+            if (getTheme(id)) return id;
+          }
+        }
+      }
+      try {
+        return normalizeThemeId((storage ?? win.localStorage)?.getItem(THEME_STORAGE_KEY));
+      } catch {
+        return DEFAULT_THEME_ID;
+      }
+    }
+    let currentId = initialThemeId();
+    function mountDecorations() {
+      decorations = getTheme(currentId).createDecorations({ document: doc2, window: win });
+      decorations.mount();
+    }
+    function clearDecorations() {
+      doc2?.removeEventListener?.("DOMContentLoaded", mountDecorations);
+      decorations?.dispose();
+      decorations = void 0;
+    }
+    function scheduleDecorations() {
+      if (!doc2?.documentElement || !getTheme(currentId).createDecorations) return;
+      if (doc2.readyState === "loading") {
+        doc2.addEventListener?.("DOMContentLoaded", mountDecorations, { once: true });
+      } else {
+        mountDecorations();
+      }
+    }
+    if (doc2?.documentElement) doc2.documentElement.dataset.theme = currentId;
+    scheduleDecorations();
+    return {
+      list: listThemes,
+      current: () => currentId,
+      get: () => getTheme(currentId),
+      set(id, { persist = true } = {}) {
+        if (disposed) return currentId;
+        const nextId = normalizeThemeId(id);
+        const changed = nextId !== currentId;
+        if (changed) {
+          clearDecorations();
+          currentId = nextId;
+          if (doc2?.documentElement) doc2.documentElement.dataset.theme = currentId;
+        }
+        if (persist) {
+          try {
+            (storage ?? win.localStorage)?.setItem(THEME_STORAGE_KEY, currentId);
+          } catch {
+          }
+        }
+        if (changed) {
+          scheduleDecorations();
+          const theme = getTheme(nextId);
+          for (const listener of listeners) {
+            try {
+              listener(nextId, theme);
+            } catch {
+            }
+          }
+        }
+        return currentId;
+      },
+      subscribe(listener) {
+        if (disposed || typeof listener !== "function") return () => {
+        };
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        clearDecorations();
+        listeners.clear();
+      }
+    };
+  }
+
   // web/src/bridge.js
   var doc = globalThis.document;
+  var themes = createThemeManager({ document: doc, window: globalThis });
   var capabilities = createCapabilities({ isRelay: false });
   var base = pageBase();
   var canCacheImages = typeof globalThis.indexedDB === "object" && globalThis.indexedDB !== null && typeof globalThis.indexedDB.open === "function" && typeof globalThis.URL?.createObjectURL === "function" && typeof globalThis.Blob === "function";
@@ -17400,7 +18741,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     i18n,
     isRelay: false,
     isRemote: () => computers.isActiveRemote(),
-    activeComputerName: () => computers.active()?.name || ""
+    activeComputerName: () => computers.active()?.name || "",
+    themes
   });
   var health = createHealth({
     onNotify: toast.show,
@@ -17436,6 +18778,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         mermaid.dispose();
         visual.dispose();
         settings.close();
+        themes.dispose();
         health.destroy();
         onboarding.close();
         toast.dispose();
@@ -17452,6 +18795,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     visual,
     approvals,
     settings,
+    themes,
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
     teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
     health,
@@ -18369,10 +19713,13 @@ function slimTaskForCache(t){
   if(t.origin)out.origin=t.origin;
   if(t.endpoint)out.endpoint=t.endpoint;
   if(t.permission_tier)out.permission_tier=t.permission_tier;
+  if(t.has_team_resume_config||t.team_resume_config)out.has_team_resume_config=true;
   if(t.team?.enabled){
     const team=t.team;
     out.team={
       enabled:true,
+      slim:true,
+      role_count:team.roles?.length||team.role_count||0,
       name:team.name||'',
       mode:team.mode||'',
       status:team.status||'',
@@ -18473,6 +19820,8 @@ function createBoardSnapshotCache(storage){
       for(const task of tasks){
         delete task.pending_questions;
         delete task.questions_connected
+        // Snapshots saved before the slim marker also omitted role prompts.
+        if(task.team?.enabled)task.team.slim=true;
       }
       return {
         tasks,
@@ -19517,6 +20866,234 @@ function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
 
+const sessionTeamDetailCache = new Map();
+const SESSION_TEAM_DETAIL_LIMIT = 32;
+const SESSION_TEAM_DETAIL_FIELDS = [
+  'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
+  'max_role_cycles', 'auto_resume_on_restart',
+];
+const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
+const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
+let sessionTeamDetailRequest = null;
+let pendingSessionTeamModal = null;
+
+function sessionTeamDetailKey(sid) {
+  return JSON.stringify([activeTeamCatalogComputerId(), sid]);
+}
+
+function teamDetailViewIsCurrent(view) {
+  return view.computer === activeTeamCatalogComputerId() && view.selected === selected &&
+    (typeof selectionGeneration === 'undefined' || selectionGeneration === view.selectionGeneration) &&
+    (typeof draft === 'undefined' || !draft) &&
+    (typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(view.epoch));
+}
+
+function sessionTeamDetailView() {
+  return {
+    computer: activeTeamCatalogComputerId(), selected,
+    selectionGeneration: typeof selectionGeneration === 'undefined' ? null : selectionGeneration,
+    epoch: typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '',
+  };
+}
+
+function abortSessionTeamDetailFetch() {
+  const request = sessionTeamDetailRequest;
+  sessionTeamDetailRequest = null;
+  request?.controller?.abort();
+}
+
+function touchSessionTeamDetail(key, detail) {
+  sessionTeamDetailCache.delete(key);
+  sessionTeamDetailCache.set(key, detail);
+  if (sessionTeamDetailCache.size > SESSION_TEAM_DETAIL_LIMIT) {
+    sessionTeamDetailCache.delete(sessionTeamDetailCache.keys().next().value);
+  }
+}
+
+function sessionTeamStateSignature(team) {
+  if (!team?.enabled) return '';
+  return JSON.stringify([
+    team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
+    team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
+    team.stage_index, team.total_stages, team.checkpoint, team.last_error, team.revision_count,
+    team.hop_count, team.budget_hop_count, team.final_gate_state?.status, team.final_gate_state?.round,
+    (team.roles || []).map(role => SESSION_TEAM_ROLE_FIELDS.map(field => role[field])),
+  ]);
+}
+
+function teamDetailListFields(value, fields) {
+  return Object.fromEntries(fields.filter(field => Object.hasOwn(value, field)).map(field => [field, value[field]]));
+}
+
+function mergeSessionTeamDetail(task, detail) {
+  const team = task.team;
+  const full = detail.team;
+  if (team?.enabled && team.slim !== undefined && full?.enabled && !full.slim) {
+    const roles = Array.isArray(team.roles) ? team.roles : [];
+    const fullRoles = new Map((full.roles || []).map(role => [role.id, role]));
+    const rosterMatches = roles.length === (team.role_count ?? roles.length) &&
+      roles.length === fullRoles.size &&
+      roles.every(role => typeof fullRoles.get(role.id)?.prompt === 'string');
+    const merged = {...team};
+    for (const field of SESSION_TEAM_DETAIL_FIELDS) {
+      if (Object.hasOwn(full, field)) merged[field] = full[field];
+    }
+    merged.roles = roles.map(role => {
+      const saved = fullRoles.get(role.id);
+      return saved ? {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)} : role;
+    });
+    const gate = team.final_gate_state;
+    const fullGate = full.final_gate_state;
+    if (gate && fullGate && gate.status === fullGate.status && gate.round === fullGate.round) {
+      merged.final_gate_state = {...fullGate, ...teamDetailListFields(gate, SESSION_TEAM_GATE_FIELDS)};
+    }
+    merged.slim = !rosterMatches || detail.stamp.content !== (task.content_stamp ?? null) ||
+      sessionTeamStateSignature(team) !== sessionTeamStateSignature(full);
+    task.team = merged;
+  } else if (!team?.enabled && task.has_team_resume_config && detail.team_resume_config && !task.team_resume_config) {
+    task.team_resume_config = detail.team_resume_config;
+  }
+}
+
+function hydrateTasksWithTeamDetails(taskList) {
+  for (const task of taskList) {
+    if (!task?.team?.slim && !(task?.has_team_resume_config && !task.team_resume_config)) continue;
+    const key = sessionTeamDetailKey(task.session_id);
+    const detail = sessionTeamDetailCache.get(key);
+    if (!detail) continue;
+    touchSessionTeamDetail(key, detail);
+    mergeSessionTeamDetail(task, detail);
+  }
+}
+
+function refreshSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || (typeof isShareGuest === 'function' && isShareGuest())) return Promise.resolve(null);
+  const key = sessionTeamDetailKey(sid);
+  const view = sessionTeamDetailView();
+  if (!teamDetailViewIsCurrent(view)) return Promise.resolve(null);
+  const pending = sessionTeamDetailRequest;
+  if (pending?.key === key && teamDetailViewIsCurrent(pending.view)) {
+    if (!force || pending.force) return pending.promise;
+    // A modal may need a request started after the list read that triggered background hydration.
+  }
+  abortSessionTeamDetailFetch();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const request = {key, view, force, controller};
+  sessionTeamDetailRequest = request;
+  const stale = () => sessionTeamDetailRequest !== request || controller?.signal.aborted ||
+    !teamDetailViewIsCurrent(view);
+
+  const load = async () => {
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+    try {
+      let baseline = task;
+      for (let attempt = 0; !stale(); attempt++) {
+        const requestedTeam = baseline.team;
+        const stamp = {content: baseline.content_stamp ?? null};
+        const cached = sessionTeamDetailCache.get(key);
+        const etag = cached?.stamp.etag;
+        const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/team', {
+          cache: 'no-store', signal: controller?.signal,
+          ...(etag && {headers: {'If-None-Match': etag}}),
+        });
+        if (stale()) return null;
+        let detail;
+        if (response.status === 304 && cached && etag) {
+          detail = {...cached, stamp: {...stamp, etag}, fetchedAt: Date.now()};
+        } else {
+          // Older boards and gateways may not expose the endpoint.
+          if (!response.ok) return null;
+          const data = await readJson(response);
+          if (stale() || !data?.ok || data.session_id !== sid) return null;
+          detail = {
+            team: data.team ?? null,
+            team_resume_config: data.team_resume_config ?? null,
+            has_team_resume_config: !!data.has_team_resume_config,
+            stamp: {...stamp, etag: response.headers?.get('etag') || null},
+            fetchedAt: Date.now(),
+          };
+        }
+        const index = tasks.findIndex(item => item.session_id === sid);
+        if (index < 0) return null;
+        const latest = tasks[index];
+        const listChangedInFlight = latest.team !== requestedTeam || (latest.content_stamp ?? null) !== stamp.content;
+        touchSessionTeamDetail(key, detail);
+        if (listChangedInFlight) {
+          mergeSessionTeamDetail(latest, detail);
+        } else if (detail.team?.enabled && !detail.team.slim) {
+          const team = {...detail.team, slim: false};
+          if (pendingTeamGateRulings.has(teamGateRulingKey(sid, view.epoch))) {
+            const [confirmed] = teamGateSnapshotTasks([latest]);
+            [tasks[index]] = applyPendingTeamGateRulings([{...confirmed, team}], view.epoch);
+          } else {
+            latest.team = team;
+          }
+        } else if (!detail.team?.enabled && detail.team_resume_config) {
+          latest.team_resume_config = detail.team_resume_config;
+          latest.has_team_resume_config = true;
+        } else {
+          mergeSessionTeamDetail(latest, detail);
+        }
+        // A forced read for the editor can retry once if a newer list arrived in flight.
+        const retry = force && attempt === 0 && listChangedInFlight && needsSessionTeamDetail(latest);
+        if (selected === sid && typeof showTask === 'function') showTask();
+        if (!retry) return detail;
+        baseline = latest;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (sessionTeamDetailRequest === request) sessionTeamDetailRequest = null;
+    }
+  };
+  request.promise = load();
+  return request.promise;
+}
+
+function needsSessionTeamDetail(task) {
+  return task?.team?.enabled ? !!task.team.slim : !!(task?.has_team_resume_config && !task.team_resume_config);
+}
+
+function ensureSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (task && !force) {
+    hydrateTasksWithTeamDetails([task]);
+    if (!needsSessionTeamDetail(task)) return Promise.resolve(sessionTeamDetailCache.get(sessionTeamDetailKey(sid)) || null);
+  }
+  return refreshSessionTeamDetail(sid, {force});
+}
+
+function cacheSessionTeamMutation(sid, data) {
+  if (!data || !Object.hasOwn(data, 'team')) return;
+  const key = sessionTeamDetailKey(sid);
+  if (sessionTeamDetailRequest?.key === key) abortSessionTeamDetailFetch();
+  const task = tasks.find(item => item.session_id === sid);
+  const detail = {
+    team: data.team,
+    team_resume_config: data.team_resume_config ?? null,
+    has_team_resume_config: data.has_team_resume_config ?? !data.team,
+    stamp: {content: task?.content_stamp ?? null, etag: null},
+    fetchedAt: Date.now(),
+  };
+  touchSessionTeamDetail(key, detail);
+  return detail;
+}
+
+function applySessionTeamConfigMutation(sid, data) {
+  const detail = cacheSessionTeamMutation(sid, data);
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || !detail) return;
+  task.team = detail.team;
+  task.has_team_resume_config = detail.has_team_resume_config;
+  if (detail.team_resume_config) task.team_resume_config = detail.team_resume_config;
+  else delete task.team_resume_config;
+  if (selected === sid && typeof showTask === 'function') showTask();
+}
+
 function resetTeamCatalogForActiveComputer() {
   const compId = activeTeamCatalogComputerId();
   if (activeTeamModal && typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(activeTeamModal.epoch)) {
@@ -20090,6 +21667,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
 let activeTeamModal = null;
 
 function closeSessionTeamModal() {
+  pendingSessionTeamModal = null;
   if (activeTeamModal) {
     activeTeamModal.remove();
     activeTeamModal = null;
@@ -20107,10 +21685,32 @@ async function openSessionTeamModal(sessionId) {
     }
     return activeTeamModal.catalogRefresh;
   }
-  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  let task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
   if (!task) return;
+  if (pendingSessionTeamModal?.sid === sessionId && teamDetailViewIsCurrent(pendingSessionTeamModal.view)) return;
   closeSessionTeamModal();
   if (teamCatalogComputerId !== activeTeamCatalogComputerId()) resetTeamCatalogForActiveComputer();
+  if (needsSessionTeamDetail(task)) {
+    const pending = {sid: sessionId, view: sessionTeamDetailView()};
+    pendingSessionTeamModal = pending;
+    try {
+      await ensureSessionTeamDetail(sessionId, {force: true});
+      if (pendingSessionTeamModal !== pending || !teamDetailViewIsCurrent(pending.view)) return;
+      task = tasks.find(item => item.session_id === sessionId);
+      if (!task) return;
+      if (needsSessionTeamDetail(task)) {
+        const message = task.team?.enabled
+          ? '无法加载完整的编队配置，请刷新会话后重试。'
+          : '无法加载上次的编队配置，请刷新会话后重试。';
+        const toast = globalThis.Tatai?.toast;
+        if (toast?.show) toast.show(message, 'error');
+        else if (typeof showListNotice === 'function') showListNotice(message);
+        return;
+      }
+    } finally {
+      if (pendingSessionTeamModal === pending) pendingSessionTeamModal = null;
+    }
+  }
 
   const isAlreadyTeam = !!task.team?.enabled;
   let workingCfg = isAlreadyTeam
@@ -20252,6 +21852,7 @@ async function openSessionTeamModal(sessionId) {
           const data = await readJson(res);
           if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
           if (!sameComputer()) return;
+          applySessionTeamConfigMutation(sessionId, data);
           if (current()) closeSessionTeamModal();
           if (selected === sessionId) fullReload = true;
           if (typeof refresh === 'function') void refresh({silent: true});
@@ -20294,6 +21895,7 @@ async function openSessionTeamModal(sessionId) {
         const data = await readJson(res);
         if (!res.ok) throw Error(data.error || '操作失败');
         if (!sameComputer()) return;
+        applySessionTeamConfigMutation(sessionId, data);
         if (current()) closeSessionTeamModal();
         if (selected === sessionId) {
           shownRevision = -1;
@@ -20445,6 +22047,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
       pendingTeamActions.delete(key);
       return;
     }
+    cacheSessionTeamMutation(sessionId, data);
     attempt.until = Date.now() + TEAM_ACTION_SETTLE_MS;
     const at = findIndex();
     if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
@@ -21876,6 +23479,14 @@ function applyTeamGateRuling(task, ruling) {
   if (ruling.team.status === 'running') task.status = 'running';
 }
 
+function optimisticTeamGateRuling(team, action) {
+  const optimistic = {...team, final_gate_state: action === 'accept'
+    ? {...team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+  if (String(optimistic.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimistic.last_error;
+  if (action === 'rework') optimistic.status = 'running';
+  return optimistic;
+}
+
 function applyPendingTeamGateRulings(list, epoch) {
   if (pendingTeamActions.size) list = applyPendingTeamActions(list, epoch);
   if (!pendingTeamGateRulings.size) return list;
@@ -21897,7 +23508,8 @@ function applyPendingTeamGateRulings(list, epoch) {
     // Keep the latest server fields for rollback and cache writes while the POST is pending.
     if (!ruling.settled) ruling.previous = task;
     const effective = {...task};
-    applyTeamGateRuling(effective, ruling);
+    applyTeamGateRuling(effective, ruling.settled
+      ? ruling : {...ruling, team: optimisticTeamGateRuling(task.team, ruling.action)});
     return effective;
   });
 }
@@ -22062,10 +23674,7 @@ function renderTeamGateRulingBar(task) {
     const current = findTask();
     if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
         pendingTeamGateRulings.has(requestKey) || !current) return;
-    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
-      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
-    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
-    if (action === 'rework') optimisticTeam.status = 'running';
+    const optimisticTeam = optimisticTeamGateRuling(current.team, action);
     const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
       at: Date.now(), settled: false, previous: {...current}};
     pendingTeamGateRulings.set(requestKey, ruling);
@@ -22104,6 +23713,7 @@ function renderTeamGateRulingBar(task) {
       if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
       return;
     }
+    cacheSessionTeamMutation(sid, data);
     if (pendingTeamGateRulings.get(requestKey) === ruling) {
       Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
       delete ruling.previous;
@@ -22938,6 +24548,7 @@ async function submitTeamAcceptance(task, state, payload) {
     });
     const data = await readJson(response);
     if (!response.ok || !data?.ok || !data.team) throw new Error(data?.error || '更新验收清单失败');
+    if (sameComputer()) cacheSessionTeamMutation(sid, data);
     const current = currentTask();
     if (current) {
       current.team = data.team;
@@ -22979,7 +24590,7 @@ function renderTeamAcceptanceBar(task) {
   const cached = teamAcceptanceBySession.get(key);
   const source = task?.team?.acceptance_items || task?.acceptance_items;
   const syncing = source === undefined && !cached?.acknowledgedItems
-    && typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache;
+    && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
   if (!sid || (!task?.team?.enabled && !items.length)) {
@@ -26234,8 +27845,8 @@ function showTask(){
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    const roleCount=task?.team?.roles?.length||0;
-    const reopen=!!task?.team_resume_config;
+    const roleCount=task?.team?.roles?.length||task?.team?.role_count||0;
+    const reopen=!!(task?.team_resume_config||task?.has_team_resume_config);
     const teamLabel=isTeam?('协同编队 ('+roleCount+')'):reopen?'重新开启多 Agent':'开启多 Agent';
     const teamTip=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':teamLabel;
     teamBtn.hidden=guest||!task||(task.provider==='trae'&&!isTeam&&!reopen);
@@ -28105,6 +29716,20 @@ function worktreeDeployEventNode(item){
     card.append(text)
   }
   if(batch&&Array.isArray(sources)&&sources.length)card.append(worktreeBatchSourcesNode(sources,item.target_branch));
+  const sync=item.pre_deploy_sync;
+  const syncLabels={
+    synced:'部署前已同步远端',
+    pushed:'部署前已推送远端',
+    up_to_date:'部署前已与远端对齐',
+    blocked:'部署前同步远端受阻',
+    skipped:'已跳过部署前远端同步',
+  };
+  if(sync&&Object.hasOwn(syncLabels,sync.state)&&!(sync.state==='skipped'&&sync.reason==='disabled')){
+    const receipt=worktreeNode('div',sync.message||syncLabels[sync.state],'worktree-pre-deploy-sync');
+    if(sync.state==='blocked')receipt.setAttribute('role','alert');
+    else receipt.classList.add('worktree-deploy-event-meta');
+    card.append(receipt)
+  }
   const commit=item.post_deploy_commit;
   if(commit){
     const receipt=worktreePostDeployCommit(commit);
@@ -30892,7 +32517,14 @@ function refreshQuestions(opts={}){
 }
 // Pushed change events and the fallback poll.
 
-let lastHiddenKickAt=0,readSyncChannel=null;
+let readSyncChannel=null;
+let streamErrorTimer=null;
+let hiddenSummaryTimer=null,hiddenSummaryAbort=null,lastHiddenSummaryAt=-Infinity,hiddenSummaryDirty=false;
+const LIVE_POLL_MS=60000,FALLBACK_POLL_MS=3000,STREAM_ERROR_GRACE_MS=5000,HIDDEN_SUMMARY_INTERVAL_MS=5000;
+
+function boardUpdatesHidden(){
+  return globalThis.document?.visibilityState==='hidden'
+}
 
 function ensureReadSyncChannel(){
   if(readSyncChannel||typeof BroadcastChannel!=='function')return readSyncChannel;
@@ -30924,29 +32556,73 @@ function broadcastSessionRead(sessionId,stamp){
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
+  pollTimer=null;
+  if(boardUpdatesHidden())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  pollTimer=setTimeout(async()=>{
+  const timer=pollTimer=setTimeout(async()=>{
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    if(!resumeQueued)await refresh();
-    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    schedulePoll()
-  },liveEvents?10000:2000)
+    if(!boardUpdatesHidden()&&!resumeQueued)await refresh();
+    if(pollTimer===timer)schedulePoll()
+  },liveEvents?LIVE_POLL_MS:FALLBACK_POLL_MS)
+}
+
+function pauseLiveUpdates(){
+  clearTimeout(pollTimer);
+  clearTimeout(kickTimer);
+  pollTimer=kickTimer=null
+}
+
+function cancelHiddenSummary(){
+  clearTimeout(hiddenSummaryTimer);
+  hiddenSummaryTimer=null;
+  hiddenSummaryDirty=false;
+  hiddenSummaryAbort?.abort();
+  hiddenSummaryAbort=null
+}
+
+function queueHiddenSummary(){
+  hiddenSummaryDirty=true;
+  if(Tatai.shareGuest?.active||(typeof isShareGuest==='function'&&isShareGuest()))return;
+  if(hiddenSummaryTimer!==null||hiddenSummaryAbort)return;
+  const delay=HIDDEN_SUMMARY_INTERVAL_MS-(Date.now()-lastHiddenSummaryAt);
+  if(delay<=0)void syncHiddenSummary();
+  else hiddenSummaryTimer=setTimeout(()=>{
+    hiddenSummaryTimer=null;
+    void syncHiddenSummary()
+  },delay)
+}
+
+async function syncHiddenSummary(){
+  if(!boardUpdatesHidden()||!hiddenSummaryDirty)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=hiddenSummaryAbort=new AbortController();
+  lastHiddenSummaryAt=Date.now();
+  hiddenSummaryDirty=false;
+  try{
+    const data=await fetchBoardJson('/api/summary',{signal:controller.signal});
+    if(controller.signal.aborted||!boardUpdatesHidden()||
+      (typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    const metrics=summarizeComputerCounts(data);
+    Tatai.computers?.reportActiveMetrics?.(metrics);
+    const peers=Tatai.computers?.list?.();
+    if(peers?.length)Tatai.tabBadge?.syncFromComputers?.(peers,Tatai.computers.activeId?.());
+    else Tatai.tabBadge?.setCount?.(metrics.attention)
+  }catch(e){
+    // The next change or foreground refresh will retry.
+  }finally{
+    if(hiddenSummaryAbort===controller){
+      hiddenSummaryAbort=null;
+      if(hiddenSummaryDirty&&boardUpdatesHidden())queueHiddenSummary()
+    }
+  }
 }
 
 function kick(){
-  if(resumeQueued)return;
+  if(resumeQueued||boardUpdatesHidden())return;
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden'){
-    const now=Date.now();
-    if(now-lastHiddenKickAt>=250){
-      lastHiddenKickAt=now;
-      refresh();
-      return
-    }
-  }
-  kickTimer=setTimeout(()=>{refresh()},120)
+  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},120)
 }
 
 let lastEventAt=0,resumeQueued=null;
@@ -30954,31 +32630,59 @@ const RELAY_RESUME_LIMIT_MS=3500;
 
 function connectEvents(){
   ensureReadSyncChannel();
+  clearTimeout(streamErrorTimer);
+  streamErrorTimer=null;
+  cancelHiddenSummary();
   if(!Tatai.net.canStream())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
-    let last=null,missed=false;
+    let last=null;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
-    source.onopen=()=>{if(stale(source))return;lastEventAt=Date.now()};
-    source.addEventListener?.('ping',()=>{if(stale(source))return;lastEventAt=Date.now()});
-    source.onmessage=e=>{
-      if(stale(source))return;
+    const markLive=()=>{
+      clearTimeout(streamErrorTimer);
+      streamErrorTimer=null;
       lastEventAt=Date.now();
       const wasLive=liveEvents;
       liveEvents=true;
-      if((last!==null&&e.data!==last)||missed)kick();
-      missed=false;
-      last=e.data;
       if(!wasLive)schedulePoll()
     };
-    source.onerror=()=>{if(stale(source))return;if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
-  }catch(e){liveEvents=false}
+    source.onopen=()=>{if(!stale(source))markLive()};
+    source.addEventListener?.('ping',()=>{if(!stale(source))markLive()});
+    source.onmessage=e=>{
+      if(stale(source))return;
+      markLive();
+      const changed=last!==null&&e.data!==last;
+      last=e.data;
+      if(changed){
+        if(boardUpdatesHidden())queueHiddenSummary();
+        else kick()
+      }
+    };
+    source.onerror=()=>{
+      if(stale(source)||!liveEvents||streamErrorTimer!==null)return;
+      streamErrorTimer=setTimeout(()=>{
+        streamErrorTimer=null;
+        if(stale(source))return;
+        liveEvents=false;
+        schedulePoll()
+      },STREAM_ERROR_GRACE_MS)
+    }
+  }catch(e){
+    liveEvents=false;
+    schedulePoll()
+  }
 }
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
+  if(boardUpdatesHidden()){
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    return
+  }
+  cancelHiddenSummary();
+  schedulePoll();
   clearTimeout(kickTimer);
   kickTimer=null;
   const relay=Tatai.relay;
@@ -31005,7 +32709,9 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(!ready&&!job.relayReady)return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    if(boardUpdatesHidden())return;
     if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    schedulePoll();
     if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -31016,6 +32722,10 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
     }
   }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
   return job.promise
+}
+
+if(typeof document!=='undefined'&&(typeof Tatai==='undefined'||!Tatai.relay?.resume)){
+  document.addEventListener?.('visibilitychange',()=>{if(boardUpdatesHidden())pauseLiveUpdates()})
 }
 
 let runningStaleTickTimer=null;
@@ -31840,15 +33550,16 @@ async function sendFollowup(item){
 // Refreshing the session list.
 
 function refresh(){
+  if(globalThis.document?.visibilityState==='hidden')return;
   if(refreshBusy){refreshAgain=true;return refreshBusy}
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const job=(async()=>{
     try{
       do{
         refreshAgain=false;
-        await refreshOnce(myEpoch);
+        await refreshOnce(myEpoch,{visibleOnly:true});
         if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
-      }while(refreshAgain)
+      }while(refreshAgain&&globalThis.document?.visibilityState!=='hidden')
     }finally{if(refreshBusy===job)refreshBusy=null}
   })();
   refreshBusy=job;
@@ -31856,6 +33567,20 @@ function refresh(){
 }
 
 let lastSelectedSyncSig='';
+
+function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged}){
+  const isEffectiveRunning=!!(current?.team
+    ?current.team.status==='running'
+    :current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
+  const active=isEffectiveRunning||!!(current&&(
+    typeof taskNeedsLiveMessageSync==='function'&&taskNeedsLiveMessageSync(current)));
+  const changed=!!(current?.content_stamp&&current.content_stamp!==shownStamp)
+    ||cachedBehind||syncSigChanged||statusChanged;
+  const behind=!current?.content_stamp||changed||syncFailed||(active&&Date.now()-lastMessagesAt>10000);
+  const questions=active||changed||!!current?.pending_questions?.length
+    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0);
+  return {isEffectiveRunning,behind,questions,followupActive:active&&!behind}
+}
 
 function saveSessionListSnapshot(installedHosts=null){
   if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
@@ -31888,22 +33613,25 @@ function renderRelayConnectionStatus(state){
   dot?.classList?.toggle?.('recovering',recovering)
 }
 
-async function refreshOnce(expectedEpoch){
+async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
   const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
   const relaySession=relay?.connection?.status?.session;
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const paused=()=>visibleOnly&&globalThis.document?.visibilityState==='hidden';
   const showRefreshError=()=>{
-    if(staleComputer())return;
+    if(staleComputer()||paused())return;
     const status=relay?.connection?.status;
     if(status?.state==='connected'&&status.session!==relaySession)return;
     renderRelayConnectionStatus(relay?.isRecovering?.()?'loading':'error')
   };
+  if(paused())return;
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
-      if(staleComputer())return;
+      if(staleComputer()||paused())return;
+      const previous=tasks[0];
       if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
         Tatai.shareGuest.updateShare(data.share);
       }
@@ -31929,9 +33657,10 @@ async function refreshOnce(expectedEpoch){
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(current.session_id):null;
       const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
-      const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      const statusChanged=previous?.session_id===current.session_id&&previous.status!==current.status;
+      const sync=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
       if(outboxChanged)renderConversation();
-      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
+      await Promise.all([sync.questions?refreshQuestions():null,sync.behind?refreshMessages():null,sync.followupActive?refreshFollowup():null]);
       if(staleComputer())return;
       showSync();
     }catch(e){showRefreshError()}
@@ -31939,12 +33668,14 @@ async function refreshOnce(expectedEpoch){
   }
   try{
     const data=await fetchBoardJson('/api/sessions');
-    if(staleComputer())return;
+    if(staleComputer()||paused())return;
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
+    const previousSelected=selected&&!draft?tasks.find(task=>task.session_id===selected):null;
     if(typeof syncScopedSessionReads==='function')syncScopedSessionReads();
     tasks=typeof applySessionListOverrides==='function'?applySessionListOverrides(data.sessions,{startedAt}):data.sessions;
     if(typeof applySessionListOverrides!=='function'&&typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
     if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
+    if(typeof hydrateTasksWithTeamDetails==='function')hydrateTasksWithTeamDetails(tasks);
     if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
     const completedChanges=tasks.filter(task=>{
       const previous=previousStates.get(task.session_id);
@@ -31957,6 +33688,11 @@ async function refreshOnce(expectedEpoch){
       for(const task of tasks)pruneAnsweredQuestionsFromTask(task)
     }
     const current=selected&&!draft?tasks.find(x=>x.session_id===selected):null;
+    // Full lists from older boards already include the details this view needs.
+    if(current?.team?.enabled&&typeof current.team.slim==='boolean'&&typeof refreshSessionTeamDetail==='function'&&(
+      current.team.slim||previousSelected?.content_stamp!==current.content_stamp||
+      sessionTeamStateSignature(previousSelected?.team)!==sessionTeamStateSignature(current.team)
+    ))void refreshSessionTeamDetail(selected);
     if(current&&typeof reconcileTeamGateFromMessages==='function')reconcileTeamGateFromMessages(current);
     if(current&&typeof hydratePendingQuestionsFromTask==='function'){
       hydratePendingQuestionsFromTask(selected,current,{fromListRefresh:true})
@@ -31996,16 +33732,22 @@ async function refreshOnce(expectedEpoch){
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=selected&&typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(selected):null;
       const cachedBehind=!!(cachedSel?.stamp&&current?.content_stamp&&cachedSel.stamp!==current.content_stamp);
-      const behind=!current?.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      const previous=current&&previousStates.get(current.session_id);
+      const statusChanged=!!(previous&&previous.status!==current.status);
+      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
       const staleMin=current&&typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(current,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(current):0)/60):0;
-      const isEffectiveRunning=current?.team?(current.team.status==='running'):(current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
       const subSig=(isEffectiveRunning&&Array.isArray(current?.active_subagents)?current.active_subagents:[]).map(s=>(s?.id||'')+':'+(s?.name||'')+':'+(s?.summary||'')+':'+Math.floor(Number(s?.updated_at||0))).join('|');
       const curRunKey=selected?(selected+':'+isEffectiveRunning+':'+staleMin+':'+subSig):'';
       const staleLiveDom=!isEffectiveRunning&&(messageNodes?.has?.('live-thinking')||messageNodes?.has?.('live-subagents'));
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
-      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      await Promise.all([
+        selected&&!draft&&questions?refreshQuestions():null,
+        selected&&!draft&&behind?refreshMessages():null,
+        selected&&!draft&&followupActive?refreshFollowup():null,
+        current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null
+      ]);
       if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
@@ -34188,7 +35930,8 @@ function worktreePostDeployCommit(postCommit){
       break;
     case 'committed': {
       const shortCommit=commit?.slice(0,8);
-      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+'未自动推送远端）';
+      const pushStatus=postCommit.pushed===true?'已推送远端':'未自动推送远端';
+      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+pushStatus+'）';
       tone=' worktree-auto-merge-success';
       break
     }
@@ -37244,6 +38987,8 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
+  if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
   const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
@@ -37377,6 +39122,9 @@ function select(id,markAsRead=false,opts=null){
     }
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
+        void refreshSessionTeamDetail(id,{force:!!task.team.slim});
+      }
       if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
@@ -38148,15 +39896,13 @@ $('create-new-task').addEventListener('click',()=>{
   }
 })();
 // Bridge between Tatai.computers and legacy UI state:
-// concurrent background multi-device live sync + zero-flicker hot-swap with isolated per-computer snapshots.
+// lightweight background metrics and hot-swap with isolated per-computer snapshots.
 
 const computerSnapshots=new Map();
 const sessionNodeCachesByComputer=new Map();
 const bgSyncEntries=new Map();
 const MAX_BG_SYNC_COMPUTERS=3;
-const BG_FRESH_MS=15000;
-const BG_POLL_LIVE_MS=12000;
-const BG_POLL_FALLBACK_MS=4000;
+const BG_POLL_INTERVAL_MS=60000;
 const MAX_NODE_CACHE_COMPUTERS=4;
 let computerSwitchTimer=0;
 let computerSwitchGen=0;
@@ -38200,6 +39946,15 @@ function summarizeTaskMetrics(listItems){
   return {total:active.length,running,unread,pending,attention};
 }
 
+function summarizeComputerCounts(data){
+  const unread=data.unread_count??0;
+  const pending=data.pending_count??data.needs_action_count??0;
+  return {
+    total:data.total_count??0,running:data.active_running_count??data.running_count??0,
+    unread,pending,attention:data.attention_count??unread+pending
+  };
+}
+
 function captureComputerSnapshot(compId){
   if(!compId)return;
   if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
@@ -38231,7 +39986,6 @@ function captureComputerSnapshot(compId){
     totalCount:metrics.total,
     hydratedFromCache,
     savedAt:Date.now(),
-    syncedAt:hydratedFromCache?0:Date.now(),
   });
 }
 
@@ -38285,7 +40039,8 @@ function syncTabBadgeTotal(){
   if(typeof Tatai==='undefined'||!Tatai.tabBadge)return;
   const compList=typeof Tatai.computers?.list==='function'?Tatai.computers.list():null;
   const activeNow=currentActiveComputerId();
-  const hasOwnedTasks=Array.isArray(tasks)&&(!tasksOwnerComputerId||!activeNow||tasksOwnerComputerId===activeNow);
+  const useTasks=globalThis.document?.visibilityState!=='hidden';
+  const hasOwnedTasks=useTasks&&Array.isArray(tasks)&&(!tasksOwnerComputerId||!activeNow||tasksOwnerComputerId===activeNow);
   if(Array.isArray(compList)&&compList.length&&typeof Tatai.tabBadge.syncFromComputers==='function'){
     Tatai.tabBadge.syncFromComputers(compList,activeNow,hasOwnedTasks?tasks:null);
     return;
@@ -38308,10 +40063,8 @@ function stopBackgroundSync(compId){
   const entry=bgSyncEntries.get(compId);
   if(!entry)return;
   entry.stopped=true;
-  if(entry.kickTimer){clearTimeout(entry.kickTimer);entry.kickTimer=0;}
   if(entry.pollTimer){clearTimeout(entry.pollTimer);entry.pollTimer=0;}
-  try{entry.es?.close?.();}catch(e){}
-  entry.es=null;
+  entry.abort?.abort();
   bgSyncEntries.delete(compId);
 }
 
@@ -38319,221 +40072,63 @@ function stopAllBackgroundSync(){
   for(const id of [...bgSyncEntries.keys()])stopBackgroundSync(id);
 }
 
-async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
-  if(typeof messageCache==='undefined'||typeof messageCache?.saveFor!=='function')return;
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const isNowActive=()=>currentActiveComputerId()===compId;
-  if(isNowActive())return;
-  const visible=(Array.isArray(sessionList)?sessionList:[]).filter(t=>t&&t.session_id&&!t.board_archived);
-  const scope=computerCacheScope(compId);
-  await messageCache.syncSources?.(sessionList,scope);
-  const priority=task=>{
-    if(isActiveConversation(task)||messageCache.openedAt?.(task.session_id,scope))return 0;
-    if(task.unread)return 1;
-    return task.session_id===snap?.selected?2:3
-  };
-  const wanted=visible.sort((a,b)=>priority(a)-priority(b)).slice(0,2);
-  let freeBudget=messageCache.freeSlots?.()??wanted.length;
-  for(const task of wanted){
-    if(isNowActive())break;
-    const sid=task.session_id;
-    const source=isActiveConversation(task)?'active':'prefetch';
-    let cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
-    const prefetchScope=source==='prefetch'&&!messageCache.openedAt?.(sid,scope)?null:undefined;
-    const needsSlot=prefetchScope===null&&!cached;
-    if(needsSlot&&freeBudget<=0)continue;
-    const releaseSlot=needsSlot?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
-    if(releaseSlot===null)continue;
-    if(needsSlot)freeBudget--;
-    try{
-      if((!cached||cached.source!==effectiveMessageCacheSource(cached.source,source))&&typeof messageCache.loadFor==='function'){
-        try{cached=await messageCache.loadFor(compId,sid,{source,prefetchScope})}catch(e){cached=null}
-      }
-      if(isNowActive())break;
-      if(cached?.revision>=0&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
-      const old=Array.isArray(cached?.messages)?cached.messages:[];
-      let url='/api/sessions/'+sid+'/messages';
-      if(old.length){
-        url+='?since='+old.length;
-        if(cached?.revision>=0)url+='&rev='+encodeURIComponent(String(cached.revision));
-        if(cached?.stamp)url+='&stamp='+encodeURIComponent(String(cached.stamp));
-      }
-      const res=await transport.request(url,{method:'GET',cache:'no-store'});
-      if(!res?.ok)continue;
-      let data=await res.json();
-      let merged=typeof mergeMessages==='function'?mergeMessages(old,data):(data.messages||[]);
-      if(merged===null&&old.length){
-        const fullRes=await transport.request('/api/sessions/'+sid+'/messages',{method:'GET',cache:'no-store'});
-        if(!fullRes?.ok)continue;
-        data=await fullRes.json();
-        merged=typeof mergeMessages==='function'?mergeMessages([],data):(data.messages||[]);
-      }
-      if(isNowActive())break;
-      if(Array.isArray(merged)){
-        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null,{source,prefetchScope});
-      }
-    }catch(e){}finally{releaseSlot?.()}
-  }
-}
-
 async function syncBackgroundComputer(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.busy){entry.again=true;return;}
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const activeIdNow=typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.();
-  if(activeIdNow===compId){stopBackgroundSync(compId);return;}
-  const transport=typeof Tatai!=='undefined'&&typeof Tatai.computers?.transportFor==='function'?Tatai.computers.transportFor(compId):null;
+  if(!entry||entry.stopped||entry.busy||globalThis.document?.visibilityState==='hidden')return;
+  const computers=Tatai.computers;
+  if(computers.activeId?.()===compId){stopBackgroundSync(compId);return;}
+  const transport=computers.transportFor(compId);
   if(!transport)return;
 
+  const current=()=>!entry.stopped&&globalThis.document?.visibilityState!=='hidden'&&
+    computers.activeId?.()!==compId&&computers.transportFor(compId)===transport;
   entry.busy=true;
   try{
-    do{
-      entry.again=false;
-      if(entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
-      const startedAt=Date.now();
-      const res=await transport.request('/api/sessions',{method:'GET',cache:'no-store'});
-      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
-      const data=await res.json();
-      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
+    if(typeof computers.syncBackgroundMetrics==='function'){
+      await computers.syncBackgroundMetrics(compId,{force:false});
+      return;
+    }
 
-      const prev=computerSnapshots.get(compId);
-      const sessions=data.sessions;
-      const compScope=computerCacheScope(compId);
-      let visible=typeof applySessionListOverrides==='function'
-        ?applySessionListOverrides(sessions,{scope:compScope,startedAt})
-        :sessions;
-      if(typeof applyPendingNewSessions==='function'){
-        visible=applyPendingNewSessions(visible,{scope:compScope,authoritative:true});
-      }
-      const metrics=summarizeTaskMetrics(visible);
-      const nextSelected=prev?.selected&&visible.some(x=>x&&x.session_id===prev.selected)
-        ?prev.selected
-        :(visible.find(x=>x&&!x.board_archived)?.session_id||visible[0]?.session_id||null);
-      const visibleById=new Map(visible.map(task=>[task.session_id,task]));
-      const snapshotTasks=sessions.map(task=>visibleById.get(task.session_id)||task);
-      const confirmed=typeof archiveSnapshotTasks==='function'
-        ?archiveSnapshotTasks(snapshotTasks,compScope):snapshotTasks.map(task=>({...task}));
-      const nextSnap={
-        ...(prev||{}),
-        tasks:confirmed,
-        selected:nextSelected,
-        hostFilter:prev?.hostFilter||'all',
-        statusFilter:prev?.statusFilter||'all',
-        taskSearchQuery:prev?.taskSearchQuery||'',
-        listScrollTop:prev?.listScrollTop||0,
-        antigravityStatus:data.antigravity||prev?.antigravityStatus||null,
-        installedHosts:data.installed_hosts||prev?.installedHosts||null,
-        modelCatalog:Array.isArray(prev?.modelCatalog)?prev.modelCatalog:[],
-        runningCount:metrics.running,
-        unreadCount:metrics.unread,
-        totalCount:metrics.total,
-        hydratedFromCache:false,
-        savedAt:prev?.savedAt||Date.now(),
-        syncedAt:Date.now(),
-      };
-      computerSnapshots.set(compId,nextSnap);
-      if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'&&typeof computerCacheScope==='function'){
-        boardSnapshotCache.save(compScope,{tasks:confirmed,selected:nextSelected,installedHosts:data.installed_hosts||null});
-      }
-      if(typeof Tatai!=='undefined'&&typeof Tatai.computers?.reportMetrics==='function'){
-        Tatai.computers.reportMetrics(compId,metrics);
-      }
-      if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
-        Tatai.computers.syncPreferences(data.ui_preferences,compId);
-      }
-      await prefetchBackgroundMessages(compId,transport,sessions,nextSnap);
-      if(!nextSnap.modelCatalog.length&&!entry.modelsLoaded){
-        entry.modelsLoaded=true;
-        try{
-          const mres=await transport.request('/api/models',{method:'GET',cache:'no-store'});
-          if(mres?.ok){
-            const mdata=await mres.json();
-            const curSnap=computerSnapshots.get(compId);
-            if(curSnap&&Array.isArray(mdata?.models))curSnap.modelCatalog=mdata.models;
-          }
-        }catch(e){}
-      }
-    }while(entry.again&&!entry.stopped);
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    entry.abort=controller;
+    const options={method:'GET',cache:'no-store'};
+    if(controller)options.signal=controller.signal;
+    let res=await transport.request('/api/summary',options);
+    if(!current())return;
+    const legacy=res?.status===404||res?.status===403;
+    if(legacy)res=await transport.request('/api/sessions',options);
+    if(!res?.ok||!current())return;
+    const data=await res.json();
+    if(!data||!current()||(legacy&&!Array.isArray(data.sessions)))return;
+    computers.reportMetrics?.(compId,legacy?summarizeTaskMetrics(data.sessions):summarizeComputerCounts(data));
   }catch(e){
-    // background sync is strictly best-effort
+    // Background metrics are best effort.
   }finally{
     entry.busy=false;
+    entry.abort=null;
   }
 }
 
 function scheduleBgPoll(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.pollTimer)clearTimeout(entry.pollTimer);
-  const delay=entry.live?BG_POLL_LIVE_MS:BG_POLL_FALLBACK_MS;
-  entry.pollTimer=setTimeout(()=>{
+  if(!entry||entry.stopped||globalThis.document?.visibilityState==='hidden')return;
+  entry.pollTimer=setTimeout(async()=>{
     entry.pollTimer=0;
-    if(entry.stopped)return;
-    Promise.resolve(syncBackgroundComputer(compId)).finally(()=>scheduleBgPoll(compId));
-  },delay);
-}
-
-function kickBgSync(compId){
-  const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  if(entry.kickTimer)clearTimeout(entry.kickTimer);
-  entry.kickTimer=setTimeout(()=>{
-    entry.kickTimer=0;
-    syncBackgroundComputer(compId);
-  },180);
-}
-
-function connectBackgroundEvents(compId){
-  const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped)return;
-  const transport=typeof Tatai!=='undefined'&&typeof Tatai.computers?.transportFor==='function'?Tatai.computers.transportFor(compId):null;
-  if(!transport||typeof transport.canStream!=='function'||!transport.canStream())return;
-  if(entry.es&&entry.es.readyState!==2)return;
-  try{
-    entry.es?.close?.();
-    let last=null,missed=false;
-    const es=entry.es=transport.events('/api/events');
-    es.onmessage=e=>{
-      if(entry.stopped)return;
-      const wasLive=entry.live;
-      entry.live=true;
-      if((last!==null&&e.data!==last)||missed)kickBgSync(compId);
-      missed=false;
-      last=e.data;
-      if(!wasLive)scheduleBgPoll(compId);
-    };
-    es.onerror=()=>{
-      if(entry.stopped)return;
-      if(entry.live){entry.live=false;scheduleBgPoll(compId);}
-      missed=true;
-    };
-  }catch(e){
-    entry.live=false;
-  }
+    await syncBackgroundComputer(compId);
+    if(bgSyncEntries.get(compId)===entry)scheduleBgPoll(compId);
+  },BG_POLL_INTERVAL_MS);
 }
 
 function ensureBackgroundSync(compId){
   if(!compId||bgSyncEntries.has(compId))return;
-  const entry={
-    id:compId,
-    es:null,
-    live:false,
-    busy:false,
-    again:false,
-    stopped:false,
-    modelsLoaded:false,
-    kickTimer:0,
-    pollTimer:0,
-  };
-  bgSyncEntries.set(compId,entry);
-  connectBackgroundEvents(compId);
+  bgSyncEntries.set(compId,{busy:false,stopped:false,abort:null,pollTimer:0});
   syncBackgroundComputer(compId);
-  scheduleBgPoll(compId);
+  // The relay pool already polls all warm peers on its own timer.
+  if(typeof Tatai.computers.syncBackgroundMetrics!=='function')scheduleBgPoll(compId);
 }
 
 function reconcileBackgroundSync(computers,currentActiveId){
-  if(typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.transportFor!=='function')return;
+  if(globalThis.document?.visibilityState==='hidden'||typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.transportFor!=='function')return;
   const activeIdNow=currentActiveId||Tatai.computers.activeId?.()||'';
   const items=Array.isArray(computers)?computers:(Tatai.computers.list?.()||[]);
   const desired=new Set();
@@ -38562,7 +40157,7 @@ function handleComputerSwitched(detail){
   computerSwitchGen++;
   const epoch=currentComputerEpoch();
 
-  // Hand off live background sync: nextId becomes foreground, prevId moves into live background sync.
+  // The new active computer no longer needs background summary polling.
   stopBackgroundSync(nextId);
 
   // Cancel all in-flight streams, timers, and transient overlays from the previous computer.
@@ -38625,7 +40220,6 @@ function handleComputerSwitched(detail){
         modelCatalog:[],
         hydratedFromCache:true,
         savedAt:persisted.savedAt||0,
-        syncedAt:0,
       };
     }
   }
@@ -38634,7 +40228,6 @@ function handleComputerSwitched(detail){
   if(typeof applySessionListOverrides==='function')cachedTasks=applySessionListOverrides(cachedTasks,{scope:targetScope,authoritative:false});
   if(typeof applyPendingNewSessions==='function')cachedTasks=applyPendingNewSessions(cachedTasks,{scope:targetScope,authoritative:false});
   const hasWarmSnap=Boolean(snap||cachedTasks.length);
-  const isFreshSnap=Boolean(snap&&snap.syncedAt>0&&(Date.now()-snap.syncedAt)<BG_FRESH_MS);
   const shellEl=$('shell');
   clearTimeout(computerSwitchTimer);
   if(shellEl){
@@ -38682,7 +40275,7 @@ function handleComputerSwitched(detail){
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
     const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
     if(wanted&&matchMedia('(min-width:761px)').matches){
-      select(wanted,false,{skipNetworkIfFresh:isFreshSnap});
+      select(wanted,false,{skipNetworkIfFresh:true});
     }else{
       select(null,false);
     }
@@ -38735,7 +40328,7 @@ function handleComputerSwitched(detail){
 
   connectEvents();
   schedulePoll();
-  if(!isFreshSnap){
+  if(globalThis.document?.visibilityState!=='hidden'){
     Promise.resolve(refresh()).finally(()=>{
       if(!isCurrentComputerEpoch(epoch))return;
       clearTimeout(computerSwitchTimer);
@@ -38771,18 +40364,18 @@ if(typeof Tatai!=='undefined'&&Tatai.computers){
 if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
   document.addEventListener('visibilitychange',()=>{
     if(document.visibilityState==='visible'){
-      for(const id of bgSyncEntries.keys()){
-        connectBackgroundEvents(id);
-        kickBgSync(id);
-      }
+      reconcileBackgroundSync();
       if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog(true);
+    }else if(document.visibilityState==='hidden'){
+      stopAllBackgroundSync();
     }
   });
 }
 
 if(typeof addEventListener==='function'){
-  addEventListener('pagehide',event=>{
-    if(!event?.persisted)stopAllBackgroundSync();
+  addEventListener('pagehide',stopAllBackgroundSync);
+  addEventListener('pageshow',event=>{
+    if(event?.persisted)reconcileBackgroundSync();
   });
 }
 // Start-up: instant cache hydration, navigation, prioritized first loads, event stream and periodic reloads.

@@ -3185,8 +3185,14 @@ def format_acceptance_block(root_sid, *, required_only=False, active_items=None,
     return '\n'.join(lines)
 
 
-def public_session_info(root_session_id, data_dir=None):
-    info = get_team_session(root_session_id, data_dir=data_dir)
+def public_session_info(root_session_id, data_dir=None, *, slim=False):
+    return serialize_team_session(
+        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir, slim=slim,
+    )
+
+
+def serialize_team_session(info, data_dir=None, *, slim=False):
+    """Project an already-loaded team session for the API."""
     if not info or info['state'].get('enabled', True) is not True:
         return None
     cfg = info['config']
@@ -3194,7 +3200,41 @@ def public_session_info(root_session_id, data_dir=None):
     roles = cfg.get('roles') or []
     active_role_id = st.get('active_role_id')
     active_role = next((r for r in roles if r['id'] == active_role_id or r['mention'] == active_role_id), None)
-    return {
+    gate_state = st.get('final_gate_state')
+    if slim and isinstance(gate_state, dict):
+        gate_state = {
+            key: gate_state[key]
+            for key in ('status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss')
+            if key in gate_state
+        }
+    public_roles = []
+    for role in roles:
+        public_role = {
+            'id': role['id'],
+            'mention': role['mention'],
+            'name': role['name'],
+            'color': role['color'],
+            'host': role['host'],
+            'model': role['model'],
+            'level': normalize_role_level(role.get('level')),
+            'enabled': role.get('enabled', True),
+            'optional': role.get('optional', False),
+        }
+        if not slim:
+            public_role.update(
+                harness=role['harness'],
+                effort=role['effort'],
+                permission_mode=role['permission_mode'],
+                archive_mode=role.get('archive_mode') if role.get('archive_mode') in VALID_ARCHIVE_MODES else 'auto',
+                session_policy=role.get('session_policy') if role.get('session_policy') in VALID_SESSION_POLICIES else 'auto',
+                can_delegate=role['can_delegate'],
+                review_gate=role['review_gate'],
+                pause_after=role['pause_after'],
+                prompt=role.get('prompt', ''),
+                bound_worker_sid=(info['workers'].get(role['id']) or {}).get('worker_session_id'),
+            )
+        public_roles.append(public_role)
+    payload = {
         'enabled': True,
         'preset_id': cfg.get('id'),
         'name': cfg.get('name'),
@@ -3205,11 +3245,8 @@ def public_session_info(root_session_id, data_dir=None):
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
         'auto_resume_on_restart': cfg.get('auto_resume_on_restart', True) is not False,
-        'final_gate': cfg['final_gate'],
-        'research_route': cfg['research_route'],
         'phase_label': st.get('phase_label'),
-        'final_gate_state': st.get('final_gate_state'),
-        'acceptance_items': list_acceptance_items(root_session_id, data_dir=data_dir),
+        'final_gate_state': gate_state,
         'status': st.get('status', 'idle'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
@@ -3230,31 +3267,17 @@ def public_session_info(root_session_id, data_dir=None):
         'checkpoint': st.get('checkpoint'),
         'last_error': st.get('last_error'),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
-        'roles': [
-            {
-                'id': r['id'],
-                'mention': r['mention'],
-                'name': r['name'],
-                'color': r['color'],
-                'host': r['host'],
-                'harness': r['harness'],
-                'model': r['model'],
-                'effort': r['effort'],
-                'level': normalize_role_level(r.get('level')),
-                'permission_mode': r['permission_mode'],
-                'archive_mode': r.get('archive_mode') if r.get('archive_mode') in VALID_ARCHIVE_MODES else 'auto',
-                'session_policy': r.get('session_policy') if r.get('session_policy') in VALID_SESSION_POLICIES else 'auto',
-                'can_delegate': r['can_delegate'],
-                'review_gate': r['review_gate'],
-                'pause_after': r['pause_after'],
-                'enabled': r.get('enabled', True),
-                'optional': r.get('optional', False),
-                'prompt': r.get('prompt', ''),
-                'bound_worker_sid': (info['workers'].get(r['id']) or {}).get('worker_session_id'),
-            }
-            for r in roles
-        ],
+        'roles': public_roles,
     }
+    if slim:
+        payload.update(slim=True, role_count=len(public_roles))
+    else:
+        payload.update(
+            final_gate=cfg['final_gate'],
+            research_route=cfg['research_route'],
+            acceptance_items=list_acceptance_items(info['root_session_id'], data_dir=data_dir),
+        )
+    return payload
 
 
 def enable_team_session(
@@ -3403,6 +3426,10 @@ def enable_team_session(
 
 def update_team_session_config(root_session_id, team_config, data_dir=None):
     clean_cfg = validate_team_config(team_config)
+    omitted = [key for key in ('description', 'final_gate', 'research_route') if key not in team_config]
+    roles_without_prompt = [
+        role for raw, role in zip(team_config['roles'], clean_cfg['roles']) if 'prompt' not in raw
+    ]
     ensure_seeded(data_dir)
     now = time.time()
     with _lock:
@@ -3415,11 +3442,15 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             ).fetchone()
             if not row:
                 raise KeyError(root_session_id)
-            omitted = [key for key in ('description', 'research_route') if key not in team_config]
-            if omitted:
+            if omitted or roles_without_prompt:
                 previous = _resolve_session_config(conn, json.loads(row['config_json']))
                 for key in omitted:
                     clean_cfg[key] = previous[key]
+                previous_roles = _role_index(previous)
+                for role in roles_without_prompt:
+                    old_role = previous_roles.get(role['id'])
+                    if old_role is not None:
+                        role['prompt'] = old_role['prompt']
             state = json.loads(row['state_json'])
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
@@ -4635,8 +4666,7 @@ def parse_user_mention(prompt, roles):
 
 MAX_DELTA_CHARS = 14000
 _ROLE_REPLY_DELTA_CHARS = 2400
-_DELTA_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
-_DELTA_FENCE_LANGUAGE_RE = re.compile(r'[a-zA-Z0-9_+#.-]+')
+_MARKDOWN_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
 _HTML_DOCUMENT_START_RE = re.compile(
     r'<(?:html(?=[ \t\n\f\r/>])|!doctype(?=[ \t\n\f\r]))', re.IGNORECASE | re.ASCII,
 )
@@ -4737,27 +4767,89 @@ def _is_visual_html_document(source):
             raw_text = tag
 
 
-def _iter_delta_html_fences(text):
-    """Yield HTML/SVG fence spans while consuming every other Markdown fence as code."""
+def _iter_markdown_fences(text):
+    """Yield top-level fenced blocks, including a final fence left open at EOF."""
     opening = None
-    for match in _DELTA_FENCE_RE.finditer(text):
+    for match in _MARKDOWN_FENCE_RE.finditer(text):
         marker, info = match.groups()
         if opening:
             start, delimiter, language, body_start = opening
-            if marker.startswith(delimiter) and not info.rstrip(' ').strip('`~'):
-                if language:
-                    yield start, match.end(), language, body_start, match.start()
+            if marker.startswith(delimiter) and not info.strip(' \t'):
+                yield start, match.end(), language, body_start, match.start()
                 opening = None
         elif marker[0] == '~' or '`' not in info:
-            token = _DELTA_FENCE_LANGUAGE_RE.match(info.lstrip(_JS_TRIM_SPACE))
-            language = token.group().lower() if token else ''
-            if language != 'html' and language not in _VISUAL_DELTA_LABELS:
-                language = ''
+            tokens = info.strip(_JS_TRIM_SPACE).split(None, 1)
+            language = tokens[0].lower() if tokens else ''
             opening = match.start(), marker, language, match.end()
     if opening:
         start, _, language, body_start = opening
-        if language:
-            yield start, len(text), language, body_start, len(text)
+        yield start, len(text), language, body_start, len(text)
+
+
+_MERMAID_LANGUAGES = {'mermaid', 'mmd'}
+
+
+def contains_mermaid_fence(text):
+    return any(language in _MERMAID_LANGUAGES for _, _, language, _, _ in _iter_markdown_fences(text or ''))
+
+
+def _strip_mermaid_fences(text):
+    parts = []
+    pos = 0
+    for start, end, language, _, _ in _iter_markdown_fences(text):
+        if language in _MERMAID_LANGUAGES:
+            parts.extend((text[pos:start], '（已省略未请求的 Mermaid 图。）'))
+            pos = end
+    return ''.join([*parts, text[pos:]])
+
+
+_MERMAID_NAME = r'(?<![a-z0-9_.+#-])(?:mermaid|mmd)(?![a-z0-9_+#-]|\.[a-z0-9])'
+_MERMAID_FORMAT = rf'[`“"\']?{_MERMAID_NAME}[`”"\']?'
+_MERMAID_VISUAL = r'(?:svg|html(?:-visual)?)(?![a-z0-9_-])'
+_MERMAID_REQUEST_RE = re.compile(
+    rf'(?:用|使用|采用|改用|切换到|输出|生成|画|绘制|给我|给出|提供|制作|需要)'
+    rf'[ \t]*(?:(?:一[张个幅]|格式为)[ \t]*)?{_MERMAID_FORMAT}'
+    rf'|(?:绘制|画|输出|生成|给我|提供)[^。！？、，；\n]{{0,12}}(?:的|用)[ \t]*{_MERMAID_FORMAT}'
+    rf'|(?:请[ \t]*)?{_MERMAID_FORMAT}[ \t]*(?:格式(?:输出|绘制)|画(?:图|流程图))'
+    rf'|\b(?:use|draw|render|generate|create|output|produce|provide|show|give\s+me|switch\s+to)\s+'
+    rf'(?:(?:me|a|an|the|one)\s+)*{_MERMAID_FORMAT}'
+    rf'|\b(?:i(?:[’\']d|\s+would)\s+like|i\s+(?:want|need))\s+(?:a|an|the)\s+{_MERMAID_FORMAT}'
+    rf'|\b(?:draw|render|generate|create|output|show)\b[^.!?;,\n]{{0,45}}'
+    rf'\b(?:in|with|using)\s+{_MERMAID_FORMAT}',
+    re.IGNORECASE,
+)
+_MERMAID_DENIAL_RE = re.compile(
+    rf'(?:不(?:要|用|必|能|再|允许|建议|准|需要|想|可|应|使用|采用|输出|生成|画|绘制|提供|制作)'
+    rf'|禁止|别|去掉|删除|取消|避免)[^。！？、，；：\n]{{0,16}}'
+    rf'{_MERMAID_FORMAT}'
+    rf'|\b(?:no|not|never|cannot|(?:don|can|couldn|won|wouldn|shouldn|mustn|doesn|didn)[’\']t'
+    rf'|without|avoid|forbid|disable|remove|omit|instead\s+of)\b'
+    rf'[^.!?;,\n]{{0,38}}{_MERMAID_FORMAT}'
+    rf'|{_MERMAID_FORMAT}[^。！？、，；：.!?;,\r\n]{{0,8}}(?:改成|改为|换成|换为|替换(?:为|成))'
+    rf'[ \t]*[`“"\']?{_MERMAID_VISUAL}'
+    rf'|\b(?:replace|switch\s+from|change|convert)\s+(?:(?:the|a|an|this|that)\s+)?{_MERMAID_FORMAT}'
+    rf'(?:\s+(?:diagram|chart|flowchart|graph|block|code)){{0,2}}\s+(?:with|to|into)\s+[`"\']?{_MERMAID_VISUAL}',
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_mermaid(*texts):
+    """Look for an affirmative format request and give an explicit denial precedence."""
+    requested = False
+    for text in texts:
+        if not text:
+            continue
+        parts = []
+        pos = 0
+        for start, end, _, _, _ in _iter_markdown_fences(text):
+            parts.extend((text[pos:start], '\n'))
+            pos = end
+        prose = ''.join([*parts, text[pos:]])
+        prose = re.sub(r'^ {0,3}>[^\r\n]*', '', prose, flags=re.MULTILINE)
+        if _MERMAID_DENIAL_RE.search(prose):
+            return False
+        requested |= bool(_MERMAID_REQUEST_RE.search(prose))
+    return requested
 
 
 def _summarize_role_reply(text):
@@ -4768,7 +4860,9 @@ def _summarize_role_reply(text):
     remaining = _ROLE_REPLY_DELTA_CHARS
     truncated = False
     pos = 0
-    for start, end, language, body_start, body_end in _iter_delta_html_fences(source):
+    for start, end, language, body_start, body_end in _iter_markdown_fences(source):
+        if language != 'html' and language not in _VISUAL_DELTA_LABELS:
+            continue
         body = source[body_start:body_end]
         label = _VISUAL_DELTA_LABELS.get(language)
         if language == 'html' and _is_visual_html_document(body):
@@ -4879,8 +4973,8 @@ def _worker_visual_guidance(role_spec):
     return (
         '需要图解时，Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏。'
         + preference
-        + '仅在用户明确要求或极简直线流程（≤10 节点）时使用 `mermaid`。'
-        '图表须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片等外部资源。'
+        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
+        '须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片。'
         '禁用 `100vh`（含 `min-height: 100vh`）。'
     )
 

@@ -1,0 +1,810 @@
+html[data-theme="peach-cat"] {
+  --peach-ink: #3B2338;
+  --peach-ink-soft: #6D4E67;
+  --peach-ink-muted: #9D7F97;
+  --peach-bg-canvas: #FFF9F7;
+  --peach-bg-stage: #FFF0EB;
+  --peach-surface: #FFFFFF;
+  --peach-pink-main: #FF90B0;
+  --peach-pink-deep: #DF5E85;
+  --peach-pink-soft: #FFE0EA;
+  --peach-pink-pale: #FFF1F5;
+  --peach-gold-cat: #F5C078;
+  --peach-gold-deep: #D98E43;
+  --peach-mac-mint: #B9F3DC;
+  --peach-mac-lemon: #FFF2AD;
+  --peach-mac-lav: #E7DCFF;
+  --peach-mac-sky: #C4ECFF;
+  --peach-mac-peach: #FFE0C9;
+  --peach-code-bg: #2E2133;
+  --peach-grid-line: rgba(219, 92, 131, 0.13);
+  --peach-frame: 2.5px solid var(--peach-ink);
+  --peach-outline: 2px solid var(--peach-ink);
+  --peach-button-shadow: 2px 2px 0 var(--peach-ink);
+  --peach-card-shadow: 3px 3px 0 var(--peach-ink);
+  --peach-panel-shadow: 4px 4px 0 var(--peach-ink);
+  --bg-canvas: var(--peach-bg-canvas);
+  --bg-surface: var(--peach-surface);
+  --bg-muted: var(--peach-bg-stage);
+  --bg-hover: var(--peach-pink-pale);
+  --bg-selected: var(--peach-pink-soft);
+  --border-subtle: #F2DCE5;
+  --border-default: #DCC1D0;
+  --border-strong: #B891AA;
+  --text-primary: var(--peach-ink);
+  --text-secondary: var(--peach-ink-soft);
+  --text-tertiary: var(--peach-ink-soft);
+  --accent-ink: var(--peach-ink);
+  --accent-ink-hover: var(--peach-ink-soft);
+  color-scheme: light;
+  font-family: "SF Pro Rounded", "Hiragino Maru Gothic ProN", "PingFang SC", ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html[data-theme="peach-cat"] :is(aside.sidebar, .conversation, .tatai-overlay) {
+  background-color: var(--peach-bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--peach-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--peach-grid-line) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+html[data-theme="peach-cat"] aside.sidebar {
+  border-right: var(--peach-frame);
+}
+
+html[data-theme="peach-cat"] .mark.brand-icon {
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-button-shadow);
+  transform: rotate(-4deg);
+}
+
+html[data-theme="peach-cat"] :is(
+  .sidebar-search-toggle, .sidebar-icon-btn, .console-nav-btn, .pill-toggle,
+  .icon-more, .photo-picker, .settings-toggle, .permission-pill
+) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .pill-toggle[aria-pressed="true"] {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.new-task-button, .send) {
+  border: var(--peach-frame);
+  border-radius: 999px;
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.new-task-button, .send):hover:not(:disabled) {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] .send:disabled {
+  background: var(--peach-bg-stage);
+  color: var(--peach-ink-soft);
+  box-shadow: none;
+}
+
+html[data-theme="peach-cat"] :is(
+  .sidebar-search-toggle, .sidebar-icon-btn, .new-task-button, .send,
+  .console-nav-btn, .pill-toggle, .icon-more, .photo-picker, .settings-toggle
+):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: none;
+}
+
+html[data-theme="peach-cat"] :is(.list-mode, .host-filter, .status-filter, .quota-pill) {
+  border: var(--peach-outline);
+  border-radius: 999px;
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="codex"], .quota-pill[data-quota-host="codex"], .status-filter[data-status="running"]) {
+  background: var(--peach-mac-sky);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="claude"], .quota-pill[data-quota-host="claude"], .status-filter[data-status="unread"]) {
+  background: var(--peach-mac-mint);
+}
+
+html[data-theme="peach-cat"] :is(.host-filter[data-host="antigravity"], .host-filter[data-host="team"], .quota-pill[data-quota-host="antigravity"]) {
+  background: var(--peach-mac-lav);
+}
+
+html[data-theme="peach-cat"] :is(.list-mode button, .host-filter, .status-filter)[aria-pressed="true"] {
+  border-color: var(--peach-ink);
+  border-radius: 999px;
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .status-filter[aria-pressed="true"] .filter-count {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .task-list {
+  padding-bottom: 26px;
+}
+
+html[data-theme="peach-cat"] .task-swipe {
+  margin: 7px 4px 8px;
+  border-bottom: 0;
+}
+
+html[data-theme="peach-cat"] .task {
+  background: var(--peach-surface);
+  border: var(--peach-frame);
+  border-radius: 14px;
+}
+
+html[data-theme="peach-cat"] .task:hover {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .task.selected {
+  padding-top: 13px;
+  background: var(--peach-pink-soft);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .task-search-snippet {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] .task-search-hit-tag {
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .task-search-mark {
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .sidebar-footer {
+  background: var(--peach-bg-stage);
+  border-top: var(--peach-frame);
+  overflow: visible;
+}
+
+html[data-theme="peach-cat"] .sidebar-footer:has(#quota-bar-wrap:not([hidden])) {
+  margin-top: 24px;
+}
+
+html[data-theme="peach-cat"] .quota-bar-wrap[hidden] ~ .peach-cat-sleeping {
+  display: none;
+}
+
+html[data-theme="peach-cat"] .quota-strip {
+  gap: 3px;
+  border: var(--peach-outline);
+  background: var(--peach-bg-canvas);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .quota-pill {
+  gap: 2px;
+  padding-inline: 3px;
+  box-shadow: 1px 1px 0 var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .quota-pill.low {
+  background: var(--peach-pink-soft);
+  color: var(--status-err);
+}
+
+html[data-theme="peach-cat"] .detail-head {
+  border-bottom: var(--peach-frame);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(#worktree-detail, .worktree-detail, .quota-usage-backdrop) {
+  color-scheme: light;
+  --bg-canvas: var(--peach-bg-canvas);
+  --bg-surface: var(--peach-surface);
+  --bg-muted: var(--peach-bg-stage);
+  --bg-hover: var(--peach-pink-pale);
+  --border-subtle: #F2DCE5;
+  --border-default: #DCC1D0;
+  --border-strong: #B891AA;
+  --text-primary: var(--peach-ink);
+  --text-secondary: var(--peach-ink-soft);
+  --text-tertiary: var(--peach-ink-soft);
+  --status-run: var(--peach-ink);
+  --blue-50: var(--peach-mac-sky);
+  --quota-fill: var(--peach-pink-deep);
+}
+
+html[data-theme="peach-cat"] #worktree-detail {
+  background: var(--peach-mac-lemon);
+  border-bottom: var(--peach-frame);
+}
+
+html[data-theme="peach-cat"] :is(.worktree-status, .worktree-badge) {
+  background: var(--peach-mac-peach);
+  color: var(--peach-ink);
+  border: var(--peach-outline);
+  border-radius: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme="peach-cat"] :is(
+    .tatai-overlay, .tatai-card, .tatai-input, .tatai-pin-input, .tatai-relay,
+    .tatai-relay-banner, .tatai-share-bar, .computer-strip, .computer-popover,
+    .computer-bind-modal, .computer-status-banner, .cn-modal-backdrop, .cn-modal,
+    .worktree-detail, .quota-usage-backdrop
+  ) {
+    color-scheme: light;
+    --bg-canvas: var(--peach-bg-canvas);
+    --bg-surface: var(--peach-surface);
+    --bg-muted: var(--peach-bg-stage);
+    --bg-hover: var(--peach-pink-pale);
+    --bg-selected: var(--peach-pink-soft);
+    --border-subtle: #F2DCE5;
+    --border-default: #DCC1D0;
+    --border-strong: #B891AA;
+    --text-primary: var(--peach-ink);
+    --text-secondary: var(--peach-ink-soft);
+    --text-tertiary: var(--peach-ink-soft);
+    --accent-ink: var(--peach-ink);
+    --accent-ink-hover: var(--peach-ink-soft);
+    --status-run: var(--peach-ink);
+    --status-err: #8D2544;
+    --blue-50: var(--peach-mac-sky);
+    --amber-50: var(--peach-mac-lemon);
+    --red-50: var(--peach-pink-soft);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-badge {
+    background: var(--peach-mac-peach);
+    border-color: var(--peach-ink);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-badge-readonly {
+    background: var(--peach-bg-stage);
+    border-color: var(--peach-ink-soft);
+    color: var(--peach-ink-soft);
+  }
+
+  html[data-theme="peach-cat"] :is(.worktree-alert, .worktree-badge-warning) {
+    background: var(--peach-mac-lemon);
+    border-color: var(--peach-gold-deep);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .worktree-auto-merge-success {
+    background: var(--peach-mac-mint);
+    border-color: var(--peach-ink-soft);
+    color: var(--peach-ink);
+  }
+
+  html[data-theme="peach-cat"] .quota-usage-modal .quota-window.alert strong {
+    background: var(--peach-mac-lemon);
+    color: var(--peach-ink);
+  }
+}
+
+html[data-theme="peach-cat"] :is(.message.user, .message.assistant:not(.process)) .bubble {
+  color: var(--peach-ink);
+  border: var(--peach-frame);
+  border-radius: 18px;
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .message.user .bubble {
+  background: var(--peach-pink-soft);
+  border-bottom-right-radius: 6px;
+}
+
+html[data-theme="peach-cat"] .message.assistant:not(.process) .bubble {
+  background: var(--peach-surface);
+  padding: 13px 16px;
+}
+
+html[data-theme="peach-cat"] :is(
+  .message.process .process-details > summary.process-summary,
+  .msg-team-role-pill, .team-level-badge, .team-mode-divider span
+) {
+  border: var(--peach-outline);
+  background: var(--peach-mac-lav);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .message.process[data-stalled="1"] .process-details > summary.process-summary {
+  background: var(--peach-mac-lemon);
+}
+
+html[data-theme="peach-cat"] :is(.code-block-wrap, .markdown pre, .process-content pre) {
+  background: var(--peach-code-bg);
+  color: #FCECF4;
+}
+
+html[data-theme="peach-cat"] :is(
+  .code-block-wrap, .markdown pre:not(.code-block-wrap pre), .process-content pre:not(.code-block-wrap pre)
+) {
+  border: var(--peach-frame);
+  border-radius: 12px;
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.markdown, .process-content) pre code {
+  color: inherit;
+}
+
+html[data-theme="peach-cat"] :is(.markdown, .process-content) code:not(pre code, .file-code-ref) {
+  background: var(--peach-pink-pale);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .message.user .bubble.markdown code:not(pre code, .file-code-ref) {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .code-block-bar {
+  background: #3A2940;
+  border-color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .code-block-lang {
+  color: #FCECF4;
+}
+
+html[data-theme="peach-cat"] :is(.code-copy-btn, .code-fold-toggle) {
+  background: var(--peach-pink-soft);
+  border-color: var(--peach-ink);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.code-copy-btn:hover, .code-fold-toggle:hover) {
+  background: var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] .code-copy-btn.copied {
+  background: var(--peach-mac-mint);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .code-block-wrap.is-collapsed pre::after {
+  background: linear-gradient(to bottom, transparent, var(--peach-code-bg));
+}
+
+html[data-theme="peach-cat"] :is(.question-panel, div.approval) {
+  position: relative;
+  background: var(--peach-mac-lemon);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .question-head {
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] .question-head::after {
+  content: "🐾 喵呜待确认";
+  flex: none;
+  padding: 2px 7px;
+  border: var(--peach-outline);
+  border-radius: 999px;
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] .question-close {
+  flex: none;
+  order: 1;
+}
+
+html[data-theme="peach-cat"] .composer-area {
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] #composer-card {
+  position: relative;
+  margin-top: 44px;
+  overflow: visible;
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .composer-toolbar {
+  background: var(--peach-bg-canvas);
+  border-radius: 13px 13px 0 0;
+}
+
+html[data-theme="peach-cat"] :is(.cn-modal, .modal, .settings, .more-menu) {
+  background: var(--peach-bg-canvas);
+  border: var(--peach-frame);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.cn-modal-header, .modal > h2, .settings > h3) {
+  background: var(--peach-bg-stage);
+  border-bottom: 1px solid var(--border-default);
+}
+
+html[data-theme="peach-cat"] .cn-modal-backdrop:not(.quota-usage-backdrop) {
+  background: rgba(59, 35, 56, .42);
+}
+
+html[data-theme="peach-cat"] .cn-tabs {
+  background: var(--peach-bg-stage);
+  border-color: var(--border-default);
+}
+
+html[data-theme="peach-cat"] .cn-tab-btn.active {
+  border: var(--peach-outline);
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-card {
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-card:not(.cn-card-highlight, .cn-card-danger),
+html[data-theme="peach-cat"] .cn-theme-card {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .cn-theme-card:hover {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] .cn-theme-card.is-active {
+  border: var(--peach-outline);
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-card-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-btn-primary {
+  border: var(--peach-outline);
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .cn-btn-primary:hover:not(:disabled) {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.cn-tab-btn, .cn-theme-card, .cn-btn-primary):focus-visible {
+  outline: 2px solid var(--peach-ink);
+  outline-offset: 2px;
+}
+
+html[data-theme="peach-cat"] :is(.task-list, .conversation) {
+  scrollbar-color: var(--peach-pink-main) var(--peach-bg-canvas);
+  scrollbar-width: thin;
+}
+
+html[data-theme="peach-cat"] :is(.task-list, .conversation)::-webkit-scrollbar-thumb {
+  background: var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] .peach-cat-peeking-wrap {
+  position: absolute;
+  top: -42px;
+  right: 22px;
+  width: 80px;
+  height: 42px;
+  z-index: 1;
+}
+
+html[data-theme="peach-cat"] .peach-cat-peeking {
+  display: block;
+  width: 100%;
+  pointer-events: none;
+  transition: transform .18s ease-out;
+}
+
+html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-peeking {
+  transform: translateY(-4px) rotate(-5deg);
+}
+
+html[data-theme="peach-cat"] .peach-cat-speech {
+  position: absolute;
+  right: 100%;
+  bottom: 9px;
+  visibility: hidden;
+  width: max-content;
+  max-width: min(220px, 46vw);
+  padding: 4px 8px;
+  border: var(--peach-outline);
+  border-radius: 12px;
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-speech {
+  visibility: visible;
+}
+
+html[data-theme="peach-cat"] .peach-cat-sleeping {
+  position: absolute;
+  right: 14px;
+  top: -33px;
+  width: 67px;
+  pointer-events: none;
+}
+
+html[data-theme="peach-cat"] .peach-cat-selected-badge {
+  position: absolute;
+  top: -11px;
+  right: 12px;
+  width: 28px;
+  height: 22px;
+  pointer-events: none;
+}
+
+/* Remote pairing and unlock screens */
+html[data-theme="peach-cat"] .tatai-overlay {
+  padding-block-start: max(56px, calc(44px + env(safe-area-inset-top)));
+}
+
+html[data-theme="peach-cat"] .tatai-card {
+  position: relative;
+  max-height: none;
+  margin-block-start: 0;
+  overflow: visible;
+  border: var(--peach-frame);
+  border-radius: 18px;
+  background: var(--peach-bg-canvas);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] .peach-cat-overlay-cat {
+  position: absolute;
+  top: -42px;
+  right: 22px;
+  z-index: 1;
+  width: 80px;
+  height: 42px;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .tatai-pin-input, .computer-field-input, .computer-rename-input) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .computer-field-input, .computer-rename-input)::placeholder {
+  color: var(--peach-ink-soft);
+  opacity: 1;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .computer-field-input, .computer-rename-input):focus {
+  border-color: var(--peach-ink);
+  box-shadow: 0 0 0 3px var(--peach-pink-main);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-input, .tatai-card button, .computer-popover button, .computer-bind-modal button):focus-visible {
+  outline: 2px solid var(--peach-ink);
+  outline-offset: 2px;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .tatai-warning, .computer-bind-lead.is-warn) {
+  border: var(--peach-outline);
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-others {
+  border-top: 1px solid var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .subtle-button, .tatai-relay-menu .subtle-button, .tatai-share-bar .subtle-button) {
+  border: var(--peach-outline);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-card .subtle-button, .tatai-relay-menu .subtle-button, .tatai-share-bar .subtle-button):hover {
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] .tatai-code {
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-spinner {
+  border-color: var(--peach-pink-soft);
+  border-top-color: var(--peach-ink);
+}
+
+/* Relay status, share controls and computer switcher */
+html[data-theme="peach-cat"] :is(.tatai-relay, .computer-tab, .computer-strip-act) {
+  color: var(--peach-ink-soft);
+}
+
+html[data-theme="peach-cat"] .tatai-relay-line {
+  border: 1px solid var(--peach-ink);
+  border-radius: 8px;
+  padding: 3px 7px;
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] .tatai-relay[data-tone="ok"] .tatai-relay-line {
+  background: var(--peach-mac-mint);
+  color: #14583B;
+}
+
+html[data-theme="peach-cat"] .tatai-relay[data-tone="warn"] .tatai-relay-line {
+  background: var(--peach-mac-lemon);
+  color: #6A420E;
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay[data-tone="error"] .tatai-relay-line, .tatai-relay-menu .tatai-forget) {
+  background: var(--peach-pink-soft);
+  color: #8D2544;
+}
+
+html[data-theme="peach-cat"] .tatai-relay-menu {
+  padding: 7px;
+  border: var(--peach-outline);
+  border-radius: 9px;
+  background: var(--peach-bg-canvas);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay-banner, .computer-status-banner) {
+  border-bottom: var(--peach-outline);
+  background: var(--peach-mac-lemon);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-relay-banner[data-tone="error"], .computer-status-banner.is-error) {
+  background: var(--peach-pink-soft);
+  color: #8D2544;
+}
+
+html[data-theme="peach-cat"] .tatai-relay-banner[data-tone="busy"] {
+  background: var(--peach-mac-sky);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] .tatai-share-bar {
+  border-bottom: var(--peach-outline);
+  background: var(--peach-bg-stage);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-share-brand, .tatai-share-pill, .tatai-share-pill[data-mode="view"]) {
+  border: 1px solid var(--peach-ink);
+  background: var(--peach-mac-mint);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.tatai-share-brand, .tatai-share-pill[data-mode="view"]) {
+  background: var(--peach-mac-lav);
+}
+
+html[data-theme="peach-cat"] .computer-strip {
+  border: var(--peach-outline);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(.computer-strip .computer-tab.is-active, .computer-tab.is-dragging) {
+  background: var(--peach-pink-soft);
+  color: var(--peach-ink);
+  box-shadow: inset 0 0 0 1px var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-tab:hover:not(.is-active), .computer-strip-act:hover, .computer-strip-act.is-open) {
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-pill, .computer-banner-btn) {
+  border: 1px solid var(--peach-ink);
+  background: var(--peach-surface);
+  color: var(--peach-ink);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-pill:hover, .computer-banner-btn:hover) {
+  border-color: var(--peach-ink);
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.computer-popover, .computer-bind-modal) {
+  border: var(--peach-frame);
+  background: var(--peach-bg-canvas);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-panel-shadow);
+}
+
+html[data-theme="peach-cat"] :is(.computer-popover-head, .computer-popover-foot, .computer-bind-head) {
+  border-color: var(--peach-ink);
+  background: var(--peach-bg-stage);
+}
+
+html[data-theme="peach-cat"] :is(.computer-item.is-active, .computer-item.is-editing) {
+  border-color: var(--peach-ink);
+  background: var(--peach-pink-soft);
+}
+
+html[data-theme="peach-cat"] :is(.computer-item:hover, .computer-item:focus-visible) {
+  background: var(--peach-pink-pale);
+}
+
+html[data-theme="peach-cat"] :is(.computer-add-btn, .computer-bind-submit, .computer-banner-btn.is-primary) {
+  border: var(--peach-outline);
+  background: var(--peach-pink-main);
+  color: var(--peach-ink);
+  box-shadow: var(--peach-button-shadow);
+}
+
+html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
+  border-color: var(--peach-ink);
+  background: var(--peach-mac-sky);
+  color: var(--peach-ink);
+}
+
+@media (min-width: 761px) {
+  html[data-theme="peach-cat"] .task-swipe {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 760px) {
+  html[data-theme="peach-cat"] aside.sidebar {
+    border-right: 0;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe {
+    border-radius: 14px;
+    overflow: hidden;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:has(.task.selected) {
+    margin-top: 14px;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:not(.swiping, .swiped) {
+    overflow: visible;
+  }
+
+  html[data-theme="peach-cat"] .task-swipe:not(.swiping, .swiped) .task-swipe-tray {
+    display: none;
+  }
+
+  html[data-theme="peach-cat"] .keyboard-open #composer-card {
+    margin-top: 0;
+  }
+
+  html[data-theme="peach-cat"] .keyboard-open .peach-cat-peeking-wrap {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="peach-cat"] :is(.peach-cat-peeking, .new-task-button, .send) {
+    transition: none;
+  }
+
+  html[data-theme="peach-cat"] :is(.peach-cat-peeking-wrap, .peach-cat-overlay-cat):hover .peach-cat-peeking {
+    transform: none;
+  }
+}
