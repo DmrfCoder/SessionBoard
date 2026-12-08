@@ -5,6 +5,8 @@ Zero hardcoded business roles: the engine operates purely on generic role attrib
 `can_delegate`, `review_gate`, `pause_after`, `prompt`). Built-in roles and presets
 are editable starter seed data stored in `<DATA_DIR>/teams.sqlite3`.
 """
+from __future__ import annotations
+
 from contextlib import closing
 import copy
 import hashlib
@@ -20,6 +22,7 @@ import unicodedata
 import uuid
 
 from tatai import paths
+from tatai.core.probe_wait import probe_limits
 from tatai.storage.wal_keeper import (
     ensure_wal_keeper,
     harden_db_permissions,
@@ -63,10 +66,16 @@ VERDICT_TAG_RE = re.compile(
 ACCEPTANCE_TAG_RE = re.compile(r'<tower-acceptance\b([^>]*)>(.*?)</tower-acceptance\s*>', re.DOTALL | re.IGNORECASE)
 SPEC_TAG_RE = re.compile(r'<tower-spec\b[^>]*>(.*?)</tower-spec\s*>', re.DOTALL | re.IGNORECASE)
 _SPEC_LIMIT = 4000
-VALID_STEP_STATUSES = ('ok', 'failed', 'blocked')
+VALID_STEP_STATUSES = ('ok', 'waiting', 'failed', 'blocked')
+_INLINE_CODE_PATTERN = r'(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)'
 _STEP_STATUS_SCAN_RE = re.compile(
-    r'(?P<tag><tower-step-status\b[^>]*>(?P<value>.*?)</tower-step-status\s*>)'
-    r'|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)',
+    r'''(?P<tag><tower-step-status\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*)>(?P<value>.*?)</tower-step-status\s*>)'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.IGNORECASE,
+)
+_PROBE_SCAN_RE = re.compile(
+    r'''<tower-(?P<kind>probe|delegate|verdict)(?P<attrs>(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?)>'''
+    r'(?P<body>.*?)</tower-(?P=kind)\s*>|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
 )
 _ACCEPTANCE_OPEN_TAIL_RE = re.compile(r'<tower-acceptance\b.*\Z', re.DOTALL | re.IGNORECASE)
@@ -86,6 +95,9 @@ TIERED_DEV_DEFAULT_RESEARCH_ROUTE = {
 }
 WAIT_TAG_RE = re.compile(r'<tower-wait>(.*?)</tower-wait>', re.DOTALL | re.IGNORECASE)
 _RUNBOOK_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
+_CONTROL_FENCE_RE = re.compile(
+    r'^[ \t]*((?:>[ \t]*)*)((?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE,
+)
 _RUNBOOK_MARKER_RE = re.compile(
     r'(?P<open>^[ \t]*<tower-runbook-note[ \t]*>)'
     r'|(?P<close></tower-runbook-note[ \t]*>[ \t]*(?=\r?$))'
@@ -3246,6 +3258,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'max_role_cycles': cfg.get('max_role_cycles', 3),
         'auto_resume_on_restart': cfg.get('auto_resume_on_restart', True) is not False,
         'phase_label': st.get('phase_label'),
+        'active_probe': st.get('active_probe'),
         'final_gate_state': gate_state,
         'status': st.get('status', 'idle'),
         'active_role_id': active_role_id,
@@ -3312,6 +3325,7 @@ def enable_team_session(
                 'active_role_id': None,
                 'active_worker_sid': None,
                 'active_roles': [],
+                'active_probe': None,
                 'stage_index': 0,
                 'total_stages': len(clean_cfg['roles']),
                 'hop_count': 0,
@@ -3595,7 +3609,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_sid=None, checkpoint=None, active_roles=[], active_harness=None,
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
-                phase_label=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
+                phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
                 inflight_checkpoint=None, restart_recovery_attempts=[],
                 single_model_role_id=coordinator_role_id(config),
             )
@@ -4099,48 +4113,58 @@ def extract_and_strip_spec(text):
     return (spec_text, cleaned)
 
 
-def _iter_step_status_matches(text):
-    """Yield `<tower-step-status>` matches outside Markdown fences and inline code spans."""
-    if '<tower-step-status' not in text.lower():
-        return
+def _iter_control_matches(text, pattern, group):
+    """Yield control blocks outside Markdown fences and inline code spans."""
     fence = None
     start = 0
-    for match in _RUNBOOK_FENCE_RE.finditer(text):
-        marker, info = match.groups()
+    for match in _CONTROL_FENCE_RE.finditer(text):
+        quote, list_marker, marker, info = match.groups()
+        quote_depth = quote.count('>')
         if fence:
-            if marker[0] == fence[0] and len(marker) >= len(fence) and not info.strip():
+            delim, depth = fence
+            if (quote_depth == depth and not list_marker and marker[0] == delim[0]
+                    and len(marker) >= len(delim) and not info.strip()):
                 fence = None
                 start = match.end()
         elif marker[0] == '~' or '`' not in info:
-            for token in _STEP_STATUS_SCAN_RE.finditer(text, start, match.start()):
-                if token.group('tag') is not None:
+            for token in pattern.finditer(text, start, match.start()):
+                if token.group(group) is not None:
                     yield token
-            fence = marker
+            fence = marker, quote_depth
     if not fence:
-        for token in _STEP_STATUS_SCAN_RE.finditer(text, start):
-            if token.group('tag') is not None:
+        for token in pattern.finditer(text, start):
+            if token.group(group) is not None:
                 yield token
 
 
-def extract_and_strip_step_status(text):
-    """Extract the last valid `<tower-step-status>` outside code blocks and strip all outside tags."""
+def extract_and_strip_step_status_details(text) -> tuple[str | None, str, str]:
+    """Extract the last valid status and its progress, stripping tags outside Markdown code."""
     raw = text if isinstance(text, str) else ''
-    if not raw:
-        return (None, '')
-    matches = list(_iter_step_status_matches(raw))
+    if '<tower-step-status' not in raw.lower():
+        return (None, '', raw)
+    matches = list(_iter_control_matches(raw, _STEP_STATUS_SCAN_RE, 'tag'))
     if not matches:
-        return (None, raw)
+        return (None, '', raw)
     status = None
+    progress = ''
     parts = []
     pos = 0
     for match in matches:
         candidate = (match.group('value') or '').strip().lower()
         if candidate in VALID_STEP_STATUSES:
             status = candidate
+            attrs = _parse_tag_attrs(match.group('attrs'))
+            progress = ' '.join(attrs.get('progress', '').split())[:240].rstrip()
         parts.append(raw[pos:match.start()])
         pos = match.end()
     parts.append(raw[pos:])
     cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', ''.join(parts)).strip()
+    return (status, progress, cleaned)
+
+
+def extract_and_strip_step_status(text) -> tuple[str | None, str]:
+    """Extract the last valid status and strip tags outside Markdown code."""
+    status, _, cleaned = extract_and_strip_step_status_details(text)
     return (status, cleaned)
 
 
@@ -4220,11 +4244,47 @@ def strip_runbook_notes(text, *, strip_open_tail=False):
     return ''.join(parts)
 
 
+def parse_probe_directive(text) -> dict | None:
+    """Parse one executable probe outside Markdown, with delegation and review taking precedence."""
+    if not isinstance(text, str) or '<tower-probe' not in text.lower():
+        return None
+    control = strip_acceptance_tags(strip_runbook_notes(text))
+    matches = list(_iter_control_matches(control, _PROBE_SCAN_RE, 'kind'))
+    if len(matches) != 1 or matches[0]['kind'].lower() != 'probe':
+        return None
+    match = matches[0]
+    attrs = _parse_tag_attrs(match['attrs'])
+    expect = attrs.get('expect', 'exit0').strip().lower()
+    command = match['body'].strip()
+    if expect not in {'exit0', 'change', 'nonempty'}:
+        return None
+    return {
+        'command': command,
+        'expect': expect,
+        'label': ' '.join(attrs.get('label', '').split())[:120] or '等待外部依赖',
+        'baseline': attrs.get('baseline'),
+        **probe_limits(interval=attrs.get('interval'), timeout=attrs.get('timeout'), cmd_timeout=attrs.get('cmd_timeout')),
+    }
+
+
+def strip_probe_tags(text) -> str:
+    if not isinstance(text, str):
+        return ''
+    if '<tower-probe' not in text.lower():
+        return text
+    parts, pos = [], 0
+    for match in _iter_control_matches(text, _PROBE_SCAN_RE, 'kind'):
+        if match['kind'].lower() == 'probe':
+            parts.append(text[pos:match.start()])
+            pos = match.end()
+    return ''.join([*parts, text[pos:]])
+
+
 def clean_display_reply(text):
     """Strip internal team envelopes and control blocks from a displayed reply."""
     if not isinstance(text, str):
         return ''
-    s = strip_runbook_notes(strip_team_envelopes(text))
+    s = strip_probe_tags(strip_runbook_notes(strip_team_envelopes(text)))
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
     _, s = extract_and_strip_step_status(s)
@@ -5001,6 +5061,7 @@ def build_worker_prompt_with_delta(
     verify_mode=None,
     parallel_scope_note=None,
     allow_async_wait=None,
+    allow_probe=True,
     turn_spec=None,
     review_diff_context=None,
     review_warm_reuse=False,
@@ -5271,6 +5332,18 @@ def build_worker_prompt_with_delta(
             "必须改派合适的执行角色（或要求其改用独立临时目录的无头浏览器兜底）重新取证，留下真实子角色回执后再收口。"
             + _COORDINATOR_HEAVY_OPERATIONS
         )
+    if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
+            and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
+            and action != 'review' and not role_spec.get('review_gate')):
+        parts.append(
+            '可脚本化查询的外部长任务优先用原生等待探针。单独输出 '
+            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0" label="等待说明">'
+            '只读查询命令</tower-probe>。等待期间零 Token、零编排跳数，命中、变化、超时或用户追问时继续。'
+            'expect 可选 exit0（退出码 0）、nonempty（退出码 0 且输出非空）、change（输出或退出码变化）。'
+            'change 可选 baseline 属性指定初始输出，缺省取首次查询。探针不可与委派或裁决同发。'
+            '可用 curl GET/HEAD、jq、文件读取和受限管道。'
+            '无法脚本化时，按 waiting 状态和 progress 进度指纹回报外部等待。'
+        )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
         parts.append(
@@ -5372,7 +5445,9 @@ def build_worker_prompt_with_delta(
         parts.append(
             "步骤状态标记：推荐在回复末尾单独一行直接输出 <tower-step-status>ok</tower-step-status>、"
             "<tower-step-status>failed</tower-step-status> 或 <tower-step-status>blocked</tower-step-status>"
-            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或外部阻塞）。"
+            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或需要介入的外部阻塞）。"
+            '外部异步任务仍在运行或排队时使用 <tower-step-status progress="...">waiting</tower-step-status>。'
+            "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
     async_wait_enabled = (

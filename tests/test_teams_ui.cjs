@@ -3579,10 +3579,54 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(flow.headline, '已暂停：「编码工程师」返修未收敛已止损，等待介入或放行');
   }
 
+  const externalWaitCheckpoint = {
+    ...convergenceTask.team.checkpoint,
+    stall_kind: 'external_wait_stall',
+    reason: '',
+    stall_trace: [
+      {round: 4, outcome: 'waiting', summary: '外部任务已推进到 145 步'},
+      {round: 5, outcome: 'wait_stall', summary: '仍为 145 步'},
+    ],
+  };
+  const externalWaitTask = {
+    ...convergenceTask,
+    team: {...convergenceTask.team, checkpoint: externalWaitCheckpoint},
+  };
+  sandbox.tasks = [externalWaitTask];
+  const externalWaitMeta = {
+    ...externalWaitCheckpoint,
+    kind: 'checkpoint',
+    checkpoint_kind: 'convergence_guard',
+  };
+  const externalWaitCard = renderTraceCard(externalWaitMeta);
+  assert.equal(collectByClass(externalWaitCard, 'team-checkpoint-title')[0].textContent,
+    '外部依赖连续 3 轮无变化 · 已暂停（@coder）');
+  assert.equal(collectByClass(externalWaitCard, 'team-checkpoint-body')[0].children[1].textContent,
+    '外部依赖连续多轮无进度变化，已自动暂停。');
+  assert.equal(collectByClass(renderTraceCard({...externalWaitMeta, stall_count: undefined}), 'team-checkpoint-title')[0].textContent,
+    '外部依赖无变化 · 自动止损暂停（@coder）');
+  assert.deepEqual(collectByClass(externalWaitCard, 'team-checkpoint-trace-status').map((node) => [
+    node.textContent, node.className,
+  ]), [
+    ['等待推进', 'team-checkpoint-trace-status is-waiting'],
+    ['外部无变化', 'team-checkpoint-trace-status is-wait_stall'],
+  ]);
+  assert.equal(sandbox.teamStateSummaryText(externalWaitTask),
+    '外部依赖连续 3 轮无进度变化，已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。');
+  const externalWaitFlow = sandbox.buildTeamFlowModel(externalWaitTask, []);
+  assert.equal(externalWaitFlow.nodes.find((node) => node.state === 'paused').subtext, '外部无变化 · 已止损');
+  assert.equal(externalWaitFlow.headline, '已暂停：外部依赖无变化，已止损，等待介入或放行「编码工程师」');
+
   const markup = '<img src="invalid" onerror="alert(1)">';
   const guardFlowBar = makeEl('section');
   const originalDollar = sandbox.$;
   sandbox.$ = (id) => id === 'team-flow-bar' ? guardFlowBar : null;
+  sandbox.renderTeamFlowBar(externalWaitTask);
+  assert.equal(collectByClass(guardFlowBar, 'team-flow-headline')[0].textContent, externalWaitFlow.headline);
+  const externalWaitToggle = collectByClass(guardFlowBar, 'team-flow-toggle')[0];
+  if (externalWaitToggle['aria-expanded'] === 'false') externalWaitToggle.click();
+  const externalWaitPausedNode = collectByClass(guardFlowBar, 'team-flow-node').find((node) => node.className.includes('is-paused'));
+  assert.equal(collectByClass(externalWaitPausedNode, 'team-flow-node-subtext')[0].textContent, '外部无变化 · 已止损');
   for (const pausedTask of [hopLimitTask, convergenceTask]) {
     const cp = {...pausedTask.team.checkpoint, next_role_name: markup, next_role_mention: markup};
     const task = {...pausedTask, team: {...pausedTask.team, checkpoint: cp}};
@@ -3621,6 +3665,75 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, []);
   assert.equal(harnessFlowModel.nodes.find((n) => n.state === 'paused').subtext, '等待桌面端/切换 CLI');
   assert.equal(harnessFlowModel.headline, '已暂停：等待「编码工程师」确认或连接桌面端');
+
+  // Native probes remain visible without an active LLM role and invalidate cached views.
+  const probeTask = {
+    session_id: 'native-probe-ui', status: 'running',
+    team: {
+      enabled: true, mode: 'dynamic', status: 'running', roles: [], active_roles: [],
+      active_probe: {ticks: 2, label: '等待远端回测'},
+    },
+  };
+  const idleSignature = sandbox.sessionTeamStateSignature({...probeTask.team, active_probe: null});
+  const firstProbeSignature = sandbox.sessionTeamStateSignature(probeTask.team);
+  assert.notEqual(firstProbeSignature, idleSignature);
+  assert.equal(sandbox.teamStateSummaryText(probeTask),
+    '轻量探针等待中（第 2 次检查 · 不消耗模型额度）：等待远端回测');
+  const probeFlow = sandbox.buildTeamFlowModel(probeTask, []);
+  assert.equal(probeFlow.tone, 'running');
+  assert.equal(probeFlow.headline, '轻量探针等待中 · 等待远端回测（第 2 次检查 · 零 Token）');
+  assert.equal(probeFlow.nodes.filter((node) => node.state === 'probing').length, 1);
+  assert.equal(probeFlow.nodes.find((node) => node.state === 'probing').subtext,
+    '等待远端回测（第 2 次检查 · 零 Token）');
+  const probeBar = makeEl('section');
+  sandbox.$ = (id) => id === 'team-flow-bar' ? probeBar : null;
+  sandbox.renderTeamFlowBar(probeTask);
+  const probeToggle = collectByClass(probeBar, 'team-flow-toggle')[0];
+  if (probeToggle['aria-expanded'] === 'false') probeToggle.click();
+  assert.equal(collectByClass(probeBar, 'team-flow-node').find((node) => node.className.includes('is-probing')).title,
+    probeFlow.headline);
+  probeTask.team.active_probe.ticks = 3;
+  assert.notEqual(sandbox.sessionTeamStateSignature(probeTask.team), firstProbeSignature);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.match(collectByClass(probeBar, 'team-flow-headline')[0].textContent, /第 3 次检查/);
+  const tickSignature = sandbox.sessionTeamStateSignature(probeTask.team);
+  probeTask.team.active_probe.label = markup;
+  assert.notEqual(sandbox.sessionTeamStateSignature(probeTask.team), tickSignature);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.ok(collectText(probeBar).includes(markup));
+  assert.deepEqual(findAllElements(probeBar, (node) => node.tagName === 'IMG'), []);
+  for (const ticks of [undefined, 0, 'invalid']) {
+    const missingTickTask = {...probeTask, team: {...probeTask.team, active_probe: {ticks}}};
+    assert.equal(sandbox.teamStateSummaryText(missingTickTask),
+      '轻量探针等待中（不消耗模型额度）：等待外部任务状态变化');
+    assert.equal(sandbox.buildTeamFlowModel(missingTickTask, []).headline,
+      '轻量探针等待中 · 等待外部任务状态变化（零 Token）');
+  }
+  // Probe status takes precedence over stale role and rejection metadata.
+  const staleRoleTask = {...probeTask, team: {...probeTask.team,
+    active_role_id: 'coder', active_role_name: '编码工程师', final_gate_state: {status: 'reject'},
+  }};
+  assert.match(sandbox.teamStateSummaryText(staleRoleTask), /轻量探针等待中/);
+  assert.match(sandbox.buildTeamFlowModel(staleRoleTask, []).headline, /轻量探针等待中/);
+  assert.equal(sandbox.buildTeamFlowModel(staleRoleTask, []).nodes.some((node) => node.role_id === 'coder'), false);
+  // System probe ledger entries must not become executed LLM steps or inject diagram markup.
+  const probeEvents = ['probe_wait_start', 'probe_wait_done'].map((kind) => ({
+    role: 'system', text: markup, team_meta: {kind, label: markup},
+  }));
+  assert.equal(JSON.stringify(sandbox.buildTeamFlowModel(probeTask, probeEvents)),
+    JSON.stringify(sandbox.buildTeamFlowModel(probeTask, [])));
+  probeTask.team.active_probe = null;
+  assert.equal(sandbox.sessionTeamStateSignature(probeTask.team), idleSignature);
+  assert.equal(sandbox.teamStateSummaryText(probeTask), '正在协调多模型任务…');
+  assert.equal(sandbox.buildTeamFlowModel(probeTask, []).nodes.some((node) => node.state === 'probing'), false);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.equal(collectText(probeBar).includes('轻量探针'), false);
+  assert.equal(collectByClass(probeBar, 'team-flow-node').some((node) => node.className.includes('is-probing')), false);
+  probeTask.team.active_role_id = 'coder';
+  probeTask.team.active_role_name = '编码工程师';
+  assert.equal(sandbox.buildTeamFlowModel(probeTask, []).nodes.find((node) => node.state === 'active').role_name,
+    '编码工程师');
+  sandbox.$ = originalDollar;
 
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {

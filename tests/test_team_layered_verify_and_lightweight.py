@@ -18,7 +18,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import dispatch, final_gate, team_orchestrator, teams
+from tatai.core import dispatch, final_gate, final_gate_evidence, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -694,10 +694,54 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertIn('<tower-step-status>ok</tower-step-status>', worker_prompt)
         self.assertIn('<tower-step-status>failed</tower-step-status>', worker_prompt)
         self.assertIn('<tower-step-status>blocked</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status progress="...">waiting</tower-step-status>', worker_prompt)
         self.assertIn('不要用反引号包裹', worker_prompt)
         self.assertNotIn('`<tower-step-status>', worker_prompt)
         self.assertNotIn('<tower-step-status>', coord_prompt)
         self.assertNotIn('<tower-step-status>', review_prompt)
+        self.assertNotIn('<tower-step-status progress=', coord_prompt)
+        self.assertNotIn('<tower-step-status progress=', review_prompt)
+
+    def test_step_status_details_use_only_the_last_valid_tag(self):
+        self.assertEqual(teams.VALID_STEP_STATUSES, ('ok', 'waiting', 'failed', 'blocked'))
+        code = (
+            '`<tower-step-status progress="ignored">ok</tower-step-status>`\n'
+            '```xml\n<tower-step-status progress="ignored">failed</tower-step-status>\n```'
+        )
+        sample = (
+            '任务仍在运行\n<tower-step-status PROGRESS="  100->145\t  queued\nQ5  "> Waiting </tower-step-status>\n'
+            '<tower-step-status progress="old">invalid</tower-step-status>\n' + code
+        )
+        cleaned = '任务仍在运行\n\n' + code
+        self.assertEqual(teams.extract_and_strip_step_status_details(sample), ('waiting', '100->145 queued Q5', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status(sample), ('waiting', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status_details(sample + '\n<tower-step-status>ok</tower-step-status>'),
+                         ('ok', '', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status_details(code), (None, '', code))
+        long_tag = f"<tower-step-status note='x>y' progress='{('x' * 241)}'>blocked</tower-step-status>"
+        self.assertEqual(teams.extract_and_strip_step_status_details(long_tag), ('blocked', 'x' * 240, ''))
+
+    def test_waiting_receipts_yield_to_hard_error_and_verdict(self):
+        text = '单测运行超时，外部作业仍在运行'
+        waiting = {'step_status': 'waiting', 'step_progress': 'steps=145'}
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': waiting}]))
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': text + '\n<tower-step-status progress="100->145">waiting</tower-step-status>'},
+        ]))
+        self.assertFalse(team_orchestrator._step_has_stall_signal({'clean_reply': '', 'reply_meta': waiting}))
+        for adverse in ({'worker_error': 'process crashed'}, *({'verdict': v} for v in ('REVISE', 'FAIL', 'REJECT'))):
+            with self.subTest(adverse=adverse):
+                meta = {**waiting, **adverse}
+                self.assertTrue(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': meta}]))
+
+    def test_final_gate_evidence_detects_attributed_adverse_status_tags(self):
+        for status in ('waiting', 'failed', 'blocked'):
+            with self.subTest(status=status):
+                result = final_gate_evidence.build_evidence_ledger(receipts=[{
+                    'text': f'<tower-step-status progress="steps=100->145; queued=1">{status}</tower-step-status>',
+                    'meta': {'step_status': 'waiting'},
+                }])
+                self.assertEqual(result['deterministic_checks']['has_unresolved_failure'], status != 'waiting')
 
     def test_failure_signal_three_tier_priority_and_strict_fallback(self):
         # Tier 3 benign prose: lowercase `failed` enum, `failed changes` test name, `skipped` counts
@@ -941,8 +985,22 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
             ),
         )
         self.assertEqual(res['reply_meta'].get('step_status'), 'ok')
+        self.assertNotIn('step_progress', res['reply_meta'])
         self.assertNotIn('<tower-step-status>OK</tower-step-status>', res['clean_reply'])
         self.assertIn('`<tower-step-status>failed</tower-step-status>`', res['clean_reply'])
+
+        waiting = team_orchestrator._execute_role_step_once(
+            self.board, sid, cfg, role, '查询外部作业',
+            worker_executor=lambda *_: (
+                'Q1 仍在运行。\n<tower-step-status progress=" 100->145  ">waiting</tower-step-status>',
+                'w-2-1',
+            ),
+        )
+        self.assertEqual(waiting['reply_meta']['step_status'], 'waiting')
+        self.assertEqual(waiting['reply_meta']['step_progress'], '100->145')
+        self.assertEqual(waiting['clean_reply'], 'Q1 仍在运行。')
+        receipt = teams.list_ledger_entries(sid, data_dir=self.data)[-1]
+        self.assertEqual(receipt['meta']['step_progress'], '100->145')
 
     def test_e2e_trivial_bug_fix_uses_targeted_contract_and_skips_heavy_gate(self):
         sid = '2b000010-0000-4000-8000-000000000010'

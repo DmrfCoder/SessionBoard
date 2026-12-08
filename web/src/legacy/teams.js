@@ -71,6 +71,7 @@ function sessionTeamStateSignature(team) {
     team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
     team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
     team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
+    Boolean(team.active_probe), team.active_probe?.ticks, team.active_probe?.label,
     team.stage_index, team.total_stages, team.checkpoint, team.last_error, team.revision_count,
     team.hop_count, team.budget_hop_count, team.final_gate_state?.status, team.final_gate_state?.round,
     (team.roles || []).map(role => SESSION_TEAM_ROLE_FIELDS.map(field => role[field])),
@@ -1749,21 +1750,35 @@ function renderTeamEventCard(item, sessionId) {
       title.className = 'team-checkpoint-title';
       const stallCount = Number(tm.stall_count);
       const isReworkLoop = tm.stall_kind === 'rework_loop';
-      const stallLabel = isReworkLoop ? '返修未收敛' : '无进展';
-      const pauseTitle = stallCount > 0
-        ? `连续 ${stallCount} 轮${stallLabel} · 已暂停`
-        : `${isReworkLoop ? '返修闭环未收敛' : '连续无进展'} · 自动止损暂停`;
+      const isExternalWaitStall = tm.stall_kind === 'external_wait_stall';
+      let pauseTitle;
+      if (isExternalWaitStall) {
+        pauseTitle = stallCount > 0
+          ? `外部依赖连续 ${stallCount} 轮无变化 · 已暂停`
+          : '外部依赖无变化 · 自动止损暂停';
+      } else {
+        const stallLabel = isReworkLoop ? '返修未收敛' : '无进展';
+        const stallFallback = isReworkLoop ? '返修闭环未收敛' : '连续无进展';
+        pauseTitle = stallCount > 0
+          ? `连续 ${stallCount} 轮${stallLabel} · 已暂停`
+          : `${stallFallback} · 自动止损暂停`;
+      }
       title.textContent = `${pauseTitle}（@${tm.next_role_mention || '成员'}）`;
       const detail = document.createElement('div');
-      detail.textContent = item.text || tm.reason || (isReworkLoop
-        ? '返修闭环连续多轮未收敛，已自动暂停。'
-        : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
+      detail.textContent = item.text || tm.reason || (isExternalWaitStall
+        ? '外部依赖连续多轮无进度变化，已自动暂停。'
+        : isReworkLoop
+          ? '返修闭环连续多轮未收敛，已自动暂停。'
+          : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
       textWrap.append(title, detail);
       const activeTrace = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
         ? activeCp.stall_trace : null;
       const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
       if (Array.isArray(trace)) {
-        const outcomes = new Map([['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转']]);
+        const outcomes = new Map([
+          ['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转'],
+          ['waiting', '等待推进'], ['wait_stall', '外部无变化'],
+        ]);
         const list = document.createElement('ul');
         list.className = 'team-checkpoint-trace-list';
         for (const entry of trace.slice(-5)) {
@@ -2427,6 +2442,18 @@ function renderTeamMentionBar(task) {
   }
 }
 
+function teamProbeWaitDisplay(probe) {
+  const label = String(probe?.label || '').trim() || '等待外部任务状态变化';
+  const ticks = Number(probe?.ticks);
+  const checks = Number.isFinite(ticks) && ticks > 0 ? `第 ${Math.floor(ticks)} 次检查 · ` : '';
+  return {
+    label,
+    summary: `轻量探针等待中（${checks}不消耗模型额度）：${label}`,
+    headline: `轻量探针等待中 · ${label}（${checks}零 Token）`,
+    subtext: `${label}（${checks}零 Token）`,
+  };
+}
+
 function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
@@ -2459,9 +2486,11 @@ function teamStateSummaryText(task) {
         : (cp.next_role_name ? `角色「${cp.next_role_name}」` : '当前角色');
       const stallCount = Number(cp.stall_count);
       const stallRounds = stallCount > 0 ? ` ${stallCount} ` : '多';
-      const stallSummary = cp.stall_kind === 'rework_loop'
-        ? `返修闭环连续${stallRounds}轮未收敛`
-        : `${whoLabel}连续${stallRounds}轮未见新进展`;
+      const stallSummary = cp.stall_kind === 'external_wait_stall'
+        ? `外部依赖连续${stallRounds}轮无进度变化，`
+        : cp.stall_kind === 'rework_loop'
+          ? `返修闭环连续${stallRounds}轮未收敛`
+          : `${whoLabel}连续${stallRounds}轮未见新进展`;
       return `${stallSummary}已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。`;
     }
     if (cp.kind === 'service_restart') {
@@ -2481,6 +2510,9 @@ function teamStateSummaryText(task) {
   }
   if (effectiveStatus === 'stopped') {
     return '已停止本轮多模型协同，可点击「重试」或直接输入新指令继续。';
+  }
+  if (effectiveStatus === 'running' && tm.active_probe) {
+    return teamProbeWaitDisplay(tm.active_probe).summary;
   }
   if (effectiveStatus === 'running' && tm.final_gate_state?.status === 'reject') {
     const gate = tm.final_gate_state;
@@ -3194,7 +3226,18 @@ function buildTeamFlowModel(task, msgs) {
   const activeBrief = String(tm.active_task_brief || liveInfo || '').trim();
   let activeRoleObj = null;
   let activeParallelRoles = [];
-  if (effectiveTeamStatus === 'running') {
+  const probeDisplay = effectiveTeamStatus === 'running' && tm.active_probe
+    ? teamProbeWaitDisplay(tm.active_probe) : null;
+  if (probeDisplay) {
+    if (nodes.length > 0) nodes.push({type: 'arrow', title: '等待外部任务状态变化'});
+    nodes.push({
+      type: 'node',
+      state: 'probing',
+      role_name: '轻量探针等待中',
+      subtext: probeDisplay.subtext,
+      title: probeDisplay.headline,
+    });
+  } else if (effectiveTeamStatus === 'running') {
     const parallelSlots = activeParallelTeamRoles(tm);
     if (parallelSlots.length > 1) {
       activeParallelRoles = parallelSlots;
@@ -3283,7 +3326,9 @@ function buildTeamFlowModel(task, msgs) {
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
     const isHarnessPause = cp.kind === 'harness_unavailable' || (!isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
-    const convergenceSubtext = cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
+    const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
+      ? '外部无变化 · 已止损'
+      : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
     const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap'
       ? '安全上限触顶 · 待追加'
       : (cp.hop_limit_kind === 'stage_budget' ? '阶段闸门触发 · 待确认' : '预算触顶 · 待追加');
@@ -3401,7 +3446,9 @@ function buildTeamFlowModel(task, msgs) {
   let headline = `${tm.name || '多模型协同'} · 就绪`;
   if (effectiveTeamStatus === 'running') {
     tone = 'running';
-    if (gate?.status === 'reject') {
+    if (probeDisplay) {
+      headline = probeDisplay.headline;
+    } else if (gate?.status === 'reject') {
       headline = gate.label;
     } else if (activeParallelRoles.length > 1) {
       const multiInstance = hasDuplicateTeamRoles(activeParallelRoles);
@@ -3431,8 +3478,12 @@ function buildTeamFlowModel(task, msgs) {
           ? `已暂停：本阶段执行已达预算闸门，待确认继续放行「${who}」`
           : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
     } else if (cpKind === 'convergence_guard') {
-      const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
-      headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;
+      if (tm.checkpoint.stall_kind === 'external_wait_stall') {
+        headline = `已暂停：外部依赖无变化，已止损，等待介入或放行「${who}」`;
+      } else {
+        const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
+        headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;
+      }
     } else {
       headline = `已暂停：等待「${who}」确认或连接桌面端`;
     }

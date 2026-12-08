@@ -385,7 +385,10 @@ _EXPLICIT_RETRY = re.compile(
     r'(?:重跑|复跑|重试|重新(?:运行|执行|验证))(?:同一|相同|原验证|原命令|原用例)|'
     r'\b(?:reran|retried)\s+(?:the\s+)?same\b', re.I,
 )
-_STATUS_TAG = re.compile(r'<tower-step-status>\s*(failed|blocked)\s*</tower-step-status>', re.I)
+_STATUS_TAG = re.compile(
+    r'''<tower-step-status\b(?:"[^"]*"|'[^']*'|[^'"<>])*>\s*(failed|blocked)\s*</tower-step-status\s*>''',
+    re.I,
+)
 _VERDICT_TAG = re.compile(r'<tower-verdict\b[^>]*\bstatus\s*=\s*["\x27]?(REVISE|FAIL|REJECT)\b', re.I)
 _ADVERSE_STATUS = {'failed', 'fail', 'error', 'revise', 'reject', 'blocked', 'request_changes'}
 _EVIDENCE_TEXT = re.compile(
@@ -497,6 +500,9 @@ def _is_benign_conditional_skip(cleaned, skip_matches, *, failures_in_clause, na
 def _scan_receipt(row):
     reply = row['reply']
     failures = [_excerpt(text) for text in row['metadata_failures']]
+    # Scan complete tags before splitting prose on punctuation inside attributes.
+    failures.extend(_excerpt(match.group(), limit=160) for match in _STATUS_TAG.finditer(reply))
+    reply = _STATUS_TAG.sub('\n', reply)
     clause_warnings, commands, scope, passing = [], [], [], []
     ran_tests_count = None
     for clause in _clauses(reply):
@@ -506,7 +512,7 @@ def _scan_receipt(row):
         # Space-preserving masking keeps excerpt offsets aligned with source.
         cleaned = _BENIGN_NEGATIVE.sub(_masked, _MARKDOWN_BOLD.sub(_masked, clause))
         failures_in_clause = [
-            match for pattern in (_FAILURE, _STATUS_TAG, _VERDICT_TAG) for match in pattern.finditer(cleaned)
+            match for pattern in (_FAILURE, _VERDICT_TAG) for match in pattern.finditer(cleaned)
         ]
         if row['kind'] == 'review':
             failures_in_clause.extend(_REVIEW_BLOCKER.finditer(cleaned))

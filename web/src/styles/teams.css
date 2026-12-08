@@ -245,6 +245,8 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-trace-status{font-weight:600}
 .team-checkpoint-trace-status.is-fail{color:#991B1B}
 .team-checkpoint-trace-status.is-pass{color:#166534}
+.team-checkpoint-trace-status.is-waiting{color:#1D4ED8}
+.team-checkpoint-trace-status.is-wait_stall{color:#B45309}
 .team-checkpoint-trace-summary{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}
 .team-checkpoint-auto-resume{color:var(--text-secondary);font-size:12px}
 .team-checkpoint-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -341,6 +343,8 @@ button.team-flow-node{cursor:pointer}
 button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 2px 8px rgba(9,9,11,.06)}
 .team-flow-node.is-done{border-color:#BBF7D0;background:#F0FDF4}
 .team-flow-node.is-active{border-color:#3B82F6;background:#EFF6FF;box-shadow:0 0 0 2px rgba(59,130,246,.16)}
+.team-flow-node.is-probing{border-color:#93C5FD;background:#EFF6FF}
+.team-flow-node.is-probing .team-flow-node-top,.team-flow-node.is-probing .team-flow-node-sub{color:#1E40AF}
 .team-flow-node.is-paused{border-color:#FCD34D;background:#FFFBEB}
 .team-flow-node.is-pending,.team-flow-node.is-standby{border-style:dashed;background:rgba(255,255,255,.65);opacity:.82}
 .team-flow-node.is-escalate{border-color:#0891B2}
@@ -391,6 +395,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-flow-model-pill{display:inline-flex;flex-wrap:wrap;align-items:center;gap:3px 5px;box-sizing:border-box;max-width:100%;min-width:0;padding:2px 6px;border:1px solid var(--border-default,#E4E4E7);border-radius:10px;background:var(--bg-muted,#F1F3F6)}
 .team-flow-model-pill .team-flow-token-val{white-space:nowrap}
 @media(prefers-color-scheme:dark){
+  .team-flow-node.is-probing{border-color:#60A5FA;background:#172554}
+  .team-flow-node.is-probing .team-flow-node-top,.team-flow-node.is-probing .team-flow-node-sub{color:#BFDBFE}
   .team-flow-model-pill{--bg-muted:#273143;--border-default:#3b465a;--text-secondary:#bec9da}
 }
 @media(max-width:760px){
