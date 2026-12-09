@@ -38,6 +38,8 @@ VALID_ARCHIVE_MODES = ('auto', 'coordinator_write', 'read_only', 'skip_context',
 VALID_SESSION_POLICIES = ('auto', 'reuse', 'fresh')
 VALID_ROLE_LEVELS = ('', '1-2', '2-1', '2-2', '3-1')
 DEFAULT_TEAM_CATALOG_PATH = Path(__file__).resolve().with_name('default_team_catalog.json')
+DEFAULT_STAGE_BUDGET_MINUTES = 90
+DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS = 3_500_000
 _OPERATOR_ROLE_IDS = {'operator', 'browser', 'computer', 'ui_operator', 'runner'}
 _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
@@ -402,6 +404,8 @@ def daily_dev_preset():
         'max_hops': 20,
         'max_revisions': 2,
         'max_role_cycles': 3,
+        'stage_budget_minutes': DEFAULT_STAGE_BUDGET_MINUTES,
+        'stage_budget_uncached_tokens': DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS,
         'final_gate': dict(DEFAULT_FINAL_GATE),
         'research_route': dict(DEFAULT_RESEARCH_ROUTE),
         'roles': [
@@ -490,6 +494,8 @@ def _tiered_dev_v1_preset():
         'max_hops': 20,
         'max_revisions': 2,
         'max_role_cycles': 6,
+        'stage_budget_minutes': DEFAULT_STAGE_BUDGET_MINUTES,
+        'stage_budget_uncached_tokens': DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS,
         'final_gate': {
             'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
             'effort': 'xhigh', 'max_rejections': 2,
@@ -1360,13 +1366,14 @@ def _migrate_tiered_dev_v2(conn, now):
         preset = json.loads(row['spec_json'])
     except json.JSONDecodeError:
         return
+    optional_fields = ('research_route', 'stage_budget_minutes', 'stage_budget_uncached_tokens')
     legacy = validate_team_config(_tiered_dev_v1_preset())
     legacy.pop('entry_role')
-    legacy.pop('research_route')
-    if isinstance(preset, dict) and {key: value for key, value in preset.items() if key != 'research_route'} == legacy:
+    for key in optional_fields:
+        legacy.pop(key, None)
+    if isinstance(preset, dict) and {key: value for key, value in preset.items() if key not in optional_fields} == legacy:
         latest = validate_team_config(tiered_dev_preset())
-        if 'research_route' in preset:
-            latest['research_route'] = preset['research_route']
+        latest.update({key: preset[key] for key in optional_fields if key in preset})
         conn.execute(
             "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
             (json.dumps(latest, ensure_ascii=False), now),
@@ -1557,6 +1564,8 @@ def _migrate_daily_dev_v3(conn, now):
     preset['roles'].extend(role for role_id, role in roles.items() if role_id not in templates)
     preset.setdefault('final_gate', dict(DEFAULT_FINAL_GATE))
     preset.setdefault('max_role_cycles', latest['max_role_cycles'])
+    preset.setdefault('stage_budget_minutes', latest['stage_budget_minutes'])
+    preset.setdefault('stage_budget_uncached_tokens', latest['stage_budget_uncached_tokens'])
     conn.execute(
         "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='daily-dev'",
         (json.dumps(preset, ensure_ascii=False), now),
@@ -1835,6 +1844,15 @@ def normalize_research_route(raw):
     }
 
 
+def _normalize_stage_budget(value, default, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return default
+    try:
+        return max(0, min(maximum, int(value)))
+    except ValueError:
+        return default
+
+
 def validate_team_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('编队配置格式不正确')
@@ -1901,6 +1919,12 @@ def validate_team_config(raw):
         'max_hops': max_hops,
         'max_revisions': max_revisions,
         'max_role_cycles': max_role_cycles,
+        'stage_budget_minutes': _normalize_stage_budget(
+            raw.get('stage_budget_minutes'), DEFAULT_STAGE_BUDGET_MINUTES, 1440,
+        ),
+        'stage_budget_uncached_tokens': _normalize_stage_budget(
+            raw.get('stage_budget_uncached_tokens'), DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS, 100_000_000,
+        ),
         'auto_resume_on_restart': auto_resume_on_restart,
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'research_route': normalize_research_route(raw.get('research_route')),
@@ -1992,8 +2016,9 @@ def _session_overrides(config, baseline):
 def _legacy_session_overrides(config, baseline, snapshot):
     """Infer intent for rows saved before the session recorded explicit overrides."""
     overrides = _session_overrides(config, baseline)
-    if 'research_route' not in snapshot:
-        overrides.pop('research_route', None)
+    for key in ('research_route', 'stage_budget_minutes', 'stage_budget_uncached_tokens'):
+        if key not in snapshot:
+            overrides.pop(key, None)
     preset_id = config['id']
     if preset_id not in ('daily-dev', 'tiered-dev'):
         return overrides
@@ -2001,6 +2026,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
     factory = validate_team_config(tiered_dev_preset() if tiered else daily_dev_preset())
     early_tiered = validate_team_config(_tiered_dev_v1_preset()) if tiered else None
     for key in tuple(overrides.keys() - {'roles', 'role_order', 'final_gate', 'research_route',
+                                        'stage_budget_minutes', 'stage_budget_uncached_tokens',
                                         'entry_role', 'coordinator_role'}):
         if config[key] == factory[key] or (early_tiered and config[key] == early_tiered[key]):
             overrides.pop(key)
@@ -2170,6 +2196,8 @@ def load_catalog(data_dir=None):
                         if isinstance(preset, dict):
                             preset.setdefault('entry_role', preset.get('coordinator_role'))
                             preset.setdefault('research_route', dict(DEFAULT_RESEARCH_ROUTE))
+                            preset.setdefault('stage_budget_minutes', DEFAULT_STAGE_BUDGET_MINUTES)
+                            preset.setdefault('stage_budget_uncached_tokens', DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS)
                         presets.append(preset)
                     except json.JSONDecodeError:
                         continue
@@ -3256,6 +3284,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
+        'stage_budget_minutes': cfg.get('stage_budget_minutes', DEFAULT_STAGE_BUDGET_MINUTES),
+        'stage_budget_uncached_tokens': cfg.get('stage_budget_uncached_tokens', DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS),
         'auto_resume_on_restart': cfg.get('auto_resume_on_restart', True) is not False,
         'phase_label': st.get('phase_label'),
         'active_probe': st.get('active_probe'),
@@ -3440,7 +3470,11 @@ def enable_team_session(
 
 def update_team_session_config(root_session_id, team_config, data_dir=None):
     clean_cfg = validate_team_config(team_config)
-    omitted = [key for key in ('description', 'final_gate', 'research_route') if key not in team_config]
+    omitted = [
+        key for key in ('description', 'final_gate', 'research_route',
+                        'stage_budget_minutes', 'stage_budget_uncached_tokens')
+        if key not in team_config
+    ]
     roles_without_prompt = [
         role for raw, role in zip(team_config['roles'], clean_cfg['roles']) if 'prompt' not in raw
     ]

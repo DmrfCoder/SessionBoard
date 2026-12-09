@@ -1686,6 +1686,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
     def test_daily_dev_v3_adds_roles_without_overwriting_customizations_or_live_sessions(self):
         previous = teams.validate_team_config(teams.daily_dev_preset())
         previous.pop('final_gate')
+        previous.pop('stage_budget_minutes')
+        previous['stage_budget_uncached_tokens'] = 0
         previous['roles'] = [r for r in previous['roles'] if r['id'] not in ('researcher', 'ops')]
         existing = {r['id']: r for r in previous['roles']}
         existing['coder'].update(host='claude', model='sonnet', effort='max', enabled=False, prompt='用户编写规范')
@@ -1707,9 +1709,71 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(by_role['reviewer'], dict(existing['reviewer'], harness='auto'))
         self.assertEqual(by_role['lead']['prompt'], existing['lead']['prompt'])
         self.assertEqual(after['final_gate'], teams.DEFAULT_FINAL_GATE)
+        self.assertEqual(after['stage_budget_minutes'], 90)
+        self.assertEqual(after['stage_budget_uncached_tokens'], 0)
         self.assertEqual(teams.get_team_session(root_sid, self.data)['config']['roles'], previous['roles'])
         self.assertEqual(teams.get_team_session(root_sid, self.data)['config']['final_gate'], teams.DEFAULT_FINAL_GATE)
         self.assertTrue({'researcher', 'ops', 'qa'} <= {r['id'] for r in teams.load_catalog(self.data)['roles']})
+
+    def test_stage_budget_config_normalizes_integer_limits(self):
+        cfg = teams.daily_dev_preset()
+        for preset in (cfg, teams._tiered_dev_v1_preset(), teams.tiered_dev_preset(),
+                       teams.load_default_team_catalog()['presets'][0]):
+            self.assertEqual(preset['stage_budget_minutes'], 90)
+            self.assertEqual(preset['stage_budget_uncached_tokens'], 3_500_000)
+
+        for value in (None, '', 'invalid', True, False, 1.5, [], {}):
+            with self.subTest(value=value):
+                validated = teams.validate_team_config(dict(
+                    cfg, stage_budget_minutes=value, stage_budget_uncached_tokens=value,
+                ))
+                self.assertEqual(validated['stage_budget_minutes'], 90)
+                self.assertEqual(validated['stage_budget_uncached_tokens'], 3_500_000)
+
+        for minutes, tokens, expected in (
+            (0, 0, (0, 0)), ('120', '5500000', (120, 5_500_000)),
+            (1441, 100_000_001, (1440, 100_000_000)), (-1, -1, (0, 0)),
+        ):
+            with self.subTest(minutes=minutes, tokens=tokens):
+                validated = teams.validate_team_config(dict(
+                    cfg, stage_budget_minutes=minutes, stage_budget_uncached_tokens=tokens,
+                ))
+                self.assertEqual((validated['stage_budget_minutes'], validated['stage_budget_uncached_tokens']), expected)
+
+    def test_legacy_stage_budget_fields_inherit_preset_edits(self):
+        cfg = dict(teams.daily_dev_preset(), id='custom-stage-budget', stage_budget_minutes=120,
+                   stage_budget_uncached_tokens=5_500_000)
+        teams.save_catalog({'presets': [cfg]})
+        snapshot = dict(cfg)
+        snapshot.pop('stage_budget_minutes')
+        snapshot.pop('stage_budget_uncached_tokens')
+        inherited, customized = 'legacy-stage-budget', 'legacy-stage-budget-override'
+        for sid, raw in ((inherited, snapshot), (customized, dict(snapshot, stage_budget_uncached_tokens=0))):
+            teams.enable_team_session(sid, cfg)
+            with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+                db.execute('UPDATE team_sessions SET config_json=? WHERE root_session_id=?', (json.dumps(raw), sid))
+
+        public = teams.public_session_info(inherited)
+        self.assertEqual((public['stage_budget_minutes'], public['stage_budget_uncached_tokens']), (120, 5_500_000))
+        teams.save_catalog({'presets': [dict(cfg, stage_budget_minutes=180, stage_budget_uncached_tokens=10_000_000)]})
+        for sid, tokens in ((inherited, 10_000_000), (customized, 0)):
+            public = teams.public_session_info(sid, slim=True)
+            self.assertEqual((public['stage_budget_minutes'], public['stage_budget_uncached_tokens']), (180, tokens))
+
+    def test_session_config_update_preserves_omitted_stage_budget_fields(self):
+        sid = 'stage-budget-partial-update'
+        cfg = teams.tiered_dev_preset()
+        teams.enable_team_session(sid, dict(cfg, stage_budget_minutes=0, stage_budget_uncached_tokens=5_500_000))
+
+        submitted = dict(cfg, description='更新会话描述')
+        submitted.pop('stage_budget_minutes')
+        submitted.pop('stage_budget_uncached_tokens')
+        teams.update_team_session_config(sid, submitted)
+
+        updated = teams.get_team_session(sid)['config']
+        self.assertEqual(updated['description'], submitted['description'])
+        self.assertEqual(updated['stage_budget_minutes'], 0)
+        self.assertEqual(updated['stage_budget_uncached_tokens'], 5_500_000)
 
     def test_daily_dev_v3_upgrades_only_factory_prompts_and_preserves_mention_conflicts(self):
         teams.ensure_seeded(self.data)
@@ -2214,6 +2278,32 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.assertEqual(status, 409)
             self.assertIn('SessionBoard App Bridge', response['error'])
             self.assertIn('本轮改用命令行通道继续', response['error'])
+
+    def test_continue_checkpoint_validates_stage_budget_bypass_and_forwards_boolean(self):
+        sid = 'stage-budget-checkpoint-api'
+        self.board.sessions[sid] = {'session_id': sid}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint={
+            'kind': 'hop_limit_guard', 'hop_limit_kind': 'stage_budget', 'checkpoint_id': 'stage-budget',
+        })
+        payload = {'action': 'continue_checkpoint', 'checkpoint_id': 'stage-budget'}
+        for fields, expected in (({}, False), ({'bypass_stage_budget': False}, False), ({'bypass_stage_budget': True}, True)):
+            with self.subTest(fields=fields), patch.object(team_orchestrator, 'start_team_turn', return_value='req') as start:
+                handler = SimpleNamespace(server=self.board, read_browser_json=Mock(return_value=dict(payload, **fields)),
+                                          send_json=Mock())
+                web_handler.Handler.handle_session_team_action(handler, sid)
+                self.assertEqual(handler.send_json.call_args.args[0], 202)
+                start.assert_called_once_with(self.board, sid, prompt='', resume_checkpoint=True,
+                                              expected_checkpoint_id='stage-budget', harness_override=None,
+                                              bypass_stage_budget=expected)
+        for invalid in (None, 'true', 1, [], {}):
+            with self.subTest(invalid=invalid), patch.object(team_orchestrator, 'start_team_turn') as start:
+                handler = SimpleNamespace(server=self.board, send_json=Mock(), read_browser_json=Mock(
+                    return_value=dict(payload, bypass_stage_budget=invalid),
+                ))
+                web_handler.Handler.handle_session_team_action(handler, sid)
+                self.assertEqual(handler.send_json.call_args.args[0], 400)
+                start.assert_not_called()
 
     def test_acceptance_api_manual_actions_ignore_supplied_status(self):
         sid = 'acceptance-api'

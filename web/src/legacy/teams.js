@@ -25,7 +25,7 @@ const sessionTeamDetailCache = new Map();
 const SESSION_TEAM_DETAIL_LIMIT = 32;
 const SESSION_TEAM_DETAIL_FIELDS = [
   'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
-  'max_role_cycles', 'auto_resume_on_restart',
+  'max_role_cycles', 'stage_budget_minutes', 'stage_budget_uncached_tokens', 'auto_resume_on_restart',
 ];
 const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
 const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
@@ -330,6 +330,8 @@ function defaultFallbackTeamConfig() {
     max_hops: 6,
     max_revisions: 2,
     max_role_cycles: 3,
+    stage_budget_minutes: 90,
+    stage_budget_uncached_tokens: 3_500_000,
     auto_resume_on_restart: true,
     roles: [
       {
@@ -573,7 +575,33 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   autoResumeLbl.textContent = '重启自动恢复';
   autoResumeWrap.append(autoResumeCb, autoResumeLbl);
 
-  limitsRow.append(cycleWrap, hopsWrap, autoResumeWrap);
+  const stageLimits = [
+    ['stage_budget_minutes', '阶段时长上限', 1440, 1, 90, 1, '分钟（0=不限）'],
+    ['stage_budget_uncached_tokens', '阶段非缓存输入上限', 100, 0.5, 3_500_000, 1_000_000, 'M（0=不限）'],
+  ].map(([field, label, max, step, fallback, scale, hint]) => {
+    const item = document.createElement('label');
+    item.className = 'draft-team-limit-item';
+    const lbl = document.createElement('span');
+    lbl.textContent = label;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'draft-team-limit-input';
+    input.dataset.teamField = field;
+    input.min = '0';
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String((teamCfg[field] ?? fallback) / scale);
+    input.addEventListener('input', () => {
+      const v = Number(input.value.trim() || NaN);
+      teamCfg[field] = Number.isFinite(v) ? Math.max(0, Math.min(max * scale, Math.round(v * scale))) : fallback;
+    });
+    const suffix = document.createElement('span');
+    suffix.className = 'draft-team-limit-hint';
+    suffix.textContent = hint;
+    item.append(lbl, input, suffix);
+    return item;
+  });
+  limitsRow.append(cycleWrap, hopsWrap, ...stageLimits, autoResumeWrap);
   wrap.append(limitsRow);
   if (showGate && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamGate) {
     wrap.append(Tatai.teamGate.renderEditor(document, teamCfg));
@@ -879,6 +907,8 @@ async function openSessionTeamModal(sessionId) {
       max_hops: task.team.max_hops || 6,
       max_revisions: task.team.max_revisions ?? 2,
       max_role_cycles: task.team.max_role_cycles ?? 3,
+      stage_budget_minutes: task.team.stage_budget_minutes ?? 90,
+      stage_budget_uncached_tokens: task.team.stage_budget_uncached_tokens ?? 3_500_000,
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
       research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
@@ -1243,11 +1273,12 @@ async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = ''
   const checkpoint = task?.team?.checkpoint;
   const body = {action: 'continue_checkpoint', note};
   if (harnessOverride) body.harness_override = harnessOverride;
+  if (ui?.bypassStageBudget === true) body.bypass_stage_budget = true;
   if (checkpoint?.checkpoint_id) body.checkpoint_id = checkpoint.checkpoint_id;
   const checkingDesktop = checkpoint?.kind === 'harness_unavailable' && harnessOverride !== 'cli';
   return runTeamAction(sessionId, body, {
     ...ui,
-    label: checkingDesktop ? '检测桌面端连接中…' : '继续执行中…',
+    label: ui?.bypassStageBudget === true ? '本轮免拦继续中…' : checkingDesktop ? '检测桌面端连接中…' : '继续执行中…',
     fallback: '继续执行失败',
   });
 }
@@ -1887,6 +1918,15 @@ function renderTeamEventCard(item, sessionId) {
         btn.textContent = `放行继续执行（@${tm.next_role_mention || '成员'}）`;
         btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
+        if (tm.hop_limit_kind === 'stage_budget') {
+          const bypassBtn = document.createElement('button');
+          bypassBtn.type = 'button';
+          bypassBtn.className = 'subtle-button';
+          bypassBtn.dataset.action = 'bypass-stage-budget';
+          bypassBtn.textContent = '本轮不再拦截';
+          bypassBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: bypassBtn, card, bypassStageBudget: true}));
+          act.append(bypassBtn);
+        }
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';

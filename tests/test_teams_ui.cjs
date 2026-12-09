@@ -1957,10 +1957,20 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.deepEqual(modalPolicySelects[0].children.map((o) => o.value), ['auto', 'reuse', 'fresh']);
   modalPolicySelects[0].value = 'fresh';
   modalPolicySelects[0].dispatch('change');
+  const modalMinutes = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_minutes');
+  const modalTokens = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  assert.equal(modalMinutes.value, '90');
+  assert.equal(modalTokens.value, '3.5');
+  modalMinutes.value = '0';
+  modalMinutes.dispatch('input');
+  modalTokens.value = '3.5';
+  modalTokens.dispatch('input');
   const modalSaveBtn = collectButtons(policyModal).find((b) => b.textContent === '保存编队变更');
   modalSaveBtn.click();
   const modalSaveReq = fetchCalls.find((e) => e.url === '/api/sessions/policy-team/team');
   assert.equal(modalSaveReq.opts.body.team.entry_role, 'coder');
+  assert.equal(modalSaveReq.opts.body.team.stage_budget_minutes, 0);
+  assert.equal(modalSaveReq.opts.body.team.stage_budget_uncached_tokens, 3500000);
   assert.equal(modalSaveReq.opts.body.team.roles[0].session_policy, 'fresh');
   assert.equal(modalSaveReq.opts.body.team.roles[1].session_policy, 'reuse');
   assert.equal(modalSaveReq.opts.body.team.roles[1].level, '2-1');
@@ -2043,12 +2053,26 @@ test('service restart recovery appears only for the current paused checkpoint', 
   levelSelects[0].dispatch('change');
   assert.deepEqual(roleBadges(tabRoot), ['3-1', '2-2']);
   assert.ok(findElement(tabRoot, (el) => el.tagName === 'OPTION' && /@lead.*【3-1】/.test(collectText(el))));
+  const tabMinutes = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_minutes');
+  const tabTokens = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  assert.equal(tabMinutes.value, '90');
+  assert.equal(tabTokens.value, '3.5');
+  for (const [input, value] of [[tabMinutes, '1441'], [tabTokens, '101']]) {
+    input.value = value;
+    input.dispatch('input');
+  }
+  tabMinutes.value = '0';
+  tabMinutes.dispatch('input');
+  tabTokens.value = '3.5';
+  tabTokens.dispatch('input');
   entrySelect(tabRoot).value = 'reviewer';
   entrySelect(tabRoot).dispatch('change');
   findElement(tabRoot, (el) => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedSettingsBodies.length, 1);
   assert.equal(savedSettingsBodies[0].presets[0].entry_role, 'reviewer');
+  assert.equal(savedSettingsBodies[0].presets[0].stage_budget_minutes, 0);
+  assert.equal(savedSettingsBodies[0].presets[0].stage_budget_uncached_tokens, 3500000);
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].session_policy, 'fresh');
   assert.equal(savedSettingsBodies[0].presets[0].roles[1].session_policy, 'reuse');
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].level, '3-1');
@@ -2061,16 +2085,30 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.equal(reloadedSelects[0].value, 'fresh');
   assert.equal(reloadedSelects[1].value, 'reuse');
   assert.equal(entrySelect(tabRootReload).value, 'reviewer');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '0');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
   const reviewerCard = findAllElements(tabRootReload, (el) => el.className === 'tm-role-card')[1];
   const reviewerEnabled = findElement(reviewerCard, (el) => el.type === 'checkbox');
   reviewerEnabled.checked = false;
   reviewerEnabled.dispatch('change');
   assert.equal(entrySelect(tabRootReload).value, '');
   assert.deepEqual(entryOptions(tabRootReload).map(([value]) => value), ['', 'lead']);
+  const reloadedTokens = findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  reloadedTokens.value = '0';
+  reloadedTokens.dispatch('input');
   findElement(tabRootReload, (el) => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedSettingsBodies[1].presets[0].entry_role, '');
+  assert.equal(savedSettingsBodies[1].presets[0].stage_budget_uncached_tokens, 0);
   assert.equal(entrySelect(tabRootReload).value, '', '服务端回传最高总控时仍显示同最高总控');
+
+  findElement(tabRootReload, el => el.dataset?.action === 'new-team-preset').click();
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '90');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
+  findElement(tabRootReload, el => el.dataset?.action === 'save-teams-catalog').click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_minutes, 90);
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 3500000);
 
   // Wave 2 (5): Cold-cache snapshot & usage tooltip `context_source_role`
   const cacheEnv = {setTimeout};
@@ -3138,6 +3176,14 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   const guardConfig = sandbox.defaultFallbackTeamConfig();
   assert.equal(guardConfig.max_role_cycles, 3);
+  assert.equal(guardConfig.stage_budget_minutes, 90);
+  assert.equal(guardConfig.stage_budget_uncached_tokens, 3500000);
+  const mergedBudgetDetail = {team: {enabled: true, slim: true, roles: []}};
+  sandbox.mergeSessionTeamDetail(mergedBudgetDetail, {
+    stamp: {content: null}, team: {enabled: true, roles: [], stage_budget_minutes: 0, stage_budget_uncached_tokens: 3500000},
+  });
+  assert.equal(mergedBudgetDetail.team.stage_budget_minutes, 0);
+  assert.equal(mergedBudgetDetail.team.stage_budget_uncached_tokens, 3500000);
   delete guardConfig.max_role_cycles;
   const guardEditor = sandbox.buildCompactTeamEditor(guardConfig, () => {});
   const [cycleLabel, hopsLabel] = collectByClass(guardEditor, 'draft-team-limit-item');
@@ -3163,6 +3209,21 @@ test('service restart recovery appears only for the current paused checkpoint', 
     hopsInput.dispatch('input');
     assert.equal(guardConfig.max_role_cycles, 3);
     assert.equal(guardConfig.max_hops, 20);
+  }
+
+  for (const [field, max, step, fallback, scale] of [
+    ['stage_budget_minutes', '1440', '1', 90, 1],
+    ['stage_budget_uncached_tokens', '100', '0.5', 3500000, 1000000],
+  ]) {
+    const input = findElement(guardEditor, el => el.dataset?.teamField === field);
+    assert.equal(input.min, '0');
+    assert.equal(input.max, max);
+    assert.equal(input.step, step);
+    for (const [value, expected] of [['0', 0], ['3.5', Math.round(3.5 * scale)], ['9999', Number(max) * scale], ['-1', 0], ['', fallback], ['bad', fallback]]) {
+      input.value = value;
+      input.dispatch('input');
+      assert.equal(guardConfig[field], expected);
+    }
   }
 
   // 8. `hop_limit_guard` and `convergence_guard` checkpoint UI, summaries, and flow-model paused states
@@ -3436,6 +3497,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(collectByClass(card, 'team-checkpoint-title')[0].textContent, scenario.title);
     assert.equal(collectByClass(card, 'team-checkpoint-body')[0].children[1].textContent, scenario.detail);
     assert.equal(collectButtons(card)[0].textContent, '放行继续执行（@coder）');
+    const bypassButtons = collectButtons(card).filter(btn => btn.dataset.action === 'bypass-stage-budget');
+    assert.equal(bypassButtons.length, scenario.fields.hop_limit_kind === 'stage_budget' ? 1 : 0);
+    if (bypassButtons.length) {
+      assert.equal(bypassButtons[0].textContent, '本轮不再拦截');
+      assert.equal(bypassButtons[0].className, 'subtle-button');
+    }
     assert.equal(
       sandbox.teamStateSummaryText(pausedTask),
       `${scenario.summary}，点击上方「放行继续执行」可继续派发 @coder，或在下方输入指令收口。`,

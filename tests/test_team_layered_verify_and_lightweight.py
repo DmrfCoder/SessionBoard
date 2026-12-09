@@ -2818,6 +2818,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
 
     def test_stage_soft_gate_pauses_at_wave_closure_and_resets_on_resume(self):
         cfg = teams.tiered_dev_preset()
+        cfg.pop('stage_budget_uncached_tokens')
         lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
 
         # A) Uncached tokens >= STAGE_SOFT_GATE_UNCACHED_TOKENS pauses with stage_budget
@@ -2905,6 +2906,111 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             e['entry_kind'] == 'role_reply' and '全部阶段执行完毕。' in e['text']
             for e in teams.list_ledger_entries(sid_dur)
         ))
+
+    def test_stage_budget_limits_and_bypass_are_independent_of_hop_budget(self):
+        cases = (
+            (0, 0, 7200, 4_000_000, False, None),
+            (0, 50, 7200, 49, False, None),
+            (0, 50, 0, 50, False, 'stage_budget'),
+            (2, 0, 59, 4_000_000, False, None),
+            (2, 0, 120, 0, False, 'stage_budget'),
+            (2, 50, 120, 50, True, 'budget'),
+        )
+        for index, (minutes, token_limit, used_secs, used_tokens, bypass, pause_kind) in enumerate(cases):
+            with self.subTest(minutes=minutes, token_limit=token_limit, used_secs=used_secs, used_tokens=used_tokens,
+                              bypass=bypass):
+                sid = f'89d58c1d-0000-4000-8000-{index + 420:012d}'
+                cfg = dict(teams.daily_dev_preset(), stage_budget_minutes=minutes,
+                           stage_budget_uncached_tokens=token_limit, final_gate={'enabled': False})
+                self._init_session(sid, cfg)
+                turn_seq = teams.append_ledger_entry(sid, 'user', '执行两阶段任务')
+                lead = teams.active_roles(cfg)[0]
+                calls = []
+
+                def worker(role, full_prompt, instruction):
+                    calls.append(role['id'])
+                    if len(calls) == 1:
+                        return '<tower-delegate to="coder">实现功能</tower-delegate>', None
+                    return '完成当前步骤。', None
+
+                outcome = team_orchestrator._run_dynamic_flow(
+                    self.board, sid, cfg, lead, '执行两阶段任务',
+                    user_goal='执行两阶段任务', turn_start_seq=turn_seq, worker_executor=worker,
+                    resume_frame={
+                        'stage_exec_secs': used_secs, 'stage_uncached_tokens': used_tokens,
+                        'stage_budget_bypassed': bypass, 'budget_hops': cfg['max_hops'] if bypass else 0,
+                    },
+                )
+                self.assertEqual(outcome, 'paused_checkpoint' if pause_kind else 'completed')
+                self.assertEqual(calls, ['lead'] if pause_kind else ['lead', 'coder', 'lead'])
+                if pause_kind:
+                    checkpoint = teams.public_session_info(sid)['checkpoint']
+                    self.assertEqual(checkpoint['hop_limit_kind'], pause_kind)
+                    self.assertIs(checkpoint.get('stage_budget_bypassed', False), bypass)
+
+    def test_stage_budget_window_resets_on_acceptance_progress(self):
+        for index, pass_on in enumerate(('coordinator', 'wave', 'mid_turn')):
+            with self.subTest(pass_on=pass_on):
+                sid = f'89d58c1d-0000-4000-8000-{index + 430:012d}'
+                cfg = dict(teams.daily_dev_preset(), stage_budget_minutes=1, stage_budget_uncached_tokens=100,
+                           final_gate={'enabled': False})
+                self._init_session(sid, cfg)
+                turn_seq = teams.append_ledger_entry(sid, 'user', '实现并通过功能验收')
+                teams.upsert_acceptance_items(sid, ['功能必须通过验收'])
+                key = teams.list_acceptance_items(sid)[0]['item_key']
+                calls = []
+                clock = [1000.0]
+                inflight_at_second_wave = []
+
+                def pass_criterion():
+                    clock[0] += 61.0
+                    teams.apply_gate_acceptance_updates(sid, [
+                        {'item_key': key, 'status': 'passed', 'evidence': '定向回归通过'},
+                    ])
+
+                def worker(role, full_prompt, instruction):
+                    calls.append(role['id'])
+                    if instruction == '启动功能验收':
+                        if pass_on == 'coordinator':
+                            pass_criterion()
+                        return '<tower-delegate to="coder">实现第一阶段</tower-delegate>', 'initial-lead'
+                    if '用户最新中途追问' in instruction:
+                        pass_criterion()
+                        return '已完成当前验收。', 'mid-lead'
+                    if role['id'] == 'coder':
+                        if pass_on == 'wave':
+                            pass_criterion()
+                        return '第一阶段已完成。', 'first-worker'
+                    if role['id'] == 'ops':
+                        inflight_at_second_wave.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+                        return '验证已完成。', None
+                    if '第一阶段已完成。' in instruction:
+                        return '<tower-delegate to="ops">执行下一阶段检查</tower-delegate>', None
+                    return '本轮已完成。', None
+
+                def metrics(board, worker_sid, **kwargs):
+                    heavy_worker = {'coordinator': 'initial-lead', 'wave': 'first-worker', 'mid_turn': 'mid-lead'}[pass_on]
+                    return {'input_tokens': 100 if worker_sid == heavy_worker else 0}
+
+                original_run = team_orchestrator._run_team_subtasks
+
+                def run_subtasks(ctx, handles, run_worker, respond):
+                    if pass_on == 'mid_turn' and handles[0].role['id'] == 'coder':
+                        ctx.mid_turn_inbox.append({'prompt': '验收进展如何？'})
+                    return original_run(ctx, handles, run_worker, respond)
+
+                with patch.object(team_orchestrator.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=metrics), \
+                        patch.object(team_orchestrator, '_run_team_subtasks', side_effect=run_subtasks):
+                    outcome = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, teams.active_roles(cfg)[0], '启动功能验收',
+                        user_goal='实现并通过功能验收', turn_start_seq=turn_seq, worker_executor=worker,
+                    )
+                self.assertEqual(outcome, 'completed')
+                self.assertEqual(calls.count('lead'), 4 if pass_on == 'mid_turn' else 3)
+                frame, = inflight_at_second_wave
+                self.assertEqual((frame['stage_exec_secs'], frame['stage_uncached_tokens']), (0.0, 0))
+                self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'passed')
 
 
 if __name__ == '__main__':

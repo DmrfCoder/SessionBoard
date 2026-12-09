@@ -187,8 +187,8 @@ COORDINATOR_HARD_ROTATE_TOKENS = 300_000
 COORDINATOR_MAX_COMPACTIONS = 2
 PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
-STAGE_SOFT_GATE_DURATION_SECS = 90 * 60
-STAGE_SOFT_GATE_UNCACHED_TOKENS = 3_500_000
+STAGE_SOFT_GATE_DURATION_SECS = teams.DEFAULT_STAGE_BUDGET_MINUTES * 60
+STAGE_SOFT_GATE_UNCACHED_TOKENS = teams.DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS
 OPS_QA_ROTATE_CONTEXT_TOKENS = 90_000
 OPS_QA_ROTATE_TOTAL_TOKENS = 3_000_000
 DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
@@ -6556,6 +6556,7 @@ def _record_harness_pause_checkpoint(
     revisions_used=0,
     stage_exec_secs=None,
     stage_uncached_tokens=None,
+    stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
 ):
@@ -6607,6 +6608,7 @@ def _record_harness_pause_checkpoint(
         'revisions_used': revisions_used,
         **({'stage_exec_secs': round(float(stage_exec_secs), 1)} if stage_exec_secs is not None else {}),
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
+        **({'stage_budget_bypassed': True} if stage_budget_bypassed else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
         **({'turn_start_head': turn_start_head} if turn_start_head else {}),
@@ -6697,6 +6699,7 @@ def _build_dynamic_guard_checkpoint(
     extra_routing=None,
     stage_exec_secs=None,
     stage_uncached_tokens=None,
+    stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
     extra_fields=None,
@@ -6737,6 +6740,7 @@ def _build_dynamic_guard_checkpoint(
         **(extra_routing or {}),
         **({'stage_exec_secs': round(float(stage_exec_secs), 1)} if stage_exec_secs is not None else {}),
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
+        **({'stage_budget_bypassed': True} if stage_budget_bypassed else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
         **({'turn_start_head': turn_start_head} if turn_start_head else {}),
@@ -8986,6 +8990,13 @@ def _run_dynamic_flow(
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
+    stage_budget_bypassed = (frame or {}).get('stage_budget_bypassed') is True
+    stage_duration_minutes = team_cfg.get('stage_budget_minutes')
+    stage_duration_limit = (
+        STAGE_SOFT_GATE_DURATION_SECS if stage_duration_minutes is None else stage_duration_minutes * 60
+    )
+    stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
+    stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
     review_history = {
         str(k): dict(v)
@@ -9010,8 +9021,10 @@ def _run_dynamic_flow(
     archive_preflight_retried = False
     role_total_calls = {}
 
-    def _accumulate_stage_usage(res_list, wall_delta_secs):
+    def _accumulate_stage_usage(res_list, started_at=None, *, ended_at=None):
         nonlocal stage_exec_secs, stage_uncached_tokens
+        if started_at is not None and ended_at is None:
+            ended_at = time.monotonic()
         max_human_wait_ms = 0
         for item_res in res_list or ():
             if not isinstance(item_res, dict):
@@ -9023,12 +9036,15 @@ def _run_dynamic_flow(
             stage_uncached_tokens += _safe_nonneg_int(tm.get('input_tokens')) + _safe_nonneg_int(
                 tm.get('cache_write_tokens')
             )
-        stage_exec_secs += max(0.0, float(wall_delta_secs) - (max_human_wait_ms / 1000.0))
+        if started_at is not None:
+            wall_secs = ended_at - max(started_at, stage_window_started_at)
+            stage_exec_secs += max(0.0, wall_secs - max_human_wait_ms / 1000.0)
 
     def _stage_budget_reached():
-        return (
-            stage_exec_secs >= STAGE_SOFT_GATE_DURATION_SECS
-            or stage_uncached_tokens >= STAGE_SOFT_GATE_UNCACHED_TOKENS
+        sync_stage_acceptance()
+        return not stage_budget_bypassed and (
+            0 < stage_duration_limit <= stage_exec_secs
+            or 0 < stage_token_limit <= stage_uncached_tokens
         )
 
     def _stage_budget_reason(target_mention):
@@ -9041,11 +9057,23 @@ def _run_dynamic_flow(
     def passed_acceptance_count():
         return sum(item['status'] == 'passed' for item in teams.list_acceptance_items(root_sid))
 
-    acceptance_baseline = passed_acceptance_count()
+    stage_acceptance_baseline = passed_acceptance_count()
+
+    def sync_stage_acceptance():
+        nonlocal stage_acceptance_baseline, stage_exec_secs, stage_uncached_tokens, stage_window_started_at
+        accepted = passed_acceptance_count()
+        if accepted > stage_acceptance_baseline:
+            stage_acceptance_baseline = accepted
+            stage_exec_secs = 0.0
+            stage_uncached_tokens = 0
+            # An in-flight worker batch may have started before the budget reset.
+            stage_window_started_at = time.monotonic()
+        return accepted
+
     tracker = _ConvergenceTracker(
-        role_cycle_limit, acceptance_baseline, resume_state=(frame or {}).get('convergence_state'),
+        role_cycle_limit, stage_acceptance_baseline, resume_state=(frame or {}).get('convergence_state'),
     )
-    tracker.observe_wave([], acceptance_baseline)
+    tracker.observe_wave([], stage_acceptance_baseline)
     pre_gate_budget_baseline = None
 
     def observe_completed_wave(steps):
@@ -9058,7 +9086,7 @@ def _run_dynamic_flow(
             ), result)
             for role, brief, dispatch, result, review_context in steps
         ]
-        accepted = passed_acceptance_count()
+        accepted = sync_stage_acceptance()
         wave_productive = tracker.observe_wave(numbered_steps, accepted)
         if steps and pre_gate_budget_baseline is not None:
             # Compare automatic rework with the previous receipts for budget purposes.
@@ -9083,6 +9111,7 @@ def _run_dynamic_flow(
             'dynamic_wave_budget_charged': wave_budget_charged,
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
+            'stage_budget_bypassed': stage_budget_bypassed,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
             'turn_start_head': turn_start_head,
         }
@@ -9307,7 +9336,8 @@ def _run_dynamic_flow(
             )
             board.bump_event_seq()
             return
-        _accumulate_stage_usage([result], 0.0)  # The worker batch already measures the overlapping wall time.
+        _accumulate_stage_usage([result])  # The worker batch already measures the overlapping wall time.
+        sync_stage_acceptance()
         track_step_writer(coordinator, result)
         _cancel_running_subtasks(board, root_sid, ctx, coordinator, result.get('cancel_tasks') or ())
         new_delegations = [
@@ -9472,11 +9502,11 @@ def _run_dynamic_flow(
                     user_goal=user_goal,
                     role_mandates=role_mandates,
                 )
-            _accumulate_stage_usage([res], time.monotonic() - coord_t0)
+            _accumulate_stage_usage([res], coord_t0)
             pending_escalation_takeover = False
             first_step = False
             track_step_writer(current_role, res)
-            tracker.observe_coordinator_progress(exec_role, res, passed_acceptance_count())
+            tracker.observe_coordinator_progress(exec_role, res, sync_stage_acceptance())
             delegations = [
                 _normalize_delegation_tuple(item, include_routing=True)
                 for item in (res['delegations'] or [])
@@ -9553,6 +9583,7 @@ def _run_dynamic_flow(
                                     escalated_to_coordinator=escalated_to_coordinator,
                                     user_goal=user_goal, role_mandates=role_mandates,
                                     stage_exec_secs=stage_exec_secs, stage_uncached_tokens=stage_uncached_tokens,
+                                    stage_budget_bypassed=stage_budget_bypassed,
                                     dynamic_review_history=review_history, turn_start_head=turn_start_head,
                                     extra_fields={'pending_coordinator_summary': True},
                                 )
@@ -9704,14 +9735,6 @@ def _run_dynamic_flow(
                             total_hops, budget_hops, hop_budget, 1, target['mention'],
                         )
                     )
-                    guard_extra = (
-                        {
-                            'hop_limit_kind': 'stage_budget',
-                            'stage_exec_secs': round(stage_exec_secs, 1),
-                            'stage_uncached_tokens': stage_uncached_tokens,
-                        }
-                        if stage_budget_reached else None
-                    )
                     checkpoint = _build_dynamic_guard_checkpoint(
                         kind='hop_limit_guard',
                         target_role=target,
@@ -9730,11 +9753,12 @@ def _run_dynamic_flow(
                         extra_routing=_role_routing_metadata(
                             dict(target, action_mode='escalate', phase_label='升级总控')
                         ),
-                        stage_exec_secs=round(stage_exec_secs, 1),
+                        stage_exec_secs=stage_exec_secs,
                         stage_uncached_tokens=stage_uncached_tokens,
+                        stage_budget_bypassed=stage_budget_bypassed,
                         dynamic_review_history=review_history,
                         turn_start_head=turn_start_head,
-                        extra_fields=guard_extra,
+                        extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
                     )
                     return _record_dynamic_pause_checkpoint(
                         board,
@@ -9908,8 +9932,9 @@ def _run_dynamic_flow(
                     routing_meta=routing_meta,
                     user_goal=user_goal,
                     role_mandates=role_mandates,
-                    stage_exec_secs=round(stage_exec_secs, 1),
+                    stage_exec_secs=stage_exec_secs,
                     stage_uncached_tokens=stage_uncached_tokens,
+                    stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
                 )
@@ -9935,14 +9960,6 @@ def _run_dynamic_flow(
                         total_hops, budget_hops, hop_budget, pending_count, routed_role['mention'],
                     )
                 )
-                guard_extra = (
-                    {
-                        'hop_limit_kind': 'stage_budget',
-                        'stage_exec_secs': round(stage_exec_secs, 1),
-                        'stage_uncached_tokens': stage_uncached_tokens,
-                    }
-                    if stage_budget_reached else None
-                )
                 checkpoint = _build_dynamic_guard_checkpoint(
                     kind='hop_limit_guard',
                     target_role=routed_role,
@@ -9965,11 +9982,12 @@ def _run_dynamic_flow(
                     routing_meta=routing_meta,
                     user_goal=user_goal,
                     role_mandates=role_mandates,
-                    stage_exec_secs=round(stage_exec_secs, 1),
+                    stage_exec_secs=stage_exec_secs,
                     stage_uncached_tokens=stage_uncached_tokens,
+                    stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
-                    extra_fields=guard_extra,
+                    extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -10200,7 +10218,8 @@ def _run_dynamic_flow(
                         raise _SubtaskCanceledByCoordinator(sub_res['reply_meta'])
                 except _SubtaskCanceledByCoordinator as canceled:
                     record_canceled(subtask, canceled.step_changes)
-                    _accumulate_stage_usage([], time.monotonic() - sub_t0)
+                    _accumulate_stage_usage([], sub_t0)
+                    sync_stage_acceptance()
                     pos = batch_end
                     continue
                 except _HarnessUnavailablePause as pause:
@@ -10230,7 +10249,7 @@ def _run_dynamic_flow(
                         role_mandates=role_mandates,
                     )
                 _commit_role_reply(board, root_sid, step_role, sub_res, clear_active_worker=True)
-                _accumulate_stage_usage([sub_res], time.monotonic() - sub_t0)
+                _accumulate_stage_usage([sub_res], sub_t0)
                 _record_review_history_entry(
                     review_history, rev_ctx['rkey'], sub_res, step_role,
                     warm_reuse=rev_ctx['warm_reuse'],
@@ -10483,7 +10502,7 @@ def _run_dynamic_flow(
             ]
             _run_team_subtasks(ctx, handles, _run_parallel_item, respond)
             _check_step_cancellation(stop_event)
-            batch_wall_secs = time.monotonic() - batch_t0
+            batch_ended_at = time.monotonic()
 
             paused_items = []
             fatal_errors = []
@@ -10609,7 +10628,7 @@ def _run_dynamic_flow(
 
             for rid in {role['id'] for role, *_ in wave_steps}:
                 role_total_calls[rid] = role_total_calls.get(rid, 0) + 1
-            _accumulate_stage_usage([res for _, _, _, res, _ in wave_steps], batch_wall_secs)
+            _accumulate_stage_usage([res for _, _, _, res, _ in wave_steps], batch_t0, ended_at=batch_ended_at)
             observe_completed_wave(wave_steps)
 
             if paused_items:
@@ -10735,6 +10754,7 @@ def start_team_turn(
     resume_checkpoint=False,
     expected_checkpoint_id=None,
     auto_resume_until=None,
+    bypass_stage_budget=False,
     harness_override=None,
     record_user_entry=True,
     worker_executor=None,
@@ -10789,6 +10809,15 @@ def start_team_turn(
     clean_text = (prompt or '').strip()
 
     try:
+        enable_stage_bypass = False
+        if resume_checkpoint and auto_resume_until is None:
+            enable_stage_bypass = bypass_stage_budget is True and checkpoint.get('stage_budget_bypassed') is not True
+            checkpoint = dict(
+                checkpoint,
+                stage_exec_secs=0.0,
+                stage_uncached_tokens=0,
+                stage_budget_bypassed=enable_stage_bypass or checkpoint.get('stage_budget_bypassed') is True,
+            )
         user_text = (clean_text if display_text is None else display_text).strip()
         user_entry_seq = None
         if record_user_entry and (user_text or image_ids):
@@ -10871,6 +10900,11 @@ def start_team_turn(
             if checkpoint.get('kind') == 'service_restart':
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
+            if enable_stage_bypass:
+                teams.append_ledger_entry(
+                    root_session_id, 'system', '已放行继续执行，本轮不再由阶段预算拦截。',
+                    meta={'kind': 'stage_budget_bypassed'},
+                )
             antigravity_stops(board).pop(root_session_id, None)
             claude_stops(board).pop(root_session_id, None)
             task = board.sessions.get(root_session_id)
@@ -11034,9 +11068,6 @@ def start_team_turn(
                     handoff_logged = bool(cp.get('dynamic_handoff_logged', True))
                     # A prelogged legacy wave already used one budget unit at dispatch.
                     legacy_wave_charged = 'dynamic_budget_hops' not in cp and saved_hops > 0 and handoff_logged
-                    reset_stage_budget = (
-                        resume_guard_kind == 'hop_limit_guard' and hop_limit_kind == 'stage_budget'
-                    )
                     resume_frame = {
                         'hops': saved_hops,
                         'budget_hops': saved_budget_hops,
@@ -11046,8 +11077,9 @@ def start_team_turn(
                         'dispatch_escalation': resume_guard_kind == 'hop_limit_guard' and pending_takeover is True,
                         'pending_coordinator_summary': cp.get('pending_coordinator_summary') is True,
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
-                        'stage_exec_secs': 0.0 if reset_stage_budget else float(cp.get('stage_exec_secs') or 0.0),
-                        'stage_uncached_tokens': 0 if reset_stage_budget else int(cp.get('stage_uncached_tokens') or 0),
+                        'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
+                        'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
+                        'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
                     }

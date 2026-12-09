@@ -417,11 +417,14 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_v2_only_migrates_the_unchanged_v1_factory_preset(self):
         teams.load_catalog()
-        for customization in ('none', 'entry', 'prompt', 'coordinator', 'other-role', 'research-route', 'deleted'):
+        for customization in ('none', 'entry', 'prompt', 'coordinator', 'other-role', 'research-route',
+                              'stage-budget', 'deleted'):
             with self.subTest(customization=customization):
                 legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
                 legacy.pop('entry_role')
                 legacy.pop('research_route')
+                legacy.pop('stage_budget_minutes')
+                legacy.pop('stage_budget_uncached_tokens')
                 if customization == 'entry':
                     legacy['entry_role'] = '3-1'
                 elif customization == 'prompt':
@@ -432,6 +435,8 @@ class TeamLevelTests(unittest.TestCase):
                     legacy['roles'][2]['effort'] = 'medium'
                 elif customization == 'research-route':
                     legacy['research_route'] = dict(teams.DEFAULT_RESEARCH_ROUTE)
+                elif customization == 'stage-budget':
+                    legacy.update(stage_budget_minutes=0, stage_budget_uncached_tokens=5_500_000)
                 conn = teams._open_db(write=True)
                 try:
                     with conn:
@@ -445,13 +450,20 @@ class TeamLevelTests(unittest.TestCase):
                 preset = next((p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev'), None)
                 if customization == 'none':
                     self.assertEqual(preset, self.cfg)
+                    self.assertEqual((preset['stage_budget_minutes'], preset['stage_budget_uncached_tokens']),
+                                     (90, 3_500_000))
                 elif customization == 'research-route':
                     self.assertEqual(preset, dict(self.cfg, research_route=legacy['research_route']))
+                elif customization == 'stage-budget':
+                    self.assertEqual(preset, dict(self.cfg, stage_budget_minutes=0,
+                                                  stage_budget_uncached_tokens=5_500_000))
                 elif customization == 'deleted':
                     self.assertIsNone(preset)
                 else:
                     legacy.setdefault('entry_role', legacy['coordinator_role'])
                     legacy.setdefault('research_route', teams.DEFAULT_RESEARCH_ROUTE)
+                    legacy.setdefault('stage_budget_minutes', 90)
+                    legacy.setdefault('stage_budget_uncached_tokens', 3_500_000)
                     self.assertEqual(preset, legacy)
 
     def test_tiered_v1_factory_limit_and_entry_migrate_together(self):
@@ -891,12 +903,16 @@ class TeamLevelTests(unittest.TestCase):
         self.cfg['final_gate']['enabled'] = False
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
         board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}},
-                     followups={}, _feishu_service=None)
+                     followups={}, _feishu_service=None, worktree_dispatch_lock=None)
         return board, repo
 
     def _start_turn(self, board, worker, *, expected_error=None, **options):
-        with patch.object(orchestrator.threading, 'Thread', side_effect=lambda *, target, **_: Mock(start=target)), \
+        # Run the orchestration inline while its worker pool still uses real threads.
+        thread_api = Mock(wraps=threading)
+        thread_api.Thread.side_effect = lambda *, target, **_: Mock(start=target)
+        with patch.object(orchestrator, 'threading', thread_api), \
              patch.object(orchestrator, '_ensure_native_resume_watcher'), \
+             patch.object(orchestrator, '_dispatch_next_team_followup'), \
              patch.object(orchestrator, 'persist_observed'):
             orchestrator.start_team_turn(board, self.sid, worker_executor=worker, **options)
         self.assertEqual(board.followups[self.sid]['error'], expected_error)

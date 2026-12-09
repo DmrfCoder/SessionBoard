@@ -361,6 +361,10 @@ class TeamHandlers:
                 return
 
             if action == 'continue_checkpoint':
+                bypass_stage_budget = payload.get('bypass_stage_budget', False)
+                if not isinstance(bypass_stage_budget, bool):
+                    self.send_json(400, {'error': 'bypass_stage_budget 必须为布尔值'})
+                    return
                 if not teams.is_team_session(session_id):
                     self.send_json(400, {'error': '当前会话未处于阶段确认状态'})
                     return
@@ -407,6 +411,7 @@ class TeamHandlers:
                     resume_checkpoint=True,
                     expected_checkpoint_id=cp.get('checkpoint_id'),
                     harness_override=harness_override or None,
+                    bypass_stage_budget=bypass_stage_budget,
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return
