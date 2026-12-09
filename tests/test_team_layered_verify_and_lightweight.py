@@ -1854,11 +1854,13 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertTrue(items)
         self.assertEqual(items[0]['status'], 'passed')
 
-    def test_e2e_non_blocking_report_fix_and_user_waiver_pass_without_rework(self):
+    def test_e2e_report_fix_and_cli_waiver_pass_without_rework(self):
         for idx, action in enumerate(('needs_report_fix', 'needs_user_waiver')):
             with self.subTest(action=action):
                 sid = f'89d58c1d-0000-4000-8000-00000000010{idx}'
-                self._init_session(sid)
+                cfg = teams.daily_dev_preset()
+                cfg['roles'][0]['harness'] = 'cli' if action == 'needs_user_waiver' else 'app'
+                self._init_session(sid, cfg)
                 teams.upsert_acceptance_items(sid, ['核心单测必须通过', '如实披露验证范围'])
                 lead_calls = {'n': 0}
 
@@ -1869,7 +1871,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     lead_calls['n'] += 1
                     if lead_calls['n'] == 1:
                         return ('<tower-delegate to="coder" verify="targeted">实现并自测</tower-delegate>', sid)
-                    return ('已完成实现与验证，交付完成。', sid)
+                    return closing, sid
 
                 def fake_eval(target, cwd, **kwargs):
                     by_text = {it['text']: it['item_key'] for it in kwargs['items']}
@@ -1890,6 +1892,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         ],
                     }
 
+                closing = (
+                    '已完成实现与验证，交付完成。' if action == 'needs_report_fix'
+                    else '已完成实现和单测，真机实测仍需用户确认。'
+                )
                 with patch.object(final_gate, 'evaluate', side_effect=fake_eval) as gate_eval:
                     team_orchestrator.start_team_turn(
                         self.board, sid, prompt='完成功能并跑全量回归', worker_executor=worker,
@@ -1902,6 +1908,8 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 self.assertEqual(pub['status'], 'idle')
                 gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
                 self.assertEqual(len(gate_entries), 1)
+                self.assertFalse(any(e['meta'].get('kind') == 'waiver_question_guidance'
+                                     for e in teams.list_ledger_entries(sid)))
                 self.assertEqual(gate_entries[0]['text'], '终验通过 · 附透明提醒')
                 meta = gate_entries[0]['meta']
                 self.assertEqual(meta['gate_verdict'], 'PASS')
@@ -1915,9 +1923,136 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 self.assertEqual(items_by_text['如实披露验证范围'], 'pending')
                 self.assertNotIn('failed', items_by_text.values())
                 replies = [e['text'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead']
-                self.assertEqual(replies[-1], '已完成实现与验证，交付完成。')
+                self.assertEqual(replies[-1], closing)
                 transcript_texts = [m['text'] for m in team_orchestrator.read_team_transcript(self.board, sid)['messages']]
-                self.assertIn('已完成实现与验证，交付完成。', transcript_texts)
+                self.assertIn(closing, transcript_texts)
+
+    def _run_waiver_question_turn(self, index, *, host='antigravity', answer='', confirmed_when='',
+                                  deferred=False, queued=False, workflow='', opts_for_wording=False):
+        from tatai.web.handlers import worktree
+
+        sid = f'89d58c1d-0000-4000-8000-0000000002{index:02d}'
+        cfg = teams.daily_dev_preset()
+        cfg['roles'][0].update(host='codex' if host == 'trae' else host, harness='app')
+        cfg['final_gate']['max_rejections'] = 0
+        self._init_session(sid, cfg)
+        self.board.sessions[sid]['provider'] = host
+        purpose = '请完成真机端到端验证'
+        event_id = 'a' * 24
+        prompt = f'<larkai-workflow-request>{event_id}_resume_2</larkai-workflow-request>\n{purpose}' if workflow else purpose
+        reason = '签名指纹不匹配，需用户提供正式签名包'
+        if queued:
+            reason = '本机客户端已排队等待活跃会话收尾，安装尚未完成'
+        if opts_for_wording:
+            reason = '报告措辞是否回改需人工确认'
+        original_draft = f'自动化验证已通过，剩余边界是{reason}。'
+        prior_receipt = '准备开始验证'
+        workflow_receipt = '材料已提交。本轮结束后系统将更新需求推进文档并处理评论。'
+        if workflow == 'submitted_draft':
+            original_draft = f'`workflow_result.py {event_id}` 退出码 0，材料已提交。\n{original_draft}'
+        if workflow == 'submitted_receipt':
+            prior_receipt = workflow_receipt
+        elif workflow == 'stale_receipt':
+            prior_receipt = f'`workflow_result.py {"b" * 24}` 提交成功。'
+        final_draft = '定向单测通过，剩余卡点已记录。'
+        lead_instructions = []
+        checkpoint = {
+            'session_id': sid, 'managed_by_tower': True, 'status': 'active', 'worktree_path': str(self.repo),
+            'repo_root': str(self.root / 'other-repo'), 'branch_name': 'tower/test',
+            'meta': {'default_target_branch': 'main'},
+        } if deferred else None
+
+        def confirm(value):
+            self.assertIsNotNone(teams.record_user_question_confirmation(sid, {'卡点处理': value}, provider=host))
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'ops':
+                return f'构建退出码 0，Ran 5 tests OK。原始真机核查结果：{reason}。', None
+            self.assertEqual(role['id'], 'lead')
+            lead_instructions.append(instruction)
+            if len(lead_instructions) == 1:
+                if confirmed_when == 'before_receipt':
+                    confirm('已确认第一阶段检查范围')
+                return f'{prior_receipt}\n<tower-delegate to="ops" mode="ops">验证并回传证据</tower-delegate>', sid
+            if len(lead_instructions) == 2:
+                if confirmed_when == 'after_receipt':
+                    confirm('暂先记录卡点，稍后处理')
+                return original_draft, sid
+            if answer:
+                confirm(answer)
+            return final_draft, sid
+
+        def evaluate(target, cwd, **kwargs):
+            return {
+                'verdict': 'REJECT', 'summary': reason,
+                'hard_issues': [{
+                    'category': 'unmet_criterion', 'item_key': '', 'reason': reason,
+                    'action_required': 'needs_user_waiver',
+                }],
+                'item_updates': [],
+            }
+
+        options = {'request_id': 'workflow_' + event_id, 'display_text': purpose} if workflow else {}
+        with patch.object(final_gate, 'evaluate', side_effect=evaluate) as gate_eval, \
+                patch.object(worktree, 'bound_worktree', return_value=checkpoint):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt=prompt, worker_executor=worker, harness_override='app', **options,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['status'], 'idle')
+        self.assertEqual(state['last_turn_outcome'], 'completed')
+        entries = teams.list_ledger_entries(sid)
+        gates = [entry['meta'] for entry in entries if entry['entry_kind'] == 'gate']
+        self.assertEqual(len(gates), gate_eval.call_count)
+        self.assertTrue(gates)
+        self.assertEqual({(gate['gate_verdict'], gate['round'], gate['advisory_only']) for gate in gates},
+                         {('PASS', 1, True)})
+        guidance = [e for e in entries if e['meta'].get('kind') == 'waiver_question_guidance']
+        closed = [e['text'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead'
+                  and not e['meta'].get('delegated_to')]
+        self.assertEqual(closed, [final_draft if guidance else original_draft])
+        return guidance, gates, lead_instructions, entries
+
+    def test_e2e_interactive_waiver_guides_once_in_each_host_with_no_gate_reject(self):
+        cases = (
+            ('antigravity', 'ask_question', {}),
+            ('claude', 'AskUserQuestion', {'answer': '暂先记录卡点，稍后处理'}),
+            ('codex', 'request_user_input', {'confirmed_when': 'before_receipt'}),
+            ('trae', 'request_user_input', {'workflow': 'before_submission', 'answer': '已处理或授权，继续执行'}),
+            ('antigravity', 'ask_question', {'workflow': 'stale_receipt'}),
+        )
+        for index, (host, tool, options) in enumerate(cases):
+            with self.subTest(host=host, options=options):
+                guidance, gates, instructions, entries = self._run_waiver_question_turn(index, host=host, **options)
+                self.assertEqual(len(gates), 2)
+                self.assertEqual(len(instructions), 3)
+                step, = guidance
+                self.assertEqual(step['entry_kind'], 'system')
+                self.assertEqual(step['meta']['question_tool'], tool)
+                self.assertIn(f'`{tool}`', instructions[-1])
+                self.assertIn('已处理或授权，继续执行', instructions[-1])
+                self.assertIn('暂先记录卡点，稍后处理', instructions[-1])
+                self.assertIn('签名指纹不匹配', instructions[-1])
+                confirmations = [e for e in entries if e['entry_kind'] == 'user_confirmation' and e['seq'] > step['seq']]
+                self.assertEqual(len(confirmations), bool(options.get('answer')))
+
+    def test_e2e_interactive_waiver_skips_guidance_when_not_actionable(self):
+        cases = (
+            {'confirmed_when': 'after_receipt'},
+            {'queued': True},
+            {'deferred': True},
+            {'opts_for_wording': True},
+            {'workflow': 'submitted_draft'},
+            {'workflow': 'submitted_receipt'},
+        )
+        for index, options in enumerate(cases, 10):
+            with self.subTest(options=options):
+                guidance, gates, instructions, _ = self._run_waiver_question_turn(index, **options)
+                self.assertEqual(guidance, [])
+                self.assertEqual(len(gates), 1)
+                self.assertEqual(len(instructions), 2)
+                self.assertEqual(gates[0]['eval_snapshot']['worktree_deploy_deferred'], options.get('deferred', False))
 
     def test_e2e_install_claim_with_only_health_check_requires_execution_receipt(self):
         sid = '89d58c1d-0000-4000-8000-000000000108'

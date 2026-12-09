@@ -7678,6 +7678,7 @@ def _audit_closing_reply(
         and max(last_executed_seq, last_receipt_seq, last_user_confirmation_seq) < last_rejection['seq']
         and not closing_files
     )
+    audit = final_gate.apply_non_blocking_separation(audit)
     if audit['verdict'] == 'PASS':
         reviewed = {item['item_key']: (item['id'], item['updated_at']) for item in active_items}
         current_active = teams.filter_active_turn_acceptance_items(
@@ -7714,7 +7715,6 @@ def _audit_closing_reply(
                     'action_required': 'needs_execution',
                 } for item in changed_items],
             }
-    audit = final_gate.apply_non_blocking_separation(audit)
     verdict = audit['verdict']
     if verdict in {'PASS', 'REJECT'}:
         if verdict == 'PASS' and audit.get('advisory_only'):
@@ -8129,11 +8129,95 @@ def _coordinator_missing_verification_bounce(
     }
 
 
-def _gate_rework_instruction(audit):
+def _coordinator_question_tool_name(role):
+    return {'antigravity': 'ask_question', 'claude': 'AskUserQuestion'}.get(role.get('host'), 'request_user_input')
+
+
+_WORKFLOW_REQUEST_EVENT = re.compile(
+    r'^<larkai-workflow-request>([A-Za-z0-9_-]{24})(?:_resume_\d+)?</larkai-workflow-request>(?:\s|$)'
+)
+_WORKFLOW_RESULT_EVENT = re.compile(r"""\bworkflow_result\.py['"`]?\s+['"`]?([A-Za-z0-9_-]{24})(?![\w-])""")
+_WORKFLOW_SUBMISSION_RECEIPT = re.compile(
+    r'(?m)^[ \t]*(?:[-*] +)?(?:'
+    r'(?:正式|本轮)?(?:材料|产物)已(?:正式|成功)?提交'
+    r'|已(?:按流程|正式|成功)?提交(?:(?:本轮|正式)[^。\n]{0,28}?)?(?:材料|产物))'
+    r'[。.!！,，、(（]?\s*(?:本轮结束后系统将更新|(?:需求推进)?文档(?:正在|仍在)?更新)'
+)
+_WORKFLOW_SUBMISSION_SUCCESS = re.compile(r'提交成功|已(?:成功|正式)?提交|已接收|材料已提交|退出码\s*[:：=]?\s*0\b')
+
+
+def _workflow_result_already_submitted(turn_prompt, draft, entries):
+    """Use this dispatch's coordinator receipts or closing draft without querying the workflow service."""
+    match = _WORKFLOW_REQUEST_EVENT.match(turn_prompt)
+    if not match:
+        return False
+    event_id = match[1]
+    replies = [
+        entry['text'] for entry in entries
+        if entry['entry_kind'] == 'role_reply' and entry['meta'].get('is_coordinator') is True
+    ]
+    for reply in (draft, *replies):
+        mentioned_events = set(_WORKFLOW_RESULT_EVENT.findall(reply))
+        if (not mentioned_events or mentioned_events == {event_id}) and _WORKFLOW_SUBMISSION_RECEIPT.search(reply):
+            return True
+        for line in reply.splitlines():
+            if event_id in _WORKFLOW_RESULT_EVENT.findall(line) and _WORKFLOW_SUBMISSION_SUCCESS.search(line):
+                return True
+    return False
+
+
+def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt):
+    if (
+        not has_budget or not audit or audit['gate_verdict'] != 'PASS' or not audit.get('advisory_only')
+        or (audit.get('eval_snapshot') or {}).get('worktree_deploy_deferred')
+        or 'queued_local_install' in (audit.get('active_rule_packs') or ())
+        or result.get('actual_harness') in (None, '', 'cli') or not result['reply_meta'].get('is_coordinator')
+    ):
+        return False
+    if not final_gate.actionable_user_waiver_issues(audit.get('advisory_notes')):
+        return False
+    latest_execution_seq = last_confirmation_seq = waiver_question_bounces = 0
+    for entry in entries:
+        meta = entry['meta']
+        if entry['entry_kind'] == 'user_confirmation':
+            last_confirmation_seq = entry['seq']
+        elif entry['entry_kind'] == 'role_reply' and (
+            not (meta.get('is_coordinator') or meta.get('delegated_to')) or _step_changed_files(meta)
+        ):
+            latest_execution_seq = entry['seq']
+        elif entry['entry_kind'] == 'system':
+            if meta.get('kind') == 'waiver_question_guidance':
+                waiver_question_bounces += 1
+            elif meta.get('kind') == 'probe_wait_done' and meta.get('ticks'):
+                latest_execution_seq = entry['seq']
+    return (
+        waiver_question_bounces < 1 and last_confirmation_seq <= latest_execution_seq
+        and not _workflow_result_already_submitted(workflow_prompt, result['clean_reply'], entries)
+    )
+
+
+def _waiver_question_guidance_instruction(audit, role):
+    tool = _coordinator_question_tool_name(role)
+    lines = [
+        '终验已通过并附外部卡点提醒，刚才的结单回复已暂扣。',
+        f'请用宿主原生结构化提问工具 `{tool}` 发一次汇总卡片。列出仍待处理的前置条件、'
+        '需要用户处理或授权的具体范围，以及可直接点击的确认或申请链接（原回执提供时）。',
+        '选项为「已处理或授权，继续执行」和「暂先记录卡点，稍后处理」。'
+        '收到答复后，对已解除且获授权的卡点继续本轮执行；暂缓或仍未解除的卡点按实际状态保留。'
+        '正式工作流须继续按节点契约提交一次本轮产物。最后按实际证据结单，保留未完成边界。',
+    ]
+    lines.extend(
+        f"- {final_gate._clip_head_tail(issue['reason'], 400)}"
+        for issue in final_gate.actionable_user_waiver_issues(audit.get('advisory_notes'))[:10]
+    )
+    return '\n'.join(lines)
+
+
+def _gate_rework_instruction(audit, role):
     actions = {
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
-        'needs_user_waiver': '确需豁免时通过 ask_question 解释原因并请用户明确裁决',
+        'needs_user_waiver': f'确需豁免时通过 {_coordinator_question_tool_name(role)} 解释原因并请用户明确裁决',
     }
     lines = [
         '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。',
@@ -9857,6 +9941,23 @@ def _run_dynamic_flow(
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
                 ) if gate_enabled else None
+                if audit and audit['gate_verdict'] == 'PASS' and audit.get('advisory_only'):
+                    waiver_entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+                    if _should_bounce_for_user_waiver_question(
+                        audit, res, waiver_entries, has_budget=budget_hops < hop_budget and not _stage_budget_reached(),
+                        workflow_prompt=(initial_state.get('last_user_prompt') or '') if coordinated_workflow else '',
+                    ):
+                        host_role = dict(current_role, host=res['reply_meta'].get('host') or current_role['host'])
+                        teams.append_ledger_entry(
+                            root_sid, 'system', '结单前发现需用户处理的外部卡点，已引导主控汇总提问。',
+                            role_id=current_role['id'],
+                            meta={'kind': 'waiver_question_guidance', 'question_tool': _coordinator_question_tool_name(host_role)},
+                        )
+                        board.bump_event_seq()
+                        pending_coordinator_summary = True
+                        current_prompt = _waiver_question_guidance_instruction(audit, host_role)
+                        step_harness_override = res.get('actual_harness')
+                        continue
                 if not audit or audit['gate_verdict'] != 'REJECT':
                     _commit_role_reply(
                         board, root_sid, current_role, res, gate_meta=audit,
@@ -9872,7 +9973,9 @@ def _run_dynamic_flow(
                     budget_hops += 1
                 teams.update_team_state(root_sid, budget_hop_count=budget_hops)
                 pending_coordinator_summary = True
-                current_prompt = _gate_rework_instruction(audit)
+                current_prompt = _gate_rework_instruction(
+                    audit, dict(current_role, host=res['reply_meta'].get('host') or current_role['host']),
+                )
                 continue
             probe_rejections = 0
             delegations = _expand_oversized_review_delegations(
