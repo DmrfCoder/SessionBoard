@@ -201,14 +201,8 @@ class PureQueryGateBypassTests(unittest.TestCase):
 
     def test_production_qa_recap_inventory_status_and_conditional_user_action_prompts(self):
         qa_prompts = (
-            '我要同步周报，你给我言简意赅地介绍清楚本项目的背景、当前进展',
-            '给我用背景、现状的方式，各自一句话介绍清楚',
-            '进展这里，要讲清楚当前的效果和能力、未解决的问题',
-            '太长了，背景和进展各自只要一两句话',
-            '当前能力与线上整体表现、未解决问题再给我精简下，只要最核心的结论，冗余修饰和描述不要',
             '当前设备安装了哪些和逆向相关的skill',
             '测试阻塞点在哪',
-            '阅读理解下https://example.com/doc这篇文档',
             '我已经部署了，你看下生效没',
             '我要先上线是吧，上线之后你才能评测',
             '我已经合入了，你看下状态如何',
@@ -338,6 +332,41 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
         self.assertIsNone(audit)
         mock_eval.assert_not_called()
 
+    def test_novel_zero_obligation_conversational_turns_skip_gate_structurally(self):
+        self._init_git_repo()
+        root_sid = 'novel-zero-obligation-e2e-skip'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        draft = '41.4.0 已上线、昨晚 22:47 重启生效、已安装环境'
+        novel_prompts = (
+            '帮我压缩成 3 条要点',
+            '阅读理解下这篇文档',
+            '阅读理解下https://example.com/doc这篇文档',
+            '太长了，背景和进展各自只要一两句话',
+            '我要同步周报，你给我言简意赅地介绍清楚本项目的背景、当前进展',
+            '给我用背景、现状的方式，各自一句话介绍清楚',
+            '进展这里，要讲清楚当前的效果和能力、未解决的问题',
+            '当前能力与线上整体表现、未解决问题再给我精简下，只要最核心的结论，冗余修饰和描述不要',
+        )
+        for prompt in novel_prompts:
+            with self.subTest(prompt=prompt):
+                turn_seq = teams.append_ledger_entry(root_sid, 'user', prompt)
+                with patch.object(final_gate, 'evaluate', side_effect=AssertionError('gate must skip')) as mock_eval:
+                    audit = team_orchestrator._audit_closing_reply(
+                        self.board, root_sid, cfg, roles['3-1'],
+                        {'clean_reply': draft, 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                        teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
+                        user_goal='请修复并全链路端到端验证后部署上线',
+                        turn_user_text=prompt,
+                        turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
+                    )
+                self.assertIsNone(audit, prompt)
+                mock_eval.assert_not_called()
+
     def test_real_delivery_turn_with_unbacked_claim_still_triggers_full_gate(self):
         self._init_git_repo()
         root_sid = 'delivery-unbacked-claim-full'
@@ -350,6 +379,8 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
         for prompt, user_goal in (
             ('帮我部署上线', '请修复并部署上线'),
             ('继续推进', '请修复并部署上线'),
+            ('确认', '请修复并部署上线'),
+            ('我已经合入了', '请修复并部署上线'),
         ):
             with self.subTest(prompt=prompt):
                 turn_seq = teams.append_ledger_entry(root_sid, 'user', prompt)
