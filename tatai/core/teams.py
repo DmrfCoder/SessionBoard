@@ -2435,7 +2435,8 @@ _QUERY_START_RE = re.compile(
     r'what\b|why\b|how\b|did\b|was\b|were\b|has\b|have\b)', re.IGNORECASE
 )
 _QUERY_END_RE = re.compile(
-    r'(?:吗|么|呢|是什么|怎么样|多少|几次|几条|过没|了没|没有|对不对|好不好|'
+    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|没有|对不对|好不好|'
+    r'在哪(?:里|儿)?|是吧|(?:生效|下载|同步|完成|更新|好|完)没|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
 _CHOICE_OR_HOWTO_END_RE = re.compile(
@@ -2445,9 +2446,15 @@ _CHOICE_OR_HOWTO_END_RE = re.compile(
 )
 _RECAP_LINE_RE = re.compile(
     r'(?:给我|帮我|请)?(?:完整|简要|详细)?(?:总结|汇总|梳理|概括|复盘|回顾)(?:一下|下)'
+    r'|(?:介绍|讲|说|说明)(?:一下|下|清楚)'
+    r'|阅读理解(?:一下|下)?'
+    r'|(?:再)?(?:给我|帮我|请)?精简(?:一下|下)(?!\s*(?:代码|源码|脚本|函数|逻辑|文件|模块|配置|实现|用例|测试))'
+    r'|(?:各自)?只要(?:一两句话|一句话|最核心的结论)'
+    r'|我只想知道'
 )
 _RECAP_ACTION_EXCLUDE_RE = re.compile(
     r'(?:修改|修复|修(?:掉|好|一下|下)|改(?:代码|一下|下|掉|好|完)|把[^\n。；;]{1,20}(?:改|修|写|删|补)|'
+    r'精简(?:一下|下)?[^\n。；;]{0,12}(?:代码|源码|脚本|函数|逻辑|文件|模块|配置|实现|用例|测试)|'
     r'落地|部署|打包|安装|发布|重构|新增|新建|写入|删除|补测|补齐|回测|写(?:代码|单测|脚本|文档|文件)|执行|实施|优化|解决)'
 )
 _STATUS_QUERY_RE = re.compile(r'(?:是否|是不是|有没有)[^\n。；;]{1,32}')
@@ -2532,14 +2539,14 @@ _INVENTORY_QUERY_RE = re.compile(
     r'(?:哪些|几个|多少|啥|什么)(?:工作|问题|功能|地方|模块|文件|改动|任务|项|内容|部分)?'
     r'(?:没有|没|未)?(?:落地|完成|修复|覆盖|实现)?$'
     r'|还有(?:哪些|几个|多少|啥|什么)[^\n，,。；;]{0,16}(?:没有|没|未)(?:落地|完成|修复|覆盖|实现)'
-    r'|(?:落地|完成|实现|修复|覆盖)了(?:哪些|多少|几个|啥|什么)'
+    r'|(?:落地|完成|实现|修复|覆盖|安装|部署|配置|启用|开启|接入|发布|运行)了(?:哪些|多少|几个|啥|什么)'
 )
 _DIAGNOSTIC_ASK_RE = re.compile(
     r'(?:^|[\s，,])(?:咋|为什么|为何)(?:和|跟|与|就|会|没|不|还是|这么|那样|是)[^\n。；;]{1,24}$'
 )
 _OBSERVED_CONTEXT_CLAUSE_RE = re.compile(
     r'^(?:在|从)\s*\d{1,2}[:：]\d{2}'
-    r'|(?:刚才|刚刚|此前|之前|已经|已于|昨晚|今天|昨天)[^\n，,。；;]{0,20}(?:完成|同步|上线|下线|切换|部署|发布|通过|修复)'
+    r'|(?:刚才|刚刚|此前|之前|已经|已于|昨晚|今天|昨天)[^\n，,。；;]{0,20}(?:完成|同步|上线|下线|切换|部署|发布|通过|修复|合入)'
     r'|^(?:静态壳|云端静态壳|旧资源|新版|线上|服务|脚本|按钮|系统|环境|版本|页面|链接|整体样式|这里)'
     r'[^\n，,。；;]{0,24}(?:已|已经|完成了|现在是能|没问题了)'
     r'|(?:已下线|已完成|已同步|已切换|已生效)'
@@ -2613,7 +2620,7 @@ def _is_polite_imperative_question(clause):
     )
 
 
-def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False):
+def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, sentence=''):
     if not clause:
         return False
     if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
@@ -2622,6 +2629,12 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False):
         else:
             return False
     if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+        return False
+    if re.search(r'(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再)', clause):
+        return False
+    if re.match(r'^(?:我|我们)(?:要|得|需要)?先', clause) and (
+        _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
+    ):
         return False
     if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
         if not (
@@ -2644,7 +2657,9 @@ def _has_imperative_execution_clause(text):
             _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
         )
         for clause in _split_query_clauses(sentence):
-            if _is_imperative_execution_clause(clause, sentence_is_feasibility=sentence_is_feasibility):
+            if _is_imperative_execution_clause(
+                clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+            ):
                 return True
     return False
 
@@ -2655,7 +2670,7 @@ def _is_query_line(line):
         _FEASIBILITY_ASK_START_RE.match(line) and not re.search(r'帮我|麻烦|请', line)
     )
     has_action = any(
-        _is_imperative_execution_clause(c, sentence_is_feasibility=sentence_is_feasibility)
+        _is_imperative_execution_clause(c, sentence_is_feasibility=sentence_is_feasibility, sentence=line)
         for c in clauses
     )
     has_req = any(
@@ -2681,6 +2696,7 @@ def _is_query_line(line):
         or (not has_action and not has_req and (
             _EXPLAIN_QUERY_RE.search(line)
             or _DIAGNOSTIC_LOOK_RE.match(line)
+            or any(_DIAGNOSTIC_LOOK_RE.match(c) for c in clauses)
         ))
     )
 
@@ -2716,6 +2732,8 @@ _PLANNING_EXECUTION_BLOCK_RE = re.compile(
     r'|落地(?!了?(?:哪些|多少|什么|几个|情况)|的?(?:节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨))'
     r'|优化(?:下|一下|掉|代码))'
     r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
+    r'|精简(?:一下|下)?[^\n，,。；;]{0,8}(?:代码|源码|脚本|函数|逻辑|文件|模块|配置|实现|用例|测试)'
+    r'|(?:代码|源码|脚本|函数|逻辑|文件|模块|配置|实现|用例|测试)[^\n，,。；;]{0,8}精简'
     r'|(?:^|[，,；;。.\n]\s*)(?:必须|务必|严禁|禁止|不得|确保)\s*[^\n。；;]{1,32}'
     r'(?:完成|通过|验证|测试|实测|运行|上线|部署|安装|打包|发布|修复|落地|补齐|覆盖|以内)'
     r'|(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|就|再)\s*把[^\n。；;]{1,24}'

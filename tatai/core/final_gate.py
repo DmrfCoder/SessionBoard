@@ -109,7 +109,7 @@ _HEAVY_REQUEST_RE = re.compile(
     r'|^\s*(?:please\s+)?run\s+(?:(?:device|browser)\s+)?(?:e2e|end-to-end)\b',
     re.IGNORECASE,
 )
-_DELIVERY_RESULT = r'(?:已(?:经)?(?:完成|成功|通过)|(?:完成|完毕|成功|通过)了?|好了|完了|生效了)'
+_DELIVERY_RESULT = r'(?:已(?:经)?(?:完成(?!率|度)|成功(?!率)|通过(?!率))|(?:完成(?!率|度)|完毕|成功(?!率)|通过(?!率))了?|好了|完了|生效了)'
 _DELIVERY_CONDITION = r'(?:后|以后|之后|时|之前|前|即可|就会|才会|会|将|再|才)'
 # Keep the target short and stop at the first result so an instructional
 # “完成后” cannot be swallowed as part of a target before a later result.
@@ -129,6 +129,8 @@ _HEAVY_COMPLETION_RE = re.compile(
 )
 _DEFERRED_DELIVERY_RE = re.compile(
     r'^(?:请)?(?:不要|不用|不能|不必|无需|未|尚未|暂不|先别|先不|还没|没有|无法|待|准备|计划|预计|如何|怎么|是否|假设|例如|如果|此前|之前|上次|上轮|上一轮)'
+    r'|^(?:我要先|我得先|我需要先|是不是要先)'
+    r'|(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再|就)'
     r'|(?:未|没有|还没|没能|无法|待)(?:能|实际|成功|完成|执行)?\s*'
     rf'{_DELIVERY_OBJECT}{_DELIVERY_TARGET}{_HEAVY_OPERATION}'
     r'|\b(?:not|never|unable to|failed to|cannot|didn.t|wasn.t|weren.t|haven.t|hasn.t|don.t)\b',
@@ -393,6 +395,8 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
     if turn_ctx.get('prior_tree_verified') and not turn_ctx.get('changed_files') and not turn_ctx.get('workspace_changed'):
         if not unmet_required and not turn_ctx.get('turn_committed'):
             return 'skip', 'prior_tree_verified'
+        if not has_activity and not turn_ctx.get('claims_completion') and not turn_ctx.get('explicit_closing_request'):
+            return 'skip', 'no_delivery_activity'
         return 'light', 'prior_tree_closeout'
     if not has_activity:
         if turn_ctx.get('pure_query'):

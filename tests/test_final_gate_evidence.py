@@ -275,11 +275,19 @@ class HeavyOperationsTests(unittest.TestCase):
             'will deploy tomorrow; tests were not run; deployed script documentation',
             '部署完成后会运行测试',
             '正在执行部署，结果稍后',
+            '| Skill 名称 | 核心用途 | 已安装环境 |',
+            '上线后能直接在客户端监控里看到热启单独的请求量与成功率',
+            '发布后即可看到测试通过，完成率 100%，通过率 99%',
+            '已收到你的确认（直接发布上线并开展同题对照评测）',
+            '已经了解你要部署上线',
+            '本机 Mac 昨晚 22:47 重启生效至今已连续运行约 11 小时',
+            '刚才检查发现你部署的新服务端已经上线了',
         ):
             with self.subTest(text=text):
                 self.assertEqual(evidence.detect_heavy_ops(text), [])
         self.assertEqual(evidence.detect_heavy_ops('已覆盖安装且未完成重启，浏览器实测尚未通过。'), ['install'])
         self.assertEqual(evidence.detect_heavy_ops('部署成功，发布失败，未完成重启。'), ['deploy'])
+        self.assertEqual(evidence.detect_heavy_ops('已确认完成本机覆盖安装，服务重启成功。'), ['install', 'restart'])
 
 
 class EvidenceLedgerTests(unittest.TestCase):
