@@ -36,8 +36,14 @@ function mobileComposerAttention(){
   return mobileComposerActionIds.some(id=>!!mobileChromeVisible(id))?'待处理':''
 }
 
+function toggleMobileChromeClass(el,name,enabled){
+  if(!el||el.classList.contains(name)===enabled)return;
+  el.classList.toggle(name,enabled);
+  if(typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
+}
+
 function setMobileAuxOpen(open){
-  $('shell')?.classList.toggle('mobile-aux-open',open);
+  toggleMobileChromeClass($('shell'),'mobile-aux-open',open);
   $('mobile-aux-toggle')?.setAttribute('aria-expanded',String(open));
   if(!open&&mobileChromeVisible('chat-search-bar')&&typeof closeChatSearch==='function')closeChatSearch();
   if(!open&&mobileChromeVisible('detail-more-menu')&&typeof closeDetailMore==='function')closeDetailMore()
@@ -45,12 +51,12 @@ function setMobileAuxOpen(open){
 
 function setMobileHeaderCollapsed(collapsed){
   if(collapsed)setMobileAuxOpen(false);
-  $('shell')?.classList.toggle('mobile-header-collapsed',collapsed);
+  toggleMobileChromeClass($('shell'),'mobile-header-collapsed',collapsed);
   $('mobile-header-restore')?.setAttribute('aria-expanded',String(!collapsed))
 }
 
 function setMobileComposerToolsOpen(open){
-  $('composer-area')?.classList.toggle('mobile-composer-tools-open',open);
+  toggleMobileChromeClass($('composer-area'),'mobile-composer-tools-open',open);
   $('mobile-composer-tools-toggle')?.setAttribute('aria-expanded',String(open));
   if(!open){
     if(mobileChromeVisible('settings-panel')&&typeof closeSettings==='function')closeSettings();
@@ -66,7 +72,7 @@ function setMobileComposerCollapsed(collapsed){
     if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
     setMobileComposerToolsOpen(false)
   }
-  $('shell')?.classList.toggle('mobile-composer-collapsed',collapsed);
+  toggleMobileChromeClass($('shell'),'mobile-composer-collapsed',collapsed);
   $('mobile-compose-fab')?.setAttribute('aria-expanded',String(!collapsed));
   return true
 }

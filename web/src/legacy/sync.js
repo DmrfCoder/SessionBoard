@@ -165,9 +165,9 @@ async function loadMessages(){
     if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+      showSync();
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
       if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-      showSync();
       maybeMarkSelectedRead(true);
       return
     }
@@ -177,9 +177,9 @@ async function loadMessages(){
     if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
     if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
     pruneOptimisticForSelected(id);
+    showSync();
     renderConversation();
     if(typeof showTask==='function')showTask();
-    showSync();
     maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
@@ -215,11 +215,13 @@ function syncText(){
 function showSync(){
   const el=$('sync-state');
   if(!el)return;
-  const text=syncText();
-  el.textContent=text;
-  el.hidden=!text;
+  const text=syncText(),hidden=!text;
+  const textChanged=el.textContent!==text,visibilityChanged=el.hidden!==hidden;
+  if(textChanged)el.textContent=text;
+  if(visibilityChanged)el.hidden=hidden;
   el.classList.toggle('error',syncFailed&&!!text);
-  el.classList.toggle('loading',!syncFailed&&!!text)
+  el.classList.toggle('loading',!syncFailed&&!!text);
+  if((textChanged||visibilityChanged)&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
 }
 
 const inflightPrefetches=new Map();

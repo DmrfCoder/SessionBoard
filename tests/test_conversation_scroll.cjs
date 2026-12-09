@@ -3,20 +3,26 @@ const {legacy,page}=require('./harness/frontend.cjs');
 const html=page();
 const code=legacy('conversation-scroll.js');
 function fixture(){
-  const frames=new Map();let seq=0,resize;
+  const frames=new Map(),classes=new Set();let seq=0,resize,now=1000,buttonUpdates=0;
+  const button={hidden:true,classList:{toggle(name,on){if(on)classes.add(name);else classes.delete(name)}},
+    setAttribute(){buttonUpdates++}};
   const env={requestAnimationFrame:fn=>{frames.set(++seq,fn);return seq},cancelAnimationFrame:id=>frames.delete(id),
+    Date:{now:()=>now},document:{getElementById:id=>id==='scroll-bottom-btn'?button:null},
     ResizeObserver:class{constructor(fn){resize=fn}observe(){}}};vm.createContext(env);vm.runInContext(code,env);
   const events={},view={scrollHeight:2000,clientHeight:500,clientWidth:390,scrollTop:0,
-    getBoundingClientRect:()=>({top:0}),addEventListener:(name,fn)=>events[name]=fn};
+    getBoundingClientRect:()=>({top:0,left:10}),addEventListener:(name,fn)=>events[name]=fn};
   const a={dataset:{scrollKey:'a'},absoluteTop:0,height:1000},b={dataset:{scrollKey:'b'},absoluteTop:1000,height:1000};
   for(const n of [a,b])n.getBoundingClientRect=()=>({top:n.absoluteTop-view.scrollTop,bottom:n.absoluteTop+n.height-view.scrollTop});
   // Browsers clamp assignments at the scrollable maximum.
   let top=0,writes=0;Object.defineProperty(view,'scrollTop',{get:()=>top,set:value=>{writes++;top=Math.max(0,Math.min(value,view.scrollHeight-view.clientHeight))}});
   const content={children:[a,b],addEventListener:()=>{},getBoundingClientRect:()=>({height:view.scrollHeight})};
   const c=env.createConversationScroller(view,content),flush=()=>{for(const [id,fn] of [...frames]){frames.delete(id);fn()}};
-  return {c,view,a,b,events,flush,writes:()=>writes,resize:()=>{resize();flush()},
-    observe:()=>resize(),pendingFrames:()=>frames.size,userScrollTo:value=>{top=value;events.scroll()}};
+  return {c,view,a,b,events,flush,writes:()=>writes,resize:()=>{resize();flush()},button,
+    hasNew:()=>classes.has('has-new'),buttonUpdates:()=>buttonUpdates,advanceTime:ms=>{now+=ms},
+    observe:()=>resize(),pendingFrames:()=>frames.size,moveTopTo:value=>{top=value},
+    userScrollTo:value=>{top=value;events.scroll()}};
 }
+const touchAt=clientY=>({touches:[{clientY}]});
 {
   const {c,flush,resize,writes}=fixture();c.afterRender();flush();const count=writes();
   for(let i=0;i<50;i++)resize();
@@ -56,13 +62,14 @@ function fixture(){
   assert.equal(view.scrollTop,400,'switching conversations must not retain old scroll position');
 }
 {
-  const {c,view,a,b,resize,flush,userScrollTo}=fixture();
+  const {c,view,a,b,events,resize,flush,userScrollTo}=fixture();
   c.afterRender();flush();resize();
   view.clientHeight-=50;
   view.scrollHeight+=200;
   resize();
   assert.equal(view.scrollTop,1750,'simultaneous resize and growth must keep the latest reply visible');
 
+  events.wheel({deltaY:-200});
   userScrollTo(1100);
   const offset=b.getBoundingClientRect().top;
   view.clientHeight+=30;
@@ -87,7 +94,9 @@ for(const delta of [-1.5,3]){
 
   view.scrollHeight+=200;
   observe();
+  events.mousedown({target:view,button:0,clientX:395});
   userScrollTo(1600);
+  events.mouseup();
   flush();
   assert.equal(view.scrollTop,1600,'actual upward scrolling must cancel the scheduled bottom scroll');
   view.scrollHeight+=200;
@@ -140,7 +149,10 @@ for(const delta of [-1.5,3]){
 for(const mode of ['following','reading','preservingViewport','touching']){
   const {c,view,b,events,flush,resize,writes,pendingFrames,userScrollTo}=fixture();
   c.afterRender();flush();resize();
-  if(mode==='reading')userScrollTo(1100);
+  if(mode==='reading'){
+    events.wheel({deltaY:-200});
+    userScrollTo(1100);
+  }
   if(mode==='touching')events.touchstart();
   if(mode==='preservingViewport'){
     c.beforeRender();c.afterRender({preserveViewport:true});flush();
@@ -175,6 +187,126 @@ for(const mode of ['following','reading','preservingViewport','touching']){
   view.scrollHeight+=200;
   resize();
   assert.equal(view.scrollTop,1850,'later growth in the new session must keep the latest reply visible');
+}
+for(const source of ['sync-state hidden','details collapsed']){
+  const {c,view,events,flush,observe,resize,writes,pendingFrames,moveTopTo,button,hasNew,buttonUpdates}=fixture();
+  c.afterRender();flush();resize();
+  if(source==='sync-state hidden')view.clientHeight+=40;
+  else view.scrollHeight-=240;
+  moveTopTo(view.scrollHeight-view.clientHeight);
+  c.keepBottomIfNear();
+
+  // The browser delivers the clamp event after delayed media changes the maximum again.
+  view.scrollHeight+=420;
+  const count=writes(),updates=buttonUpdates();
+  events.scroll();
+  assert.equal(pendingFrames(),1,source+' must not cancel an already scheduled bottom scroll');
+  assert.equal(writes(),count,source+' must not write scrollTop from an input-free scroll event');
+  assert.equal(buttonUpdates(),updates,source+' must not update the button from an input-free scroll event');
+  observe();flush();
+  assert.equal(view.scrollTop,view.scrollHeight-view.clientHeight,source+' must still follow later growth');
+  assert.equal(button.hidden,true);
+  assert.equal(hasNew(),false);
+}
+for(const jitter of [0,4,-4]){
+  const {c,view,events,flush,observe,resize,writes,moveTopTo,button,hasNew}=fixture();
+  c.afterRender();flush();resize();
+  events.touchstart(touchAt(100));
+  if(jitter)events.touchmove(touchAt(100+jitter));
+  const count=writes();
+  view.clientHeight+=80;
+  moveTopTo(1420);
+  view.scrollHeight+=300;
+  events.scroll();
+  observe();flush();
+  assert.equal(writes(),count,'layout must not write scrollTop under a stationary or jittering finger');
+  events[jitter<0?'touchcancel':'touchend']({touches:[]});flush();
+  assert.equal(view.scrollTop,1720,'a light touch must keep following after browser clamping and growth');
+  assert.equal(button.hidden,true);
+  assert.equal(hasNew(),false);
+}
+{
+  const {c,view,a,b,events,flush,resize,writes,userScrollTo,advanceTime,button}=fixture();
+  c.afterRender();flush();resize();
+  events.touchstart(touchAt(100));
+  const count=writes();
+  events.touchmove(touchAt(106));
+  userScrollTo(1496);
+  events.touchend({touches:[]});
+  advanceTime(200);
+  userScrollTo(1494);
+  userScrollTo(1100);
+  assert.equal(writes(),count,'touch dragging and inertia must never write scrollTop');
+  assert.equal(button.hidden,false,'momentum after a short drag must keep the view detached');
+  const offset=b.getBoundingClientRect().top;
+  a.height+=150;
+  b.absoluteTop+=150;
+  view.scrollHeight+=150;
+  resize();
+  assert.equal(view.scrollTop,1250);
+  assert.equal(b.getBoundingClientRect().top,offset,'growth must preserve the anchor after inertial scrolling');
+}
+{
+  const {c,view,events,flush,resize,userScrollTo,button,hasNew}=fixture();
+  c.afterRender();flush();resize();
+  events.keydown({key:' ',shiftKey:true});
+  userScrollTo(1200);
+  assert.equal(button.hidden,false,'Shift+Space must detach to read older messages');
+  view.scrollHeight-=120;
+  resize();
+  assert.equal(button.hidden,false);
+  assert.equal(hasNew(),false,'content shrinking while away must not indicate new messages');
+  view.scrollHeight+=200;
+  resize();
+  assert.equal(hasNew(),true,'actual content growth must still indicate new messages');
+}
+for(const preserveViewport of [false,true]){
+  const {c,view,flush,resize,pendingFrames,userScrollTo,hasNew}=fixture();
+  c.afterRender();flush();resize();
+  c.beforeRender();c.afterRender({preserveViewport});
+  c.detach();
+  assert.equal(pendingFrames(),0,'explicit history navigation must cancel the scheduled scroll');
+  userScrollTo(1100);
+  view.scrollHeight+=200;
+  resize();
+  assert.equal(view.scrollTop,1100,'history navigation must stay at the chosen message');
+  assert.equal(hasNew(),true,'detaching must also clear temporary viewport preservation');
+}
+{
+  const {c,view,events,flush,resize,observe,userScrollTo,advanceTime,button}=fixture();
+  c.afterRender();flush();resize();
+  events.pointerdown({target:{tagName:'SUMMARY'},button:0,clientX:397,pointerType:'mouse'});
+  events.mousedown({target:view,button:0,clientX:200});
+  events.pointerdown({target:view,button:0,clientX:397,pointerType:'touch'});
+  view.scrollHeight+=200;observe();
+  userScrollTo(1350);flush();
+  assert.equal(view.scrollTop,1700,'summary clicks, center clicks and touch pointers must not arm the scrollbar');
+
+  events.pointerdown({target:view,button:0,clientX:397,pointerType:'mouse'});
+  events.pointercancel();
+  advanceTime(399);
+  userScrollTo(1400);
+  assert.equal(button.hidden,false,'a scrollbar scroll event during the release buffer must detach');
+  c.latest();flush();
+  events.mousedown({target:view,button:1,clientX:200});
+  events.mouseup();
+  advanceTime(401);
+  view.scrollHeight+=200;observe();
+  userScrollTo(1450);flush();
+  assert.equal(view.scrollTop,1900,'pointer intent must expire after the release buffer');
+}
+{
+  const {c,view,events,flush,resize,observe,writes,moveTopTo,userScrollTo}=fixture();
+  c.afterRender();flush();resize();
+  view.clientHeight+=50;
+  moveTopTo(1450);
+  const count=writes();
+  c.keepBottomIfNear();flush();
+  assert.equal(writes(),count,'layout already at the new bottom must skip the DOM write');
+  view.scrollHeight+=200;observe();
+  events.mousedown({target:view,button:1,clientX:200});
+  userScrollTo(1448.5);flush();
+  assert.equal(view.scrollTop,1650,'a skipped write must refresh the position used to recognize subpixel echoes');
 }
 {
   // Floating scroll-to-latest button: shows above composer when scrolled away (>96px),

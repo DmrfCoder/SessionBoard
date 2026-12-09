@@ -932,7 +932,7 @@ function worktreeConflictTriggerNode(item){
   return note
 }
 
-function messageNode(item,msgKey=''){
+function messageNode(item,msgKey='',renderContext=null){
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
@@ -941,7 +941,7 @@ function messageNode(item,msgKey=''){
   if(item.worktree_conflict_child===true&&item.role==='user')return worktreeConflictTriggerNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
-    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
+    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid,renderContext)
   }
   const questionPrompt=isQuestionPromptBubble(item);
   const questionCommentary=questionPrompt&&item.phase!=='final_answer';

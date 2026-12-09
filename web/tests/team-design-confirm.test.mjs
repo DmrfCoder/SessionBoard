@@ -27,6 +27,11 @@ function makeEl(tag = 'div') {
     type: '',
     dataset: {},
     children: [],
+    get firstChild() { return this.children[0] || null; },
+    get nextSibling() {
+      const siblings = this.parentNode?.children;
+      return siblings?.[siblings.indexOf(this) + 1] || null;
+    },
     style: {},
     classList: {
       _set: new Set(),
@@ -54,6 +59,13 @@ function makeEl(tag = 'div') {
       this.children = [];
       this.append(...nodes);
     },
+    insertBefore(node, next) {
+      if (node.parentNode) node.remove();
+      const index = next ? this.children.indexOf(next) : this.children.length;
+      assert.ok(index >= 0);
+      node.parentNode = this;
+      this.children.splice(index, 0, node);
+    },
     setAttribute(k, v) { attrs.set(k, String(v)); this[k] = v; },
     getAttribute(k) { return attrs.get(k) ?? null; },
     hasAttribute(k) { return attrs.has(k); },
@@ -73,6 +85,7 @@ function makeEl(tag = 'div') {
         const idx = siblings.indexOf(this);
         if (idx >= 0) siblings.splice(idx, 1);
       }
+      this.parentNode = null;
     },
     querySelectorAll(selector) {
       return findAll(this, (node) => node !== el && matchesSelector(node, selector));
@@ -208,6 +221,18 @@ function makeDesignTask({
         has_pending_wave: wavePreview.length > 0,
         design_coordinator_mention: coordinator,
       } : null,
+    },
+  };
+}
+
+function designMessage(proposal, text = '', meta = {}) {
+  return {
+    role: 'assistant',
+    phase: 'final_answer',
+    text,
+    team_meta: {
+      kind: 'checkpoint', checkpoint_kind: 'design_confirm', checkpoint_id: 'cp-design-1',
+      design_proposal: proposal, ...meta,
     },
   };
 }
@@ -364,14 +389,16 @@ test('historical/resolved design_confirm card hides active buttons and shows res
       checkpoint_id: 'cp-old',
       design_gate_reason: 'plan_only',
       design_proposal: '历史方案',
-      pending_wave_preview: [],
-      has_pending_wave: false,
+      pending_wave_preview: [{role_name: '前端工程师'}],
     },
   }, 'team-1');
 
   assert.ok(historicalCard.classList.contains('is-design-confirm'));
   assert.ok(historicalCard.classList.contains('is-resolved'));
+  assert.equal(historicalCard.hidden, false);
   assert.equal(historicalCard.querySelector('.team-design-resolved-badge').textContent, '已处理');
+  assert.equal(historicalCard.querySelector('.team-design-proposal').textContent, '历史方案');
+  assert.equal(historicalCard.querySelector('details.team-design-wave-preview').open, false);
   assert.equal(collectButtons(historicalCard).length, 0);
   assert.equal(historicalCard.querySelector('.team-design-hint'), null);
 
@@ -389,6 +416,122 @@ test('historical/resolved design_confirm card hides active buttons and shows res
   }, 'team-1');
   assert.ok(staleCard.classList.contains('is-resolved'));
   assert.equal(collectButtons(staleCard).length, 0);
+});
+
+test('active design_confirm removes proposal and summary already displayed in the preceding reply', () => {
+  const task = makeDesignTask();
+  const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
+  const longReply = '🧪'.repeat(7997) + '  继续说明';
+  const samples = [
+    ['### 方案\r\n落实变更', '  ### 方案\n落实变更\n'],
+    ['落实变更', '### 方案\n落实变更\n附加背景'],
+    ['🧪'.repeat(7997) + '…', longReply],
+  ];
+  for (const [proposal, precedingReplyText] of samples) {
+    const card = ctx.renderTeamEventCard(designMessage(proposal, precedingReplyText.trim()), 'team-1', {
+      precedingReplyText,
+    });
+    assert.equal(card.hidden, false);
+    assert.equal(card.querySelector('.team-design-proposal'), null);
+    assert.equal(card.querySelector('.team-design-summary'), null);
+    assert.equal(card.querySelector('details.team-design-wave-preview').open, true);
+    assert.equal(collectButtons(card).length, 2);
+    assert.ok(card.querySelector('.team-design-hint'));
+  }
+  assert.equal(markdownCalls.length, 0);
+});
+
+test('active design_confirm keeps the added contract and unrelated text', () => {
+  const {ctx, markdownCalls} = createTeamsContext({tasks: [makeDesignTask()]});
+  const precedingReplyText = '### 方案\n落实变更';
+  const increment = '### 方案与施工契约\n- 独立验证配置';
+  const card = ctx.renderTeamEventCard(designMessage(
+    precedingReplyText + '\r\n\r\n' + increment, '需要确认施工范围',
+  ), 'team-1', {precedingReplyText});
+  assert.equal(card.querySelector('.team-design-proposal').textContent, increment);
+  assert.equal(card.querySelector('.team-design-summary').textContent, '需要确认施工范围');
+  assert.equal(markdownCalls.at(-1).src, increment);
+
+  const partial = '### 方案…';
+  const unrelated = ctx.renderTeamEventCard(designMessage(partial), 'team-1', {precedingReplyText});
+  assert.equal(unrelated.querySelector('.team-design-proposal').textContent, partial);
+});
+
+test('resolved design_confirm hides a repeated or empty card and keeps independent wave details', () => {
+  const {ctx, markdownCalls} = createTeamsContext({tasks: [makeDesignTask({status: 'completed'})]});
+  const precedingReplyText = '已展示的方案';
+  for (const proposal of [precedingReplyText, '']) {
+    const card = ctx.renderTeamEventCard(designMessage(proposal), 'team-1', {precedingReplyText});
+    assert.equal(card.hidden, true);
+    assert.equal(card.children.length, 0);
+  }
+  const card = ctx.renderTeamEventCard(designMessage('', '', {
+    pending_wave_preview: [{role_name: '前端工程师'}],
+  }), 'team-1', {precedingReplyText});
+  assert.equal(card.hidden, false);
+  assert.equal(card.querySelector('details.team-design-wave-preview').open, false);
+  assert.equal(markdownCalls.length, 0);
+});
+
+test('renderConversation dedupes against the adjacent visible reply and updates cached checkpoints', () => {
+  const task = makeDesignTask();
+  const {ctx, $} = createTeamsContext({tasks: [task]});
+  const renderOrder = [];
+  Object.assign(ctx, {
+    messages: $('messages'),
+    messageNodes: new Map(),
+    finalOnly: false,
+    selectedProvider: () => 'codex',
+    hostIcon: () => makeEl('span'),
+    optimisticItems: () => [],
+    conversationScroller: {
+      beforeRender: () => renderOrder.push('before'),
+      afterRender: () => renderOrder.push('after'),
+    },
+  });
+  ctx.document.createTextNode = (textContent) => ({textContent});
+  vm.runInContext(legacy('messages.js', 'conversation.js'), ctx);
+  ctx.renderComposer = () => renderOrder.push('composer');
+  ctx.renderTeamFlowBar = () => {};
+
+  const proposal = '### 方案\n  需要验证页面';
+  const reply = {role: 'assistant', phase: 'final_answer', text: proposal, team_meta: {kind: 'role_reply'}};
+  const checkpoint = designMessage(proposal);
+  const compaction = {role: 'system', kind: 'compaction'};
+  const restart = designMessage('', '', {checkpoint_kind: 'service_restart', checkpoint_id: 'old'});
+  const render = (...items) => {
+    ctx.serverMessages = [...items, checkpoint];
+    ctx.renderConversation();
+    return ctx.messages.children.at(-1);
+  };
+
+  const active = render(reply, compaction, restart);
+  assert.deepEqual(renderOrder, ['before', 'composer', 'after']);
+  assert.equal(active.hidden, false);
+  assert.equal(active.querySelector('.team-design-proposal'), null);
+
+  task.team.status = 'completed';
+  task.team.checkpoint = null;
+  const resolved = render(reply, compaction, restart);
+  assert.equal(resolved.hidden, true);
+  assert.equal(render(reply, compaction, restart), resolved);
+  const changed = render({...reply, text: proposal + '\n附加背景'}, compaction, restart);
+  assert.equal(changed.hidden, true);
+  assert.notEqual(changed, resolved);
+  const independent = render({...reply, text: '### 方案\n  需要验证接口'}, compaction, restart);
+  assert.equal(independent.hidden, false);
+  assert.equal(independent.querySelector('.team-design-proposal').textContent, proposal);
+  assert.equal(render(reply, compaction, restart).hidden, true);
+
+  const foldedReply = {...reply, team_meta: {...reply.team_meta, is_intermediate: true}};
+  assert.equal(render(reply, foldedReply, compaction).hidden, false);
+  const fold = ctx.messages.querySelector('details.team-orchestration-group');
+  assert.equal(fold.open, false);
+  assert.equal(render(reply, {role: 'user', text: '补充需求'}).hidden, false);
+  const divider = {role: 'assistant', kind: 'mode_divider', text: '切换编排模式'};
+  assert.equal(render(reply, divider).hidden, false);
+  const otherCheckpoint = designMessage('', '', {checkpoint_kind: 'stage_confirm', checkpoint_id: 'old'});
+  assert.equal(render(reply, otherCheckpoint).hidden, false);
 });
 
 test('confirm button invokes continue_checkpoint and dismiss button invokes dismissDesignCheckpoint cleanly', async () => {
@@ -506,34 +649,17 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   );
 });
 
-test('mobile dark-mode CSS preserves readable contrast for design_confirm markdown code, file refs, links, tables, and feedback', () => {
+test('team cards keep the light page colors when the system prefers dark mode', () => {
   const mobileCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/mobile.css'), 'utf8');
   const teamsCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/teams.css'), 'utf8');
 
-  // Mobile inline code must inherit --bg-muted instead of hardcoding a light hex over dark containers.
   assert.match(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:var\(--bg-muted/);
-  assert.doesNotMatch(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:#F4F4F5/i);
-  assert.match(teamsCss, /\.team-design-summary\.markdown\{white-space:normal;overflow-wrap:anywhere\}/);
-
-  // Extract the dark-mode media block containing .team-checkpoint-card.is-design-confirm.
-  const darkIdx = teamsCss.indexOf('@media(prefers-color-scheme:dark){\n  .team-gate-ruling-bar');
-  assert.ok(darkIdx >= 0, 'expected dark-mode media block in teams.css');
-  const darkBlock = teamsCss.slice(darkIdx, teamsCss.indexOf('@media(max-width:640px)', darkIdx));
-
-  assert.match(
-    darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) code:not\(pre code\):not\(\.file-code-ref\)\{[^}]*background:#222C3E;color:#EDF2FB/,
-  );
-  assert.match(
-    darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) :is\(a,a\.file-ref,a\.conv-ref,code\.file-code-ref\)\{color:#93C5FD\}/,
-  );
-  assert.match(
-    darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) tr:nth-child\(even\)\{background:#1E283D\}/,
-  );
-  assert.match(
-    darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm \.team-checkpoint-feedback\{[^}]*color:#FCA5A5/,
-  );
+  assert.doesNotMatch(teamsCss, /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i);
+  assert.match(teamsCss, /\.team-checkpoint-card\.is-design-confirm\{[^}]*background:linear-gradient\([^}]*var\(--bg-surface,#FFFFFF\)[^}]*color:var\(--text-primary,#111827\)/);
+  assert.match(teamsCss, /\.team-checkpoint-card\.is-design-confirm\.is-resolved\{background:var\(--bg-canvas,#F7F8FA\)/);
+  assert.match(teamsCss, /\.team-design-proposal\{[^}]*background:var\(--bg-surface,#FFFFFF\)[^}]*color:var\(--text-primary,#111827\)/);
+  assert.match(teamsCss, /\.team-design-reason-pill\{[^}]*background:#E0E7FF;color:#3730A3/);
+  assert.match(teamsCss, /\.team-checkpoint-feedback\{[^}]*color:#991B1B/);
+  assert.match(teamsCss, /\.team-flow-node\.is-probing\{[^}]*background:#EFF6FF/);
+  assert.match(teamsCss, /\.team-flow-gate-chip\.gate-accepted\{background:#dcfce7;color:#166534\}/);
 });

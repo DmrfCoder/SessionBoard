@@ -305,6 +305,7 @@ function scrollToPendingWorktreeBatch(){
     if(selected===target.sessionId&&target.epoch===worktreeEpoch()&&card.parentNode===messages){
       card.tabIndex=-1;
       card.focus?.({preventScroll:true});
+      if(typeof conversationScroller!=='undefined')conversationScroller?.detach?.();
       card.scrollIntoView({block:'nearest'})
     }
   };
@@ -402,6 +403,23 @@ function renderWorktreeConflictProcess(groupSteps,nodes,keep,currentTask,isLates
 }
 
 let lastConversationRender=null;
+
+function precedingDesignReplyText(groups,nodes,index){
+  for(let i=index-1;i>=0;i--){
+    const group=groups[i],item=group.items?.[0];
+    if(!item||group.conflictProcess||group.deployProcess||item.worktree_conflict_child||
+      item.worktree_conflict_trigger||item.worktree_deploy_child)return '';
+    if(item.kind==='compaction'&&group.items.every(entry=>entry.kind==='compaction'))continue;
+    const kind=item.team_meta?.kind||item.kind;
+    if(kind==='checkpoint'&&item.team_meta?.checkpoint_kind==='service_restart'&&nodes[i]?.hidden)continue;
+    if(item.role!=='assistant'||item.phase!=='final_answer'||group.questionPrompt||
+      group.processLike||group.orchestration||item.team_meta?.is_intermediate===true||nodes[i]?.hidden||
+      teamConversationCards.has(kind)||teamOrchestrationBoundaries.has(kind)||
+      teamOrchestrationBoundaries.has(item.kind)||teamProcessKinds.has(item.kind))return '';
+    return String(item.text||'').trim();
+  }
+  return '';
+}
 
 function syncWorktreeConflictConversation(task){
   const previous=lastConversationRender;
@@ -564,21 +582,27 @@ function renderConversation(){
   let attachedLiveSubagents=false;
   let hasLiveProcess=false;
   const business=[],conflict=[];
-  for(const group of groups){
+  for(const [index,group] of groups.entries()){
     keep.add(group.key);
+    const checkpoint=group.items?.[0]?.team_meta;
+    const renderContext=checkpoint?.kind==='checkpoint'&&checkpoint.checkpoint_kind==='design_confirm'&&
+      !group.conflictProcess&&!group.items[0].worktree_deploy_child
+      ?{precedingReplyText:precedingDesignReplyText(groups,nodes,index)}:null;
     const isLive=!!(group.process&&sessionRunning&&!conflictRunning&&group===lastServerGroup);
     if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
     const teamPauseSig = currentTask?.team
-      ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}`
+      ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}:${currentTask.team.checkpoint?.kind || ''}`
       : '';
     const turnSignatures=group.conflictProcess&&!group.conflictInteraction?conflict:business;
     const signatures=(group.items||[group.optimistic]).map(item=>{
       const base=JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value);
       turnSignatures.push(base);
-      return item?.team_meta?.kind==='checkpoint'?`${base}|cp:${teamPauseSig}`:base;
+      if(item?.team_meta?.kind!=='checkpoint')return base;
+      const replySig=renderContext?JSON.stringify(renderContext.precedingReplyText):'';
+      return `${base}|cp:${teamPauseSig}${replySig?'|preceding:'+replySig:''}`;
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
@@ -595,7 +619,7 @@ function renderConversation(){
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
       const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
-        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key);
+        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key,renderContext);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
@@ -684,10 +708,10 @@ function renderConversation(){
       !sameMessages(previous.conflictView,conflictView)));
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
     conflictStatus:conflictStatusSignature,preserveViewport};
+  if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
   conversationScroller.afterRender({preserveViewport});
   scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
-  if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }
 
 const markedReadStamps=new Map();

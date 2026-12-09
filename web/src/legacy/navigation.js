@@ -133,6 +133,7 @@ function select(id,markAsRead=false,opts=null){
     const head=$('detail-head'),composer=$('composer-area');
     if(head)head.hidden=false;
     if(composer)composer.hidden=false;
+    conversationScroller.reset();
     showCachedConversation(id,gen);
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
@@ -197,7 +198,14 @@ function navigateToTask(id,markAsRead=true){
     if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
-    if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
+    if(isMobileLayout()){
+      saveListScroll();
+      const shell=$('shell');
+      if(!shell.classList.contains('mobile-detail')){
+        shell.classList.add('mobile-detail');
+        conversationScroller?.keepBottomIfNear?.()
+      }
+    }
     const task=tasks.find(x=>x.session_id===id);
     if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
       const clean=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();

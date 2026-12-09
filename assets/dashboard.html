@@ -2345,11 +2345,6 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-flow-model-caption{font-weight:600}
 .team-flow-model-pill{display:inline-flex;flex-wrap:wrap;align-items:center;gap:3px 5px;box-sizing:border-box;max-width:100%;min-width:0;padding:2px 6px;border:1px solid var(--border-default,#E4E4E7);border-radius:10px;background:var(--bg-muted,#F1F3F6)}
 .team-flow-model-pill .team-flow-token-val{white-space:nowrap}
-@media(prefers-color-scheme:dark){
-  .team-flow-node.is-probing{border-color:#60A5FA;background:#172554}
-  .team-flow-node.is-probing .team-flow-node-top,.team-flow-node.is-probing .team-flow-node-sub{color:#BFDBFE}
-  .team-flow-model-pill{--bg-muted:#273143;--border-default:#3b465a;--text-secondary:#bec9da}
-}
 @media(max-width:760px){
   .team-flow-bar{padding:7px 12px}
   .team-flow-bar.is-collapsed.is-compact-viewport .team-flow-chip{display:none}
@@ -2469,33 +2464,6 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-gate-ruling-button.is-primary:hover:not(:disabled){opacity:.85}
 .team-gate-ruling-button:disabled{opacity:.55;cursor:wait}
 .team-gate-ruling-bar button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
-@media(prefers-color-scheme:dark){
-  .team-gate-ruling-bar{
-    color-scheme:dark;--ruling-accent:#fca5a5;--bg-surface:#1c2330;--bg-hover:#273143;
-    --border-default:#3b465a;--border-strong:#65738a;--text-primary:#edf2fb;--text-secondary:#bec9da;--status-run:#94baff;
-  }
-  .team-gate-card.is-accepted{background:#182c24;border-color:#2f5d45;border-inline-start-color:#4ade80;color:#e5f5eb;--bg-surface:#182c24;--border-default:#2f5d45;--text-secondary:#b9d7c5;--text-primary:#e5f5eb}
-  .team-flow-gate-chip.gate-accepted{background:#14532d;color:#dcfce7}
-  .team-checkpoint-card.is-design-confirm{
-    color-scheme:dark;
-    --bg-surface:#182032;--bg-canvas:#141B29;--bg-muted:#222C3E;--bg-hover:#273247;
-    --border-subtle:#2C384E;--border-default:#37455E;--border-strong:#4F607D;
-    --text-primary:#EDF2FB;--text-secondary:#BEC9DA;--text-tertiary:#94A3B8;
-    --blue-50:#1E2E4D;--green-600:#4ADE80;
-    background:linear-gradient(180deg,#192236,#161E2F);border-color:#3D4E7A;border-inline-start-color:#818CF8;color:#EDF2FB;
-  }
-  .team-checkpoint-card.is-design-confirm.is-resolved{background:#181E29;border-color:#2E3748;border-inline-start-color:#64748B}
-  .team-checkpoint-card.is-design-confirm .team-checkpoint-title,.team-design-wave-summary{color:#C7D2FE}
-  .team-design-reason-pill,.team-design-wave-scope{background:#27315A;color:#C7D2FE;border-color:#43538C}
-  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) code:not(pre code):not(.file-code-ref){background:#222C3E;color:#EDF2FB;border:1px solid #37455E}
-  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a,a.file-ref,a.conv-ref,code.file-code-ref){color:#93C5FD}
-  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a.file-ref,a.conv-ref,code.file-code-ref){background:#141B29;border-color:#37455E}
-  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a.file-ref,a.conv-ref,code.file-code-ref):hover{background:#1E2E4D;border-color:#60A5FA;color:#BFDBFE}
-  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) tr:nth-child(even){background:#1E283D}
-  .team-checkpoint-card.is-design-confirm .team-checkpoint-feedback{background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.35);color:#FCA5A5}
-  .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send{background:#6366F1;border-color:#6366F1;color:#FFFFFF}
-  .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send:hover:not(:disabled){background:#4F46E5;border-color:#4F46E5}
-}
 @media(max-width:640px){
   .team-gate-ruling-bar{gap:6px;padding:8px 10px}
   .team-gate-ruling-head{gap:2px 8px}
@@ -19220,7 +19188,9 @@ function createConversationScroller(view, content){
   let following=true,frame=0,writtenTop=null,anchor=null,touching=false,hasNewWhileAway=false;
   let jumpingToBottom=false,jumpTimer=0;
   let preservingViewport=false,renderAnchor=null;
-  let touchStartedFollowing=false,touchStartTop=0,touchScrolledUp=false,touchPendingApply=false;
+  let touchStartTop=0,touchStartY=0,touchHasCoords=false,touchMoved=false;
+  let touchDraggedUp=false,touchScrolledUp=false,touchPendingApply=false;
+  let pointerScrolling=false,userIntentUntil=0;
   let contentHeight=0,viewWidth=0,viewHeight=0;
   const BOTTOM_EPS=8,SHOW_GAP=96,WRITE_EPS=2;
   const clampTop=top=>Math.max(0,Math.min(top,view.scrollHeight-view.clientHeight));
@@ -19258,11 +19228,9 @@ function createConversationScroller(view, content){
     const target=clampTop(top);
     // Rewriting an already-clamped bottom on iOS can move the visual viewport
     // and feed another resize/scroll cycle. Leave a stable position untouched.
-    if(Math.abs(view.scrollTop-target)>1){
-      view.scrollTop=target;
-      writtenTop=view.scrollTop;
-    }
-    lastTop=clampTop(view.scrollTop);
+    if(Math.abs(view.scrollTop-target)>1)view.scrollTop=target;
+    writtenTop=view.scrollTop;
+    lastTop=clampTop(writtenTop);
   }
   function apply(){
     if(touching)return;
@@ -19328,13 +19296,16 @@ function createConversationScroller(view, content){
   view.addEventListener('scroll',()=>{
     const curTop=clampTop(view.scrollTop),prevTop=clampTop(lastTop);
     lastTop=curTop;
+    const hasUserIntent=touching?(!touchHasCoords||touchDraggedUp):pointerScrolling||Date.now()<userIntentUntil;
+    // A delayed layout clamp can look like upward scrolling after content grows again.
+    if(following&&!preservingViewport&&!hasUserIntent)return;
     if(writtenTop!==null&&Math.abs(view.scrollTop-writtenTop)<=WRITE_EPS){
-      if(touching&&!touchScrolledUp)touchStartTop=curTop;
+      if(touching&&!touchHasCoords&&!touchScrolledUp)touchStartTop=curTop;
       return
     }
     writtenTop=null;
     const movedUp=curTop<prevTop-1;
-    if(touching&&(movedUp||curTop<clampTop(touchStartTop)-1))touchScrolledUp=true;
+    if(touching&&!touchHasCoords&&(movedUp||curTop<clampTop(touchStartTop)-1))touchScrolledUp=true;
     const dist=gap();
     if(jumpingToBottom){
       if(dist<BOTTOM_EPS){
@@ -19346,62 +19317,109 @@ function createConversationScroller(view, content){
       }
       return
     }
-    // A delayed scroll event can arrive after layout opens a gap below us.
     if(following&&!preservingViewport){
       if(movedUp||touchScrolledUp)stopFollowing();
       return
     }
-    following=dist<BOTTOM_EPS&&!touchScrolledUp;
+    following=dist<BOTTOM_EPS&&!touchScrolledUp&&!(hasUserIntent&&movedUp);
     if(following)hasNewWhileAway=false;
     anchor=following&&!preservingViewport?null:capture();
     syncJumpButton();
   },{passive:true});
-  view.addEventListener('wheel',event=>{if(event.deltaY<0)stopFollowing()},{passive:true});
-  view.addEventListener('touchstart',()=>{
+  function scrollUpFromInput(){
+    userIntentUntil=Date.now()+800;
+    stopFollowing()
+  }
+  view.addEventListener('wheel',event=>{if(event.deltaY<0)scrollUpFromInput()},{passive:true});
+  view.addEventListener('touchstart',event=>{
     if(touching)return;
     touching=true;
-    touchStartedFollowing=following;
     touchStartTop=lastTop=clampTop(view.scrollTop);
+    touchStartY=event?.touches?.[0]?.clientY;
+    touchHasCoords=Number.isFinite(touchStartY);
+    touchMoved=false;
+    touchDraggedUp=false;
     touchScrolledUp=false;
     touchPendingApply=!!frame;
     clearJumpState();
     cancelAnimationFrame(frame);
     frame=0;
   },{passive:true});
+  view.addEventListener('touchmove',event=>{
+    if(!touching||!touchHasCoords)return;
+    const delta=event.touches?.[0]?.clientY-touchStartY;
+    if(Math.abs(delta)>4)touchMoved=true;
+    if(delta>4){
+      touchDraggedUp=touchScrolledUp=true;
+      userIntentUntil=Date.now()+1200;
+      if(following&&!preservingViewport)stopFollowing()
+    }
+  },{passive:true});
   const finishTouch=event=>{
     if(!touching||event?.touches?.length)return;
-    touching=false;
     lastTop=clampTop(view.scrollTop);
-    const scrolledUp=touchScrolledUp||lastTop<clampTop(touchStartTop)-1;
+    const scrolledUp=touchHasCoords
+      ?touchMoved&&touchDraggedUp
+      :touchScrolledUp||lastTop<clampTop(touchStartTop)-1;
     const pendingApply=touchPendingApply;
-    touchScrolledUp=false;
-    touchPendingApply=false;
+    if(scrolledUp)userIntentUntil=Date.now()+1200;
+    clearTouch();
     if(scrolledUp){stopFollowing();return}
-    following=touchStartedFollowing||gap()<BOTTOM_EPS;
+    following=following||gap()<BOTTOM_EPS;
     if(following)hasNewWhileAway=false;
     anchor=following&&!preservingViewport?null:capture();
     if(pendingApply&&following&&!preservingViewport)schedule();
     syncJumpButton();
   };
+  function clearTouch(){
+    touching=false;
+    touchStartTop=touchStartY=0;
+    touchHasCoords=touchMoved=touchDraggedUp=touchScrolledUp=touchPendingApply=false;
+  }
   view.addEventListener('touchend',finishTouch,{passive:true});
   view.addEventListener('touchcancel',finishTouch,{passive:true});
   view.addEventListener('keydown',event=>{
-    if(['ArrowUp','PageUp','Home'].includes(event.key))stopFollowing()
+    if(['ArrowUp','PageUp','Home'].includes(event.key)||(event.key===' '&&event.shiftKey))scrollUpFromInput()
   });
+  function startPointerScroll(event){
+    if(event.target!==view||event.pointerType==='touch')return;
+    if(event.button!==1&&!(event.clientX>=view.getBoundingClientRect().left+view.clientWidth-18))return;
+    pointerScrolling=true;
+    userIntentUntil=Date.now()+1000;
+  }
+  function finishPointerScroll(){
+    if(!pointerScrolling)return;
+    pointerScrolling=false;
+    userIntentUntil=Date.now()+400;
+  }
+  view.addEventListener('mousedown',startPointerScroll,{passive:true});
+  view.addEventListener('pointerdown',startPointerScroll,{passive:true});
+  const pointerReleaseTarget=typeof window!=='undefined'&&typeof window.addEventListener==='function'?window:view;
+  for(const type of ['mouseup','pointerup','pointercancel','blur']){
+    pointerReleaseTarget.addEventListener(type,finishPointerScroll,{passive:true,capture:true});
+  }
   content.addEventListener('load',schedule,true);
   content.addEventListener('error',schedule,true);
   if(typeof ResizeObserver!=='undefined'){
     const observer=new ResizeObserver(()=>{
       const rect=content.getBoundingClientRect(),width=view.clientWidth,height=view.clientHeight;
       const geometryChanged=width!==viewWidth||height!==viewHeight;
-      const grew=Math.abs(rect.height-contentHeight)>1;
+      const heightDelta=rect.height-contentHeight;
+      const grew=heightDelta>1,shrank=heightDelta<-1;
       contentHeight=rect.height;
       viewWidth=width;
       viewHeight=height;
       lastTop=clampTop(lastTop);
       // Browser chrome, keyboard and composer resize are not new messages.
       // Writing scrollTop here can cause WKWebView to resize its viewport again.
-      if(geometryChanged&&!grew){if(!following||preservingViewport)anchor=capture();syncJumpButton();return}
+      if(geometryChanged&&!grew&&!shrank){if(!following||preservingViewport)anchor=capture();syncJumpButton();return}
+      if(shrank){
+        if(following&&!preservingViewport){
+          writtenTop=view.scrollTop;
+          lastTop=clampTop(writtenTop);
+        }else schedule();
+        return
+      }
       if(grew){if(!following&&!preservingViewport)hasNewWhileAway=true;schedule()}
     });
     observer.observe(view);
@@ -19414,16 +19432,14 @@ function createConversationScroller(view, content){
       frame=0;
       following=true;
       hasNewWhileAway=false;
-      touching=false;
-      touchStartedFollowing=false;
-      touchStartTop=0;
-      touchScrolledUp=false;
-      touchPendingApply=false;
+      clearTouch();
+      pointerScrolling=false;
+      userIntentUntil=0;
       preservingViewport=false;
       renderAnchor=null;
       anchor=null;
       writtenTop=null;
-      lastTop=clampTop(view.scrollTop);
+      lastTop=0;
       contentHeight=viewWidth=viewHeight=0;
       syncJumpButton();
     },
@@ -19435,10 +19451,10 @@ function createConversationScroller(view, content){
       apply();schedule()
     },
     latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    detach(){preservingViewport=false;stopFollowing()},
     keepBottomIfNear(){
-      if(!following||preservingViewport||touching)return;
-      cancelAnimationFrame(frame);
-      frame=requestAnimationFrame(()=>{frame=0;if(following&&!preservingViewport&&!touching)apply()})
+      if(!following||preservingViewport)return;
+      schedule()
     }
   };
 }
@@ -22889,7 +22905,33 @@ function isLegacyDesignProposal(text) {
     || /`+[^`]+`+|\*\*[^*]+\*\*|__[^_]+__|\|[^|]+\||<br\s*\/?>/i.test(text);
 }
 
-function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId) {
+function dedupeDesignConfirmProposal(proposalText, precedingReplyText) {
+  const normalize = (text) => String(text ?? '').replace(/\r\n?/g, '\n').trim();
+  const proposal = normalize(proposalText);
+  const reply = normalize(precedingReplyText);
+  if (proposal && reply) {
+    if (reply.includes(proposal)) return {text: '', hadPrecedingOverlap: true};
+    const prefix = proposal.endsWith('…') ? proposal.slice(0, -1).trimEnd() : '';
+    if (prefix && reply.length > prefix.length && reply.startsWith(prefix)) {
+      // The ledger caps the proposal at 7999 code points before adding the ellipsis.
+      const ledgerPrefix = normalize(Array.from(String(precedingReplyText).trim()).slice(0, 7999).join(''));
+      const prefixLength = Array.from(prefix).length;
+      if (prefix === ledgerPrefix || prefixLength === 7999) {
+        return {text: '', hadPrecedingOverlap: true};
+      }
+    }
+    if (proposal.startsWith(reply)) {
+      const suffix = proposal.slice(reply.length);
+      const tail = suffix.trim();
+      if (/^[ \t]*\n/.test(suffix) && /^###[ \t]+方案与施工契约[ \t]*(?:\n|$)/.test(tail)) {
+        return {text: tail, hadPrecedingOverlap: true};
+      }
+    }
+  }
+  return {text: proposal, hadPrecedingOverlap: false};
+}
+
+function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
   const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
     && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
   const designReason = tm.design_gate_reason ?? (cpMatched ? activeCp.design_gate_reason : '') ?? '';
@@ -22899,6 +22941,12 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   const wavePreview = Array.isArray(tm.pending_wave_preview)
     ? tm.pending_wave_preview
     : (cpMatched && Array.isArray(activeCp.pending_wave_preview) ? activeCp.pending_wave_preview : []);
+  const summaryText = String(item?.text || tm.reason || '').trim();
+  const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
+  const precedingReplyText = renderContext?.precedingReplyText;
+  const {text: proposalText, hadPrecedingOverlap} = dedupeDesignConfirmProposal(effectiveProposal, precedingReplyText);
+  if (!isCurrentPause && (hadPrecedingOverlap
+      || (!effectiveProposal && !wavePreview.length && precedingReplyText?.trim()))) return false;
 
   const head = document.createElement('div');
   head.className = 'team-checkpoint-head';
@@ -22917,35 +22965,34 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   }
   textWrap.append(head);
 
-  const summaryText = String(item?.text || tm.reason || '').trim();
-  const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
-  if (summaryText && summaryText !== effectiveProposal) {
+  const {text: summary} = dedupeDesignConfirmProposal(summaryText, precedingReplyText);
+  if (summary && summary !== proposalText) {
     const summaryEl = document.createElement('div');
     summaryEl.className = 'team-design-summary';
     if (typeof renderMarkdown === 'function') {
       summaryEl.classList.add('markdown');
-      renderMarkdown(summaryEl, summaryText, [], {sessionId});
+      renderMarkdown(summaryEl, summary, [], {sessionId});
     } else {
-      summaryEl.textContent = summaryText;
+      summaryEl.textContent = summary;
     }
     textWrap.append(summaryEl);
   }
 
-  if (effectiveProposal) {
+  if (proposalText) {
     const proposal = document.createElement('div');
     proposal.className = 'team-design-proposal markdown';
     if (typeof renderMarkdown === 'function') {
-      renderMarkdown(proposal, effectiveProposal, [], {sessionId});
+      renderMarkdown(proposal, proposalText, [], {sessionId});
     } else {
-      proposal.textContent = effectiveProposal;
+      proposal.textContent = proposalText;
     }
     textWrap.append(proposal);
   }
 
-  if (Array.isArray(wavePreview) && wavePreview.length > 0) {
+  if (wavePreview.length) {
     const details = document.createElement('details');
     details.className = 'team-design-wave-preview';
-    details.open = true;
+    details.open = isCurrentPause;
     const summary = document.createElement('summary');
     summary.className = 'team-design-wave-summary';
     summary.textContent = `待派发编码任务（${wavePreview.length} 项）`;
@@ -22982,9 +23029,10 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
     details.append(summary, list);
     textWrap.append(details);
   }
+  return true;
 }
 
-function renderTeamEventCard(item, sessionId) {
+function renderTeamEventCard(item, sessionId, renderContext = null) {
   const tm = item.team_meta || {};
   if (tm.kind === 'mode_divider') {
     const divider = document.createElement('div');
@@ -23069,7 +23117,10 @@ function renderTeamEventCard(item, sessionId) {
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
     if (isDesignConfirm) {
-      renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId);
+      if (!renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext)) {
+        card.hidden = true;
+        return card;
+      }
     } else if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
@@ -24021,6 +24072,7 @@ function scrollToTeamMessageElement(container, target, highlight) {
       }, 1800);
     }
     const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof conversationScroller !== 'undefined') conversationScroller?.detach?.();
     target.scrollIntoView({behavior: reducedMotion ? 'instant' : 'smooth', block: 'center'});
     return true;
   }
@@ -24135,9 +24187,19 @@ function reconcileTeamGateFromMessages(task) {
   return true;
 }
 
+function keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight) {
+  if (bar && (bar.hidden !== previousHidden || (bar.offsetHeight ?? 0) !== previousHeight)
+      && typeof conversationScroller !== 'undefined') conversationScroller?.keepBottomIfNear?.();
+}
+
 function renderTeamGateRulingState(sid) {
   if (typeof renderList === 'function') renderList(false, true);
-  if (selected === sid) showTask();
+  if (selected !== sid) return;
+  const bar = $('team-gate-ruling-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
+  showTask();
+  keepBottomAfterTeamBarChange(bar || $('team-gate-ruling-bar'), previousHidden, previousHeight);
 }
 
 function renderTeamGateRulingBar(task) {
@@ -24242,7 +24304,6 @@ function renderTeamGateRulingBar(task) {
     pendingTeamGateRulings.set(requestKey, ruling);
     applyTeamGateRuling(current, ruling);
     accept.disabled = rework.disabled = true;
-    bar.hidden = true;
     renderTeamGateRulingState(sid);
 
     let data;
@@ -25179,11 +25240,14 @@ function renderTeamAcceptanceBar(task) {
     && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
   if (!sid || (!task?.team?.enabled && !items.length)) {
     if (bar) {
       bar.hidden = true;
       bar._acceptanceKey = '';
       bar.replaceChildren();
+      keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
     return;
   }
@@ -25246,6 +25310,7 @@ function renderTeamAcceptanceBar(task) {
   bar.replaceChildren(summary);
   if (!state.expanded) {
     bar._acceptancePanel = null;
+    keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     return;
   }
   const panel = teamAcceptanceElement('div', 'team-acceptance-panel');
@@ -25377,6 +25442,7 @@ function renderTeamAcceptanceBar(task) {
   panel.scrollTop = previousScroll;
   const nextFocus = buttons.get(focusKey);
   if (nextFocus && !nextFocus.disabled) nextFocus.focus?.({preventScroll: true});
+  keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 
 function renderTeamFlowBar(task) {
@@ -25384,6 +25450,8 @@ function renderTeamFlowBar(task) {
   renderTeamAcceptanceBar(task);
   const conv = $('conversation');
   let bar = $('team-flow-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
   const hideBar = () => {
     if (bar) {
       if (bar._flowTrack && lastTeamFlowSessionId && !bar._flowTrack.hidden) {
@@ -25404,6 +25472,7 @@ function renderTeamFlowBar(task) {
         bar._flowSummary.replaceChildren();
       }
       if (!bar._flowTrack) bar.replaceChildren();
+      keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
     lastTeamFlowRenderKey = '';
     lastTeamFlowNodesKey = '';
@@ -25686,6 +25755,7 @@ function renderTeamFlowBar(task) {
   lastTeamFlowSessionId = sid;
   lastTeamFlowNodesKey = showTrack ? nodesKey : '';
   lastTeamFlowRenderKey = renderKey;
+  keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 // Single-session sharing modal (owner side) and guest-mode helpers.
 
@@ -30586,7 +30656,7 @@ function worktreeConflictTriggerNode(item){
   return note
 }
 
-function messageNode(item,msgKey=''){
+function messageNode(item,msgKey='',renderContext=null){
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
@@ -30595,7 +30665,7 @@ function messageNode(item,msgKey=''){
   if(item.worktree_conflict_child===true&&item.role==='user')return worktreeConflictTriggerNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
-    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
+    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid,renderContext)
   }
   const questionPrompt=isQuestionPromptBubble(item);
   const questionCommentary=questionPrompt&&item.phase!=='final_answer';
@@ -32458,6 +32528,7 @@ function scrollToPendingWorktreeBatch(){
     if(selected===target.sessionId&&target.epoch===worktreeEpoch()&&card.parentNode===messages){
       card.tabIndex=-1;
       card.focus?.({preventScroll:true});
+      if(typeof conversationScroller!=='undefined')conversationScroller?.detach?.();
       card.scrollIntoView({block:'nearest'})
     }
   };
@@ -32555,6 +32626,23 @@ function renderWorktreeConflictProcess(groupSteps,nodes,keep,currentTask,isLates
 }
 
 let lastConversationRender=null;
+
+function precedingDesignReplyText(groups,nodes,index){
+  for(let i=index-1;i>=0;i--){
+    const group=groups[i],item=group.items?.[0];
+    if(!item||group.conflictProcess||group.deployProcess||item.worktree_conflict_child||
+      item.worktree_conflict_trigger||item.worktree_deploy_child)return '';
+    if(item.kind==='compaction'&&group.items.every(entry=>entry.kind==='compaction'))continue;
+    const kind=item.team_meta?.kind||item.kind;
+    if(kind==='checkpoint'&&item.team_meta?.checkpoint_kind==='service_restart'&&nodes[i]?.hidden)continue;
+    if(item.role!=='assistant'||item.phase!=='final_answer'||group.questionPrompt||
+      group.processLike||group.orchestration||item.team_meta?.is_intermediate===true||nodes[i]?.hidden||
+      teamConversationCards.has(kind)||teamOrchestrationBoundaries.has(kind)||
+      teamOrchestrationBoundaries.has(item.kind)||teamProcessKinds.has(item.kind))return '';
+    return String(item.text||'').trim();
+  }
+  return '';
+}
 
 function syncWorktreeConflictConversation(task){
   const previous=lastConversationRender;
@@ -32717,21 +32805,27 @@ function renderConversation(){
   let attachedLiveSubagents=false;
   let hasLiveProcess=false;
   const business=[],conflict=[];
-  for(const group of groups){
+  for(const [index,group] of groups.entries()){
     keep.add(group.key);
+    const checkpoint=group.items?.[0]?.team_meta;
+    const renderContext=checkpoint?.kind==='checkpoint'&&checkpoint.checkpoint_kind==='design_confirm'&&
+      !group.conflictProcess&&!group.items[0].worktree_deploy_child
+      ?{precedingReplyText:precedingDesignReplyText(groups,nodes,index)}:null;
     const isLive=!!(group.process&&sessionRunning&&!conflictRunning&&group===lastServerGroup);
     if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
     const teamPauseSig = currentTask?.team
-      ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}`
+      ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}:${currentTask.team.checkpoint?.kind || ''}`
       : '';
     const turnSignatures=group.conflictProcess&&!group.conflictInteraction?conflict:business;
     const signatures=(group.items||[group.optimistic]).map(item=>{
       const base=JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value);
       turnSignatures.push(base);
-      return item?.team_meta?.kind==='checkpoint'?`${base}|cp:${teamPauseSig}`:base;
+      if(item?.team_meta?.kind!=='checkpoint')return base;
+      const replySig=renderContext?JSON.stringify(renderContext.precedingReplyText):'';
+      return `${base}|cp:${teamPauseSig}${replySig?'|preceding:'+replySig:''}`;
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
@@ -32748,7 +32842,7 @@ function renderConversation(){
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
       const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
-        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key);
+        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key,renderContext);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
@@ -32837,10 +32931,10 @@ function renderConversation(){
       !sameMessages(previous.conflictView,conflictView)));
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
     conflictStatus:conflictStatusSignature,preserveViewport};
+  if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
   conversationScroller.afterRender({preserveViewport});
   scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
-  if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }
 
 const markedReadStamps=new Map();
@@ -33113,9 +33207,9 @@ async function loadMessages(){
     if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+      showSync();
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
       if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-      showSync();
       maybeMarkSelectedRead(true);
       return
     }
@@ -33125,9 +33219,9 @@ async function loadMessages(){
     if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
     if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
     pruneOptimisticForSelected(id);
+    showSync();
     renderConversation();
     if(typeof showTask==='function')showTask();
-    showSync();
     maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
@@ -33163,11 +33257,13 @@ function syncText(){
 function showSync(){
   const el=$('sync-state');
   if(!el)return;
-  const text=syncText();
-  el.textContent=text;
-  el.hidden=!text;
+  const text=syncText(),hidden=!text;
+  const textChanged=el.textContent!==text,visibilityChanged=el.hidden!==hidden;
+  if(textChanged)el.textContent=text;
+  if(visibilityChanged)el.hidden=hidden;
   el.classList.toggle('error',syncFailed&&!!text);
-  el.classList.toggle('loading',!syncFailed&&!!text)
+  el.classList.toggle('loading',!syncFailed&&!!text);
+  if((textChanged||visibilityChanged)&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
 }
 
 const inflightPrefetches=new Map();
@@ -35159,8 +35255,14 @@ function mobileComposerAttention(){
   return mobileComposerActionIds.some(id=>!!mobileChromeVisible(id))?'待处理':''
 }
 
+function toggleMobileChromeClass(el,name,enabled){
+  if(!el||el.classList.contains(name)===enabled)return;
+  el.classList.toggle(name,enabled);
+  if(typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
+}
+
 function setMobileAuxOpen(open){
-  $('shell')?.classList.toggle('mobile-aux-open',open);
+  toggleMobileChromeClass($('shell'),'mobile-aux-open',open);
   $('mobile-aux-toggle')?.setAttribute('aria-expanded',String(open));
   if(!open&&mobileChromeVisible('chat-search-bar')&&typeof closeChatSearch==='function')closeChatSearch();
   if(!open&&mobileChromeVisible('detail-more-menu')&&typeof closeDetailMore==='function')closeDetailMore()
@@ -35168,12 +35270,12 @@ function setMobileAuxOpen(open){
 
 function setMobileHeaderCollapsed(collapsed){
   if(collapsed)setMobileAuxOpen(false);
-  $('shell')?.classList.toggle('mobile-header-collapsed',collapsed);
+  toggleMobileChromeClass($('shell'),'mobile-header-collapsed',collapsed);
   $('mobile-header-restore')?.setAttribute('aria-expanded',String(!collapsed))
 }
 
 function setMobileComposerToolsOpen(open){
-  $('composer-area')?.classList.toggle('mobile-composer-tools-open',open);
+  toggleMobileChromeClass($('composer-area'),'mobile-composer-tools-open',open);
   $('mobile-composer-tools-toggle')?.setAttribute('aria-expanded',String(open));
   if(!open){
     if(mobileChromeVisible('settings-panel')&&typeof closeSettings==='function')closeSettings();
@@ -35189,7 +35291,7 @@ function setMobileComposerCollapsed(collapsed){
     if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
     setMobileComposerToolsOpen(false)
   }
-  $('shell')?.classList.toggle('mobile-composer-collapsed',collapsed);
+  toggleMobileChromeClass($('shell'),'mobile-composer-collapsed',collapsed);
   $('mobile-compose-fab')?.setAttribute('aria-expanded',String(!collapsed));
   return true
 }
@@ -40092,6 +40194,7 @@ function select(id,markAsRead=false,opts=null){
     const head=$('detail-head'),composer=$('composer-area');
     if(head)head.hidden=false;
     if(composer)composer.hidden=false;
+    conversationScroller.reset();
     showCachedConversation(id,gen);
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
@@ -40156,7 +40259,14 @@ function navigateToTask(id,markAsRead=true){
     if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
-    if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
+    if(isMobileLayout()){
+      saveListScroll();
+      const shell=$('shell');
+      if(!shell.classList.contains('mobile-detail')){
+        shell.classList.add('mobile-detail');
+        conversationScroller?.keepBottomIfNear?.()
+      }
+    }
     const task=tasks.find(x=>x.session_id===id);
     if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
       const clean=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();

@@ -1732,7 +1732,33 @@ function isLegacyDesignProposal(text) {
     || /`+[^`]+`+|\*\*[^*]+\*\*|__[^_]+__|\|[^|]+\||<br\s*\/?>/i.test(text);
 }
 
-function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId) {
+function dedupeDesignConfirmProposal(proposalText, precedingReplyText) {
+  const normalize = (text) => String(text ?? '').replace(/\r\n?/g, '\n').trim();
+  const proposal = normalize(proposalText);
+  const reply = normalize(precedingReplyText);
+  if (proposal && reply) {
+    if (reply.includes(proposal)) return {text: '', hadPrecedingOverlap: true};
+    const prefix = proposal.endsWith('…') ? proposal.slice(0, -1).trimEnd() : '';
+    if (prefix && reply.length > prefix.length && reply.startsWith(prefix)) {
+      // The ledger caps the proposal at 7999 code points before adding the ellipsis.
+      const ledgerPrefix = normalize(Array.from(String(precedingReplyText).trim()).slice(0, 7999).join(''));
+      const prefixLength = Array.from(prefix).length;
+      if (prefix === ledgerPrefix || prefixLength === 7999) {
+        return {text: '', hadPrecedingOverlap: true};
+      }
+    }
+    if (proposal.startsWith(reply)) {
+      const suffix = proposal.slice(reply.length);
+      const tail = suffix.trim();
+      if (/^[ \t]*\n/.test(suffix) && /^###[ \t]+方案与施工契约[ \t]*(?:\n|$)/.test(tail)) {
+        return {text: tail, hadPrecedingOverlap: true};
+      }
+    }
+  }
+  return {text: proposal, hadPrecedingOverlap: false};
+}
+
+function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
   const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
     && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
   const designReason = tm.design_gate_reason ?? (cpMatched ? activeCp.design_gate_reason : '') ?? '';
@@ -1742,6 +1768,12 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   const wavePreview = Array.isArray(tm.pending_wave_preview)
     ? tm.pending_wave_preview
     : (cpMatched && Array.isArray(activeCp.pending_wave_preview) ? activeCp.pending_wave_preview : []);
+  const summaryText = String(item?.text || tm.reason || '').trim();
+  const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
+  const precedingReplyText = renderContext?.precedingReplyText;
+  const {text: proposalText, hadPrecedingOverlap} = dedupeDesignConfirmProposal(effectiveProposal, precedingReplyText);
+  if (!isCurrentPause && (hadPrecedingOverlap
+      || (!effectiveProposal && !wavePreview.length && precedingReplyText?.trim()))) return false;
 
   const head = document.createElement('div');
   head.className = 'team-checkpoint-head';
@@ -1760,35 +1792,34 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   }
   textWrap.append(head);
 
-  const summaryText = String(item?.text || tm.reason || '').trim();
-  const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
-  if (summaryText && summaryText !== effectiveProposal) {
+  const {text: summary} = dedupeDesignConfirmProposal(summaryText, precedingReplyText);
+  if (summary && summary !== proposalText) {
     const summaryEl = document.createElement('div');
     summaryEl.className = 'team-design-summary';
     if (typeof renderMarkdown === 'function') {
       summaryEl.classList.add('markdown');
-      renderMarkdown(summaryEl, summaryText, [], {sessionId});
+      renderMarkdown(summaryEl, summary, [], {sessionId});
     } else {
-      summaryEl.textContent = summaryText;
+      summaryEl.textContent = summary;
     }
     textWrap.append(summaryEl);
   }
 
-  if (effectiveProposal) {
+  if (proposalText) {
     const proposal = document.createElement('div');
     proposal.className = 'team-design-proposal markdown';
     if (typeof renderMarkdown === 'function') {
-      renderMarkdown(proposal, effectiveProposal, [], {sessionId});
+      renderMarkdown(proposal, proposalText, [], {sessionId});
     } else {
-      proposal.textContent = effectiveProposal;
+      proposal.textContent = proposalText;
     }
     textWrap.append(proposal);
   }
 
-  if (Array.isArray(wavePreview) && wavePreview.length > 0) {
+  if (wavePreview.length) {
     const details = document.createElement('details');
     details.className = 'team-design-wave-preview';
-    details.open = true;
+    details.open = isCurrentPause;
     const summary = document.createElement('summary');
     summary.className = 'team-design-wave-summary';
     summary.textContent = `待派发编码任务（${wavePreview.length} 项）`;
@@ -1825,9 +1856,10 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
     details.append(summary, list);
     textWrap.append(details);
   }
+  return true;
 }
 
-function renderTeamEventCard(item, sessionId) {
+function renderTeamEventCard(item, sessionId, renderContext = null) {
   const tm = item.team_meta || {};
   if (tm.kind === 'mode_divider') {
     const divider = document.createElement('div');
@@ -1912,7 +1944,10 @@ function renderTeamEventCard(item, sessionId) {
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
     if (isDesignConfirm) {
-      renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId);
+      if (!renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext)) {
+        card.hidden = true;
+        return card;
+      }
     } else if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
@@ -2864,6 +2899,7 @@ function scrollToTeamMessageElement(container, target, highlight) {
       }, 1800);
     }
     const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof conversationScroller !== 'undefined') conversationScroller?.detach?.();
     target.scrollIntoView({behavior: reducedMotion ? 'instant' : 'smooth', block: 'center'});
     return true;
   }
@@ -2978,9 +3014,19 @@ function reconcileTeamGateFromMessages(task) {
   return true;
 }
 
+function keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight) {
+  if (bar && (bar.hidden !== previousHidden || (bar.offsetHeight ?? 0) !== previousHeight)
+      && typeof conversationScroller !== 'undefined') conversationScroller?.keepBottomIfNear?.();
+}
+
 function renderTeamGateRulingState(sid) {
   if (typeof renderList === 'function') renderList(false, true);
-  if (selected === sid) showTask();
+  if (selected !== sid) return;
+  const bar = $('team-gate-ruling-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
+  showTask();
+  keepBottomAfterTeamBarChange(bar || $('team-gate-ruling-bar'), previousHidden, previousHeight);
 }
 
 function renderTeamGateRulingBar(task) {
@@ -3085,7 +3131,6 @@ function renderTeamGateRulingBar(task) {
     pendingTeamGateRulings.set(requestKey, ruling);
     applyTeamGateRuling(current, ruling);
     accept.disabled = rework.disabled = true;
-    bar.hidden = true;
     renderTeamGateRulingState(sid);
 
     let data;
@@ -4022,11 +4067,14 @@ function renderTeamAcceptanceBar(task) {
     && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
   if (!sid || (!task?.team?.enabled && !items.length)) {
     if (bar) {
       bar.hidden = true;
       bar._acceptanceKey = '';
       bar.replaceChildren();
+      keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
     return;
   }
@@ -4089,6 +4137,7 @@ function renderTeamAcceptanceBar(task) {
   bar.replaceChildren(summary);
   if (!state.expanded) {
     bar._acceptancePanel = null;
+    keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     return;
   }
   const panel = teamAcceptanceElement('div', 'team-acceptance-panel');
@@ -4220,6 +4269,7 @@ function renderTeamAcceptanceBar(task) {
   panel.scrollTop = previousScroll;
   const nextFocus = buttons.get(focusKey);
   if (nextFocus && !nextFocus.disabled) nextFocus.focus?.({preventScroll: true});
+  keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 
 function renderTeamFlowBar(task) {
@@ -4227,6 +4277,8 @@ function renderTeamFlowBar(task) {
   renderTeamAcceptanceBar(task);
   const conv = $('conversation');
   let bar = $('team-flow-bar');
+  const previousHidden = bar?.hidden ?? true;
+  const previousHeight = bar?.offsetHeight ?? 0;
   const hideBar = () => {
     if (bar) {
       if (bar._flowTrack && lastTeamFlowSessionId && !bar._flowTrack.hidden) {
@@ -4247,6 +4299,7 @@ function renderTeamFlowBar(task) {
         bar._flowSummary.replaceChildren();
       }
       if (!bar._flowTrack) bar.replaceChildren();
+      keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
     lastTeamFlowRenderKey = '';
     lastTeamFlowNodesKey = '';
@@ -4529,4 +4582,5 @@ function renderTeamFlowBar(task) {
   lastTeamFlowSessionId = sid;
   lastTeamFlowNodesKey = showTrack ? nodesKey : '';
   lastTeamFlowRenderKey = renderKey;
+  keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
