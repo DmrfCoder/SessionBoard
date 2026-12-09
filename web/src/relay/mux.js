@@ -2,7 +2,7 @@
 
 import {
   ErrorCode, FLAG_END_STREAM, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATH_BYTES, MAX_RECORD_PLAINTEXT,
-  MAX_STREAM_ID, MAX_WINDOW, METHOD_NAMES, METHODS, MuxType, PING_SIZE, REQUEST_HEADERS, RESPONSE_HEADERS,
+  MAX_STREAM_ID, MAX_WINDOW, METHOD_NAMES, METHODS, MuxType, PING_SIZE, requestHeadersFor, responseHeadersFor,
 } from './constants.js';
 import { Reader, asciiBytes, asciiText, concat, nameField, readName, toBytes, u8, u16, u32, u64 } from './bytes.js';
 import { RelayProtocolError } from './errors.js';
@@ -62,15 +62,16 @@ export function encodeWindow(streamId, increment) {
   if (!Number.isInteger(increment) || increment < 1 || increment > MAX_WINDOW) throw new RangeError('window increment');
   return concat(head(MuxType.WINDOW, streamId), u32(increment));
 }
-export function encodeRequest(streamId, method, path, headers, bodyLength) {
+export function encodeRequest(streamId, method, path, headers, bodyLength, version = 1) {
   const pathBytes = asciiBytes(path);
   if (!(method in METHODS) || !validPath(pathBytes) || streamId < 1 || streamId > MAX_STREAM_ID) throw new TypeError('invalid request');
   return concat(head(MuxType.REQUEST, streamId), u8(METHODS[method]), u32(bodyLength), u16(pathBytes.length), pathBytes,
-    encodeHeaders(headers, REQUEST_HEADERS));
+    encodeHeaders(headers, requestHeadersFor(version)));
 }
-export function encodeResponse(streamId, status, headers, endStream) {
+export function encodeResponse(streamId, status, headers, endStream, version = 1) {
   if (!Number.isInteger(status) || status < 100 || status > 599) throw new TypeError('invalid status');
-  return concat(head(MuxType.RESPONSE, streamId), u16(status), u8(endStream ? FLAG_END_STREAM : 0), encodeHeaders(headers, RESPONSE_HEADERS));
+  return concat(head(MuxType.RESPONSE, streamId), u16(status), u8(endStream ? FLAG_END_STREAM : 0),
+    encodeHeaders(headers, responseHeadersFor(version)));
 }
 export const encodeData = (streamId, data, endStream) => concat(head(MuxType.DATA, streamId), u8(endStream ? FLAG_END_STREAM : 0), data);
 export const encodeCancel = (streamId, code) => concat(head(MuxType.CANCEL, streamId), u16(code));
@@ -81,7 +82,7 @@ function readFlags(reader) {
   return Boolean(flags & FLAG_END_STREAM);
 }
 
-export function parseFrame(data) {
+export function parseFrame(data, version = 1) {
   const bytes = toBytes(data);
   if (bytes.length > MAX_RECORD_PLAINTEXT) throw new RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'record plaintext too large');
   const reader = new Reader(bytes);
@@ -119,14 +120,14 @@ export function parseFrame(data) {
       const bodyLength = reader.u32();
       const pathBytes = reader.take(reader.u16());
       if (!method || !validPath(pathBytes)) throw protocolError('invalid request line');
-      frame = { type, streamId, method, bodyLength, path: asciiText(pathBytes), headers: readHeaders(reader, REQUEST_HEADERS) };
+      frame = { type, streamId, method, bodyLength, path: asciiText(pathBytes), headers: readHeaders(reader, requestHeadersFor(version)) };
       break;
     }
     case MuxType.RESPONSE: {
       const status = reader.u16();
       if (status < 100 || status > 599) throw protocolError('invalid status');
       const endStream = readFlags(reader);
-      frame = { type, streamId, status, endStream, headers: readHeaders(reader, RESPONSE_HEADERS) };
+      frame = { type, streamId, status, endStream, headers: readHeaders(reader, responseHeadersFor(version)) };
       break;
     }
     case MuxType.DATA: {

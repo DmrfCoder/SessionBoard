@@ -210,6 +210,22 @@ class _SearchCache:
                 self.cost -= removed_cost
 
 
+def _change_search_terms(change):
+    yield change.get('change_summary')
+    for commit in change.get('commits') or []:
+        if isinstance(commit, dict):
+            yield commit.get('subject')
+
+
+def _deployment_source_terms(sources):
+    for source in sources:
+        if isinstance(source, dict):
+            yield source.get('title')
+            yield from _change_search_terms(source)
+        elif isinstance(source, str):
+            yield source
+
+
 def _session_messages(board, task, cache, deadline):
     sid = task['session_id']
     if task.get('is_repo_integrator'):
@@ -223,7 +239,7 @@ def _session_messages(board, task, cache, deadline):
                 text = ' '.join(str(value) for value in (
                     row.get('source_title'), row.get('branch_name'), row.get('target_branch'),
                     row.get('target_commit') or row.get('merged_commit'), row.get('text'),
-                    *(source['title'] for source in row.get('source_sessions', [])),
+                    *_change_search_terms(row), *_deployment_source_terms(row.get('source_sessions') or []),
                 ) if value)
                 row = {**row, 'role': 'event', 'text': text}
             if message := _index_message(row):

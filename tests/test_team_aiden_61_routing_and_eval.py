@@ -1,0 +1,471 @@
+"""Unit tests for Plan A Aiden 6.1 routing, worker fallback, session rotation, and health eval."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from threading import Event
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import app_server_bridge
+import confirmation_gate
+import eval_team_health
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import team_orchestrator, teams
+from tatai.web import handler as web_handler
+
+
+class _IsolatedAidenTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.workspace = self.root / 'workspace'
+        self.data.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+        self.patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+        ]
+        for p in self.patches:
+            p.start()
+        app_server_bridge.clear_aiden_model_cooldowns()
+        with team_orchestrator._quota_lock:
+            team_orchestrator._quota_exhausted_until.clear()
+        followup_outbox._bump_cache()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+
+    def tearDown(self):
+        self.board.server_close()
+        app_server_bridge.clear_aiden_model_cooldowns()
+        with team_orchestrator._quota_lock:
+            team_orchestrator._quota_exhausted_until.clear()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+
+class PlanADynamicRoutingTests(_IsolatedAidenTestCase):
+    def test_no_aiden_gateway_leaves_all_roles_untouched(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None):
+            for role_id, action, brief, is_rev in (
+                ('1-2', 'ops', '跑全量单测并回报结果', False),
+                ('1-2', 'code', '修改一个小文案', False),
+                ('1-2', 'code', '按 review 修改', True),
+                ('qa', 'ops', '执行端到端验证', False),
+                ('2-1', 'code', '实现核心架构模块', False),
+            ):
+                item = (roles[role_id], brief, False, None, False, None, {}, {'action_mode': action})
+                routed = team_orchestrator._route_dynamic_delegation(
+                    item, '3-1', '2-2', team_cfg=cfg, is_revision=is_rev,
+                )
+                self.assertEqual(routed['model'], 'gpt-6.2-sol')
+                self.assertNotIn('aiden_route_tier', routed)
+                self.assertNotIn('aiden_fallback_from', routed)
+                self.assertNotIn('aiden_61_rework_escalated', routed)
+
+    def test_aiden_gateway_healthy_routes_1_2_and_qa_preserves_ops_low_and_never_touches_2_1_or_custom(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0):
+            # 1-2:ops routine keeps effort='low' AND routes to aiden_gw/gpt-6.1-sol
+            routed_ops = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], '跑全量单测并回报结果', False, None, False, None, {}, {'action_mode': 'ops'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_ops['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_ops['effort'], 'low')
+            self.assertEqual(routed_ops.get('ops_effort_optimized'), 'low')
+            self.assertEqual(routed_ops.get('aiden_route_tier'), 'aiden_primary')
+
+            # 1-2:code first round routes to aiden_gw/gpt-6.1-sol
+            routed_code = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], '补充单元测试', False, None, False, None, {}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_code['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_code.get('aiden_route_tier'), 'aiden_primary')
+
+            # @qa routes to aiden_gw/gpt-6.1-sol
+            routed_qa = team_orchestrator._route_dynamic_delegation(
+                (roles['qa'], '验收真机页面与接口', False, None, False, None, {}, {'action_mode': 'ops'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_qa['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_qa.get('aiden_route_tier'), 'aiden_primary')
+
+            # Rework escalation safety valve: 1-2:code with explicit is_rework=True stays on gpt-6.2-sol
+            routed_rework = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], '按 Review 意见返修', False, None, False, None, {}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=True,
+            )
+            self.assertEqual(routed_rework['model'], 'gpt-6.2-sol')
+            self.assertTrue(routed_rework.get('aiden_61_rework_escalated'))
+            self.assertNotIn('aiden_route_tier', routed_rework)
+
+            # Plan A narrowing: prior ops or another independent slice (is_revision=True, is_rework=False)
+            # MUST stay on aiden_gw/gpt-6.1-sol instead of falsely escalating to gpt-6.2-sol
+            routed_new_slice = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], '实现 Slice F 离线契约测试', False, None, False, None, {}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=False,
+            )
+            self.assertEqual(routed_new_slice['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_new_slice.get('aiden_route_tier'), 'aiden_primary')
+            self.assertFalse(routed_new_slice.get('aiden_61_rework_escalated'))
+
+            # _has_active_review_revise tracks unresolved REVISE vs PASS cleanly
+            self.assertFalse(team_orchestrator._has_active_review_revise({}))
+            self.assertFalse(team_orchestrator._has_active_review_revise({'s1': {'verdict': 'PASS'}}))
+            self.assertTrue(team_orchestrator._has_active_review_revise({
+                's1': {'verdict': 'PASS'},
+                's2': {'verdict': 'REVISE'},
+            }))
+
+            # 2-1:code NEVER routed to Aiden 6.1 (stays gpt-6.2-sol, effort=high)
+            routed_21 = team_orchestrator._route_dynamic_delegation(
+                (roles['2-1'], '实现后端调度模块', False, None, False, None, {}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_21['id'], '2-1')
+            self.assertEqual(routed_21['model'], 'gpt-6.2-sol')
+            self.assertEqual(routed_21['effort'], 'high')
+            self.assertNotIn('aiden_route_tier', routed_21)
+
+            # User-customized model on 1-2 is NEVER overridden
+            custom_role = dict(roles['1-2'], model='gpt-6.2-mini')
+            routed_custom = team_orchestrator._route_dynamic_delegation(
+                (custom_role, '跑单测', False, None, False, None, {}, {'action_mode': 'ops'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_custom['model'], 'gpt-6.2-mini')
+            self.assertNotIn('aiden_route_tier', routed_custom)
+
+    def test_role_routing_metadata_persists_aiden_fields(self):
+        meta = team_orchestrator._role_routing_metadata({
+            'level': '1-2',
+            'action_mode': 'code',
+            'aiden_route_tier': 'aiden_fallback',
+            'aiden_fallback_from': 'aiden_gw/gpt-6.1-sol',
+            'aiden_61_rework_escalated': True,
+        })
+        self.assertEqual(meta['aiden_route_tier'], 'aiden_fallback')
+        self.assertEqual(meta['aiden_fallback_from'], 'aiden_gw/gpt-6.1-sol')
+        self.assertTrue(meta['aiden_61_rework_escalated'])
+
+
+class CodexModelNormalizationAndLaunchTests(_IsolatedAidenTestCase):
+    def test_normalize_codex_model_effort_preserves_aiden_gw_models(self):
+        with patch.object(
+            self.board, 'available_models',
+            return_value=[{'id': 'gpt-6.2-sol', 'efforts': ['low', 'medium', 'high'], 'default_effort': 'medium'}],
+        ):
+            m1, e1 = team_orchestrator._normalize_codex_model_effort(self.board, 'aiden_gw/gpt-6.1-sol', 'low')
+            self.assertEqual((m1, e1), ('aiden_gw/gpt-6.1-sol', 'low'))
+
+            m2, e2 = team_orchestrator._normalize_codex_model_effort(self.board, 'aiden_gw/team-gpt-6.1', 'high')
+            self.assertEqual((m2, e2), ('aiden_gw/team-gpt-6.1', 'high'))
+
+            m3, e3 = team_orchestrator._normalize_codex_model_effort(self.board, 'aiden_gw/gpt-6.1-sol', 'invalid')
+            self.assertEqual((m3, e3), ('aiden_gw/gpt-6.1-sol', 'medium'))
+
+            m4, e4 = team_orchestrator._normalize_codex_model_effort(self.board, 'aiden_gw/gpt-6.1-sol', None)
+            self.assertEqual((m4, e4), ('aiden_gw/gpt-6.1-sol', 'medium'))
+
+            # Non-aiden unknown model still normalized to None
+            m5, _ = team_orchestrator._normalize_codex_model_effort(self.board, 'nonexistent-model', 'high')
+            self.assertIsNone(m5)
+
+    def test_launch_codex_worker_forces_cli_and_records_app_model(self):
+        root_sid = 'aiden-launch-cli'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        role = dict(
+            next(r for r in teams.active_roles(cfg) if r['id'] == '1-2'),
+            model='aiden_gw/gpt-6.1-sol',
+            effort='low',
+            harness='app',
+        )
+        fake_bridge = MagicMock()
+        fake_bridge.thread_ready.wait.return_value = True
+        fake_bridge.start_error = None
+        fake_bridge.task_id = 'codex-aiden-thread-1'
+
+        with patch.object(self.board, 'available_models', return_value=[{'id': 'gpt-6.2-sol', 'efforts': ['low', 'medium', 'high']}]), \
+             patch.object(team_orchestrator, 'codex_project_for', return_value=None), \
+             patch.object(team_orchestrator, 'AppServerBridge', return_value=fake_bridge) as mock_bridge_cls, \
+             patch.object(team_orchestrator, 'check_native_harness_ready') as mock_native:
+            worker_sid, _, actual_harness = team_orchestrator._launch_or_resume_codex_worker(
+                self.board, root_sid, role, str(self.workspace), '执行任务', '执行任务', [], None,
+            )
+        self.assertEqual(worker_sid, 'codex-aiden-thread-1')
+        self.assertEqual(actual_harness, 'cli')
+        mock_native.assert_not_called()
+        self.assertEqual(mock_bridge_cls.call_args.kwargs['model'], 'aiden_gw/gpt-6.1-sol')
+        bound = teams.get_team_session(root_sid)['workers']['1-2']
+        self.assertEqual(bound['app_model'], 'aiden_gw/gpt-6.1-sol')
+
+
+class AidenWorkerRuntimeFallbackTests(_IsolatedAidenTestCase):
+    def test_primary_fails_with_429_retries_team_61_without_marking_codex_exhausted(self):
+        root_sid = 'aiden-fb-1'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        teams.append_ledger_entry(root_sid, 'user', '测试网关降级')
+        role = dict(
+            next(r for r in teams.active_roles(cfg) if r['id'] == '1-2'),
+            model='aiden_gw/gpt-6.1-sol',
+            effort='medium',
+            action_mode='ops',
+            aiden_route_tier='aiden_primary',
+        )
+        seen_models = []
+
+        def fake_once(_board, _rsid, _cfg, step_role, _instr, **_opts):
+            seen_models.append(step_role.get('model'))
+            if step_role.get('model') == 'aiden_gw/gpt-6.1-sol':
+                raise RuntimeError('HTTP 429: upstream queue full')
+            return {'reply_meta': {'model': step_role.get('model')}, 'clean_reply': 'ok'}
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_execute_role_step_once', side_effect=fake_once):
+            res = team_orchestrator._execute_role_step(
+                self.board, root_sid, cfg, role, '跑测试', stop_event=Event(),
+            )
+        self.assertEqual(seen_models, ['aiden_gw/gpt-6.1-sol', 'aiden_gw/team-gpt-6.1'])
+        self.assertEqual(res['reply_meta']['model'], 'aiden_gw/team-gpt-6.1')
+        self.assertFalse(team_orchestrator.host_quota_exhausted('codex'))
+        self.assertTrue(app_server_bridge.is_aiden_model_in_cooldown('aiden_gw/gpt-6.1-sol'))
+        sys_entries = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'system']
+        self.assertTrue(any((e.get('meta') or {}).get('kind') == 'aiden_model_fallback' for e in sys_entries))
+
+    def test_both_aiden_models_fail_degrades_to_official_62_sol_without_marking_codex_exhausted(self):
+        root_sid = 'aiden-fb-2'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        teams.append_ledger_entry(root_sid, 'user', '测试双模型降级')
+        role = dict(
+            next(r for r in teams.active_roles(cfg) if r['id'] == 'qa'),
+            model='aiden_gw/gpt-6.1-sol',
+            effort='medium',
+            action_mode='ops',
+            aiden_route_tier='aiden_primary',
+        )
+        seen_models = []
+
+        def fake_once(_board, _rsid, _cfg, step_role, _instr, **_opts):
+            seen_models.append(step_role.get('model'))
+            if str(step_role.get('model') or '').startswith('aiden_gw/'):
+                raise RuntimeError('gateway rate limit exceeded (429)')
+            return {'reply_meta': {'model': step_role.get('model')}, 'clean_reply': 'ok'}
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_execute_role_step_once', side_effect=fake_once):
+            res = team_orchestrator._execute_role_step(
+                self.board, root_sid, cfg, role, '验收', stop_event=Event(),
+            )
+        self.assertEqual(seen_models, ['aiden_gw/gpt-6.1-sol', 'aiden_gw/team-gpt-6.1', 'gpt-6.2-sol'])
+        self.assertEqual(res['reply_meta']['model'], 'gpt-6.2-sol')
+        self.assertFalse(team_orchestrator.host_quota_exhausted('codex'))
+
+
+class CodexSessionProviderRotationTests(_IsolatedAidenTestCase):
+    def _run_step_with_prev_model(self, root_sid: str, prev_model: str | None, next_model: str, new_wsid: str):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        role = dict(
+            next(r for r in teams.active_roles(cfg) if r['id'] == '1-2'),
+            model=next_model,
+            effort='medium',
+            action_mode='code',
+        )
+        now = time.time()
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        self.board.sessions['old-codex-w'] = {
+            'session_id': 'old-codex-w', 'provider': 'codex', 'cwd': str(self.workspace),
+            'status': 'completed', 'context_tokens': 5_000, 'context_window': 200_000,
+            'total_tokens': 10_000, 'compaction_count': 0, 'last_activity_at': now, 'updated_at': now,
+        }
+        teams.bind_worker_session(root_sid, '1-2', 'old-codex-w', 'codex', 'old-codex-w', app_model=prev_model)
+        turn_seq = teams.append_ledger_entry(root_sid, 'user', '测试会话切换')
+        teams.advance_worker_cursor(root_sid, '1-2', turn_seq + 1)
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'):
+            return team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, role, '修改测试',
+                turn_start_seq=turn_seq,
+                worker_executor=lambda _r, _p, _i: ('完成', new_wsid),
+                stop_event=Event(),
+            )
+
+    def test_rotates_on_official_to_aiden_and_aiden_primary_to_fallback_and_reuses_same_aiden(self):
+        res1 = self._run_step_with_prev_model('rot-1', 'gpt-6.2-sol', 'aiden_gw/gpt-6.1-sol', 'new-w-1')
+        self.assertEqual(res1['worker_sid'], 'new-w-1')
+        self.assertTrue(res1['reply_meta'].get('session_rotated'))
+        self.assertEqual(res1['reply_meta'].get('rotation_reason'), 'model_provider_switch')
+
+        res2 = self._run_step_with_prev_model('rot-2', 'aiden_gw/gpt-6.1-sol', 'aiden_gw/team-gpt-6.1', 'new-w-2')
+        self.assertEqual(res2['worker_sid'], 'new-w-2')
+        self.assertTrue(res2['reply_meta'].get('session_rotated'))
+        self.assertEqual(res2['reply_meta'].get('rotation_reason'), 'model_provider_switch')
+
+        res3 = self._run_step_with_prev_model('rot-3', 'aiden_gw/gpt-6.1-sol', 'aiden_gw/gpt-6.1-sol', 'old-codex-w')
+        self.assertEqual(res3['worker_sid'], 'old-codex-w')
+        self.assertFalse(res3['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res3['reply_meta'].get('rotation_reason'))
+
+
+class EvalTeamHealthModelComparisonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, 'teams.sqlite3')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_model_comparison_aggregation_and_markdown_rendering(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-07 10:00:00')
+        assert base_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            'CREATE TABLE team_sessions (root_session_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, '
+            'state_json TEXT NOT NULL, updated_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'CREATE TABLE team_ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+            'entry_kind TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, meta_json TEXT, created_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('s1', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), base_ts),
+        )
+
+        def add(kind: str, *, role_id: str | None = None, text: str = '', meta: dict | None = None, offset: float = 0.0) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('s1', kind, role_id, text, json.dumps(meta) if meta is not None else None, base_ts + offset),
+            )
+
+        # Turn 1: 1-2:code on aiden_gw/gpt-6.1-sol -> REVISE -> rework escalated 1-2:code on gpt-6.2-sol -> PASS
+        #         plus 1-2:ops on aiden_gw/team-gpt-6.1 (fallback), qa on gpt-6.1-sol, and light gates
+        add('user', text='实现并测试模块', offset=0)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'aiden_gw/gpt-6.1-sol',
+            'changed_files': ['a.py'], 'turn_metrics': {'duration_ms': 40_000, 'input_tokens': 1000, 'output_tokens': 200},
+        }, offset=40)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'action_mode': 'review', 'verdict': 'REVISE',
+            'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 500, 'output_tokens': 100},
+        }, offset=60)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'aiden_61_rework_escalated': True,
+            'changed_files': ['a.py'], 'turn_metrics': {'duration_ms': 50_000, 'input_tokens': 1200, 'output_tokens': 300},
+        }, offset=110)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'action_mode': 'review', 'verdict': 'PASS',
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 400, 'output_tokens': 80},
+        }, offset=125)
+        add('system', role_id='1-2', text='fallback', meta={'kind': 'aiden_model_fallback'}, offset=126)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/team-gpt-6.1',
+            'aiden_fallback_from': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 300, 'output_tokens': 50},
+        }, offset=156)
+        add('role_reply', role_id='qa', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 45_000, 'input_tokens': 500, 'output_tokens': 100},
+        }, offset=201)
+        add('gate', meta={'gate_tier': 'light', 'gate_verdict': 'PASS', 'model': 'gpt-6.1-sol'}, offset=210)
+        add('gate', meta={'gate_tier': 'light', 'gate_verdict': 'REJECT', 'model': 'gpt-6.2-sol'}, offset=220)
+        add('gate', meta={
+            'gate_tier': 'light', 'gate_verdict': 'ERROR', 'model': 'team-gpt-6.1',
+            'aiden_fallback_from': 'aiden_gw/gpt-6.1-sol',
+        }, offset=230)
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-07 09:50:00',
+            current_end_str='2026-12-07 10:30:00',
+            baseline_hours=0.0,
+        )
+        mc = report['current']['model_comparison']
+        b61 = mc['buckets']['gpt-6.1-sol']
+        bt61 = mc['buckets']['team-gpt-6.1']
+        b62 = mc['buckets']['gpt-6.2-sol']
+
+        self.assertEqual(b61['code_1_2_steps'], 1)
+        self.assertEqual(b61['code_1_2_revise_steps'], 1)
+        self.assertAlmostEqual(b61['code_1_2_revise_rate'], 1.0)
+        self.assertEqual(b61['qa_steps'], 1)
+        self.assertAlmostEqual(b61['qa_median_duration_sec'], 45.0)
+        self.assertEqual(b61['light_gate_total'], 1)
+        self.assertEqual(b61['light_gate_pass'], 1)
+
+        self.assertEqual(bt61['ops_1_2_steps'], 1)
+        self.assertAlmostEqual(bt61['ops_1_2_median_duration_sec'], 30.0)
+        self.assertEqual(bt61['light_gate_total'], 1)
+        self.assertEqual(bt61['light_gate_error'], 1)
+
+        self.assertEqual(b62['code_1_2_steps'], 1)
+        self.assertEqual(b62['code_1_2_revise_steps'], 0)
+        self.assertAlmostEqual(b62['code_1_2_revise_rate'], 0.0)
+        self.assertEqual(b62['light_gate_total'], 1)
+        self.assertEqual(b62['light_gate_reject'], 1)
+
+        self.assertEqual(mc['aiden_61_rework_escalated_count'], 1)
+        self.assertEqual(mc['aiden_fallback_count'], 2)
+
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('## 模型分层对照（6.1-sol vs 6.2-sol）', md)
+        self.assertIn('| gpt-6.1-sol | 1 (100.0%) | 0 (-) | 1 (45.0s) | 1 (1/0/0) |', md)
+        self.assertIn('| team-gpt-6.1 | 0 (-) | 1 (30.0s) | 0 (-) | 1 (0/0/1) |', md)
+        self.assertIn('| gpt-6.2-sol | 1 (0.0%) | 0 (-) | 0 (-) | 1 (0/1/0) |', md)
+        self.assertIn('返工自动升阶至 6.2 (`aiden_61_rework_escalated`) 1 次', md)
+        self.assertIn('网关模型降级 (`aiden_fallback`) 2 次', md)
+
+
+if __name__ == '__main__':
+    unittest.main()

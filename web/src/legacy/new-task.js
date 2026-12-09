@@ -148,7 +148,7 @@ async function awaitNewSession(data,stillCurrent=()=>true,onProgress=()=>{}){
 function openNewTask(preset={}){
   disposeWorktreeChoice(newTaskWorktree);
   newTaskWorktree=null;
-  if(preset.host)newTaskHost=preset.host;
+  newTaskHost=preset.host||'team';
   newTaskRoot=preset.root||'';
   folderView=null;
   newTaskFolderRequest?.abort();

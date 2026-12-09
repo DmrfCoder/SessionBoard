@@ -4,6 +4,7 @@
 function createConversationScroller(view, content){
   let following=true,frame=0,writtenTop=null,anchor=null,touching=false,hasNewWhileAway=false;
   let jumpingToBottom=false,jumpTimer=0;
+  let preservingViewport=false,renderAnchor=null;
   let contentHeight=0,viewWidth=0,viewHeight=0;
   const BOTTOM_EPS=8,SHOW_GAP=96;
   const gap=()=>view.scrollHeight-view.clientHeight-view.scrollTop;
@@ -32,7 +33,8 @@ function createConversationScroller(view, content){
   function capture(){
     const top=view.getBoundingClientRect().top;
     const node=[...content.children].find(node=>node.getBoundingClientRect().bottom>top);
-    return {key:node?.dataset.scrollKey,offset:node?node.getBoundingClientRect().top-top:0,top:view.scrollTop};
+    return {key:node?.dataset.scrollKey,viewportKey:node?.dataset.viewportKey,
+      offset:node?node.getBoundingClientRect().top-top:0,top:view.scrollTop};
   }
   function write(top){
     const target=Math.max(0,Math.min(top,view.scrollHeight-view.clientHeight));
@@ -43,9 +45,10 @@ function createConversationScroller(view, content){
   }
   function apply(){
     if(touching)return;
-    if(following){write(view.scrollHeight);anchor=null;hasNewWhileAway=false}
+    if(following&&!preservingViewport){write(view.scrollHeight);anchor=null;hasNewWhileAway=false}
     else if(anchor){
-      const node=[...content.children].find(node=>node.dataset.scrollKey===anchor.key);
+      const node=[...content.children].find(node=>preservingViewport&&anchor.viewportKey
+        ?node.dataset.viewportKey===anchor.viewportKey:node.dataset.scrollKey===anchor.key);
       if(node)write(view.scrollTop+node.getBoundingClientRect().top-view.getBoundingClientRect().top-anchor.offset);
       else write(anchor.top);
     }
@@ -66,6 +69,7 @@ function createConversationScroller(view, content){
   }
   function jumpToLatestSmooth(){
     clearJumpState();
+    preservingViewport=false;
     following=true;
     hasNewWhileAway=false;
     anchor=null;
@@ -115,12 +119,12 @@ function createConversationScroller(view, content){
     }
     following=dist<BOTTOM_EPS;
     if(following)hasNewWhileAway=false;
-    anchor=following?null:capture();
+    anchor=following&&!preservingViewport?null:capture();
     syncJumpButton();
   },{passive:true});
   view.addEventListener('wheel',event=>{if(event.deltaY<0)stopFollowing()},{passive:true});
   view.addEventListener('touchstart',()=>{touching=true;stopFollowing()},{passive:true});
-  const finishTouch=()=>{touching=false;if(gap()<BOTTOM_EPS){following=true;hasNewWhileAway=false;anchor=null}else{anchor=capture()}syncJumpButton()};
+  const finishTouch=()=>{touching=false;if(gap()<BOTTOM_EPS){following=true;hasNewWhileAway=false}anchor=following&&!preservingViewport?null:capture();syncJumpButton()};
   view.addEventListener('touchend',finishTouch,{passive:true});
   view.addEventListener('touchcancel',finishTouch,{passive:true});
   view.addEventListener('keydown',event=>{
@@ -138,8 +142,8 @@ function createConversationScroller(view, content){
       viewHeight=height;
       // Browser chrome, keyboard and composer resize are not new messages.
       // Writing scrollTop here can cause WKWebView to resize its viewport again.
-      if(geometryChanged){if(!following)anchor=capture();syncJumpButton();return}
-      if(grew){if(!following)hasNewWhileAway=true;schedule()}
+      if(geometryChanged){if(!following||preservingViewport)anchor=capture();syncJumpButton();return}
+      if(grew){if(!following&&!preservingViewport)hasNewWhileAway=true;schedule()}
     });
     observer.observe(view);
     observer.observe(content);
@@ -152,13 +156,20 @@ function createConversationScroller(view, content){
       following=true;
       hasNewWhileAway=false;
       touching=false;
+      preservingViewport=false;
+      renderAnchor=null;
       anchor=null;
       writtenTop=null;
       syncJumpButton();
     },
-    beforeRender(){if(!following)anchor=capture()},
-    afterRender(){apply();schedule()},
-    latest(){clearJumpState();following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    beforeRender(){renderAnchor=capture();if(!following)anchor=renderAnchor},
+    afterRender({preserveViewport=false}={}){
+      preservingViewport=preserveViewport&&!jumpingToBottom;
+      if(preservingViewport)anchor=renderAnchor||capture();
+      renderAnchor=null;
+      apply();schedule()
+    },
+    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
     keepBottomIfNear(){if(following){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{frame=0;if(following&&!touching)apply()})}}
   };
 }

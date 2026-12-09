@@ -10,6 +10,7 @@ from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
+from tatai.core.prompts import editable_prompt
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_entry
 
@@ -51,13 +52,27 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         )
 
     def _on_codex_complete(active_bridge):
+        with board.lock:
+            fstate = board.followups.get(session_id) or {}
+            if fstate.get('bridge') is active_bridge:
+                steered_ids = tuple(fstate.get('steered_request_ids') or ())
+                steered_prompts = tuple(fstate.get('steered_prompts') or ())
+            else:
+                steered_ids = steered_prompts = ()
+        for steered_id in steered_ids:
+            followup_outbox.sync_from_followup(session_id, steered_id, status='completed')
         if stage == 'restating':
             return
         if active_bridge.task_id != session_id:
+            # The bridge records the text before waking the HTTP thread, so this also
+            # covers a completion arriving before that thread updates the follow-up state.
+            if active_bridge.steered_prompts:
+                steered_prompts = tuple(editable_prompt(text) or '（查看图片）' for text in active_bridge.steered_prompts)
+            handoff_prompt = '\n\n'.join((clean_prompt, *steered_prompts)) if steered_prompts else clean_prompt
             cli_continuations.record_completed_cli_turn(
                 session_id,
                 'codex',
-                prompt=clean_prompt,
+                prompt=handoff_prompt,
                 summary=active_bridge.latest_agent_text,
                 cli_id=active_bridge.task_id,
             )

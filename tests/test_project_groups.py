@@ -77,6 +77,40 @@ class ProjectGroupsTest(unittest.TestCase):
         project_groups.apply(tasks, {root: '增长'})
         self.assertEqual({t['project_name'] for t in tasks}, {'增长'})
 
+    def test_symlink_and_real_path_merge_into_single_project_group(self):
+        real_repo = self.folder('volumes/jofun-eat')
+        (Path(real_repo) / '.git').mkdir()
+        real_sub = self.folder('volumes/jofun-eat/apps/ios')
+        link_parent = Path(self.folder('cdProjects'))
+        link_repo = link_parent / 'jofun-eat'
+        link_repo.symlink_to(real_repo)
+        link_sub = str(link_repo / 'apps/ios')
+
+        tasks = [
+            {'session_id': 'c1', 'provider': 'codex', 'cwd': str(link_repo), 'project_name': 'eat'},
+            {'session_id': 'a1', 'provider': 'claude', 'cwd': link_sub, 'project_name': 'ios'},
+            {'session_id': 'g1', 'provider': 'antigravity', 'cwd': real_repo, 'project_name': 'jofun-eat'},
+            {'session_id': 'a2', 'provider': 'claude', 'cwd': real_sub, 'project_name': 'ios'},
+        ]
+        project_groups.apply(tasks, {str(link_repo): 'eat'})
+        self.assertEqual({t['project_root'] for t in tasks}, {real_repo})
+        self.assertEqual({t['project_name'] for t in tasks}, {'eat'})
+
+    def test_non_git_symlink_and_real_path_merge_with_codex_root(self):
+        real_dir = self.folder('volumes/MoneyManager')
+        real_sub = self.folder('volumes/MoneyManager/ios')
+        link_parent = Path(self.folder('cdProjects'))
+        link_dir = link_parent / 'MoneyManager'
+        link_dir.symlink_to(real_dir)
+
+        tasks = [
+            {'session_id': 'c1', 'provider': 'codex', 'cwd': str(link_dir)},
+            {'session_id': 'a1', 'provider': 'claude', 'cwd': real_sub},
+        ]
+        project_groups.apply(tasks, {str(link_dir): '记账'})
+        self.assertEqual({t['project_root'] for t in tasks}, {real_dir})
+        self.assertEqual({t['project_name'] for t in tasks}, {'记账'})
+
 
 if __name__ == '__main__':
     unittest.main()

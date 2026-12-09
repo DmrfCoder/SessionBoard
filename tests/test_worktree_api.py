@@ -275,7 +275,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertIsNone(worktree_handlers.bound_worktree(self.board, deploy_sid))
             prompt = self.board.followups[deploy_sid]['bridge'].prompt
             for value in (commit, str(self.repo), '修改代码并安装 Tower', 'make macos-install',
-                          'git add -A', 'git commit', '暂不自动 git push'):
+                          'git add -A', 'git commit', 'Tower 会在验收后推送部署期间产生的主干提交'):
                 self.assertIn(value, prompt)
             self.assertEqual((self.repo / 'deployable.txt').read_text(), 'changes to deploy')
             self.assertEqual(launched, [str(checkout), str(self.repo)])
@@ -452,6 +452,21 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(self.git(self.repo, 'show', f'HEAD:{host}.txt').stdout, f'{host}: new file')
                 self.assertEqual(self.git(self.repo, 'show', 'HEAD:example.txt').stdout, f'{host}: tracked edit')
         self.assertEqual(self.git(remote, 'for-each-ref').stdout, '')
+
+    def test_main_deploy_hook_pushes_auto_commit_to_configured_upstream(self):
+        remote = self.root / 'remote.git'
+        self.git(self.repo, 'init', '--bare', str(remote))
+        self.git(self.repo, 'remote', 'add', 'origin', str(remote))
+        self.git(self.repo, 'push', '-u', 'origin', 'HEAD:refs/heads/release/stable')
+        sid = self.session(provider='codex')
+        self.deploy_hook(sid, 'codex', native=sid)
+        self.board.sessions[sid]['status'] = 'completed'
+        (self.repo / 'example.txt').write_text('fully deployed release')
+        self.dispatch_auto_merges()
+        receipt = self.sessions()[sid]['post_deploy_commit']
+        head = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        self.assertEqual((receipt['state'], receipt['pushed'], receipt['commit']), ('committed', True, head))
+        self.assertEqual(self.git(remote, 'rev-parse', 'refs/heads/release/stable').stdout.strip(), head)
 
     def test_main_deploy_from_hidden_worker_waits_for_root_completion(self):
         sid = self.session()
@@ -1001,6 +1016,109 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call(f'/api/sessions/{sid}/read', {})[0], 200)
         self.assertFalse(self.sessions()[sid]['unread'])
 
+    def recovery_integrator(self):
+        # Keep requests queued deterministically; these tests never start a real host.
+        self.enterContext(patch('tatai.core.dispatch.wake_worktree_waiters'))
+        self.enterContext(patch('tatai.core.board.wake_worktree_waiters'))
+        row = worktree_integrator.ensure_repo_integrator(self.store, self.repo)
+        return row['session_id']
+
+    def block_integrator(self, sid):
+        row = worktree_integrator.integrator_row(self.board, sid)
+        batch = {
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 1, 'batch_size': 0, 'kind': 'deploy',
+            'state': 'blocked', 'target_branch': 'main',
+            'target_commit': self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(),
+            'run_session_id': None, 'launch_id': str(uuid.uuid4()), 'job_ids': [],
+            'source_sessions': [], 'sources': [], 'message': '推送失败', 'error_detail': 'remote rejected',
+            'queued_at': time.time(), 'started_at': None, 'completed_at': time.time(),
+            'post_deploy_commit': None,
+        }
+        self.store.update_repo_integrator(str(self.repo), status='blocked',
+                                         meta={**row['meta'], 'batches': [batch]})
+        return batch
+
+    def test_integrator_recovery_http_queue_cancel_and_dismiss(self):
+        sid = self.recovery_integrator()
+        batch = self.block_integrator(sid)
+        url = self.worktree_url(sid, 'integrator-troubleshoot')
+        self.assertEqual(self.call(url, {'batch_id': 'stale'})[0], 409)
+        code, body = self.call(url, {'batch_id': batch['batch_id'], 'prompt': '检查推送权限',
+                                     'model': 'model-test', 'effort': 'high'})
+        self.assertEqual((code, body['integrator_action']), (202, 'troubleshoot'))
+        manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+        self.assertEqual((manual['target_batch_id'], manual['prompt'], manual['model'], manual['effort']),
+                         (batch['batch_id'], '检查推送权限', 'model-test', 'high'))
+        for action in ('integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker'):
+            self.assertEqual(self.call(self.worktree_url(sid, action), {})[0], 409, action)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.assertIsNone(worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request'])
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 409)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-dismiss-blocker'),
+                                   {'batch_id': batch['batch_id']})[0], 200)
+        row = worktree_integrator.integrator_row(self.board, sid)
+        self.assertEqual(row['status'], 'idle')
+        self.assertTrue(row['meta']['batches'][0]['dismissed'])
+        self.assertIsNone(self.sessions()[sid]['integrator']['blocked_batch'])
+        missing = self.worktree_url(str(uuid.uuid4()), 'integrator-troubleshoot')
+        self.assertEqual(self.call(missing, {})[0], 404)
+
+    def test_integrator_deploy_skip_remote_sync_is_request_local_boolean(self):
+        sid = self.recovery_integrator()
+        url = self.worktree_url(sid, 'integrator-deploy')
+        settings = self.call('/api/worktrees')[1]['settings']
+        for invalid in ('true', 1, None, []):
+            self.assertEqual(self.call(url, {'skip_remote_sync': invalid})[0], 400)
+        self.assertEqual(self.call(url, {'skip_remote_sync': True})[0], 202)
+        manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+        self.assertTrue(manual['skip_remote_sync'])
+        self.assertEqual(self.call('/api/worktrees')[1]['settings'], settings)
+        self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.assertEqual(self.call(url, {})[0], 202)
+        self.assertFalse(worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']['skip_remote_sync'])
+
+    def test_integrator_followup_http_routes_modes_and_conflicts(self):
+        sid = self.recovery_integrator()
+        url = f'/api/sessions/{sid}/followup'
+        for invalid in ({'prompt': '检查', 'image_ids': ['image']}, {'prompt': '检查', 'mode': 'bad'}, {}):
+            self.assertEqual(self.call(url, invalid)[0], 400)
+        for mode, kind in (('followup', 'troubleshoot'), ('troubleshoot', 'troubleshoot'), ('deploy', 'deploy')):
+            code, body = self.call(url, {'prompt': '检查主仓', 'mode': mode})
+            self.assertEqual((code, body['integrator_action']), (202, kind))
+            manual = worktree_integrator.integrator_row(self.board, sid)['meta']['manual_request']
+            self.assertEqual((manual['kind'], manual['prompt']), (kind, '检查主仓'))
+            self.assertEqual(self.call(url, {'prompt': '继续'})[0], 409)
+            self.assertEqual(self.call(self.worktree_url(sid, 'integrator-cancel-queue'), {})[0], 200)
+        self.store.update_repo_integrator(str(self.repo), active_batch_id='running-batch', status='deploying')
+        for target in (url, *(self.worktree_url(sid, op) for op in (
+                'integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'))):
+            self.assertEqual(self.call(target, {'prompt': '继续'})[0], 409, target)
+
+    def test_integrator_recovery_http_guest_query_origin_and_json_guards(self):
+        sid = self.recovery_integrator()
+        urls = [f'/api/sessions/{sid}/followup', *(self.worktree_url(sid, op) for op in (
+            'integrator-deploy', 'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'))]
+        with patch.object(Handler, 'current_principal',
+                          return_value=SimpleNamespace(kind='share_guest', authenticated=True)):
+            for url in urls:
+                self.assertEqual(self.call(url, {'prompt': '检查'})[0], 403, url)
+        for url in urls:
+            self.assertEqual(self.call(url + '?batch_id=x', {'prompt': '检查'})[0], 400, url)
+            self.assertEqual(self.call(url, {'prompt': '检查'}, extra_headers={'Origin': 'https://evil.invalid'})[0], 403)
+        url = urls[0]
+        self.assertEqual(self.call(url, [1])[0], 400)
+        from tatai.web.limits import MAX_PROMPT_BODY
+        self.assertEqual(self.call(url, {'prompt': 'x' * MAX_PROMPT_BODY})[0], 400)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        try:
+            conn.request('POST', url, body=b'{invalid', headers={
+                'Origin': f'http://127.0.0.1:{self.port}', 'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 400)
+            response.read()
+        finally:
+            conn.close()
+
     def test_idle_gc_preserves_busy_dirty_external_and_follows_up_from_main(self):
         ready = self.session(status='completed')
         dirty = self.session(status='completed')
@@ -1041,30 +1159,39 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.mock_codex()
         defaults = {
             'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
+            'sync_remote_before_deploy': True,
         }
-        self.assertEqual(self.call('/api/worktrees')[1]['settings'], defaults)
+        listing = self.call('/api/worktrees')[1]
+        self.assertEqual(listing['settings'], defaults)
+        self.assertTrue(listing['default_sync_remote_before_deploy'])
         preflight = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]
         self.assertEqual(preflight['settings'], defaults)
         self.assertTrue(preflight['default_auto_merge_on_complete'])
         self.assertTrue(preflight['default_auto_commit_main_after_deploy'])
+        self.assertTrue(preflight['default_sync_remote_before_deploy'])
         for invalid in ({}, {'auto_merge_on_complete': None}, {'auto_merge_on_complete': 1},
                         {'auto_merge_on_complete': 'false'}, {'auto_commit_main_after_deploy': None},
                         {'auto_commit_main_after_deploy': 0}, {'auto_commit_main_after_deploy': 'false'},
                         {'auto_commit_main_after_deploy': False, 'unexpected': True},
-                        {'enforce_isolated_writes': 'false'}):
+                        {'enforce_isolated_writes': 'false'}, {'sync_remote_before_deploy': 0},
+                        {'sync_remote_before_deploy': 'false'}, {'sync_remote_before_deploy': None}):
             self.assertEqual(self.call('/api/worktrees/settings', invalid)[0], 400)
         self.assertEqual(self.call('/api/worktrees/settings', {'auto_merge_on_complete': False}),
                          (200, {'ok': True, 'settings': {**defaults, 'auto_merge_on_complete': False}}))
-        disabled = {**defaults, 'auto_merge_on_complete': False, 'auto_commit_main_after_deploy': False}
-        self.assertEqual(self.call('/api/worktrees/settings', {'auto_commit_main_after_deploy': False}),
-                         (200, {'ok': True, 'settings': disabled}))
+        updates = {'auto_commit_main_after_deploy': False, 'sync_remote_before_deploy': False}
+        disabled = {**defaults, **updates, 'auto_merge_on_complete': False}
+        self.assertEqual(self.call('/api/worktrees/settings', updates), (200, {'ok': True, 'settings': disabled}))
         listing = self.call('/api/worktrees')[1]
         self.assertEqual(listing['settings'], disabled)
         self.assertFalse(listing['default_auto_commit_main_after_deploy'])
+        self.assertFalse(listing['default_sync_remote_before_deploy'])
         preflight = self.call('/api/worktrees/preflight', {'cwd': str(self.repo)})[1]
         self.assertEqual(preflight['settings'], disabled)
         self.assertFalse(preflight['default_auto_commit_main_after_deploy'])
         self.assertFalse(preflight['default_auto_merge_on_complete'])
+        self.assertFalse(preflight['default_sync_remote_before_deploy'])
+        enabled = self.call('/api/worktrees/settings', {'sync_remote_before_deploy': True})[1]['settings']
+        self.assertEqual(enabled, {**disabled, 'sync_remote_before_deploy': True})
         self.assertEqual(self.start_codex(worktree_mode='worktree', worktree_auto_merge=1)[0], 400)
         code, created = self.start_codex(worktree_mode='worktree', worktree_auto_merge=None)
         self.assertEqual(code, 201, created)
@@ -1485,7 +1612,8 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertEqual(self.call(url, {'deploy_after_merge': bad})[0], 400)
         self.assertEqual(self.call(url, {'deploy_after_merge': True, 'deploy_prompt': False})[0], 400)
         (checkout / 'manual.txt').write_text('merged before deployment\n')
-        first_head = self.commit(checkout, 'manual merge and deploy')
+        first_head = self.commit(checkout, 'Save Worktree changes')
+        job = worktree_handlers._create_turn_integration(self.store, self.store.get_worktree(sid))
         calls = []
 
         def start_deploy(launch, _handler):
@@ -1501,6 +1629,12 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assertEqual(body['record'], body['worktree'])
             self.assertEqual(body['worktree']['deferred_deploy']['source'], 'manual_merge_deploy')
             self.assertEqual(body['status'], 'cleaned')
+            self.assertTrue(body['merge_changes']['auto_saved_only'])
+            self.assertEqual(self.store.get_integration_job(job['job_id'])['meta']['merge_changes'],
+                             body['merge_changes'])
+            event = self.store.get_repo_integrator(str(self.repo))['meta']['events'][-1]
+            self.assertEqual((event['change_summary'], event['change_summary_source']),
+                             (payload['deploy_prompt'], 'deploy_summary'))
             self.dispatch_auto_merges()
             record = self.store.get_worktree(row['session_id'])
             handoff = record['meta']['deploy_handoff']

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tatai.remote import crypto_available  # noqa: E402
+from tatai.remote.constants import SUPPORTED_VERSIONS  # noqa: E402
 
 CRYPTO = crypto_available()
 requires_crypto = unittest.skipUnless(CRYPTO, 'cryptography 未安装：跳过中继协议测试（用 .venv/bin/python 运行）')
@@ -118,10 +119,10 @@ def pair(relay, now=T0, name='测试手机', link=None):
     return device, result.agent_public, conn_id
 
 
-def connect(relay, device, agent_public, now=T0, conn_id=None):
+def connect(relay, device, agent_public, now=T0, conn_id=None, versions=SUPPORTED_VERSIONS):
     """Handshake; returns (conn_id, device session, events from the agent)."""
     conn_id = conn_id or relay.open(now)
-    flow = DeviceHandshake(agent_id_for(agent_public), agent_public, device, SystemRandomness())
+    flow = DeviceHandshake(agent_id_for(agent_public), agent_public, device, SystemRandomness(), versions=versions)
     _, replies, _ = relay.send(conn_id, flow.start(), now)
     events, replies, control = relay.send(conn_id, flow.receive_reply(replies[0]), now)
     session = SecureSession('device', flow.result.keys, flow.result.version, now)
@@ -266,14 +267,15 @@ class PairingTest(unittest.TestCase):
         guess = DevicePairing(PairingLink(1, offer.agent_id, b'\x01' * 16), Identity.generate(), '攻击者',
                               SystemRandomness())
         hello = bytearray(guess.start())
-        hello[4 + 32:4 + 32 + 16] = offer.pairing_id   # header, version list, agent_id, then pairing_id
+        pairing_id_offset = 3 + hello[2] + 32   # header, version list, agent_id, then pairing_id
+        hello[pairing_id_offset:pairing_id_offset + 16] = offer.pairing_id
         conn_id = self.relay.open()
         _, replies, _ = self.relay.send(conn_id, bytes(hello))
         self.assertEqual(replies[0][1], InnerType.PAIR_REPLY)
         with self.assertRaises(RelayProtocolError) as caught:
             guess.receive_reply(replies[0])
         self.assertEqual(caught.exception.code, ErrorCode.PAIRING_FAILED)
-        _, replies, _ = self.relay.send(conn_id, bytes([1, InnerType.PAIR_AUTH]) + b'\x00' * 200)
+        _, replies, _ = self.relay.send(conn_id, bytes([replies[0][0], InnerType.PAIR_AUTH]) + b'\x00' * 200)
         self.assertEqual(alert_code(replies[0]), ErrorCode.PAIRING_FAILED)
         self.assertEqual(offer.failures, 1)
 
@@ -543,6 +545,7 @@ class HandshakeTest(unittest.TestCase):
 
     def test_handshake_opens_a_session_bound_to_the_device(self):
         conn_id, session = connect(self.relay, self.device, self.agent_public)
+        self.assertEqual(session.version, 2)
         opened = [e for e in session.handshake_events if isinstance(e, SessionOpened)]
         self.assertEqual(len(opened), 1)
         self.assertEqual(opened[0].device_id, crypto.sha256(b'tatai-relay-v1 device-id\x00' + self.device.public_raw))
@@ -586,7 +589,7 @@ class HandshakeTest(unittest.TestCase):
         flow = self._hello_flow()
         _, replies, _ = self.relay.send(self.relay.open(), flow.start())
         reply = bytearray(replies[0])
-        reply[4 + 65] ^= 1   # first byte of the agent nonce (after header, version list, ephemeral key)
+        reply[3 + reply[2] + 65] ^= 1   # first byte of the agent nonce after the version list and key
         with self.assertRaises(RelayProtocolError) as caught:
             flow.receive_reply(bytes(reply))
         self.assertEqual(caught.exception.code, ErrorCode.HANDSHAKE_FAILED)
@@ -623,9 +626,36 @@ class HandshakeTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, ErrorCode.UNSUPPORTED_VERSION)
 
     def test_no_common_version(self):
-        flow = self._hello_flow(versions=(2,))
+        flow = self._hello_flow(versions=(99,))
         _, replies, _ = self.relay.send(self.relay.open(), flow.start())
         self.assertEqual(alert_code(replies[0]), ErrorCode.UNSUPPORTED_VERSION)
+
+    def test_headers_follow_the_negotiated_version(self):
+        request = (('accept-encoding', 'gzip'), ('if-none-match', '"tag"'))
+        response = (('content-encoding', 'gzip'), ('etag', '"tag"'))
+        conn_id, session = connect(self.relay, self.device, self.agent_public)
+        stream_id = session.open_request('GET', '/api/sessions', request)
+        event, = pump(self.relay, conn_id, session)
+        self.assertIsInstance(event, RemoteRequest)
+        self.assertEqual((event.version, event.headers), (2, request))
+        self.relay.connector.respond(conn_id, stream_id, 200, response, end_stream=True)
+        events, _ = deliver_to_device(self.relay, conn_id, session)
+        self.assertEqual(events[0].headers, response)
+
+        conn_id, old_session = connect(self.relay, self.device, self.agent_public, versions=(1,))
+        self.assertEqual(old_session.version, 1)
+        with self.assertRaises(ValueError):
+            old_session.open_request('GET', '/api/sessions', request)
+        stream_id = old_session.open_request('GET', '/api/sessions')
+        event, = pump(self.relay, conn_id, old_session)
+        self.assertEqual((event.version, event.headers), (1, ()))
+        with self.assertRaises(ValueError):
+            self.relay.connector.respond(conn_id, stream_id, 200, response, end_stream=True)
+
+        for frame in (mux.encode_request(1, 'GET', '/api/sessions', request, 0, version=2),
+                      mux.encode_response(1, 200, response, True, version=2)):
+            with self.assertRaises(RelayProtocolError):
+                mux.parse_frame(frame)
 
     def test_hello_for_another_agent(self):
         other = Identity.generate()

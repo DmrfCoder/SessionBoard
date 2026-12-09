@@ -109,9 +109,9 @@ def build_vectors():
     pairing_url = offer.url(relay_origin)
     link = parse_pairing_link(pairing_url)
     device_pairing = DevicePairing(link, device, device_name, FixedRandomness(
-        [inputs['pairing_device_nonce']], [scalars['pairing device ephemeral']]))
+        [inputs['pairing_device_nonce']], [scalars['pairing device ephemeral']]), versions=(1,))
     agent_pairing = AgentPairing(agent, offer, FixedRandomness(
-        [inputs['pairing_agent_nonce']], [scalars['pairing agent ephemeral']]))
+        [inputs['pairing_agent_nonce']], [scalars['pairing agent ephemeral']]), versions=(1,))
     pair_hello = device_pairing.start()
     pair_reply = agent_pairing.receive_hello(pair_hello)
     pair_auth = device_pairing.receive_reply(pair_reply)
@@ -165,9 +165,9 @@ def build_vectors():
 
     # ----- handshake -----
     device_hs = DeviceHandshake(agent_id, agent.public_raw, device, FixedRandomness(
-        [inputs['handshake_device_nonce']], [scalars['handshake device ephemeral']]))
+        [inputs['handshake_device_nonce']], [scalars['handshake device ephemeral']]), versions=(1,))
     agent_hs = AgentHandshake(agent, FixedRandomness(
-        [inputs['handshake_agent_nonce']], [scalars['handshake agent ephemeral']]))
+        [inputs['handshake_agent_nonce']], [scalars['handshake agent ephemeral']]), versions=(1,))
     hello = device_hs.start()
     hello_reply = agent_hs.receive_hello(hello)
     auth = device_hs.receive_reply(hello_reply)

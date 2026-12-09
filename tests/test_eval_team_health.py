@@ -115,6 +115,8 @@ class TestEvalTeamHealth(unittest.TestCase):
             self.assertEqual(report['current']['layer1_pyramid']['low_risk_asset_demoted_count'], 0)
             self.assertEqual(report['current']['layer2_efficiency']['auto_review_sharded_count'], 0)
             self.assertEqual(report['current']['layer2_efficiency']['missing_review_guard_count'], 0)
+            self.assertEqual(report['current']['layer2_efficiency']['coordinator_intra_turn_rotations_count'], 0)
+            self.assertEqual(report['current']['layer2_efficiency']['missing_verification_guard_count'], 0)
             self.assertIsNone(report['current']['layer2_efficiency']['receipt_model_metadata_rate'])
             self.assertIsNone(report['current']['layer2_efficiency']['review_function_context_rate'])
             self.assertIsNone(report['current']['layer2_efficiency']['review_light_tier_share'])
@@ -128,6 +130,8 @@ class TestEvalTeamHealth(unittest.TestCase):
             self.assertIn('低风险资产降阶 (`low_risk_assets`) 0 次', md)
             self.assertIn('自动分片审查 (`auto_sharded_review`) 0 次', md)
             self.assertIn('缺独立审查拦截 (`missing_independent_review_guard`) 0 次', md)
+            self.assertIn('缺终端验证拦截 (`missing_terminal_verification_guard`) 0 次', md)
+            self.assertIn('协调者轮换 (`coordinator_*`) 0 次 (回合内 0 次)', md)
             self.assertIn('非主控回执模型覆盖率 (`effective_model`/`model`) -', md)
             self.assertIn('| Review 函数上下文占比 (function_context) | - | - | - | 参考观测 | ⚪ |', md)
             self.assertIn('| 轻量 Review 分层占比 (light tier) | - | - | - | 参考观测 | ⚪ |', md)
@@ -1193,6 +1197,98 @@ class TestEvalTeamHealth(unittest.TestCase):
         self.assertIn('| 轻量 Review 分层占比 (light tier) | 20.0% | 100.0% | -80.0pp | 参考观测 | ⚪ |', md)
         self.assertIn('| Review 热复用缓存过期次数 (cache_expired) | 1 | 0 | +1 | 参考观测 | ⚪ |', md)
         self.assertIn('| 二轮+重审热复用/轻量占比 (round>=2) | 75.0% | - | - | 参考观测 | ⚪ |', md)
+
+    def test_intra_turn_coordinator_rotations_and_missing_verification_guard_telemetry(self) -> None:
+        cur_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_tel', 'tiered-dev', cur_ts)
+
+        # Out-of-window entries must be excluded
+        b.add_entry('s_tel', 'user', text='旧回合', created_at=cur_ts - 3600)
+        b.add_entry(
+            's_tel', 'role_reply', role_id='3-1',
+            meta={'session_rotated': True, 'rotation_reason': 'coordinator_intra_turn_cold_cache', 'turn_metrics': _tm()},
+            created_at=cur_ts - 3590,
+        )
+        b.add_entry(
+            's_tel', 'system', role_id='3-1', text='old verify guard',
+            meta={'missing_terminal_verification_guard': True},
+            created_at=cur_ts - 3580,
+        )
+
+        # In-window turn
+        b.add_entry('s_tel', 'user', text='回合内轮换与终端验证拦截遥测', created_at=cur_ts)
+        # 1. Cross-turn coordinator rotation -> counts in coordinator_rotations_count only
+        b.add_entry(
+            's_tel', 'role_reply', role_id='3-1',
+            meta={'session_rotated': True, 'rotation_reason': 'coordinator_cold_cache_expired', 'turn_metrics': _tm()},
+            created_at=cur_ts + 10,
+        )
+        # 2. Intra-turn coordinator rotations (2x) -> count in both total and intra_turn
+        b.add_entry(
+            's_tel', 'role_reply', role_id='3-1',
+            meta={'session_rotated': True, 'rotation_reason': 'coordinator_intra_turn_cold_cache', 'turn_metrics': _tm()},
+            created_at=cur_ts + 20,
+        )
+        b.add_entry(
+            's_tel', 'role_reply', role_id='2-2',
+            meta={'is_coordinator': True, 'session_rotated': True, 'rotation_reason': 'coordinator_intra_turn_cache_miss', 'turn_metrics': _tm()},
+            created_at=cur_ts + 30,
+        )
+        # 3. False-positive guards: session_rotated=False and non-coordinator intra-turn rotation
+        b.add_entry(
+            's_tel', 'role_reply', role_id='3-1',
+            meta={'session_rotated': False, 'rotation_reason': 'coordinator_intra_turn_high_context', 'turn_metrics': _tm()},
+            created_at=cur_ts + 40,
+        )
+        b.add_entry(
+            's_tel', 'role_reply', role_id='2-1',
+            meta={'action_mode': 'code', 'session_rotated': True, 'rotation_reason': 'intra_turn_high_context', 'turn_metrics': _tm()},
+            created_at=cur_ts + 50,
+        )
+        # 4. System entries for missing_terminal_verification_guard (2 truthy, 1 falsy, 1 non-system ignored)
+        b.add_entry(
+            's_tel', 'system', role_id='3-1', text='verify guard #1',
+            meta={'missing_terminal_verification_guard': True, 'reason': 'missing_terminal_verification'},
+            created_at=cur_ts + 60,
+        )
+        b.add_entry(
+            's_tel', 'system', role_id='3-1', text='verify guard #2',
+            meta={'missing_terminal_verification_guard': 1, 'reason': 'unresolved_failure_without_baseline'},
+            created_at=cur_ts + 70,
+        )
+        b.add_entry(
+            's_tel', 'system', role_id='3-1', text='verify guard false',
+            meta={'missing_terminal_verification_guard': False},
+            created_at=cur_ts + 80,
+        )
+        b.add_entry(
+            's_tel', 'handoff', role_id='3-1',
+            meta={'to_mention': '1-2', 'missing_terminal_verification_guard': True},
+            created_at=cur_ts + 90,
+        )
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:00:00',
+            baseline_hours=0.0,
+        )
+        l2 = report['current']['layer2_efficiency']
+        self.assertEqual(l2['coordinator_rotations_count'], 3)
+        self.assertEqual(l2['coordinator_intra_turn_rotations_count'], 2)
+        self.assertEqual(l2['missing_verification_guard_count'], 2)
+
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('协调者轮换 (`coordinator_*`) 3 次 (回合内 2 次)', md)
+        self.assertIn('缺终端验证拦截 (`missing_terminal_verification_guard`) 2 次', md)
 
 
 if __name__ == '__main__':

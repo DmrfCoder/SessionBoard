@@ -413,6 +413,7 @@ test('team checkpoint and retry reject duplicate actions, apply an overlay and p
   await context.continueTeamCheckpoint('s', '', '', {btn: button, card});
   assert.equal(requests.length, 1);
   assert.equal(requests[0].body.checkpoint_id, 'check-1');
+  assert.equal(Object.hasOwn(requests[0].body, 'bypass_stage_budget'), false);
   assert.equal(button.disabled, true);
   assert.equal(button.textContent, '继续执行中…');
   assert.equal(context.tasks[0].team.status, 'running');
@@ -607,4 +608,38 @@ test('file preview Back reuses the cached parent and download failure restores t
   assert.equal(button.disabled, false);
   assert.equal(button.textContent, '下载文件');
   assert.match(notices.at(-1)[0], /HTTP 502/);
+});
+
+
+test('stage budget bypass button submits a round-only exemption with optimistic feedback', async () => {
+  const requests = [];
+  const checkpoint = {kind: 'hop_limit_guard', hop_limit_kind: 'stage_budget', checkpoint_id: 'stage-1', next_role_mention: 'coder'};
+  const task = {session_id: 'stage-session', status: 'paused_checkpoint', team: {enabled: true, status: 'paused_checkpoint', checkpoint}};
+  const {context, document} = legacy(['teams.js'], {
+    tasks: [task], selected: 'stage-session',
+    fetch(_url, init) {
+      const response = deferred();
+      requests.push({response, body: JSON.parse(init.body)});
+      return response.promise;
+    },
+  });
+  const card = context.renderTeamEventCard({role: 'assistant', team_meta: {
+    ...checkpoint, kind: 'checkpoint', checkpoint_kind: checkpoint.kind,
+  }}, 'stage-session');
+  document.body.append(card);
+  const bypass = card.find(el => el.dataset.action === 'bypass-stage-budget');
+  const primary = card.find(el => el.tagName === 'button' && el.textContent === '放行继续执行（@coder）');
+  assert.ok(primary);
+  assert.ok(bypass);
+  const pending = bypass.click();
+  assert.equal(bypass.textContent, '本轮免拦继续中…');
+  assert.equal(bypass.disabled, true);
+  assert.deepEqual(requests[0].body, {action: 'continue_checkpoint', note: '', bypass_stage_budget: true, checkpoint_id: 'stage-1'});
+  requests[0].response.resolve(reply({error: 'test rollback'}, 409));
+  await pending;
+  assert.equal(bypass.textContent, '本轮不再拦截');
+  const continuing = primary.click();
+  assert.equal(Object.hasOwn(requests[1].body, 'bypass_stage_budget'), false);
+  requests[1].response.resolve(reply({team: {...task.team, status: 'running', checkpoint: null}}));
+  await continuing;
 });

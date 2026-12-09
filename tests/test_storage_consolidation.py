@@ -247,14 +247,19 @@ class StorageConsolidationTests(unittest.TestCase):
         merge = 'auto_merge_on_complete'
         commit = 'auto_commit_main_after_deploy'
         isolated = 'enforce_isolated_writes'
+        sync = 'sync_remote_before_deploy'
         storage.set_kv(self.data, 'worktree_settings', {merge: False})
         with storage.open_db(self.data, readonly=True) as conn:
             schema_before = storage.read_schema_version(conn)
 
         store = get_worktree_store(self.data)
-        self.assertEqual(store.get_settings(), {merge: False, commit: True, isolated: True})
-        expected = {merge: False, commit: False, isolated: True}
+        self.assertEqual(store.get_settings(), {merge: False, commit: True, isolated: True, sync: True})
+        expected = {merge: False, commit: False, isolated: True, sync: True}
         self.assertEqual(store.set_settings({commit: False}), expected)
+        with self.assertRaises(ValueError):
+            store.set_settings({sync: 'false'})
+        expected[sync] = False
+        self.assertEqual(store.set_settings({sync: False}), expected)
         self.assertEqual(storage.get_kv(self.data, 'worktree_settings'), expected)
         with storage.open_db(self.data, readonly=True) as conn:
             self.assertEqual(storage.read_schema_version(conn), schema_before)

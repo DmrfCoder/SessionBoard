@@ -1,6 +1,13 @@
 // Pushed change events and the fallback poll.
 
-let lastHiddenKickAt=0,readSyncChannel=null;
+let readSyncChannel=null;
+let streamErrorTimer=null;
+let hiddenSummaryTimer=null,hiddenSummaryAbort=null,lastHiddenSummaryAt=-Infinity,hiddenSummaryDirty=false;
+const LIVE_POLL_MS=60000,FALLBACK_POLL_MS=3000,STREAM_ERROR_GRACE_MS=5000,HIDDEN_SUMMARY_INTERVAL_MS=5000;
+
+function boardUpdatesHidden(){
+  return globalThis.document?.visibilityState==='hidden'
+}
 
 function ensureReadSyncChannel(){
   if(readSyncChannel||typeof BroadcastChannel!=='function')return readSyncChannel;
@@ -32,29 +39,73 @@ function broadcastSessionRead(sessionId,stamp){
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
+  pollTimer=null;
+  if(boardUpdatesHidden())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  pollTimer=setTimeout(async()=>{
+  const timer=pollTimer=setTimeout(async()=>{
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    if(!resumeQueued)await refresh();
-    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    schedulePoll()
-  },liveEvents?10000:2000)
+    if(!boardUpdatesHidden()&&!resumeQueued)await refresh();
+    if(pollTimer===timer)schedulePoll()
+  },liveEvents?LIVE_POLL_MS:FALLBACK_POLL_MS)
+}
+
+function pauseLiveUpdates(){
+  clearTimeout(pollTimer);
+  clearTimeout(kickTimer);
+  pollTimer=kickTimer=null
+}
+
+function cancelHiddenSummary(){
+  clearTimeout(hiddenSummaryTimer);
+  hiddenSummaryTimer=null;
+  hiddenSummaryDirty=false;
+  hiddenSummaryAbort?.abort();
+  hiddenSummaryAbort=null
+}
+
+function queueHiddenSummary(){
+  hiddenSummaryDirty=true;
+  if(Tatai.shareGuest?.active||(typeof isShareGuest==='function'&&isShareGuest()))return;
+  if(hiddenSummaryTimer!==null||hiddenSummaryAbort)return;
+  const delay=HIDDEN_SUMMARY_INTERVAL_MS-(Date.now()-lastHiddenSummaryAt);
+  if(delay<=0)void syncHiddenSummary();
+  else hiddenSummaryTimer=setTimeout(()=>{
+    hiddenSummaryTimer=null;
+    void syncHiddenSummary()
+  },delay)
+}
+
+async function syncHiddenSummary(){
+  if(!boardUpdatesHidden()||!hiddenSummaryDirty)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=hiddenSummaryAbort=new AbortController();
+  lastHiddenSummaryAt=Date.now();
+  hiddenSummaryDirty=false;
+  try{
+    const data=await fetchBoardJson('/api/summary',{signal:controller.signal});
+    if(controller.signal.aborted||!boardUpdatesHidden()||
+      (typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    const metrics=summarizeComputerCounts(data);
+    Tatai.computers?.reportActiveMetrics?.(metrics);
+    const peers=Tatai.computers?.list?.();
+    if(peers?.length)Tatai.tabBadge?.syncFromComputers?.(peers,Tatai.computers.activeId?.());
+    else Tatai.tabBadge?.setCount?.(metrics.attention)
+  }catch(e){
+    // The next change or foreground refresh will retry.
+  }finally{
+    if(hiddenSummaryAbort===controller){
+      hiddenSummaryAbort=null;
+      if(hiddenSummaryDirty&&boardUpdatesHidden())queueHiddenSummary()
+    }
+  }
 }
 
 function kick(){
-  if(resumeQueued)return;
+  if(resumeQueued||boardUpdatesHidden())return;
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden'){
-    const now=Date.now();
-    if(now-lastHiddenKickAt>=250){
-      lastHiddenKickAt=now;
-      refresh();
-      return
-    }
-  }
-  kickTimer=setTimeout(()=>{refresh()},120)
+  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},120)
 }
 
 let lastEventAt=0,resumeQueued=null;
@@ -62,31 +113,59 @@ const RELAY_RESUME_LIMIT_MS=3500;
 
 function connectEvents(){
   ensureReadSyncChannel();
+  clearTimeout(streamErrorTimer);
+  streamErrorTimer=null;
+  cancelHiddenSummary();
   if(!Tatai.net.canStream())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
-    let last=null,missed=false;
+    let last=null;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
-    source.onopen=()=>{if(stale(source))return;lastEventAt=Date.now()};
-    source.addEventListener?.('ping',()=>{if(stale(source))return;lastEventAt=Date.now()});
-    source.onmessage=e=>{
-      if(stale(source))return;
+    const markLive=()=>{
+      clearTimeout(streamErrorTimer);
+      streamErrorTimer=null;
       lastEventAt=Date.now();
       const wasLive=liveEvents;
       liveEvents=true;
-      if((last!==null&&e.data!==last)||missed)kick();
-      missed=false;
-      last=e.data;
       if(!wasLive)schedulePoll()
     };
-    source.onerror=()=>{if(stale(source))return;if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
-  }catch(e){liveEvents=false}
+    source.onopen=()=>{if(!stale(source))markLive()};
+    source.addEventListener?.('ping',()=>{if(!stale(source))markLive()});
+    source.onmessage=e=>{
+      if(stale(source))return;
+      markLive();
+      const changed=last!==null&&e.data!==last;
+      last=e.data;
+      if(changed){
+        if(boardUpdatesHidden())queueHiddenSummary();
+        else kick()
+      }
+    };
+    source.onerror=()=>{
+      if(stale(source)||!liveEvents||streamErrorTimer!==null)return;
+      streamErrorTimer=setTimeout(()=>{
+        streamErrorTimer=null;
+        if(stale(source))return;
+        liveEvents=false;
+        schedulePoll()
+      },STREAM_ERROR_GRACE_MS)
+    }
+  }catch(e){
+    liveEvents=false;
+    schedulePoll()
+  }
 }
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
+  if(boardUpdatesHidden()){
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    return
+  }
+  cancelHiddenSummary();
+  schedulePoll();
   clearTimeout(kickTimer);
   kickTimer=null;
   const relay=Tatai.relay;
@@ -113,7 +192,9 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(!ready&&!job.relayReady)return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    if(boardUpdatesHidden())return;
     if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    schedulePoll();
     if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -124,6 +205,10 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
     }
   }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
   return job.promise
+}
+
+if(typeof document!=='undefined'&&(typeof Tatai==='undefined'||!Tatai.relay?.resume)){
+  document.addEventListener?.('visibilitychange',()=>{if(boardUpdatesHidden())pauseLiveUpdates()})
 }
 
 let runningStaleTickTimer=null;

@@ -2,8 +2,11 @@
 
 scripts/server.py is the thin entry point that captures RUNTIME before importing tatai and calls
 serve()."""
+import faulthandler
 import json
 import os
+import signal
+import sys
 import threading
 import time
 
@@ -34,6 +37,11 @@ def _ensure_spotlight_excluded(data_dir):
 
 
 def serve():
+    if hasattr(signal, 'SIGUSR1'):
+        try:
+            faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+        except (OSError, RuntimeError, ValueError):
+            pass
     paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
     _ensure_spotlight_excluded(paths.DATA_DIR)
     with Board((paths.HOST, paths.PORT), Handler) as board:

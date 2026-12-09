@@ -1,4 +1,4 @@
-// Relay protocol v1, browser side (web/src/relay): shared vectors, unit tests, and an end-to-end interop test
+// Relay protocol, browser side (web/src/relay): shared v1 vectors, unit tests, and an end-to-end interop test
 // in which this JS device talks to the Python agent (tests/relay_interop_agent.py) through a byte-forwarding
 // fake relay. Run: node --test tests/test_relay_protocol.mjs
 // The interop test needs a Python with `cryptography` (TATAI_TEST_PYTHON, else .venv/bin/python); without
@@ -152,9 +152,10 @@ test('vectors: pairing messages and intermediates reproduce byte for byte', asyn
   const link = R.parsePairingLink(V.ids.pairing_url);
   const agentIdentity = vectorIdentity(V.keys.agent_identity, [P.agent_signature]);
   const deviceIdentity = vectorIdentity(V.keys.device_identity, [P.device_signature]);
-  const device = new R.DevicePairing(link, deviceIdentity, V.inputs.device_name, fixed(V.inputs.pairing_device_nonce, V.keys.pairing_device_ephemeral));
+  const device = new R.DevicePairing(link, deviceIdentity, V.inputs.device_name,
+    fixed(V.inputs.pairing_device_nonce, V.keys.pairing_device_ephemeral), [1]);
   const agent = new R.AgentPairing(agentIdentity, { secret: link.secret, pairingId: await R.pairingIdFor(link.secret) },
-    fixed(V.inputs.pairing_agent_nonce, V.keys.pairing_agent_ephemeral));
+    fixed(V.inputs.pairing_agent_nonce, V.keys.pairing_agent_ephemeral), [1]);
   const hello = await device.start();
   assert.equal(toHex(hello), P.messages.pair_hello);
   const reply = await agent.receiveHello(hello);
@@ -208,8 +209,8 @@ test('vectors: handshake messages, intermediates and traffic keys reproduce byte
   const agentIdentity = vectorIdentity(V.keys.agent_identity, [H.agent_signature]);
   const deviceIdentity = vectorIdentity(V.keys.device_identity, [H.device_signature]);
   const device = await R.DeviceHandshake.create(hex(V.ids.agent_id), hex(V.keys.agent_identity.public), deviceIdentity,
-    fixed(V.inputs.handshake_device_nonce, V.keys.handshake_device_ephemeral));
-  const agent = new R.AgentHandshake(agentIdentity, fixed(V.inputs.handshake_agent_nonce, V.keys.handshake_agent_ephemeral));
+    fixed(V.inputs.handshake_device_nonce, V.keys.handshake_device_ephemeral), [1]);
+  const agent = new R.AgentHandshake(agentIdentity, fixed(V.inputs.handshake_agent_nonce, V.keys.handshake_agent_ephemeral), [1]);
   const hello = await device.start();
   assert.equal(toHex(hello), H.messages.hello);
   const reply = await agent.receiveHello(hello);
@@ -397,16 +398,45 @@ test('pairing: happy path, wrong secret, and a substituted agent key', async () 
 test('handshake: tampering, downgrade and bad keys are detected', async () => {
   const flip = (index) => (bytes) => { const copy = bytes.slice(); copy[index < 0 ? copy.length + index : index] ^= 1; return copy; };
   await rejectsWith(jsHandshake({ mitm: { hello: flip(-1) } }), ErrorCode.HANDSHAKE_FAILED);          // device nonce
-  await rejectsWith(jsHandshake({ mitm: { reply: flip(4 + 65) } }), ErrorCode.HANDSHAKE_FAILED);     // agent nonce
+  const flipReplyNonce = (bytes) => flip(R.parseReply(bytes, InnerType.HELLO_REPLY).prefix.length - 1)(bytes);
+  await rejectsWith(jsHandshake({ mitm: { reply: flipReplyNonce } }), ErrorCode.HANDSHAKE_FAILED);
   await rejectsWith(jsHandshake({ mitm: { reply: flip(-1) } }), ErrorCode.HANDSHAKE_FAILED);         // ciphertext
   await rejectsWith(jsHandshake({ mitm: { auth: flip(10) } }), ErrorCode.HANDSHAKE_FAILED);
-  await rejectsWith(jsHandshake({ mitm: { hello: flip(4 + 32 + 64) } }), ErrorCode.BAD_KEY);         // ephemeral point
+  const flipEphemeralTag = (bytes) => flip(3 + R.parseHello(bytes, InnerType.HELLO).versions.length + R.ID_SIZE)(bytes);
+  await rejectsWith(jsHandshake({ mitm: { hello: flipEphemeralTag } }), ErrorCode.BAD_KEY);
   const strip = (bytes) => R.concat(bytes.slice(0, 2), Uint8Array.of(1, 1), bytes.slice(5));
-  await rejectsWith(jsHandshake({ versions: [3, 1], mitm: { hello: strip } }), ErrorCode.HANDSHAKE_FAILED);
-  await rejectsWith(jsHandshake({ versions: [2] }), ErrorCode.UNSUPPORTED_VERSION);
-  const ok = await jsHandshake({ versions: [3, 1], agentVersions: [3, 1] });
-  assert.equal(ok.result.version, 3);
-  assert.throws(() => R.checkSelectedVersion(1, [3, 1], [3, 1]), (err) => err.code === ErrorCode.UNSUPPORTED_VERSION);
+  await rejectsWith(jsHandshake({ mitm: { hello: strip } }), ErrorCode.UNSUPPORTED_VERSION);
+  await rejectsWith(jsHandshake({ agentVersions: [1], mitm: { hello: strip } }), ErrorCode.HANDSHAKE_FAILED);
+  await rejectsWith(jsHandshake({ versions: [99] }), ErrorCode.UNSUPPORTED_VERSION);
+  assert.throws(() => R.checkSelectedVersion(1, [2, 1], [2, 1]), (err) => err.code === ErrorCode.UNSUPPORTED_VERSION);
+});
+
+test('handshake: peers prefer v2 and fall back to v1 in both directions', async () => {
+  assert.equal(R.PROTOCOL_VERSION, 1);
+  assert.deepEqual(R.SUPPORTED_VERSIONS, [2, 1]);
+  for (const [options, version] of [[{}, 2], [{ versions: [1] }, 1], [{ agentVersions: [1] }, 1]]) {
+    const { result, deviceHs } = await jsHandshake(options);
+    assert.equal(result.version, version);
+    assert.equal(deviceHs.result.version, version);
+  }
+});
+
+test('v2 headers are carried by secure sessions and rejected by the v1 codec', async () => {
+  const requestHeaders = [['accept-encoding', 'gzip'], ['if-none-match', '"before"']];
+  const responseHeaders = [['content-encoding', 'gzip'], ['etag', '"after"']];
+  assert.equal(R.REQUEST_HEADERS, R.REQUEST_HEADERS_V1);
+  assert.equal(R.RESPONSE_HEADERS, R.RESPONSE_HEADERS_V1);
+  assert.throws(() => R.mux.encodeRequest(1, 'GET', '/api/summary', requestHeaders, 0), /header not allowed/);
+  assert.throws(() => R.mux.encodeResponse(1, 200, responseHeaders, true), /header not allowed/);
+  assert.throws(() => R.mux.parseFrame(R.mux.encodeRequest(1, 'GET', '/api/summary', requestHeaders, 0, 2)), /header not allowed/);
+  assert.throws(() => R.mux.parseFrame(R.mux.encodeResponse(1, 200, responseHeaders, true, 2)), /header not allowed/);
+  const { agent, device } = await jsSessions();
+  const stream = device.openRequest('GET', '/api/summary', requestHeaders);
+  const [request] = await transfer(device, agent);
+  assert.deepEqual(request.headers, requestHeaders);
+  agent.sendResponse(stream, 200, responseHeaders, true);
+  const [response] = await transfer(agent, device);
+  assert.deepEqual(response.headers, responseHeaders);
 });
 
 test('session: request, event stream, cancel, ping', async () => {
@@ -539,6 +569,7 @@ test('client link: relay PINGs are answered before a session, and ERROR(replaced
     link: { send: (bytes) => sent.push(R.envelope.parseEnvelope(bytes)), close: (code) => { closedWith = code; } },
     store: new R.MemoryKeyStore(),
   });
+  assert.equal(client.version, 1);
   const closed = new Promise((resolve) => { client.onclose = (code, info) => resolve({ code, ...info }); });
   const agentId = new Uint8Array(32).fill(7);
   const opening = client.open(agentId);
@@ -792,6 +823,7 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   assert.equal((await store.get(record.agentId)).devicePrivateKey.extractable, false);
   const accepted = await client.connect(record.agentId);
   assert.equal(accepted.agentName, 'Interop Mac');
+  assert.equal(client.version, 2);
   const opened = await agent.event('session');
   assert.equal(opened.device_id, paired.device_id);
 

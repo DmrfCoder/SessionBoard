@@ -494,6 +494,8 @@ test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatib
   assert.match(css, /^\.mobile-only-ctrl,#mobile-compose-fab,#mobile-aux-toggle\{display:none\}/m);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*#shell\.mobile-detail\.mobile-chrome-ready:not\(\.mobile-aux-open\) :is\(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not\(\[data-integrator="true"\]\):not\(\[data-waiting="true"\]\),/);
   assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready\.mobile-aux-open #worktree-detail:not\(\[data-integrator="true"\]\):not\(\[data-waiting="true"\]\)\{\s*max-height:min\(45dvh,340px\);overflow-y:auto/);
+  assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready\.mobile-aux-open \.detail-actions\{order:1;flex:1 0 100%;flex-wrap:wrap\}/);
+  assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready\.mobile-aux-open #detail-context-usage\{order:2;max-width:100%;overflow:hidden;text-overflow:ellipsis\}/);
   assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready #composer-area:not\(\.mobile-composer-tools-open\) :is\(#team-mention-menu,/);
   for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     if (/#photo-picker|\.photo-picker|\.compose-bar-left/.test(selector)) {

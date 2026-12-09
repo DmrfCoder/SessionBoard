@@ -305,8 +305,8 @@ function showTask(){
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    const roleCount=task?.team?.roles?.length||0;
-    const reopen=!!task?.team_resume_config;
+    const roleCount=task?.team?.roles?.length||task?.team?.role_count||0;
+    const reopen=!!(task?.team_resume_config||task?.has_team_resume_config);
     const teamLabel=isTeam?('协同编队 ('+roleCount+')'):reopen?'重新开启多 Agent':'开启多 Agent';
     const teamTip=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':teamLabel;
     teamBtn.hidden=guest||!task||(task.provider==='trae'&&!isTeam&&!reopen);

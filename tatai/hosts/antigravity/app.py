@@ -24,7 +24,9 @@ from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, antigravity_stops
+from tatai.hosts.antigravity.state import (
+    antigravity_launches, antigravity_sidecar, antigravity_stops, get_antigravity_transport_mode,
+)
 
 
 ANTIGRAVITY_GEMINI_APP_PATH = '/Applications/Gemini.app'
@@ -32,6 +34,7 @@ ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
 ANTIGRAVITY_WAKE_ENABLED = True
 ANTIGRAVITY_DIRECT_HUB_ENABLED = True
 SIDE_CAR_CLAIM_TIMEOUT = 15.0
+_MID_TURN_JOB_PREFIX = 'sc_mid_'
 DIRECT_WAKE_TIMEOUT = 8.0
 DIRECT_AGENTAPI_TIMEOUT = 30.0
 _antigravity_wake_lock = threading.Lock()
@@ -269,6 +272,12 @@ def direct_bridge_available(*, gemini_home=None, home=None):
             _direct_bridge_cache['ts'] = time.monotonic()
             _direct_bridge_cache['value'] = available
     return available
+
+
+def antigravity_mid_turn_bridge_ready(board, *, probe_direct=True):
+    """Check bridge availability before acquiring the board lock."""
+    sidecar = getattr(board, 'antigravity_sidecar', None)
+    return bool((sidecar and sidecar.is_connected()) or (probe_direct and direct_bridge_available()))
 
 
 def _presence_lock_is_held(lock_file):
@@ -750,6 +759,39 @@ def apply_antigravity_job_result(board, job, result):
         sid = job.get('session_id')
         if not sid:
             return
+        # Sidecar.enqueue has a fixed schema. The ID carries the marker through poll and completion.
+        if job.get('mid_turn') or (isinstance(job_id, str) and job_id.startswith(_MID_TURN_JOB_PREFIX)):
+            now = time.time()
+            request_id = job.get('request_id')
+            if ok:
+                with board.lock:
+                    task = board.sessions.get(sid)
+                    state = board.followups.get(sid)
+                    if task is not None:
+                        task.update(updated_at=now, last_activity_at=now)
+                        if state is None or state.get('status') != 'running':
+                            task['mid_turn_sent_at'] = now
+                    if (
+                        state is not None and state.get('status') == 'running'
+                        and (state.get('submitted_at') or 0) <= (job.get('created_at') or now)
+                    ):
+                        if request_id:
+                            request_ids = state.setdefault('mid_turn_request_ids', [])
+                            if request_id not in request_ids:
+                                request_ids.append(request_id)
+                        state['mid_turn_sent_at'] = now
+            if request_id:
+                if ok:
+                    followup_outbox.sync_from_followup(sid, request_id, status='running')
+                else:
+                    detail = (stderr or stdout or 'agentapi error').strip()[:240]
+                    followup_outbox.sync_from_followup(
+                        sid, request_id, status='failed', error=f'Antigravity 投递失败：{detail}',
+                    )
+            with board.events:
+                board.event_seq += 1
+                board.events.notify_all()
+            return
         if ok:
             model = job.get('model')
             if model:
@@ -928,6 +970,64 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     return job
 
 
+def send_antigravity_mid_turn_followup(board, session_id, spec) -> dict:
+    """Send an additional message to a running Antigravity desktop conversation."""
+    from tatai.core.mid_turn import antigravity_supports_mid_turn_followup
+
+    model = spec.get('team_step_model')
+    if model is not None and (not isinstance(model, str) or not sidecar_worker.MODEL_RE.fullmatch(model)):
+        raise ValueError('不支持的 Antigravity 模型名称')
+    mode = get_antigravity_transport_mode()
+    with board.lock:
+        task = board.sessions.get(session_id)
+        if not task or task.get('provider') != 'antigravity':
+            raise ValueError('目标会话不是看板中的 Antigravity 会话')
+        if not antigravity_supports_mid_turn_followup(
+            board, session_id, task=task, antigravity_mode=mode, bridge_ready=True,
+        ):
+            raise RuntimeError('Antigravity 当前回合无法直接接收追问')
+        native_id = task.get('native_session_id') or session_id
+        cwd = task.get('cwd')
+
+    job = {
+        'job_id': _MID_TURN_JOB_PREFIX + secrets.token_hex(8),
+        'kind': 'send_message',
+        'session_id': session_id,
+        'native_session_id': native_id,
+        'prompt': spec['prompt'],
+        'request_id': spec['request_id'],
+        'created_at': time.time(),
+        'mid_turn': True,
+    }
+    if model is None and direct_bridge_available():
+        job['cwd'] = cwd
+        try:
+            result = run_direct_agentapi_job(job)
+        except OSError as exc:
+            raise RuntimeError(f'Antigravity 投递失败：{exc}') from exc
+        if not result.get('ok'):
+            detail = str(result.get('stderr') or result.get('stdout') or 'agentapi error').strip()[:240]
+            raise RuntimeError(f'Antigravity 投递失败：{detail}')
+        apply_antigravity_job_result(board, job, result)
+        transport = 'direct'
+    else:
+        sidecar = antigravity_sidecar(board)
+        if not sidecar.is_connected():
+            raise RuntimeError('Antigravity 桌面桥接未连接')
+        sidecar.enqueue(
+            'send_message',
+            job_id=job['job_id'],
+            session_id=session_id,
+            native_session_id=native_id,
+            prompt=job['prompt'],
+            model=model,
+            request_id=job['request_id'],
+            now=job['created_at'],
+        )
+        transport = 'sidecar'
+    return {'ok': True, 'job_id': job['job_id'], 'transport': transport}
+
+
 def expire_stale_sidecar_jobs(board, now=None):
     """Fail unclaimed send_message Sidecar jobs older than SIDE_CAR_CLAIM_TIMEOUT."""
     sidecar = antigravity_sidecar(board)
@@ -937,6 +1037,10 @@ def expire_stale_sidecar_jobs(board, now=None):
         sid = job.get('session_id')
         job_id = job.get('job_id')
         if not sid:
+            continue
+        if isinstance(job_id, str) and job_id.startswith(_MID_TURN_JOB_PREFIX):
+            apply_antigravity_job_result(board, job, {'ok': False, 'stderr': 'Antigravity 桌面桥接未接收任务'})
+            failed += 1
             continue
         with board.lock:
             state = board.followups.get(sid)

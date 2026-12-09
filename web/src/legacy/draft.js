@@ -101,7 +101,7 @@ function startDraft(preset,pendingDraft=null){
   if(!pendingDraft||draft!==pendingDraft){
     saveListScroll();
     select(null);
-    draft=pendingDraft||{host:['claude','antigravity','team','trae'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
+    draft=pendingDraft||{host:['codex','claude','antigravity','team','trae'].includes(preset?.host)?preset.host:'team',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
     $('prompt').value=pendingDraft?'':promptDrafts.load('new:'+draft.root);
     if(!pendingDraft&&typeof switchPendingPhotos==='function')switchPendingPhotos(null,'new:'+(draft.root||''));
     if(!pendingDraft&&draft.host==='team'&&typeof loadTeamCatalog==='function'){ensureDraftTeamConfig(draft);loadTeamCatalog(true)}

@@ -40,6 +40,144 @@ def _wait_until(predicate, timeout=6.0):
 
 
 class ConvergenceTrackerTests(unittest.TestCase):
+    @staticmethod
+    def _external_poll(wave, *, steps=100, progress=None, status='waiting', files=(), slice_name='poll'):
+        role = dict(id='coder', name='开发', mention='coder', permission_mode='write', action_mode='code')
+        timestamp = f'2026-12-{wave:02d}T20:0{wave}:15+08:00'
+        snapshot = f'/tmp/cloud-check/202612{wave:02d}-200{wave}15/summary.json'
+        meta = {'step_status': status, 'evidence_paths': [snapshot]}
+        if progress is not None:
+            meta['step_progress'] = progress
+        return role, '巡检外部作业并在释放并发槽位后补交', {'wave_number': wave, 'slice': slice_name}, {
+            'changed_files': list(files), 'reply_meta': meta,
+            'clean_reply': (
+                f'Q1 running，steps={steps}\n第 {wave} 轮，round #{wave}，{timestamp}，'
+                f'已等待 {wave} 分钟 3 秒，elapsed_ms={wave * 60000}\n证据：`{snapshot}`'
+            ),
+        }
+
+    def test_external_wait_progress_is_productive_for_a_writer_without_changes(self):
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                tracker = team_orchestrator._ConvergenceTracker(3)
+                for wave, steps in enumerate((100, 134, 145, 148), 1):
+                    step = self._external_poll(wave, steps=steps, progress=f'Q1 steps={steps}' if explicit else None)
+                    self.assertTrue(tracker.observe_wave([step], 0))
+                    self.assertIsNone(tracker.should_pause(step[0]))
+                    self.assertEqual(tracker.role_stall_counts['coder'], 0)
+                    self.assertEqual(tracker.role_wait_stall_counts['coder'], 0)
+                trace = tracker.stall_trace_for(step[0], 'external_wait_stall')
+                self.assertEqual([entry['outcome'] for entry in trace], ['waiting'] * 4)
+                self.assertTrue(all(entry['summary'].startswith('等待外部依赖推进') for entry in trace))
+
+    def test_external_wait_stalls_with_unchanged_progress_and_resumes_from_checkpoint(self):
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                legacy = {'role_stall_counts': {'coder': 2}, 'role_last_step': {'coder': {'changed_files': []}}}
+                tracker = team_orchestrator._ConvergenceTracker(3, resume_state=legacy)
+                self.assertEqual(tracker.role_wait_stall_counts, {})
+                for wave in range(1, 5):
+                    # Unicode width, case and whitespace changes are immaterial for explicit progress.
+                    progress = ('Ｑ１  RUNNING' if wave % 2 else 'q1 running') if explicit else None
+                    step = self._external_poll(wave, progress=progress)
+                    self.assertEqual(tracker.observe_wave([step], 0), wave == 1)
+                    self.assertEqual(tracker.role_stall_counts['coder'], wave - 1)
+                    self.assertEqual(tracker.role_wait_stall_counts['coder'], wave - 1)
+                    if wave == 3:
+                        state = json.loads(json.dumps(tracker.checkpoint_state()))
+                        tracker = team_orchestrator._ConvergenceTracker(3, resume_state=state)
+                        self.assertEqual(tracker.checkpoint_state(), state)
+                kind, count, reason = tracker.should_pause(step[0])
+                self.assertEqual((kind, count), ('external_wait_stall', 3))
+                self.assertIn('外部依赖连续 3 轮无进度变化', reason)
+                trace = tracker.stall_trace_for(step[0], kind)
+                self.assertEqual([entry['outcome'] for entry in trace], ['waiting', 'wait_stall', 'wait_stall', 'wait_stall'])
+                self.assertTrue(trace[-1]['summary'].startswith('外部依赖无进度变化'))
+
+    def test_external_wait_stops_on_mixed_hard_failures_at_role_limit(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        for wave, status in enumerate(('waiting', 'waiting', 'failed', 'waiting'), 1):
+            step = self._external_poll(wave, progress='steps=100', status=status)
+            self.assertEqual(tracker.observe_wave([step], 0), wave == 1)
+            self.assertEqual(tracker.role_stall_counts['coder'], wave - 1)
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], 1 if wave in (2, 4) else 0)
+        self.assertEqual(tracker.should_pause(step[0])[:2], ('role_stall', 3))
+        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(step[0], 'role_stall')],
+                         ['waiting', 'wait_stall', 'fail', 'wait_stall'])
+        self.assertTrue(tracker.observe_wave([self._external_poll(5, slice_name='next-external-job')], 0))
+        self.assertIsNone(tracker.should_pause(step[0]))
+
+    def test_parallel_write_and_review_preserve_the_waiting_roles_baseline(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        writer = dict(id='writer', permission_mode='write')
+        reviewer = dict(id='reviewer', review_gate=True)
+        for wave in range(1, 5):
+            poll = self._external_poll(wave)
+            steps = [
+                poll,
+                (writer, f'变更 {wave}', {}, {'clean_reply': '完成', 'changed_files': [f'{wave}.py']}),
+                (reviewer, '审查', {}, {'clean_reply': '通过', 'verdict': 'PASS'}),
+            ]
+            self.assertTrue(tracker.observe_wave(steps, 0))
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], wave - 1)
+        self.assertEqual(tracker.should_pause(poll[0])[:2], ('external_wait_stall', 3))
+        tracker.observe_coordinator_progress(writer, {'changed_files': ['main.py']}, 0)
+        self.assertEqual(tracker.role_wait_stall_counts, {})
+
+    def test_same_role_waiting_and_ok_steps_preserve_partial_progress(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        for wave, files in enumerate((['a.py'], [], ['a.py'], []), 1):
+            poll = self._external_poll(wave, progress='steps=100')
+            work = poll[0], '完成独立修改', {'slice': 'code'}, {
+                'clean_reply': '完成', 'changed_files': files, 'reply_meta': {'step_status': 'ok'},
+            }
+            self.assertEqual(tracker.observe_wave([work, poll], 0), bool(files))
+            self.assertEqual(tracker.role_stall_counts['coder'], 0 if files else 1)
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], 0 if files else 1)
+        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(poll[0], 'role_stall')],
+                         ['waiting', 'wait_stall', 'waiting', 'wait_stall'])
+
+    def test_external_wait_fallback_is_empty_when_receipt_contains_only_noise(self):
+        for text in ('2026/12/08 21:06 UTC+0800 第 7 次 已等待约 5 分钟',
+                     'round #7\n21:06:15 CST\nwaited 1m30s',
+                     '等待时长=10\nelapsed_ms=10000\nwaiting for 00:10'):
+            with self.subTest(text=text):
+                self.assertEqual(team_orchestrator._external_progress_fingerprint({'clean_reply': text}), '')
+
+    def test_external_wait_fallback_preserves_counts_but_ignores_durations(self):
+        for before, after, progressed in (
+            ('等待 3 个任务完成', '等待 2 个任务完成', True),
+            ('waiting for 3 jobs', 'waiting for 2 jobs', True),
+            ('waiting for 3/5 checks', 'waiting for 2/5 checks', True),
+            ('等待 10 分钟', '等待 15 分钟', False),
+            ('waiting for 10s', 'waiting for 20s', False),
+        ):
+            with self.subTest(before=before, after=after):
+                tracker = team_orchestrator._ConvergenceTracker(3)
+                first = self._external_poll(1)
+                first[3]['clean_reply'] = before
+                self.assertTrue(tracker.observe_wave([first], 0))
+                second = self._external_poll(2)
+                second[3]['clean_reply'] = after
+                self.assertEqual(tracker.observe_wave([second], 0), progressed)
+                self.assertEqual(tracker.role_wait_stall_counts['coder'], 0 if progressed else 1)
+                trace = tracker.stall_trace_for(second[0], 'external_wait_stall')
+                self.assertEqual(trace[-1]['outcome'], 'waiting' if progressed else 'wait_stall')
+
+    def test_external_wait_empty_poll_keeps_last_known_progress_until_pause(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        for wave, progress in enumerate(('steps=100', None, 'steps=100', None), 1):
+            step = self._external_poll(wave, progress=progress)
+            if progress is None:
+                step[3]['clean_reply'] = f'第 {wave} 轮\n2026/12/08 21:06 CST\n已等待 {wave} 分钟'
+            self.assertEqual(tracker.observe_wave([step], 0), wave == 1)
+            self.assertEqual(tracker.role_last_step['coder']['progress_fingerprint'], 'explicit:steps=100')
+            self.assertEqual(tracker.role_stall_counts['coder'], wave - 1)
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], wave - 1)
+        self.assertEqual(tracker.should_pause(step[0])[:2], ('external_wait_stall', 3))
+        trace = tracker.stall_trace_for(step[0], 'external_wait_stall')
+        self.assertEqual([entry['outcome'] for entry in trace], ['waiting'] + ['wait_stall'] * 3)
+
     def test_empty_wave_updates_acceptance_baseline_without_counting_as_progress(self):
         tracker = team_orchestrator._ConvergenceTracker(0, resume_state={
             'role_stall_counts': {'ops': 2}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer',
@@ -119,7 +257,7 @@ class ConvergenceTrackerTests(unittest.TestCase):
         self.assertTrue(tracker.observe_wave(steps, 1))
         self.assertEqual(tracker.passed_acceptance_count, 1)
         self.assertEqual(tracker.role_stall_counts, {'coder': 0, 'ops': 2})
-        self.assertEqual((tracker.rework_loop_streak, tracker.last_revise_mention), (1, 'reviewer'))
+        self.assertEqual((tracker.rework_loop_streak, tracker.last_revise_mention), (0, ''))
 
     def test_writer_same_file_distinct_phase_or_post_failure_fix_is_not_stalled(self):
         tracker = team_orchestrator._ConvergenceTracker(3)
@@ -192,7 +330,7 @@ class ConvergenceTrackerTests(unittest.TestCase):
             (reviewer, '审查', {}, {'clean_reply': '需要返修', 'verdict': 'REVISE'}),
         ], 0))
         self.assertEqual(tracker.role_stall_counts['coder'], 0)
-        self.assertEqual(tracker.role_stall_counts['reviewer'], 1)
+        self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
 
     def test_clean_retries_need_a_distinct_phase_to_reset_stall(self):
         tracker = team_orchestrator._ConvergenceTracker(2)
@@ -257,34 +395,131 @@ class ConvergenceTrackerTests(unittest.TestCase):
         self.assertIsNone(tracker.should_pause(role))
 
     def test_trace_is_bounded_and_round_trips_from_legacy_checkpoint(self):
-        legacy = {'role_stall_counts': {'reviewer': 1}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer'}
+        legacy = {'role_stall_counts': {'reviewer': 1}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer',
+                  'passed_acceptance_count': 1}
         tracker = team_orchestrator._ConvergenceTracker(3, resume_state=legacy)
         role = dict(id='reviewer', mention='reviewer', name='审查', permission_mode='read_only', review_gate=True)
+        coder = dict(id='coder', mention='coder', permission_mode='write')
         self.assertEqual(tracker.stall_trace_for(role, 'role_stall'), [])
         self.assertEqual(tracker.stall_trace_for(role, 'rework_loop'), [])
+        bucket = tracker.checkpoint_state()['rework_buckets']['default']
+        self.assertTrue(bucket['pending_rework'])
+        self.assertTrue(bucket['reworked_since_revise'])
         result = {
             'clean_reply': '<tower-test>无关标签正文</tower-test>\n  校验失败：  ' + '缺少证据' * 30,
             'verdict': 'REVISE',
+            'reply_meta': {'step_status': 'failed'},
             'changed_files': [f'.ui-audit/check-{index:02}.png' for index in range(20)],
         }
         for wave in range(1, 8):
-            tracker.observe_wave([(role, '复审', {'wave_number': wave}, result)], 1)
+            if wave > 1:
+                tracker.observe_wave([(coder, '返修', {'wave_number': 2 * wave - 1}, {
+                    'clean_reply': '已修改', 'changed_files': ['src/review.py'],
+                })], 1)
+            tracker.observe_wave([(role, '复审', {'wave_number': 2 * wave}, result)], 1)
+            self.assertEqual(tracker.rework_loop_streak, 1 + wave)
         state = json.loads(json.dumps(tracker.checkpoint_state(), ensure_ascii=False))
         restored = team_orchestrator._ConvergenceTracker(3, resume_state=state)
         self.assertEqual(restored.checkpoint_state(), state)
         self.assertEqual(len(restored.role_last_step['reviewer']['evidence_keys']), 16)
         for stall_kind in ('role_stall', 'rework_loop'):
             trace = restored.stall_trace_for(role, stall_kind)
-            self.assertEqual([entry['round'] for entry in trace], [3, 4, 5, 6, 7])
+            self.assertEqual([entry['round'] for entry in trace], [6, 8, 10, 12, 14])
             for entry in trace:
                 self.assertEqual((entry['role_id'], entry['role_mention'], entry['outcome']), ('reviewer', 'reviewer', 'fail'))
                 self.assertTrue(entry['summary'].startswith('校验失败： 缺少证据'))
                 self.assertEqual(len(entry['summary']), 88)
         restored.reset_for_phase_transition('final_gate_reject')
         self.assertEqual(restored.checkpoint_state(), {
-            'role_stall_counts': {}, 'role_last_step': {}, 'rework_loop_streak': 0, 'last_revise_mention': '',
-            'passed_acceptance_count': 1, 'role_traces': {}, 'rework_trace': [],
+            'role_stall_counts': {}, 'role_wait_stall_counts': {}, 'role_last_step': {},
+            'rework_loop_streak': 0, 'last_revise_mention': '',
+            'passed_acceptance_count': 1, 'role_traces': {}, 'rework_trace': [], 'rework_buckets': {},
         })
+
+    def test_implicit_review_files_isolate_buckets_and_only_overlapping_edits_enable_rework(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        reviewer = dict(id='reviewer', mention='reviewer', name='审查', permission_mode='read_only', review_gate=True)
+        lead = dict(id='lead', mention='lead', permission_mode='write')
+        coder = dict(id='coder', mention='coder', name='研发', permission_mode='write')
+
+        def review(*files, verdict='REVISE', reply='核对完成', **dispatch):
+            return reviewer, '核对文件改动', dict(reviewed_files=list(files), **dispatch), {
+                'clean_reply': reply, 'verdict': verdict,
+            }
+
+        def buckets():
+            return {tuple(b['files']): b for b in tracker.checkpoint_state()['rework_buckets'].values()}
+
+        for files in (['./src/anchors.py'], ['src\\backfetch.py'], ['src/benchmark.py']):
+            self.assertFalse(tracker.observe_wave([review(*files, review_slice_key='default')], 0))
+            self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
+        self.assertEqual(set(buckets()), {('src/anchors.py',), ('src/backfetch.py',), ('src/benchmark.py',)})
+        self.assertTrue(all(bucket['streak'] == 0 and not bucket['reworked_since_revise'] for bucket in buckets().values()))
+
+        benchmark = ('src/benchmark.py',)
+        for path in ['src/other.py', '/tmp/outside.py']:
+            tracker.observe_coordinator_progress(lead, {'changed_files': [path]}, 0)
+            self.assertFalse(buckets()[benchmark]['reworked_since_revise'])
+            self.assertFalse(tracker.observe_wave([review(*benchmark)], 0))
+        self.assertEqual(tracker.should_pause(reviewer, scope_paths=benchmark)[:2], ('role_stall', 2))
+        self.assertIsNone(tracker.should_pause(reviewer, scope_paths=['src/anchors.py']))
+        self.assertEqual(tracker.rework_loop_streak, 0)
+        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(reviewer, 'role_stall')][-2:],
+                         ['repeat', 'repeat'])
+
+        tracker.observe_wave([review(*benchmark, reply='新证据 `audit/benchmark.log`')], 0)
+        self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
+        tracker.observe_wave([review('src/anchors.py')], 0)
+        tracker.observe_wave([review(*benchmark)], 0)
+        self.assertEqual(tracker.should_pause(reviewer, scope_paths=benchmark)[:2], ('role_stall', 2))
+
+        tracker.observe_wave([(coder, '返修评测', {}, {
+            'changed_files': ['src/benchmark.py'], 'clean_reply': '已修改',
+        })], 0)
+        self.assertTrue(buckets()[benchmark]['reworked_since_revise'])
+        state = json.loads(json.dumps(tracker.checkpoint_state()))
+        tracker = team_orchestrator._ConvergenceTracker(2, resume_state=state)
+        self.assertEqual(tracker.checkpoint_state(), state)
+        self.assertIsNone(tracker.should_pause(reviewer, scope_paths=benchmark))
+        self.assertEqual(tracker.should_pause(reviewer, scope_paths=['src/anchors.py'])[:2], ('role_stall', 2))
+        tracker.observe_wave([review(*benchmark, slice='renamed')], 0)
+        self.assertEqual(buckets()[benchmark]['streak'], 1)
+        self.assertFalse(buckets()[benchmark]['reworked_since_revise'])
+        self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
+
+        tracker.observe_coordinator_progress(lead, {'changed_files': ['src/backfetch.py']}, 0)
+        self.assertTrue(buckets()[('src/backfetch.py',)]['reworked_since_revise'])
+        self.assertFalse(tracker.observe_wave([
+            review('src/backfetch.py', verdict='PASS'), review(*benchmark, slice='renamed'),
+        ], 0))
+        self.assertEqual(set(buckets()), {('src/anchors.py',), benchmark})
+        self.assertEqual(buckets()[benchmark]['streak'], 1)
+        self.assertTrue(tracker.observe_wave([review(verdict='PASS')], 0))
+        self.assertEqual(buckets(), {})
+
+    def test_same_slice_label_with_disjoint_review_files_starts_separate_rework(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        reviewer = dict(id='reviewer', mention='reviewer', name='审查', permission_mode='read_only', review_gate=True)
+        lead = dict(id='lead', mention='lead', permission_mode='write')
+        result = {'clean_reply': '需修改', 'verdict': 'REVISE'}
+
+        tracker.observe_wave([(reviewer, '审查', {'slice': 'core', 'scope': ['src/a.py']}, result)], 0)
+        tracker.observe_coordinator_progress(lead, {'changed_files': ['src/a.py']}, 0)
+        tracker.observe_wave([(reviewer, '审查', {'slice': 'core', 'scope': ['src/b.py']}, result)], 0)
+        tracker.observe_wave([(reviewer, '复审', {'slice': 'core', 'scope': ['src/a.py']}, result)], 0)
+        self.assertEqual(
+            {tuple(b['files']): b['streak'] for b in tracker.rework_buckets.values()},
+            {('src/a.py',): 1, ('src/b.py',): 0},
+        )
+        tracker.observe_coordinator_progress(lead, {'changed_files': ['src/a.py']}, 0)
+        tracker.observe_wave([(reviewer, '复审', {'slice': 'renamed', 'scope': ['src/a.py']}, result)], 0)
+        for scope in ('src/a.py', 'src', '**', None):
+            self.assertEqual(tracker.should_pause(lead, scope_paths=scope)[:2], ('rework_loop', 2))
+            self.assertEqual(len(tracker.stall_trace_for(lead, 'rework_loop', scope_paths=scope)), 3)
+        self.assertIsNone(tracker.should_pause(lead, slice_label='core', scope_paths=['src/b.py']))
+        self.assertEqual(tracker.stall_trace_for(lead, 'rework_loop', scope_paths=['other.py']), [])
+        tracker.observe_wave([(reviewer, '复审', {'slice': 'core', 'scope': ['src/a.py']}, result)], 1)
+        self.assertEqual(tracker.checkpoint_state()['rework_buckets'], {})
 
     def test_evidence_window_closes_bypasses_diffs_unsliced_and_handles_none_legacy_state(self):
         role = dict(id='qa', mention='qa', name='App 测试员', permission_mode='standard')

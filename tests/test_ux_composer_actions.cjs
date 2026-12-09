@@ -137,20 +137,38 @@ test('队列编辑即时退出且其他行可操作，失败重新展开原输�
   assert.equal(ctx.currentQueuedItems(ctx.tasks[0]).some(row => row.request_id === 'q22'), false);
 });
 
-test('插队同步中立即显示停止意图，失败后恢复普通停止与原队列', async () => {
+test('直接追问期间保留停止操作并拦截重复发送，409 后保留原队列', async () => {
   const {ctx, get, requests, toasts} = composerFixture();
+  const task = ctx.tasks[0];
+  task.provider = 'codex';
+  task.supports_mid_turn_followup = true;
+  ctx.showTask = () => {
+    ctx.renderQueuedPanel(task);
+    ctx.renderClaudeComposer(task, get('send'));
+  };
+
   const action = ctx.sendQueuedMessageNow('q22');
-  ctx.renderClaudeComposer(ctx.tasks[0], get('send'));
-  assert.equal(get('send').textContent, '正在插队发送…');
-  assert.equal(get('send').disabled, true);
-  void ctx.sendQueuedMessageNow('q11');
-  assert.equal(requests.length, 1);
-  requests[0].resolve(response(409, {error: '无法插队'}));
-  await action;
-  ctx.renderClaudeComposer(ctx.tasks[0], get('send'));
   assert.equal(get('send').textContent, '停止');
-  assert.deepEqual(Array.from(ctx.currentQueuedItems(ctx.tasks[0]), row => row.request_id), ['q11', 'q22']);
-  assert.match(toasts[0].message, /无法插队/);
+  assert.equal(get('send').dataset.mode, 'interrupt');
+  assert.equal(get('send').disabled, false);
+  assert.equal(get('queued-sub').textContent, '正在直接发送追问…');
+  const sendingRow = descendant(get('queued-list'), node => node.dataset.requestId === 'q22');
+  const sendingButton = descendant(sendingRow, node => node.dataset.queuedAct === 'send-now');
+  assert.equal(sendingButton.title, '正在直接发送追问…');
+  assert.equal(sendingButton.disabled, true);
+  await ctx.sendQueuedMessageNow('q11');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/sessions/A/followup');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {send_now: 'q22'});
+
+  requests[0].resolve(response(409, {error: '当前会话无法直接追问'}));
+  await action;
+  assert.equal(requests.length, 1);
+  assert.equal(get('send').textContent, '停止');
+  assert.equal(get('queued-sub').textContent, '本轮结束后自动发送 · 可点右侧直接追问');
+  assert.deepEqual(Array.from(ctx.currentQueuedItems(task), row => row.request_id), ['q11', 'q22']);
+  assert.match(toasts[0].message, /当前会话无法直接追问/);
 });
 
 test('移除 Outbox 同帧隐藏并挡住本机旧快照，另一设备的同 ID 不受影响', async () => {
@@ -200,6 +218,43 @@ for (const [method, path, payload, current] of [
     assert.equal(current(ctx), '新');
   });
 }
+
+test('新建会话各入口默认选中多 Agent 协同模式，显式指定宿主仍生效', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'assets', 'dashboard.html'), 'utf8');
+  assert.match(html, /data-host="team"[^>]*aria-pressed="true"/);
+  assert.match(html, /data-host="codex"[^>]*aria-pressed="false"/);
+
+  const {ctx, get} = legacyFixture(['new-task-bindings.js', 'new-task.js', 'draft.js']);
+  ctx.document.body = element('body');
+  Object.assign(ctx, {
+    Event, Option: function Option(text, value) { Object.assign(this, {text, value}); },
+    newTaskWorktree: null, folderView: null,
+    disposeWorktreeChoice() {}, updateWorktreeChoice() {}, worktreeEpoch: () => ctx.epoch,
+    saveListScroll() {}, select() {}, showTask() {}, schedulePromptResize() {},
+    promptDrafts: {load: () => '', save() {}},
+    renderDraftIntro() {}, renderDraftComposer() {},
+    crypto: {randomUUID: () => '11111111-2222-4333-8444-555555555555'},
+  });
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'team');
+
+  // 即使之前改选了 codex，无参重新打开新建弹窗也会默认回到 team
+  vm.runInContext("newTaskHost = 'codex'", ctx);
+  ctx.openNewTask();
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'team');
+  assert.match(get('new-task-note').textContent, /多 Agent 跨宿主协同模式/);
+
+  // 显式指定 preset.host 时仍尊重指定宿主
+  ctx.openNewTask({host: 'claude'});
+  assert.equal(vm.runInContext('newTaskHost', ctx), 'claude');
+
+  // startDraft 未指定 host 时默认 team；显式指定 codex 时保留 codex
+  ctx.startDraft({root: '/work/demo', name: 'Demo'});
+  assert.equal(vm.runInContext('draft.host', ctx), 'team');
+  ctx.startDraft({host: 'codex', root: '/work/demo', name: 'Demo'});
+  assert.equal(vm.runInContext('draft.host', ctx), 'codex');
+});
 
 test('新建弹窗冷启动可选纯聊天，换宿主取消旧 GET，重开即时复用项目', async () => {
   const {ctx, get, requests} = legacyFixture(['new-task.js']);

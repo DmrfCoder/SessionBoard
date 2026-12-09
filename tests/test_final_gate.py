@@ -1007,20 +1007,38 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual([receipt['role'] for receipt in evidence['original_role_receipts']], ['1-2'])
         self.assertIn('@2-2 已完成打包构建', evidence['coordinator_draft'])
 
-    def test_heavy_operation_waiver_requires_disclosure_and_a_human_only_blocker(self):
-        item = {'item_key': 'device-test', 'text': '真机端到端验证', 'requires_human': True}
-        prompt = final_gate._build_prompt(
-            '请完成真机端到端验证', [item], [], [], '自动化步骤通过，真机未解锁，实测尚未完成。',
-        )
-        guidance, payload = prompt.split('\n\n', 1)
-        waiver_rule = next(line for line in guidance.splitlines() if '重型操作仅在结单' in line)
-        for condition in (
-            '如实披露未完成', '对应条目 requires_human=true', '可自动化执行部分均已有通过证据',
-            '唯一缺口是人工或物理设备前置条件',
-        ):
-            self.assertIn(condition, waiver_rule)
-        self.assertIn('才将 action_required 设为 needs_user_waiver', waiver_rule)
-        self.assertTrue(json.loads(payload)['acceptance_items'][0]['requires_human'])
+    def test_heavy_operation_waiver_depends_on_three_evidence_conditions(self):
+        receipt = {
+            'role': 'qa', 'seq': 3, 'changed_files': [],
+            'reply': '构建退出码 0，Ran 5 tests OK。真机注册失败，原始输出为签名指纹不匹配，待提供正式签名包。',
+        }
+        draft = '构建和定向单测通过，真机实测因缺少正式签名包尚未完成。'
+        for marking in ({}, {'requires_human': False}, {'requires_human': True}):
+            for tier in ('light', 'full'):
+                with self.subTest(marking=marking, tier=tier):
+                    item = {'item_key': 'device-test', 'text': '真机端到端验证', **marking}
+                    diagnostics = {}
+                    prompt = final_gate._build_prompt(
+                        '请完成真机端到端验证', [item], [receipt], [], draft,
+                        gate_tier=tier, prompt_meta=diagnostics,
+                    )
+                    guidance, payload = prompt.split('\n\n', 1)
+                    waiver_rule = next(line for line in guidance.splitlines() if '重型操作仅在结单' in line)
+                    for condition in (
+                        '如实披露未完成及阻塞边界', '可自动化执行部分均已有通过证据',
+                        '剩余唯一缺口经原始尝试、报错或核查回执证实',
+                        '无法绕过的外部前置、本人确认或人工授权',
+                        '才将 action_required 设为 needs_user_waiver', '此判定不依赖 requires_human',
+                    ):
+                        self.assertIn(condition, waiver_rule)
+                    self.assertNotIn('对应条目 requires_human=true', guidance)
+                    self.assertIn('隐瞒终态失败、缺少原始核查证据或仍有可自主执行的验证，均须 REJECT / needs_execution', guidance)
+                    self.assertIn('结单宣称已完成却缺少对应专职执行回执', guidance)
+                    self.assertIn('human_or_env_waiver', diagnostics['active_rule_packs'])
+                    evidence = json.loads(payload)
+                    self.assertEqual(bool(evidence['acceptance_items'][0].get('requires_human')), marking.get('requires_human', False))
+                    self.assertIn(receipt['reply'], evidence['original_role_receipts'][0]['reply'])
+                    self.assertEqual(evidence['coordinator_draft'], draft)
 
     def test_build_prompt_includes_user_confirmations_and_waiver_rules(self):
         confirmations = [{

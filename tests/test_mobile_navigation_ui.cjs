@@ -658,6 +658,7 @@ test('Draft flows (.project-new, #create-new-task, sendDraft, and stale forward)
   assert.equal(h.hist.index, 1);
   assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: true, draft: true});
   assert.ok(vm.runInContext('draft', h.scope), 'draft must be active');
+  assert.equal(vm.runInContext('draft.host', h.scope), 'team', 'project-new must default to multi-agent team mode');
   assert.equal(h.shell.classList.contains('mobile-detail'), true);
 
   // ‹ 任务 pops straight back to [List] and ends draft

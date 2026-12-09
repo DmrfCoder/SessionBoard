@@ -16,6 +16,7 @@ from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
 from tatai.remote.peer_hub import PeerError
 from tatai.remote.routes import safe_path
 from tatai.remote.settings import DEFAULT_RELAY_URL
+from tatai.web.handlers import worktree
 from tatai.web.handlers.sessions import load_ui_preferences
 
 _SAFE_RESPONSE_HEADERS = frozenset({
@@ -70,9 +71,12 @@ class PeerHandlers:
             with self.server.lock:
                 archived = getattr(self.server, 'archived_sessions', {}) or {}
                 read_markers = getattr(self.server, 'read_markers', {}) or {}
+                conflicts = worktree.conflict_records(self.server)
                 for sid, task in self.server.sessions.items():
+                    if record := conflicts.get(sid):
+                        task = worktree.apply_conflict_activity_guard(self.server, task, record)
                     arch_ts = archived.get(sid)
-                    last_act = task.get('last_activity_at', task.get('updated_at', 0))
+                    last_act = task.get('last_activity_at') or task.get('updated_at') or 0
                     is_arch = isinstance(arch_ts, (int, float)) and (
                         task.get('status') == 'running' or last_act <= arch_ts
                     )
@@ -85,11 +89,7 @@ class PeerHandlers:
                         or task.get('awaiting') == 'question'
                         or (task.get('status') == 'running' and task.get('needs_input'))
                     )
-                    is_unread = bool(
-                        task.get('status') == 'completed'
-                        and task.get('app_unread', False)
-                        and last_act > read_markers.get(sid, 0)
-                    )
+                    is_unread = worktree.business_session_unread(task, read_markers.get(sid, 0))
                     if is_pend:
                         pending += 1
                     elif task.get('status') == 'running':
@@ -268,7 +268,7 @@ class PeerHandlers:
                 body = self.rfile.read(length)
 
         fwd_headers = []
-        for hname in REQUEST_HEADERS:
+        for hname in (*REQUEST_HEADERS, 'if-none-match'):
             val = self.headers.get(hname)
             if val:
                 fwd_headers.append((hname, val))
@@ -295,5 +295,8 @@ class PeerHandlers:
             elif low == 'cache-control':
                 cache_ctrl = value
             elif low in _SAFE_RESPONSE_HEADERS:
-                extra[name] = value
+                extra[low] = value
+        if status == 304 and 'etag' in extra:
+            self._send_not_modified(extra.pop('etag'), cache_ctrl, extra)
+            return
         self.send_bytes(status, resp_body, content_type, cache=cache_ctrl, extra_headers=extra)

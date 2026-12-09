@@ -141,20 +141,35 @@ function fixture(responses){
   {
     // Returning to the page refreshes at once; pushed events refresh too, including after a reconnect.
     const {scope,docListeners,listeners}=fixture([]);
+    const timers=new Set();
+    scope.setTimeout=(fn,ms)=>{const handle={fn,ms};timers.add(handle);return handle};
+    scope.clearTimeout=handle=>timers.delete(handle);
+    const pending=ms=>[...timers].find(handle=>handle.ms===ms);
+    const fire=ms=>{const handle=pending(ms);assert.ok(handle);timers.delete(handle);handle.fn()};
     let source;scope.EventSource=function(url){source=this;this.url=url;this.readyState=1;this.close=()=>{}};
     scope.connectEvents();
     assert.equal(source.url,'/api/events');
-    source.onmessage({data:'1.1'});await new Promise(r=>setTimeout(r,200));
+    source.onmessage({data:'1.1'});
+    assert.equal(pending(120),undefined);
     assert.equal(scope.refreshCalls,0,'the first event only tells the current version');
     assert.equal(vm.runInContext('liveEvents',scope),true);
-    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
+    source.onmessage({data:'1.2'});fire(120);
     assert.equal(scope.refreshCalls,1,'a change refreshes');
-    source.onerror();assert.equal(vm.runInContext('liveEvents',scope),false,'a broken stream falls back to quick polling');
-    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
-    assert.equal(scope.refreshCalls,2,'after a reconnect it refreshes once, in case something was missed');
-    docListeners.visibilitychange();listeners.focus();listeners.pageshow();await new Promise(r=>setTimeout(r,200));
+    source.onerror();
+    assert.equal(vm.runInContext('liveEvents',scope),true,'a stream error starts a grace period');
+    assert.ok(pending(5000));
+    assert.equal(pending(3000),undefined);
+    source.onmessage({data:'1.2'});
+    assert.equal(pending(5000),undefined,'recovery cancels the grace period');
+    assert.equal(pending(120),undefined,'the unchanged event does not request a refresh');
+    source.onerror();fire(5000);
+    assert.equal(vm.runInContext('liveEvents',scope),false,'a sustained error falls back to quick polling');
+    assert.ok(pending(3000));
+    source.onmessage({data:'1.3'});fire(120);
+    assert.equal(scope.refreshCalls,2,'a changed version after reconnect refreshes once');
+    assert.equal(pending(3000),undefined);
+    docListeners.visibilitychange();listeners.focus();listeners.pageshow();await tick();
     assert.equal(scope.refreshCalls,3,'returning to the page refreshes once');
-    vm.runInContext('clearTimeout(pollTimer)',scope);
   }
   {
     // Cold open in relay mode: awaits async IndexedDB hydration (pendingCacheLoad) before sending /messages,

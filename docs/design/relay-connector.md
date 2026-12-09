@@ -138,6 +138,14 @@
 2. 改 `routes.py` 的 `ROUTES`。
 3. 改 `tests/test_relay_connector.py`：`WhitelistTest.test_route_table_is_exactly_the_specification` 里逐字列出了整张表，表变了它一定失败，用来保证改动是有意的；再为新行加一个 `test_row_…` 用例，覆盖允许的方法、其他方法被拒、查询串、请求体类型与上限。
 
+发布受阻恢复新增以下会话级白名单，均仅接受 POST、JSON ≤ 16 KiB，不接受查询参数，不修改全局设置：
+
+| 路径（前缀 `/api/sessions/<uuid>/worktree/`） | 用途 |
+| --- | --- |
+| `integrator-troubleshoot` | 主仓排查与修复 |
+| `integrator-dismiss-blocker` | 解除受阻并保留审计记录 |
+| `integrator-cancel-queue` | 撤回尚未执行的排队请求 |
+
 ### 5.2 请求头
 
 转给本机服务的请求头只有：

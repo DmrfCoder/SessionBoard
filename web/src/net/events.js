@@ -25,15 +25,26 @@ function makeEvent(type, fields = {}) {
   return {type, ...fields};
 }
 
+export function dispatchRelayEvent(source, listeners, {type, ...fields}) {
+  const event = makeEvent(type, fields);
+  const handler = type === 'open' || type === 'message' || type === 'error' ? source['on' + type] : null;
+  try { if (typeof handler === 'function') handler.call(source, event); } catch (err) { queueMicrotask(() => { throw err; }); }
+  for (const listener of [...(listeners.get(type) ?? [])]) {
+    try {
+      if (typeof listener === 'function') listener.call(source, event); else listener.handleEvent?.(event);
+    } catch (err) { queueMicrotask(() => { throw err; }); }
+  }
+}
+
 export class RelayEventSource {
   static CONNECTING = CONNECTING;
   static OPEN = OPEN;
   static CLOSED = CLOSED;
 
   #connection; #listeners = new Map(); #controller = null; #retry = DEFAULT_RETRY_MS; #lastEventId = '';
-  #timers; #wake = null;
+  #timers; #wake = null; #onEvent;
 
-  constructor(url, {connection, timers = globalThis}) {
+  constructor(url, {connection, timers = globalThis, onEvent = null, lastEventId = ''}) {
     this.url = url;
     this.withCredentials = false;
     this.readyState = CONNECTING;
@@ -42,6 +53,8 @@ export class RelayEventSource {
     this.onerror = null;
     this.#connection = connection;
     this.#timers = timers;
+    this.#onEvent = onEvent;
+    this.#lastEventId = lastEventId;
     this.#run();
   }
 
@@ -67,14 +80,9 @@ export class RelayEventSource {
   }
 
   #emit(type, fields) {
-    const event = makeEvent(type, fields);
-    const handler = type === 'open' || type === 'message' || type === 'error' ? this['on' + type] : null;
-    try { if (typeof handler === 'function') handler.call(this, event); } catch (err) { queueMicrotask(() => { throw err; }); }
-    for (const listener of [...(this.#listeners.get(type) ?? [])]) {
-      try {
-        if (typeof listener === 'function') listener.call(this, event); else listener.handleEvent?.(event);
-      } catch (err) { queueMicrotask(() => { throw err; }); }
-    }
+    const event = {type, ...fields};
+    this.#onEvent?.({...event, readyState: this.readyState});
+    dispatchRelayEvent(this, this.#listeners, event);
   }
 
   // Fail for good: CLOSED, then one error event.

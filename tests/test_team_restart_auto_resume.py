@@ -227,6 +227,109 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertIsNone(final_st.get('inflight_checkpoint'))
         self.assertEqual(final_st.get('restart_recovery_attempts'), [])
 
+    def test_manual_checkpoint_resumes_reset_stage_budget_and_auto_resumes_keep_it(self):
+        cases = (
+            ('hop_limit_guard', {'hop_limit_kind': 'stage_budget'}, False),
+            ('hop_limit_guard', {'hop_limit_kind': 'budget'}, False),
+            ('hop_limit_guard', {'hop_limit_kind': 'safety_cap'}, False),
+            ('convergence_guard', {'stage_budget_bypassed': True}, False),
+            ('harness_unavailable', {'blocked_host': 'codex'}, False),
+            ('service_restart', {}, False),
+            ('harness_unavailable', {'blocked_host': 'codex'}, True),
+            ('service_restart', {'resume_guard_kind': 'hop_limit_guard', 'hop_limit_kind': 'stage_budget'}, True),
+        )
+        for kind, extra, auto in cases:
+            with self.subTest(kind=kind, extra=extra, auto=auto):
+                sid = str(uuid.uuid4())
+                self._seed_session(sid, self._make_dynamic_cfg())
+                cp = dict(self._seed_restart_pause(sid), kind=kind, stage_exec_secs=5400.0,
+                          stage_uncached_tokens=3_500_000, **extra)
+                teams.update_team_state(sid, checkpoint=cp)
+                seen = []
+
+                def run_dynamic(board, root_sid, cfg, role, instruction, *, resume_frame, **kwargs):
+                    seen.append((teams.get_team_session(root_sid)['state']['inflight_checkpoint'], resume_frame))
+                    return 'completed'
+
+                with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=run_dynamic):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                        auto_resume_until=cp['auto_resume_until'] if auto else None,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                frames, = seen
+                for frame in frames:
+                    self.assertEqual((frame['stage_exec_secs'], frame['stage_uncached_tokens']),
+                                     (5400.0, 3_500_000) if auto else (0.0, 0))
+                    self.assertEqual(frame.get('stage_budget_bypassed', False), extra.get('stage_budget_bypassed', False))
+
+    def test_stage_budget_bypass_survives_harness_checkpoint_and_restart_until_next_turn(self):
+        sid = str(uuid.uuid4())
+        cfg = dict(self._make_dynamic_cfg(), stage_budget_minutes=0, stage_budget_uncached_tokens=100)
+        self._seed_session(sid, cfg)
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint={
+            'checkpoint_id': 'stage-budget', 'kind': 'hop_limit_guard', 'hop_limit_kind': 'stage_budget',
+            'dynamic_resume_role_id': 'lead', 'dynamic_handoff_logged': False,
+            'stage_exec_secs': 6000, 'stage_uncached_tokens': 100,
+            'pending_instruction': '继续第一阶段',
+        })
+        calls = []
+        inflight_before_disconnect = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append(rid)
+            if rid == 'coder':
+                if not inflight_before_disconnect:
+                    inflight_before_disconnect.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+                    raise team_orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='桌面断连')
+                return '第一阶段完成。', 'coder'
+            if rid == 'reviewer':
+                return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'reviewer'
+            if '第一阶段完成。' in instruction:
+                return '<tower-delegate to="reviewer" mode="review">核验功能</tower-delegate>', 'lead'
+            if '核验通过' in instruction:
+                return '本轮完成。', 'lead'
+            return '<tower-delegate to="coder" mode="code">继续实现</tower-delegate>', 'lead'
+
+        with patch.object(team_orchestrator, '_extract_step_turn_metrics', return_value={'input_tokens': 100}), \
+                patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+            team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=True,
+                                              bypass_stage_budget=True, worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+            self.assertEqual(calls, ['lead', 'coder'])
+            state = teams.get_team_session(sid)['state']
+            self.assertEqual(state['status'], 'paused_checkpoint')
+            self.assertEqual(state['checkpoint']['kind'], 'harness_unavailable')
+            self.assertIs(state['checkpoint']['stage_budget_bypassed'], True)
+            saved, = inflight_before_disconnect
+            self.assertIs(saved['stage_budget_bypassed'], True)
+            self.assertEqual(saved['stage_uncached_tokens'], 100)
+
+            teams.update_team_state(sid, status='running', checkpoint=None, inflight_checkpoint=saved)
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+            restart_cp = teams.get_team_session(sid)['state']['checkpoint']
+            self.assertEqual(restart_cp['kind'], 'service_restart')
+            self.assertIs(restart_cp['stage_budget_bypassed'], True)
+            self.assertEqual(restart_cp['stage_uncached_tokens'], 100)
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=restart_cp['checkpoint_id'],
+                auto_resume_until=restart_cp['auto_resume_until'], worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+            self.assertEqual(calls, ['lead', 'coder', 'coder', 'lead', 'reviewer', 'lead'])
+            self.assertEqual(teams.get_team_session(sid)['state']['status'], 'idle')
+
+            team_orchestrator.start_team_turn(self.board, sid, prompt='执行新的任务', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+            self.assertEqual(calls[-1], 'lead')
+            new_cp = teams.get_team_session(sid)['state']['checkpoint']
+            self.assertEqual(new_cp['hop_limit_kind'], 'stage_budget')
+            self.assertFalse(new_cp.get('stage_budget_bypassed'))
+
+        notes = [entry for entry in teams.list_ledger_entries(sid) if entry['meta'].get('kind') == 'stage_budget_bypassed']
+        self.assertEqual([entry['entry_kind'] for entry in notes], ['system'])
+
     def test_workspace_probe_reports_blocked_missing_and_reuses_stuck_probe(self):
         ok_dir = self.workspace / 'ok'
         ok_dir.mkdir()

@@ -183,6 +183,8 @@ export class RelayClient {
     this.onclose = null;
   }
 
+  get version() { return this.#session?.version ?? 1; }
+
   // ----- transport side -----------------------------------------------------------------------------------
 
   receive(bytes) {

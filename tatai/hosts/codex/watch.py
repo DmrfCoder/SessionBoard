@@ -208,7 +208,10 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     'context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at',
                 ):
                     if key in stats and (key != 'cwd' or not task.get('cwd')):
-                        task[key] = stats[key]
+                        value = stats[key]
+                        if key == 'compaction_count':
+                            value = max(int(task.get(key) or 0), int(value or 0))
+                        task[key] = value
                 if 'last_error' in stats:
                     if stats['last_error']:
                         task['last_error'] = stats['last_error']
@@ -321,9 +324,14 @@ def _display_project_name(cwd, project, project_names):
         return project_name or '本地任务'
     if cwd in project_names:
         return project_names[cwd]
-    # Resolve linked worktrees to the main checkout, preserving the session cwd.
-    project_root = project_groups.project_root(cwd, tuple(project_names))
-    return project_names.get(project_root) or Path(project_root).name or '本地任务'
+    # Resolve linked worktrees and symlinks to the main checkout, preserving the session cwd.
+    canonical_names = {}
+    for root, name in (project_names or {}).items():
+        canonical = project_groups.project_root(root)
+        if canonical:
+            canonical_names.setdefault(canonical, name)
+    project_root = project_groups.project_root(cwd, tuple(canonical_names))
+    return canonical_names.get(project_root) or project_names.get(project_root) or Path(project_root).name or '本地任务'
 
 
 def refresh_display_metadata(board):

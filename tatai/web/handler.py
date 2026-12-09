@@ -31,7 +31,7 @@ from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES,
 
 
 EVENT_PING = 15
-EVENT_STREAM_SECONDS = 300
+EVENT_STREAM_SECONDS = 1800
 GZIP_MIN_BYTES = 1024
 
 
@@ -107,30 +107,23 @@ class BaseHandler(BaseHTTPRequestHandler):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
         inm = self.headers.get('If-None-Match') if getattr(self, 'headers', None) is not None else None
         if getattr(self, 'command', 'GET') in {'GET', 'HEAD'} and _etag_matches(inm, tag):
-            self.send_response(304)
-            self.send_header('Cache-Control', cache)
-            self.send_header('ETag', tag)
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            for header_name, header_value in (extra_headers or {}).items():
-                self.send_header(header_name, header_value)
-            self.end_headers()
+            self._send_not_modified(tag, cache, extra_headers)
             return
-        self.send_response(200)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
+        self.send_bytes(200, data, content_type, cache=cache, extra_headers={**(extra_headers or {}), 'ETag': tag})
+
+    def _send_not_modified(self, tag, cache, extra_headers):
+        self.send_response(304)
         self.send_header('Cache-Control', cache)
         self.send_header('ETag', tag)
         self.send_header('X-Content-Type-Options', 'nosniff')
         for header_name, header_value in (extra_headers or {}).items():
             self.send_header(header_name, header_value)
         self.end_headers()
-        if getattr(self, 'command', 'GET') != 'HEAD':
-            self.wfile.write(data)
 
     def stream_events(self):
         """Server-sent events: one tiny message whenever the board changes; the browser then fetches.
 
-        Each stream ends after a few minutes and EventSource reconnects, so a
+        Each stream ends after 30 minutes and EventSource reconnects, so a
         stream never outlives a board restart or a stale tunnel for long.
         """
         board = self.server
@@ -166,12 +159,15 @@ class BaseHandler(BaseHTTPRequestHandler):
     def send_json(self, status, value):
         encoded = json.dumps(value, ensure_ascii=False).encode('utf-8')
         extra = {'Vary': 'Accept-Encoding'}
-        if (
-            len(encoded) >= GZIP_MIN_BYTES
-            and getattr(self, 'command', 'GET') != 'HEAD'
-            and _accepts_gzip(getattr(self, 'headers', None))
-        ):
-            encoded = gzip.compress(encoded, compresslevel=5)
+        headers = getattr(self, 'headers', None)
+        if status == 200 and getattr(self, 'command', 'GET') in {'GET', 'HEAD'}:
+            tag = f'"{hashlib.sha256(encoded).hexdigest()[:24]}"'
+            if headers is not None and _etag_matches(headers.get('If-None-Match'), tag):
+                self._send_not_modified(tag, 'no-store', extra)
+                return
+            extra['ETag'] = tag
+        if len(encoded) >= GZIP_MIN_BYTES and _accepts_gzip(headers):
+            encoded = gzip.compress(encoded, compresslevel=5, mtime=0)
             extra['Content-Encoding'] = 'gzip'
         self.send_bytes(status, encoded, 'application/json; charset=utf-8', extra_headers=extra)
 

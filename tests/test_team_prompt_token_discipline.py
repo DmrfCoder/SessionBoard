@@ -1,0 +1,100 @@
+"""Focused tests for prompt-discipline rules (quiet ops, log-to-file QA/ops, targeted code verify)."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tatai import paths
+from tatai.core import teams
+
+
+class TeamPromptTokenDisciplineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        patcher = patch.object(paths, 'DATA_DIR', self.data)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        teams._invalidate_cache()
+        self.tiered = teams.tiered_dev_preset()
+        self.by_id = {role['id']: role for role in self.tiered['roles']}
+        self.sid = 'p-token-discipline-001'
+        teams.enable_team_session(self.sid, self.tiered, data_dir=self.data)
+
+    def test_ops_worker_gets_quiet_output_and_blocking_wait_rule_only_for_non_coordinator_ops(self):
+        p_ops, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['1-2'], '执行定向回归并汇报结果',
+            action_mode='ops', is_coordinator=False, data_dir=self.data,
+        )
+        self.assertIn(teams._OPS_COMPACT_OUTPUT_RULE, p_ops)
+        self.assertIn(teams._LOG_TO_FILE_BATCH_RULE, p_ops)
+        self.assertIn('静默/摘要参数', p_ops)
+        self.assertIn('单次阻塞等待至结束', p_ops)
+        self.assertNotIn(teams._CODE_TARGETED_VERIFY_RULE, p_ops)
+
+        p_review, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['2-2'], '审查本轮差异',
+            action_mode='review', is_coordinator=False, data_dir=self.data,
+        )
+        self.assertNotIn(teams._OPS_COMPACT_OUTPUT_RULE, p_review)
+        self.assertNotIn(teams._LOG_TO_FILE_BATCH_RULE, p_review)
+        self.assertNotIn(teams._CODE_TARGETED_VERIFY_RULE, p_review)
+
+        p_coord_ops, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['3-1'], '统筹验证',
+            action_mode='ops', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertNotIn(teams._OPS_COMPACT_OUTPUT_RULE, p_coord_ops)
+        self.assertNotIn(teams._LOG_TO_FILE_BATCH_RULE, p_coord_ops)
+
+    def test_qa_role_receives_log_to_file_and_batching_rule_without_duplication(self):
+        qa_role = self.by_id['qa']
+        p_qa_default, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, qa_role, '真机功能测试并抓 logcat 排查',
+            is_coordinator=False, data_dir=self.data,
+        )
+        self.assertEqual(p_qa_default.count(teams._LOG_TO_FILE_BATCH_RULE), 1)
+        self.assertIn('`logcat`', p_qa_default)
+        self.assertIn('写入临时文件', p_qa_default)
+        self.assertIn('分批执行', p_qa_default)
+        self.assertNotIn(teams._OPS_COMPACT_OUTPUT_RULE, p_qa_default)
+
+        qa_slot = dict(qa_role, id='qa#batch1:0')
+        p_qa_ops, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, qa_slot, '真机跑批与日志取证',
+            action_mode='ops', is_coordinator=False, data_dir=self.data,
+        )
+        self.assertEqual(p_qa_ops.count(teams._LOG_TO_FILE_BATCH_RULE), 1)
+        self.assertEqual(p_qa_ops.count(teams._OPS_COMPACT_OUTPUT_RULE), 1)
+
+    def test_code_worker_gets_targeted_verify_rule_unless_full_verify_requested(self):
+        coder = self.by_id['2-1']
+        for vmode in (None, 'targeted', 'fast', 'light', 'none'):
+            with self.subTest(verify_mode=vmode):
+                p_code, _ = teams.build_worker_prompt_with_delta(
+                    self.sid, self.tiered, coder, '实现模块变更',
+                    action_mode='code', verify_mode=vmode, is_coordinator=False, data_dir=self.data,
+                )
+                self.assertIn(teams._CODE_TARGETED_VERIFY_RULE, p_code)
+                self.assertNotIn(teams._OPS_COMPACT_OUTPUT_RULE, p_code)
+                self.assertNotIn(teams._LOG_TO_FILE_BATCH_RULE, p_code)
+
+        for full_mode in ('full', 'heavy'):
+            with self.subTest(verify_mode=full_mode):
+                p_full, _ = teams.build_worker_prompt_with_delta(
+                    self.sid, self.tiered, coder, '执行全量验证收口',
+                    action_mode='code', verify_mode=full_mode, is_coordinator=False, data_dir=self.data,
+                )
+                self.assertNotIn(teams._CODE_TARGETED_VERIFY_RULE, p_full)
+                self.assertIn('本单验证档位【全量回归 L2】', p_full)
+
+        p_coord_code, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['3-1'], '统筹编码',
+            action_mode='code', verify_mode='targeted', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertNotIn(teams._CODE_TARGETED_VERIFY_RULE, p_coord_code)
+
+
+if __name__ == '__main__':
+    unittest.main()

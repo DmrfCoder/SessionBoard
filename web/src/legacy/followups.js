@@ -186,7 +186,8 @@ function reconcileTasksPendingOutbox(sessionList){
 }
 
 async function sendFollowup(item){
-  const id=item.sessionId,provider=tasks.find(task=>task.session_id===id)?.provider,queuedHost=hookQueuedProvider(provider);
+  const id=item.sessionId,task=tasks.find(task=>task.session_id===id),provider=task?.provider;
+  const integrator=task?.is_repo_integrator===true,queuedHost=hookQueuedProvider(provider)&&!integrator;
   const key=followupSubmissionKey(id);
   const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
@@ -231,6 +232,7 @@ async function sendFollowup(item){
   renderConversation();
   showTask();
   try{
+    if(integrator&&(!item.text?.trim()||item.photos?.length||item.imageIds?.length))throw Error('主仓排查仅支持纯文本指令');
     if(!item.imageIds)item.imageIds=[];
     const upload=photo=>{
       if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
@@ -276,6 +278,27 @@ async function sendFollowup(item){
         item.baselineMatches=prevBaselineMatches
       }
       throw Error(data.error||'提交失败')
+    }
+    if(integrator&&response.status===202&&data.integrator_action){
+      item.state='sent';
+      if(sameComputer()){
+        const items=optimisticItems(id);
+        for(let index=items.length-1;index>=0;index--){
+          if(items[index]===item||items[index].requestId===(item.retryOf||item.requestId))items.splice(index,1)
+        }
+      }
+      if(isVisible()){
+        abortFollowupFetch();
+        followup=null;
+        if(chosenModel===item.model)chosenModel='';
+        if(chosenEffort===item.effort)chosenEffort='';
+        settingsSignature='';
+      }
+      const refreshes=[];
+      if(sameComputer()&&typeof refresh==='function')refreshes.push(refresh());
+      if(isVisible()&&typeof refreshMessages==='function')refreshes.push(refreshMessages());
+      await Promise.allSettled(refreshes);
+      return
     }
     if(data.delivery_uncertain&&!queuedHost)throw Error('上次请求可能已送达，未再次发送。请核查任务消息后决定是否重新发起。');
     item.fromServer=!data.answered_question;

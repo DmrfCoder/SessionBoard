@@ -894,7 +894,8 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         self.assertIn('有效产出波次已免扣预算（累计已推进 7 波）', cp['reason'])
         self.assertIn('非产出/返修波次已消耗 4/4 预算', cp['reason'])
         convergence = cp['dynamic_convergence_state']
-        self.assertEqual(convergence['rework_loop_streak'], 1)
+        self.assertEqual(convergence['rework_loop_streak'], 0)
+        self.assertTrue(next(iter(convergence['rework_buckets'].values()))['pending_rework'])
         self.assertEqual(convergence['role_stall_counts']['qa'], 2)
 
         team_orchestrator.start_team_turn(
@@ -912,7 +913,7 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                 cfg = teams.daily_dev_preset()
                 cfg.update(max_hops=3, max_role_cycles=0)
                 self._init_session(sid, cfg)
-                ops_mode = ' mode="review"' if both_review else ''
+                ops_mode = ' mode="review" slice="integration" scope="integration.py"' if both_review else ''
                 closing_frames = []
 
                 def worker(role, full_prompt, instruction):
@@ -921,9 +922,9 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                             closing_frames.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
                             return ('已汇总回执', sid)
                         return (
-                            '<tower-delegate to="reviewer" parallel="false">初审边界</tower-delegate>'
+                            '<tower-delegate to="reviewer" slice="core" scope="core.py" parallel="false">初审边界</tower-delegate>'
                             f'<tower-delegate to="ops"{ops_mode} parallel="false">核对集成边界</tower-delegate>'
-                            '<tower-delegate to="reviewer">审查本次返修</tower-delegate>'
+                            '<tower-delegate to="reviewer" slice="core" scope="core.py">审查本次返修</tower-delegate>'
                             f'<tower-delegate to="ops"{ops_mode}>核对集成边界</tower-delegate>'
                             '<tower-delegate to="qa" parallel="false">待派发的验收</tower-delegate>',
                             sid,
@@ -948,8 +949,9 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                     cp = pub['checkpoint']
                     self.assertEqual((cp['kind'], cp['next_role_id']), ('hop_limit_guard', 'qa'))
                     convergence = cp['dynamic_convergence_state']
-                    self.assertEqual(convergence['role_stall_counts'], {'reviewer': 0, 'ops': 2})
-                    self.assertEqual(convergence['rework_loop_streak'], 3)
+                    self.assertEqual(convergence['role_stall_counts'], {'ops': 1})
+                    self.assertEqual(convergence['rework_loop_streak'], 0)
+                    self.assertEqual([b['slice'] for b in convergence['rework_buckets'].values()], ['integration'])
                     self.assertEqual(convergence['last_revise_mention'], 'ops')
                 else:
                     self.assertEqual(pub['status'], 'idle', pub['last_error'])
@@ -958,8 +960,8 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                     convergence = closing_frames[0]['dynamic_convergence_state']
                     self.assertEqual(convergence['role_stall_counts']['reviewer'], 0)
                     self.assertEqual(convergence['role_stall_counts']['ops'], 2)
-                    self.assertEqual(convergence['rework_loop_streak'], 1)
-                    self.assertEqual(convergence['last_revise_mention'], 'reviewer')
+                    self.assertEqual(convergence['rework_loop_streak'], 0)
+                    self.assertEqual(convergence['rework_buckets'], {})
                 replies = [entry for entry in teams.list_ledger_entries(sid)
                            if entry['entry_kind'] == 'role_reply' and entry['meta'].get('parallel_batch_id')]
                 self.assertEqual([(entry['role_id'], entry['meta']['verdict']) for entry in replies],
@@ -1014,29 +1016,75 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                                  [('A', expected_a), ('B', [])])
                 self.assertEqual(slices[0]['parallel_batch_id'], slices[1]['parallel_batch_id'])
 
-    def test_daily_dev_default_reviewer_rework_loop_pauses_after_three_revises_and_pass_resets_it(self):
+    def test_distinct_first_review_rejections_do_not_pause_writes_or_further_reviews(self):
+        sid = '3b000036-0000-4000-8000-000000000036'
+        self._init_session(sid, git_repo=True)
+        slices = ('anchors', 'backfetch', 'benchmark')
+        calls = []
+        closing_frames = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == 'lead':
+                if '执行反馈' in instruction:
+                    closing_frames.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+                    return '完成首审与返修派发', sid
+                orders = [
+                    f'<tower-delegate to="reviewer" slice="{name}" scope="tatai/core/{name}.py" parallel="false">'
+                    f'初审 {name}</tower-delegate>' for name in slices
+                ]
+                orders += [
+                    '<tower-delegate to="coder" slice="anchors" scope="tatai/core/anchors.py">返修 anchors</tower-delegate>',
+                    '<tower-delegate to="reviewer" slice="index" scope="tatai/core/index.py">初审 index</tower-delegate>',
+                ]
+                return ''.join(orders), sid
+            calls.append((rid, instruction))
+            if rid == 'coder':
+                (self.workspace / 'tatai/core/anchors.py').write_text('anchor = 1\n', encoding='utf-8')
+                return '已修复锚点', 'w-coder'
+            verdict = 'PASS' if instruction == '初审 index' else 'REVISE'
+            return f'<tower-verdict status="{verdict}">已审查该分片</tower-verdict>', 'w-reviewer'
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='逐片首审并派发返修', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((pub['status'], pub['budget_hop_count']), ('idle', 3), pub['last_error'])
+        self.assertEqual(calls, [('reviewer', f'初审 {name}') for name in slices] + [
+            ('coder', '返修 anchors'), ('reviewer', '初审 index'),
+        ])
+        state = closing_frames[0]['dynamic_convergence_state']
+        self.assertEqual(state['rework_loop_streak'], 0)
+        self.assertEqual({b['slice']: b['reworked_since_revise'] for b in state['rework_buckets'].values()},
+                         {'anchors': True, 'backfetch': False, 'benchmark': False})
+
+    def test_daily_dev_reviewer_pauses_matching_dispatch_after_three_failed_reworks_and_pass_resets_it(self):
         for idx, (verdicts, paused_before_review) in enumerate((
-            (['REVISE'] * 4, 3),
+            (['REVISE'] * 5, 4),
             (['REVISE', 'REVISE', 'PASS', 'REVISE', 'REVISE', 'PASS'], None),
-            (['REVISE', 'REVISE', None, 'REVISE', 'PASS'], 4),
+            (['REVISE', 'REVISE', None, 'REVISE', 'PASS'], None),
         )):
             with self.subTest(verdicts=verdicts):
                 sid = f'3b00002{idx + 1}-0000-4000-8000-00000000002{idx + 1}'
                 self._init_session(sid, git_repo=idx == 0)
                 coder_calls = []
                 review_calls = []
+                coder_order = '<tower-delegate to="coder" slice="anchors" scope="tatai/core/a.py">按意见实现改动</tower-delegate>'
+                review_order = '<tower-delegate to="reviewer" slice="anchors" scope="tatai/core/a.py">评审本次文件差异</tower-delegate>'
 
                 def worker(role, full_prompt, instruction):
                     if role['id'] == 'lead':
                         if '执行反馈' in instruction:
                             return ('已交付', sid)
-                        return (''.join(
-                            '<tower-delegate to="coder">按意见实现改动</tower-delegate>'
-                            '<tower-delegate to="reviewer">评审本次文件差异</tower-delegate>'
-                            for _ in verdicts
-                        ), sid)
+                        orders = [review_order] + [coder_order + review_order for _ in verdicts[1:]]
+                        if paused_before_review:
+                            orders.insert(paused_before_review,
+                                          '<tower-delegate to="coder" slice="other" scope="web/src/b.js">实现独立分片</tower-delegate>')
+                        return ''.join(orders), sid
                     if role['id'] == 'coder':
                         coder_calls.append(instruction)
+                        if instruction == '实现独立分片':
+                            (self.workspace / 'web/src/b.js').write_text('export const b = 2;\n', encoding='utf-8')
+                            return '独立分片完成', 'w-coder'
                         (self.workspace / 'tatai/core/a.py').write_text(
                             f'iteration = {len(coder_calls)}\n', encoding='utf-8',
                         )
@@ -1055,15 +1103,18 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                 self.assertEqual(pub['status'], status, (pub['last_error'], coder_calls, review_calls))
                 if paused_before_review:
                     self.assertEqual(review_calls, verdicts[:paused_before_review])
-                    self.assertEqual(len(coder_calls), paused_before_review)
+                    self.assertEqual(coder_calls, ['按意见实现改动'] * 3 + ['实现独立分片'])
                     cp = pub['checkpoint']
                     self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count'], cp['stall_limit']),
                                      ('convergence_guard', 'rework_loop', 3, 3))
                     self.assertEqual(cp['next_role_id'], 'coder')
                     self.assertIn('「编码 ↔ @reviewer 审查」闭环已连续 3 轮打回', cp['reason'])
+                    self.assertIn('分片：anchors', cp['reason'])
+                    self.assertEqual(len(cp['stall_trace']), 4)
+                    self.assertEqual(cp['dynamic_convergence_state']['rework_loop_streak'], 3)
                 else:
                     self.assertEqual(review_calls, verdicts)
-                    self.assertEqual(len(coder_calls), len(verdicts))
+                    self.assertEqual(len(coder_calls), len(verdicts) - 1)
                     self.assertFalse(any(e['entry_kind'] == 'checkpoint' for e in teams.list_ledger_entries(sid)))
 
     def test_daily_dev_default_reviewer_pass_clears_ops_stalls(self):

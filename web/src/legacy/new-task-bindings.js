@@ -1,6 +1,6 @@
 // State and event wiring of the new task dialog and the brand icon.
 
-let newTaskHost='codex',newTaskRoot='',newTaskProjects=[];
+let newTaskHost='team',newTaskRoot='',newTaskProjects=[];
 
 for(const button of document.querySelectorAll('.host-choice button'))button.addEventListener('click',()=>{
   if(newTaskHost===button.dataset.host)return;

@@ -166,12 +166,17 @@ function optimisticNode(item){
   section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
   if(item.state==='sending')section.setAttribute('aria-busy','true');
   head.append(label,state);
-  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
+  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
     if(!Number.isNaN(d.getTime())){
-      const when=document.createElement('span');
-      when.textContent=dateTime.format(d);
-      head.append(when)
+      const time=typeof formatMessageTime==='function'?formatMessageTime(d.getTime()):
+        (typeof dateTime!=='undefined'?dateTime?.format?.(d):'');
+      if(time){
+        const when=document.createElement('span');
+        when.className='message-time';
+        when.textContent=time;
+        head.append(when)
+      }
     }
   }
   if(item.state==='moved'&&item.movedTo){

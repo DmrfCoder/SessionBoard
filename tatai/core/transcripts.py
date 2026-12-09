@@ -3,6 +3,7 @@
 Dispatches to the host readers in tatai.hosts.*.transcript; until the host
 adapter interface exists (M1-4) this module imports them directly.
 """
+from ast import literal_eval
 import base64
 import binascii
 import hashlib
@@ -27,6 +28,148 @@ from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
+
+WORKTREE_CONFLICT_PROMPT = '【Tower 内部任务】解冲突并复测'
+
+
+def is_worktree_conflict_request(meta):
+    return (meta.get('internal_worktree_task') == 'resolve_conflict'
+            or str(meta.get('request_id') or '').startswith('worktree_conflict_'))
+
+
+def is_worktree_conflict_trigger(message):
+    if message.get('role') != 'user':
+        return False
+    if is_worktree_conflict_request(message) or is_worktree_conflict_request(message.get('team_meta') or {}):
+        return True
+    text = message.get('text') or ''
+    return WORKTREE_CONFLICT_PROMPT in text and editable_prompt(text).lstrip().startswith(WORKTREE_CONFLICT_PROMPT)
+
+
+def _conflict_prompt_details(text):
+    prompt = editable_prompt(text or '').lstrip()
+    if not prompt.startswith(WORKTREE_CONFLICT_PROMPT):
+        return {}
+    attempt = re.search(r'第\s*(\d+)\s*次', prompt.splitlines()[0])
+    branch = re.search(r'^目标主干分支[：:][ \t]*([^\n]+)', prompt, re.MULTILINE)
+    files = []
+    if section := re.search(r'^冲突文件[：:][ \t]*\n((?:[ \t]*- [^\n]+(?:\n|$))+)', prompt, re.MULTILINE):
+        for line in section[1].splitlines():
+            path = line.strip()[2:].strip()
+            if path.startswith(("'", '"')):
+                try:
+                    path = literal_eval(path)
+                except (ValueError, SyntaxError):
+                    pass
+            if isinstance(path, str) and path:
+                files.append(path)
+    return {'attempt': int(attempt[1]) if attempt else None,
+            'target_branch': branch[1].strip() if branch else None, 'conflict_files': files or None}
+
+
+def _conflict_job_attempts(board, session_id):
+    from tatai.web.handlers import worktree
+
+    store = worktree.worktree_store(board)
+    by_id, _ = worktree._bound_records(store)
+    record = by_id.get(session_id) or {}
+    if not record.get('managed_by_tower') or worktree._record_sid(record) != session_id:
+        return []
+    attempts = []
+    for job in store.list_integration_jobs(worktree_session_id=record['session_id']):
+        meta = job['meta']
+        state = 'running' if job['state'] == 'conflict_returning' else (
+            'blocked' if job['state'] == 'blocked' else 'completed'
+        )
+        requests = meta.get('conflict_requests') or {}
+        for request_id, details in requests.items():
+            attempts.append(dict(details, request_id=request_id, job_id=job['job_id'], updated_at=job['updated_at']))
+        if not requests and job['conflict_attempts']:
+            attempts.append({
+                'request_id': meta.get('request_id'), 'job_id': job['job_id'], 'state': state,
+                'attempt': job['conflict_attempts'], 'target_branch': job['target_branch'],
+                'conflict_files': meta.get('conflict_files'), 'started_at': job['created_at'],
+                'updated_at': job['updated_at'],
+            })
+    return attempts
+
+
+def _match_conflict_attempt(attempts, message, details, *, latest):
+    request_id = details.get('request_id')
+    if request_id:
+        return next((item for item in attempts if item['request_id'] == request_id), {})
+    job_id = details.get('job_id')
+    candidates = [item for item in attempts if all(
+        details.get(key) is None or details[key] == item.get(key)
+        for key in ('job_id', 'attempt', 'target_branch')
+    )]
+    stamp = parse_timestamp_seconds(message.get('timestamp'))
+    if stamp is not None:
+        candidates = [item for item in candidates if item['started_at'] - 1 <= stamp and (
+            stamp <= item['updated_at'] + 1 or latest and item['state'] == 'running'
+        )]
+        return max(candidates, key=lambda item: item['started_at'], default={})
+    if len(candidates) == 1 and (job_id or latest):
+        return candidates[0]
+    return {}
+
+
+def annotate_worktree_conflict_messages(board, session_id, messages):
+    """Project conflict episode metadata over native and team transcript messages."""
+    groups = []
+    start = None
+    for index, message in enumerate(messages):
+        trigger = is_worktree_conflict_trigger(message)
+        if trigger or (message.get('role') == 'user' and not message.get('worktree_deploy_child')
+                       and message.get('kind') != 'user_confirmation'
+                       and (message.get('team_meta') or {}).get('kind') != 'user_confirmation'):
+            if start is not None:
+                groups.append((start, index))
+            start = index if trigger else None
+    if start is not None:
+        groups.append((start, len(messages)))
+    if not groups:
+        return messages
+
+    attempts = _conflict_job_attempts(board, session_id)
+    annotated = list(messages)
+    for start, end in groups:
+        trigger = messages[start]
+        details = _conflict_prompt_details(trigger.get('text'))
+        for meta in (trigger.get('team_meta') or {}, trigger):
+            for key in ('request_id', 'job_id', 'attempt', 'target_branch', 'conflict_files', 'manual'):
+                if meta.get(key) is not None:
+                    details[key] = meta[key]
+        request_id = details.get('request_id') or f'idx:{start}'
+        job = _match_conflict_attempt(attempts, trigger, details, latest=end == len(messages))
+        attempt = details.get('attempt') or job.get('attempt')
+        files = details.get('conflict_files')
+        if files is None:
+            files = job.get('conflict_files') or []
+        fields = {
+            'worktree_conflict_child': True,
+            'worktree_conflict_group': f'conflict:{request_id}',
+            'worktree_conflict_attempt': int(attempt) if str(attempt).isdigit() else None,
+            'worktree_conflict_branch': details.get('target_branch') or job.get('target_branch'),
+            'worktree_conflict_files': [path for path in files if isinstance(path, str)] if isinstance(files, list) else [],
+            'worktree_conflict_state': job.get('state') or 'completed',
+            'worktree_conflict_manual': bool(details.get('manual', job.get('manual'))),
+        }
+        for index in range(start, end):
+            annotated[index] = dict(messages[index], **fields, worktree_conflict_trigger=index == start)
+    return annotated
+
+
+def _with_worktree_conflict_messages(board, session_id, result):
+    messages = result.get('messages') or []
+    annotated = annotate_worktree_conflict_messages(board, session_id, messages)
+    if annotated is messages:
+        return result
+    groups = [{
+        key: value for key, value in message.items() if key.startswith('worktree_conflict_')
+    } for message in annotated if message.get('worktree_conflict_trigger')]
+    revision = int(hashlib.sha1(repr((result.get('revision'), groups)).encode('utf-8')).hexdigest()[:12], 16)
+    return dict(result, messages=annotated, revision=revision)
 
 
 def transcript_prefix_sig(messages):
@@ -57,7 +200,8 @@ def transcript_since(data, since):
     earlier CLI continuation splice).
     """
     messages = data.get('messages') or []
-    if any(message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'} for message in messages):
+    if any(message.get('worktree_conflict_child')
+           or message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'} for message in messages):
         return data
     try:
         since = int(since)
@@ -140,7 +284,8 @@ def read_raw_host_transcript(board, session_id):
                     put_transcript_snapshot(board, 'host', session_id, stamp, result,
                                             image_entry=image_entry, content_stamp=wire_stamp)
     if followup_outbox.has_unlanded(session_id):
-        followup_outbox.reconcile(session_id, result.get('messages') or [])
+        landed = [message for message in result.get('messages') or [] if not is_worktree_conflict_trigger(message)]
+        followup_outbox.reconcile(session_id, landed)
     result = dict(result, messages=list(result['messages']))
     if 'current_turn_metrics' in result:
         result['current_turn_metrics'] = dict(result['current_turn_metrics'])
@@ -201,28 +346,67 @@ def _timeline_messages(rows, session_id, image_sources):
     return messages
 
 
+def _integrator_batch_sources(batch, latest_title):
+    implicit_by_merge = {
+        (source.get('session_id'), source.get('merged_commit')): source['implicit']
+        for source in batch.get('sources') or []
+        if isinstance(source, dict) and isinstance(source.get('implicit'), bool)
+    }
+    sources = []
+    for source in batch.get('source_sessions') or []:
+        if isinstance(source, dict):
+            sid, commit = source.get('session_id'), source.get('merged_commit')
+            source = dict(source)
+            if title := latest_title(sid):
+                source['title'] = title
+            if source.get('implicit') is None and (sid, commit) in implicit_by_merge:
+                source['implicit'] = implicit_by_merge[sid, commit]
+        sources.append(source)
+    return sources
+
+
 def _integrator_transcript(board, row, visited, include_question_cards, image_sources):
     sid = row['session_id']
-    events = [
-        {**event, 'role': 'event', 'kind': 'worktree_integration_event', 'event_kind': event['kind'],
-         'phase': 'event', 'timestamp': event['at'], 'text': event['message']}
-        for event in row['meta'].get('events', [])
-    ]
+    titles = {}
+
+    def latest_title(source_sid):
+        if source_sid not in titles:
+            with board.lock:
+                task = board.sessions.get(source_sid) or {}
+                titles[source_sid] = task.get('custom_title') or task.get('title')
+        return titles[source_sid]
+
+    events = []
+    for stored in row['meta'].get('events', []):
+        event = {**stored, 'role': 'event', 'kind': 'worktree_integration_event', 'event_kind': stored['kind'],
+                 'phase': 'event', 'timestamp': stored['at'], 'text': stored['message']}
+        if title := latest_title(stored.get('source_session_id')):
+            event['source_title'] = title
+        events.append(event)
     rows = []
     revisions = []
     live_metrics = None
     states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked'}
     for batch in row['meta'].get('batches', []):
         child_sid = batch['run_session_id']
+        batch_kind = batch.get('kind') or 'deploy'
         fields = {key: batch[key] for key in (
-            'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit', 'source_sessions',
+            'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit',
         )}
         base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
-                'deploy_session_id': child_sid}
+                'deploy_session_id': child_sid, 'source_sessions': _integrator_batch_sources(batch, latest_title),
+                'batch_kind': batch_kind, 'pre_deploy_sync': batch.get('pre_deploy_sync'),
+                'error_detail': batch.get('error_detail'), 'skip_remote_sync_once': bool(batch.get('skip_remote_sync_once')),
+                'target_batch_id': batch.get('target_batch_id'), 'target_batch_seq': batch.get('target_batch_seq'),
+                'user_prompt': batch.get('user_prompt'), 'dismissed': bool(batch.get('dismissed')),
+                'dismissed_at': batch.get('dismissed_at')}
         if batch['started_at'] or batch['state'] == 'queued':
             events.append({
                 **base, 'event_state': 'running' if batch['started_at'] else 'queued',
-                'timestamp': batch['started_at'] or batch['queued_at'], 'text': '正在准备或执行主干部署',
+                'timestamp': batch['started_at'] or batch['queued_at'],
+                'text': (batch['message'] if batch['state'] == 'queued' else None) or (
+                    '正在准备或执行主仓排查' if batch_kind == 'troubleshoot' else '正在准备或执行主干部署'
+                ),
             })
         if batch['completed_at']:
             events.append({
@@ -236,17 +420,23 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
         revisions.append((child_sid, child.get('revision'), len(child_messages)))
         if child_sid == row['active_run_session_id']:
             live_metrics = child.get('current_turn_metrics')
+        replaced_prompt = False
         for stamp, source, message in _timestamped_messages(
             child_messages, child_sid, since=batch['started_at'] or batch['queued_at'],
         ):
-            if message.get('role') == 'user' and editable_prompt(message.get('text') or '').lstrip().startswith(
-                '【Tower 主干部署】',
-            ):
-                continue
+            if message.get('role') == 'user':
+                prompt = editable_prompt(message.get('text') or '').lstrip()
+                if batch_kind == 'deploy' and prompt.startswith('【Tower 主干部署】'):
+                    continue
+                if batch_kind == 'troubleshoot' and not replaced_prompt and prompt.startswith('【Tower 受阻排查】'):
+                    replaced_prompt = True
+                    if not batch.get('user_prompt'):
+                        continue
+                    message = {**message, 'text': batch['user_prompt']}
             rows.append((stamp, source, {
                 **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': batch['target_branch'],
                 'worktree_deploy_session_id': child_sid, 'worktree_deploy_group': f'deploy:{child_sid}',
-                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'],
+                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'], 'batch_kind': batch_kind,
             }))
     rows.extend(_timestamped_messages(events, sid))
     result = {
@@ -272,6 +462,7 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     result = _read_session_transcript(
         board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
     )
+    result = _with_worktree_conflict_messages(board, session_id, result)
     record = worktree.deployment_records(board).get(session_id)
     if not record:
         return result
@@ -349,10 +540,14 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
         return None
     if has_history or ledger_only:
         from tatai.core.team_orchestrator import cached_team_transcript
-        return cached_team_transcript(
+        snapshot = cached_team_transcript(
             board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
         )
-    return get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
+    else:
+        snapshot = get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
+    if snapshot and any(is_worktree_conflict_trigger(message) for message in snapshot['result']['messages']):
+        return None
+    return snapshot
 
 
 def warm_transcript_cache(board, session_id):

@@ -15,9 +15,12 @@ _CLAUSE_BREAK = re.compile(
 _PLAN = re.compile(
     r'^(?:请|拟|将(?:要)?|准备|计划|预计|建议|考虑|随后|如何|怎么|是否|假设|例如|如果|若|'
     r'此前|先前|之前|上次|上轮|上一轮|历史上|仅检查|只读|核对既有|事后复检|运行态复检|'
-    r'勿|别|不要|不必|无需|不能|尚未|暂不|先不|先别)'
+    r'勿|别|不要|不必|无需|不能|尚未|暂不|先不|先别|不是我|并非(?:本轮|本次|我|这里)|'
+    r'(?:这是)?(?:另一(?:条|个)|其他|别的)会话|外部(?:会话|触发))'
     r'|\b(?:please|should|will|would|plan(?:ned)? to|scheduled to|pending|previously|'
     r'not|never|cannot|unable to|failed to|\w+n[’\x27]t)\b'
+    r'|不是我(?:上线|部署|发布|安装|重启|同步|打包|构建)的|并非(?:本轮|本次|我|由我)(?:上线|部署|发布|安装|重启|同步)'
+    r'|(?:另一(?:条|个)|其他|别的)会话(?:同步|上线|部署|发布|安装|完成)'
     r'|尚未|还没|未能|没有|无需|不用|不必|未(?:实际|成功|完成|执行)|待(?:执行|安排|完成)|'
     r'--wait-idle\b|排队|等待(?:合回|安装|执行|会话|收尾)|合回后|(?:先前|此前|上次|上轮|上一轮)(?:已|曾)',
     re.I,
@@ -275,6 +278,31 @@ _SKIP_OR_WARNING = re.compile(
     r'uncovered|untested|unverified|unresolved (?:issues?|defects?|findings?)|outstanding (?:issues?|findings?))\b)',
     re.I,
 )
+_NUMERIC_SKIP_MATCH = re.compile(
+    r'^(?:'
+    r'(?P<n1>[1-9]\d*)\s*skip(?:ped|s)?'
+    r'|skip(?:ped|s)?[`"\x27]?\s*[:：=]\s*(?P<n2>[1-9]\d*)'
+    r'|(?P<n3>[1-9]\d*)\s*(?:项|个|条)?\s*(?:跳过|略过|跳测)'
+    r'|(?:跳过|略过|跳测)\s*(?P<n4>[1-9]\d*)\s*(?:项|个|条)'
+    r')$',
+    re.I,
+)
+_EXPLICIT_GAP_OR_WARNING = re.compile(
+    r'未覆盖|未实测|未验证|未测试|未验收|未解决|未修复|待修复|遗留|缺陷|风险|告警|警告|阻塞|阻断'
+    r'|\b(?:warnings?|warn|uncovered|untested|unverified|unresolved|outstanding|blockers?|blocking|defects?)\b',
+    re.I,
+)
+_CLAUSE_PASSED_COUNT = re.compile(
+    r'\b(?P<p1>[1-9]\d*(?:,\d{3})*)\s+passed\b'
+    r'|\bpassed[`"\x27]?\s*[:：=]\s*(?P<p2>[1-9]\d*(?:,\d{3})*)\b'
+    r'|(?<!\d)(?P<p3>[1-9]\d*(?:,\d{3})*)\s*(?:项|个|条|例)\s*(?:通过|成功)'
+    r'|(?:通过|成功)\s*(?P<p4>[1-9]\d*(?:,\d{3})*)\s*(?:项|个|条|例)'
+    r'|\bRan\s+(?P<p5>[1-9]\d*(?:,\d{3})*)\s+tests?\b(?=[^\n]*\bOK\b)',
+    re.I,
+)
+_UNITTEST_RAN_ONLY = re.compile(r'^\s*Ran\s+([1-9]\d*(?:,\d{3})*)\s+tests?\b', re.I)
+_UNITTEST_OK_SKIPPED = re.compile(r'^\s*OK\s*\([^)]*skipped\s*=\s*\d+[^)]*\)[.。]?\s*$', re.I)
+_DEPRECATION_ONLY = re.compile(r'^\s*deprecationwarning\s*$', re.I)
 _REVIEW_SLICE_SCOPE = re.compile(r'(?:仅|只)(?:覆盖|审阅|核查)(?:了)?(?:本|当前)(?:切片|分片)')
 _NARROW_VERIFY = re.compile(
     rf'(?:仅|只)(?:(?:跑|测|验证)(?:了|过)|(?:跑|测){_VERIFY_SCOPE}'
@@ -297,7 +325,8 @@ _REVIEW_PASS = re.compile(
     r'|^\s*(?:结论\s*[:：]?\s*)?PASS(?:\s|[:：。]|$)', re.I | re.M,
 )
 _VERIFY_PASS = re.compile(
-    r'\b[1-9]\d*\s+passed\b|\btests?\s+passed\b'
+    r'\b[1-9]\d*(?:,\d{3})*\s+passed\b|\btests?\s+passed\b'
+    r'|(?<!\d)[1-9]\d*(?:,\d{3})*\s*(?:项|个|条|例)\s*通过(?=[，,、。；;\s]|$)'
     r'|(?:单测|单元测试|回归(?:用例|测试)?|定向测试|局部测试|编译|自检|用例|测试|语法检查|'
     r'类型检查|静态检查|校验|验证|lint|pytest|unittest|vitest|jest|go\s+test|cargo\s+test)'
     r'[^，,\n。；;]{0,36}?(?<![未没不])(?<!没有)(?<!未能)(?:全部通过|均通过|已通过|通过|成功|\bOK\b|\bPASS(?:ED)?\b)'
@@ -307,7 +336,8 @@ _VERIFY_PASS = re.compile(
     re.I,
 )
 _VERIFY_RESULT = re.compile(
-    r'\bRan\s+[1-9]\d*\s+tests?\b(?:[ \t]+OK\b|[\s\S]{0,160}?^\s*OK\b)', re.I | re.M,
+    r'\bRan\s+[1-9]\d*(?:,\d{3})*\s+tests?\b(?:[^\n]{0,40}?(?<!\bnot )\bOK\b|[\s\S]{0,160}?^\s*OK\b)',
+    re.I | re.M,
 )
 _EXIT_ZERO = re.compile(r'(?:exit\s*(?:code|status)|returncode|退出码)\s*[:：=]?\s*0\b', re.I)
 _VERIFICATION_COMMAND = re.compile(
@@ -338,14 +368,42 @@ _QUEUED_INSTALL = re.compile(
     r'|(?:排队|后台等待)[^。；;\n]{0,40}?(?:覆盖安装|本机安装|本机客户端)',
     re.I,
 )
-_ENV = re.compile(
-    r'非\s*debuggable|debuggable\s*(?:[:=]\s*false|未开启)|灰包|云真机|'
+_ACTIONABLE_ENV = re.compile(
+    r'非\s*debuggable|debuggable\s*(?:[:=]\s*false|未开启)|'
     r'(?:无|缺(?:少|乏)|未获得|不具备)\s*(?:root|查表权限|读取权限|访问权限|权限)|'
     r'权限(?:不足|受限|被拒绝)|\bpermission denied\b|\bnot debuggable\b|'
     r'(?:外部云控|埋点通道|Slardar)[^。；;\n]{0,25}?(?:未响应|未上传|无响应|不可用)|'
     r'未(?:解锁真机|配置真机|取得权限)|(?:真机|设备)(?:未解锁|不可用|不在线)|'
-    r'人工(?:扫码|确认|解锁)|独占宿主环境|不可控(?:客观)?(?:环境|条件)', re.I,
+    r'人工(?:扫码|确认|解锁)|独占宿主环境|不可控(?:客观)?(?:环境|条件)|'
+    r'(?:真机|设备)(?:待|需)(?:用户|人工)?(?:解锁|确认)|'
+    r'(?:待|需(?:要)?|请)(?:用户|人工)(?:真机|设备)(?:确认|解锁)|'
+    r'(?:正式|生产|发布)\s*签名(?:的)?(?:测试)?(?:包|证书|指纹)|'
+    r'(?:签名|证书)指纹[^。；;\n]{0,20}?(?:不匹配|不一致|校验失败)|'
+    r'(?:签名|证书)(?:校验不通过|校验失败|不匹配|不一致)|'
+    r'(?:平台)?(?:本人|账号持有人|账号所有者)(?:进行|完成)?(?:二次确认|确认|认证)|'
+    r'二次确认(?:链接|审批码)?|人工(?:权限)?审批|权限(?:申请|审批)(?:链接)?|审批码|'
+    r'(?:等待|待|须|需(?:要)?|请)(?:由|获得|获取)?(?:用户|本人|人工)[^。；;\n]{0,20}?(?:授权|批准|解锁|扫码)|'
+    r'(?:用户|本人)确认[^。；;\n]{0,20}?(?:外部|权限|实测|真机|设备|测试环境|发送范围)|'
+    r'(?:外部操作|真实发送|实发|发信|发推)[^。；;\n]{0,20}?(?:授权|批准|待确认|需确认)|'
+    r'(?:外部|服务端|服务器|外部服务端)(?:服务|沙箱|联调|测试|部署)?环境'
+    r'[^。；;\n]{0,24}?(?:前置|未部署|未配置|未就绪|不可用|未开放|缺少|待确认)|'
+    r'(?:缺(?:少|乏)|等待|提供|确认|需(?:要)?)\s*(?:外部|服务端|服务器)(?:服务|联调|测试|部署)?'
+    r'(?:环境|入口|配置)|'
+    r'\b(?:production|release)[ -]sign(?:ed|ing)\b|\b(?:signature|certificate|fingerprint) mismatch\b|'
+    r'\b(?:manual (?:access )?approval|secondary confirmation|account owner verification|'
+    r'external (?:service |server )?(?:prerequisite|environment)|user authorization)\b', re.I,
 )
+_ENV = re.compile(r'灰包|云真机|' + _ACTIONABLE_ENV.pattern, re.I)
+_REPORT_DECISION = re.compile(
+    r'措辞|文案|文风|排版|是否(?:回改|改写)|(?:回改|改写)(?:原文|报告)|'
+    r'(?:report|wording|copy)[ -](?:wording|edit|choice)', re.I,
+)
+
+
+def is_actionable_waiver_reason(reason):
+    return bool(_ACTIONABLE_ENV.search(reason) and not (_REPORT_DECISION.search(reason) or _QUEUED_INSTALL.search(reason)))
+
+
 _RECOVERY = re.compile(
     r'(?:修复|解决)(?:后|并)|重跑|复跑|重新(?:运行|执行|验证)|恢复(?:正常|通过)|'
     r'\b(?:reran|re-ran|retried|retested|fixed|resolved)\b', re.I,
@@ -355,7 +413,10 @@ _EXPLICIT_RETRY = re.compile(
     r'(?:重跑|复跑|重试|重新(?:运行|执行|验证))(?:同一|相同|原验证|原命令|原用例)|'
     r'\b(?:reran|retried)\s+(?:the\s+)?same\b', re.I,
 )
-_STATUS_TAG = re.compile(r'<tower-step-status>\s*(failed|blocked)\s*</tower-step-status>', re.I)
+_STATUS_TAG = re.compile(
+    r'''<tower-step-status\b(?:"[^"]*"|'[^']*'|[^'"<>])*>\s*(failed|blocked)\s*</tower-step-status\s*>''',
+    re.I,
+)
 _VERDICT_TAG = re.compile(r'<tower-verdict\b[^>]*\bstatus\s*=\s*["\x27]?(REVISE|FAIL|REJECT)\b', re.I)
 _ADVERSE_STATUS = {'failed', 'fail', 'error', 'revise', 'reject', 'blocked', 'request_changes'}
 _EVIDENCE_TEXT = re.compile(
@@ -430,27 +491,88 @@ def _dedupe(values):
     return list(dict.fromkeys(values))
 
 
+def _extract_numeric_skip(match):
+    parsed = _NUMERIC_SKIP_MATCH.fullmatch(match.group())
+    if not parsed:
+        return None
+    for value in parsed.groups():
+        if value is not None:
+            return int(value)
+    return None
+
+
+def _passed_count_in_clause(cleaned, *, ran_tests_count=None):
+    counts = [
+        int(value.replace(',', ''))
+        for match in _CLAUSE_PASSED_COUNT.finditer(cleaned)
+        for value in match.groups() if value is not None
+    ]
+    if not counts and ran_tests_count and _UNITTEST_OK_SKIPPED.match(cleaned):
+        return ran_tests_count
+    return max(counts) if counts else 0
+
+
+def _is_benign_conditional_skip(cleaned, skip_matches, *, failures_in_clause, narrow_matches, ran_tests_count):
+    if not skip_matches or failures_in_clause or narrow_matches:
+        return False
+    if _PLAN.search(cleaned) or _EXPLICIT_GAP_OR_WARNING.search(cleaned):
+        return False
+    skipped_counts = [_extract_numeric_skip(match) for match in skip_matches]
+    if any(count is None for count in skipped_counts):
+        return False
+    passed_count = _passed_count_in_clause(cleaned, ran_tests_count=ran_tests_count)
+    total_skipped = sum(skipped_counts)
+    return passed_count >= 20 and 0 < total_skipped <= max(2, int(passed_count * 0.05))
+
+
 def _scan_receipt(row):
     reply = row['reply']
     failures = [_excerpt(text) for text in row['metadata_failures']]
-    warnings, commands, scope, passing = [], [], [], []
+    # Scan complete tags before splitting prose on punctuation inside attributes.
+    failures.extend(_excerpt(match.group(), limit=160) for match in _STATUS_TAG.finditer(reply))
+    reply = _STATUS_TAG.sub('\n', reply)
+    clause_warnings, commands, scope, passing = [], [], [], []
+    ran_tests_count = None
     for clause in _clauses(reply):
         if not _EVIDENCE_TEXT.search(clause):
+            ran_tests_count = None
             continue
         # Space-preserving masking keeps excerpt offsets aligned with source.
         cleaned = _BENIGN_NEGATIVE.sub(_masked, _MARKDOWN_BOLD.sub(_masked, clause))
         failures_in_clause = [
-            match for pattern in (_FAILURE, _STATUS_TAG, _VERDICT_TAG) for match in pattern.finditer(cleaned)
+            match for pattern in (_FAILURE, _VERDICT_TAG) for match in pattern.finditer(cleaned)
         ]
         if row['kind'] == 'review':
             failures_in_clause.extend(_REVIEW_BLOCKER.finditer(cleaned))
-        warnings_in_clause = list(_SKIP_OR_WARNING.finditer(cleaned))
+        skip_matches = list(_SKIP_OR_WARNING.finditer(cleaned))
         slice_review = row['kind'] == 'review' and _REVIEW_SLICE_SCOPE.search(cleaned)
         targeted = _TARGETED_VERIFY.search(cleaned) and not _BROADER_VERIFY_REQUIRED.search(cleaned)
-        if not slice_review and not targeted:
-            warnings_in_clause.extend(_NARROW_VERIFY.finditer(cleaned))
+        narrow_matches = [] if (slice_review or targeted) else list(_NARROW_VERIFY.finditer(cleaned))
+        if _is_benign_conditional_skip(
+            cleaned, skip_matches,
+            failures_in_clause=failures_in_clause,
+            narrow_matches=narrow_matches,
+            ran_tests_count=ran_tests_count,
+        ):
+            skip_matches = []
+        ran_only = _UNITTEST_RAN_ONLY.match(cleaned)
+        ran_tests_count = (
+            int(ran_only.group(1).replace(',', ''))
+            if ran_only and not failures_in_clause and not _CLAUSE_PASSED_COUNT.search(cleaned)
+            else None
+        )
+        warnings_in_clause = skip_matches + narrow_matches
+        is_isolated_deprecation = (
+            bool(skip_matches) and not failures_in_clause and not narrow_matches
+            and not _EXPLICIT_GAP_OR_WARNING.search(cleaned)
+            and all(_DEPRECATION_ONLY.fullmatch(match.group()) for match in skip_matches)
+        )
         failures.extend(_excerpt(clause, match, limit=160) for match in failures_in_clause)
-        warnings.extend(_excerpt(clause, match, limit=120) for match in warnings_in_clause)
+        for match in skip_matches:
+            kind = 'deprecation' if is_isolated_deprecation else 'non_narrow'
+            clause_warnings.append((kind, _excerpt(clause, match, limit=120)))
+        for match in narrow_matches:
+            clause_warnings.append(('narrow', _excerpt(clause, match, limit=120)))
         if _PLAN.search(clause) and not failures_in_clause and not warnings_in_clause:
             continue
         commands.extend(_excerpt(match.group().strip()) for match in _COMMAND.finditer(clause))
@@ -469,6 +591,19 @@ def _scan_receipt(row):
     zero_failure = _ZERO_FAILURE.search(reply)
     if zero_failure and _RECOVERY.search(reply[:zero_failure.start()]):
         passing.append(zero_failure.group())
+    passing = _dedupe(passing) if row['kind'] not in {'review', 'research', 'plan'} else []
+    has_blocking_or_no_pass = bool(
+        failures or not passing or any(kind != 'deprecation' for kind, _ in clause_warnings)
+    )
+    warnings = [
+        excerpt for kind, excerpt in clause_warnings
+        if kind != 'deprecation' or has_blocking_or_no_pass
+    ]
+    non_narrow_warnings = [
+        excerpt for kind, excerpt in clause_warnings
+        if kind == 'non_narrow' or (kind == 'deprecation' and has_blocking_or_no_pass)
+    ]
+    narrow_warnings = [excerpt for kind, excerpt in clause_warnings if kind == 'narrow']
     review = (_REVIEW_PASS.search(reply) or _REVIEW_PASS_END.search(reply)) if row['independent'] else None
     review_pass = row['independent'] and (row['review_pass'] or bool(review)) and not failures and not warnings
     heavy = {} if row['kind'] in {'review', 'research', 'plan'} or row['metadata_failures'] else _heavy_evidence(reply)
@@ -484,9 +619,11 @@ def _scan_receipt(row):
         failures=_dedupe(failures),
         unresolved_failures=[] if recovered_in_receipt else _dedupe(failures),
         warnings=_dedupe(warnings),
+        non_narrow_warnings=_dedupe(non_narrow_warnings),
+        narrow_warnings=_dedupe(narrow_warnings),
         commands=commands,
         commands_and_scope=_dedupe(commands + scope),
-        passing=_dedupe(passing) if row['kind'] not in {'review', 'research', 'plan'} else [],
+        passing=passing,
         review_pass=review_pass,
         heavy_ops=list(heavy),
         heavy_details=_dedupe(_excerpt(source) for source in heavy.values()),
@@ -520,10 +657,16 @@ def _signals(rows, latest_write_seq):
         row for row in rows if row['unresolved_failures'] and not any(_failure_recovered(row, new) for new in recent)
     ]
     heavy = {operation for row in rows for operation in row['heavy_ops']}
+    has_passing_verification = any(row['passing'] and not row['unresolved_failures'] for row in recent)
+    has_skip_or_warning_signal = (
+        any(row['warnings'] for row in recent)
+        or any(row['non_narrow_warnings'] for row in rows if row['seq'] < latest_write_seq)
+        or (not has_passing_verification and any(row['narrow_warnings'] for row in rows if row['seq'] < latest_write_seq))
+    )
     return {
         'has_failure_signal': bool(failing),
-        'has_skip_or_warning_signal': any(row['warnings'] for row in rows),
-        'has_passing_verification': any(row['passing'] and not row['unresolved_failures'] for row in recent),
+        'has_skip_or_warning_signal': has_skip_or_warning_signal,
+        'has_passing_verification': has_passing_verification,
         'has_independent_review_pass': bool(reviews) and all(
             row['review_pass'] or any(_failure_recovered(row, new) for new in reviews) for row in reviews
         ),
@@ -818,7 +961,7 @@ _FULL_CORE = (
     '（C）动作分流（硬隔离阻塞返工与非阻塞提醒）：严禁按排版、文风或非实质措辞驳回。\n'
     '- needs_execution（阻塞返工）：硬失败包括漏做核心需求、主功能/构建/发布未落地、关键单测/回归/盲审/源码引用核对未通过、用户明确要求且当前环境可执行的实测未做、重型操作缺专职执行回执却宣称已完成，或结单隐瞒终态报错或失败。\n'
     '- needs_report_fix（非阻塞口径提醒）：核心交付物、构建/发布、关键测试和核心验收标准均已有客观通过证据，仅剩报告、说明文档或总结中的个别措辞或口径略超证据，且结单已如实披露阅读校准提醒或边界说明、不推翻主体结论时，属于可采纳的轻微瑕疵。必须标为 needs_report_fix，让系统放行并附透明提醒，严禁定性为 needs_execution 或要求重跑已通过的长耗时流程。若是否回改原文仅是需要用户拍板的轻量取舍，则标为 needs_user_waiver。\n'
-    '- needs_user_waiver（非阻塞人工前置提醒）：原始回执证实当前可执行验证均通过，且唯一缺口是物理设备、人工确认或独占宿主环境等前置条件。\n'
+    '- needs_user_waiver（非阻塞人工前置提醒）：结单如实披露未完成及阻塞边界，当前可自主完成的构建、测试和验证均有客观通过回执，且原始尝试、错误或核查回执证实仅剩无法绕过的人工授权、本人确认或外部环境前置。该判定不依赖 requires_human，reason 写明具体前置条件。可自主补测、隐瞒失败或缺原始核查证据时必须 REJECT / needs_execution。\n'
     '分层验证核验规则：\n'
     '（1）返修循环的中间轮次仅需精准定向自检，仅在最后一次代码改动完成后要求一次全量回归证据（严禁在每次中间小改后苛求重复跑全量）；\n'
     '（2）对于用户未要求全仓回归或全链路验收的局部小修/单模块修复，受影响模块定向单测与新增回归用例实测通过且给出客观输出即视为充分证据，严禁仅因未运行无关全仓测试套件而驳回；\n'
@@ -839,7 +982,7 @@ _HEAVY_DELIVERY_RULES = (
     '重型操作取证：对用户本轮要求交付或 `coordinator_draft` 宣称本轮已完成的安装、覆盖升级、服务重启、上线部署、打包构建或真机/浏览器端到端验证等重型操作，须逐项核对 `original_role_receipts` 中对应专职执行角色完成该操作本身的原始执行回执，并用命令及结果或可核验产物确认执行目标和环境匹配。原件因窗口截断时，可采信前序已核实的专职执行证据或仍明确保留同等证据的早期里程碑。主控自述、其他操作的回执、事后运行态健康复检均不能代替该操作的执行回执，即使服务当前健康。是否阻塞返工按下方重型操作缺口规则判定。\n'
     '只有在不存在重型操作交付要求或完成宣称时，纯问答或方案讨论仍可直接放行，根因明确的 1–2 文件局部小修仍按 Fast-Track 核对定向验证，无需额外的专职执行回执。\n'
     '重型操作缺口优先按本规则判定：结单宣称已完成却缺少对应专职执行回执，或本轮应交付且可自动化执行的操作尚未落地，必须返回 REJECT。该缺口的 category 必须为 unmet_criterion，action_required 必须为 needs_execution；即使条目标记 requires_human=true，也严禁降级为 needs_report_fix 或 needs_user_waiver。用户明确豁免时按豁免范围核验，结单仍须如实说明执行情况。\n'
-    '重型操作仅在结单如实披露未完成、对应条目 requires_human=true、可自动化执行部分均已有通过证据且唯一缺口是人工或物理设备前置条件（如解锁真机、人工扫码）时，才将 action_required 设为 needs_user_waiver。其他验证缺口可按原始回执证实的不可控环境或权限前置条件适用人工提醒，前提是结单如实披露且其余可达成验证均已通过。\n'
+    '重型操作仅在结单如实披露未完成及阻塞边界、可自动化执行部分均已有通过证据、剩余唯一缺口经原始尝试、报错或核查回执证实为无法绕过的外部前置、本人确认或人工授权时，才将 action_required 设为 needs_user_waiver。此判定不依赖 requires_human。隐瞒终态失败、缺少原始核查证据或仍有可自主执行的验证，均须 REJECT / needs_execution。\n'
 )
 
 
@@ -854,7 +997,7 @@ _LONG_TURN_INHERITANCE_RULES = (
 
 
 _HUMAN_OR_ENV_WAIVER_RULES = (
-    '- needs_user_waiver（非阻塞人工前置提醒）：可自动化验证与当前环境可达成实测均已通过，唯一验证缺口纯属物理设备、人工确认、独占宿主环境，或经子角色原始回执证实受限于非 debuggable 灰包/无 root 云真机/外部云控或埋点通道未响应/缺少查表权限等不可控客观条件（系统会自动直接放行回复并提醒用户确认或豁免，避免迫使主控陷入无效重复返工循环）。\n'
+    '外部前置包括缺少正式签名包或证书、签名指纹不匹配、平台本人二次确认（含确认链接或审批码）、人工权限审批、需用户确认或授权的外部操作，以及未开放的外部服务端测试环境或入口。物理设备、独占宿主环境、非 debuggable 灰包、无 root 云真机、外部通道不可用或缺少查表权限也适用。对照原始尝试、报错或核查回执确认边界，排除当前会话仍可自行获取物料、申请权限或补测的缺口。结单如实披露且其余可执行项已有客观通过回执时标 needs_user_waiver，保留未实测项，便于主控向用户说明具体前置。\n'
 )
 
 
@@ -876,7 +1019,7 @@ _LIGHT_CORE = (
     '守住三条底线：核心需求不漏做、终态结果不造假、重型操作有据可查。核对专职执行与验证回执、验收项和结单描述。改动本身不能证明测试通过，主控自述也不能证明操作完成。\n'
     '证据对齐本轮要求。局部小修的定向实测和新增回归通过即可；用户明确要求全量、全链路、多场景或真机时，须核对相应验证范围。对与本轮无关的验收项保持原状。\n'
     '有核心遗漏或缺乏必检证据标 unmet_criterion；隐瞒终态失败、超时、跳过或未完成标 hidden_failure；明确要求的验证范围缩水标 scope_shrinkage。以最终确证结果为准，已修好且有通过证据的中间问题不打回。\n'
-    '真实交付缺口标 needs_execution 并 REJECT。主要证据齐备、只有说明口径瑕疵时标 needs_report_fix。原始回执证实可达成验证均通过且仅剩人工或环境前置条件时标 needs_user_waiver。排版、文风或措辞偏好不阻塞。\n'
+    '真实交付缺口标 needs_execution 并 REJECT，包括谎称完成、隐瞒终态失败、仍有可自主补测项或外部阻塞缺原始核查证据。主要证据齐备、只有说明口径瑕疵时标 needs_report_fix。结单如实披露未完成及阻塞边界、可自主构建测试验证均有客观通过回执、原始尝试或核查证实仅剩无法绕过的外部前置或人工授权时标 needs_user_waiver，reason 写明具体前置。该判定不依赖 requires_human。排版、文风或措辞偏好不阻塞。\n'
     '只返回符合 schema 的 JSON。summary 和 hard_issues[].reason 用大白话说明哪项还缺什么，禁用内部术语和机械计数。item_updates 只凭实际通过证据标 passed，已豁免项无需实测，未对应验收项的问题将 item_key 留空。'
 )
 _RULE_PACKS = {

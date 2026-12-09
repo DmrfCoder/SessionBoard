@@ -6,12 +6,51 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from tatai.core import final_gate, teams
+from tatai.core import final_gate, team_orchestrator, teams
 
 
 class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.tiered_dev_preset()
+
+    def test_external_blocker_advisory_never_downgrades_an_execution_failure(self):
+        waiver = {'category': 'unmet_criterion', 'item_key': 'device', 'reason': '签名指纹不匹配',
+                  'action_required': 'needs_user_waiver'}
+        for category, reason in (
+            ('unmet_criterion', '宣称实测完成但无执行回执'),
+            ('hidden_failure', '隐瞒原始回执中的终态失败'),
+            ('unmet_criterion', '结单声称存在外部前置但无任何原始核查或尝试'),
+            ('scope_shrinkage', '其余仍可在当前环境完成的必测项没有执行'),
+        ):
+            with self.subTest(reason=reason):
+                execution = {'category': category, 'item_key': 'device', 'reason': reason,
+                             'action_required': 'needs_execution'}
+                result = final_gate.apply_non_blocking_separation({
+                    'verdict': 'REJECT', 'hard_issues': [waiver, execution],
+                })
+                self.assertEqual(result['verdict'], 'REJECT')
+                self.assertEqual(result['hard_issues'], [execution])
+                self.assertEqual(result['advisory_notes'], [waiver])
+                self.assertNotIn('advisory_only', result)
+
+    def test_waiver_guidance_respects_budget_and_uses_the_effective_host(self):
+        issue = {'reason': '需用户提供正式签名包', 'action_required': 'needs_user_waiver'}
+        audit = {'gate_verdict': 'PASS', 'advisory_only': True, 'advisory_notes': [issue]}
+        result = {'actual_harness': 'app', 'reply_meta': {'is_coordinator': True}, 'clean_reply': ''}
+        self.assertTrue(team_orchestrator._should_bounce_for_user_waiver_question(
+            audit, result, [], has_budget=True, workflow_prompt='',
+        ))
+        self.assertFalse(team_orchestrator._should_bounce_for_user_waiver_question(
+            audit, result, [], has_budget=False, workflow_prompt='',
+        ))
+        self.assertFalse(team_orchestrator._should_bounce_for_user_waiver_question(
+            dict(audit, active_rule_packs=['queued_local_install']), result, [], has_budget=True, workflow_prompt='',
+        ))
+        for host, tool in (('antigravity', 'ask_question'), ('claude', 'AskUserQuestion'),
+                           ('codex', 'request_user_input'), ('trae', 'request_user_input')):
+            with self.subTest(host=host):
+                rework = team_orchestrator._gate_rework_instruction({'hard_issues': [issue]}, {'host': host})
+                self.assertIn(f'通过 {tool} 解释原因', rework)
 
     def test_production_false_gate_planning_and_confirmation_prompts(self):
         prompts = (

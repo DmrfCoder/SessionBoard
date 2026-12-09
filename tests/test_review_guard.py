@@ -394,5 +394,272 @@ class WarmReviewCacheFreshTests(unittest.TestCase):
         )
 
 
+def _init_temp_git_repo(root: Path) -> None:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    subprocess.run(['git', 'init', str(root)], check=True, capture_output=True, text=True, env=env)
+    subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'test@example.com'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Test User'], check=True, capture_output=True, env=env)
+
+
+def _commit_temp_git_repo(root: Path, msg: str) -> str:
+    subprocess.run(['git', '-C', str(root), 'add', '-A'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(root), 'commit', '-m', msg], check=True, capture_output=True)
+    proc = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def _write_large_function_file(path: Path, fn_name: str, line_count: int) -> list[str]:
+    pad = 'x' * 75
+    lines = [f'def {fn_name}(payload):']
+    for i in range(1, line_count + 1):
+        lines.append(f'    step_{i} = "{fn_name}_{i}_{pad}"')
+    lines.append('    return payload')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return lines
+
+
+class EstimateFileDiffBytesTests(unittest.TestCase):
+    def test_estimates_modified_committed_unmodified_and_untracked_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            mod_lines = _write_large_function_file(root / 'mod.py', 'process_mod', 30)
+            (root / 'clean.py').write_text('def untouched():\n    return 1\n', encoding='utf-8')
+            base_sha = _commit_temp_git_repo(root, 'base')
+
+            # Edit middle line in mod.py and commit, then also add untracked small & large files.
+            mod_lines[15] = '    step_15 = "updated_value"'
+            (root / 'mod.py').write_text('\n'.join(mod_lines) + '\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'update mod')
+
+            (root / 'small_new.py').write_text('def small():\n    return 42\n', encoding='utf-8')
+            large_lines = ['import json', 'from pathlib import Path', '', 'class HugeService:']
+            for i in range(1, 220):
+                if i % 40 == 1:
+                    large_lines.append(f'    def handle_{i}(self, item):')
+                large_lines.append(f'        val_{i} = "{i}_" + ("z" * 55)')
+            (root / 'large_new.py').write_text('\n'.join(large_lines) + '\n', encoding='utf-8')
+
+            estimates = review_guard.estimate_file_diff_bytes(
+                str(root),
+                ['mod.py', 'clean.py', 'small_new.py', 'large_new.py'],
+                base_ref=base_sha,
+            )
+
+            exact_mod = subprocess.run(
+                ['git', '-C', str(root), 'diff', '--function-context', base_sha, '--', 'mod.py'],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertEqual(estimates['mod.py'], len(exact_mod))
+            self.assertEqual(estimates['clean.py'], 0)
+            self.assertGreaterEqual(estimates['small_new.py'], len('def small():\n    return 42\n'))
+            self.assertGreater(estimates['large_new.py'], 0)
+            self.assertLessEqual(estimates['large_new.py'], 2400)
+
+    def test_non_git_and_empty_inputs_fallback_safely(self):
+        self.assertEqual(review_guard.estimate_file_diff_bytes('', ['a.py']), {})
+        self.assertEqual(review_guard.estimate_file_diff_bytes('/nonexistent-path-xyz', ['a.py']), {})
+        with tempfile.TemporaryDirectory() as plain_dir:
+            (Path(plain_dir) / 'a.py').write_text('x = 1\n', encoding='utf-8')
+            self.assertEqual(review_guard.estimate_file_diff_bytes(plain_dir, ['a.py']), {})
+
+
+class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
+    def test_empty_single_and_small_change_do_not_shard(self):
+        self.assertEqual(review_guard.plan_review_shards_by_diff_budget('/tmp', []), [])
+        self.assertEqual(review_guard.plan_review_shards_by_diff_budget('/tmp', ['only.py']), [['only.py']])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            (root / 'a.py').write_text('def a():\n    return 1\n', encoding='utf-8')
+            (root / 'b.py').write_text('def b():\n    return 2\n', encoding='utf-8')
+            base_sha = _commit_temp_git_repo(root, 'base')
+            (root / 'a.py').write_text('def a():\n    return 10\n', encoding='utf-8')
+            (root / 'b.py').write_text('def b():\n    return 20\n', encoding='utf-8')
+
+            shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root), ['a.py', 'b.py'], base_ref=base_sha, max_packet_chars=24000
+            )
+            self.assertEqual(shards, [['a.py', 'b.py']])
+
+    def test_three_heavy_files_exceeding_budget_split_so_each_hits_function_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            names = ['alpha.py', 'beta.py', 'gamma.py']
+            originals = {n: _write_large_function_file(root / n, n[:-3], 130) for n in names}
+            base_sha = _commit_temp_git_repo(root, 'base')
+
+            for n in names:
+                lines = list(originals[n])
+                lines[65] = f'    step_65 = "edited_{n}"'
+                (root / n).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'edit three heavy files')
+
+            # Unsharded packet exceeds 24KB and degrades out of function_context.
+            _, unsharded_meta = review_guard.build_function_context_diff_packet(
+                str(root), names, max_chars=24000, base_ref=base_sha
+            )
+            self.assertNotEqual(unsharded_meta['mode'], 'function_context')
+
+            shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root), names, base_ref=base_sha, max_packet_chars=24000, max_shards=3
+            )
+            self.assertGreaterEqual(len(shards), 2)
+            self.assertLessEqual(len(shards), 3)
+            self.assertEqual(sorted(p for shard in shards for p in shard), sorted(names))
+
+            for shard in shards:
+                _, shard_meta = review_guard.build_function_context_diff_packet(
+                    str(root), shard, max_chars=24000, base_ref=base_sha
+                )
+                self.assertEqual(shard_meta['mode'], 'function_context')
+                self.assertFalse(shard_meta['truncated'])
+
+    def test_source_test_pairing_fits_under_budget_and_splits_when_oversized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            # Two medium pairs (~7KB + ~5KB = ~12KB each <= 19.2KB budget, total ~24KB > 19.2KB).
+            med_files = {
+                'pkg/foo.py': 75,
+                'tests/test_foo.py': 55,
+                'pkg/bar.go': 75,
+                'pkg/bar_test.go': 55,
+            }
+            originals = {p: _write_large_function_file(root / p, f'fn_{i}', n) for i, (p, n) in enumerate(med_files.items())}
+            base_sha = _commit_temp_git_repo(root, 'base')
+            for p, orig in originals.items():
+                edited = list(orig)
+                edited[25] = '    step_25 = "changed"'
+                (root / p).write_text('\n'.join(edited) + '\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'edit medium pairs')
+
+            paired_shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root),
+                ['pkg/foo.py', 'pkg/bar.go', 'tests/test_foo.py', 'pkg/bar_test.go'],
+                base_ref=base_sha,
+                max_packet_chars=24000,
+                max_shards=3,
+            )
+            self.assertEqual(len(paired_shards), 2)
+            self.assertIn(['pkg/foo.py', 'tests/test_foo.py'], paired_shards)
+            self.assertIn(['pkg/bar.go', 'pkg/bar_test.go'], paired_shards)
+
+        # Oversized pair: foo.py (~14KB) + test_foo.py (~11KB) > 19.2KB -> must split!
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            _init_temp_git_repo(root2)
+            foo_lines = _write_large_function_file(root2 / 'foo.py', 'foo_big', 150)
+            tfoo_lines = _write_large_function_file(root2 / 'tests/test_foo.py', 'test_foo_big', 120)
+            base2 = _commit_temp_git_repo(root2, 'base')
+            foo_lines[75] = '    step_75 = "changed"'
+            tfoo_lines[60] = '    step_60 = "changed"'
+            (root2 / 'foo.py').write_text('\n'.join(foo_lines) + '\n', encoding='utf-8')
+            (root2 / 'tests/test_foo.py').write_text('\n'.join(tfoo_lines) + '\n', encoding='utf-8')
+
+            split_shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root2), ['foo.py', 'tests/test_foo.py'], base_ref=base2, max_packet_chars=24000, max_shards=3
+            )
+            self.assertEqual(split_shards, [['foo.py'], ['tests/test_foo.py']])
+
+    def test_respects_max_shards_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            names = ['f1.py', 'f2.py', 'f3.py', 'f4.py']
+            originals = {n: _write_large_function_file(root / n, n[:-3], 130) for n in names}
+            base_sha = _commit_temp_git_repo(root, 'base')
+            for n in names:
+                lines = list(originals[n])
+                lines[65] = '    step_65 = "edited"'
+                (root / n).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+            shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root), names, base_ref=base_sha, max_packet_chars=24000, max_shards=2
+            )
+            self.assertEqual(len(shards), 2)
+            self.assertEqual(sorted(p for s in shards for p in s), sorted(names))
+
+
+class UntrackedStructuralSkeletonTests(unittest.TestCase):
+    def test_large_new_python_and_go_files_emit_structural_skeleton_while_small_stays_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            (root / 'tracked.py').write_text('x = 1\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'init')
+
+            # Small untracked file (<= 4000 chars) keeps full preview.
+            (root / 'tiny.py').write_text('def tiny():\n    return "ok"\n', encoding='utf-8')
+
+            # Large untracked Python file (> 4000 chars, ~400 lines).
+            py_lines = ['import os', 'from typing import Any', '', 'class BigEngine:']
+            for i in range(1, 395):
+                if i % 90 == 1:
+                    py_lines.append(f'    async def run_stage_{i}(self, ctx: Any) -> dict:')
+                py_lines.append(f'        payload_{i} = "py_{i}_" + ("a" * 35)')
+            py_lines.append('def standalone_helper(flag: bool) -> int:')
+            py_lines.append('    return 1 if flag else 0')
+            (root / 'big_engine.py').write_text('\n'.join(py_lines) + '\n', encoding='utf-8')
+
+            # Large untracked Go file (> 4000 chars).
+            go_lines = [
+                'package worker',
+                '',
+                'import (',
+                '    "context"',
+                '    "fmt"',
+                ')',
+                '',
+                'type PoolConfig struct {',
+                '    Concurrency int',
+                '}',
+                'type Executor interface {',
+                '    Run(ctx context.Context) error',
+                '}',
+                'func NewPool(cfg PoolConfig) *PoolConfig {',
+            ]
+            for i in range(1, 220):
+                if i == 110:
+                    go_lines.append('}')
+                    go_lines.append('func (p *PoolConfig) Execute(ctx context.Context) error {')
+                go_lines.append(f'    _ = fmt.Sprintf("step_%d_%s", {i}, "{"g" * 35}")')
+            go_lines.append('    return nil')
+            go_lines.append('}')
+            (root / 'pkg').mkdir()
+            (root / 'pkg' / 'worker.go').write_text('\n'.join(go_lines) + '\n', encoding='utf-8')
+
+            section = review_guard._collect_untracked_section(
+                str(root), ['tiny.py', 'big_engine.py', 'pkg/worker.go']
+            )
+            self.assertIn('+def tiny():', section)
+            self.assertIn('新建大文件结构骨架预览', section)
+            self.assertIn('import os', section)
+            self.assertIn('class BigEngine:', section)
+            self.assertIn('async def run_stage_1(self, ctx: Any) -> dict:', section)
+            self.assertIn('def standalone_helper(flag: bool) -> int:', section)
+            self.assertIn('package worker', section)
+            self.assertIn('type PoolConfig struct {', section)
+            self.assertIn('type Executor interface {', section)
+            self.assertIn('func NewPool(cfg PoolConfig) *PoolConfig {', section)
+            self.assertIn('func (p *PoolConfig) Execute(ctx context.Context) error {', section)
+
+            # Individual skeleton blocks are cleanly capped at <= 2400 chars.
+            py_block, _ = review_guard._render_untracked_file_block(str(root), 'big_engine.py')
+            go_block, _ = review_guard._render_untracked_file_block(str(root), 'pkg/worker.go')
+            self.assertLessEqual(len(py_block), 2400)
+            self.assertLessEqual(len(go_block), 2400)
+
+            pkt, meta = review_guard.build_function_context_diff_packet(
+                str(root), ['tiny.py', 'big_engine.py', 'pkg/worker.go'], max_chars=24000
+            )
+            self.assertEqual(meta['mode'], 'function_context')
+            self.assertFalse(meta['truncated'])
+            self.assertIn('新建大文件结构骨架预览', pkt)
+
+
 if __name__ == '__main__':
     unittest.main()

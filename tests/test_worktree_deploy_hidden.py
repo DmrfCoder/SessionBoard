@@ -13,7 +13,7 @@ import cli_continuations
 import session_hosts
 
 from tatai import paths
-from tatai.core import events, session_search, teams, transcripts
+from tatai.core import events, session_search, teams, transcripts, worktree_integrator
 from tatai.install.guards import list_active_team_runs
 from tatai.storage.stores import WorktreeStore
 from tatai.web import routes, summary
@@ -59,6 +59,28 @@ class WorktreeDeployHiddenTests(GitWorktreeFixture):
     def finish(self, sid=None):
         handlers._finish_deploy_handoff(self.board, self.store, self.parent, self.launch_id,
                                         sid=sid or self.child)
+
+    def test_troubleshoot_child_and_launch_placeholder_stay_hidden_after_restart(self):
+        row = worktree_integrator.ensure_repo_integrator(self.store, self.repo)
+        batch = {
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 1, 'kind': 'troubleshoot', 'state': 'running',
+            'run_session_id': self.child, 'launch_id': self.launch_id,
+            'batch_size': 0, 'target_branch': 'main', 'target_commit': 'test-head',
+            'job_ids': [], 'source_sessions': [], 'sources': [], 'message': '排查中',
+            'queued_at': self.at, 'started_at': self.at, 'completed_at': None, 'post_deploy_commit': None,
+        }
+        self.store.update_repo_integrator(str(self.repo), status='deploying', active_batch_id=batch['batch_id'],
+                                         meta={**row['meta'], 'batches': [batch]})
+        self.add_task(self.launch_id)
+        for restart in (False, True):
+            if restart:
+                self.board.worktree_store = WorktreeStore(self.data)
+            self.assertEqual(worktree_integrator.hidden_session_ids(self.board), {self.child, self.launch_id})
+            self.assertEqual(worktree_integrator.integrator_parent(self.board, self.child), row['session_id'])
+            visible = {task['session_id'] for task in session_search._visible_sessions(self.board, True)}
+            self.assertNotIn(self.child, visible)
+            self.assertNotIn(self.launch_id, visible)
+            self.assertIn(self.parent, visible)
 
     def test_binding_hides_child_and_antigravity_placeholder_across_read_paths_and_restart(self):
         self.queue()

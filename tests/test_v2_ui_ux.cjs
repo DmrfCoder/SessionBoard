@@ -480,19 +480,38 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
   assert.equal(messagesEl.classList.contains('final-only-mode'), false);
 });
 
-test('Antigravity context badge reports the exact token usage and warning thresholds', () => {
+test('context badge reports token usage, compression count, and warning thresholds', () => {
   const target = makeEl('div', 'detail-usage');
   const badge = makeEl('span', 'detail-context-usage');
   const scope = {Date, Intl, numberFormat: new Intl.NumberFormat('zh-CN'),
     $: (id) => id === 'detail-context-usage' ? badge : target};
   vm.createContext(scope);
   vm.runInContext(legacy('usage.js'), scope);
-  for (const [tokens, severity] of [[357999, 'context-usage'], [358400, 'context-usage is-warning'],
-    [435199, 'context-usage is-warning'], [435200, 'context-usage is-danger']]) {
+  for (const [tokens, context, exact, severity] of [
+    [357999, '358K/512K (69%)', '357,999', 'context-usage'],
+    [358400, '358K/512K (70%)', '358,400', 'context-usage is-warning'],
+    [435199, '435K/512K (84%)', '435,199', 'context-usage is-warning'],
+    [435200, '435K/512K (85%)', '435,200', 'context-usage is-danger'],
+  ]) {
     scope.renderDetailUsage({context_tokens: tokens, context_limit: 512000, compaction_count: 2});
     assert.equal(badge.hidden, false);
     assert.equal(badge.className, severity);
-    assert.match(badge.title, /512,000 Token · 已压缩 2 次/);
+    assert.equal(badge.textContent, `上下文 ${context} · 已压缩 2 次`);
+    assert.equal(badge.title, `上下文 ${exact} / 512,000 Token · 已压缩 2 次`);
+  }
+  for (const [fields, count] of [
+    [{}, 0],
+    [{compaction_count: 0}, 0],
+    [{compaction_count: -1}, 0],
+    [{compaction_count: '2'}, 0],
+    [{compaction_count: NaN}, 0],
+    [{compaction_count: Infinity}, 0],
+    [{compaction_count: 2.9}, 2],
+  ]) {
+    scope.renderDetailUsage({context_tokens: 358400, context_limit: 512000, ...fields});
+    assert.equal(badge.className, 'context-usage is-warning');
+    assert.equal(badge.textContent, `上下文 358K/512K (70%) · 已压缩 ${count} 次`);
+    assert.equal(badge.title, `上下文 358,400 / 512,000 Token · 已压缩 ${count} 次`);
   }
   scope.renderDetailUsage({});
   assert.equal(badge.hidden, true);

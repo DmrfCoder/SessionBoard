@@ -56,7 +56,7 @@ class QuotaUsageTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         self.usage = quota.QuotaUsage(home=self.home)
         for patcher in (patch.object(session_hosts, 'DATA_DIR', self.home),
                         patch.object(session_hosts, 'DB', self.home / 'session-hosts.sqlite3'),

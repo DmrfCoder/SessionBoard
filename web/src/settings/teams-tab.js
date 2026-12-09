@@ -820,6 +820,8 @@ export function createTeamsTab({net, doc, onNotify}) {
                 max_hops: 6,
                 max_revisions: 2,
                 max_role_cycles: 3,
+                stage_budget_minutes: 90,
+                stage_budget_uncached_tokens: 3_500_000,
                 final_gate: defaultFinalGate(),
                 research_route: defaultResearchRoute(),
                 roles: [makeBlankRole(1), makeBlankRole(2)],
@@ -1063,6 +1065,23 @@ export function createTeamsTab({net, doc, onNotify}) {
         ),
       ),
     );
+    metaCard.append(el(doc, 'div', {className: 'tm-grid-3'},
+      ...[
+        ['stage_budget_minutes', '阶段时长上限（分钟，0=不限）', 1440, 1, 90, 1],
+        ['stage_budget_uncached_tokens', '阶段非缓存输入上限（M，0=不限）', 100, 0.5, 3_500_000, 1_000_000],
+      ].map(([field, label, max, step, fallback, scale]) => el(doc, 'label', {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, label),
+        el(doc, 'input', {
+          type: 'number', className: 'cn-input', dataset: {teamField: field},
+          min: 0, max, step, value: (active[field] ?? fallback) / scale,
+          on: {input: (e) => {
+            const v = Number(e.target.value.trim() || NaN);
+            active[field] = Number.isFinite(v) ? Math.max(0, Math.min(max * scale, Math.round(v * scale))) : fallback;
+            dirty = true;
+          }},
+        }),
+      )),
+    ));
     if (active.mode === 'dynamic') {
       metaCard.append(renderFinalGateEditor(doc, active, () => { dirty = true; }));
       metaCard.append(renderResearchRouteEditor(doc, active, () => { dirty = true; }));

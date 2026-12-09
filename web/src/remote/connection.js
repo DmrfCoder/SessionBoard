@@ -19,6 +19,7 @@
 //   record), 'storage' (the key store failed), 'crypto' (no WebCrypto), 'stopped' (stop() without reason)
 // - agentOnline: true while connected, false after agent_offline, otherwise null (unknown)
 // - session: increases with every established session (event streams reopen on a new one)
+// - protocolVersion: the negotiated version while connected, 1 otherwise
 //
 // Everything that touches the outside world is injected (WebSocket, timers, clock, randomness, the key
 // store and the client factory), so tests drive it with fakes or a loopback relay.
@@ -87,7 +88,7 @@ export class RelayConnection {
     this.#makeClient = makeClient;
     this.#available = available;
     this.#status = Object.freeze({state: 'idle', reason: null, code: null, agentOnline: null, agentName: null,
-      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0});
+      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0, protocolVersion: 1});
   }
 
   get status() { return this.#status; }
@@ -103,6 +104,7 @@ export class RelayConnection {
   #set(changes) {
     const next = {...this.#status, ...changes};
     next.terminal = next.state === 'stopped';
+    next.protocolVersion = next.state === 'connected' ? this.#client?.version ?? 1 : 1;
     this.#status = Object.freeze(next);
     for (const listener of [...this.#listeners]) {
       try { listener(this.#status); } catch { /* a listener's problem is its own */ }

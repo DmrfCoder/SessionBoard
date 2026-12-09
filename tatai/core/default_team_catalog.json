@@ -193,6 +193,8 @@
       "max_hops": 20,
       "max_revisions": 2,
       "max_role_cycles": 3,
+      "stage_budget_minutes": 90,
+      "stage_budget_uncached_tokens": 3500000,
       "auto_resume_on_restart": true,
       "final_gate": {
         "enabled": true,

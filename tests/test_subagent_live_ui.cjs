@@ -335,7 +335,7 @@ test('1. Fresh subagent_activity_at prevents false stall and displays subagent s
   assert.equal(subRows[0].querySelector('.subagent-live-name').textContent, '子代理 · daily-ops-20261124');
   assert.equal(subRows[0].querySelector('.subagent-live-summary').textContent, '调用 run_command：登录生产核查服务状态');
   assert.ok(subRows[0].querySelector('.spin-dot'));
-  assert.match(subRows[0].querySelector('.subagent-live-time').textContent, /^\[\d{2}:\d{2}\]$/);
+  assert.match(subRows[0].querySelector('.subagent-live-time').textContent, /^\[(?:今天|昨天|\d{2}-\d{2}) \d{2}:\d{2}\]$/);
 
   // Multiple active subagents update header & pill count
   task.active_subagents.push({
