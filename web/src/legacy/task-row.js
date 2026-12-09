@@ -156,7 +156,10 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
 
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
-  if(task?.is_repo_integrator===true)return worktreeIntegratorSubtitle(worktreeIntegratorInfo(task));
+  if(task?.is_repo_integrator===true){
+    const base=worktreeIntegratorSubtitle(worktreeIntegratorInfo(task));
+    return task.awaiting==='question'||task.pending_questions?.length?base+' · 待回答':base
+  }
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');

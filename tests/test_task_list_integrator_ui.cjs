@@ -303,6 +303,11 @@ test('expanded rows sort by severity and project, navigate without actions and r
   assert.equal(dockList.children[2], row);
   assert.equal(row.dataset.tone, 'deploying');
   assert.equal(row.querySelector('.integrator-dock-subtitle').textContent, '第 8 批发布中（含 2 笔改动）');
+  entry.awaiting = 'question';
+  context.renderList();
+  assert.equal(row.querySelector('.integrator-dock-subtitle').textContent, '第 8 批发布中（含 2 笔改动） · 待回答');
+  assert.equal(context.taskStatusLabel(entry, true), '第 8 批发布中（含 2 笔改动） · 待回答');
+  delete entry.awaiting;
   context.navigateToTask('queued');
   assert.equal(row.attributes['aria-current'], 'false');
   assert.equal(dockList.children.at(-1).attributes['aria-current'], 'page');

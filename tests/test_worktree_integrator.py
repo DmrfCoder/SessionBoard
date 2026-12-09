@@ -1208,3 +1208,77 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         batch = self.row()['meta']['batches'][0]
         self.assertEqual(batch['batch_size'], 1)
         self.assertEqual([item['session_id'] for item in batch['source_sessions']], [valid])
+
+    def test_integrator_bridges_active_run_questions_and_keeps_waiting_batch_running(self):
+        import antigravity_followups as antigravity_queue
+        from tatai.hosts.antigravity.state import antigravity_waits
+        from tatai.web import handler as web_handler
+
+        self.store.update_repo_integrator(str(self.repo), host='antigravity')
+        self.add_merge('ask-during-deploy')
+        self.dispatch()
+        deploy_sid, _ = self.launched[-1]
+        integrator_sid = self.row()['session_id']
+        self.board.sessions[deploy_sid].update(provider='antigravity', status='running')
+
+        waits = antigravity_waits(self.board)
+        ticket = waits.open(
+            deploy_sid,
+            'question',
+            antigravity_queue.HEADLESS_DECISION_TIMEOUT,
+            {
+                'questions': [{
+                    'question': '请选择安装方式',
+                    'options': [{'label': '等待空闲安装', 'description': '不中断协同会话'}],
+                    'multiSelect': False,
+                }],
+            },
+        )
+        # Active question wait must keep the deployment batch running instead of blocking it.
+        self.board.sessions[deploy_sid]['desktop_awaiting_question'] = True
+        self.assertEqual(handlers._deploy_turn_state(self.board, deploy_sid), 'running')
+        integration.reconcile_deployments(self.board)
+        self.assertEqual(self.latest_batch()['state'], 'started')
+
+        handler = object.__new__(web_handler.Handler)
+        self.board.booted_at = time.time()
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='browser', authenticated=True, is_local=True))
+        handler.from_local_browser = Mock(return_value=False)
+        handler.send_json = Mock()
+        handler.handle_question_answer = Mock()
+        match = Mock()
+        match.group.return_value = integrator_sid
+
+        with patch.object(routes, '_installed_hosts_map', return_value={}):
+            routes.get_sessions(handler, '/api/sessions', None)
+        status, payload = handler.send_json.call_args.args
+        self.assertEqual(status, 200)
+        row, = [item for item in payload['sessions'] if item['session_id'] == integrator_sid]
+        self.assertEqual(row['awaiting'], 'question')
+        self.assertTrue(row['needs_input'])
+        self.assertEqual(row['awaiting_ticket'], ticket['id'])
+        self.assertEqual(row['pending_questions'][0]['id'], ticket['id'])
+
+        routes.get_questions(handler, '', match)
+        q_status, q_data = handler.send_json.call_args.args
+        self.assertEqual(q_status, 200)
+        self.assertEqual(q_data['pending'], row['pending_questions'])
+
+        routes.post_questions(handler, '', match)
+        handler.handle_question_answer.assert_called_with(deploy_sid)
+
+        # Once the active batch settles and there is no active run, questions return empty rather than 404.
+        waits.close(ticket['id'])
+        self.board.sessions[deploy_sid].pop('desktop_awaiting_question', None)
+        self.complete_deployment()
+        routes.get_questions(handler, '', match)
+        idle_status, idle_data = handler.send_json.call_args.args
+        self.assertEqual(idle_status, 200)
+        self.assertEqual(idle_data, {'connected': True, 'pending': []})
+
+        handler.handle_question_answer.reset_mock()
+        routes.post_questions(handler, '', match)
+        post_status, _ = handler.send_json.call_args.args
+        self.assertEqual(post_status, 409)
+        handler.handle_question_answer.assert_not_called()

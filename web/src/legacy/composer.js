@@ -217,7 +217,7 @@ function isProcessMessage(m){
 }
 
 function missingQuestionCardTurn(task){
-  if(!task||task.status!=='completed')return false;
+  if(!task||task.is_repo_integrator===true||task.status!=='completed')return false;
   if(task.provider!=='antigravity'&&task.provider!=='claude')return false;
   if(typeof selected!=='undefined'&&selected&&task.session_id&&task.session_id!==selected)return false;
   if(typeof draft!=='undefined'&&draft)return false;
@@ -921,17 +921,26 @@ function renderIntegratorComposer(task){
   const stopping=!!(stop?.busy||stop?.requested);
   for(const id of ['open-app','copy-screen','photo-picker','settings-panel','settings-toggle','permission-control',
     'permission-panel','permission-readonly-note','confirmation-review','approval','queued-panel','quote-preview',
-    'retry-turn-btn','reopen-question-btn']){
+    'retry-turn-btn']){
     const element=$(id);
     if(element)element.hidden=true
   }
+  if(typeof syncQuestionReopenButton==='function')syncQuestionReopenButton(task);
+  else if($('reopen-question-btn'))$('reopen-question-btn').hidden=true;
   $('photo-picker').disabled=true;
   if($('photo-input'))$('photo-input').disabled=true;
   prompt.addEventListener('paste',blockIntegratorImagePaste,true);
   prompt.disabled=running||pending;
+  const groups=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)?questionGroups:[];
+  const hasQuestions=groups.length>0;
+  const questionDismissed=hasQuestions&&typeof isQuestionDismissed==='function'&&isQuestionDismissed();
   const runLabel=info.active_batch?.kind==='troubleshoot'?'排查回合':'主干部署';
   const queueLabel=info.pending_kind==='troubleshoot'?'排查':'部署';
-  const activeHint='正在执行'+runLabel+'，请等待完成或点击右侧停止…';
+  const activeHint=questionDismissed
+    ?'已收起待回答问题卡片，可点击右侧重新展开作答。'
+    :hasQuestions
+      ?'模型正在等待回答，请在上方问题卡片中选择或填写。'
+      :'正在执行'+runLabel+'，请等待完成或点击右侧停止…';
   const queueHint='已有排队中的'+queueLabel+'请求，可先在上方总览取消排队';
   const defaultHint=blocked?'发送指令将在主仓受控启动排查/修复回合':'';
   prompt.placeholder=running?activeHint:pending?queueHint:blocked?

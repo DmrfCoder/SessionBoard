@@ -1844,6 +1844,21 @@ test('integrator composer handles input, queue, stop and guest read-only states'
   context.renderComposer(task);
   assert.equal($('composer-card').hidden, true);
   assert.equal($('share-readonly-footer').hidden, false);
+
+  context.isShareGuest = () => false;
+  context.interruptNotice = '';
+  Object.assign(info, {status: 'deploying', pending: false, active_batch: {kind: 'deploy'}});
+  context.questionGroups = [{id: 'q-1', questions: [{id: 'q0', question: '请选择', options: ['A']}]}];
+  context.isQuestionDismissed = () => false;
+  context.renderComposer(task);
+  assert.match($('followup-state').textContent, /上方问题卡片/);
+  assert.equal($('reopen-question-btn').hidden, true);
+
+  context.isQuestionDismissed = () => true;
+  context.renderComposer(task);
+  assert.match($('followup-state').textContent, /重新展开作答/);
+  assert.equal($('reopen-question-btn').hidden, false);
+  assert.equal($('reopen-question-btn').dataset.mode, 'reopen');
 });
 
 test('accepted integrator follow-up removes only its optimistic item and refreshes overview and timeline', async () => {

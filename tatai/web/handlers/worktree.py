@@ -1848,10 +1848,31 @@ def _queue_post_deploy_commit(board, store, jobs, sid, root, branch, *, record_i
     return True
 
 
+def _deploy_waiting_for_input(board, sid, task):
+    """True when a deploy turn is actively waiting on a live question, approval, or running turn."""
+    if task.get('status') in {'running', 'starting'}:
+        return True
+    followup = (getattr(board, 'followups', {}) or {}).get(sid) or {}
+    if followup.get('status') == 'needs_approval':
+        return True
+    approvals = getattr(board, 'approvals', None)
+    bridge_questions = getattr(followup.get('bridge'), 'pending_questions', None)
+    return bool(
+        (approvals and approvals.pending_count(sid))
+        or (callable(bridge_questions) and bridge_questions())
+        or (task.get('provider') == 'claude' and (
+            claude_waits(board).pending(sid, 'question') or claude_waits(board).pending(sid, 'permission')))
+        or (task.get('provider') == 'antigravity' and (
+            antigravity_waits(board).pending(sid, 'question') or antigravity_waits(board).pending(sid, 'permission')))
+    )
+
+
 def _deploy_turn_state(board, sid):
     task = board.sessions.get(sid) or {}
     state = _auto_merge_turn_state(board, sid, check_completed=True)
     if state == 'running' or task.get('status_pending'):
+        return 'running'
+    if state == 'waiting_input' and _deploy_waiting_for_input(board, sid, task):
         return 'running'
     return 'completed' if state == 'completed' else 'blocked'
 

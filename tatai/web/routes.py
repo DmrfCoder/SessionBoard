@@ -507,6 +507,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
                     team_flags=team_flags, deploy_records=deployments,
                 )
+                active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
+                if active_run_sid:
+                    question_views.append((
+                        task,
+                        _question_sids_for_session(
+                            active_run_sid, team_ids=team_ids, single_targets=single_targets,
+                        ),
+                    ))
                 continue
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
@@ -1382,13 +1390,36 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
             task.pop('desktop_awaiting_question', None)
 
 
-def _session_question_sources(self, session_id):
+def _question_sids_for_session(session_id, *, team_ids=None, single_targets=None):
     from tatai.core import teams
-    if self.current_principal().kind != 'share_guest' and teams.is_team_session(session_id):
+    is_team = (session_id in team_ids) if team_ids is not None else teams.is_team_session(session_id)
+    if is_team:
         state = (teams.get_team_session(session_id) or {}).get('state') or {}
         primary_sid = state.get('active_worker_sid') or session_id
-        sids = _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state))
+        return _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state))
+    if single_targets is not None:
+        return [single_targets.get(session_id) or session_id]
+    return [teams.question_session_id(session_id)]
+
+
+def _integrator_row_for_questions(handler, session_id):
+    if handler.current_principal().kind == 'share_guest':
+        return None
+    return worktree_integrator.integrator_row(handler.server, session_id)
+
+
+def _session_question_sources(self, session_id):
+    is_guest = self.current_principal().kind == 'share_guest'
+    integrator = _integrator_row_for_questions(self, session_id)
+    if integrator is not None:
+        active_sid = integrator.get('active_run_session_id')
+        if not active_sid:
+            return [], {}
+        sids = _question_sids_for_session(active_sid)
+    elif not is_guest:
+        sids = _question_sids_for_session(session_id)
     else:
+        from tatai.core import teams
         sids = [teams.question_session_id(session_id)]
     with self.server.lock:
         sources = _snapshot_question_sources(self.server, sids)
@@ -1397,9 +1428,15 @@ def _session_question_sources(self, session_id):
 
 def _session_questions(self, session_id):
     sids, sources = _session_question_sources(self, session_id)
+    if not sids:
+        if _integrator_row_for_questions(self, session_id) is not None:
+            return {'connected': True, 'pending': []}
+        return None
     sid, data, _ = _find_session_questions(self.server, sids, sources)
     if data is None and sid in sources:
         data, _ = _build_session_questions_for_sid(self.server, sid, *sources[sid], probe_native=True)
+    if data is None and _integrator_row_for_questions(self, session_id) is not None:
+        return {'connected': True, 'pending': []}
     return data
 
 
@@ -1568,18 +1605,24 @@ def post_questions(self, path, match):
     sid = match.group(1)
     target = teams.resolve_single_model_target(sid)
     answer_sid = sid
-    if self.current_principal().kind != 'share_guest' and teams.is_team_session(sid):
+    integrator = _integrator_row_for_questions(self, sid)
+    if self.current_principal().kind != 'share_guest' and (integrator is not None or teams.is_team_session(sid)):
         sids, sources = _session_question_sources(self, sid)
-        answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+        if sids:
+            answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+        elif integrator is not None:
+            self.send_json(409, {'error': '当前没有待回答的问题'})
+            return
     self.handle_question_answer(answer_sid)
-    if target and target != sid:
+    if (target and target != sid) or answer_sid != sid:
         self.server.bump_event_seq()
     notify = getattr(self.server, 'notify_feishu_question_answered', None)
     if callable(notify):
-        try:
-            notify(sid)
-        except Exception:
-            pass
+        for notify_sid in dict.fromkeys((sid, answer_sid)):
+            try:
+                notify(notify_sid)
+            except Exception:
+                pass
 
 
 def post_read(self, path, match):
