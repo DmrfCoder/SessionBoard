@@ -4,11 +4,12 @@ import copy
 import json
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 import uuid
 
-from tatai.core import worktree
+from tatai.core import final_gate_evidence, worktree
 from tatai.storage.stores import get_worktree_store
 
 _INTEGRATOR_NAMESPACE = uuid.UUID('a888b6cb-f1e6-454b-a596-9cea88d32ad7')
@@ -17,6 +18,8 @@ _LEASE_TTL = 120.0
 _RECEIPT_GRACE = 15.0
 _VERIFIED = 'TOWER_DEPLOY_VERIFIED'
 _FAILED = 'TOWER_DEPLOY_FAILED'
+_DEFERRED = 'TOWER_DEPLOY_DEFERRED'
+_PENDING_INSTALL_FILE = 'pending-local-install.json'
 _IMPLICIT_SOURCE = 'merged_since_deploy'
 _LOG = logging.getLogger(__name__)
 _HOSTS = {'codex', 'claude', 'antigravity', 'team'}
@@ -161,25 +164,36 @@ def _runtime(board):
 
 
 def _handoff_fields(row, batch):
-    return {
+    fields = {
         'integrator_session_id': row['session_id'], 'batch_id': batch['batch_id'],
         'batch_seq': batch['batch_seq'], 'batch_size': batch['batch_size'], 'state': batch['state'],
         'post_deploy_commit': batch['post_deploy_commit'], 'target_branch': batch['target_branch'],
         'target_commit': batch['target_commit'],
     }
+    if batch.get('deferred_install') is not None:
+        fields['deferred_install'] = batch['deferred_install']
+    return fields
 
 
 def _update_sources(store, conn, row, batch):
     """Update the selected jobs and the newest applicable receipt per original session."""
     fields = _handoff_fields(row, batch)
     seq = batch['batch_seq']
-    message = {
-        'queued': f'代码已合回 · 等待第 {seq} 批主干部署',
-        'started': f'代码已合回 · 正在执行第 {seq} 批主干部署',
-        'settled': f'代码已合回 · 第 {seq} 批主干部署完成',
-        'blocked': f'代码已合回 · 第 {seq} 批主干部署受阻（前往集成与发布查看/重试）',
-        'dismissed': f'代码已合回 · 已解除第 {seq} 批部署受阻',
-    }[batch['state']]
+    deferred_waiting = (
+        batch['state'] == 'blocked'
+        and isinstance(batch.get('deferred_install'), dict)
+        and batch['deferred_install'].get('status') == 'waiting'
+    )
+    message = (
+        f'代码已合回 · 第 {seq} 批待空闲安装（等待在途协同会话空闲后自动生效）'
+        if deferred_waiting else {
+            'queued': f'代码已合回 · 等待第 {seq} 批主干部署',
+            'started': f'代码已合回 · 正在执行第 {seq} 批主干部署',
+            'settled': f'代码已合回 · 第 {seq} 批主干部署完成',
+            'blocked': f'代码已合回 · 第 {seq} 批主干部署受阻（前往集成与发布查看/重试）',
+            'dismissed': f'代码已合回 · 已解除第 {seq} 批部署受阻',
+        }[batch['state']]
+    )
     now = time.time()
     for source in batch['sources']:
         job_id = source['job_id']
@@ -263,7 +277,7 @@ def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
 
 
 def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=None, pre_deploy_sync=None, deployed_commit=None,
-            restart_lost=False):
+            restart_lost=False, deferred_install=None):
     store = _store(board)
     with board.lock, store._write() as conn:
         row = _read_integrator(store, conn, root)
@@ -288,6 +302,8 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
         }
         if pre_deploy_sync is not None:
             settled['pre_deploy_sync'] = pre_deploy_sync
+        if deferred_install is not None:
+            settled['deferred_install'] = deferred_install
         _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
     with board.lock:
         _runtime(board).pop(batch_id, None)
@@ -575,6 +591,10 @@ def _batch_request(row, batch, manual, *, launch_request=None):
         '只在上述主仓执行。先确认检出的分支、HEAD 与目标提交一致，并确认工作区干净。'
         '默认主干分支代码在合并前已完成测试验证：严禁再运行全量测试、回归测试套件、代码审查或额外验收流程。'
         '请以最轻量、最快的路径直接完成构建与发布并简短回报结果；若为多 Agent 编队，直接单步执行发布，不要多轮派单或复核。'
+        '遇到升级守卫（存在在途多 Agent 协同会话）或其他需人工拍板的阻塞点时，须先调用交互提问工具（ask_question）请用户决策'
+        '（后台等待空闲自动安装 / 强制立即覆盖安装 / 暂缓），不得未经确认就静默挂后台并按已完成结单。'
+        '若本轮仅挂载了后台空闲等待安装器（尚未实际完成本机替换、重启与运行时校验），严禁按已完成结单，'
+        f'必须在最终答复末尾单独一行写下。\n{_DEFERRED}\n'
         f'仅在部署失败时停下说明原因，并在最终答复末尾单独一行写下。\n{_FAILED}\n'
         '全量部署完成后，Tower 会按全局开关执行本地全量 git add -A 与 git commit。'
         f'部署会话内无需拆分提交或推送。{push_note}'
@@ -966,6 +986,94 @@ def _verification_receipt(board, sid, target):
     return None
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _same_repo_root(recorded, root):
+    if not isinstance(recorded, str) or not recorded.strip():
+        return False
+    try:
+        return os.path.realpath(recorded) == os.path.realpath(root)
+    except OSError:
+        return recorded == str(root)
+
+
+def _read_pending_local_install(board, root):
+    data_dir = getattr(_store(board), 'data_dir', None)
+    if not data_dir:
+        return None
+    try:
+        raw = (Path(data_dir) / _PENDING_INSTALL_FILE).read_text(encoding='utf-8')
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not _same_repo_root(data.get('repo_root'), root):
+        return None
+    return data
+
+
+def _deferred_receipt(pending, *, status=None, source):
+    item = pending if isinstance(pending, dict) else {}
+    return {
+        'status': status or item.get('status'),
+        'pid': item.get('pid'),
+        'log': item.get('log'),
+        'version': item.get('version'),
+        'started_at': item.get('started_at'),
+        'completed_at': item.get('completed_at'),
+        'error': item.get('error'),
+        'source': source,
+    }
+
+
+def _pending_matches_batch(pending, batch):
+    if not isinstance(pending, dict):
+        return False
+    floor_ts = (batch.get('started_at') or batch.get('queued_at') or 0) - 5
+    try:
+        started_at = float(pending.get('started_at') or 0)
+        completed_at = float(pending.get('completed_at') or 0)
+    except (ValueError, TypeError):
+        return False
+    return started_at >= floor_ts or completed_at >= floor_ts
+
+
+def _detect_deferred_install(board, root, batch, final_answer):
+    floor_ts = (batch.get('started_at') or batch.get('queued_at') or 0) - 5
+    pending = _read_pending_local_install(board, root)
+    pending_for_batch = None
+    if isinstance(pending, dict):
+        try:
+            pending_started = float(pending.get('started_at') or 0)
+        except (ValueError, TypeError):
+            pending_started = 0.0
+        if pending_started >= floor_ts:
+            pending_for_batch = pending
+    if pending_for_batch and pending_for_batch.get('status') in {'waiting', 'blocked', 'failed'}:
+        return _deferred_receipt(pending_for_batch, source='installer_receipt')
+    installed_ok = bool(pending_for_batch and pending_for_batch.get('status') == 'ok')
+    answer = (final_answer or '').strip()
+    if not answer or installed_ok:
+        return None
+    lines = [line.strip().strip('`').strip() for line in answer.splitlines() if line.strip()]
+    last_line = lines[-1] if lines else ''
+    if last_line == _DEFERRED or last_line.startswith(_DEFERRED):
+        return _deferred_receipt(pending_for_batch, status='waiting', source='marker')
+    signals = final_gate_evidence.extract_receipt_signals([{'role': 'ops', 'reply': answer}])
+    if signals.get('queued_local_install_signal'):
+        return _deferred_receipt(pending_for_batch, status='waiting', source='reply_signal')
+    return None
+
+
 def _settle_batch(board, row, batch):
     from tatai.web.handlers import worktree as handlers
 
@@ -991,6 +1099,17 @@ def _settle_batch(board, row, batch):
         if verified is False:
             detail = _deployment_final_answer(board, sid)
             raise worktree.WorktreeError('主干部署失败，请查看部署终答')
+        final_answer = _deployment_final_answer(board, sid)
+        deferred = _detect_deferred_install(board, root, batch, final_answer)
+        if deferred is not None:
+            if deferred.get('status') == 'waiting':
+                pid_note = f"（PID {deferred['pid']}）" if deferred.get('pid') else ''
+                msg = f'本机安装待空闲生效：已挂后台等待在途协同会话空闲后自动安装{pid_note}，生效后将自动转为已发布'
+            else:
+                reason = deferred.get('error') or deferred.get('status') or '已停止'
+                msg = f'本机后台空闲安装未完成（{reason}），当前仍运行旧版，请重试或选择强制覆盖安装'
+            _finish(board, root, batch_id, error=msg, error_detail=final_answer, deferred_install=deferred)
+            return
         if (worktree._branch(root) != branch or not worktree._ancestor(root, target, 'HEAD')
                 or any(not worktree._ancestor(root, source['merged_commit'], target) for source in batch['sources'])):
             raise worktree.WorktreeError('发布提交与当前主干不符，请核对部署结果')
@@ -1135,6 +1254,121 @@ def reconcile_deployments(board, *, restarting=False):
             worker.start()
         except RuntimeError:
             _finish(board, row['repo_root'], batch['batch_id'], error='无法启动部署后验收')
+    _reconcile_deferred_installs(board)
+
+
+def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, exited_dead=False):
+    bumped = False
+    with board.lock, store._write() as conn:
+        current_row = _read_integrator(store, conn, root)
+        if not current_row:
+            return
+        batches = _batches(current_row)
+        current_batch = next((item for item in batches if item['batch_id'] == batch_id), None)
+        if (not current_batch or current_batch.get('state') != 'blocked' or current_batch.get('dismissed')
+                or not isinstance(current_batch.get('deferred_install'), dict)):
+            return
+        current_deferred = current_batch['deferred_install']
+        if current_deferred.get('status') == 'ok':
+            return
+        if exited_dead:
+            if current_deferred.get('status') != 'waiting':
+                return
+            updated_deferred = {
+                **current_deferred,
+                'status': 'failed',
+                'error': '后台安装进程已退出但未完成生效',
+            }
+            updated_batch = {
+                **current_batch,
+                'deferred_install': updated_deferred,
+                'message': '本机后台空闲安装进程已退出但未完成生效，当前仍运行旧版，请重试或选择强制覆盖安装',
+            }
+            new_batches = [updated_batch if item['batch_id'] == batch_id else item for item in batches]
+            new_meta = {**current_row['meta'], 'batches': new_batches}
+            _save_integrator(store, conn, current_row, meta=new_meta)
+            _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
+            bumped = True
+        else:
+            status = pending.get('status')
+            if status == 'ok':
+                done_at = pending.get('completed_at') or time.time()
+                updated_deferred = {
+                    **current_deferred,
+                    'status': 'ok',
+                    'completed_at': pending.get('completed_at'),
+                    'error': None,
+                }
+                if pending.get('version'):
+                    updated_deferred['version'] = pending['version']
+                updated_batch = {
+                    **current_batch,
+                    'state': 'settled',
+                    'message': '本机后台空闲安装已完成并重启生效',
+                    'error_detail': None,
+                    'completed_at': done_at,
+                    'deferred_install': updated_deferred,
+                }
+                new_batches = [updated_batch if item['batch_id'] == batch_id else item for item in batches]
+                new_meta = {**current_row['meta'], 'batches': new_batches}
+                updated_row = {**current_row, 'meta': new_meta}
+                later_deploy = any(
+                    item['batch_seq'] > current_batch['batch_seq'] and not _is_troubleshoot(item)
+                    and (item['state'] == 'settled' or item['batch_id'] == current_row['active_batch_id'])
+                    for item in new_batches
+                )
+                fields = {'meta': new_meta}
+                if not current_row['active_batch_id']:
+                    fields['status'] = 'blocked' if _latest_blocked_deploy_batch(updated_row) else 'idle'
+                    if not later_deploy:
+                        fields['last_deployed_commit'] = current_batch['target_commit']
+                _save_integrator(store, conn, current_row, **fields)
+                _update_sources(store, conn, updated_row, updated_batch)
+                bumped = True
+            elif status in {'blocked', 'failed'} and current_deferred.get('status') != status:
+                updated_deferred = {**current_deferred, **pending}
+                reason = pending.get('error') or status
+                updated_batch = {
+                    **current_batch,
+                    'deferred_install': updated_deferred,
+                    'message': f'本机后台空闲安装未完成（{reason}），当前仍运行旧版，请重试或选择强制覆盖安装',
+                }
+                new_batches = [updated_batch if item['batch_id'] == batch_id else item for item in batches]
+                new_meta = {**current_row['meta'], 'batches': new_batches}
+                _save_integrator(store, conn, current_row, meta=new_meta)
+                _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
+                bumped = True
+    if bumped:
+        board.bump_event_seq()
+
+
+def _reconcile_deferred_installs(board):
+    store = _store(board)
+    for row in store.list_repo_integrators():
+        if row['status'] != 'blocked':
+            continue
+        batch = _latest_blocked_deploy_batch(row)
+        if not batch or not isinstance(batch.get('deferred_install'), dict):
+            continue
+        if batch['deferred_install'].get('status') == 'ok':
+            continue
+        root = row['repo_root']
+        pending = _read_pending_local_install(board, root)
+        if not _pending_matches_batch(pending, batch):
+            continue
+        status = pending.get('status')
+        if status == 'waiting':
+            pid = pending.get('pid')
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not _pid_alive(pid):
+                # Re-read once so a child exiting right after writing 'ok' is not misclassified as failed.
+                rechecked = _read_pending_local_install(board, root)
+                if _pending_matches_batch(rechecked, batch) and rechecked.get('status') != 'waiting':
+                    if rechecked.get('status') in {'ok', 'blocked', 'failed'}:
+                        _apply_deferred_install_outcome(board, store, root, batch['batch_id'], rechecked)
+                elif rechecked is None or rechecked.get('status') == 'waiting':
+                    _apply_deferred_install_outcome(board, store, root, batch['batch_id'], pending, exited_dead=True)
+        elif status in {'ok', 'blocked', 'failed'}:
+            _apply_deferred_install_outcome(board, store, root, batch['batch_id'], pending)
 
 
 def integrator_row(board, sid):
@@ -1176,6 +1410,7 @@ def _public_batch(batch):
         'target_batch_id': batch.get('target_batch_id'), 'target_batch_seq': batch.get('target_batch_seq'),
         'user_prompt': batch.get('user_prompt'), 'dismissed': bool(batch.get('dismissed')),
         'dismissed_at': batch.get('dismissed_at'), 'pre_deploy_sync': batch.get('pre_deploy_sync'),
+        'deferred_install': batch.get('deferred_install'),
     }
 
 

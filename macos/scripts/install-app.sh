@@ -22,6 +22,8 @@ import subprocess
 import sys
 import time
 import sqlite3
+
+_wall_time = time.time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -40,6 +42,7 @@ PROFILES = {
 }
 PAYLOAD = Path('Contents/Resources/payload')
 HOME_PAGE = 'assets/dashboard.html'
+PENDING_INSTALL_STATE_FILE = 'pending-local-install.json'
 LAUNCH_READY_TIMEOUT_SECONDS = 75
 VERIFY_FILES = (
     HOME_PAGE,
@@ -114,6 +117,36 @@ def read_json(path):
     if not isinstance(value, dict):
         raise InstallError(f'JSON 须为对象：{path}')
     return value
+
+
+def _bundle_version(bundle):
+    try:
+        with (Path(bundle) / 'Contents/Info.plist').open('rb') as stream:
+            info = plistlib.load(stream)
+        value = info.get('CFBundleShortVersionString')
+        return value.strip() if isinstance(value, str) else (str(value) if value is not None else '')
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+        return ''
+
+
+def _read_install_state(data_dir):
+    try:
+        value = json.loads((Path(data_dir) / PENDING_INSTALL_STATE_FILE).read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_install_state(data_dir, payload):
+    try:
+        directory = Path(data_dir)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = directory / PENDING_INSTALL_STATE_FILE
+        tmp = directory / f'.{PENDING_INSTALL_STATE_FILE}.{os.getpid()}.tmp'
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+        os.replace(tmp, target)
+    except OSError:
+        pass
 
 
 def bundle_executable(bundle, identity):
@@ -292,6 +325,43 @@ class Installer:
             raise InstallError(f'端口须在 1024–65535 之间：{port}')
         self.url = f'http://127.0.0.1:{port}'
         self.port = str(port)
+        self.started_at = _wall_time()
+
+    def should_write_install_state(self):
+        if self.args.wait_idle is not None:
+            return True
+        existing = _read_install_state(self.data)
+        if not isinstance(existing, dict):
+            return False
+        if existing.get('pid') == os.getpid():
+            return True
+        return existing.get('repo_root') == str(ROOT) and existing.get('status') != 'ok'
+
+    def update_install_state(self, status, *, error=None):
+        if self.args.dry_run or not self.should_write_install_state():
+            return
+        now = _wall_time()
+        existing = _read_install_state(self.data) or {}
+        started_at = (
+            existing['started_at']
+            if existing.get('pid') == os.getpid() and existing.get('started_at') is not None
+            else self.started_at
+        )
+        log_path = str(self.args.log.expanduser().resolve()) if self.args.log else existing.get('log')
+        version = (_bundle_version(self.target) or _bundle_version(self.source)) if status == 'ok' else _bundle_version(self.source)
+        write_install_state(self.data, {
+            'status': status,
+            'pid': os.getpid(),
+            'log': log_path,
+            'repo_root': str(ROOT),
+            'target': str(self.target),
+            'source': str(self.source),
+            'version': version,
+            'started_at': started_at,
+            'updated_at': now,
+            'completed_at': now,
+            'error': error,
+        })
 
     def codesign(self, bundle):
         if not self.args.skip_codesign:
@@ -707,6 +777,7 @@ class Installer:
             finally:
                 clear_tree(self.staging)
         print('INSTALL_STATUS=OK')
+        self.update_install_state('ok')
         if not (self.args.skip_relaunch or self.args.skip_http_verify):
             self.prime_volume_access()
 
@@ -715,7 +786,11 @@ def interrupted(signum, frame):
     raise InstallError(f'安装收到 {signal.Signals(signum).name}')
 
 
+_ACTIVE_INSTALLER = None
+
+
 def main():
+    global _ACTIVE_INSTALLER
     args = parse_args()
     installer = Installer(args)
     if args.detach:
@@ -731,8 +806,29 @@ def main():
                 [str(SCRIPT), *arguments], stdin=subprocess.DEVNULL,
                 stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
             )
+        existing_after_spawn = _read_install_state(installer.data)
+        if not (
+            isinstance(existing_after_spawn, dict)
+            and existing_after_spawn.get('pid') == child.pid
+            and existing_after_spawn.get('status') in {'ok', 'blocked', 'failed'}
+        ):
+            now = _wall_time()
+            write_install_state(installer.data, {
+                'status': 'waiting',
+                'pid': child.pid,
+                'log': str(log),
+                'repo_root': str(ROOT),
+                'target': str(installer.target),
+                'source': str(installer.source),
+                'version': _bundle_version(installer.source),
+                'started_at': now,
+                'updated_at': now,
+                'completed_at': None,
+                'error': None,
+            })
         print(f'INSTALL_STATUS=DETACHED pid={child.pid} log={log}')
         return
+    _ACTIVE_INSTALLER = installer
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     installer.run()
@@ -741,9 +837,13 @@ def main():
 try:
     main()
 except GuardBlocked as exc:
+    if _ACTIVE_INSTALLER is not None:
+        _ACTIVE_INSTALLER.update_install_state('blocked', error=str(exc))
     print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
     sys.exit(exc.status)
 except (RuntimeError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    if _ACTIVE_INSTALLER is not None:
+        _ACTIVE_INSTALLER.update_install_state('failed', error=str(exc))
     print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
     sys.exit(1)
 PY

@@ -832,6 +832,7 @@ function worktreeBatchStage(batch){
   }
   if(batch.dismissed)return '部署受阻已解除';
   if(state==='started'||state==='running')return '发布中';
+  if(state==='blocked'&&batch.deferred_install?.status==='waiting')return '待空闲安装';
   if(state==='blocked')return '部署受阻';
   if(state==='settled'||state==='completed')return '已发布';
   return '等待部署'
@@ -907,7 +908,8 @@ function drawWorktreeIntegrator(state,bar){
   const activeLease=lease&&(!Number.isFinite(lease.expires_at)||lease.expires_at>Date.now()/1000);
   const signature=JSON.stringify([info.status,info.pending,info.pending_kind,info.queue_blocker,branch,
     info.pending_merge_count,info.pending_deploy_count,info.last_deployed_commit,
-    batch?.batch_id,batch?.batch_seq,batch?.state,batch?.kind,batch?.dismissed,blockedBatch,troubleshoot,
+    batch?.batch_id,batch?.batch_seq,batch?.state,batch?.kind,batch?.dismissed,
+    batch?.deferred_install?.status,batch?.message,blockedBatch,troubleshoot,
     activeLease&&lease.holder_kind,state.busy,state.notice,state.noticeError]);
   if(state.drawn===signature)return;
   state.drawn=signature;
