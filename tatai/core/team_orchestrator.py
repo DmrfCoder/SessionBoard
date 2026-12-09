@@ -2273,11 +2273,13 @@ def _latest_write_receipt_seq(receipt_entries, roles=None):
         _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
         if is_reviewer and perm == 'read_only':
             continue
-        has_change_evidence = any(
-            key in meta for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
-        )
-        # Mode alone is a write hint only for legacy receipts without attribution.
-        if _step_changed_files(meta) or (not has_change_evidence and (perm == 'write' or action_mode == 'code')):
+        raw_files = [
+            path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
+            for path in (meta.get(key) or ())
+        ]
+        filtered_files = _step_changed_files(meta)
+        only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
+        if filtered_files or (not only_ephemeral_doc_fetch and (perm == 'write' or action_mode == 'code')):
             latest_write_seq = max(latest_write_seq, seq)
     return latest_write_seq
 
@@ -7402,17 +7404,20 @@ def _audit_closing_reply(
     changed_file_count, changed_lines = _measure_turn_change_scope(
         cwd, initial_workspace, workspace, attributed_changed_files, include_snapshot_diff=False,
     )
+    if turn_committed and changed_file_count == 0:
+        # A checkout can be clean immediately after writing and committing code.
+        changed_file_count, changed_lines = None, None
     latest_write_seq = _latest_write_receipt_seq(receipt_entries, roles)
     superseded_reviews = _superseded_review_seqs(receipt_entries, roles, latest_write_seq)
-    receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
-    signals = final_gate_evidence.extract_receipt_signals(receipts, latest_write_seq=latest_write_seq, roles=roles)
+    signal_receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
+    signals = final_gate_evidence.extract_receipt_signals(signal_receipts, latest_write_seq=latest_write_seq, roles=roles)
     unbacked_heavy_claims = set(final_gate_evidence.detect_heavy_ops(draft)).difference(signals['heavy_ops_evidenced'])
     has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles)
     if not has_failure_signal and signals['has_failure_signal']:
         # Preserve the latest-write boundary for tiering. The prompt still
         # carries earlier adverse evidence for checking the scope of the retest.
         if any(row['kind'] == 'failure' and row['seq'] < latest_write_seq for row in signals['negative_excerpts']):
-            current_receipts = [receipt for receipt in receipts if receipt['seq'] >= latest_write_seq]
+            current_receipts = [receipt for receipt in signal_receipts if receipt['seq'] >= latest_write_seq]
             has_failure_signal = final_gate_evidence.extract_receipt_signals(
                 current_receipts, latest_write_seq=latest_write_seq, roles=roles,
             )['has_failure_signal']
@@ -9646,18 +9651,19 @@ def _run_dynamic_flow(
             if res.get('blocked_escalations') and not (
                 res['delegations'] or res.get('probe_directive') or res.get('probe_error')
             ):
-                prior_bounces = sum(
-                    entry['entry_kind'] == 'system' and bool((entry.get('meta') or {}).get('blocked_escalation_guard'))
-                    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
-                )
-                exhausted = prior_bounces >= 1 or budget_hops >= hop_budget or _stage_budget_reached()
+                consecutive_bounces = 0
+                for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)):
+                    if entry['entry_kind'] != 'system' or not (entry.get('meta') or {}).get('blocked_escalation_guard'):
+                        break
+                    consecutive_bounces += 1
+                exhausted = consecutive_bounces >= 2 or budget_hops >= hop_budget or _stage_budget_reached()
                 teams.append_ledger_entry(
                     root_sid, 'system',
                     '本轮不允许升级交棒，已拦截主控草稿。' + ('本轮无法继续收口。' if exhausted else '已退回主控改写。'),
                     role_id=current_role['id'],
                     meta={
                         'kind': 'blocked_escalation_guard', 'blocked_escalation_guard': True,
-                        'bounce_count': prior_bounces + 1, 'targets': res['blocked_escalations'],
+                        'bounce_count': consecutive_bounces + 1, 'targets': res['blocked_escalations'],
                     },
                 )
                 board.bump_event_seq()

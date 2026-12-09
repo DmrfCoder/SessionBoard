@@ -710,7 +710,11 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
         start = teams.append_ledger_entry(sid, 'user', '核对工作区文件')
         cache = ['doc-fetch-resources/token/html5_1.html', 'sub/doc-fetch-resources/tok/a.html (已删除/还原)']
         cache_seq = teams.append_ledger_entry(sid, 'role_reply', '缓存已清理', role_id='2-1', meta={
-            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': cache,
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': cache[:1],
+            'scoped_changed_files': cache[1:], 'external_changed_files': [str(self.workspace / cache[0])],
+        })
+        teams.append_ledger_entry(sid, 'role_reply', '只读核对完成', role_id='1-2', meta={
+            'permission_mode': 'standard', 'action_mode': 'ops', 'changed_files': [],
         })
         args = (sid, cfg, roles['2-2'])
         review_args = dict(entry_id='2-2', coord_id='3-1', turn_start_seq=start, write_role_ids=set())
@@ -732,6 +736,62 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                 self.assertEqual(verify(*args, turn_start_seq=start)['changed_files'], [path])
                 entries = teams.list_ledger_entries(sid, after_seq=cache_seq)
                 self.assertEqual(team_orchestrator._latest_write_receipt_seq(entries, roles), seq)
+
+    def test_write_and_commit_in_one_step_invalidates_precommit_review_and_verification(self):
+        sid = 'commit-only-write'
+        cfg, roles = self._init_tiered_session(sid)
+        start = teams.append_ledger_entry(sid, 'user', '修复并验收')
+        app = self.workspace / 'app.py'
+
+        def git(*args):
+            return subprocess.run(['git', '-C', str(self.workspace), *args], check=True, capture_output=True,
+                                  text=True).stdout.strip()
+
+        def commit(message):
+            git('add', 'app.py')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', message)
+
+        git('init', '-q')
+        app.write_text('value = 0\n')
+        commit('base')
+        base_head = git('rev-parse', 'HEAD')
+        receipt = self._review_receipt(0, 'PASS', ['app.py'])
+        teams.append_ledger_entry(sid, 'role_reply', receipt['text'], role_id=receipt['role_id'], meta=receipt['meta'])
+        teams.append_ledger_entry(sid, 'role_reply', 'Ran 3 tests in 0.1s\nOK', role_id='1-2', meta={
+            'action_mode': 'ops', 'permission_mode': 'standard', 'changed_files': [],
+        })
+        before = teams.list_ledger_entries(sid, after_seq=start)
+        self.assertTrue(team_orchestrator._receipts_have_clean_independent_review(before, roles))
+        self.assertTrue(team_orchestrator._receipts_have_passing_verification(before))
+
+        def worker(*_):
+            app.write_text('value = 1\n')
+            commit('fix')
+            return '已修改并提交。', 'writer'
+
+        result = team_orchestrator._execute_role_step(
+            self.board, sid, cfg, dict(roles['2-1'], action_mode='code'), '修改并提交',
+            turn_start_seq=start, worker_executor=worker,
+        )
+        self.assertEqual(result['reply_meta']['changed_files'], [])
+        self.assertEqual(git('status', '--short'), '')
+        self.assertNotEqual(git('rev-parse', 'HEAD'), base_head)
+        after = teams.list_ledger_entries(sid, after_seq=start)
+        latest_write_seq = team_orchestrator._latest_write_receipt_seq(after, roles)
+        self.assertEqual(latest_write_seq, result['seq'])
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(after, roles))
+        self.assertFalse(team_orchestrator._receipts_have_passing_verification(after, after_seq=latest_write_seq))
+        with patch.object(final_gate, 'classify_gate_mode', return_value='skip') as classify:
+            team_orchestrator._audit_closing_reply(
+                self.board, sid, cfg, roles['2-2'], {'clean_reply': '已完成修改。', 'reply_meta': {}},
+                cfg['final_gate'], str(self.workspace), user_goal='修复并验收', turn_user_text='修复并验收',
+                turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=None, turn_start_head=base_head,
+            )
+        turn_ctx = classify.call_args.args[1]
+        self.assertTrue(turn_ctx['turn_committed'])
+        self.assertFalse(turn_ctx['has_passing_verification'])
+        self.assertFalse(turn_ctx['has_independent_review'])
+        self.assertEqual(final_gate.explain_gate_mode(cfg, turn_ctx), ('full', 'scope_unknown'))
 
     def test_doc_fetch_cache_does_not_disqualify_coordinator_from_independent_review(self):
         sid = 'doc-cache-attribution'
@@ -838,25 +898,37 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                 teams.append_ledger_entry(sid, 'role_reply', '修改应用。', role_id='2-1', meta={
                     'action_mode': 'code', 'changed_files': ['app.py', 'api.py'],
                 })
+                review_seqs = []
                 for verdict, scope, rid, label in (
                     ('REVISE', ['app.py'], '2-2', 'review-p1'),
                     ('REVISE', ['api.py'], '2-2', 'review-p2'),
                     ('PASS', ['app.py', 'api.py'] if covered else ['app.py'], '1-2', ''),
                 ):
                     receipt = self._review_receipt(0, verdict, scope, label, role=rid)
-                    teams.append_ledger_entry(sid, 'role_reply', receipt['text'], role_id=rid, meta=receipt['meta'])
+                    review_seqs.append(teams.append_ledger_entry(
+                        sid, 'role_reply', receipt['text'], role_id=rid, meta=receipt['meta'],
+                    ))
                 if ops_failed:
                     # Detected by final_gate_evidence even when the orchestrator falls back to receipt text.
                     teams.append_ledger_entry(sid, 'role_reply', '验证命令 exit status 1',
                                               role_id='1-2', meta={'action_mode': 'ops', 'permission_mode': 'standard'})
-                with patch.object(final_gate, 'classify_gate_mode', return_value='skip') as classify:
-                    team_orchestrator._audit_closing_reply(
+                with (
+                    patch.object(final_gate, 'classify_gate_mode', wraps=final_gate.classify_gate_mode) as classify,
+                    patch.object(final_gate, 'evaluate', return_value={
+                        'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
+                    }) as evaluate,
+                ):
+                    audit = team_orchestrator._audit_closing_reply(
                         self.board, sid, cfg, roles['2-2'],
                         {'clean_reply': '已完成修改。', 'reply_meta': {}},
                         cfg['final_gate'], str(self.workspace), user_goal='修复并验收', turn_user_text='修复并验收',
                         turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=None,
                     )
                 self.assertIs(classify.call_args.args[1]['has_failure_signal'], not covered or ops_failed)
+                receipts = evaluate.call_args.kwargs['receipts']
+                verdicts = {r['seq']: r['meta']['verdict'] for r in receipts if 'verdict' in r.get('meta', {})}
+                self.assertEqual(verdicts, dict(zip(review_seqs, ('REVISE', 'REVISE', 'PASS'))))
+                self.assertEqual(audit['eval_snapshot']['receipt_count'], len(receipts))
 
     def test_blocked_escalation_is_rewritten_without_committing_draft(self):
         sid = 'workflow-blocked-escalation'
@@ -917,8 +989,41 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                         resume_frame={'budget_hops': cfg['max_hops']} if exhausted else None,
                     )
                 entries = teams.list_ledger_entries(sid, after_seq=start)
-                self.assertEqual(calls, ['2-2'] * (1 if exhausted else 2))
+                self.assertEqual(calls, ['2-2'] * (1 if exhausted else 3))
+                bounces = [e['meta']['bounce_count'] for e in entries if e['meta'].get('blocked_escalation_guard')]
+                self.assertEqual(bounces, [1] if exhausted else [1, 2, 3])
                 self.assertFalse(any(e['entry_kind'] in {'role_reply', 'gate'} for e in entries))
+
+    def test_valid_delegation_resets_consecutive_blocked_escalation_count(self):
+        sid = 'workflow-escalation-reset'
+        cfg, roles = self._init_tiered_session(sid)
+        cfg['final_gate']['enabled'] = False
+        start = teams.append_ledger_entry(sid, 'user', '核对修订')
+        blocked = '<tower-delegate to="3-1" escalate="true">内部交棒草稿</tower-delegate>'
+        replies = iter([
+            blocked,
+            '<tower-delegate to="1-2" mode="research">核对修订范围</tower-delegate>',
+            blocked, blocked, '修订已核对。',
+        ])
+        calls = []
+
+        def worker(role, _prompt, _instruction):
+            calls.append(role['id'])
+            if role['id'] == '1-2':
+                return '已核对修订范围。', 'researcher'
+            return next(replies), sid
+
+        self.assertEqual(team_orchestrator._run_dynamic_flow(
+            self.board, sid, cfg, roles['2-2'], '核对修订', turn_start_seq=start,
+            root_req_id='workflow_test', worker_executor=worker,
+        ), 'completed')
+        self.assertEqual(calls, ['2-2', '2-2', '1-2', '2-2', '2-2', '2-2'])
+        entries = teams.list_ledger_entries(sid, after_seq=start)
+        bounces = [e['meta']['bounce_count'] for e in entries if e['meta'].get('blocked_escalation_guard')]
+        self.assertEqual(bounces, [1, 1, 2])
+        role_replies = [entry['text'] for entry in entries if entry['entry_kind'] == 'role_reply']
+        self.assertEqual(role_replies[-1], '修订已核对。')
+        self.assertFalse(any('内部交棒草稿' in text for text in role_replies))
 
     def test_normal_dynamic_flow_preserves_architect_escalation(self):
         sid = 'normal-escalation'
