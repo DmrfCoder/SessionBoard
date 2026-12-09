@@ -321,9 +321,14 @@ def _display_project_name(cwd, project, project_names):
         return project_name or '本地任务'
     if cwd in project_names:
         return project_names[cwd]
-    # Resolve linked worktrees to the main checkout, preserving the session cwd.
-    project_root = project_groups.project_root(cwd, tuple(project_names))
-    return project_names.get(project_root) or Path(project_root).name or '本地任务'
+    # Resolve linked worktrees and symlinks to the main checkout, preserving the session cwd.
+    canonical_names = {}
+    for root, name in (project_names or {}).items():
+        canonical = project_groups.project_root(root)
+        if canonical:
+            canonical_names.setdefault(canonical, name)
+    project_root = project_groups.project_root(cwd, tuple(canonical_names))
+    return canonical_names.get(project_root) or project_names.get(project_root) or Path(project_root).name or '本地任务'
 
 
 def refresh_display_metadata(board):
