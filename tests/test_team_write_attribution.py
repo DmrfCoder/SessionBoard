@@ -28,6 +28,36 @@ class WriteTrajectoryTests(unittest.TestCase):
         attribution.ActiveWorkspaceClaims.clear_all()
         self.addCleanup(attribution.ActiveWorkspaceClaims.clear_all)
 
+    def test_doc_fetch_cache_is_skipped_in_non_git_and_git_snapshots(self):
+        cache = ('doc-fetch-resources/tok/html5_1.html', 'sub/Doc-Fetch-Resources/tok/a.html')
+        real = ('web/index.html', 'templates/login.html', 'my-doc-fetch-resources/a.html',
+                'doc-fetch-resources.html')
+        tracked = 'doc-fetch-resources/tracked.html'
+        snapshot = team_orchestrator._snapshot_workspace_files
+        for path in (*cache, *real, tracked):
+            file = self.cwd / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text('before')
+        self.assertEqual(set(snapshot(self.cwd)), set(real))
+        self.assertEqual(snapshot(self.cwd, scope_paths=[cache[0], 'sub/Doc-Fetch-Resources/tok']), {})
+        for path in cache:
+            self.assertTrue(final_gate.is_ephemeral_doc_fetch_artifact(path.replace('/', '\\') + ' (已删除/还原)'))
+        for path in (*real, 'sub/doc-fetch-resources'):
+            self.assertFalse(final_gate.is_ephemeral_doc_fetch_artifact(path))
+            self.assertFalse(final_gate._is_pure_doc_changes([path]))
+
+        def git(*args):
+            subprocess.run(['git', '-C', str(self.cwd), *args], check=True, capture_output=True)
+
+        git('init', '-q')
+        git('add', tracked)
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'base')
+        self.assertEqual(set(snapshot(self.cwd)), set(real))
+        (self.cwd / tracked).write_text('after')
+        after = snapshot(self.cwd)
+        self.assertEqual(set(after), {*real, tracked})
+        self.assertNotEqual(after[tracked][0], '??')
+
     def test_non_git_snapshot_excludes_tower_state_inside_data_dir(self):
         snapshot = team_orchestrator._snapshot_non_git_workspace
         diff = team_orchestrator._diff_workspace_snapshots

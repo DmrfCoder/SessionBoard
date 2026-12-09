@@ -263,14 +263,16 @@ class WorkflowHTTPTests(TestCase):
             (workers['3-1'], '3-1', workers['3-1'], '请执行当前节点'),
             (SID, '3-1', None, '请执行当前节点'),
         ):
+            before_seq = max((e['seq'] for e in teams.list_ledger_entries(SID)), default=0)
             with (
                 self.subTest(target=target),
                 patch.object(team_orchestrator, 'start_team_turn', wraps=team_orchestrator.start_team_turn) as start,
                 patch.object(team_orchestrator, '_launch_or_resume_codex_worker',
                              return_value=(target, 0, 'app')) as launch,
-                patch.object(team_orchestrator, '_await_worker_reply', return_value=(
-                    '节点已完成。<tower-delegate to="3-1" escalate="true">请求换主控</tower-delegate>'
-                )),
+                patch.object(team_orchestrator, '_await_worker_reply', side_effect=[
+                    '请求交棒。<tower-delegate to="3-1" escalate="true">请求换主控</tower-delegate>',
+                    '节点已完成。',
+                ]),
                 patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
             ):
                 code, result = self.trigger(request_id=target, session_id=target, stage_mode='readonly', prompt=prompt)
@@ -281,11 +283,16 @@ class WorkflowHTTPTests(TestCase):
                 self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(SID)))
                 state = teams.get_team_session(SID)['state']
                 self.assertEqual(state['status'], 'idle', state)
-                launch.assert_called_once()
-                self.assertEqual(launch.call_args.args[2]['id'], expected_role)
-                worker = launch.call_args.args[-1]
-                self.assertEqual(worker['worker_session_id'], target)
-                self.assertEqual(worker['native_session_id'], self.board.sessions[target]['native_session_id'])
+                self.assertEqual(launch.call_count, 2)
+                for call in launch.call_args_list:
+                    self.assertEqual(call.args[2]['id'], expected_role)
+                    worker = call.args[-1]
+                    self.assertEqual(worker['worker_session_id'], target)
+                    self.assertEqual(worker['native_session_id'], self.board.sessions[target]['native_session_id'])
+                entries = teams.list_ledger_entries(SID, after_seq=before_seq)
+                self.assertTrue(any(e['meta'].get('blocked_escalation_guard') for e in entries))
+                self.assertFalse(any('请求交棒。' in e['text'] for e in entries))
+                self.assertTrue(any('节点已完成。' in e['text'] for e in entries))
 
     def test_tiered_entry_resume_keeps_workflow_actor(self):
         actor = self._enable_tiered_workflow_team()['2-2']

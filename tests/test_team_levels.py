@@ -1033,11 +1033,14 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertTrue(live['is_intermediate'])
                 self.assertEqual(live['action_mode'], 'review')
                 return '审查完成 <tower-verdict status="PASS">通过</tower-verdict>', None
-            self.assertIn('审查完成', instruction)
-            return '架构交付完成 <tower-delegate to="2-2" escalate="true">再次尝试反向升级</tower-delegate>', None
+            if len(roles_called) == 4:
+                self.assertIn('审查完成', instruction)
+                return '架构交付完成 <tower-delegate to="2-2" escalate="true">再次尝试反向升级</tower-delegate>', None
+            self.assertIn('交棒草稿已拦截', instruction)
+            return '架构交付完成', None
 
         self._start_turn(board, worker, prompt='统一双端契约')
-        self.assertEqual(roles_called, ['2-2', '3-1', '2-2', '3-1'])
+        self.assertEqual(roles_called, ['2-2', '3-1', '2-2', '3-1', '3-1'])
         entries = teams.list_ledger_entries(self.sid)
         upgrade, = [e for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('escalated')]
         self.assertEqual(
@@ -1045,13 +1048,16 @@ class TeamLevelTests(unittest.TestCase):
             ('2-2', '3-1', 'escalate', '升级总控'),
         )
         replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
+        self.assertFalse(any('再次尝试反向升级' in entry['text'] for entry in replies))
+        guard, = [entry for entry in entries if entry['meta'].get('blocked_escalation_guard')]
+        self.assertEqual((guard['role_id'], guard['meta']['bounce_count']), ('3-1', 1))
         self.assertEqual(replies[0]['meta']['delegated_to'], ['3-1'])
         self.assertEqual([entry['meta']['is_intermediate'] for entry in replies], [True, True, True, False])
         self.assertEqual([entry['meta']['is_coordinator'] for entry in replies], [True, True, False, True])
         self.assertEqual(teams.public_session_info(self.sid)['hop_count'], 2)
         final = orchestrator.read_team_transcript(board, self.sid)['messages'][-1]
         self.assertEqual(final['text'], '架构交付完成')
-        self.assertEqual(final['team_meta']['delegated_to'], [])
+        self.assertNotIn('delegated_to', final['team_meta'])
 
     def test_first_line_coordination_and_upgrade_do_not_stall_later_plan_and_review(self):
         board, _ = self._flow_fixture()

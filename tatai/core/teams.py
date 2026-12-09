@@ -649,7 +649,7 @@ _FIRST_LINE_DIRECT_ANSWER = (
 )
 
 
-def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @qa'):
+def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @qa', allow_escalation=True):
     return (
         '② 强串行 + 重体力/高噪音/专职通道（全量回归、重型构建部署、真机/浏览器操作、海量原始日志提取）'
         f'及单一外部会话/日志取证：直派单个专职低阶（{heavy_mentions}），不升级；'
@@ -657,7 +657,8 @@ def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @
         '一律作为只读调研或并行验证，严禁一线主控长时间自行翻查原始日志或扫全仓，'
         f'首棒一波并发派单回收（单点派 <tower-delegate to="{mention}" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
         f'跨多模块或全仓定位互不重叠时并发拆多张 @{mention} mode="research" 分片，多端同步取证可并发派出），不升级；'
-        '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，收到精简回执后按边界直答、收口或单独升级。'
+        '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，'
+        + ('收到精简回执后按边界直答、收口或单独升级。' if allow_escalation else '收到精简回执后由当前主控统筹推进。')
     )
 
 
@@ -5081,6 +5082,7 @@ def build_worker_prompt_with_delta(
     *,
     cursor_seq=0,
     allow_delegation=False,
+    allow_escalation=True,
     expect_verdict=False,
     user_goal='',
     role_mandates=None,
@@ -5327,10 +5329,18 @@ def build_worker_prompt_with_delta(
                 if r['id'] in {'1-2', 'researcher', 'ops', 'operator', 'qa', 'verifier'}
             ]
             heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
-            first_line_protocol += _first_line_research_policy(researcher['mention'], heavy_mentions=heavy_mentions)
+            first_line_protocol += _first_line_research_policy(
+                researcher['mention'], heavy_mentions=heavy_mentions, allow_escalation=allow_escalation,
+            )
         first_line_protocol += _FIRST_LINE_LIVE_SMALL_TASK_SCOPE
         coord = next((r for r in roles if r['id'] == coord_id), None)
-        if allow_delegation and coord:
+        if not allow_escalation:
+            coord_mention = coord['mention'] if coord else coord_id
+            first_line_protocol += (
+                f'本轮禁止向架构总控 @{coord_mention} 升级交棒或直接派单。'
+                '由你保持主控身份，继续统筹允许的委派，或向用户说明结果和阻塞。'
+            )
+        elif allow_delegation and coord:
             first_line_protocol += (
                 _FIRST_LINE_ESCALATION_POLICY
                 + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，在回复末尾单独输出 '
