@@ -181,6 +181,7 @@ class CodexContextWatermarkTests(unittest.TestCase):
 
         self.assertEqual(board.sessions[CODEX_SID]['context_tokens'], 12000)
         self.assertEqual(board.sessions[CODEX_SID]['context_limit'], 272000)
+        self.assertEqual(board.sessions[CODEX_SID]['compaction_count'], 0)
         self.assertEqual(board.sessions[CODEX_CHILD]['context_tokens'], 4321)
         self.assertEqual(board.sessions[CODEX_CHILD]['context_limit'], 200000)
 
@@ -201,7 +202,27 @@ class CodexContextWatermarkTests(unittest.TestCase):
         self.assertEqual(board.sessions[CODEX_SID]['context_limit'], 258400)
         self.assertEqual(board.sessions[CODEX_SID]['compaction_count'], 1)
 
-    def test_codex_cli_continuation_child_updates_root_context_watermark(self):
+    def test_codex_transcript_backfills_zero_compactions_without_overwriting_existing_count(self):
+        rollout = self.sessions_dir / f'rollout-2026-12-03T09-00-00-{CODEX_SID}.jsonl'
+        _write_jsonl(rollout, [{
+            'timestamp': '2026-12-03T01:00:05Z',
+            'type': 'event_msg',
+            'payload': {'type': 'token_count', 'info': {'last_token_usage': {'input_tokens': 42000}}},
+        }])
+
+        for existing, expected in (({}, 0), ({'compaction_count': 2}, 2)):
+            with self.subTest(existing=existing):
+                board = _DummyCodexBoard(observed_since=9e9)
+                task = {'session_id': CODEX_SID, 'provider': 'codex', 'status': 'completed', **existing}
+                board.sessions[CODEX_SID] = task
+                board.rollout_paths[CODEX_SID] = rollout
+
+                codex_transcript._read_codex_transcript(board, CODEX_SID)
+
+                self.assertEqual(task['context_tokens'], 42000)
+                self.assertEqual(task['compaction_count'], expected)
+
+    def test_codex_uncompacted_cli_child_updates_root_context_and_preserves_compactions(self):
         root_rollout = self.sessions_dir / f'rollout-2026-12-03T10-00-00-{CODEX_SID}.jsonl'
         child_rollout = self.sessions_dir / f'rollout-2026-12-03T10-05-00-{CODEX_CHILD}.jsonl'
         _write_jsonl(root_rollout, [
@@ -224,6 +245,40 @@ class CodexContextWatermarkTests(unittest.TestCase):
         self.assertEqual(board.sessions[CODEX_SID]['context_tokens'], 78000)
         self.assertEqual(board.sessions[CODEX_SID]['context_limit'], 475000)
         self.assertEqual(board.sessions[CODEX_SID]['compaction_count'], 1)
+
+    def test_codex_root_poll_preserves_cli_child_compactions(self):
+        root_rollout = self.sessions_dir / f'rollout-2026-12-03T10-00-00-{CODEX_SID}.jsonl'
+        child_rollout = self.sessions_dir / f'rollout-2026-12-03T10-05-00-{CODEX_CHILD}.jsonl'
+        _write_jsonl(root_rollout, [{
+            'timestamp': '2026-12-03T02:00:05Z',
+            'type': 'event_msg',
+            'payload': {'type': 'token_count', 'info': {'last_token_usage': {'input_tokens': 50000}}},
+        }])
+        board = _DummyCodexBoard(observed_since=500.0)
+        task = {'session_id': CODEX_SID, 'provider': 'codex', 'status': 'running'}
+        board.sessions[CODEX_SID] = task
+        codex_watch.poll_rollouts_once(board)
+        self.assertEqual(task['compaction_count'], 0)
+
+        _write_jsonl(child_rollout, [
+            {'timestamp': '2026-12-03T02:05:00Z', 'type': 'compacted', 'payload': {}},
+            {'timestamp': '2026-12-03T02:05:05Z', 'type': 'event_msg',
+             'payload': {'type': 'token_count', 'info': {'last_token_usage': {'input_tokens': 78000}}}},
+        ])
+        cli_continuations.bind_child(CODEX_SID, 'codex', CODEX_CHILD, fork_msg_count=0, app_anchor_count=0, mode='fork')
+        codex_watch.poll_rollouts_once(board)
+        self.assertEqual(task['context_tokens'], 78000)
+        self.assertEqual(task['compaction_count'], 1)
+
+        with root_rollout.open('a', encoding='utf-8') as out:
+            out.write(json.dumps({
+                'timestamp': '2026-12-03T02:10:05Z',
+                'type': 'event_msg',
+                'payload': {'type': 'token_count', 'info': {'last_token_usage': {'input_tokens': 92000}}},
+            }) + '\n')
+        codex_watch.poll_rollouts_once(board)
+        self.assertEqual(task['context_tokens'], 92000)
+        self.assertEqual(task['compaction_count'], 1)
 
 
 class ClaudeContextWatermarkTests(unittest.TestCase):
