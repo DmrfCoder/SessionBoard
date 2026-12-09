@@ -13,6 +13,7 @@ import sys
 
 import cli_continuations
 import followup_outbox
+import session_hosts
 
 from tatai.core import archive_bridge, teams
 from tatai.core.write_attribution import is_readonly_shell_command
@@ -223,6 +224,45 @@ def _session_key(event):
     return (*key, sid) if event.get('subagent') else key
 
 
+_ROOT_NATIVE_PROVIDERS = ('claude', 'antigravity')
+
+
+def _host_native_session_id(provider, host_root, candidates):
+    """The host-side native ID of `host_root`, or None.
+
+    A candidate is accepted only when Tower's own canonical mapping turns it back into `host_root`,
+    so an extension never receives a guessed or mismatched ID.
+    """
+    if provider not in _ROOT_NATIVE_PROVIDERS or not isinstance(host_root, str) or not host_root:
+        return None
+    for native in candidates:
+        if not isinstance(native, str) or not native:
+            continue
+        try:
+            if session_hosts.canonical(provider, native) == host_root:
+                return native
+        except ValueError:
+            continue
+    return None
+
+
+def _root_native_candidates(provider, host_root, *, turn_native, root_task_native, is_root_turn):
+    """Where the root's native ID may come from: this turn itself, the board, then the session-hosts table.
+
+    A CLI continuation runs in a child session, so its own native ID is never offered for the root.
+    """
+    if is_root_turn:
+        yield turn_native
+    yield root_task_native
+    if provider in _ROOT_NATIVE_PROVIDERS:
+        try:
+            row = session_hosts.owner(host_root)
+        except Exception:
+            row = None
+        if row and row.get('provider') == provider:
+            yield row.get('native_session_id')
+
+
 def _payload(board, event, provider, host_root):
     sid = event['session_id']
     team_root = (
@@ -313,6 +353,7 @@ def _payload(board, event, provider, host_root):
         task = board.sessions.get(host_root) or {}
         followup = getattr(board, 'followups', {}).get(host_root) or {}
         native_id = event.get('native_session_id') or task.get('native_session_id') or sid
+        root_task_native = task.get('native_session_id')
         turn_id = event.get('turn_id') or event.get('prompt_id') or event.get('invocation_num')
         turn_id = turn_id if turn_id is not None else task.get('turn_id')
         active = followup.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}
@@ -327,6 +368,12 @@ def _payload(board, event, provider, host_root):
             and followup.get('status') in {'starting', 'running', 'needs_approval'}
         )
     workflow_read_only = workflow_read_only or event.get('enforce_workflow_read_only') is True
+    host_native_id = _host_native_session_id(provider, host_root, _root_native_candidates(
+        provider, host_root, turn_native=native_id, root_task_native=root_task_native,
+        is_root_turn=host_root == sid,
+    ))
+    if host_native_id:
+        payload['host_native_session_id'] = host_native_id
     payload.update(
         provider=provider, hook_event_name=event['hook_event_name'], session_id=sid,
         root_session_id=team_root if team else host_root, native_session_id=native_id,

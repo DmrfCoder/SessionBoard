@@ -550,6 +550,85 @@ class HookBridgeTests(unittest.TestCase):
                 self.board, ROOT, 'antigravity', 'cli-native', 'run_command', {'command': 'git status'}))
             self.assertTrue(post.call_args.args[1]['is_child_continuation'])
 
+    def _continuation_ids(self, provider):
+        root_native = '409abf19-01c7-4e2b-9168-234c82073114'
+        child_native = '7d3e2a10-5b6c-4d8e-9f01-23456789abcd'
+        root_sid = session_hosts.canonical(provider, root_native)
+        child_sid = session_hosts.canonical(provider, child_native)
+        return root_native, root_sid, child_native, child_sid
+
+    def _post_continuation(self, provider, root_sid, child_sid, child_native):
+        event = {'hook_event_name': 'PreToolUse', 'provider': provider, 'session_id': child_sid,
+                 'native_session_id': child_native, 'is_child_continuation': True,
+                 'cli_runner': True, 'tool_name': 'Read'}
+        with patch.object(hook_bridge.cli_continuations, 'root_for_child',
+                          side_effect=lambda sid, prov: root_sid if sid == child_sid else None), \
+                patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            hook_bridge.request_policy(self.board, event)
+        return post.call_args.args[1]
+
+    def test_continuation_carries_the_root_native_id_from_the_board(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                self.board.sessions = {root_sid: {'provider': provider, 'native_session_id': root_native}}
+                payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                self.assertTrue(payload['is_child_continuation'])
+                self.assertEqual(payload['host_session_id'], root_sid)
+                self.assertEqual(payload['native_session_id'], child_native)
+                self.assertEqual(payload['host_native_session_id'], root_native)
+                self.assertEqual(session_hosts.canonical(provider, payload['host_native_session_id']),
+                                 payload['host_session_id'])
+
+    def test_continuation_falls_back_to_the_session_hosts_table(self):
+        with patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'):
+            for provider in ('claude', 'antigravity'):
+                with self.subTest(provider=provider):
+                    root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                    self.assertEqual(session_hosts.register(provider, root_native), root_sid)
+                    self.board.sessions = {}
+                    payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                    self.assertEqual(payload['host_native_session_id'], root_native)
+
+    def test_root_turn_carries_its_own_native_id(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                root_native, root_sid, _, _ = self._continuation_ids(provider)
+                self.board.sessions = {}
+                event = {'hook_event_name': 'PreToolUse', 'provider': provider, 'session_id': root_sid,
+                         'native_session_id': root_native, 'tool_name': 'Read'}
+                with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+                    hook_bridge.request_policy(self.board, event)
+                payload = post.call_args.args[1]
+                self.assertFalse(payload['is_child_continuation'])
+                self.assertEqual(payload['host_native_session_id'], payload['native_session_id'])
+                self.assertEqual(payload['host_native_session_id'], root_native)
+
+    def test_root_native_id_is_omitted_when_unknown_or_unverifiable(self):
+        with patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'):
+            for provider in ('claude', 'antigravity'):
+                root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                cases = {
+                    'unknown root': {},
+                    'board native does not map to the root': {
+                        root_sid: {'provider': provider, 'native_session_id': child_native}},
+                    'malformed board native': {root_sid: {'provider': provider, 'native_session_id': 'not-a-uuid'}},
+                    'empty board native': {root_sid: {'provider': provider, 'native_session_id': ''}},
+                }
+                for label, sessions in cases.items():
+                    with self.subTest(provider=provider, case=label):
+                        self.board.sessions = sessions
+                        payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                        self.assertTrue(payload['is_child_continuation'])
+                        self.assertEqual(payload['host_session_id'], root_sid)
+                        self.assertNotIn('host_native_session_id', payload)
+        codex_sid = '01a248d1-541b-72d0-ad16-386b3cda0088'
+        event = {'hook_event_name': 'PreToolUse', 'provider': 'codex', 'session_id': codex_sid,
+                 'native_session_id': codex_sid, 'tool_name': 'Read'}
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            hook_bridge.request_policy(self.board, event)
+        self.assertNotIn('host_native_session_id', post.call_args.args[1])
+
     def test_stop_skips_background_and_reports_board_interrupt(self):
         with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
             self.assertEqual(hook_bridge.request_policy(self.board, self.event('Stop', fully_idle=False)), {})
