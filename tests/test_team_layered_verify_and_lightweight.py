@@ -58,6 +58,103 @@ def _track_team_turn_threads(patches):
     return threads
 
 
+class WaiverQuestionReceiptTests(unittest.TestCase):
+    event_id = 'event_4a-B9_k2'
+    prompt = f'<larkai-workflow-request>{event_id}</larkai-workflow-request>\n执行联调验收'
+
+    @staticmethod
+    def _reply(text, *, coordinator=True, delegated_to=None):
+        return {
+            'entry_kind': 'role_reply', 'text': text,
+            'meta': {'is_coordinator': coordinator, 'delegated_to': delegated_to},
+        }
+
+    def test_draft_and_coordinator_closings_recognize_workflow_submission(self):
+        for name, receipt in (
+            ('R1', '本轮多平台云真机端侧实测、服务端源码核查与联调验收材料已提交，需求推进文档正在更新中。'),
+            ('short R1', '本轮联调验收**材料已提交**，`文档更新中`'),
+            ('separate lines', '材料已提交。\n本轮结束后系统将更新需求推进文档。'),
+            ('R2', f'本轮联调验收已完成执行、正式提交（`{self.event_id}`，退出码 `0`）'
+                   '并经独立读回核验需求推进文档已更新至 **`revision_id=42`**，现可前往评审。'),
+            ('R3', '**当前状态：联调验收仍处于阻塞未通过状态**，需求推进文档已更新至 **`revision_id=42`** 可供评审。\n'
+                   '- 注：补测在 `revision_id=42` 正式提交后完成（本轮提交窗口已关闭且禁止直改文档），'
+                   '文档暂仍显示未完整执行。'),
+        ):
+            with self.subTest(name=name):
+                submitted = team_orchestrator._workflow_result_already_submitted
+                self.assertTrue(submitted(self.prompt, receipt, []))
+                self.assertTrue(submitted(self.prompt, '', [self._reply(receipt)]))
+
+    def test_independent_receipt_requires_same_line_confirmation_for_this_event(self):
+        for receipt, expected in (
+            (f'核验本轮 `{self.event_id}` 提交回执，原文为 `Command exited with code 0`。', True),
+            (f'独立核验：`{self.event_id}` 提交成功。', True),
+            (f'`workflow_result.py {self.event_id}` 已接收。', True),
+            (f'`{self.event_id}` 的工作流请求已接收。', False),
+            (f'核验本轮 `{self.event_id}` 回执。\n另一次提交退出码 0。', False),
+            (f'`prefix-{self.event_id}` 提交成功；`{self.event_id}_suffix` 提交成功。', False),
+            ('本轮联调验收材料已提交，文档更新中。', False),
+        ):
+            with self.subTest(receipt=receipt):
+                entry = self._reply(receipt, coordinator=False)
+                self.assertEqual(team_orchestrator._workflow_result_already_submitted(self.prompt, '', [entry]), expected)
+
+    def test_delegated_pending_failed_or_unrelated_receipts_do_not_lock_submission(self):
+        command = f'`workflow_result.py {self.event_id}`'
+        submitted = team_orchestrator._workflow_result_already_submitted
+        for context in (
+            '未提交', '尚未提交', '暂未提交', '提交失败', '文档未更新', '待执行', '提交待核验',
+            '待确认是否提交成功', '缺少提交成功回执', '退出码 `1`',
+        ):
+            with self.subTest(context=context):
+                receipt = f'{command}，材料已提交，文档更新中；{context}。'
+                self.assertFalse(submitted(self.prompt, receipt, []))
+                self.assertFalse(submitted(self.prompt, '', [self._reply(receipt)]))
+                self.assertFalse(submitted(self.prompt, '', [self._reply(receipt, delegated_to=['ops'])]))
+
+        for coordinator in (True, False):
+            with self.subTest(delegating_coordinator=coordinator):
+                delegated = self._reply(f'{command} 提交成功。', coordinator=coordinator, delegated_to=['ops'])
+                self.assertFalse(submitted(self.prompt, '', [delegated]))
+        self.assertFalse(submitted(self.prompt, '需求推进文档已更新至 `revision_id=42` 可供评审。', []))
+        self.assertFalse(submitted(
+            self.prompt, f'本轮 {self.event_id}；`workflow_result.py other_evt` 提交成功，材料已提交，文档更新中。', [],
+        ))
+
+    def test_request_and_result_accept_transport_event_id_lengths(self):
+        for size in (7, 8, 200, 201):
+            event_id = 'a' * size
+            with self.subTest(size=size):
+                prompt = f'<larkai-workflow-request>{event_id}</larkai-workflow-request>\n执行联调验收'
+                receipt = f'`workflow_result.py {event_id}` 退出码 0。'
+                self.assertEqual(
+                    team_orchestrator._workflow_result_already_submitted(prompt, receipt, []), 8 <= size <= 200,
+                )
+
+    def test_cli_uses_actual_reply_host_and_rejects_missing_harness(self):
+        audit = {
+            'gate_verdict': 'PASS', 'advisory_only': True,
+            'advisory_notes': [{
+                'action_required': 'needs_user_waiver', 'reason': '签名指纹不匹配，需用户提供正式签名包',
+            }],
+        }
+        for configured_host, reply_host, harness, expected in (
+            ('codex', 'claude', 'cli', True),
+            ('claude', 'codex', 'cli', False),
+            ('claude', None, 'cli', True),
+            *((host, host, harness, False)
+              for host in ('claude', 'codex', 'antigravity', 'trae') for harness in ('', None)),
+        ):
+            with self.subTest(configured_host=configured_host, reply_host=reply_host, harness=harness):
+                result = {
+                    'actual_harness': harness, 'clean_reply': '',
+                    'reply_meta': {'is_coordinator': True, 'host': reply_host},
+                }
+                self.assertEqual(team_orchestrator._should_bounce_for_user_waiver_question(
+                    audit, result, [], role={'host': configured_host}, has_budget=True, workflow_prompt='',
+                ), expected)
+
+
 class LayeredVerifyUnitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1927,13 +2024,13 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 transcript_texts = [m['text'] for m in team_orchestrator.read_team_transcript(self.board, sid)['messages']]
                 self.assertIn(closing, transcript_texts)
 
-    def _run_waiver_question_turn(self, index, *, host='antigravity', answer='', confirmed_when='',
+    def _run_waiver_question_turn(self, index, *, host='antigravity', harness='app', answer='', confirmed_when='',
                                   deferred=False, queued=False, workflow='', opts_for_wording=False):
         from tatai.web.handlers import worktree
 
         sid = f'89d58c1d-0000-4000-8000-0000000002{index:02d}'
         cfg = teams.daily_dev_preset()
-        cfg['roles'][0].update(host='codex' if host == 'trae' else host, harness='app')
+        cfg['roles'][0].update(host='codex' if host == 'trae' else host, harness=harness)
         cfg['final_gate']['max_rejections'] = 0
         self._init_session(sid, cfg)
         self.board.sessions[sid]['provider'] = host
@@ -1947,11 +2044,12 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             reason = '报告措辞是否回改需人工确认'
         original_draft = f'自动化验证已通过，剩余边界是{reason}。'
         prior_receipt = '准备开始验证'
-        workflow_receipt = '材料已提交。本轮结束后系统将更新需求推进文档并处理评论。'
         if workflow == 'submitted_draft':
             original_draft = f'`workflow_result.py {event_id}` 退出码 0，材料已提交。\n{original_draft}'
-        if workflow == 'submitted_receipt':
-            prior_receipt = workflow_receipt
+        elif workflow == 'submitted_closing':
+            original_draft = f'材料已提交。本轮结束后系统将更新需求推进文档并处理评论。\n{original_draft}'
+        elif workflow == 'delegated_receipt':
+            prior_receipt = f'`workflow_result.py {event_id}` 提交成功。'
         elif workflow == 'stale_receipt':
             prior_receipt = f'`workflow_result.py {"b" * 24}` 提交成功。'
         final_draft = '定向单测通过，剩余卡点已记录。'
@@ -1993,10 +2091,20 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             }
 
         options = {'request_id': 'workflow_' + event_id, 'display_text': purpose} if workflow else {}
+        execute_role_step = team_orchestrator._execute_role_step
+
+        def execute_fake_step(board, root_sid, team_cfg, role, prompt, **kwargs):
+            # A bound workflow uses auto. The fake worker needs the CLI outcome
+            # that the real host launcher would report.
+            if harness == 'cli' and role['id'] == 'lead':
+                kwargs['harness_override'] = harness
+            return execute_role_step(board, root_sid, team_cfg, role, prompt, **kwargs)
+
         with patch.object(final_gate, 'evaluate', side_effect=evaluate) as gate_eval, \
-                patch.object(worktree, 'bound_worktree', return_value=checkpoint):
+                patch.object(worktree, 'bound_worktree', return_value=checkpoint), \
+                patch.object(team_orchestrator, '_execute_role_step', side_effect=execute_fake_step):
             team_orchestrator.start_team_turn(
-                self.board, sid, prompt=prompt, worker_executor=worker, harness_override='app', **options,
+                self.board, sid, prompt=prompt, worker_executor=worker, harness_override=harness, **options,
             )
             self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
         state = teams.get_team_session(sid)['state']
@@ -2009,9 +2117,13 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual({(gate['gate_verdict'], gate['round'], gate['advisory_only']) for gate in gates},
                          {('PASS', 1, True)})
         guidance = [e for e in entries if e['meta'].get('kind') == 'waiver_question_guidance']
-        closed = [e['text'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead'
+        closed = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead'
                   and not e['meta'].get('delegated_to')]
-        self.assertEqual(closed, [final_draft if guidance else original_draft])
+        closing_reply, = closed
+        self.assertEqual(closing_reply['text'], final_draft if guidance else original_draft)
+        if harness == 'cli':
+            self.assertEqual(closing_reply['meta']['actual_harness'], harness)
+        self.assertEqual(closing_reply['meta']['host'], host)
         return guidance, gates, lead_instructions, entries
 
     def test_e2e_interactive_waiver_guides_once_in_each_host_with_no_gate_reject(self):
@@ -2021,6 +2133,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             ('codex', 'request_user_input', {'confirmed_when': 'before_receipt'}),
             ('trae', 'request_user_input', {'workflow': 'before_submission', 'answer': '已处理或授权，继续执行'}),
             ('antigravity', 'ask_question', {'workflow': 'stale_receipt'}),
+            ('antigravity', 'ask_question', {'workflow': 'delegated_receipt'}),
         )
         for index, (host, tool, options) in enumerate(cases):
             with self.subTest(host=host, options=options):
@@ -2044,7 +2157,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             {'deferred': True},
             {'opts_for_wording': True},
             {'workflow': 'submitted_draft'},
-            {'workflow': 'submitted_receipt'},
+            {'workflow': 'submitted_closing'},
         )
         for index, options in enumerate(cases, 10):
             with self.subTest(options=options):
@@ -2053,6 +2166,23 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 self.assertEqual(len(gates), 1)
                 self.assertEqual(len(instructions), 2)
                 self.assertEqual(gates[0]['eval_snapshot']['worktree_deploy_deferred'], options.get('deferred', False))
+
+    def test_e2e_cli_waiver_guides_claude_once(self):
+        for index, host in enumerate(('claude', 'codex', 'antigravity', 'trae'), 20):
+            with self.subTest(host=host):
+                guidance, gates, instructions, _ = self._run_waiver_question_turn(
+                    index, host=host, harness='cli', workflow='before_submission',
+                )
+                if host == 'claude':
+                    step, = guidance
+                    self.assertEqual(step['meta']['question_tool'], 'AskUserQuestion')
+                    self.assertIn('`AskUserQuestion`', instructions[-1])
+                    self.assertEqual(len(gates), 2)
+                    self.assertEqual(len(instructions), 3)
+                else:
+                    self.assertEqual(guidance, [])
+                    self.assertEqual(len(gates), 1)
+                    self.assertEqual(len(instructions), 2)
 
     def test_e2e_install_claim_with_only_health_check_requires_execution_receipt(self):
         sid = '89d58c1d-0000-4000-8000-000000000108'

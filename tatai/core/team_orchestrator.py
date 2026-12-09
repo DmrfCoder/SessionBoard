@@ -8134,44 +8134,81 @@ def _coordinator_question_tool_name(role):
 
 
 _WORKFLOW_REQUEST_EVENT = re.compile(
-    r'^<larkai-workflow-request>([A-Za-z0-9_-]{24})(?:_resume_\d+)?</larkai-workflow-request>(?:\s|$)'
+    r'^<larkai-workflow-request>([A-Za-z0-9_-]{8,200})</larkai-workflow-request>(?:\s|$)'
 )
-_WORKFLOW_RESULT_EVENT = re.compile(r"""\bworkflow_result\.py['"`]?\s+['"`]?([A-Za-z0-9_-]{24})(?![\w-])""")
+_WORKFLOW_RESULT_EVENT = re.compile(
+    r"""\bworkflow_result\.py['"`]?[ \t]+['"`]?([A-Za-z0-9_-]{8,200})(?![A-Za-z0-9_-])"""
+)
 _WORKFLOW_SUBMISSION_RECEIPT = re.compile(
-    r'(?m)^[ \t]*(?:[-*] +)?(?:'
-    r'(?:正式|本轮)?(?:材料|产物)已(?:正式|成功)?提交'
-    r'|已(?:按流程|正式|成功)?提交(?:(?:本轮|正式)[^。\n]{0,28}?)?(?:材料|产物))'
-    r'[。.!！,，、(（]?\s*(?:本轮结束后系统将更新|(?:需求推进)?文档(?:正在|仍在)?更新)'
+    r'(?:(?:材料|产物)\s*已(?:正式|成功)?提交'
+    r'|已(?:通过[^。！？\n]{0,30}?)?(?:按流程|正式|成功)?提交[^。！？\n]{0,40}?(?:材料|产物))'
+    r'[^。！？\n]{0,48}[。.!！,，、(（]?\s*'
+    r'(?:本轮结束后系统将更新|(?:需求推进)?文档(?:正在|仍在|已)?更新)'
+    r'|\brevision_id\s*=\s*\d+\s*正式提交后[^。！？\n]{0,48}本轮提交窗口已关闭'
 )
-_WORKFLOW_SUBMISSION_SUCCESS = re.compile(r'提交成功|已(?:成功|正式)?提交|已接收|材料已提交|退出码\s*[:：=]?\s*0\b')
+_WORKFLOW_EXIT_CODE = r'(?:退出码|exit(?:ed\s+with)?\s+code)\s*[:：=]?\s*'
+_WORKFLOW_SUBMISSION_SUCCESS = re.compile(
+    r'提交成功|已(?:成功|正式|按流程)?提交|(?:材料|产物)已接收|'
+    + _WORKFLOW_EXIT_CODE + r'0(?![A-Za-z0-9_.+-])',
+    re.IGNORECASE,
+)
+_WORKFLOW_SUBMISSION_PENDING_OR_FAILED = re.compile(
+    r'(?:未(?:能|完成)?|没有)(?:正式|成功|按流程)?(?:提交|更新|接收)'
+    r'|(?:未见|未找到|缺少)提交(?:成功)?回执'
+    r'|提交(?:失败|未成功|(?:状态)?待(?:核验|确认))|待确认是否提交'
+    r'|(?:请|准备|计划|待|需要|仍需|等待|正在)(?:先|再)?(?:正式|重新)?(?:提交|执行|运行|核验)'
+    r'|' + _WORKFLOW_EXIT_CODE + r'[+-]?0*[1-9][0-9]*',
+    re.IGNORECASE,
+)
 
 
 def _workflow_result_already_submitted(turn_prompt, draft, entries):
-    """Use this dispatch's coordinator receipts or closing draft without querying the workflow service."""
+    """Read current-dispatch submission receipts without querying the workflow service."""
     match = _WORKFLOW_REQUEST_EVENT.match(turn_prompt)
     if not match:
         return False
-    event_id = match[1]
-    replies = [
-        entry['text'] for entry in entries
-        if entry['entry_kind'] == 'role_reply' and entry['meta'].get('is_coordinator') is True
-    ]
-    for reply in (draft, *replies):
-        mentioned_events = set(_WORKFLOW_RESULT_EVENT.findall(reply))
-        if (not mentioned_events or mentioned_events == {event_id}) and _WORKFLOW_SUBMISSION_RECEIPT.search(reply):
-            return True
-        for line in reply.splitlines():
-            if event_id in _WORKFLOW_RESULT_EVENT.findall(line) and _WORKFLOW_SUBMISSION_SUCCESS.search(line):
+    # Continuation dispatches carry the attempt suffix. Submissions use the base event ID.
+    event_id = re.sub(r'(?<=[A-Za-z0-9_-]{8})_resume_[0-9]+$', '', match[1])
+    event_mention = re.compile(rf'(?<![A-Za-z0-9_-]){re.escape(event_id)}(?![A-Za-z0-9_-])')
+    replies = [(draft, True)]
+    replies.extend(
+        (entry['text'], entry['meta'].get('is_coordinator') is True)
+        for entry in entries
+        if entry['entry_kind'] == 'role_reply' and not entry['meta'].get('delegated_to')
+    )
+    for reply, is_coordinator in replies:
+        allow_closing_receipt = is_coordinator and set(_WORKFLOW_RESULT_EVENT.findall(reply)) <= {event_id}
+        previous_line = ''
+        for raw_line in reply.splitlines():
+            line = raw_line.replace('**', '').replace('`', '')
+            if _WORKFLOW_SUBMISSION_PENDING_OR_FAILED.search(line):
+                previous_line = ''
+                continue
+            if allow_closing_receipt and _WORKFLOW_SUBMISSION_RECEIPT.search(previous_line + '\n' + line):
+                return True
+            if line.strip():
+                previous_line = line
+            if not event_mention.search(line):
+                continue
+            command_events = set(_WORKFLOW_RESULT_EVENT.findall(raw_line))
+            if command_events <= {event_id} and (
+                _WORKFLOW_SUBMISSION_SUCCESS.search(line) or (command_events and '已接收' in line)
+            ):
                 return True
     return False
 
 
-def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt):
+def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt, role=None):
+    reply_meta = result['reply_meta']
+    host = reply_meta.get('host') or (role or {}).get('host')
+    # Claude's CLI routes AskUserQuestion through the host hook.
+    harness = result.get('actual_harness')
+    interactive = bool(harness) and (harness != 'cli' or host == 'claude')
     if (
         not has_budget or not audit or audit['gate_verdict'] != 'PASS' or not audit.get('advisory_only')
         or (audit.get('eval_snapshot') or {}).get('worktree_deploy_deferred')
         or 'queued_local_install' in (audit.get('active_rule_packs') or ())
-        or result.get('actual_harness') in (None, '', 'cli') or not result['reply_meta'].get('is_coordinator')
+        or not interactive or not reply_meta.get('is_coordinator')
     ):
         return False
     if not final_gate.actionable_user_waiver_issues(audit.get('advisory_notes')):
@@ -9944,7 +9981,8 @@ def _run_dynamic_flow(
                 if audit and audit['gate_verdict'] == 'PASS' and audit.get('advisory_only'):
                     waiver_entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
                     if _should_bounce_for_user_waiver_question(
-                        audit, res, waiver_entries, has_budget=budget_hops < hop_budget and not _stage_budget_reached(),
+                        audit, res, waiver_entries, role=current_role,
+                        has_budget=budget_hops < hop_budget and not _stage_budget_reached(),
                         workflow_prompt=(initial_state.get('last_user_prompt') or '') if coordinated_workflow else '',
                     ):
                         host_role = dict(current_role, host=res['reply_meta'].get('host') or current_role['host'])
