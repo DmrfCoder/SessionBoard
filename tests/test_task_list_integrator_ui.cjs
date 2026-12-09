@@ -357,3 +357,15 @@ test('dock markup, styles and localized strings preserve CSP and touch targets',
     }
   }
 });
+
+test('dock subtitle shows 待空闲安装 instead of 已发布 for deferred blocked batches', () => {
+  const entry = integrator('deferred-integrator', {
+    status: 'blocked',
+    blocked_batch: {batch_id: 'b-9', batch_seq: 9, state: 'blocked', deferred_install: {status: 'waiting'}},
+    latest_batch: {batch_id: 'b-9', batch_seq: 9, state: 'blocked', deferred_install: {status: 'waiting'}},
+  });
+  const {context, toggle, dockList} = setup([task('ordinary'), entry]);
+  context.renderList();
+  toggle.click();
+  assert.equal(dockList.children[0].querySelector('.integrator-dock-subtitle').textContent, '第 9 批待空闲安装');
+});

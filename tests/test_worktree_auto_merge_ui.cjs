@@ -1586,6 +1586,34 @@ test('blocked overview sends all recovery actions and follows the original deplo
   assert.equal(detail.querySelector('.worktree-error-pre').textContent, '主仓检查失败');
 });
 
+test('deferred local install renders waiting stage and re-renders on status transition', () => {
+  const info = {
+    status: 'blocked',
+    latest_batch: {
+      batch_id: 'batch-16', batch_seq: 16, state: 'blocked',
+      message: '本机安装待空闲生效：已挂后台等待在途协同会话空闲后自动安装（PID 1234）',
+      deferred_install: {status: 'waiting', pid: 1234},
+    },
+  };
+  const task = {session_id: 'integrator', is_repo_integrator: true, integrator: info};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  assert.equal(context.worktreeBatchStage(info.latest_batch), '待空闲安装');
+  assert.equal(context.worktreeIntegratorSubtitle(info), '第 16 批待空闲安装');
+  assert.match(detail.textContent, /最近批次第 16 批待空闲安装/);
+  assert.doesNotMatch(detail.textContent, /最近批次第 16 批已发布/);
+
+  info.latest_batch = {
+    ...info.latest_batch,
+    message: '本机后台空闲安装进程已退出但未完成生效，当前仍运行旧版',
+    deferred_install: {status: 'failed', pid: 1234},
+  };
+  context.renderWorktreeDetail(task);
+  assert.equal(context.worktreeBatchStage(info.latest_batch), '部署受阻');
+  assert.match(detail.textContent, /最近批次第 16 批部署受阻/);
+  assert.match(detail.textContent, /进程已退出/);
+});
+
 test('queued recovery shows the changing blocker and allows cancellation in both blocked and idle states', async () => {
   const info = {status: 'blocked', pending: true, pending_kind: 'troubleshoot',
     latest_batch: {batch_id: 'publish-14', batch_seq: 14, state: 'blocked'},
