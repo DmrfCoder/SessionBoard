@@ -4,12 +4,13 @@ from __future__ import annotations
 import ast
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import os
 import re
 import shlex
 import sys
+from time import monotonic, sleep
 
 import cli_continuations
 import followup_outbox
@@ -21,9 +22,11 @@ from tatai.core.write_attribution import is_readonly_shell_command
 INITIAL_ENTRY_TIMEOUT = 5.0
 ENTRY_TIMEOUT = 1.2
 BLOCKING_TIMEOUT = 1.5
+JIT_ENTRY_TIMEOUT = 1.0
 
 _PROMPT_ENTRY_EVENTS = frozenset({'UserPromptSubmit', 'PreInvocation'})
 _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
+_TURN_FIELDS = ('turn_id', 'prompt_id', 'execution_num')
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
 _EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt'}
 _GUARD_LIMIT = 512
@@ -448,10 +451,15 @@ def _fingerprint(text):
 @dataclass
 class _PolicyGuard:
     entry_degraded: bool = False
+    entry_degraded_retryable: bool = False
+    jit_entry_attempted: bool = False
+    pending_recovery_context: tuple[str, ...] = ()
     initial_prompt_entry_settled: bool = False
     awaiting_new_turn_after_stop: bool = False
+    entry_generation: int = 0
     entry_turn: tuple | None = None
     entry_prompt: str | None = None
+    entry_retry_prompt: str | None = None
     consecutive_stop_blocks: int = 0
     same_reason_stop_blocks: int = 0
     last_stop_reason: str | None = None
@@ -459,7 +467,6 @@ class _PolicyGuard:
     same_reason_pretool_denies: int = 0
     last_pretool_reason: str | None = None
     pretool_fused: bool = False
-    pretool_turn: str | int | None = None
     stop_blocked_after_tool_deny: bool = False
     had_tool_progress: bool = False
     context_injected_since_block: bool = False
@@ -483,14 +490,7 @@ class _PolicyGuard:
         self.reset_blocks()
         self.had_tool_progress = True
 
-    def observe_pretool_turn(self, turn):
-        if turn is not None:
-            if self.pretool_turn is not None and turn != self.pretool_turn:
-                self.pretool_fused = False
-                self.reset_blocks()
-            self.pretool_turn = turn
-
-    def pretool_block_warning(self, reason):
+    def pretool_block_warning(self, reason, *, tightened):
         reason_key = _fingerprint(' '.join(reason.split()))
         self.consecutive_pretool_denies += 1
         if self.last_pretool_reason == reason_key:
@@ -500,7 +500,8 @@ class _PolicyGuard:
             self.same_reason_pretool_denies = 1
         self.had_tool_progress = False
         self.context_injected_since_block = False
-        if self.same_reason_pretool_denies >= 3 or self.consecutive_pretool_denies >= 4:
+        same_limit, total_limit = (2, 2) if tightened else (3, 4)
+        if self.same_reason_pretool_denies >= same_limit or self.consecutive_pretool_denies >= total_limit:
             self.pretool_fused = True
             return 'released PreToolUse after repeated external blocks without progress'
         return None
@@ -511,53 +512,67 @@ class _PolicyGuard:
         self.had_tool_progress = False
         self.context_injected_since_block = False
         self.awaiting_new_turn_after_stop = True
+        self.clear_entry_recovery()
 
-    def update_entry(self, event, available, require_response, context):
-        name = event['hook_event_name']
-        if not available:
-            if require_response:
-                return
-            self.entry_degraded = True
-            self.awaiting_new_turn_after_stop = False
-        if name == 'SessionStart':
-            if available:
-                self.entry_degraded = False
-                self.pretool_fused = False
-                self.reset_pretool_denies()
-            return
-        if available and name in _PROMPT_ENTRY_EVENTS:
-            self.initial_prompt_entry_settled = True
+    def clear_entry_recovery(self):
+        self.entry_generation += 1
+        self.entry_degraded_retryable = False
+        self.jit_entry_attempted = False
+        self.pending_recovery_context = ()
+        self.entry_retry_prompt = None
 
+    def start_turn(self):
+        self.clear_entry_recovery()
+        self.entry_degraded = False
+        self.awaiting_new_turn_after_stop = False
+        self.pretool_fused = False
+        self.had_tool_progress = False
+        self.context_injected_since_block = False
+        self.reset_blocks()
+
+    def observe_turn(self, event, *, prompt_entry):
         # Antigravity can emit several invocations for one user turn.
-        turn = next(((field, event[field]) for field in ('turn_id', 'prompt_id', 'execution_num', 'invocation_num')
+        fields = (*_TURN_FIELDS, 'invocation_num') if prompt_entry else _TURN_FIELDS
+        turn = next(((field, event[field]) for field in fields
                      if event.get(field) is not None), None)
-        prompt = event.get('prompt')
-        prompt = _fingerprint(prompt.strip()) if isinstance(prompt, str) and prompt.strip() else None
-        new_input = ((turn is not None and turn != self.entry_turn)
-                     or (prompt is not None and prompt != self.entry_prompt))
-        stable_turn_changed = (
+        prompt_text = event.get('prompt') if prompt_entry else None
+        prompt = _fingerprint(prompt_text.strip()) if isinstance(prompt_text, str) and prompt_text.strip() else None
+        comparable_turn = (
             turn is not None and self.entry_turn is not None
-            and turn[0] == self.entry_turn[0] and turn[0] in {'turn_id', 'prompt_id', 'execution_num'}
-            and turn != self.entry_turn
+            and turn[0] == self.entry_turn[0] and turn[0] in _TURN_FIELDS
         )
-        if turn is not None:
+        if comparable_turn:
+            new_turn = turn != self.entry_turn
+        elif not prompt_entry:
+            new_turn = False
+        elif event['hook_event_name'] == 'UserPromptSubmit':
+            new_turn = self.awaiting_new_turn_after_stop or (prompt is not None and prompt != self.entry_prompt)
+        else:
+            new_turn = (self.awaiting_new_turn_after_stop and turn != self.entry_turn and turn is not None
+                        or prompt is not None and self.entry_prompt is not None and prompt != self.entry_prompt)
+        if new_turn:
+            self.start_turn()
+        if turn is not None and (turn[0] in _TURN_FIELDS or not self.entry_turn
+                                 or self.entry_turn[0] == 'invocation_num' or new_turn):
             self.entry_turn = turn
         if prompt is not None:
             self.entry_prompt = prompt
-        new_turn = (new_input or self.awaiting_new_turn_after_stop) if name == 'UserPromptSubmit' else (
-            new_input and self.awaiting_new_turn_after_stop
-        )
-        if new_turn or stable_turn_changed:
-            self.pretool_fused = False
-            self.reset_pretool_denies()
-        if available and (context or new_turn):
-            self.entry_degraded = False
-            self.awaiting_new_turn_after_stop = False
+            # A tool hook may omit the input needed for the entry retry.
+            self.entry_retry_prompt = prompt_text
+
+    def settle_entry(self, context):
+        recovered = self.entry_degraded
+        self.entry_degraded = False
+        self.entry_degraded_retryable = False
+        self.entry_retry_prompt = None
+        self.initial_prompt_entry_settled = True
+        self.awaiting_new_turn_after_stop = False
+        if context or recovered:
             self.context_injected_since_block = bool(context)
             self.had_tool_progress = False
             self.reset_blocks()
 
-    def stop_block_warning(self, reason):
+    def stop_block_warning(self, reason, *, tightened):
         fingerprint = _fingerprint(' '.join(reason.split()))
         self.consecutive_stop_blocks += 1
         if fingerprint == self.last_stop_reason:
@@ -569,7 +584,8 @@ class _PolicyGuard:
             if self.stop_blocked_after_tool_deny:
                 return 'released Stop after repeated tool/Stop denial'
             self.stop_blocked_after_tool_deny = True
-        if self.same_reason_stop_blocks > 2 or self.consecutive_stop_blocks > 3:
+        same_limit, total_limit = (2, 2) if tightened else (3, 4)
+        if self.same_reason_stop_blocks >= same_limit or self.consecutive_stop_blocks >= total_limit:
             return 'released Stop after repeated external blocks without progress'
         return None
 
@@ -609,8 +625,8 @@ def get_policy_diagnostics(board, *, session_id=None, root_session_id=None, clea
         return matches
 
 
-def _record_policy_diagnostic(board, extension_id, payload, reply):
-    # Called while board.lock is held, after the extension result has been evaluated.
+def _record_policy_diagnostic(board, extension_id, payload, *, kind, **details):
+    # Called while board.lock is held.
     records = getattr(board, '_hook_policy_diagnostics', None)
     if records is None:
         records = board._hook_policy_diagnostics = deque(maxlen=_DIAGNOSTIC_LIMIT)
@@ -619,10 +635,26 @@ def _record_policy_diagnostic(board, extension_id, payload, reply):
             'session_id', 'host_session_id', 'root_session_id', 'provider', 'hook_event_name',
         )},
         'extension_id': extension_id,
-        'reason': reply.reason_summary,
-        'consecutive_denials': reply.consecutive_denials,
-        'fused': reply.fused,
+        'kind': kind,
+        **details,
     })
+
+
+def _record_entry_failure(board, extension_id, payload, transport, *, jit=False):
+    if extension_id is None and transport.error_kind in {'disabled', 'missing_token'}:
+        return
+    kind = 'jit_entry_failure' if jit else 'entry_failure'
+    details = {key: getattr(transport, key) for key in (
+        'error_kind', 'http_status', 'elapsed_ms', 'retryable', 'detail',
+    )}
+    _record_policy_diagnostic(board, extension_id, payload, kind=kind, **details)
+    fields = ' '.join(f'{key}={value!r}' for key, value in details.items())
+    print(
+        f'[hook-policy] WARNING: {kind} session_id={payload["session_id"]!r} '
+        f'root_session_id={payload["root_session_id"]!r} extension.id={extension_id!r} '
+        f'provider={payload["provider"]} hook_event_name={payload["hook_event_name"]} {fields}',
+        file=sys.stderr,
+    )
 
 
 def _hook_bridge_disabled():
@@ -711,15 +743,14 @@ def _ordered_text(values):
     return list(dict.fromkeys(value.strip() for value in values if isinstance(value, str) and value.strip()))
 
 
-def _reason(output, *, legacy=False):
+def _explicit_reasons(output, *, legacy=False):
     specific = _dictionary(output.get('hookSpecificOutput'))
     if legacy:
-        reasons = _ordered_text((specific.get('permissionDecisionReason'), output.get('reason'), output.get('message')))
-        return (reasons or ['研发工作流策略拒绝本次操作。'])[:1]
-    reasons = _ordered_text((output.get('reason'), output.get('permissionDecisionReason'),
-                             specific.get('permissionDecisionReason'), output.get('stopReason'),
-                             output.get('message')))
-    return reasons or ['扩展策略拒绝本次操作。']
+        return _ordered_text((specific.get('permissionDecisionReason'), output.get('reason'), output.get('message'),
+                              output.get('permissionDecisionReason'), output.get('stopReason')))[:1]
+    return _ordered_text((output.get('reason'), output.get('permissionDecisionReason'),
+                          specific.get('permissionDecisionReason'), output.get('stopReason'),
+                          output.get('message')))
 
 
 def _blocked(output, event_name):
@@ -773,8 +804,30 @@ def mark_board_stop(board, event, stops):
 
 def _request_extension(extension, payload):
     timeout = payload['client_timeout_ms'] / 1000
-    return archive_bridge._post_json(extension.policy_path, payload, timeout=timeout,
-                                     disabled=False, extension=extension)
+    start = monotonic()
+    options = {'disabled': False, 'extension': extension}
+    result = archive_bridge.post_json_result(extension.policy_path, payload, timeout=timeout, **options)
+    remaining = start + timeout - monotonic()
+    if (not result.retryable or result.error_kind not in {'http_status', 'connection_reset', 'connection_error'}
+            or remaining < 0.35):
+        return result
+    sleep(min(0.08, remaining * 0.2))
+    remaining = start + timeout - monotonic()
+    milliseconds = int(remaining * 1000)
+    if milliseconds <= 0:
+        return result
+    result = archive_bridge.post_json_result(
+        extension.policy_path, dict(payload, client_timeout_ms=milliseconds), timeout=remaining, **options,
+    )
+    return replace(result, elapsed_ms=int((monotonic() - start) * 1000))
+
+
+def _transport_result(response):
+    if isinstance(response, archive_bridge.TransportResult):
+        return response
+    if isinstance(response, dict):
+        return archive_bridge.TransportResult(data=response)
+    return archive_bridge.TransportResult(error_kind='unavailable', detail='No policy response')
 
 
 @dataclass
@@ -787,10 +840,11 @@ class _ExtensionResult:
     reason_summary: str = ''
     consecutive_denials: int = 0
     fused: bool = False
+    available: bool = False
 
 
-def _extension_result(response, payload, event, guard, *, legacy, enforce, require_response, local_block, fail_closed):
-    name = event['hook_event_name']
+def _extension_result(response, payload, guard, *, legacy, enforce, local_block, fail_closed):
+    name = payload['hook_event_name']
     response = _dictionary(response)
     output = response.get('output', response)
     policy = _dictionary(output)
@@ -801,56 +855,64 @@ def _extension_result(response, payload, event, guard, *, legacy, enforce, requi
     permission = policy.get('permissionDecision')
     nested_permission = specific.get('permissionDecision')
     halt = policy.get('continue') is False
+    legacy_halt = legacy and halt and (
+        name in _ENTRY_EVENTS or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
+    )
     available = response.get('ok') is not False and (
         (response.get('ok') is True and 'output' in response and output == {})
         or decision in ('allow', 'deny', 'block', 'continue')
-        or permission in ('allow', 'deny') or nested_permission in ('allow', 'deny')
-        or isinstance(context or nested, str) or (not legacy and (bool(contexts) or halt))
+        or permission in ('allow', 'deny', 'block') or nested_permission in ('allow', 'deny', 'block')
+        or isinstance(context or nested, str) or (legacy_halt and (name in _ENTRY_EVENTS or not enforce))
+        or (not legacy and (bool(contexts) or halt))
     )
-    if name in _PROMPT_ENTRY_EVENTS or name == 'PreToolUse':
-        # A host's explicit turn ID is stable across invocations of the same turn.
-        guard.observe_pretool_turn(event.get('turn_id'))
-    if name in _ENTRY_EVENTS:
-        guard.update_entry(event, available, require_response, contexts)
+    gate_mode = next((value for value in (policy.get('gate_mode'), specific.get('gate_mode'), response.get('gate_mode'))
+                      if value is not None), 'default')
     recovery = payload.get('goal_recovery')
     step = policy.get('goal_archive_step')
     receipt = (step if contexts and response.get('ok') is not False and recovery
                and type(step) is int and step == recovery['checkpoint_step'] else None)
 
     stop_reason = None
-    if legacy and halt and (
-        name in _ENTRY_EVENTS or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
-    ):
+    if legacy_halt:
         stop_reason = next(iter(_ordered_text((policy.get('stopReason'),))), '工作流上下文恢复失败')
     if legacy:
         denied = _blocked(policy, name)
     else:
-        denied = (decision in ('deny', 'block') or permission == 'deny' or nested_permission == 'deny'
+        denied = (decision in ('deny', 'block') or permission in ('deny', 'block') or nested_permission in ('deny', 'block')
                   or halt or (name == 'Stop' and decision == 'continue'))
     if name == 'Stop' and (payload['subagent'] or (payload['is_team_session'] and not payload['is_coordinator'])):
         denied = False
     reasons = [_READONLY_REASON] if fail_closed and not available else []
+    explicit_stop = _ordered_text((policy.get('stopReason'),)) if stop_reason else []
+    explicit_reasons = _explicit_reasons(policy, legacy=legacy) if denied else []
+    if not enforce and gate_mode == 'advisory':
+        if name in _ENTRY_EVENTS and not contexts:
+            contexts = _ordered_text((*contexts, *explicit_reasons, *explicit_stop))
+        denied, stop_reason = False, None
     if legacy and (reasons or local_block):
-        return _ExtensionResult(contexts, receipt, reasons or [local_block], stop_reason)
+        return _ExtensionResult(contexts, receipt, reasons or [local_block], stop_reason, available=available)
     warning = None
     reason_summary = ''
     consecutive_denials = 0
     fused = False
     if denied or (name == 'PreToolUse' and stop_reason):
-        external_reasons = _reason(policy, legacy=legacy) if denied else [stop_reason]
+        external_reasons = explicit_reasons or ([stop_reason] if stop_reason else [
+            '研发工作流策略拒绝本次操作。' if legacy else '扩展策略拒绝本次操作。',
+        ])
         reason = '\n\n'.join(external_reasons)[:_CONTEXT_LIMIT]
         reason_summary = ' '.join(reason.split())[:240]
         if not enforce:
-            if guard.entry_degraded:
-                warning = 'suppressed external block after entry policy failure'
+            tightened = guard.entry_degraded and gate_mode != 'self_contained'
+            if guard.entry_degraded and name in _BLOCKING and not (available and (explicit_reasons or explicit_stop)):
+                warning = 'suppressed unactionable external block after entry policy failure'
             elif name == 'PreToolUse':
                 if guard.pretool_fused:
-                    return _ExtensionResult(contexts, receipt, reasons)
-                warning = guard.pretool_block_warning(reason)
+                    return _ExtensionResult(contexts, receipt, reasons, available=available)
+                warning = guard.pretool_block_warning(reason, tightened=tightened)
                 consecutive_denials = guard.consecutive_pretool_denies
                 fused = bool(warning)
             elif name == 'Stop':
-                warning = guard.stop_block_warning(reason)
+                warning = guard.stop_block_warning(reason, tightened=tightened)
                 consecutive_denials = guard.consecutive_stop_blocks
                 fused = bool(warning)
         if warning:
@@ -862,7 +924,7 @@ def _extension_result(response, payload, event, guard, *, legacy, enforce, requi
     elif name == 'PreToolUse' and not enforce:
         guard.reset_pretool_denies()
     return _ExtensionResult(contexts, receipt, reasons, stop_reason, warning,
-                            reason_summary, consecutive_denials, fused)
+                            reason_summary, consecutive_denials, fused, available)
 
 
 def _merge_policy_results(results, local_block, fail_closed):
@@ -897,6 +959,28 @@ def _merge_policy_results(results, local_block, fail_closed):
     if stop_reasons := _ordered_text(stop_reasons):
         result['stop_reason'] = '\n\n'.join(stop_reasons)[:_CONTEXT_LIMIT]
     return result
+
+
+def _entry_failure(transport):
+    if transport.error_kind:
+        return transport
+    return replace(transport, error_kind='invalid_response', detail='Unrecognized policy response', retryable=False)
+
+
+def _recover_entry(board, extension, request, guard, generation):
+    transport = _transport_result(_request_extension(extension, request))
+    with board.lock:
+        reply = _extension_result(transport.data, request, guard, legacy=extension.id is None,
+                                  enforce=False, local_block=None, fail_closed=False)
+        if not reply.available:
+            _record_entry_failure(board, extension.id, request, _entry_failure(transport), jit=True)
+        elif guard.entry_generation == generation and guard.entry_degraded:
+            guard.settle_entry(reply.contexts)
+            if request['provider'] == 'antigravity':
+                guard.pending_recovery_context = tuple(reply.contexts)
+            else:
+                return reply.contexts
+    return []
 
 
 def request_policy(board, event, *, require_response=False):
@@ -951,59 +1035,108 @@ def request_policy(board, event, *, require_response=False):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
     enforce = bool(enforce or local_block or fail_closed)
-    targets = [] if is_deploy else [extension for extension in extensions if extension.handles(name)]
-    requests = []
+    prompt_entry = name in _PROMPT_ENTRY_EVENTS
+    jit_event = _prompt_entry_event(payload['provider'])
+    allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy
+    calls = []
+    turn_guards = []
     with board.lock:
-        for extension in targets:
+        for extension in extensions:
+            subscribed = not is_deploy and extension.handles(name)
+            can_recover = allow_jit and extension.handles(jit_event)
+            if not subscribed and not can_recover and name not in _BLOCKING and name != 'Interrupt':
+                continue
             guard = _policy_guard(board, (key, extension.id))
             timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
-            if name in _PROMPT_ENTRY_EVENTS and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
+            if prompt_entry and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
                 timeout = INITIAL_ENTRY_TIMEOUT
-            request = dict(payload, client_timeout_ms=int(round(timeout * 1000)))
+            if prompt_entry or name == 'PreToolUse':
+                guard.observe_turn(event, prompt_entry=prompt_entry)
+            jit_request = None
+            if can_recover and guard.entry_degraded and guard.entry_degraded_retryable and not guard.jit_entry_attempted:
+                guard.jit_entry_attempted = True
+                jit_request = dict(
+                    payload, hook_event_name=jit_event, entry_policy_degraded=True,
+                    prompt=guard.entry_retry_prompt or payload['prompt'], tool_name=None, tool_input=None,
+                    last_assistant_message=None, tool_use_id=None, tool_call_id=None, step_idx=None,
+                    client_timeout_ms=int(round(min(JIT_ENTRY_TIMEOUT, INITIAL_ENTRY_TIMEOUT) * 1000)),
+                )
+            if subscribed or jit_request is not None:
+                calls.append((extension, guard, guard.entry_generation, timeout, subscribed, jit_request))
+            turn_guards.append((guard, guard.entry_generation))
+
+    def evaluate(call):
+        extension, guard, generation, timeout, subscribed, jit_request = call
+        recovered = _recover_entry(board, extension, jit_request, guard, generation) if jit_request else []
+        if not subscribed:
+            return recovered, _ExtensionResult([], None, [])
+        request = dict(payload, client_timeout_ms=int(round(timeout * 1000)))
+        with board.lock:
             if enforce:
                 request['enforce'] = True
-            elif (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
+            elif ((name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded
+                  and guard.entry_generation == generation):
                 request['entry_policy_degraded'] = True
-            requests.append(request)
-    if len(targets) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as executor:
-            responses = list(executor.map(_request_extension, targets, requests))
-    elif targets:
-        responses = [_request_extension(targets[0], requests[0])]
+        transport = _transport_result(_request_extension(extension, request))
+        with board.lock:
+            same_turn = guard.entry_generation == generation
+            reply = _extension_result(
+                transport.data, payload, guard if same_turn else _PolicyGuard(),
+                legacy=extension.id is None, enforce=enforce,
+                local_block=local_block, fail_closed=fail_closed,
+            )
+            failure = _entry_failure(transport) if name in _ENTRY_EVENTS and not reply.available else None
+            if failure:
+                _record_entry_failure(board, extension.id, payload, failure)
+            if prompt_entry and same_turn:
+                recovered = list(guard.pending_recovery_context)
+                guard.pending_recovery_context = ()
+                if reply.available:
+                    guard.settle_entry(recovered or reply.contexts)
+                elif failure and not require_response:
+                    guard.entry_degraded = True
+                    guard.entry_degraded_retryable = failure.retryable
+                    guard.awaiting_new_turn_after_stop = False
+            if reply.consecutive_denials >= 2 or reply.fused:
+                _record_policy_diagnostic(
+                    board, extension.id, payload, kind='consecutive_block', reason=reply.reason_summary,
+                    consecutive_denials=reply.consecutive_denials, fused=reply.fused,
+                )
+            # Keep checkpoint receipts tied to the actual policy reply context.
+            return recovered, reply
+
+    if len(calls) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(calls))) as executor:
+            evaluated = list(executor.map(evaluate, calls))
     else:
-        responses = []
+        evaluated = [evaluate(call) for call in calls]
 
     results = []
-    with board.lock:
-        for extension, response in zip(targets, responses):
-            guard = _policy_guard(board, (key, extension.id))
-            reply = _extension_result(
-                response, payload, event, guard, legacy=extension.id is None, enforce=enforce,
-                require_response=require_response, local_block=local_block, fail_closed=fail_closed,
+    for call, (recovered, reply) in zip(calls, evaluated):
+        if recovered:
+            results.append(_ExtensionResult(recovered, None, []))
+        results.append(reply)
+        if reply.warning:
+            print(
+                f'[hook-policy] WARNING: {reply.warning} session_id={payload["session_id"]!r} '
+                f'root_session_id={payload["root_session_id"]!r} extension.id={call[0].id!r} '
+                f'provider={payload["provider"]} hook_event_name={name} reason={reply.reason_summary!r}',
+                file=sys.stderr,
             )
-            results.append(reply)
-            if reply.consecutive_denials >= 2 or reply.fused:
-                _record_policy_diagnostic(board, extension.id, payload, reply)
+    with board.lock:
         # The legacy result already applies its established local-rule precedence.
-        result = _merge_policy_results(results, None if targets and targets[0].id is None else local_block,
+        result = _merge_policy_results(results, None if calls and calls[0][0].id is None else local_block,
                                        fail_closed)
         blocked = result.get('block') or result.get('stop_reason')
         if blocked:
             result['enforced'] = enforce
-        if name == 'PreToolUse' and not blocked:
-            for extension in extensions:
-                _policy_guard(board, (key, extension.id)).tool_progress()
-        elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
-            for extension in extensions:
-                _policy_guard(board, (key, extension.id)).finish_turn()
-    for extension, reply in zip(targets, results):
-        if reply.warning:
-            print(
-                f'[hook-policy] WARNING: {reply.warning} session_id={payload["session_id"]!r} '
-                f'root_session_id={payload["root_session_id"]!r} extension.id={extension.id!r} '
-                f'provider={payload["provider"]} hook_event_name={name} reason={reply.reason_summary!r}',
-                file=sys.stderr,
-            )
+        for guard, generation in turn_guards:
+            if guard.entry_generation != generation:
+                continue
+            if name == 'PreToolUse' and not blocked:
+                guard.tool_progress()
+            elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
+                guard.finish_turn()
     return result
 
 
@@ -1066,4 +1199,5 @@ def runner_read_only_denial(board, session_id, provider, native_id, name, tool_i
         'enforce_workflow_read_only': True,
         'is_child_continuation': cli_continuations.root_for_child(native_id, provider) == session_id,
     }
-    return request_policy(board, event, require_response=True).get('block')
+    policy = request_policy(board, event, require_response=True)
+    return policy.get('block') or policy.get('stop_reason')

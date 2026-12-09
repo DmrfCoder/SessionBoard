@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -25,8 +26,10 @@ REREGISTER_EVENTS = {'PreToolUse'}
 LONG_EVENTS = {'PreToolUse'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 LONG_TIMEOUT = 62 * 60
-SHORT_TIMEOUT = 8
-ENTRY_POST_TIMEOUT = 6.5
+SHORT_TIMEOUT = 10
+ENTRY_POST_TIMEOUT = 8.0
+BLOCKING_POST_TIMEOUT = 5.0
+DEFAULT_POST_TIMEOUT = 4.0
 ENTRY_TIMEOUT_EVENTS = {'PreInvocation', 'UserPromptSubmit'}
 PARENT_CHECK_INTERVAL = 0.2
 
@@ -240,11 +243,14 @@ def _try_fast_path(raw, explicit, event_name, parent, data_dir):
     if isinstance(effective_event, str) and effective_event in ENTRY_TIMEOUT_EVENTS:
         timeout = ENTRY_POST_TIMEOUT
     else:
-        timeout = 5.0 if _is_blocking_question_hook(effective_event, payload) else 3.0
+        timeout = BLOCKING_POST_TIMEOUT if effective_event in DECISION_EVENTS else DEFAULT_POST_TIMEOUT
     try:
         value = _post('/internal/antigravity-hooks', payload, token, timeout=timeout)
     except Exception as exc:
-        if str(exc).endswith(('HTTP 400', 'HTTP 403')):
+        # Ordinary timed-out POSTs must not replay; blocking questions need the
+        # runtime's retry loop to keep waiting for the user's answer.
+        if (isinstance(exc, (TimeoutError, socket.timeout))
+                and not _is_blocking_question_hook(effective_event, payload)) or str(exc).endswith(('HTTP 400', 'HTTP 403')):
             return True, None, type(exc).__name__
         return False, None, None
     if not isinstance(value, dict):

@@ -4697,16 +4697,26 @@ def _record_worker_hook_diagnostics(board, root_sid, role, worker_sid):
         records = hook_bridge.get_policy_diagnostics(board, session_id=worker_sid, root_session_id=root_sid, clear=True)
         latest = {}
         for record in records:
-            key = (record['extension_id'], record['hook_event_name'])
-            if key not in latest or record['fused'] or not latest[key]['fused']:
+            kind = record.get('kind', 'consecutive_block')
+            key = (kind, record['extension_id'], record['hook_event_name'])
+            if key not in latest or record.get('fused') or not latest[key].get('fused'):
                 latest[key] = record
-        for (extension_id, event_name), record in latest.items():
-            state = '已熔断' if record['fused'] else '未熔断'
+        for (kind, extension_id, event_name), record in latest.items():
             extension = extension_id or '旧版 Hook 扩展'
+            if kind in {'entry_failure', 'jit_entry_failure'}:
+                action = '同轮入口补查失败' if kind == 'jit_entry_failure' else '入口策略请求失败'
+                details = ' '.join(f'{key}={record[key]}' for key in (
+                    'error_kind', 'http_status', 'elapsed_ms', 'retryable', 'detail',
+                ))
+                message = f"@{role['mention']} 的 {event_name} 扩展 {extension} {action}（{details}）"
+            else:
+                state = '已熔断' if record['fused'] else '未熔断'
+                message = (
+                    f"@{role['mention']} 的 {event_name} 被扩展 {extension} 连续拦截"
+                    f"（{record['consecutive_denials']} 次，{state}）。原因：{record['reason']}"
+                )
             teams.append_ledger_entry(
-                root_sid, 'system',
-                f"@{role['mention']} 的 {event_name} 被扩展 {extension} 连续拦截"
-                f"（{record['consecutive_denials']} 次，{state}）。原因：{record['reason']}",
+                root_sid, 'system', message,
                 role_id=role['id'],
                 meta={'event': 'hook_policy_diagnostic', 'worker_session_id': worker_sid, **record},
             )
@@ -10268,7 +10278,9 @@ def _run_dynamic_flow(
                             )
                 except Exception:
                     pass  # The optional archive bridge may be unavailable.
-                if isinstance(probe, dict) and (archive_context := probe.get('context')):
+                if isinstance(probe, dict) and (archive_context := (
+                    probe.get('context') or probe.get('block') or probe.get('stop_reason')
+                )):
                     deferred_orders = '\n'.join(
                         f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
                     )

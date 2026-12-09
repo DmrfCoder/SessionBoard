@@ -27,7 +27,9 @@ _DEFAULT_DATA_DIR = (
 
 DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 BASE = 'http://127.0.0.1:' + os.environ.get(_ENV_PORT, _DEFAULT_PORT)
-ENTRY_POST_TIMEOUT = 6.5
+ENTRY_POST_TIMEOUT = 8.0
+BLOCKING_POST_TIMEOUT = 5.0
+DEFAULT_POST_TIMEOUT = 4.0
 ENTRY_TIMEOUT_EVENTS = {'UserPromptSubmit', 'PreInvocation'}
 EVENTS = ENTRY_TIMEOUT_EVENTS | {'SessionStart', 'PreToolUse', 'Stop', 'Interrupt'}
 
@@ -69,7 +71,9 @@ def main():
         req = request.Request(BASE + '/internal/board-hooks',
             data=json.dumps(event, ensure_ascii=False).encode(),
             headers={'Content-Type': 'application/json', 'X-Board-Token': token}, method='POST')
-        timeout = ENTRY_POST_TIMEOUT if event.get('hook_event_name') in ENTRY_TIMEOUT_EVENTS else 3
+        event_name = event.get('hook_event_name')
+        timeout = (ENTRY_POST_TIMEOUT if event_name in ENTRY_TIMEOUT_EVENTS else
+                   BLOCKING_POST_TIMEOUT if event_name in {'PreToolUse', 'Stop'} else DEFAULT_POST_TIMEOUT)
         with request.urlopen(req, timeout=timeout) as response:
             result = json.load(response)
             posted = True

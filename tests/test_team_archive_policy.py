@@ -21,8 +21,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
@@ -538,6 +539,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
 
     def test_live_delegation_bridge_and_l4_blocked_ledger_warning(self):
         def handle_req(path, body, headers):
+            if path == '/api/hooks/policy':
+                return 200, {'ok': True, 'output': {}}
             if path == '/api/sessions/delegation' and body.get('role_id') == 'reviewer':
                 return 200, {
                     'ok': True,
@@ -832,7 +835,9 @@ class TeamArchivePolicyTests(unittest.TestCase):
 
     def test_text_delegation_preflights_before_dispatch(self):
         for index, (scenario, pre_dispatch) in enumerate((
-            ('late_context', ['check', 'probe', 'lead']),
+            ('context', ['check', 'probe', 'lead']),
+            ('block', ['check', 'probe', 'lead']),
+            ('stop_reason', ['check', 'probe', 'lead']),
             ('settled', ['check']),
             ('no_bridge', []),
             ('empty_probe', ['check', 'probe']),
@@ -856,7 +861,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
                         return '调研完成', child_sid
                     if 'researcher' in events:
                         return '已完成', lead_sid
-                    if 'probe' in events and scenario == 'late_context':
+                    if 'probe' in events and scenario in {'context', 'block', 'stop_reason'}:
                         self.assertEqual(_extract_archive_policy(full_prompt)['harness'], 'app')
                         self.assertIn('需要确认绑定到现有档案', instruction)
                         self.assertIn('结构化提问工具', instruction)
@@ -872,7 +877,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
                     events.append('probe')
                     if scenario == 'failed_probe':
                         raise TimeoutError('入口策略补查超时')
-                    return {'context': '需要确认绑定到现有档案'} if scenario == 'late_context' else {}
+                    return ({scenario: '需要确认绑定到现有档案'}
+                            if scenario in {'context', 'block', 'stop_reason'} else {})
 
                 with patch.dict(os.environ, {'LARKAI_BACKEND_URL': '' if scenario == 'no_bridge' else 'http://127.0.0.1'}), \
                      patch.object(archive_bridge, 'notify_worker_delegation'), \
@@ -904,6 +910,32 @@ class TeamArchivePolicyTests(unittest.TestCase):
                     )
                 else:
                     probe.assert_not_called()
+
+    def test_hook_diagnostics_ledger_keeps_failures_and_consecutive_blocks_separate(self):
+        role = {'id': 'lead', 'mention': 'lead'}
+        shared = {'extension_id': 'archive', 'hook_event_name': 'PreInvocation'}
+        error = {'error_kind': 'http_status', 'http_status': 503, 'elapsed_ms': 120,
+                 'retryable': True, 'detail': 'HTTP 503'}
+        entries = [
+            {**shared, **error, 'kind': 'entry_failure'},
+            {**shared, **error, 'kind': 'jit_entry_failure'},
+            {**shared, 'kind': 'consecutive_block', 'reason': '等待登记', 'consecutive_denials': 2, 'fused': True},
+        ]
+        board = SimpleNamespace(bump_event_seq=Mock())
+        with patch.object(team_orchestrator.hook_bridge, 'get_policy_diagnostics', return_value=entries) as get, \
+                patch.object(teams, 'append_ledger_entry') as append:
+            team_orchestrator._record_worker_hook_diagnostics(board, 'root', role, 'worker')
+        get.assert_called_once_with(board, session_id='worker', root_session_id='root', clear=True)
+        board.bump_event_seq.assert_called_once()
+        self.assertEqual(len(append.call_args_list), 3)
+        messages = [call.args[2] for call in append.call_args_list]
+        for message, title in zip(messages, ('入口策略请求失败', '同轮入口补查失败')):
+            self.assertIn(title, message)
+            for key, value in error.items():
+                self.assertIn(f'{key}={value}', message)
+        self.assertEqual(messages[-1], '@lead 的 PreInvocation 被扩展 archive 连续拦截（2 次，已熔断）。原因：等待登记')
+        self.assertEqual([call.kwargs['meta']['kind'] for call in append.call_args_list],
+                         ['entry_failure', 'jit_entry_failure', 'consecutive_block'])
 
     def test_new_antigravity_worker_uses_role_metadata_and_hook_delegation_response(self):
         for index, receipt in enumerate(({'l4_blocked': True}, {})):

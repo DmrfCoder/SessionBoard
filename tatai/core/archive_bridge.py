@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
-from http.client import HTTPException
+from dataclasses import dataclass, field, replace
+import errno
+from functools import partial
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, RemoteDisconnected
+from io import BufferedReader, RawIOBase
 from itertools import chain
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
+import socket
 from stat import S_ISREG
 from threading import Lock
 from time import monotonic
@@ -40,6 +45,16 @@ _BINDING_BACKOFF_TTL = 15
 _BINDING_CACHE_LOCK = Lock()
 _BINDING_CACHE = OrderedDict()
 _BINDING_BACKOFF = {}
+
+
+@dataclass(frozen=True)
+class TransportResult:
+    data: dict | None = None
+    error_kind: str | None = None
+    http_status: int | None = None
+    detail: str = ''
+    elapsed_ms: int = 0
+    retryable: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,15 +210,99 @@ class _NoRedirect(urllib_request.HTTPRedirectHandler):
         return None
 
 
-def _open_json_request(extension, parsed, route, token, timeout, *, body=None):
+def _remaining(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError('Request timed out')
+    return seconds
+
+
+class _DeadlineReader(RawIOBase):
+    def __init__(self, raw, sock, deadline):
+        self.raw = raw
+        self.sock = sock
+        self.deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(_remaining(self.deadline))
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class _DeadlineResponse(HTTPResponse):
+    def __init__(self, sock, *args, deadline, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        # urllib's socket timeout is per read. Recompute it for each read of headers and body.
+        self.fp = BufferedReader(_DeadlineReader(self.fp.detach(), sock, deadline))
+
+
+class _DeadlineConnection:
+    def __init__(self, *args, deadline, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.deadline = deadline
+        self.response_class = partial(_DeadlineResponse, deadline=deadline)
+
+    def connect(self):
+        self.timeout = _remaining(self.deadline)
+        super().connect()
+
+    def send(self, data):
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if self.sock is not None:
+            self.sock.settimeout(_remaining(self.deadline))
+        super().send(data)
+
+
+class _DeadlineHTTPConnection(_DeadlineConnection, HTTPConnection):
+    pass
+
+
+class _DeadlineHTTPSConnection(_DeadlineConnection, HTTPSConnection):
+    pass
+
+
+class _DeadlineHTTPHandler(urllib_request.HTTPHandler):
+    def __init__(self, deadline):
+        super().__init__()
+        self.connection = partial(_DeadlineHTTPConnection, deadline=deadline)
+
+    def http_open(self, req):
+        return self.do_open(self.connection, req)
+
+
+class _DeadlineHTTPSHandler(urllib_request.HTTPSHandler):
+    def __init__(self, deadline):
+        super().__init__()
+        self.connection = partial(_DeadlineHTTPSConnection, deadline=deadline)
+
+    def https_open(self, req):
+        return self.do_open(self.connection, req, context=self._context)
+
+
+def _open_response(extension, parsed, route, token, timeout, *, body, deadline=None):
     headers = {'X-Board-Token': token, 'Host': parsed.netloc}
     if body is not None:
         headers['Content-Type'] = 'application/json'
     if extension.id is not None:
         headers['X-Tower-Extension-Id'] = extension.id.encode('utf-8')
     req = urllib_request.Request(extension.backend_url + route, data=body, headers=headers)
-    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
-    with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+    handlers = ()
+    if deadline is not None:
+        handlers = ((_DeadlineHTTPHandler(deadline),) if parsed.scheme == 'http'
+                    else (_DeadlineHTTPSHandler(deadline),))
+    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect(), *handlers)
+    return opener.open(req, timeout=timeout)
+
+
+def _open_json_request(extension, parsed, route, token, timeout, *, body=None):
+    with _open_response(extension, parsed, route, token, max(0.05, float(timeout)), body=body) as resp:
         raw = resp.read(_MAX_RESPONSE_BYTES + 1)
     if not raw or len(raw) > _MAX_RESPONSE_BYTES:
         return None
@@ -238,6 +337,100 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extensi
         return None
     except Exception:
         return None
+
+
+_ORIGINAL_POST_JSON = _post_json
+
+
+def _connection_failure(exc, status):
+    cause = exc.reason if isinstance(exc, urllib_error.URLError) else exc
+    code = getattr(cause, 'errno', None)
+    if isinstance(cause, ConnectionRefusedError) or code == errno.ECONNREFUSED:
+        kind, detail = 'connection_refused', 'Connection refused'
+    elif (isinstance(cause, (TimeoutError, socket.timeout)) or code == errno.ETIMEDOUT
+          or (isinstance(exc, urllib_error.URLError) and 'timed out' in str(cause).lower())):
+        kind, detail = 'timeout', 'Request timed out'
+    elif (isinstance(cause, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, RemoteDisconnected))
+          or code in {errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED}):
+        kind, detail = 'connection_reset', type(cause).__name__
+    else:
+        kind, detail = 'connection_error', type(cause).__name__
+    return TransportResult(error_kind=kind, http_status=status, detail=detail,
+                           retryable=kind != 'connection_refused')
+
+
+def _post_json_result(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
+    """POST to a loopback extension and retain the outcome and request duration."""
+    start = monotonic()
+    result = _send_json(path, payload, timeout, disabled, extension, start)
+    return replace(result, elapsed_ms=int((monotonic() - start) * 1000))
+
+
+def _send_json(path, payload, timeout, disabled, extension, start):
+    if (disabled is None and _is_disabled()) or disabled:
+        return TransportResult(error_kind='disabled', detail='Bridge disabled')
+    extension = extension or _legacy_extension()
+    if not extension.enabled:
+        return TransportResult(error_kind='disabled', detail='Extension disabled')
+    parsed = _validate_backend_url(extension.backend_url)
+    if parsed is None or not isinstance(path, str) or not isinstance(payload, dict):
+        return TransportResult(error_kind='invalid_config', detail='Invalid backend URL, route or payload')
+    route = path if path.startswith('/') else '/' + path
+    if not _valid_route(route):
+        return TransportResult(error_kind='invalid_config', detail='Invalid backend URL, route or payload')
+    try:
+        timeout = float(timeout)
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError('invalid timeout')
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return TransportResult(error_kind='invalid_config', detail='Invalid timeout or JSON payload')
+    status = None
+    try:
+        token = extension.read_token()
+        if not token:
+            return TransportResult(error_kind='missing_token', detail='Extension token unavailable')
+        deadline = start + timeout
+        with _open_response(extension, parsed, route, token, _remaining(deadline), body=body, deadline=deadline) as resp:
+            status = resp.status
+            if not 200 <= status < 300:
+                return _http_failure(status)
+            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        if not raw or len(raw) > _MAX_RESPONSE_BYTES:
+            return TransportResult(error_kind='invalid_response', http_status=status,
+                                   detail='Empty response' if not raw else 'Response exceeds size limit')
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (ValueError, RecursionError):
+            return TransportResult(error_kind='invalid_json', http_status=status, detail='Malformed JSON response')
+        if not isinstance(data, dict):
+            return TransportResult(error_kind='invalid_response', http_status=status, detail='Expected a JSON object')
+        return TransportResult(data=data, http_status=status)
+    except urllib_error.HTTPError as exc:
+        exc.close()
+        return _http_failure(exc.code)
+    except (OSError, HTTPException) as exc:
+        return _connection_failure(exc, status)
+    except Exception as exc:
+        return TransportResult(error_kind='unexpected_error', http_status=status, detail=type(exc).__name__)
+
+
+def _http_failure(status):
+    if 300 <= status < 400:
+        return TransportResult(error_kind='redirect_blocked', http_status=status, detail='HTTP redirect blocked')
+    return TransportResult(error_kind='http_status', http_status=status, detail=f'HTTP {status}',
+                           retryable=status in {408, 429} or 500 <= status < 600)
+
+
+def post_json_result(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
+    if _post_json is _ORIGINAL_POST_JSON:
+        return _post_json_result(path, payload, timeout=timeout, disabled=disabled, extension=extension)
+    start = monotonic()
+    data = _post_json(path, payload, timeout=timeout, disabled=disabled, extension=extension)
+    elapsed_ms = int((monotonic() - start) * 1000)
+    if isinstance(data, dict):
+        return TransportResult(data=data, elapsed_ms=elapsed_ms)
+    return TransportResult(error_kind='unavailable', detail='No policy response', elapsed_ms=elapsed_ms)
 
 
 def _get_json_with_status(path, params, timeout, *, extension, token):

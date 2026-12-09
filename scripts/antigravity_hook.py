@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import time
 
@@ -36,7 +37,9 @@ MAX_WAIT = 61 * 60
 POLL_INTERVAL = 1.0
 UNREACHABLE_GRACE = 60
 INITIAL_QUESTION_RETRY_GRACE = 20
-ENTRY_POST_TIMEOUT = 6.5
+ENTRY_POST_TIMEOUT = 8.0
+BLOCKING_POST_TIMEOUT = 5.0
+DEFAULT_POST_TIMEOUT = 4.0
 ENTRY_TIMEOUT_EVENTS = {'PreInvocation', 'UserPromptSubmit'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 REREGISTER_EVENTS = {'PreToolUse'}
@@ -81,7 +84,7 @@ def _fast_post_timeout(payload):
     event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
     if isinstance(event_name, str) and event_name in ENTRY_TIMEOUT_EVENTS:
         return ENTRY_POST_TIMEOUT
-    return 5.0 if _is_blocking_question_hook(event_name, payload) else 3.0
+    return BLOCKING_POST_TIMEOUT if event_name in DECISION_EVENTS else DEFAULT_POST_TIMEOUT
 
 
 def _try_fast_post(payload, data_dir=None):
@@ -89,7 +92,7 @@ def _try_fast_post(payload, data_dir=None):
 
     Returns `(response_dict, token)` on HTTP 200, or `(None, None)` when disabled,
     unconfigured, or unreachable so the caller falls back to `ensure_server`.
-    HTTP 400/403 errors propagate so bad payloads or rejected tokens are not spooled.
+    HTTP 400/403 and non-question timeouts propagate without replay or spooling.
     """
     base_dir = DATA_DIR if data_dir is None else Path(data_dir)
     if (base_dir / 'service-disabled.json').is_file():
@@ -103,6 +106,10 @@ def _try_fast_post(payload, data_dir=None):
     try:
         value = post('/internal/antigravity-hooks', payload, token, timeout=_fast_post_timeout(payload))
     except Exception as exc:
+        # The server may have accepted this POST; do not replay or spool it.
+        if (isinstance(exc, (TimeoutError, socket.timeout))
+                and not _is_blocking_question_hook(payload.get('hookEventName'), payload)):
+            raise
         if str(exc).endswith(('HTTP 400', 'HTTP 403')):
             raise
         return None, None
@@ -257,7 +264,7 @@ def main():
                             '/internal/antigravity-hooks',
                             payload,
                             token,
-                            timeout=max(5.0, _fast_post_timeout(payload)),
+                            timeout=_fast_post_timeout(payload),
                         )
                         posted = True
                         output = _resolve_response(value, token, parent, payload)
@@ -281,6 +288,8 @@ def main():
         if (
             not posted
             and isinstance(payload, dict)
+            and not (isinstance(exc, (TimeoutError, socket.timeout))
+                     and not _is_blocking_question_hook(event_name, payload))
             and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
         ):
             _spool_observation(payload)

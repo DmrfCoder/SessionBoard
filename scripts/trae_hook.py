@@ -24,6 +24,7 @@ _DEFAULT_DATA_DIR = (
 )
 
 DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
+ENTRY_POST_TIMEOUT = 8.0
 
 
 def _spool_observation(payload):
@@ -66,7 +67,7 @@ def main():
             return
         workspace_ok = True
         token=(DATA_DIR/'token').read_text().strip()
-        client=http.client.HTTPConnection('127.0.0.1',int(os.environ.get(_ENV_PORT,_DEFAULT_PORT)),timeout=8)
+        client=http.client.HTTPConnection('127.0.0.1',int(os.environ.get(_ENV_PORT,_DEFAULT_PORT)),timeout=ENTRY_POST_TIMEOUT)
         try:
             client.request('POST','/internal/trae-hooks',body=json.dumps(payload,ensure_ascii=False).encode(),
                            headers={'Content-Type':'application/json','X-Board-Token':token})

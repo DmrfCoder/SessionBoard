@@ -1,4 +1,5 @@
 """Policy merging, team isolation and transport failure cases for Tower's Hook gateway."""
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
@@ -172,7 +173,7 @@ class HookBridgeTests(unittest.TestCase):
                 patch.object(hook_bridge, 'INITIAL_ENTRY_TIMEOUT', 0.09), patch('sys.stderr', StringIO()):
             self.assertEqual(self.request('UserPromptSubmit'), {'context': '健康上下文'})
             self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
-            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝', 'enforced': False})
+            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝\n\n慢扩展拒绝', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', fast.requests[-1]['body'])
             self.assertTrue(slow.requests[-1]['body']['entry_policy_degraded'])
             slow_token = self.data / 'slow.token'
@@ -195,7 +196,12 @@ class HookBridgeTests(unittest.TestCase):
         self.addCleanup(server.close)
         self.register_extension('archive', server)
 
-        self.request('UserPromptSubmit')
+        with patch('sys.stderr', StringIO()) as stderr:
+            self.request('UserPromptSubmit')
+        self.assertEqual(len(server.requests), 2)
+        self.assertGreater(server.requests[0]['body']['client_timeout_ms'],
+                           server.requests[1]['body']['client_timeout_ms'])
+        self.assertIn('http_status=503', stderr.getvalue())
         for fields in ({'enforce': True}, {'team_turn_read_only': True}):
             with self.subTest(fields=fields):
                 self.assertEqual(self.request('PreToolUse', **fields),
@@ -205,10 +211,50 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertNotIn('entry_policy_degraded', body)
 
         with patch('sys.stderr', new_callable=StringIO):
+            self.assertEqual(self.request('PreToolUse', enforce=False), {'block': '扩展拒绝', 'enforced': False})
             self.assertEqual(self.request('PreToolUse', enforce=False), {})
         body = server.requests[-1]['body']
         self.assertNotIn('enforce', body)
         self.assertIs(body.get('entry_policy_degraded'), True)
+
+    def test_transport_retry_uses_remaining_budget_and_skips_other_failures(self):
+        bridge = hook_bridge.archive_bridge
+        endpoint = bridge._legacy_extension()
+        payload = {'client_timeout_ms': 1500}
+        for kind, retryable, elapsed, retries in (
+            ('http_status', True, 0.1, 1), ('connection_reset', True, 0.1, 1),
+            ('connection_error', True, 0.1, 1), ('http_status', True, 1.16, 0),
+            ('http_status', False, 0.1, 0), ('connection_refused', False, 0.1, 0),
+            ('timeout', True, 0.1, 0),
+        ):
+            with self.subTest(kind=kind, retryable=retryable, elapsed=elapsed):
+                now = 0.0
+                failure = bridge.TransportResult(error_kind=kind, retryable=retryable)
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def send(path, request, *, timeout, **kwargs):
+                    if now == 0:
+                        self.assertEqual(timeout, 1.5)
+                        advance(elapsed)
+                    else:
+                        self.assertAlmostEqual(timeout, 1.32)
+                        self.assertEqual(request['client_timeout_ms'], 1320)
+                        advance(timeout)
+                    return failure
+
+                with patch.object(bridge, 'post_json_result', side_effect=send) as post, \
+                        patch.object(hook_bridge, 'monotonic', lambda: now), \
+                        patch.object(hook_bridge, 'sleep', side_effect=advance) as wait:
+                    result = hook_bridge._request_extension(endpoint, payload)
+                self.assertEqual(post.call_count, 1 + retries)
+                self.assertEqual(wait.call_count, retries)
+                self.assertEqual(result.error_kind, kind)
+                self.assertLessEqual(now, 1.5)
+                if retries:
+                    self.assertEqual(result.elapsed_ms, 1500)
 
     def test_stop_fuse_releases_only_the_extension_that_repeats(self):
         self.register_extension('a')
@@ -590,8 +636,12 @@ class HookBridgeTests(unittest.TestCase):
                         fields.update(team_root_session_id=ROOT, team_role_id=role_id, is_coordinator=True,
                                       team_permission_mode='read_only', team_role_read_only=True)
                     shell_fields = dict(fields, tool_name=shell, tool_input={'command': 'git add report.txt'})
-                    with patch.object(hook_bridge.archive_bridge, '_open_json_request',
-                                      return_value=allowed_response) as transport:
+                    response = Mock(status=200)
+                    response.__enter__ = Mock(return_value=response)
+                    response.__exit__ = Mock(return_value=False)
+                    response.read.return_value = json.dumps(allowed_response).encode()
+                    with patch.object(hook_bridge.archive_bridge, '_open_response',
+                                      return_value=response) as transport:
                         self.assertEqual(self.request('PreToolUse', **shell_fields), {})
                         self.assertEqual(transport.call_args.args[0].id, 'workflow')
                         payload = json.loads(transport.call_args.kwargs['body'])
@@ -604,10 +654,12 @@ class HookBridgeTests(unittest.TestCase):
                         for tool in ('write_to_file', 'Edit'):
                             self.assertEqual(self.request('PreToolUse', tool_name=tool, **fields), read_only)
 
-                        transport.return_value = {'output': {'decision': 'deny', 'reason': denied['block']}}
+                        response.read.return_value = json.dumps({'output': {
+                            'decision': 'deny', 'reason': denied['block'],
+                        }}).encode()
                         for _ in range(4):
                             self.assertEqual(self.request('PreToolUse', **shell_fields), denied)
-                        transport.return_value = None
+                        response.read.return_value = b''
                         for _ in range(4):
                             self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
                         for error in (ConnectionRefusedError, TimeoutError, RuntimeError):
@@ -947,7 +999,7 @@ class HookBridgeTests(unittest.TestCase):
                                      flags)
                     self.assertEqual(actual, expected)
 
-    def test_antigravity_entry_failure_survives_empty_invocation_until_context(self):
+    def test_antigravity_entry_failure_recovers_on_empty_invocation(self):
         agy = {'provider': 'antigravity', 'prompt': '检查 CPU'}
         with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post, \
                 patch('sys.stderr', new_callable=StringIO) as stderr:
@@ -957,16 +1009,17 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', invocation_num=2, **agy), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'decision': 'deny', 'reason': '请先登记'}
-            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {})
-            self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
+            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy),
+                             {'block': '请先登记', 'enforced': False})
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'decision': 'continue', 'reason': '请先登记'}
-            self.assertEqual(self.request('Stop', **agy), {})
-            self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
+            self.assertEqual(self.request('Stop', **agy), {'block': '请先登记', 'enforced': False})
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             self.assertEqual(post.call_args.args[1]['client_timeout_ms'], 1500)
-            self.assertEqual(stderr.getvalue().count('suppressed external block'), 2)
+            self.assertIn('entry_failure', stderr.getvalue())
             post.return_value = {'additionalContext': '登记步骤'}
             self.assertEqual(self.request('PreInvocation', invocation_num=3, **agy), {'context': '登记步骤'})
-            self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'decision': 'deny', 'reason': '请先登记'}
             self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {'block': '请先登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
@@ -978,8 +1031,8 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第一条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {})
-            self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
@@ -996,7 +1049,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'decision': 'block', 'reason': '未登记'}
             self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
 
-    def test_antigravity_empty_invocation_requires_a_new_turn_after_stop(self):
+    def test_antigravity_empty_invocation_can_recover_after_stop(self):
         agy = {'provider': 'antigravity', 'prompt': '继续'}
         with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post:
             self.assertEqual(self.request('PreInvocation', execution_num=1, invocation_num=1, **agy), {})
@@ -1005,12 +1058,12 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', execution_num=1, invocation_num=2, **agy), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             self.assertEqual(self.request('PreInvocation', execution_num=2, invocation_num=1, **agy), {})
-            self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'decision': 'continue', 'reason': '未登记'}
             self.assertEqual(self.request('Stop', **agy), {'block': '未登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
-    def test_session_start_recovers_policy_and_disabled_bridge_does_not_degrade(self):
+    def test_session_start_failure_does_not_degrade_tool_or_prompt_policy(self):
         with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post, \
                 patch('sys.stderr', new_callable=StringIO):
             with patch.dict('os.environ', {'LARKAI_HOOK_BRIDGE_DISABLED': '1'}):
@@ -1021,11 +1074,159 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = None
             self.assertEqual(self.request('SessionStart'), {})
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {})
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'ok': True, 'output': {}}
-            self.assertEqual(self.request('SessionStart'), {})
+            self.assertEqual(self.request('UserPromptSubmit', prompt='正式入口'), {})
+            self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
             self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
+        record, = [row for row in hook_bridge.get_policy_diagnostics(self.board) if row['kind'] == 'entry_failure']
+        self.assertEqual((record['kind'], record['hook_event_name']), ('entry_failure', 'SessionStart'))
+
+    def test_degraded_gate_modes_and_thresholds(self):
+        self.register_extension('policy')
+        for name, gate, reasons, expected in (
+            ('PreToolUse', {}, ('',), (None,)),
+            ('Stop', {}, ('',), (None,)),
+            ('PreToolUse', {}, ('甲', '乙'), ('甲', None)),
+            ('Stop', {'output': {'gate_mode': 'unknown'}}, ('甲', '乙'), ('甲', None)),
+            ('PreToolUse', {'gate_mode': 'self_contained'}, ('甲', '甲', '甲'), ('甲', '甲', None)),
+            ('Stop', {'output': {'hookSpecificOutput': {'gate_mode': 'self_contained'}}},
+             ('甲', '乙', '丙', '丁'), ('甲', '乙', '丙', None)),
+            ('PreToolUse', {'gate_mode': 'self_contained', 'output': {
+                'gate_mode': 'advisory', 'hookSpecificOutput': {'gate_mode': 'default'},
+            }}, ('参考做法',), (None,)),
+            ('Stop', {'gate_mode': 'advisory'}, ('参考做法',), (None,)),
+        ):
+            with self.subTest(name=name, gate=gate, reasons=reasons), \
+                    patch.object(hook_bridge, '_request_extension', return_value=None) as post, \
+                    patch('sys.stderr', StringIO()) as stderr:
+                self.request('UserPromptSubmit', prompt='入口失败')
+                for reason, block in zip(reasons, expected):
+                    post.return_value = {
+                        **gate, 'output': {**gate.get('output', {}), 'decision': 'deny',
+                                           'reason': reason, 'additionalContext': '建议上下文'},
+                    }
+                    result = self.request(name)
+                    self.assertEqual(result.get('block'), block)
+                    self.assertEqual(result['context'], '建议上下文')
+                if not reasons[0]:
+                    self.assertIn('suppressed unactionable external block after entry policy failure', stderr.getvalue())
+                self.request('Interrupt')
+
+    def test_advisory_legacy_stop_reason_is_context_on_entry_and_enforced_when_required(self):
+        advisory = {'continue': False, 'stopReason': '登记指引', 'gate_mode': 'advisory'}
+        with patch.object(hook_bridge, '_request_extension', return_value=advisory) as post:
+            self.assertEqual(self.request('PreInvocation', provider='antigravity'), {'context': '登记指引'})
+            for _ in range(5):
+                self.assertEqual(self.request('PreToolUse', provider='antigravity', enforce=True),
+                                 {'stop_reason': '登记指引', 'enforced': True})
+            post.return_value = {**advisory, 'additionalContext': '只读上下文'}
+            self.assertEqual(hook_bridge.runner_read_only_denial(
+                self.board, ROOT, 'antigravity', ROOT, 'Bash', {'command': 'git status'},
+            ), '登记指引')
+
+    def test_jit_entry_recovers_once_with_concurrent_tool_hooks(self):
+        TransportResult = hook_bridge.archive_bridge.TransportResult
+        slow = TransportResult(error_kind='timeout', retryable=True, elapsed_ms=5000, detail='timed out')
+        for provider in ('codex', 'claude', 'trae', 'antigravity'):
+            with self.subTest(provider=provider), patch('sys.stderr', StringIO()):
+                started, release = threading.Event(), threading.Event()
+                entry = hook_bridge._prompt_entry_event(provider)
+
+                def respond(extension, payload):
+                    if payload['hook_event_name'] == entry:
+                        if payload['client_timeout_ms'] == 1000:
+                            started.set()
+                            if not release.wait(3):
+                                raise AssertionError('JIT did not release')
+                            return {'additionalContext': '登记上下文'}
+                        if payload['client_timeout_ms'] == 5000:
+                            return slow
+                    return {'ok': True, 'output': {}}
+
+                fields = {'provider': provider, 'turn_id': 'turn-1'}
+                with patch.object(hook_bridge, '_request_extension', side_effect=respond) as post, \
+                        ThreadPoolExecutor(max_workers=2) as pool:
+                    self.request(entry, prompt='原始用户请求', **fields)
+                    first = pool.submit(self.request, 'PreToolUse', **fields)
+                    try:
+                        self.assertTrue(started.wait(2))
+                        second = pool.submit(self.request, 'PreToolUse', **fields)
+                        self.assertEqual(second.result(timeout=2), {})
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(timeout=2), {} if provider == 'antigravity'
+                                     else {'context': '登记上下文'})
+                    guard = self.board._hook_policy_guard[((provider, ROOT), None)]
+                    self.assertTrue(guard.jit_entry_attempted)
+                    self.assertTrue(guard.initial_prompt_entry_settled)
+                    self.assertFalse(guard.entry_degraded)
+                    jit_calls = [call.args[1] for call in post.call_args_list
+                                 if call.args[1]['client_timeout_ms'] == 1000]
+                    self.assertEqual(len(jit_calls), 1)
+                    self.assertEqual(jit_calls[0]['prompt'], '原始用户请求')
+                    self.assertIsNone(jit_calls[0]['tool_input'])
+                    self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
+                    if provider == 'antigravity':
+                        self.assertEqual(guard.pending_recovery_context, ('登记上下文',))
+                        self.assertEqual(self.request(entry, **fields), {'context': '登记上下文'})
+                        self.assertEqual(self.request(entry, **fields), {})
+
+    def test_late_antigravity_recovery_cannot_repopulate_context_after_turn_ends(self):
+        for next_event in ('Stop', 'PreInvocation'):
+            with self.subTest(next_event=next_event), patch('sys.stderr', StringIO()):
+                fields = {'provider': 'antigravity', 'session_id': next_event}
+                timeout = hook_bridge.archive_bridge.TransportResult(error_kind='timeout', retryable=True)
+
+                def respond(extension, payload):
+                    if payload['client_timeout_ms'] == 5000:
+                        return timeout
+                    if payload['client_timeout_ms'] == 1000:
+                        self.request(next_event, execution_num=2, **fields)
+                        return {'additionalContext': '旧回合上下文'}
+                    return {'ok': True, 'output': {}}
+
+                with patch.object(hook_bridge, '_request_extension', side_effect=respond):
+                    self.request('PreInvocation', execution_num=1, **fields)
+                    self.request('PreToolUse', execution_num=1, **fields)
+                    self.assertEqual(self.request('PreInvocation', execution_num=2, **fields), {})
+                guard = self.board._hook_policy_guard[(('antigravity', next_event), None)]
+                self.assertFalse(guard.pending_recovery_context)
+
+    def test_entry_and_jit_failures_are_diagnosed_and_jit_is_not_repeated(self):
+        self.register_extension('policy')
+        transport = hook_bridge.archive_bridge.TransportResult(
+            error_kind='http_status', http_status=503, elapsed_ms=110, retryable=True, detail='HTTP 503',
+        )
+        with patch.object(hook_bridge, '_request_extension', return_value=transport) as post, \
+                patch('sys.stderr', StringIO()) as stderr:
+            self.request('UserPromptSubmit', prompt='入口')
+            self.request('PreToolUse', enforce=True)
+            self.request('PreToolUse', team_turn_read_only=True, tool_name='Edit')
+            with patch.object(hook_bridge, '_is_worktree_deploy_session', return_value=True):
+                self.request('PreToolUse')
+            self.request('PreToolUse')
+            self.request('PreToolUse')
+        self.assertEqual([call.args[1]['client_timeout_ms'] for call in post.call_args_list],
+                         [5000, 1500, 1500, 1000, 1500, 1500])
+        rows = hook_bridge.get_policy_diagnostics(self.board)
+        self.assertEqual([row['kind'] for row in rows], ['entry_failure', 'jit_entry_failure'])
+        for key, value in vars(transport).items():
+            if key != 'data':
+                self.assertEqual(stderr.getvalue().count(f'{key}={value!r}'), 2)
+                self.assertTrue(all(row[key] == value for row in rows))
+
+    def test_legacy_unconfigured_bridge_does_not_log_entry_failure(self):
+        TransportResult = hook_bridge.archive_bridge.TransportResult
+        with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()) as stderr:
+            for kind in ('disabled', 'missing_token'):
+                post.return_value = TransportResult(error_kind=kind)
+                self.request('SessionStart')
+                self.request('UserPromptSubmit')
+        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board), [])
 
     def test_degraded_guard_preserves_local_and_required_read_only_enforcement(self):
         local_reason = hook_bridge._READONLY_REASON

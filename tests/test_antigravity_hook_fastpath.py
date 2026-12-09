@@ -233,10 +233,12 @@ class AntigravityHookFastPathTests(unittest.TestCase):
 
     def test_fast_post_and_fallback_use_event_timeouts(self):
         cases = (
-            ('PreInvocation', {}, 6.5, 6.5),
-            ('UserPromptSubmit', {}, 6.5, 6.5),
-            ('PostInvocation', {}, 3.0, 5.0),
+            ('PreInvocation', {}, 8.0, 8.0),
+            ('UserPromptSubmit', {}, 8.0, 8.0),
+            ('PostInvocation', {}, 4.0, 4.0),
             ('PreToolUse', {'toolCall': {'name': 'ask_question'}}, 5.0, 5.0),
+            ('PreToolUse', {'toolCall': {'name': 'read_file'}}, 5.0, 5.0),
+            ('Stop', {}, 5.0, 5.0),
         )
         output = {'decision': 'deny', 'reason': 'ok'}
         for event, fields, fast_timeout, fallback_timeout in cases:
@@ -255,6 +257,47 @@ class AntigravityHookFastPathTests(unittest.TestCase):
                     [fast_timeout, fallback_timeout],
                 )
                 ensure.assert_called_once()
+
+    def test_fast_post_timeouts_do_not_replay_or_spool(self):
+        for event in ('PreInvocation', 'PostInvocation', 'PreToolUse', 'Stop'):
+            payload = {'hookEventName': event, 'toolCall': {'name': 'read_file'}}
+            for error in (TimeoutError('slow response'), socket.timeout('slow response')):
+                with self.subTest(event=event, error=type(error).__name__), \
+                        patch.object(antigravity_hook, 'post', side_effect=error) as post, \
+                        patch.object(service_control, 'ensure_server') as ensure, \
+                        patch.object(antigravity_hook, '_spool_observation') as spool:
+                    with self.assertRaises(type(error)):
+                        antigravity_hook._try_fast_post(payload, self.data)
+                    post.assert_called_once()
+                    post.reset_mock()
+                    rc, out, err = self._run_hook(json.dumps(payload).encode())
+                    self.assertEqual((rc, json.loads(out)), (0, antigravity_hook.default_output(event)))
+                    self.assertIn('unavailable: ' + type(error).__name__, err)
+                    post.assert_called_once()
+                    ensure.assert_not_called()
+                    spool.assert_not_called()
+
+    def test_fallback_post_timeout_is_not_spooled(self):
+        with patch.object(antigravity_hook, 'post', side_effect=[
+                ConnectionRefusedError('cold start'), TimeoutError('accepted but slow'),
+        ]) as post, patch.object(service_control, 'ensure_server', return_value=True) as ensure, \
+                patch.object(antigravity_hook, '_spool_observation') as spool:
+            rc, out, err = self._run_hook(b'{"hookEventName":"PreInvocation"}')
+        self.assertEqual((rc, json.loads(out)), (0, {}))
+        self.assertEqual(post.call_count, 2)
+        ensure.assert_called_once()
+        spool.assert_not_called()
+        self.assertIn('unavailable: TimeoutError', err)
+
+    def test_question_timeout_preserves_fallback_retry(self):
+        payload = {'hookEventName': 'PreToolUse', 'toolCall': {'name': 'ask_question'}}
+        with patch.object(antigravity_hook, 'post', side_effect=[
+                TimeoutError('slow question'), {'output': {'decision': 'deny', 'reason': 'answered'}},
+        ]) as post, patch.object(service_control, 'ensure_server', return_value=True) as ensure:
+            rc, out, _ = self._run_hook(json.dumps(payload).encode())
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'deny', 'reason': 'answered'}))
+        self.assertEqual(post.call_count, 2)
+        ensure.assert_called_once()
 
     def test_fast_post_http_400_and_403_skip_ensure_server_and_spool(self):
         for status in (400, 403):
@@ -312,19 +355,58 @@ class AntigravityHookClientFastPathTests(unittest.TestCase):
 
     def test_in_process_fast_path_uses_event_timeouts(self):
         cases = (
-            ('PreInvocation', {}, 6.5),
-            ('UserPromptSubmit', {}, 6.5),
-            ('PostInvocation', {}, 3.0),
+            ('PreInvocation', {}, 8.0),
+            ('UserPromptSubmit', {}, 8.0),
+            ('PostInvocation', {}, 4.0),
             ('PreToolUse', {'toolCall': {'name': 'ask_question'}}, 5.0),
+            ('PreToolUse', {'toolCall': {'name': 'read_file'}}, 5.0),
+            ('Stop', {}, 5.0),
         )
         for event, fields, timeout in cases:
             payload = {'hookEventName': event, **fields}
-            with self.subTest(event=event), patch.object(hook_client, '_post', return_value={}) as post:
+            with self.subTest(event=event), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(hook_client, '_post', return_value={}) as post:
                 handled, _, _ = hook_client._try_fast_path(
                     json.dumps(payload).encode(), None, event, os.getppid(), self.data,
                 )
                 self.assertTrue(handled)
                 post.assert_called_once_with('/internal/antigravity-hooks', payload, 'client-token', timeout=timeout)
+
+    def test_in_process_timeout_is_handled_without_subprocess_or_spool(self):
+        for event in ('PreInvocation', 'PostInvocation', 'PreToolUse', 'Stop'):
+            raw = json.dumps({'hookEventName': event}).encode()
+            for error in (TimeoutError('accepted but slow'), socket.timeout('accepted but slow')):
+                with self.subTest(event=event, error=type(error).__name__), \
+                        patch.object(hook_client, '_post', side_effect=error) as post, \
+                        patch.object(hook_client.subprocess, 'Popen') as popen, \
+                        patch.object(hook_spool, 'try_spool_event') as spool:
+                    self.assertEqual(hook_client._try_fast_path(
+                        raw, None, event, os.getppid(), self.data,
+                    ), (True, None, type(error).__name__))
+                    post.assert_called_once()
+                    post.reset_mock()
+                    rc, out, err = self._run_client(raw)
+                    self.assertEqual((rc, json.loads(out)), (0, json.loads(hook_client.default_bytes(event))))
+                    self.assertIn(('unavailable: ' + type(error).__name__).encode(), err)
+                    post.assert_called_once()
+                    popen.assert_not_called()
+                    spool.assert_not_called()
+
+    def test_in_process_blocking_question_timeout_falls_back_to_runtime_retry(self):
+        cases = (
+            ('PreToolUse', {'toolCall': {'name': 'ask_question'}}, False),
+            ('PreInvocation', {}, True),
+            ('PreToolUse', {'toolCall': {'name': 'read_file'}}, True),
+        )
+        for event, fields, handled in cases:
+            raw = json.dumps({'hookEventName': event, **fields}).encode()
+            for error in (TimeoutError('slow response'), socket.timeout('slow response')):
+                with self.subTest(event=event, fields=fields, error=type(error).__name__), \
+                        patch.object(hook_client, '_post', side_effect=error) as post:
+                    self.assertEqual(hook_client._try_fast_path(
+                        raw, None, event, os.getppid(), self.data,
+                    ), (handled, None, type(error).__name__ if handled else None))
+                    post.assert_called_once()
 
     def test_in_process_fast_path_emits_200_output_without_subprocess(self):
         seen = []

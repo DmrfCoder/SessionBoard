@@ -16,7 +16,7 @@ import time
 
 DATA = Path.home() / '.codex/session-board-ui'
 LONG_TIMEOUT = 62 * 60
-SHORT_TIMEOUT = 8
+SHORT_TIMEOUT = 10
 REWAKE_TIMEOUT = 86405
 REWAKE_EVENTS = {'Stop', 'StopFailure', 'SessionStart'}
 BOARD_MARKER = '【看板追问】'

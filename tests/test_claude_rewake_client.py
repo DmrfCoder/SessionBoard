@@ -223,9 +223,10 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(client.budget(b'{"hook_event_name":"Stop"}', rewake=True), 86405)
         self.assertEqual(client.budget(b'{"hook_event_name":"SessionStart"}', rewake=True), 86405)
         self.assertEqual(client.budget(b'{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}'), 3720)
-        self.assertEqual(client.budget(b'{"hook_event_name":"Stop"}'), 8)
-        self.assertEqual(client.budget(b'{"hook_event_name":"PermissionRequest"}'), 8)
-        self.assertEqual(client.budget(b'{"hook_event_name":"SessionStart"}'), 8)
+        self.assertEqual(client.SHORT_TIMEOUT, 10)
+        self.assertEqual(client.budget(b'{"hook_event_name":"Stop"}'), client.SHORT_TIMEOUT)
+        self.assertEqual(client.budget(b'{"hook_event_name":"PermissionRequest"}'), client.SHORT_TIMEOUT)
+        self.assertEqual(client.budget(b'{"hook_event_name":"SessionStart"}'), client.SHORT_TIMEOUT)
 
     def test_wrapper_termination_kills_runtime_before_it_can_claim(self):
         ready, claimed = self.data / 'ready', self.data / 'claimed'
