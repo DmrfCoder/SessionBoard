@@ -594,6 +594,37 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(entries3[-1]['meta'], {'kind': 'design_confirm_dismissed', 'checkpoint_id': cp3_id})
         self.assertEqual(self.board.sessions[sid3]['last_event'], 'team_design_dismissed')
 
+    def test_cooperative_design_confirm_without_summary_persists_proposal_and_short_reason(self):
+        pause_reason = '@3-1 已完成方案规划，等待你确认后再开始编码。'
+        for index, body_length in enumerate((1500, 8100)):
+            with self.subTest(body_length=body_length):
+                sid = f'dc-coop-0002-4000-8000-00000000000{index}'
+                self._init_session(sid)
+                proposal = '### 改造方案\n\n**实现细节**\n\n' + '详' * body_length + '\n\n尾部 `verify()`'
+
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == '2-2':
+                        return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
+                    return (proposal + '\n<tower-design-confirm/>', 'w-31')
+
+                team_orchestrator.start_team_turn(
+                    self.board, sid, prompt='我们先梳理下改造方案', worker_executor=worker,
+                )
+                pub = self._wait_settled(sid)
+                self.assertEqual(pub['status'], 'paused_checkpoint')
+                cp = pub['checkpoint']
+                self.assertEqual(cp['kind'], 'design_confirm')
+                self.assertEqual(cp['reason'], pause_reason)
+                self.assertEqual(cp['summary'], proposal[:1200])
+                self.assertEqual(cp['feishu_summary'], proposal[:1399] + '…')
+                expected_proposal = proposal[:7999] + '…' if len(proposal) > 8000 else proposal
+                self.assertEqual(cp['design_proposal'], expected_proposal)
+
+                ledger = teams.list_ledger_entries(sid, data_dir=self.data)
+                self.assertEqual(ledger[-1]['entry_kind'], 'checkpoint')
+                self.assertEqual(ledger[-1]['text'], pause_reason)
+                self.assertEqual(ledger[-1]['meta']['design_proposal'], expected_proposal)
+
     def test_cooperative_design_confirm_tag_and_mixed_batch_and_mid_wave1_restart(self):
         # 1) Cooperative <tower-design-confirm/> pause (has_pending_wave=False) -> confirm -> runs Wave 1
         sid = 'dc-coop-0001-4000-8000-000000000001'
@@ -622,6 +653,12 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(cp['kind'], 'design_confirm')
         self.assertFalse(cp['has_pending_wave'])
         self.assertEqual(cp['summary'], '请拍板选项')
+        self.assertEqual(cp['reason'], '请拍板选项')
+        self.assertEqual(cp['design_proposal'], '请确认方案：\n- 选项1\n- 选项2')
+        self.assertEqual(cp['feishu_summary'], cp['design_proposal'])
+        ledger = teams.list_ledger_entries(sid, data_dir=self.data)
+        self.assertEqual(ledger[-1]['entry_kind'], 'checkpoint')
+        self.assertEqual(ledger[-1]['text'], '请拍板选项')
 
         team_orchestrator.start_team_turn(
             self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],

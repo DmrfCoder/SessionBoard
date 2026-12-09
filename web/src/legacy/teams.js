@@ -1726,6 +1726,12 @@ function normalizeTeamMention(raw, fallback = '3-1') {
   return cleaned || fallback;
 }
 
+function isLegacyDesignProposal(text) {
+  return /[\r\n]/.test(text)
+    || /^(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}$|(?:[-+*>]|\d+[.)])[ \t]|`{3,}|~{3,})/.test(text)
+    || /`+[^`]+`+|\*\*[^*]+\*\*|__[^_]+__|\|[^|]+\||<br\s*\/?>/i.test(text);
+}
+
 function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId) {
   const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
     && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
@@ -1755,20 +1761,26 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   textWrap.append(head);
 
   const summaryText = String(item?.text || tm.reason || '').trim();
-  if (summaryText && summaryText !== designProposal.trim()) {
+  const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
+  if (summaryText && summaryText !== effectiveProposal) {
     const summaryEl = document.createElement('div');
     summaryEl.className = 'team-design-summary';
-    summaryEl.textContent = summaryText;
+    if (typeof renderMarkdown === 'function') {
+      summaryEl.classList.add('markdown');
+      renderMarkdown(summaryEl, summaryText, [], {sessionId});
+    } else {
+      summaryEl.textContent = summaryText;
+    }
     textWrap.append(summaryEl);
   }
 
-  if (designProposal.trim()) {
+  if (effectiveProposal) {
     const proposal = document.createElement('div');
     proposal.className = 'team-design-proposal markdown';
     if (typeof renderMarkdown === 'function') {
-      renderMarkdown(proposal, designProposal, [], {sessionId});
+      renderMarkdown(proposal, effectiveProposal, [], {sessionId});
     } else {
-      proposal.textContent = designProposal;
+      proposal.textContent = effectiveProposal;
     }
     textWrap.append(proposal);
   }

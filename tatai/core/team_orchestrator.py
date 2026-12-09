@@ -10202,12 +10202,17 @@ def _run_dynamic_flow(
                             board, root_sid, current_role, res,
                             clear_active_worker=True, allow_mermaid=allow_mermaid,
                         )
-                    cp_summary = (res.get('design_confirm_summary') or res.get('clean_reply') or '')[:1200].strip()
-                    feishu_summary = cp_summary[:1399].rstrip() + '…' if len(cp_summary) > 1400 else cp_summary
+                    explicit_summary = (res.get('design_confirm_summary') or '').strip()
+                    proposal_raw = (res.get('clean_reply') or explicit_summary or '').strip()
+                    design_proposal = proposal_raw[:7999].rstrip() + '…' if len(proposal_raw) > 8000 else proposal_raw
+                    pause_reason = explicit_summary or f"@{current_role['mention']} 已完成方案规划，等待你确认后再开始编码。"
+                    cp_summary = (explicit_summary or design_proposal)[:1200].strip()
+                    raw_feishu = design_proposal or cp_summary
+                    feishu_summary = raw_feishu[:1399].rstrip() + '…' if len(raw_feishu) > 1400 else raw_feishu
                     checkpoint = _build_dynamic_guard_checkpoint(
                         kind='design_confirm',
                         target_role=current_role,
-                        reason=cp_summary or '方案已就绪，请确认后开始编码。',
+                        reason=pause_reason,
                         pending_instruction='用户已确认上述方案。请按确认后的方案输出 <tower-spec> 并派发编码、审查与验证工单直至交付。',
                         coordinator_role_id=None,
                         remaining_delegations=[],
@@ -10228,7 +10233,7 @@ def _run_dynamic_flow(
                             **checkpoint_progress(),
                             'summary': cp_summary,
                             'feishu_summary': feishu_summary,
-                            'design_proposal': '',
+                            'design_proposal': design_proposal,
                             'pending_wave_preview': [],
                             'has_pending_wave': False,
                             'design_coordinator_role_id': current_role['id'],
@@ -10239,7 +10244,7 @@ def _run_dynamic_flow(
                     return _record_dynamic_pause_checkpoint(
                         board, root_sid, checkpoint,
                         role_id=current_role['id'],
-                        ledger_text=cp_summary or '方案已就绪，等待用户确认后再开始编码。',
+                        ledger_text=pause_reason,
                     )
                 if design_gate_active and not turn_written_files:
                     if (

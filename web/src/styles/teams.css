@@ -261,6 +261,11 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-design-reason-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:620;background:#E0E7FF;color:#3730A3;border:1px solid #C7D2FE;white-space:nowrap}
 .team-design-resolved-badge{margin-inline-start:auto;display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--bg-muted,#F1F3F6);color:var(--text-secondary,#4B5563);border:1px solid var(--border-default,#E1E5EC);white-space:nowrap}
 .team-design-summary{font-size:12.5px;color:var(--text-secondary,#4B5563);line-height:1.5;white-space:pre-line}
+.team-design-summary.markdown{white-space:normal;overflow-wrap:anywhere}
+.team-design-summary.markdown>:is(p,ul,ol){margin-block:4px}
+.team-design-summary.markdown>:is(ul,ol){padding-inline-start:1.4em}
+.team-design-summary.markdown>:first-child{margin-block-start:0}
+.team-design-summary.markdown>:last-child{margin-block-end:0}
 .team-design-proposal{padding:10px 12px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid color-mix(in srgb,#6366F1 18%,var(--border-default,#E1E5EC));color:var(--text-primary,#111827);font-size:13px;line-height:1.55;max-height:360px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
 .team-design-proposal>:first-child{margin-top:0}
 .team-design-proposal>:last-child{margin-bottom:0}
@@ -564,11 +569,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .team-checkpoint-card.is-design-confirm.is-resolved{background:#181E29;border-color:#2E3748;border-inline-start-color:#64748B}
   .team-checkpoint-card.is-design-confirm .team-checkpoint-title,.team-design-wave-summary{color:#C7D2FE}
   .team-design-reason-pill,.team-design-wave-scope{background:#27315A;color:#C7D2FE;border-color:#43538C}
-  .team-checkpoint-card.is-design-confirm .team-design-proposal code:not(pre code):not(.file-code-ref){background:#222C3E;color:#EDF2FB;border:1px solid #37455E}
-  .team-checkpoint-card.is-design-confirm .team-design-proposal :is(a,a.file-ref,a.conv-ref,code.file-code-ref){color:#93C5FD}
-  .team-checkpoint-card.is-design-confirm .team-design-proposal :is(a.file-ref,a.conv-ref,code.file-code-ref){background:#141B29;border-color:#37455E}
-  .team-checkpoint-card.is-design-confirm .team-design-proposal :is(a.file-ref,a.conv-ref,code.file-code-ref):hover{background:#1E2E4D;border-color:#60A5FA;color:#BFDBFE}
-  .team-checkpoint-card.is-design-confirm .team-design-proposal tr:nth-child(even){background:#1E283D}
+  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) code:not(pre code):not(.file-code-ref){background:#222C3E;color:#EDF2FB;border:1px solid #37455E}
+  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a,a.file-ref,a.conv-ref,code.file-code-ref){color:#93C5FD}
+  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a.file-ref,a.conv-ref,code.file-code-ref){background:#141B29;border-color:#37455E}
+  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) :is(a.file-ref,a.conv-ref,code.file-code-ref):hover{background:#1E2E4D;border-color:#60A5FA;color:#BFDBFE}
+  .team-checkpoint-card.is-design-confirm :is(.team-design-proposal,.team-design-summary) tr:nth-child(even){background:#1E283D}
   .team-checkpoint-card.is-design-confirm .team-checkpoint-feedback{background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.35);color:#FCA5A5}
   .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send{background:#6366F1;border-color:#6366F1;color:#FFFFFF}
   .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send:hover:not(:disabled){background:#4F46E5;border-color:#4F46E5}

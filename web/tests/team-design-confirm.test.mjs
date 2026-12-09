@@ -299,9 +299,58 @@ test('design_confirm maps all reason pills cleanly and omits empty proposal/wave
       },
     }, 'team-1');
     assert.equal(card.querySelector('.team-design-reason-pill').textContent, expected);
+    assert.equal(card.querySelector('.team-design-summary'), null);
     assert.equal(card.querySelector('.team-design-proposal'), null);
     assert.equal(card.querySelector('details.team-design-wave-preview'), null);
   }
+});
+
+test('historical checkpoint text with Markdown renders once in the scrollable proposal', () => {
+  const task = makeDesignTask({status: 'completed'});
+  const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
+  const samples = [
+    '普通正文\n第二行',
+    '### 原方案',
+    '---',
+    '- 执行步骤',
+    '| 模块 | 改动 |',
+    '```js',
+    '检查 `verify()`',
+    '**确认选项**',
+    '第一行<br>第二行',
+    '### 原方案\n---\n**确认** `verify()`<br>\n\n| 模块 | 改动 |\n| --- | --- |\n| A | 兼容 |',
+  ];
+
+  for (const text of samples) {
+    const card = ctx.renderTeamEventCard({
+      text,
+      team_meta: {kind: 'checkpoint', checkpoint_kind: 'design_confirm', design_proposal: ''},
+    }, 'team-1');
+    const proposal = card.querySelector('.team-design-proposal');
+    assert.ok(proposal?.classList.contains('markdown'), text);
+    assert.equal(card.querySelector('.team-design-summary'), null);
+    assert.equal(markdownCalls.at(-1).el, proposal);
+    assert.equal(markdownCalls.at(-1).src, text);
+    assert.equal(markdownCalls.at(-1).opts.sessionId, 'team-1');
+  }
+  assert.equal(markdownCalls.length, samples.length);
+});
+
+test('design_confirm summary with inline Markdown uses the renderer when a proposal is present', () => {
+  const task = makeDesignTask({wavePreview: []});
+  const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
+  const text = '**推荐方案**：运行 `verify()`';
+  const card = ctx.renderTeamEventCard({
+    text,
+    team_meta: {kind: 'checkpoint', checkpoint_kind: 'design_confirm', checkpoint_id: 'cp-design-1'},
+  }, 'team-1');
+  const summary = card.querySelector('.team-design-summary');
+  assert.ok(summary?.classList.contains('markdown'));
+  assert.equal(markdownCalls.length, 2);
+  assert.equal(markdownCalls[0].el, summary);
+  assert.equal(markdownCalls[0].src, text);
+  assert.equal(markdownCalls[0].opts.sessionId, 'team-1');
+  assert.equal(markdownCalls[1].src, task.team.checkpoint.design_proposal);
 });
 
 test('historical/resolved design_confirm card hides active buttons and shows resolved badge', () => {
@@ -464,6 +513,7 @@ test('mobile dark-mode CSS preserves readable contrast for design_confirm markdo
   // Mobile inline code must inherit --bg-muted instead of hardcoding a light hex over dark containers.
   assert.match(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:var\(--bg-muted/);
   assert.doesNotMatch(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:#F4F4F5/i);
+  assert.match(teamsCss, /\.team-design-summary\.markdown\{white-space:normal;overflow-wrap:anywhere\}/);
 
   // Extract the dark-mode media block containing .team-checkpoint-card.is-design-confirm.
   const darkIdx = teamsCss.indexOf('@media(prefers-color-scheme:dark){\n  .team-gate-ruling-bar');
@@ -472,15 +522,15 @@ test('mobile dark-mode CSS preserves readable contrast for design_confirm markdo
 
   assert.match(
     darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal code:not\(pre code\):not\(\.file-code-ref\)\{[^}]*background:#222C3E;color:#EDF2FB/,
+    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) code:not\(pre code\):not\(\.file-code-ref\)\{[^}]*background:#222C3E;color:#EDF2FB/,
   );
   assert.match(
     darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal :is\(a,a\.file-ref,a\.conv-ref,code\.file-code-ref\)\{color:#93C5FD\}/,
+    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) :is\(a,a\.file-ref,a\.conv-ref,code\.file-code-ref\)\{color:#93C5FD\}/,
   );
   assert.match(
     darkBlock,
-    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal tr:nth-child\(even\)\{background:#1E283D\}/,
+    /\.team-checkpoint-card\.is-design-confirm :is\(\.team-design-proposal,\.team-design-summary\) tr:nth-child\(even\)\{background:#1E283D\}/,
   );
   assert.match(
     darkBlock,
