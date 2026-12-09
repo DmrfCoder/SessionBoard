@@ -15,6 +15,7 @@ import project_groups
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core.prompts import clean_automatic_title
 from tatai.hosts.codex.app import app_unread_ids, codex_task
 from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
 from tatai.hosts.origins import apply_session_origin
@@ -94,6 +95,11 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                 board.sessions.pop(session_id, None)
             elif is_team_worker and session_id in board.sessions:
                 board.sessions[session_id]['is_team_worker'] = True
+            elif not is_team_worker and session_id in board.sessions and board.sessions[session_id].get('is_team_worker'):
+                from tatai.core import worktree_integrator
+
+                if worktree_integrator.integrator_parent(board, session_id):
+                    board.sessions[session_id].pop('is_team_worker', None)
         for raw in lines:
             try:
                 record = json.loads(raw)
@@ -366,12 +372,10 @@ def refresh_display_metadata(board):
                             stale_ephemeral_candidates.append(session_id)
                             continue
                         thread = result.get('thread') or {}
-                        name = thread.get('name')
-                        if isinstance(name, str) and name.strip():
-                            clean_name = name.strip()
-                            if task.get('title') != clean_name:
-                                task['title'] = clean_name
-                                changed = True
+                        name = clean_automatic_title(thread.get('name'))
+                        if name and task.get('title') != name:
+                            task['title'] = name
+                            changed = True
                         cwd = thread.get('cwd') or task.get('cwd')
                         if isinstance(cwd, str) and task.get('cwd') != cwd:
                             task['cwd'] = cwd
@@ -464,7 +468,7 @@ def reconcile_observed_status(board):
         closed_trae_sids = set()
         try:
             import session_hosts
-            for row in session_hosts.observed_sessions():
+            for row in session_hosts.observed_sessions(include_prompt=False):
                 if row.get('provider') == 'trae' and row.get('open') == 0:
                     closed_trae_sids.add(row['session_id'])
         except Exception:

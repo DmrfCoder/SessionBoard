@@ -11,14 +11,19 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import session_hosts
 from tatai import paths
-from tatai.core import hook_bridge, teams
+from tatai.core import hook_bridge, team_orchestrator, teams, worktree_integrator
+from tatai.core.board import Board
+from tatai.web.handler import Handler
 from tatai.web.handlers import antigravity as antigravity_handler
+from tatai.web.handlers import worktree as worktree_handlers
+from tests.test_worktree_core import GitWorktreeFixture
 from tests.test_team_archive_policy import _MockLarkAIServer, _write_extension
 
 ROOT = 'root-session'
@@ -132,7 +137,7 @@ class HookBridgeTests(unittest.TestCase):
                           side_effect=lambda path, body, **kw: responses[kw['extension'].id]):
             result = hook_bridge.request_policy(self.board, event)
             self.assertEqual(result, {'block': '首因\n\n共享\n\n内层原因\n\n停止原因',
-                                      'context': '上下文 A\n\n上下文 B', 'goal_archive_step': 7})
+                                      'context': '上下文 A\n\n上下文 B', 'goal_archive_step': 7, 'enforced': False})
             rendered = hook_bridge.merge_output(event, {}, result)
             self.assertEqual(rendered['terminationBehavior'], 'terminate')
             self.assertEqual(rendered['injectSteps'][0]['errorMessage']['userMessage'], result['block'])
@@ -167,7 +172,7 @@ class HookBridgeTests(unittest.TestCase):
                 patch.object(hook_bridge, 'INITIAL_ENTRY_TIMEOUT', 0.09), patch('sys.stderr', StringIO()):
             self.assertEqual(self.request('UserPromptSubmit'), {'context': '健康上下文'})
             self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
-            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', fast.requests[-1]['body'])
             self.assertTrue(slow.requests[-1]['body']['entry_policy_degraded'])
             slow_token = self.data / 'slow.token'
@@ -179,6 +184,31 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(hook_bridge.request_policy(self.board, event)['block'], result['block'])
         (self.data / 'extensions' / 'slow.json').unlink()
         self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
+
+    def test_extension_http_request_preserves_enforcement_after_entry_degrades(self):
+        def respond(path, body, headers):
+            if body['hook_event_name'] == 'UserPromptSubmit':
+                return 503, {}
+            return 200, {'decision': 'deny', 'reason': '扩展拒绝'}
+
+        server = _MockLarkAIServer(handler_fn=respond)
+        self.addCleanup(server.close)
+        self.register_extension('archive', server)
+
+        self.request('UserPromptSubmit')
+        for fields in ({'enforce': True}, {'team_turn_read_only': True}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.request('PreToolUse', **fields),
+                                 {'block': '扩展拒绝', 'enforced': True})
+                body = server.requests[-1]['body']
+                self.assertIs(body.get('enforce'), True)
+                self.assertNotIn('entry_policy_degraded', body)
+
+        with patch('sys.stderr', new_callable=StringIO):
+            self.assertEqual(self.request('PreToolUse', enforce=False), {})
+        body = server.requests[-1]['body']
+        self.assertNotIn('enforce', body)
+        self.assertIs(body.get('entry_policy_degraded'), True)
 
     def test_stop_fuse_releases_only_the_extension_that_repeats(self):
         self.register_extension('a')
@@ -193,10 +223,122 @@ class HookBridgeTests(unittest.TestCase):
         with patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=policy), \
                 patch('sys.stderr', new_callable=StringIO) as stderr:
             for expected in ('同因\n\n另一个原因一', '同因\n\n另一个原因二', '另一个原因三'):
-                self.assertEqual(self.request('Stop'), {'block': expected})
+                self.assertEqual(self.request('Stop'), {'block': expected, 'enforced': False})
             self.assertEqual(self.request('Stop'), {})
         self.assertIn("'a'", stderr.getvalue())
         self.assertIn("'b'", stderr.getvalue())
+        for field in (f"session_id={ROOT!r}", f"root_session_id={ROOT!r}", "extension.id='a'",
+                      "provider=codex", "hook_event_name=Stop", "reason='同因'"):
+            self.assertIn(field, stderr.getvalue())
+        records = hook_bridge.get_policy_diagnostics(self.board, session_id=ROOT, root_session_id=ROOT)
+        self.assertEqual({row['extension_id'] for row in records if row['fused']}, {'a', 'b'})
+
+    def test_pretool_fuse_is_per_extension_and_latched_until_next_turn(self):
+        self.register_extension('a')
+        self.register_extension('b')
+        reasons = iter(('异因一', '异因二', '异因三', '异因四', '异因五', '新轮乙'))
+
+        def respond(path, payload, *, extension, **kwargs):
+            if payload['hook_event_name'] != 'PreToolUse':
+                return {'ok': True, 'output': {}}
+            reason = '同因' if extension.id == 'a' else next(reasons)
+            return {'decision': 'deny', 'reason': reason}
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=respond), \
+                patch('sys.stderr', new_callable=StringIO) as stderr:
+            expected = ('同因\n\n异因一', '同因\n\n异因二', '异因三', None)
+            for block in expected:
+                self.assertEqual(self.request('PreToolUse', turn_id='turn-1').get('block'), block)
+            self.request('PostToolUse')
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-2'),
+                             {'block': '同因\n\n新轮乙', 'enforced': False})
+        self.assertEqual(stderr.getvalue().count('released PreToolUse'), 2)
+        for field in (f"session_id={ROOT!r}", f"root_session_id={ROOT!r}", "extension.id='a'",
+                      "provider=codex", "hook_event_name=PreToolUse", "reason='同因'"):
+            self.assertIn(field, stderr.getvalue())
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id='other', clear=True), [])
+        rows = hook_bridge.get_policy_diagnostics(self.board, session_id=ROOT, root_session_id=ROOT, clear=True)
+        fused = [(row['extension_id'], row['consecutive_denials']) for row in rows if row['fused']]
+        self.assertEqual(fused, [('a', 3), ('b', 4)])
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board), [])
+
+    def test_pretool_progress_and_new_context_reset_only_the_rejection_streak(self):
+        denied = {'decision': 'deny', 'reason': '入口仍未完成'}
+        for progress, reply in (('PostToolUse', None), ('UserPromptSubmit', {'additionalContext': '继续方式'}),
+                                ('PreToolUse', {'decision': 'allow'})):
+            with self.subTest(progress=progress), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
+                post.return_value = denied
+                for _ in range(2):
+                    self.assertIn('block', self.request('PreToolUse'))
+                post.return_value = reply
+                self.request(progress)
+                post.return_value = denied
+                self.assertIn('block', self.request('PreToolUse'))
+                self.request('Interrupt')
+
+    def test_antigravity_fuse_resets_on_new_execution_without_a_stop(self):
+        with patch.object(hook_bridge.archive_bridge, '_post_json',
+                          return_value={'ok': True, 'output': {}}) as post, \
+                patch('sys.stderr', new_callable=StringIO):
+            agy = {'provider': 'antigravity', 'prompt': '检查'}
+            self.request('PreInvocation', execution_num=1, invocation_num=1, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            for _ in range(3):
+                self.request('PreToolUse', provider='antigravity')
+            post.return_value = {'ok': True, 'output': {}}
+            self.request('PreInvocation', execution_num=1, invocation_num=2, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            self.assertEqual(self.request('PreToolUse', provider='antigravity'), {})
+            post.return_value = {'ok': True, 'output': {}}
+            self.request('PreInvocation', execution_num=2, invocation_num=1, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            self.assertIn('block', self.request('PreToolUse', provider='antigravity'))
+
+    def test_soft_fuse_never_suppresses_enforced_or_local_policy(self):
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={
+            'decision': 'deny', 'reason': '强制检查',
+        }), patch('sys.stderr', new_callable=StringIO):
+            for _ in range(3):
+                policy = self.request('PreToolUse', tool_name='read_file')
+            self.assertEqual(policy, {})
+            for flag in ('enforce', 'workflow_read_only', 'team_turn_read_only',
+                         'team_worker_read_only', 'team_role_read_only'):
+                with self.subTest(flag=flag):
+                    for _ in range(4):
+                        policy = self.request('PreToolUse', tool_name='read_file', **{flag: True})
+                        self.assertEqual(policy, {'block': '强制检查', 'enforced': True})
+                    policy = self.request('PreToolUse', tool_name='Edit', **{flag: True})
+                    self.assertTrue(policy.get('enforced'))
+            event = self.event('PreToolUse', tool_name='Bash')
+            with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None):
+                self.assertEqual(hook_bridge.request_policy(self.board, event, require_response=True),
+                                 {'block': hook_bridge._READONLY_REASON, 'enforced': True})
+
+    def test_diagnostics_are_bounded_and_filter_cli_continuations_by_host_session(self):
+        self.enable_team()
+        teams.update_team_state(ROOT, turn_read_only=False)
+        with patch.object(hook_bridge, '_DIAGNOSTIC_LIMIT', 3), \
+                patch.object(hook_bridge.cli_continuations, 'root_for_child',
+                             side_effect=lambda sid, provider: WORKER if sid == 'child' else None), \
+                patch.object(hook_bridge.archive_bridge, '_post_json',
+                             return_value={'decision': 'deny', 'reason': '扩展拒绝'}), \
+                patch('sys.stderr', new_callable=StringIO):
+            for sid in ('other', 'child', 'child'):
+                self.request('Interrupt', session_id=sid)
+                for _ in range(3):
+                    self.request('PreToolUse', session_id=sid, team_permission_mode='write')
+            all_rows = hook_bridge.get_policy_diagnostics(self.board)
+            self.assertEqual(len(all_rows), 3)
+            all_rows[0]['reason'] = 'mutation outside the lock'
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board)[0]['reason'], '扩展拒绝')
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id=WORKER,
+                                                               root_session_id='other', clear=True), [])
+            rows = hook_bridge.get_policy_diagnostics(self.board, session_id=WORKER,
+                                                       root_session_id=ROOT, clear=True)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row['session_id'] == 'child' for row in rows))
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board), [])
 
     def enable_team(self):
         cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
@@ -422,6 +564,136 @@ class HookBridgeTests(unittest.TestCase):
             with self.subTest(invalid=invalid), patch.object(hook_bridge.archive_bridge, '_post_json', return_value=invalid):
                 self.assertEqual(self.apply(shell)['hookSpecificOutput']['permissionDecision'], 'deny')
                 self.assertEqual(self.apply(edit)['hookSpecificOutput']['permissionDecision'], 'deny')
+
+    def test_workflow_read_only_coordinators_use_registered_shell_policy(self):
+        self._enable_tiered_team()
+        self.register_extension('workflow', events=['PreToolUse'])
+        read_only = {'block': hook_bridge._READONLY_REASON, 'enforced': True}
+        denied = {'block': '策略拒绝命令', 'enforced': True}
+        allowed_response = {'output': {'decision': 'allow'}}
+        for role_id, worker_sid, provider, shell in (
+            ('2-2', WORKER, 'antigravity', 'run_command'),
+            ('3-1', ROOT, 'codex', 'Bash'),
+        ):
+            teams.bind_worker_session(ROOT, role_id, worker_sid, provider)
+            for cold_start in (False, True):
+                with self.subTest(role=role_id, cold_start=cold_start):
+                    sid = f'cold-{role_id}' if cold_start else worker_sid
+                    slot = {'role_id': role_id, 'worker_sid': sid, 'permission_mode': 'read_only', 'read_only': True}
+                    teams.update_team_state(
+                        ROOT, status='running', turn_id='workflow_check', turn_read_only=True,
+                        active_role_id=role_id, active_role_is_coordinator=True,
+                        active_worker_sid=None if cold_start else sid, active_roles=[] if cold_start else [slot],
+                    )
+                    fields = {'session_id': sid, 'provider': provider, 'turn_id': 'host-turn'}
+                    if cold_start:
+                        fields.update(team_root_session_id=ROOT, team_role_id=role_id, is_coordinator=True,
+                                      team_permission_mode='read_only', team_role_read_only=True)
+                    shell_fields = dict(fields, tool_name=shell, tool_input={'command': 'git add report.txt'})
+                    with patch.object(hook_bridge.archive_bridge, '_open_json_request',
+                                      return_value=allowed_response) as transport:
+                        self.assertEqual(self.request('PreToolUse', **shell_fields), {})
+                        self.assertEqual(transport.call_args.args[0].id, 'workflow')
+                        payload = json.loads(transport.call_args.kwargs['body'])
+                        self.assertEqual(payload['team_role_id'], role_id)
+                        self.assertIs(payload['is_coordinator'], True)
+                        self.assertIs(payload['team_turn_read_only'], True)
+                        self.assertIs(payload['team_worker_read_only'], False)
+                        self.assertIs(payload['team_role_read_only'], False)
+                        self.assertIs(payload['enforce'], True)
+                        for tool in ('write_to_file', 'Edit'):
+                            self.assertEqual(self.request('PreToolUse', tool_name=tool, **fields), read_only)
+
+                        transport.return_value = {'output': {'decision': 'deny', 'reason': denied['block']}}
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), denied)
+                        transport.return_value = None
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+                        for error in (ConnectionRefusedError, TimeoutError, RuntimeError):
+                            transport.side_effect = error
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+
+                    with patch.object(hook_bridge.archive_bridge, 'hook_extensions', return_value=[]):
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+
+    def test_workflow_coordinator_read_only_flags_and_explicit_worker_restriction(self):
+        self._enable_tiered_team()
+        self.register_extension('workflow')
+        teams.bind_worker_session(ROOT, '2-2', WORKER, 'antigravity')
+        teams.update_team_state(
+            ROOT, status='running', turn_id='workflow_check', turn_read_only=False,
+            active_role_id='2-2', active_role_is_coordinator=True, active_worker_sid=WORKER,
+            active_roles=[{'role_id': '2-2', 'worker_sid': WORKER, 'permission_mode': 'read_only', 'read_only': True}],
+        )
+        shell = dict(session_id=WORKER, provider='antigravity', tool_name='run_command',
+                     tool_input={'CommandLine': 'git add report.txt'})
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'decision': 'allow'}) as post:
+            for flag in ('workflow_read_only', 'enforce_workflow_read_only', 'team_turn_read_only'):
+                with self.subTest(flag=flag):
+                    self.assertEqual(self.request('PreToolUse', **shell, **{flag: True}), {})
+                    payload = post.call_args.args[1]
+                    self.assertTrue(payload['workflow_read_only'] or payload['team_turn_read_only'])
+                    self.assertIs(payload['team_worker_read_only'], False)
+                    self.assertIs(payload['team_role_read_only'], False)
+            for flags in ({}, {'team_turn_read_only': True, 'team_worker_read_only': True}):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.request('PreToolUse', **shell, **flags),
+                                     {'block': hook_bridge._WORKER_SHELL_REASON, 'enforced': True})
+                    payload = post.call_args.args[1]
+                    self.assertIs(payload['team_worker_read_only'], True)
+                    self.assertIs(payload['team_role_read_only'], not flags)
+
+    def test_workflow_read_only_workers_keep_local_shell_restrictions(self):
+        from tatai.core import final_gate
+
+        cfg = self._enable_tiered_team()
+        next(role for role in cfg['roles'] if role['id'] == '3-1')['permission_mode'] = 'read_only'
+        teams.update_team_session_config(ROOT, cfg)
+        self.register_extension('workflow')
+        cases = (
+            ('delegated-1-2', '1-2', {}, {}, False),
+            ('delegated-2-1', '2-1', {}, {}, False),
+            ('review', '2-2#review', {}, {}, False),
+            ('plan', '2-2#plan', {}, {}, False),
+            ('research', '2-2#research', {}, {}, False),
+            ('slot-id', '2-2', {'slot_id': '2-2#batch:1'}, {}, False),
+            ('action-mode', '2-2', {'action_mode': 'review'}, {}, False),
+            ('nested', '2-2', {}, {'session_id': 'nested-agent', 'subagent': True}, False),
+            ('app-final-gate', '2-2', {}, {'native_session_id': 'gate-conv'}, True),
+            ('static-read-only', '3-1', {}, {}, True),
+            ('non-workflow', '2-2', {}, {}, True),
+            ('root-delegated', '2-2', {}, {'root_board_sid': ROOT, 'team_role_id': '2-2#review'}, False),
+            ('cold-delegated', '2-2', {}, {'session_id': 'cold-delegate', 'team_root_session_id': ROOT,
+                                         'team_role_id': '2-2', 'team_action_mode': 'plan',
+                                         'team_permission_mode': 'read_only', 'team_role_read_only': True}, False),
+        )
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'decision': 'allow'}) as post, \
+                patch.object(final_gate, '_active_app_gates', {'gate-conv'}):
+            for name, role_key, slot_fields, event_fields, coordinator in cases:
+                with self.subTest(case=name):
+                    sid = ROOT if name == 'root-delegated' else f'worker-{name}'
+                    role_id = teams.base_role_id(role_key)
+                    teams.bind_worker_session(ROOT, role_key, sid, 'antigravity')
+                    slot = {'role_id': role_id, 'worker_sid': sid, 'permission_mode': 'read_only',
+                            'read_only': True, **slot_fields}
+                    teams.update_team_state(
+                        ROOT, status='running', turn_id='team-turn' if name == 'non-workflow' else 'workflow_check',
+                        turn_read_only=True, active_role_id=role_id, active_worker_sid=sid,
+                        active_role_is_coordinator=coordinator, active_roles=[slot],
+                    )
+                    fields = {'session_id': sid, 'root_board_sid': sid, **event_fields}
+                    if name == 'cold-delegated':
+                        fields.pop('root_board_sid')
+                    self.assertEqual(self.request(
+                        'PreToolUse', provider='antigravity', is_coordinator=name not in {'delegated-1-2', 'delegated-2-1'},
+                        tool_name='run_command', tool_input={'CommandLine': 'git add report.txt'}, **fields,
+                    ), {'block': hook_bridge._WORKER_SHELL_REASON, 'enforced': True})
+                    payload = post.call_args.args[1]
+                    self.assertIs(payload['is_coordinator'], coordinator)
+                    self.assertIs(payload['team_worker_read_only'], True)
+                    self.assertIs(payload['team_role_read_only'], True)
 
     def test_worker_read_only_shell_commands(self):
         mutates = hook_bridge._is_mutating_shell_command
@@ -696,7 +968,7 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', invocation_num=3, **agy), {'context': '登记步骤'})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'decision': 'deny', 'reason': '请先登记'}
-            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {'block': '请先登记'})
+            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {'block': '请先登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_user_prompt_failure_recovers_on_a_new_prompt_or_after_stop(self):
@@ -711,7 +983,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop'), {'block': '未登记'})
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
             post.return_value = None
@@ -722,7 +994,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop'), {'block': '未登记'})
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
 
     def test_antigravity_empty_invocation_requires_a_new_turn_after_stop(self):
         agy = {'provider': 'antigravity', 'prompt': '继续'}
@@ -735,7 +1007,7 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', execution_num=2, invocation_num=1, **agy), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'decision': 'continue', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop', **agy), {'block': '未登记'})
+            self.assertEqual(self.request('Stop', **agy), {'block': '未登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_session_start_recovers_policy_and_disabled_bridge_does_not_degrade(self):
@@ -745,7 +1017,7 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertEqual(self.request('SessionStart'), {})
             post.assert_not_called()
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {'block': '未登记'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
             post.return_value = None
             self.assertEqual(self.request('SessionStart'), {})
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
@@ -753,7 +1025,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('SessionStart'), {})
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {'block': '未登记'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
 
     def test_degraded_guard_preserves_local_and_required_read_only_enforcement(self):
         local_reason = hook_bridge._READONLY_REASON
@@ -768,7 +1040,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'decision': 'block', 'reason': '必须结束校验'}
             for _ in range(4):
                 result = hook_bridge.request_policy(self.board, self.event('Stop'), require_response=True)
-                self.assertEqual(result, {'block': '必须结束校验'})
+                self.assertEqual(result, {'block': '必须结束校验', 'enforced': True})
                 self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             for flag in ('workflow_read_only', 'team_turn_read_only'):
                 with self.subTest(flag=flag):
@@ -778,14 +1050,14 @@ class HookBridgeTests(unittest.TestCase):
                         self.board.followups.clear()
                         self.enable_team()
                     post.return_value = {'decision': 'allow'}
-                    self.assertEqual(self.request('PreToolUse', tool_name='Edit'), {'block': local_reason})
+                    self.assertEqual(self.request('PreToolUse', tool_name='Edit'), {'block': local_reason, 'enforced': True})
                     self.assertTrue(post.call_args.args[1][flag])
                     self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
                     post.return_value = None
-                    self.assertEqual(self.request('PreToolUse', tool_name='Bash'), {'block': local_reason})
+                    self.assertEqual(self.request('PreToolUse', tool_name='Bash'), {'block': local_reason, 'enforced': True})
                     post.return_value = {'decision': 'block', 'reason': '只读校验未完成'}
                     for _ in range(4):
-                        self.assertEqual(self.request('Stop'), {'block': '只读校验未完成'})
+                        self.assertEqual(self.request('Stop'), {'block': '只读校验未完成', 'enforced': True})
                         self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_stop_fuses_on_third_same_reason_or_fourth_changed_reason(self):
@@ -795,7 +1067,7 @@ class HookBridgeTests(unittest.TestCase):
                 with self.subTest(reasons=reasons):
                     for reason in reasons[:-1]:
                         post.return_value = {'decision': 'block', 'reason': reason}
-                        self.assertEqual(self.request('Stop'), {'block': reason})
+                        self.assertEqual(self.request('Stop'), {'block': reason, 'enforced': False})
                     post.return_value = {'decision': 'block', 'reason': reasons[-1]}
                     self.assertEqual(self.request('Stop'), {})
             self.assertEqual(stderr.getvalue().count('released Stop after repeated external blocks'), 2)
@@ -813,7 +1085,7 @@ class HookBridgeTests(unittest.TestCase):
                 with self.subTest(progress=name):
                     post.return_value = stop_block
                     for _ in range(2):
-                        self.assertEqual(self.request('Stop'), {'block': '未完成'})
+                        self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
                     post.reset_mock()
                     post.return_value = response
                     self.assertEqual(self.request(name), {})
@@ -821,16 +1093,16 @@ class HookBridgeTests(unittest.TestCase):
                         post.assert_not_called()
                         self.assertTrue(self.board._hook_policy_guard[(('codex', ROOT), None)].had_tool_progress)
                     post.return_value = stop_block
-                    self.assertEqual(self.request('Stop'), {'block': '未完成'})
+                    self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
                     post.return_value = {'decision': 'allow'}
                     self.assertEqual(self.request('Stop'), {})
 
     def test_tool_and_stop_deadlock_fuses_on_second_stop_without_progress(self):
         with patch.object(hook_bridge.archive_bridge, '_post_json') as post, \
                 patch('sys.stderr', new_callable=StringIO) as stderr:
-            for expected in ({'block': '暂不能结束'}, {}):
+            for expected in ({'block': '暂不能结束', 'enforced': False}, {}):
                 post.return_value = {'decision': 'deny', 'reason': '工具被拒'}
-                self.assertEqual(self.request('PreToolUse'), {'block': '工具被拒'})
+                self.assertEqual(self.request('PreToolUse'), {'block': '工具被拒', 'enforced': False})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
                 self.assertEqual(self.request('Stop'), expected)
             self.assertIn('released Stop after repeated tool/Stop denial', stderr.getvalue())
@@ -839,14 +1111,14 @@ class HookBridgeTests(unittest.TestCase):
         for name, provider in (('UserPromptSubmit', 'claude'), ('PreInvocation', 'antigravity')):
             with self.subTest(name=name), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
                 post.return_value = {'decision': 'deny', 'reason': '工具被拒'}
-                self.assertEqual(self.request('PreToolUse', provider=provider), {'block': '工具被拒'})
+                self.assertEqual(self.request('PreToolUse', provider=provider), {'block': '工具被拒', 'enforced': False})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
-                self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束'})
+                self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束', 'enforced': False})
                 post.return_value = {'additionalContext': '可执行的解锁步骤'}
                 self.assertEqual(self.request(name, provider=provider), {'context': '可执行的解锁步骤'})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
                 for _ in range(2):
-                    self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束'})
+                    self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束', 'enforced': False})
 
     def test_continuations_share_guard_and_background_and_subagents_are_isolated(self):
         def resolve(sid, provider):
@@ -856,8 +1128,8 @@ class HookBridgeTests(unittest.TestCase):
                 patch.object(hook_bridge.archive_bridge, '_post_json', return_value={
                     'decision': 'block', 'reason': '未完成',
                 }) as post, patch('sys.stderr', new_callable=StringIO):
-            self.assertEqual(self.request('Stop'), {'block': '未完成'})
-            self.assertEqual(self.request('Stop', session_id='cli-child'), {'block': '未完成'})
+            self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
+            self.assertEqual(self.request('Stop', session_id='cli-child'), {'block': '未完成', 'enforced': False})
             self.assertEqual(post.call_args.args[1]['host_session_id'], ROOT)
             post.reset_mock()
             for flag in ('async_rewake', 'isolated_background', 'ephemeral'):
@@ -1335,3 +1607,338 @@ class HookBridgeTests(unittest.TestCase):
                     payload = post.call_args.args[1]
                     self.assertEqual(payload['team_role_id'], role_id)
                     self.assertFalse(payload['is_coordinator'])
+
+    def _assert_antigravity_cold_start_policy(self, launch_fields, *, expect_external=False):
+        server = _MockLarkAIServer()
+        self.addCleanup(server.close)
+        self.register_extension('archive', server, events=['SessionStart', 'PreInvocation'])
+        self.board.lock = threading.Lock()
+        launch_id = 'dcbfd789-267e-425d-991a-5996de1c40bd'
+        request_id = 'launch_' + launch_id.replace('-', '')
+        launcher = antigravity_handler.antigravity_sidecar(self.board)
+        launcher.register_launch_request(request_id, launch_id)
+        launch = dict(session_id=None, transport='app_sidecar', created_at=time.time(),
+                      cwd=str(self.data), launch_req_id=request_id, **launch_fields)
+        self.board.antigravity_launches = {launch_id: launch}
+        native_id = '44ecdbcf-75a1-4cc4-bd7b-76beefb9e085'
+        handler = SimpleNamespace(
+            server=self.board, read_plugin_json=Mock(), send_json=Mock(),
+            antigravity_decide=Mock(return_value=({}, None, False, None)),
+            record_antigravity_activity=Mock(),
+        )
+        marker = antigravity_handler.antigravity_sessions.BOARD_MARKER
+        prompt = f'{marker}\n<session-board-request>{request_id}</session-board-request>\n部署验收'
+        with patch.object(session_hosts, 'DATA_DIR', self.data), \
+             patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'), \
+             patch.object(antigravity_handler.antigravity_sessions, 'GEMINI_HOME', self.data / 'gemini'), \
+             patch.object(hook_bridge.archive_bridge, 'notify_worker_delegation') as notify, \
+             patch.object(antigravity_handler, '_bind_antigravity_app_launch', return_value=None) as bind:
+            for name, fields in (
+                ('SessionStart', {'launchId': launch_id}),
+                ('PreInvocation', {'lastUserInput': prompt}),
+            ):
+                with self.subTest(event=name):
+                    launch.pop('delegation_notified', None)
+                    self.assertIsNone(launch['session_id'])
+                    handler.read_plugin_json.return_value = {
+                        'hookEventName': name, 'cwd': str(self.data),
+                        'conversationId': native_id, **({} if expect_external else fields),
+                    }
+                    antigravity_handler.AntigravityHandlers.handle_antigravity_hook(handler)
+                    self.assertEqual(handler.send_json.call_args.args[0], 200, handler.send_json.call_args)
+                    event = handler.antigravity_decide.call_args.args[0]
+                    self.assertEqual(event.get('launch_id'), None if expect_external else launch_id)
+                    if name == 'SessionStart':
+                        bind.assert_not_called()
+            notify.assert_not_called()
+            if expect_external:
+                bind.assert_not_called()
+            else:
+                bind.assert_called_once_with(self.board, launch_id, native_id, authoritative=True)
+        self.assertEqual([req['body']['hook_event_name'] for req in server.requests],
+                         ['SessionStart', 'PreInvocation'] if expect_external else [])
+
+    def test_antigravity_single_deploy_cold_start_skips_external_policy(self):
+        self._assert_antigravity_cold_start_policy({'worktree_deploy_source': 'integrator'})
+
+    def test_antigravity_team_deploy_cold_start_skips_external_policy(self):
+        from tatai.core import worktree_integrator
+        from tatai.storage.stores import WorktreeStore
+
+        store = self.board.worktree_store = WorktreeStore(self.data)
+        worktree_integrator.ensure_repo_integrator(store, self.data, host='team')
+        with store._write() as conn:
+            row = worktree_integrator._read_integrator(store, conn, str(self.data.resolve()))
+            worktree_integrator._save_batch(store, conn, row, {
+                'batch_id': 'cold-start-batch', 'batch_seq': 1,
+                'target_branch': 'main', 'target_commit': 'abc123',
+                'state': 'started', 'run_session_id': ROOT, 'launch_id': None, 'run_session_ids': [ROOT],
+                'started_at': time.time(), 'queued_at': time.time(),
+                'batch_size': 1, 'post_deploy_commit': None, 'sources': [],
+            }, new=True)
+
+        self._assert_antigravity_cold_start_policy({
+            'team_root_session_id': ROOT, 'team_role_id': '2-2', 'team_archive_mode': 'read_only',
+        })
+
+    def test_antigravity_manual_session_in_deploy_cwd_keeps_external_policy(self):
+        self._assert_antigravity_cold_start_policy(
+            {'worktree_deploy_source': 'integrator'}, expect_external=True,
+        )
+
+    def test_worktree_deploy_sessions_skip_external_hook_policies_while_keeping_local_guards(self):
+        from tatai.core import worktree_integrator
+        from tatai.storage.stores import WorktreeStore
+
+        server = _MockLarkAIServer('test-token', lambda path, payload, headers: (200, {
+            'decision': 'deny',
+            'reason': '请先让用户完成问题档案绑定选择',
+            'additionalContext': 'onboarding-popup',
+        }))
+        self.addCleanup(server.close)
+        self.register_extension('ai-coding-doc', server)
+
+        store = WorktreeStore(self.data)
+        self.board.worktree_store = store
+        repo = self.data / 'repo'
+        repo.mkdir()
+        integrator = worktree_integrator.ensure_repo_integrator(store, repo, host='team')
+        deploy_team_root = 'deploy-team-root'
+        deploy_worker_sid = 'deploy-worker-2-2'
+        deploy_reviewer_sid = 'deploy-worker-review'
+        launch_id = 'deploy-launch-1'
+        with store._write() as conn:
+            row = worktree_integrator._read_integrator(store, conn, str(repo.resolve()))
+            batch = {
+                'batch_id': 'batch-1', 'batch_seq': 1, 'target_branch': 'main', 'target_commit': 'abc123',
+                'state': 'started', 'run_session_id': deploy_team_root, 'launch_id': launch_id,
+                'run_session_ids': [deploy_team_root], 'batch_size': 1, 'job_ids': [],
+                'sources': [], 'source_sessions': [], 'started_at': time.time(), 'completed_at': None,
+                'queued_at': time.time(), 'message': '正在主仓执行部署与验收', 'post_deploy_commit': None,
+            }
+            worktree_integrator._save_batch(store, conn, row, batch, new=True)
+
+        teams.enable_team_session(deploy_team_root, teams.tiered_dev_preset())
+        teams.bind_worker_session(deploy_team_root, '2-2', deploy_worker_sid, 'antigravity')
+        teams.bind_worker_session(deploy_team_root, '2-2#review', deploy_reviewer_sid, 'antigravity')
+        teams.update_team_state(
+            deploy_team_root,
+            status='running',
+            active_role_id='2-2',
+            active_role_is_coordinator=True,
+            active_worker_sid=deploy_worker_sid,
+            active_roles=[
+                {'role_id': '2-2', 'worker_sid': deploy_worker_sid},
+                {'role_id': '2-2', 'worker_sid': deploy_reviewer_sid, 'action_mode': 'review',
+                 'permission_mode': 'read_only'},
+            ],
+        )
+
+        # Team deploy coordinator worker skips preflight & external hook policies completely.
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(
+            self.board, 'antigravity', deploy_worker_sid, root_session_id=deploy_team_root,
+        ))
+        self.assertEqual(self.request('PreInvocation', provider='antigravity', session_id=deploy_worker_sid), {})
+        self.assertEqual(
+            self.request('PreToolUse', provider='antigravity', session_id=deploy_worker_sid,
+                         tool_name='run_command', tool_input={'CommandLine': 'make macos-install'}),
+            {},
+        )
+        self.assertEqual(self.request('Stop', provider='antigravity', session_id=deploy_worker_sid), {})
+        self.assertEqual(server.requests, [])
+
+        # Read-only role inside a deploy team still keeps Tower's local write guard without external calls.
+        local_guard = self.request(
+            'PreToolUse', provider='antigravity', session_id=deploy_reviewer_sid,
+            tool_name='edit_file', tool_input={'Path': str(repo / 'README.md')},
+        )
+        self.assertEqual(local_guard.get('block'), hook_bridge._WORKER_FILE_REASON)
+        self.assertEqual(server.requests, [])
+
+        # Pending Antigravity deploy launch before bind_launch is also exempted.
+        pending_sid = 'deploy-pending-native-sid'
+        self.board.antigravity_launches = {
+            'pending-launch': {
+                'worktree_deploy_source': integrator['session_id'],
+                'session_id': pending_sid,
+            },
+        }
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'antigravity', pending_sid))
+        self.assertEqual(self.request('PreInvocation', provider='antigravity', session_id=pending_sid), {})
+        self.assertEqual(server.requests, [])
+
+        # Normal non-deploy sessions still evaluate external extensions as before.
+        normal = self.request('PreToolUse', provider='antigravity', session_id='normal-user-session',
+                              tool_name='run_command', tool_input={'CommandLine': 'ls'})
+        self.assertIn('请先让用户完成问题档案绑定选择', normal.get('block') or '')
+        self.assertEqual(len(server.requests), 1)
+
+
+class AntigravityDeployLaunchTests(GitWorktreeFixture):
+    def setUp(self):
+        super().setUp()
+        self.data.mkdir()
+        for name, value in {
+            'DATA_DIR': self.data,
+            'UPLOADS_DIR': self.data / 'uploads',
+            'DRAFTS_DIR': self.data / 'drafts',
+            'CREATED_THREADS_FILE': self.data / 'created-threads.json',
+        }.items():
+            self.enterContext(patch.object(paths, name, value))
+        self.enterContext(patch.object(session_hosts, 'DATA_DIR', self.data))
+        self.enterContext(patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'))
+        self.enterContext(patch.object(antigravity_handler.folder_picker, 'HOME', self.root))
+        self.enterContext(patch.object(antigravity_handler.antigravity_sessions,
+                                       'GEMINI_HOME', self.data / 'gemini'))
+        self.enterContext(patch.dict(os.environ, {
+            'LARKAI_HOOK_BRIDGE_DISABLED': '0',
+            'LARKAI_BRIDGE_DISABLED': '0',
+            'TOWER_HOOK_EXTENSIONS_DIR': str(self.data / 'extensions'),
+        }))
+        self.board = Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(self.board.server_close)
+        self.handler = worktree_handlers._session_launcher(self.board)
+        self.handler.read_plugin_json = Mock()
+        self.handler.send_json = Mock()
+
+    def _deployment(self, host):
+        row = worktree_integrator.ensure_repo_integrator(self.store, self.repo, host=host)
+        source = str(uuid.uuid4())
+        if host == 'team':
+            teams.enable_team_session(source, teams.tiered_dev_preset())
+        commit = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        batch = {
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 1, 'state': 'queued',
+            'target_branch': 'main', 'target_commit': commit, 'repo_root': str(self.repo),
+            'run_session_id': None, 'run_session_ids': [], 'launch_id': str(uuid.uuid4()),
+            'batch_size': 1, 'post_deploy_commit': None, 'job_ids': [], 'source_sessions': [],
+            'started_at': None, 'queued_at': time.time(), 'host': host,
+            'sources': [{
+                'session_id': source, 'host': host, 'title': '发布工单',
+                'branch_name': 'tower/source', 'target_branch': 'main', 'merged_commit': commit,
+                'request': {'deploy_summary': '部署主干'}, 'job_id': None, 'record_id': None,
+            }],
+        }
+        request = worktree_integrator._batch_request(row, batch, None)
+        self.assertEqual(request['host'], host)
+        lease = self.store.acquire_repo_lease(self.repo, holder_kind='deploy', holder_id=batch['batch_id'])
+        batch['lease_acquired_at'] = lease['acquired_at']
+        with self.store._write() as conn:
+            worktree_integrator._save_batch(self.store, conn, row, batch, new=True)
+        return worktree_handlers.WorktreeLaunch(
+            self.board, request, deployment=(row['session_id'], batch['launch_id'], batch),
+        )
+
+    def _hook(self, native_id, name, **fields):
+        self.handler.read_plugin_json.return_value = {
+            'hookEventName': name, 'conversationId': native_id, 'cwd': str(self.repo), **fields,
+        }
+        self.handler.send_json.reset_mock()
+        self.handler.handle_antigravity_hook()
+        self.handler.send_json.assert_called_once()
+        code, body = self.handler.send_json.call_args.args
+        self.assertEqual(code, 200, body)
+        return body
+
+    def _exercise_launch(self, launch_job, *, team=False):
+        def archive_policy(path, payload, headers):
+            name = payload['hook_event_name']
+            if name == 'PreInvocation':
+                return 200, {'additionalContext': '问题档案绑定弹窗'}
+            if name == 'PreToolUse':
+                return 200, {'decision': 'deny', 'reason': '等待问题档案绑定'}
+            return 200, {}
+
+        server = _MockLarkAIServer('archive-test-token', archive_policy)
+        self.addCleanup(server.close)
+        token = self.data / 'extension.token'
+        token.write_text(server.expected_token, encoding='utf-8')
+        _write_extension(self.data / 'extensions', 'archive', server.url, token,
+                         events=['SessionStart', 'PreInvocation', 'PreToolUse', 'Stop'])
+        native = str(uuid.uuid4())
+        manual_native = str(uuid.uuid4())
+        checked = []
+
+        def start(job, **kwargs):
+            self.assertEqual(job['cwd'], str(self.repo))
+            entry = antigravity_handler.antigravity_launches(self.board)[job['launch_id']]
+            self.assertIsNone(entry['session_id'])
+            self.assertRegex(job['launch_req_id'], r'^launch_[0-9a-f]{32}$')
+            self.assertIn(f"<session-board-request>{job['launch_req_id']}</session-board-request>", job['prompt'])
+            policy = teams.extract_team_archive_policy(job['prompt'])
+            self.assertEqual(policy['archive_mode'], 'skip_context')
+            self.assertIs(policy['user_input'], False)
+
+            tool = {'name': 'run_command', 'args': {'command': 'pwd'}}
+            manual = self._hook(manual_native, 'PreInvocation', lastUserInput='普通会话')
+            self.assertIn('问题档案绑定弹窗', json.dumps(manual['output'], ensure_ascii=False))
+            manual = self._hook(manual_native, 'PreToolUse', toolCall=tool)
+            self.assertIn('等待问题档案绑定', json.dumps(manual['output'], ensure_ascii=False))
+            self.assertIsNone(entry['session_id'])
+
+            self._hook(native, 'SessionStart')
+            self.assertIsNone(entry['session_id'])
+            self.assertEqual([req['body']['hook_event_name'] for req in server.requests],
+                             ['PreInvocation', 'PreToolUse', 'SessionStart'])
+            calls = len(server.requests)
+            invoked = self._hook(native, 'PreInvocation', lastUserInput=job['prompt'])
+            self.assertEqual(entry['session_id'], invoked['session_id'])
+            self.assertTrue(entry['bound_authoritative'])
+            self.assertEqual(self.board.sessions[entry['session_id']]['launch_id'], job['launch_id'])
+            tool_result = self._hook(native, 'PreToolUse', toolCall=tool)
+            with patch.object(antigravity_handler, 'wake_worktree_waiters') as wake_waiters:
+                stopped = self._hook(native, 'Stop')
+                wake_waiters.assert_called_once_with(self.board)
+            for outcome in (invoked, tool_result, stopped):
+                self.assertIsNone(outcome['wait'])
+                self.assertNotEqual(outcome['output'].get('decision'), 'deny')
+                self.assertNotIn('问题档案绑定', json.dumps(outcome['output'], ensure_ascii=False))
+            self.assertEqual(len(server.requests), calls)
+            checked.append(entry['session_id'])
+            return {'ok': True, 'conversation_id': native}
+
+        transport = team_orchestrator if team else antigravity_handler
+        with patch.object(transport, 'run_direct_agentapi_job', side_effect=start) as direct, \
+             patch.object(hook_bridge.archive_bridge, 'notify_worker_delegation') as notify:
+            result = launch_job()
+            direct.assert_called_once()
+            notify.assert_not_called()
+        self.assertEqual(len(checked), 1)
+        return result, checked[0]
+
+    def test_single_host_desktop_deploy_cold_start_through_launch(self):
+        launch = self._deployment('antigravity')
+        with patch.object(antigravity_handler, 'get_antigravity_transport_mode', return_value='app'), \
+             patch.object(antigravity_handler, 'direct_bridge_available', return_value=True), \
+             patch.object(antigravity_handler, 'resolve_project_id_for_cwd', return_value='test-project'):
+            (code, reply), worker_sid = self._exercise_launch(lambda: launch.run(self.handler))
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(reply['threadId'], worker_sid)
+
+    def test_team_desktop_deploy_cold_start_through_launch(self):
+        launch = self._deployment('team')
+        workers = []
+
+        def start_worker(board, root_sid, *, prompt, image_paths, image_ids):
+            config = teams.get_team_session(root_sid)['config']
+            role = next(role for role in teams.active_roles(config) if role['host'] == 'antigravity')
+            full_prompt, _ = teams.build_worker_prompt_with_delta(
+                root_sid, config, role, prompt, harness='app', user_input=False,
+            )
+            workers.append(team_orchestrator._launch_or_resume_antigravity_worker(
+                board, root_sid, role, str(self.repo), full_prompt, prompt, image_paths, None,
+                harness_override='app', archive_mode=teams.resolve_role_archive_mode(config, role),
+            ))
+
+        # Start the first worker synchronously so the simulated host's hook sequence
+        # runs before the launch reply, without running the rest of the team scheduler.
+        with patch.object(team_orchestrator, 'start_team_turn', side_effect=start_worker), \
+             patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {'direct': True})), \
+             patch.object(team_orchestrator, 'resolve_project_id_for_cwd', return_value='test-project'), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch('tatai.hosts.antigravity.app.schedule_hide_background_conversation'), \
+             patch('tatai.web.handlers.teams.claude_launch.is_trusted', return_value=True):
+            (code, reply), worker_sid = self._exercise_launch(lambda: launch.run(self.handler), team=True)
+        self.assertEqual(code, 201, reply)
+        self.assertEqual(workers, [(worker_sid, 0, 'app')])
+        self.assertEqual(teams.root_for_worker_session(worker_sid), reply['threadId'])

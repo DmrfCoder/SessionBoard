@@ -1,27 +1,48 @@
 // Model, effort and Antigravity transport settings of the composer.
 
+let modelCatalogRequest=null;
+
 async function loadModels(){
+  modelCatalogRequest?.abort();
   if(typeof isShareGuest==='function'&&isShareGuest())return;
-  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=new AbortController();
+  modelCatalogRequest=controller;
+  const stale=()=>controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch));
   try{
-    const response=await fetch('/api/models',{cache:'no-store'});
-    if(stale())return;
-    if(!response.ok)throw Error('model list');
-    const data=await readJson(response);
+    const data=await fetchBoardJson('/api/models',{signal:controller.signal});
     if(stale())return;
     modelCatalog=data.models||[];
     globalThis.modelCatalog=modelCatalog;
     settingsSignature='';
     showTask()
-  }catch(e){if(stale())return;modelCatalog=[];globalThis.modelCatalog=modelCatalog;settingsSignature='';showTask()}
+  }catch(e){
+    if(stale())return;
+    modelCatalog=[];
+    globalThis.modelCatalog=modelCatalog;
+    settingsSignature='';
+    showTask()
+  }finally{if(modelCatalogRequest===controller)modelCatalogRequest=null}
 }
 
 const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];
 const AGY_MODELS=[['','默认模型'],['gemini-4-neon-xhigh','Gemini 4 Neon · 超高'],['gemini-4-neon-high','Gemini 4 Neon · 高'],['gemini-4-neon-medium','Gemini 4 Neon · 中'],['gemini-4-carbon-high','Gemini 4 Carbon · 高'],['gemini-4-carbon-medium','Gemini 4 Carbon · 中'],['gemini-4-argon-high','Gemini 4 Argon · 高'],['gemini-4-hydrogen-xhigh','Gemini 4 Hydrogen · 超高'],['gemini-3.8-flash-high','Gemini 3.8 Flash · 高']],AGY_EFFORTS=CLAUDE_EFFORTS;
 
+const antigravityTransportWrites=new Map();
+
+function antigravityTransportKey(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function activeAntigravityTransportWrite(){
+  const key=antigravityTransportKey(),entry=antigravityTransportWrites.get(key);
+  if(entry?.until<=Date.now()){antigravityTransportWrites.delete(key);return null}
+  return entry
+}
+
 function antigravityUsesCli(){
-  return typeof antigravityStatus!=='undefined'&&antigravityStatus?.transport_mode==='cli'
+  const mode=activeAntigravityTransportWrite()?.mode||(typeof antigravityStatus!=='undefined'?antigravityStatus?.transport_mode:null);
+  return mode==='cli'
 }
 
 function antigravitySidecarConnected(){
@@ -40,44 +61,86 @@ function renderAntigravityTransportControl(isAntigravity){
   const cli=antigravityUsesCli(),cur=$('agy-transport-current'),btn=$('agy-transport-switch');
   if(cur)cur.textContent=cli?'当前通道：本机 Turbo CLI':'当前通道：App 原会话直连';
   if(btn){
-    btn.textContent=cli?'切换为 App 原会话直连':'切换为本机 Turbo CLI';
+    const changing=activeAntigravityTransportWrite()?.until===Infinity;
+    btn.textContent=changing?'正在切换…':cli?'切换为 App 原会话直连':'切换为本机 Turbo CLI';
     btn.dataset.targetMode=cli?'app':'cli';
-    btn.disabled=typeof transportSwitching!=='undefined'&&!!transportSwitching
+    btn.disabled=changing;
+    btn.classList?.toggle?.('is-action-busy',changing);
+    btn.setAttribute?.('aria-busy',String(changing))
   }
 }
 
-async function switchAntigravityTransport(targetMode){
-  if(typeof transportSwitching!=='undefined'&&transportSwitching)return;
-  const mode=targetMode||(antigravityUsesCli()?'app':'cli');
-  if(typeof transportSwitching!=='undefined')transportSwitching=true;
-  renderAntigravityTransportControl(true);
+async function saveComposerSetting(path,method,body,fallback,signal){
+  const controller=new AbortController(),abort=()=>controller.abort();
+  const timeout=globalThis.Tatai?.net?.isRelay||globalThis.Tatai?.computers?.isActiveRemote?.()?20000:8000;
+  if(signal?.aborted)abort();
+  else signal?.addEventListener('abort',abort,{once:true});
+  const timer=setTimeout(abort,timeout);
   try{
-    const response=await fetch('/api/antigravity-transport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});
+    const response=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller.signal});
     const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'切换通道失败');
-    if(typeof antigravityStatus!=='undefined')antigravityStatus=data.antigravity||{...(antigravityStatus||{}),transport_mode:mode};
-    chosenModel='';
-    chosenEffort='';
-    settingsSignature='';
-    if(typeof draft!=='undefined'&&draft&&!selected){
-      draft.model='';
-      draft.effort='';
-      if(typeof renderDraftIntro==='function')renderDraftIntro();
-      if(typeof renderDraftComposer==='function')renderDraftComposer()
-    }else if(typeof showTask==='function')showTask();
-    if(typeof refresh==='function')await refresh()
+    if(!response.ok)throw Error(data.error||fallback);
+    return data
   }catch(e){
-    if(typeof draft!=='undefined'&&draft&&!selected){
-      draft.error='切换通道失败：'+e.message;
-      if(typeof renderDraftComposer==='function')renderDraftComposer()
-    }else{
-      followup={...(followup||{}),notice:'切换通道失败：'+e.message};
-      if(typeof showTask==='function')showTask()
-    }
+    if(controller.signal.aborted&&!signal?.aborted)throw Error('等待保存响应超时，请核对设置后重试');
+    throw e
   }finally{
-    if(typeof transportSwitching!=='undefined')transportSwitching=false;
-    const isAgy=(typeof selectedProvider==='function'&&selectedProvider()==='antigravity')||(typeof draft!=='undefined'&&!!draft&&!selected&&draft.host==='antigravity');
-    renderAntigravityTransportControl(isAgy)
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',abort)
+  }
+}
+
+function renderCurrentAntigravityTransport(){
+  const isDraft=typeof draft!=='undefined'&&!selected&&draft?.host==='antigravity';
+  const isSession=typeof selectedProvider==='function'&&selectedProvider()==='antigravity';
+  if(isDraft&&typeof renderDraftComposer==='function')renderDraftComposer();
+  else if(isSession&&typeof showTask==='function')showTask();
+  else renderAntigravityTransportControl(isDraft||isSession)
+}
+
+async function switchAntigravityTransport(targetMode){
+  const previous=activeAntigravityTransportWrite();
+  if(previous?.until===Infinity)return;
+  const key=antigravityTransportKey(),epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
+  const mode=targetMode||(antigravityUsesCli()?'app':'cli');
+  const mutation={mode,until:Infinity};
+  antigravityTransportWrites.set(key,mutation);
+  renderAntigravityTransportControl(true);
+  renderCurrentAntigravityTransport();
+  try{
+    const data=await saveComposerSetting('/api/antigravity-transport','POST',{mode},'切换通道失败');
+    mutation.mode=data.antigravity?.transport_mode||mode;
+    mutation.until=Date.now()+12000;
+    setTimeout(()=>{if(antigravityTransportWrites.get(key)===mutation)antigravityTransportWrites.delete(key)},12000)?.unref?.();
+    if(!sameComputer())return;
+    if(typeof antigravityStatus!=='undefined')antigravityStatus=data.antigravity||{...(antigravityStatus||{}),transport_mode:mode};
+    if((!selected&&typeof draft!=='undefined'&&draft?.host==='antigravity')||(typeof selectedProvider==='function'&&selectedProvider()==='antigravity')){
+      chosenModel='';
+      chosenEffort='';
+      settingsSignature='';
+      if(typeof draft!=='undefined'&&draft&&!selected){
+        draft.model='';
+        draft.effort='';
+        if(typeof renderDraftIntro==='function')renderDraftIntro();
+        if(typeof renderDraftComposer==='function')renderDraftComposer()
+      }else if(typeof showTask==='function')showTask()
+    }
+    if(typeof refresh==='function')void refresh()
+  }catch(e){
+    if(previous?.until>Date.now())antigravityTransportWrites.set(key,previous);
+    else antigravityTransportWrites.delete(key);
+    const message='切换通道失败：'+e.message;
+    if(globalThis.Tatai?.toast?.show)globalThis.Tatai?.toast?.show?.(message,'error');
+    else if(sameComputer()&&typeof draft!=='undefined'&&draft?.host==='antigravity'&&!selected){
+      draft.error=message;
+      if(typeof renderDraftComposer==='function')renderDraftComposer()
+    }else if(sameComputer()&&typeof selectedProvider==='function'&&selectedProvider()==='antigravity'){
+      followup={...(followup||{}),notice:message};
+      if(typeof showTask==='function')showTask()
+    }else if(typeof showListNotice==='function')showListNotice(message)
+  }finally{
+    if(sameComputer())renderCurrentAntigravityTransport()
   }
 }
 

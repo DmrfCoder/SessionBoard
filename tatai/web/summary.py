@@ -72,6 +72,8 @@ def _count_inflight_receipts():
 
 def build_service_activity(board):
     """Count active board turns and queued/in-flight follow-ups without side effects."""
+    from tatai.web.handlers.worktree import worktree_store
+
     sidecar = getattr(board, 'antigravity_sidecar', None)
     sidecar_job_ids = set()
     if sidecar is not None:
@@ -81,6 +83,7 @@ def build_service_activity(board):
     active_cli_turns = 0
     extra_waiting_followups = 0
     counted_runner_ids = set()
+    counted_session_ids = set()
 
     with board.lock:
         pending_cli_map = getattr(board, 'pending_cli_followups', None)
@@ -115,6 +118,7 @@ def build_service_activity(board):
 
             if runner_active or status_active:
                 active_cli_turns += 1
+                counted_session_ids.add(sid)
                 if bridge is not None:
                     counted_runner_ids.add(id(bridge))
             elif status in PENDING_FOLLOWUP_STATUSES and sid not in pending_cli_sids and not in_sidecar_queue:
@@ -128,10 +132,18 @@ def build_service_activity(board):
                     and _is_turn_runner(runner) and not bool(getattr(runner, 'completed', False))):
                 active_cli_turns += 1
                 counted_runner_ids.add(id(runner))
+                counted_session_ids.add(info.get('session_id'))
+
+        # An active batch also holds the checkout while its host is being bound
+        # and while deployment verification or the final commit is being written.
+        active_batches = sum(
+            not row['active_run_session_id'] or row['active_run_session_id'] not in counted_session_ids
+            for row in worktree_store(board).list_repo_integrators(status='deploying')
+        )
 
     inflight_receipts = _count_inflight_receipts()
     pending_followups = len(pending_cli_sids) + len(sidecar_job_ids) + inflight_receipts + extra_waiting_followups
-    active_count = active_cli_turns + pending_followups
+    active_count = active_cli_turns + active_batches + pending_followups
     return {
         'active_cli_turns': active_cli_turns,
         'pending_followups': pending_followups,
@@ -157,6 +169,9 @@ def build_summary(board):
     needs_action_count = 0
     unread_count = 0
     total_count = 0
+    pending_count = 0
+    active_running_count = 0
+    attention_count = 0
 
     approvals = getattr(board, 'approvals', None)
     pending_approval_sids = (
@@ -166,9 +181,15 @@ def build_summary(board):
     )
 
     import observed_sessions
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
+    from tatai.web.handlers import worktree
     hidden_team_workers = teams.all_hidden_worker_session_ids()
+    team_ids, _, _ = teams.runtime_flags()
     with board.lock:
+        records = worktree.worktree_store(board).list_worktrees()
+        deployments = worktree.deployment_records(board, records=records)
+        conflicts = worktree.conflict_records(board, records=records)
+        hidden_deploys = worktree.hidden_deploy_session_ids(board, records=deployments)
         rollout_paths = getattr(board, 'rollout_paths', {})
         read_markers = getattr(board, 'read_markers', {})
         archived_map = getattr(board, 'archived_sessions', {})
@@ -178,7 +199,8 @@ def build_summary(board):
         sidecar = getattr(board, 'antigravity_sidecar', None)
         booted_at = getattr(board, 'booted_at', 0)
 
-        for item in getattr(board, 'sessions', {}).values():
+        items = [*getattr(board, 'sessions', {}).values(), *worktree_integrator.integrator_session_views(board)]
+        for item in items:
             if not isinstance(item, dict):
                 continue
             sid = item.get('session_id')
@@ -186,6 +208,9 @@ def build_summary(board):
                 not sid
                 or sid in child_ids
                 or sid in hidden_team_workers
+                or sid in hidden_deploys
+                or item.get('launch_id') in hidden_deploys
+                or item.get('worktree_deploy_source')
                 or item.get('is_team_worker')
                 or observed_sessions.is_ignored_background_session(item)
             ):
@@ -200,6 +225,11 @@ def build_summary(board):
             if not visible:
                 continue
 
+            if record := conflicts.get(sid):
+                item = worktree.apply_conflict_activity_guard(board, item, record)
+            if record := deployments.get(sid):
+                item = dict(item)
+                worktree.project_deploy_activity(board, item, record)
             status = item.get('status')
             is_running = status in RUNNING_SESSION_STATUSES
             if provider in host_sessions:
@@ -214,11 +244,7 @@ def build_summary(board):
             if is_running:
                 running_count += 1
 
-            seen_at = read_markers.get(sid, 0)
-            if (status == 'completed' and item.get('app_unread', False)
-                    and item.get('last_activity_at', item.get('updated_at', 0)) > seen_at):
-                unread_count += 1
-
+            has_q = False
             if provider == 'claude':
                 has_q = bool(c_waits and c_waits.pending(sid, 'question'))
                 needs_input = bool(item.get('needs_input')) or has_q
@@ -239,7 +265,8 @@ def build_summary(board):
                     bool(item.get('needs_approval'))
                     or bool(isinstance(fstate, dict) and fstate.get('status') == 'needs_approval')
                 )
-                needs_input = bool(item.get('needs_input')) or bool(bridge_qs)
+                has_q = bool(bridge_qs)
+                needs_input = bool(item.get('needs_input')) or has_q
             else:
                 needs_input = bool(item.get('needs_input'))
                 needs_approval = bool(item.get('needs_approval'))
@@ -248,6 +275,33 @@ def build_summary(board):
                 needs_approval = True
             if needs_input or needs_approval:
                 needs_action_count += 1
+
+            team = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') if sid in team_ids else None
+            needs_ruling = False
+            if team and team.get('enabled', True):
+                if team.get('status') != 'running':
+                    if status == 'running':
+                        status = 'completed'
+                    needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+                needs_input = needs_input or bool(team.get('checkpoint'))
+
+            is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
+            if is_unread:
+                unread_count += 1
+
+            awaiting = item.get('awaiting')
+            needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
+            is_pending = (
+                needs_ruling or needs_approval or has_q or awaiting == 'question'
+                or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
+                or (status == 'running' and needs_input)
+            )
+            if is_pending:
+                pending_count += 1
+            elif status in ('running', 'launching') or item.get('is_draft_creating'):
+                active_running_count += 1
+            if is_unread or is_pending or awaiting or needs_input:
+                attention_count += 1
 
     events_cond = getattr(board, 'events', None)
     if events_cond is not None:
@@ -288,6 +342,9 @@ def build_summary(board):
         'needs_action_count': needs_action_count,
         'unread_count': unread_count,
         'total_count': total_count,
+        'pending_count': pending_count,
+        'active_running_count': active_running_count,
+        'attention_count': attention_count,
         'hosts': {
             'codex': {
                 'status': 'connected' if codex_relay else ('hooks_observed' if host_sessions['codex'] else 'not_connected'),

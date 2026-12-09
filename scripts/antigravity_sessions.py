@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote, urlsplit
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
 from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, annotation_info, clean_user_input
 from observed_sessions import clean_model_name, is_ignored_background_session
+from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
 
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
@@ -49,7 +50,6 @@ WORKFLOW_TRIGGER_RE = re.compile(
 )
 WORKFLOW_REQUEST_ID_RE = re.compile(r'''\srequest(?:[-_]id)?\s*=\s*(["'])([^"']+)\1''')
 MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
-WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 BOARD_IMAGES_SUFFIX_RE = re.compile(r'\n\n<codex-board-images>\n.*?\n</codex-board-images>\s*$', re.DOTALL)
 ANNOTATION_VIEW_TIME_RE = re.compile(
     r'last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?\s*\}'
@@ -398,11 +398,11 @@ def _clean_board_title(text):
     """Strip board relay/workspace wrappers so board-created sessions get a clean title."""
     if not isinstance(text, str):
         return None
-    body = WORKSPACE_PREFIX_RE.sub('', text.strip())
+    body = clean_automatic_title(text)
     opening = '<待确认的用户需求>\n'
     closing = '\n</待确认的用户需求>'
     if body.startswith('请先理解并复述下面的用户需求') and opening in body and body.endswith(closing):
-        body = body.split(opening, 1)[1][:-len(closing)].strip()
+        body = strip_prompt_prefixes(body.split(opening, 1)[1][:-len(closing)]).strip()
     quote_header = '用户新问题：\n'
     quote_sep = '\n\n引用消息（JSON 数据）：\n'
     if body.startswith('请回答下面的用户新问题。') and quote_header in body and quote_sep in body:
@@ -957,8 +957,8 @@ def first_title(path):
                     title = _clean_board_title(followup)
                     if title:
                         return title
-                if record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
-                    text = clean_user_input(record.get('content'))
+                elif record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+                    text = clean_automatic_title(clean_user_input(record.get('content')))
                     if text:
                         return text.splitlines()[0][:120]
     except OSError:
@@ -1026,16 +1026,29 @@ def _workspace_cwd(raw_uris):
     return None
 
 
-def _open_readonly_sqlite(path, *, timeout=1.5):
-    """Open an Antigravity SQLite DB strictly read-only, with immutable fallback."""
+def _open_readonly_sqlite(path, *, timeout=1.5, allow_immutable_fallback=True):
+    """Open an Antigravity SQLite DB strictly read-only, with optional immutable fallback."""
     encoded = quote(str(path), safe='/:')
-    for suffix in ('?mode=ro', '?mode=ro&immutable=1'):
+    suffixes = ['?mode=ro']
+    if allow_immutable_fallback:
+        suffixes.append('?mode=ro&immutable=1')
+    else:
+        suffixes.extend(['?mode=ro', '?mode=ro'])
+    for idx, suffix in enumerate(suffixes):
+        conn = None
         try:
             conn = sqlite3.connect(f'file:{encoded}{suffix}', uri=True, timeout=timeout)
             conn.row_factory = sqlite3.Row
             conn.execute('SELECT 1').fetchone()
             return conn
         except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if not allow_immutable_fallback and idx + 1 < len(suffixes):
+                time.sleep(0.05)
             continue
     return None
 
@@ -1463,18 +1476,20 @@ def has_active_background_task(path, *, now=None, is_subagent=False):
     return bool(active_background_tasks(path, now=now, is_subagent=is_subagent))
 
 
-def _scan_desktop_summaries(gemini_home=None):
+def _scan_desktop_summaries_with_health(gemini_home=None):
     """Read Antigravity's conversation_summaries.db across app data dirs (read only).
 
-    Returns `(summaries_by_id, subagent_ids, children_map)`. Subagents (nested,
-    named agents, child conversations, or killed/non-user cascades) are
-    collected in `subagent_ids` and never included in `summaries_by_id`.
+    Returns `(summaries_by_id, subagent_ids, children_map, failed_apps, present_apps)`.
+    Subagents (nested, named agents, child conversations, or killed/non-user
+    cascades) are collected in `subagent_ids` and never included in `summaries_by_id`.
     Non-killed child rows are indexed in `children_map` by `parent_conversation_id`.
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
     summaries, subagents = {}, set()
     parent_by_child = {}
     child_rows = {}
+    failed_apps = set()
+    present_apps = set()
     for app in APP_DIRS:
         db_path = base / app / 'conversation_summaries.db'
         try:
@@ -1483,8 +1498,10 @@ def _scan_desktop_summaries(gemini_home=None):
                 continue
         except OSError:
             continue
-        conn = _open_readonly_sqlite(db_path)
+        present_apps.add(app)
+        conn = _open_readonly_sqlite(db_path, timeout=1.5, allow_immutable_fallback=False)
         if conn is None:
+            failed_apps.add(app)
             continue
         try:
             try:
@@ -1506,7 +1523,8 @@ def _scan_desktop_summaries(gemini_home=None):
                     pass
             rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
         except sqlite3.Error:
-            rows = []
+            failed_apps.add(app)
+            continue
         finally:
             conn.close()
         for row in rows:
@@ -1567,8 +1585,7 @@ def _scan_desktop_summaries(gemini_home=None):
             previous = summaries.get(cid)
             if previous and previous.get('updated_at', 0.0) > updated_at:
                 continue
-            raw_title = data.get('title')
-            title = raw_title.strip()[:500] if isinstance(raw_title, str) and raw_title.strip() else None
+            title = clean_automatic_title(data.get('title'))[:500] or None
             summaries[cid] = {
                 'native_session_id': cid,
                 'summary_title': title,
@@ -1595,7 +1612,18 @@ def _scan_desktop_summaries(gemini_home=None):
             'title': info['title'],
             'updated_at': info['updated_at'],
         })
-    return summaries, subagents, children_map
+    return summaries, subagents, children_map, failed_apps, present_apps
+
+
+def _scan_desktop_summaries(gemini_home=None):
+    """Read Antigravity's conversation_summaries.db across app data dirs (read only).
+
+    Returns `(summaries_by_id, subagent_ids, children_map)`. Subagents (nested,
+    named agents, child conversations, or killed/non-user cascades) are
+    collected in `subagent_ids` and never included in `summaries_by_id`.
+    Non-killed child rows are indexed in `children_map` by `parent_conversation_id`.
+    """
+    return _scan_desktop_summaries_with_health(gemini_home)[:3]
 
 
 def _descendant_transcript(cid, app, gemini_home=None):
@@ -1784,22 +1812,30 @@ def _has_active_background_work(cid, children_map, transcripts=None, now=None, *
     return False
 
 
-def _transcript_tail_is_final_answer(path):
-    """Return True iff the last valid JSONL record in `path` (within last 64KB) is a completed final PLANNER_RESPONSE."""
+def inspect_transcript_tail(path):
+    """Inspect the last valid JSONL dict record within the last 64KB of `path`."""
+    result = {
+        'exists': False,
+        'tail_is_final_answer': False,
+        'last_final_answer_at': 0.0,
+        'tail_awaiting_reply': False,
+        'tail_step_at': 0.0,
+    }
     chosen = preferred_transcript(path) if path is not None else None
     if chosen is None:
-        return False
+        return result
     try:
         size = chosen.stat().st_size
+        result['exists'] = True
         if size <= 0:
-            return False
+            return result
         read_len = min(size, 65536)
         with chosen.open('rb') as stream:
             if size > read_len:
                 stream.seek(size - read_len)
             chunk = stream.read(read_len)
     except OSError:
-        return False
+        return result
     lines = chunk.decode('utf-8', errors='replace').splitlines()
     for raw_line in reversed(lines):
         line = raw_line.strip()
@@ -1808,16 +1844,208 @@ def _transcript_tail_is_final_answer(path):
         try:
             rec = json.loads(line)
         except ValueError:
-            return False
+            return result
         if not isinstance(rec, dict):
-            return False
-        if rec.get('type') != 'PLANNER_RESPONSE' or rec.get('status') != 'DONE':
-            return False
-        if rec.get('tool_calls'):
-            return False
+            return result
+        step_at = _parse_timestamp(rec.get('created_at')) or 0.0
+        result['tail_step_at'] = step_at
+        rec_type = rec.get('type')
+        rec_source = rec.get('source')
         content = rec.get('content')
-        return isinstance(content, str) and bool(content.strip())
-    return False
+        is_final = (
+            rec_type == 'PLANNER_RESPONSE'
+            and rec.get('status') == 'DONE'
+            and not rec.get('tool_calls')
+            and isinstance(content, str)
+            and bool(content.strip())
+        )
+        result['tail_is_final_answer'] = is_final
+        result['last_final_answer_at'] = step_at if is_final else 0.0
+        result['tail_awaiting_reply'] = (
+            rec_type == 'USER_INPUT'
+            or (rec_type == 'SYSTEM_MESSAGE' and rec_source in {'SYSTEM', 'USER', 'USER_EXPLICIT', 'SYSTEM_SDK'})
+        )
+        return result
+    return result
+
+
+def _transcript_tail_is_final_answer(path):
+    """Return True iff the last valid JSONL record in `path` (within last 64KB) is a completed final PLANNER_RESPONSE."""
+    return inspect_transcript_tail(path)['tail_is_final_answer']
+
+
+def _probe_children_map(conn, root_id, default_app):
+    """Collect non-killed descendant rows for `root_id` from a single summaries DB."""
+    children_map = {}
+    seen = {root_id}
+    frontier = [root_id]
+    for _ in range(4):
+        if not frontier:
+            break
+        placeholders = ','.join('?' for _ in frontier)
+        child_ids_from_parents = set()
+        try:
+            for prow in conn.execute(
+                f'SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id IN ({placeholders})',
+                tuple(frontier),
+            ):
+                if isinstance(prow[0], str) and UUID_RE.fullmatch(prow[0]):
+                    child_ids_from_parents.add((prow[0], prow[1]))
+        except sqlite3.Error:
+            pass
+        rows = conn.execute(
+            f'SELECT * FROM conversation_summaries WHERE parent_conversation_id IN ({placeholders})',
+            tuple(frontier),
+        ).fetchall()
+        next_frontier = []
+        for row in rows:
+            data = dict(row)
+            ccid = data.get('conversation_id')
+            pid = data.get('parent_conversation_id')
+            if not isinstance(ccid, str) or not UUID_RE.fullmatch(ccid) or data.get('killed') or ccid in seen:
+                continue
+            seen.add(ccid)
+            next_frontier.append(ccid)
+            raw_agent = data.get('agent_name')
+            raw_title = data.get('title')
+            children_map.setdefault(pid, []).append({
+                'cid': ccid,
+                'status': data.get('status') or '',
+                'not_fully_idle': bool(data.get('not_fully_idle')),
+                'app': default_app,
+                'agent_name': raw_agent.strip()[:80] if isinstance(raw_agent, str) else '',
+                'title': raw_title.strip()[:120] if isinstance(raw_title, str) else '',
+                'updated_at': _parse_timestamp(data.get('last_modified_time')) or 0.0,
+            })
+        missing = [(ccid, pid) for ccid, pid in child_ids_from_parents if ccid not in seen]
+        if missing:
+            m_placeholders = ','.join('?' for _ in missing)
+            pid_by_cid = dict(missing)
+            for row in conn.execute(
+                f'SELECT * FROM conversation_summaries WHERE conversation_id IN ({m_placeholders})',
+                tuple(pid_by_cid),
+            ):
+                data = dict(row)
+                ccid = data.get('conversation_id')
+                if not isinstance(ccid, str) or data.get('killed') or ccid in seen:
+                    continue
+                seen.add(ccid)
+                next_frontier.append(ccid)
+                raw_agent = data.get('agent_name')
+                raw_title = data.get('title')
+                children_map.setdefault(pid_by_cid[ccid], []).append({
+                    'cid': ccid,
+                    'status': data.get('status') or '',
+                    'not_fully_idle': bool(data.get('not_fully_idle')),
+                    'app': default_app,
+                    'agent_name': raw_agent.strip()[:80] if isinstance(raw_agent, str) else '',
+                    'title': raw_title.strip()[:120] if isinstance(raw_title, str) else '',
+                    'updated_at': _parse_timestamp(data.get('last_modified_time')) or 0.0,
+                })
+        frontier = next_frontier
+    return children_map
+
+
+def probe_conversation_status(native_id, transcript_path=None, gemini_home=None):
+    """Probe single-conversation run status without full DB scan or immutable WAL fallback."""
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    valid_id = isinstance(native_id, str) and bool(UUID_RE.fullmatch(native_id))
+    chosen = preferred_transcript(transcript_path) if transcript_path else None
+    if chosen is None and valid_id:
+        chosen = find_transcript(native_id, gemini_home=base)
+    tail_info = inspect_transcript_tail(chosen) if chosen is not None else {
+        'exists': False,
+        'tail_is_final_answer': False,
+        'last_final_answer_at': 0.0,
+        'tail_awaiting_reply': False,
+        'tail_step_at': 0.0,
+    }
+
+    best_summary = None
+    best_children = {}
+    any_failed = False
+
+    if valid_id:
+        for app in APP_DIRS:
+            db_path = base / app / 'conversation_summaries.db'
+            try:
+                info = db_path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+            except OSError:
+                continue
+            conn = _open_readonly_sqlite(db_path, timeout=0.5, allow_immutable_fallback=False)
+            if conn is None:
+                any_failed = True
+                continue
+            try:
+                row = conn.execute(
+                    'SELECT * FROM conversation_summaries WHERE conversation_id = ?',
+                    (native_id,),
+                ).fetchone()
+                if row is None:
+                    continue
+                data = dict(row)
+                if data.get('killed'):
+                    continue
+                updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
+                if best_summary is not None and best_summary.get('updated_at', 0.0) > updated_at:
+                    continue
+                status = data.get('status') or ''
+                not_idle = bool(data.get('not_fully_idle'))
+                local_children = {}
+                if status != 'CASCADE_RUN_STATUS_RUNNING' and not_idle:
+                    local_children = _probe_children_map(conn, native_id, app)
+                best_summary = {
+                    'status': status,
+                    'not_fully_idle': not_idle,
+                    'updated_at': updated_at,
+                    'app_dir': app,
+                }
+                best_children = local_children
+            except sqlite3.Error:
+                any_failed = True
+            finally:
+                conn.close()
+
+    if best_summary is not None:
+        known = True
+        status_unknown = False
+        resolved = dict(best_summary)
+        transcripts = {native_id: (chosen, 0.0)} if chosen is not None else None
+        _resolve_summary_activity(
+            native_id, resolved, best_children, transcripts=transcripts, now=time.time(), gemini_home=base,
+        )
+        running = bool(resolved.get('running'))
+        idle = bool(resolved.get('idle'))
+        if (
+            resolved.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+            and resolved.get('not_fully_idle')
+            and tail_info['tail_awaiting_reply']
+        ):
+            running = True
+            idle = False
+    elif any_failed:
+        known = False
+        status_unknown = True
+        running = False
+        idle = False
+    else:
+        known = False
+        status_unknown = False
+        running = False
+        idle = not tail_info['tail_awaiting_reply']
+
+    return {
+        'known': bool(known),
+        'running': bool(running),
+        'idle': bool(idle),
+        'status_unknown': bool(status_unknown),
+        'tail_is_final_answer': bool(tail_info['tail_is_final_answer']),
+        'last_final_answer_at': float(tail_info['last_final_answer_at']),
+        'tail_awaiting_reply': bool(tail_info['tail_awaiting_reply']),
+        'has_transcript': bool(tail_info['exists']),
+    }
 
 
 def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=None, gemini_home=None):
@@ -1932,7 +2160,7 @@ def desktop_summaries(gemini_home=None):
     `subagent_ids` and never included in `summaries_by_id`.
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
-    summaries, subagents, children_map = _scan_desktop_summaries(base)
+    summaries, subagents, children_map, failed_apps, present_apps = _scan_desktop_summaries_with_health(base)
     now = time.time()
     for cid, summary in summaries.items():
         _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=now, gemini_home=base)
@@ -1993,7 +2221,7 @@ def discover_sessions(gemini_home=None):
     proven to belong to subagents.
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
-    summaries, subagents, children_map = _scan_desktop_summaries(base)
+    summaries, subagents, children_map, failed_apps, present_apps = _scan_desktop_summaries_with_health(base)
     view_times = _annotation_view_times(base)
     transcripts = {}
     for app in APP_DIRS:
@@ -2058,8 +2286,31 @@ def discover_sessions(gemini_home=None):
         activity_at = updated_at
         if context.get('checkpoint_at_tail'):
             activity_at = max(created_at, context.get('last_non_checkpoint_at') or 0.0)
-        running = bool(summary.get('running'))
-        idle = bool(summary.get('idle')) if summary else True
+        tail_info = inspect_transcript_tail(chosen) if chosen else {
+            'exists': False,
+            'tail_is_final_answer': False,
+            'last_final_answer_at': 0.0,
+            'tail_awaiting_reply': False,
+            'tail_step_at': 0.0,
+        }
+        app_dir = next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir')
+        status_unknown = bool(not summary and (app_dir in failed_apps or (not app_dir and bool(failed_apps))))
+        if status_unknown:
+            running = False
+            idle = False
+        elif summary:
+            running = bool(summary.get('running'))
+            idle = bool(summary.get('idle'))
+            if (
+                summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+                and summary.get('not_fully_idle')
+                and tail_info['tail_awaiting_reply']
+            ):
+                running = True
+                idle = False
+        else:
+            running = False
+            idle = not tail_info['tail_awaiting_reply']
         bg_tasks = active_background_tasks(chosen, now=now) if chosen is not None else []
         if (
             running
@@ -2068,7 +2319,7 @@ def discover_sessions(gemini_home=None):
             and not summary.get('active_subagents')
             and chosen is not None
             and not bg_tasks
-            and _transcript_tail_is_final_answer(chosen)
+            and tail_info['tail_is_final_answer']
         ):
             last_activity = max(float(updated_at or 0.0), float(summary.get('subagent_activity_at') or 0.0))
             if time.time() - last_activity >= 15.0:
@@ -2086,9 +2337,14 @@ def discover_sessions(gemini_home=None):
             'last_view_at': view_times.get(cid),
             'running': running,
             'idle': idle,
+            'summary_known': bool(summary),
+            'status_unknown': bool(status_unknown),
+            'tail_is_final_answer': bool(tail_info['tail_is_final_answer']),
+            'last_final_answer_at': float(tail_info['last_final_answer_at']),
+            'tail_awaiting_reply': bool(tail_info['tail_awaiting_reply']),
             'archived': bool(ann_archived),
             'transcript_path': str(chosen) if chosen else None,
-            'app_dir': next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir'),
+            'app_dir': app_dir,
             **stats,
             **{key: context[key] for key in CONTEXT_SESSION_FIELDS if key in context},
         }

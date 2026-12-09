@@ -21,13 +21,16 @@ import session_hosts
 
 from tatai.core import hook_bridge
 from tatai import paths
-from tatai.core.approvals.policy import TURBO as TIER_TURBO
+from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
-from tatai.web.handlers.worktree import check_worktree_deploy_guard, observe_main_deploy_hook, worktree_deploy_prompt
+from tatai.web.handlers.worktree import (
+    check_worktree_deploy_guard, main_readonly_prompt, observe_main_deploy_hook, worktree_deploy_prompt,
+)
+from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import image_prompt
+from tatai.core.prompts import clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
@@ -62,6 +65,20 @@ def _summarize_claude_tool(tool_name, tool_input):
             break
     text = f'调用 {name}' + (f'：{detail}' if detail else '')
     return text[:99].rstrip() + '…' if len(text) > 100 else text
+
+
+def _claude_hook_questions(event):
+    inputs = event.get('tool_input')
+    if event.get('tool_name') != 'AskUserQuestion' or not isinstance(inputs, dict):
+        return []
+    questions = inputs.get('questions')
+    if not isinstance(questions, list):
+        return []
+    return [
+        question for question in questions
+        if isinstance(question, dict) and isinstance(question.get('question'), str)
+        and question['question'].strip()
+    ]
 
 
 def _extract_claude_context_updates(detail):
@@ -190,16 +207,23 @@ class ClaudeHandlers:
         native = str(uuid.uuid4())
         session_id = session_hosts.register('claude', native, root)
         if launch:
-            launch.bind(session_id)
+            launch.bind(session_id, prompt=prompt)
         try:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
             full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='Read'), launch.record if launch else None)
+            readonly = bool(launch and launch.main_readonly)
+            if readonly:
+                full_prompt = main_readonly_prompt(full_prompt)
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
-            tier = perms.effective_tier_for('claude_cli')
+            tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')
             use_stdio = (tier != TIER_TURBO) or perms.configured
+
+            def readonly_denial(_sid, _native, tool, tool_input):
+                return evaluate_main_readonly_guard(tool, tool_input, repo_root=root)['reason']
+
             cmd = cli_turn_runner.build_claude_command(
                 root,
                 full_prompt,
@@ -213,6 +237,8 @@ class ClaudeHandlers:
                 usage_path=tatai.paths.CLAUDE_USAGE_PATH,
                 permission_tier=tier,
                 stdio_control=use_stdio,
+                read_only=readonly,
+                read_only_shell=readonly,
             )
             now = time.time()
             turn_id = f'claude-new-{native[:8]}'
@@ -235,6 +261,8 @@ class ClaudeHandlers:
                 question_waits=claude_waits(self.server),
                 workspace_roots=[root] if root else (),
                 ticket_ttl=perms.ttl_for('claude_cli'),
+                read_only=readonly,
+                read_only_tool_denial=readonly_denial if readonly else None,
             )
             with self.server.lock:
                 self.server.sessions[session_id] = {
@@ -256,6 +284,7 @@ class ClaudeHandlers:
                     'observed_by_board': True,
                     'origin': 'board',
                     'endpoint': 'claude_cli',
+                    **({'main_readonly': True} if readonly else {}),
                     **({'model': model} if model else {}),
                     **({'effort': effort} if effort else {}),
                 }
@@ -488,6 +517,7 @@ class ClaudeHandlers:
                 denial = check_worktree_deploy_guard(
                     self.server, event.get('root_session_id') or root_sid,
                     event.get('tool_name'), event.get('tool_input'), native_id=root_sid,
+                    related_session_ids=(event['session_id'], event.get('native_session_id')),
                 )
                 if denial:
                     self.send_json(200, {'output': claude_queue.deny_tool_output(denial['reason']),
@@ -497,8 +527,10 @@ class ClaudeHandlers:
                 hook_bridge.mark_board_stop(self.server, event, claude_stops(self.server))
             policy = hook_bridge.request_policy(self.server, event)
             policy_block = bool(policy.get('block'))
+            pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
+            soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
             with self.server.lock:
-                if policy_block and event['hook_event_name'] == 'PreToolUse':
+                if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
                 else:
                     (output, wait, continuing, standby_until) = self.claude_decide(event)
@@ -598,9 +630,10 @@ class ClaudeHandlers:
                         None, False, None)
             active_bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
             stdio_active = bool(getattr(active_bridge, 'stdio_control', False)) and fstate.get('status') in {'starting', 'running'}
-            if cli_runner and not stdio_active and event.get('tool_name') == 'AskUserQuestion' and isinstance(event.get('tool_input'), dict):
-                questions = event['tool_input'].get('questions')
-                if isinstance(questions, list) and questions:
+            guest_managed = fstate.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+            if cli_runner and not stdio_active and not guest_managed:
+                questions = _claude_hook_questions(event)
+                if questions:
                     ticket = waits.open(root_sid, 'question', claude_queue.HEADLESS_DECISION_TIMEOUT,
                                         {'questions': questions, 'tool_input': event['tool_input']})
                     return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)
@@ -747,12 +780,13 @@ class ClaudeHandlers:
                 fstate = self.server.followups.get(sid) or {}
                 active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
                 person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
+                session_title = clean_automatic_title(event.get('session_title'))
                 if current is None:
                     if not person_prompt:
                         return
-                    prompt = (event.get('prompt') or '').strip()
+                    prompt = (editable_prompt(event.get('prompt')) or '').strip()
                     if observed_sessions.is_ignored_background_session(
-                        title=event.get('session_title') or prompt,
+                        title=session_title or prompt,
                         prompt=prompt,
                     ):
                         self.server.excluded_sessions.add(sid)
@@ -767,8 +801,8 @@ class ClaudeHandlers:
                     changed = True
                 if cwd:
                     current.update(cwd=cwd, project_name=Path(cwd).name)
-                if event.get('session_title'):
-                    current['title'] = event['session_title']
+                if session_title:
+                    current['title'] = session_title
                 if active_cli:
                     current['last_activity_at'] = now
                     current['updated_at'] = now

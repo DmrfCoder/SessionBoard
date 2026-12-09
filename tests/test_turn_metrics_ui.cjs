@@ -239,3 +239,15 @@ test('messageNode renders per-turn duration + token badge on assistant replies a
   scope.updateLiveThinkingCard(thinkNode, '已用时 11秒 · 5K tok', '当前处理耗时：11秒');
   assert.equal(thinkMetric.textContent, '已用时 11秒 · 5K tok');
 });
+
+test('durationText carries rounded seconds cleanly across 10s, 60s, and 60m boundaries without 60秒', () => {
+  const {scope} = createHarness();
+  assert.equal(scope.durationText(0), '0.0秒');
+  assert.equal(scope.durationText(9949), '9.9秒');
+  assert.equal(scope.durationText(9950), '10秒');
+  assert.equal(scope.durationText(59499), '59秒');
+  assert.equal(scope.durationText(59500), '1分0秒');
+  assert.equal(scope.durationText(2039600), '34分0秒');
+  assert.equal(scope.durationText(3599600), '1小时0分');
+  assert.equal(scope.durationText(3661000), '1小时1分');
+});

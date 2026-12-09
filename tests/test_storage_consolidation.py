@@ -14,6 +14,7 @@ Covers:
 - `scripts/storage_admin.py` CLI (`status`, `migrate`, `rollback`, `prune`)
 - Dynamic `paths.DATA_DIR`, partial test patching, and custom-path backward compatibility
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import io
 import json
@@ -40,7 +41,7 @@ import confirmation_gate
 import feishu_bridge
 import observed_sessions
 import session_hosts
-from tatai.storage.schema import SCHEMA_V2_NAME
+from tatai.storage.schema import MIGRATIONS
 from tatai import paths, storage
 from tatai.core import board as core_board
 from tatai.hosts.antigravity import state as antigravity_state
@@ -245,16 +246,172 @@ class StorageConsolidationTests(unittest.TestCase):
     def test_worktree_settings_keep_legacy_value_when_persisting_new_toggle(self):
         merge = 'auto_merge_on_complete'
         commit = 'auto_commit_main_after_deploy'
+        isolated = 'enforce_isolated_writes'
+        sync = 'sync_remote_before_deploy'
         storage.set_kv(self.data, 'worktree_settings', {merge: False})
         with storage.open_db(self.data, readonly=True) as conn:
             schema_before = storage.read_schema_version(conn)
 
         store = get_worktree_store(self.data)
-        self.assertEqual(store.get_settings(), {merge: False, commit: True})
-        self.assertEqual(store.set_settings({commit: False}), {merge: False, commit: False})
-        self.assertEqual(storage.get_kv(self.data, 'worktree_settings'), {merge: False, commit: False})
+        self.assertEqual(store.get_settings(), {merge: False, commit: True, isolated: True, sync: True})
+        expected = {merge: False, commit: False, isolated: True, sync: True}
+        self.assertEqual(store.set_settings({commit: False}), expected)
+        with self.assertRaises(ValueError):
+            store.set_settings({sync: 'false'})
+        expected[sync] = False
+        self.assertEqual(store.set_settings({sync: False}), expected)
+        self.assertEqual(storage.get_kv(self.data, 'worktree_settings'), expected)
         with storage.open_db(self.data, readonly=True) as conn:
             self.assertEqual(storage.read_schema_version(conn), schema_before)
+
+    def test_worktree_schema_upgrades_v1_and_v2_without_overwriting_rows(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                data = self.root / f'v{version}'
+                data.mkdir(mode=0o700)
+                with closing(sqlite3.connect(str(data / storage.DB_FILENAME))) as conn:
+                    for number, name, ddl in MIGRATIONS[:version]:
+                        conn.executescript(ddl)
+                        conn.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (number, name, 10))
+                    conn.execute(f'PRAGMA user_version={version}')
+                    conn.execute('INSERT INTO read_markers VALUES (?, ?, ?)', (SID_CODEX, 1, 2))
+                    if version == 2:
+                        conn.execute(
+                            "INSERT INTO worktree_repo_prefs VALUES ('/repo', 'use_worktree', 30)",
+                        )
+                    conn.commit()
+
+                store = get_worktree_store(data)
+                self.assertEqual(store.list_integration_jobs(), [])
+                with storage.open_db(data, readonly=True) as conn:
+                    self.assertEqual(storage.read_schema_version(conn), 3)
+                    self.assertEqual(tuple(conn.execute('SELECT * FROM read_markers').fetchone()), (SID_CODEX, 1, 2))
+                    migrations = conn.execute('SELECT version, applied_at FROM schema_migrations ORDER BY version').fetchall()
+                    self.assertEqual([row['version'] for row in migrations], [1, 2, 3])
+                    self.assertEqual([row['applied_at'] for row in migrations[:version]], [10] * version)
+                    indexes = {row['name']: row['unique'] for row in conn.execute(
+                        'PRAGMA index_list(worktree_integration_jobs)',
+                    )}
+                    self.assertEqual(indexes['idx_wt_int_jobs_turn'], 1)
+                    self.assertIn('idx_wt_int_jobs_repo_state', indexes)
+                    self.assertIn('idx_wt_int_jobs_session', indexes)
+                if version == 2:
+                    self.assertEqual(store.get_repo_preference('/repo'), 'use_worktree')
+
+    @staticmethod
+    def _integration_job(store, job_id, turn_key, **fields):
+        values = {
+            'repo_root': '/repo', 'worktree_session_id': SID_CODEX, 'bound_session_id': SID_CODEX,
+            'branch_name': 'tower/isolated', 'target_branch': 'main',
+        }
+        return store.create_integration_job(job_id, turn_key=turn_key, **{**values, **fields})
+
+    def test_integration_jobs_are_idempotent_per_turn_and_conditionally_updated(self):
+        store = get_worktree_store(self.data)
+        first = self._integration_job(store, 'job-a', 'turn-1', head_commit='a', meta={'base': 'base'})
+        duplicate = self._integration_job(store, 'other-id', 'turn-1', state='pending', head_commit='b')
+        self.assertEqual(duplicate, first)
+        self.assertIsNone(store.get_integration_job('other-id'))
+        self.assertEqual(store.get_integration_job_by_turn(SID_CODEX, 'turn-1'), first)
+        self.assertIsNone(store.update_integration_job('job-a', expected_state='merging', state='merged'))
+        updated = store.update_integration_job(
+            'job-a', expected_state='queued', state='blocked', blocker='merge_conflict', blocked_at=50,
+        )
+        self.assertEqual((updated['state'], updated['blocker'], updated['blocked_at']), ('blocked', 'merge_conflict', 50))
+        patched = store.patch_integration_job_meta('job-a', {'conflict_files': ['example.txt']})
+        self.assertEqual(patched['meta'], {'base': 'base', 'conflict_files': ['example.txt']})
+        second = self._integration_job(store, 'job-b', 'turn-2', deploy_requested=True)
+        self.assertEqual(store.get_latest_integration_job(SID_CODEX), second)
+        self.assertEqual(store.list_integration_jobs(repo_root='/repo', state=('blocked', 'queued'), limit=1), [patched])
+        self.assertEqual(store.list_integration_jobs(worktree_session_id=SID_CODEX, deploy_requested=True), [second])
+        self.assertEqual(store.count_integration_jobs(repo_root='/repo', deploy_requested=False), 1)
+        self.assertEqual(store.integration_job_stats(repo_root='/repo'), {'blocked': 1, 'queued': 1})
+
+    def test_repository_lease_excludes_other_holders_and_allows_expired_takeover(self):
+        store = get_worktree_store(self.data)
+        self._integration_job(store, 'job', 'turn')
+        with patch('tatai.storage.stores.time.time', return_value=100):
+            lease = store.acquire_repo_lease('/repo', holder_kind='deploy', holder_id='old', lease_ttl=10)
+            self.assertEqual(lease['expires_at'], 110)
+            self.assertIsNone(store.acquire_repo_lease('/repo', holder_kind='post_commit', holder_id='other'))
+            self.assertIsNone(store.claim_next_integration_job('/repo'))
+            self.assertFalse(store.release_repo_lease('/repo', holder_kind='merge', holder_id='old'))
+            self.assertTrue(store.renew_repo_lease('/repo', holder_kind='deploy', holder_id='old', lease_ttl=10))
+            self.assertIsNotNone(store.acquire_repo_lease('/independent', holder_kind='deploy', holder_id='old', lease_ttl=5))
+        with patch('tatai.storage.stores.time.time', return_value=110):
+            self.assertIsNone(store.get_repo_lease('/repo'))
+            self.assertFalse(store.renew_repo_lease('/repo', holder_kind='deploy', holder_id='old'))
+            self.assertEqual(store.claim_next_integration_job('/repo')['job_id'], 'job')
+            self.assertEqual(store.get_repo_lease('/repo')['holder_id'], 'job')
+            self.assertFalse(store.release_repo_lease('/repo', holder_kind='deploy', holder_id='old'))
+            self.assertEqual(store.cleanup_expired_repo_leases(), 1)
+            self.assertEqual(len(store.list_repo_leases(include_expired=True)), 1)
+            self.assertEqual(store.repo_lease_stats(), {'merge': 1})
+
+    def test_repository_lease_can_fence_stale_owners_with_reused_holder_id(self):
+        store = get_worktree_store(self.data)
+        with patch('tatai.storage.stores.time.time', return_value=100):
+            old = store.acquire_repo_lease('/repo', holder_kind='merge', holder_id='job', lease_ttl=1)
+        with patch('tatai.storage.stores.time.time', return_value=101):
+            current = store.acquire_repo_lease('/repo', holder_kind='merge', holder_id='job')
+            self.assertFalse(store.renew_repo_lease('/repo', holder_kind='merge', holder_id='job',
+                                                    acquired_at=old['acquired_at']))
+            self.assertFalse(store.release_repo_lease('/repo', holder_kind='merge', holder_id='job',
+                                                      acquired_at=old['acquired_at']))
+            self.assertEqual(store.get_repo_lease('/repo'), current)
+
+    def test_integration_claim_is_fifo_and_atomic(self):
+        store = get_worktree_store(self.data)
+        with patch('tatai.storage.stores.time.time', return_value=100):
+            self._integration_job(store, 'blocked', 'turn-0', state='blocked')
+            self._integration_job(store, 'z-older', 'turn-1')
+            self._integration_job(store, 'a-newer', 'turn-2')
+
+        # A failing job update must also roll back the lease insert.
+        with storage.open_db(self.data) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_claim BEFORE UPDATE OF state ON worktree_integration_jobs
+                WHEN NEW.state='merging' BEGIN SELECT RAISE(ABORT, 'reject claim'); END
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'reject claim'):
+            store.claim_next_integration_job('/repo')
+        self.assertIsNone(store.get_repo_lease('/repo'))
+        self.assertEqual(store.get_integration_job('z-older')['state'], 'queued')
+        with storage.open_db(self.data) as conn:
+            conn.execute('DROP TRIGGER reject_claim')
+
+        ready = threading.Barrier(4)
+
+        def claim(holder_id):
+            ready.wait(timeout=5)
+            return holder_id, get_worktree_store(self.data).claim_next_integration_job('/repo', holder_id=holder_id)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            winners = [(holder_id, job) for holder_id, job in pool.map(claim, ('a', 'b', 'c', 'd')) if job]
+        self.assertEqual(len(winners), 1)
+        holder_id, job = winners[0]
+        self.assertEqual((job['job_id'], job['state']), ('z-older', 'merging'))
+        self.assertEqual(store.get_repo_lease('/repo')['holder_id'], holder_id)
+        self.assertEqual(store.get_integration_job('a-newer')['state'], 'queued')
+        self.assertTrue(store.release_repo_lease('/repo', holder_kind='merge', holder_id=holder_id))
+        self.assertEqual(store.claim_next_integration_job('/repo')['job_id'], 'a-newer')
+
+    def test_repo_integrator_crud_preserves_active_batch_fields(self):
+        store = get_worktree_store(self.data)
+        row = store.upsert_repo_integrator('/repo', SID_CODEX, title='集成与发布')
+        self.assertEqual((row['status'], row['host']), ('idle', 'codex'))
+        self.assertIsNone(store.update_repo_integrator('/repo', expected_status='blocked', status='deploying'))
+        store.update_repo_integrator('/repo', expected_status='idle', status='deploying',
+                                     active_batch_id='batch-1', active_run_session_id='run-1')
+        renamed = store.upsert_repo_integrator('/repo', SID_CODEX, title='仓库集成与发布')
+        self.assertEqual(renamed['created_at'], row['created_at'])
+        self.assertEqual((renamed['status'], renamed['active_batch_id']), ('deploying', 'batch-1'))
+        self.assertEqual(store.get_repo_integrator_by_session(SID_CODEX), renamed)
+        self.assertEqual(store.list_repo_integrators(status='deploying'), [renamed])
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.upsert_repo_integrator('/other', SID_CODEX, title='重复的会话')
+        self.assertTrue(store.delete_repo_integrator('/repo'))
+        self.assertIsNone(store.get_repo_integrator('/repo'))
 
     def _patch_board_env(self):
         patches = [
@@ -293,19 +450,22 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(report['corrupt_skipped'], {})
         self.assertEqual(report['unsafe_skipped'], {})
 
-        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000, synchronous=NORMAL, schema v2.
+        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000, synchronous=NORMAL, schema v3.
         db_file = self.data / storage.DB_FILENAME
         self.assertTrue(db_file.is_file())
         self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
         with storage.open_db(self.data, readonly=True) as conn:
-            self.assertEqual(storage.read_schema_version(conn), 2)
-            self.assertEqual(storage.SCHEMA_VERSION, 2)
+            self.assertEqual(storage.read_schema_version(conn), 3)
+            self.assertEqual(storage.SCHEMA_VERSION, 3)
             tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertTrue({'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs'} <= tables)
+            self.assertTrue({
+                'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs',
+                'worktree_integration_jobs', 'worktree_repo_leases', 'worktree_repo_integrators',
+            } <= tables)
             self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'wal')
             self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
             migs = conn.execute('SELECT version, name FROM schema_migrations').fetchall()
-            self.assertEqual([(r['version'], r['name']) for r in migs], [(1, 'initial_board_state_consolidation'), (2, SCHEMA_V2_NAME)])
+            self.assertEqual([(r['version'], r['name']) for r in migs], [(v, name) for v, name, _ in MIGRATIONS])
 
         # All 14 legacy JSON files were archived out of data_dir and backed up verbatim with 0600 mode.
         backup_dir = Path(report['backup_dir'])
@@ -702,7 +862,8 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         st_after = json.loads(out)
         self.assertTrue(st_after['db_exists'])
-        self.assertEqual(st_after['schema_version'], 2)
+        self.assertEqual(st_after['schema_version'], 3)
+        self.assertEqual(st_after['tables']['worktree_integration_jobs'], 0)
         self.assertEqual(st_after['tables']['observed_sessions'], 3)
         self.assertEqual(st_after['tables']['read_markers'], 2)
         self.assertEqual(st_after['tables']['confirmation_settings'], 2)

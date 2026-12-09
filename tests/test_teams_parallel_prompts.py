@@ -935,6 +935,44 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertIn('7. 涉及多文件编码波次前，先输出精简 <tower-spec>...</tower-spec> 契约', delegate_proto)
         self.assertIn('按里程碑逐阶段验收推进', delegate_proto)
 
+    def test_status_query_detection_and_research_vs_ops_boundary_prompt(self):
+        positive_queries = (
+            '当前工程是否已经部署生效到本地了',
+            '部署了吗',
+            '线上有没有发布成功',
+            '当前llm_wiki 2.5版本是否已经生效了',
+            '是否已经把这个问题修复了',
+        )
+        action_requests = (
+            '请检查是否部署生效，如果没生效请立刻部署',
+            '检查是否部署生效，把当前仓库部署到线上',
+            '如果没部署就帮我部署',
+            '把当前仓库和远程关联起来并推送代码',
+            '修复这个 bug 并部署上线',
+            '修复这个 bug 并确认是否已经部署生效',
+        )
+        for prompt in positive_queries:
+            with self.subTest(positive=prompt):
+                self.assertTrue(teams.is_acceptance_query(prompt), prompt)
+                self.assertEqual(teams.extract_user_acceptance_items(prompt), [], prompt)
+        for prompt in action_requests:
+            with self.subTest(action=prompt):
+                self.assertFalse(teams.is_acceptance_query(prompt), prompt)
+
+        tiered = teams.tiered_dev_preset()
+        by_id = {r['id']: r for r in tiered['roles']}
+        sid = 'p-mode-boundary-001'
+        teams.enable_team_session(sid, tiered, data_dir=self.data)
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['3-1'], '核查线上接口状态', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn(
+            '只读调研（mode="research"）仅做静态读代码、查文档或看日志；'
+            '凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，'
+            '直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。',
+            p_arch,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

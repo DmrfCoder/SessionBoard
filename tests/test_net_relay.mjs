@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import * as R from '../web/src/relay/index.js';
 import { createRelayTransport, requestParts } from '../web/src/net/relay.js';
 import { CLOSED, CONNECTING, OPEN, createNet } from '../web/src/net/transport.js';
@@ -36,7 +37,7 @@ async function until(predicate, what = 'condition', timeout = 15000) {
 // ----- the computer: Python agent core + a fake local service --------------------------------------------
 
 const AGENT = String.raw`
-import base64, hashlib, json, sys, time
+import base64, gzip, hashlib, json, sys, time
 sys.path.insert(0, sys.argv[1])
 config = json.loads(sys.argv[2])
 from tatai.remote import crypto_available
@@ -45,13 +46,15 @@ if not crypto_available():
 from tatai.remote.agent import (AgentConnector, ConnectionEnded, MemoryDeviceRegistry, PairingCompleted,
     PairingConfirmationEnded, PairingConfirmationRequested, RemoteRequest, RemoteRequestData, RemoteStreamCancelled,
     SessionOpened)
-from tatai.remote.constants import ErrorCode
+from tatai.remote.constants import ErrorCode, SUPPORTED_VERSIONS
 from tatai.remote.keys import Identity
 
 connector = AgentConnector(Identity.generate(), MemoryDeviceRegistry(), 'relay.test', 'Test Mac',
+                           versions=config.get('versions', SUPPORTED_VERSIONS),
                            confirmation_timeout=config.get('confirmation_timeout', 120))
 bodies, streams, sse, held, seen = {}, {}, [], {}, []
 hold_acks = [False]
+summary_revision = 1
 
 def emit(**m):
     sys.stdout.write(json.dumps(m, ensure_ascii=False) + '\n'); sys.stdout.flush()
@@ -91,6 +94,20 @@ def handle(events):
                 pass
             elif e.path == '/api/slow-body':
                 connector.respond(e.conn_id, e.stream_id, 200, [('content-type', 'application/json')])
+            elif e.path == '/api/summary':
+                headers = dict(e.headers)
+                etag = '"summary-%d"' % summary_revision
+                if headers.get('if-none-match') == etag:
+                    connector.respond(e.conn_id, e.stream_id, 304, [('etag', etag), ('cache-control', 'no-store')], end_stream=True)
+                else:
+                    body = json.dumps({'revision': summary_revision}).encode('utf-8')
+                    response_headers = [('etag', etag), ('content-type', 'application/json')]
+                    if headers.get('accept-encoding') == 'gzip':
+                        body = gzip.compress(body)
+                        response_headers.append(('content-encoding', 'gzip'))
+                    response_headers.append(('content-length', str(len(body))))
+                    connector.respond(e.conn_id, e.stream_id, 200, response_headers)
+                    connector.send_body(e.conn_id, e.stream_id, body, end_stream=True)
             elif e.path.startswith('/api/host-icons/codex.png'):
                 answer(e.conn_id, e.stream_id, 200, bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]), 'image/png')
             elif e.path.startswith('/api/host-icons/'):
@@ -141,6 +158,8 @@ for line in sys.stdin:
         for c, s in sse:
             connector.send_body(c, s, b'', end_stream=True)
         sse[:] = []
+    elif m['cmd'] == 'advance_summary':
+        summary_revision += 1
     elif m['cmd'] == 'hold_acks':
         hold_acks[0] = m['on']
         if not m['on']:
@@ -399,7 +418,190 @@ test('requests carry only the whitelisted headers, with fetch-like bodies and er
   assert.throws(() => requestParts('/api/x', { method: 'POST', body: { a: 1 } }), TypeError);
 });
 
+function stubTransport(request) {
+  const client = {version: 2, request};
+  const connection = {status: {maxStreams: 32}, whenConnected: async () => client};
+  return createRelayTransport({connection, document: null});
+}
+
+test('gzip decoding enforces the uncompressed response size limit', async (t) => {
+  const zipped = gzipSync(Buffer.alloc(R.MAX_RESPONSE_BODY + 1));
+  const transport = stubTransport(async () => ({
+    status: 200,
+    headers: [['content-encoding', 'gzip']],
+    body: [zipped],
+  }));
+  t.after(() => transport.dispose());
+  const response = await transport.request('/api/sessions');
+  await assert.rejects(response.arrayBuffer(), (err) => err instanceof TypeError
+    && err.cause instanceof RangeError && /exceeds the size limit/.test(err.cause.message));
+});
+
+test('ETag cache bounds, instance isolation and ownership of returned bytes', async (t) => {
+  const enc = new TextEncoder();
+  const payload = enc.encode('{"latest":true}');
+  const request = async ({path, headers}) => {
+    const etag = '"same"';
+    const cached = new Map(headers).get('if-none-match') === etag;
+    const body = path.startsWith('/api/large/')
+      ? enc.encode(JSON.stringify('x'.repeat(Number(path.split('/').at(-1)) - 2)))
+      : payload;
+    return {
+      status: cached ? 304 : 200,
+      headers: cached ? [['etag', etag]] : [['etag', etag], ['content-type', 'application/json']],
+      body: cached ? [] : [body],
+    };
+  };
+  const conditionals = [];
+  const transport = stubTransport((parts) => {
+    conditionals.push(new Map(parts.headers).has('if-none-match'));
+    return request(parts);
+  });
+  t.after(() => transport.dispose());
+  const fetchBytes = async (path) => (await transport.request(path)).arrayBuffer();
+  for (let i = 0; i < 64; i++) await fetchBytes(`/api/item/${i}`);
+  new Uint8Array(await fetchBytes('/api/item/0')).fill(0);
+  assert.equal(conditionals.at(-1), true);
+  await fetchBytes('/api/item/new');
+  assert.deepEqual(await (await transport.request('/api/item/0')).json(), {latest: true});
+  assert.equal(conditionals.at(-1), true);
+  await fetchBytes('/api/item/1');
+  assert.equal(conditionals.at(-1), false);
+
+  for (const size of [1400000, 1400001, 1400002]) await fetchBytes(`/api/large/${size}`);
+  await fetchBytes('/api/large/1400002');
+  assert.equal(conditionals.at(-1), true);
+  await fetchBytes('/api/large/1400000');
+  assert.equal(conditionals.at(-1), false);
+  await fetchBytes('/api/large/2097153');
+  await fetchBytes('/api/large/2097153');
+  assert.equal(conditionals.at(-1), false);
+
+  const second = stubTransport((parts) => {
+    assert.equal(new Map(parts.headers).has('if-none-match'), false);
+    return request(parts);
+  });
+  t.after(() => second.dispose());
+  await (await second.request('/api/large/1400000')).arrayBuffer();
+  transport.dispose();
+  await fetchBytes('/api/large/1400000');
+  assert.equal(conditionals.at(-1), false);
+});
+
+function etagSessionTransport(t) {
+  const requests = [];
+  const listeners = new Set();
+  const makeClient = (etag) => ({
+    version: 2,
+    async request({headers}) {
+      requests.push(new Map(headers).get('if-none-match'));
+      return {
+        status: 200,
+        headers: [['etag', etag], ['content-type', 'application/json']],
+        body: [new TextEncoder().encode('{}')],
+      };
+    },
+  });
+  const connection = {
+    status: {state: 'connected', session: 1, maxStreams: 1},
+    client: makeClient('"old"'),
+    whenConnected: async () => connection.client,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const transport = createRelayTransport({connection, document: null});
+  t.after(() => transport.dispose());
+  return {
+    connection, makeClient, requests, transport, listeners,
+    changeStatus(changes) {
+      connection.status = {...connection.status, ...changes};
+      for (const listener of listeners) listener(connection.status);
+    },
+    async fetchSummary() { return (await transport.request('/api/summary')).json(); },
+  };
+}
+
+test('ETag validators reset on disconnect, session changes and client replacement', async (t) => {
+  const f = etagSessionTransport(t);
+  await f.fetchSummary();
+  f.changeStatus({agentOnline: true});
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), '"old"', 'a status update in the same session retains the validator');
+
+  f.changeStatus({state: 'waiting'});
+  f.changeStatus({state: 'connected'});
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), undefined, 'disconnect invalidates the cache even before the session advances');
+
+  f.changeStatus({session: 2});
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), undefined, 'rekey or authentication changes invalidate the session cache');
+
+  f.connection.client = f.makeClient('"new"');
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), undefined, 'a new client starts without the previous validator');
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), '"new"');
+
+  f.transport.dispose();
+  assert.equal(f.listeners.size, 0);
+});
+
+test('late responses and queued streams from the old relay session cannot overwrite the new ETag', async (t) => {
+  const f = etagSessionTransport(t);
+  let finishBody;
+  const pendingBody = new Promise((resolve) => { finishBody = resolve; });
+  const oldClient = f.connection.client;
+  const request = oldClient.request;
+  oldClient.request = async (parts) => ({
+    ...await request(parts),
+    body: (async function* () {
+      await pendingBody;
+      yield new TextEncoder().encode('{"old":true}');
+    })(),
+  });
+  const oldResponse = await f.transport.request('/api/summary');
+  const queued = f.fetchSummary();
+  await new Promise(setImmediate);
+  assert.deepEqual(f.requests, [undefined], 'the second old request is waiting for a stream slot');
+
+  f.connection.client = f.makeClient('"new"');
+  f.changeStatus({session: 2});
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), undefined);
+
+  finishBody();
+  assert.deepEqual(await oldResponse.json(), {old: true});
+  await queued;
+  assert.equal(f.requests.at(-1), undefined, 'the retired client cannot read the new validator');
+  await f.fetchSummary();
+  assert.equal(f.requests.at(-1), '"new"', 'the current cache survives both old responses');
+});
+
 // ----- interop --------------------------------------------------------------------------------------------
+
+test('a v1 agent receives neither automatic nor explicitly supplied v2 headers', { skip: NO_PYTHON, timeout: 30000 }, async (t) => {
+  const agent = new Agent({ versions: [1] });
+  t.after(() => agent.stop());
+  assert.equal((await agent.next((m) => m.op === 'ready')).op, 'ready');
+  const relay = new FakeRelay(agent);
+  await relay.startAgentLink();
+  const store = new R.MemoryKeyStore();
+  const { record } = await pairDevice(agent, relay, store);
+  const connection = connectionFor(relay, store);
+  const transport = createRelayTransport({ connection, document: null });
+  t.after(() => { connection.stop(); transport.dispose(); });
+  connection.start(record.agentId);
+  const result = await transport.request('/api/sessions', {
+    headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip', 'If-None-Match': '"old"' },
+  });
+  assert.equal(connection.status.protocolVersion, 1);
+  assert.deepEqual((await result.json()).headers, [['accept', 'application/json']]);
+  const automatic = await transport.request('/api/sessions');
+  assert.deepEqual((await automatic.json()).headers, []);
+});
 
 test('relay transport end to end: responses, abort, uploads, event streams, images, rekey, offline, revocation', { skip: NO_PYTHON, timeout: 180000 }, async (t) => {
   const agent = new Agent();
@@ -421,6 +623,7 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
   connection.start(record.agentId);
   const first = await early;
   assert.equal(connection.status.state, 'connected');
+  assert.equal(connection.status.protocolVersion, 2);
   assert.deepEqual([connection.status.agentOnline, connection.status.agentName, connection.status.session], [true, 'Test Mac', 1]);
   assert.deepEqual(seen.slice(0, 2), ['connecting:', 'connected:']);
 
@@ -459,8 +662,37 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Board-Token': 'secret', Authorization: 'Bearer x', Cookie: 'c=1' },
       body: JSON.stringify({ prompt: '你好' }),
     })).json();
-    assert.deepEqual(echo.headers, [['content-type', 'application/json']]);
+    assert.deepEqual(echo.headers, [['content-type', 'application/json'], ['accept-encoding', 'gzip']]);
     assert.equal(echo.bytes, new TextEncoder().encode(JSON.stringify({ prompt: '你好' })).length);
+  });
+
+  await t.test('v2 gzip and ETag revalidation preserve the latest JSON and explicit 304 responses', async () => {
+    const request = () => agent.event('request', (event) => event.path === '/api/summary');
+    const initial = await net.request('/api/summary');
+    assert.deepEqual((await request()).headers, [['accept-encoding', 'gzip']]);
+    assert.equal(initial.headers.get('content-encoding'), null);
+    assert.equal(initial.headers.get('content-length'), null);
+    assert.deepEqual(await initial.json(), { revision: 1 });
+
+    const unchanged = await net.request('/api/summary');
+    assert.deepEqual((await request()).headers, [['accept-encoding', 'gzip'], ['if-none-match', '"summary-1"']]);
+    assert.deepEqual([unchanged.status, unchanged.statusText], [200, 'OK']);
+    assert.equal(unchanged.headers.get('content-type'), 'application/json');
+    assert.equal(unchanged.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await unchanged.json(), { revision: 1 });
+
+    agent.cmd('advance_summary');
+    const changed = await net.request('/api/summary');
+    assert.deepEqual((await request()).headers, [['accept-encoding', 'gzip'], ['if-none-match', '"summary-1"']]);
+    assert.equal(changed.headers.get('etag'), '"summary-2"');
+    assert.deepEqual(await changed.json(), { revision: 2 });
+
+    const explicit = await net.request('/api/summary', {
+      headers: { 'If-None-Match': '"summary-2"', 'Accept-Encoding': 'identity' },
+    });
+    assert.deepEqual((await request()).headers, [['if-none-match', '"summary-2"'], ['accept-encoding', 'identity']]);
+    assert.deepEqual([explicit.ok, explicit.status, explicit.statusText], [false, 304, 'Not Modified']);
+    assert.equal(await explicit.text(), '');
   });
 
   await t.test('AbortSignal: before the head, during the body, and already aborted', async () => {
@@ -513,7 +745,9 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
     const response = await upload;
     assert.equal(response.status, 201);
     const stored = await response.json();
-    assert.deepEqual([stored.bytes, stored.sha256, stored.headers], [bytes.length, R.toHex(await R.sha256(bytes)), [['content-type', 'image/png']]]);
+    assert.deepEqual([stored.bytes, stored.sha256, stored.headers], [
+      bytes.length, R.toHex(await R.sha256(bytes)), [['content-type', 'image/png'], ['accept-encoding', 'gzip']],
+    ]);
     assert.equal(read, bytes.length);
   });
 

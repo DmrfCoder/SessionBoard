@@ -21,7 +21,7 @@ import session_hosts
 from tatai import paths, storage
 from tatai.core import board as core_board
 from tatai.core import events as core_events
-from tatai.core import teams
+from tatai.core import teams, worktree_integrator
 from tatai.hosts.codex import watch as codex_watch
 from tatai.storage import wal_keeper
 from tatai.web import app as web_app
@@ -214,6 +214,32 @@ class SqliteWalIoRegressionTests(unittest.TestCase):
                 codex_watch.poll_rollouts_once(board)
                 codex_watch.reconcile_observed_status(board)
 
+    def test_board_signature_refreshes_integrator_writes_and_reuses_idle_snapshot(self):
+        board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        self.addCleanup(board.server_close)
+        store = board.worktree_store
+        row = worktree_integrator.ensure_repo_integrator(store, self.data / 'repo')
+        repo = row['repo_root']
+        initial = core_events.board_signature(board)
+        event_seq = board.event_seq
+
+        worktree_integrator.record_merge_event(board, {
+            'repo_root': repo, 'session_id': 'source', 'host': 'codex', 'meta': {}, 'branch_name': 'feature',
+        }, {'target_branch': 'main', 'merged_commit': 'merged-head'})
+        self.assertEqual(board.event_seq, event_seq)
+        merged = core_events.board_signature(board)
+        self.assertNotEqual(merged, initial)
+
+        updated = store.update_repo_integrator(repo, last_deployed_commit='merged-head')
+        self.assertEqual(updated['last_deployed_commit'], 'merged-head')
+        deployed = core_events.board_signature(board)
+        self.assertNotEqual(deployed, merged)
+        with patch.object(storage.db.sqlite3, 'connect', side_effect=AssertionError('board-state open')):
+            self.assertEqual(core_events.board_signature(board), deployed)
+            board.read_markers[row['session_id']] = time.time()
+            board.bump_event_seq()
+            self.assertNotEqual(core_events.board_signature(board), deployed)
+
     def test_spotlight_exclusion_marker_created_safely_and_refuses_symlinks(self):
         web_app._ensure_spotlight_excluded(self.data)
         marker = self.data / '.metadata_never_index'
@@ -231,6 +257,154 @@ class SqliteWalIoRegressionTests(unittest.TestCase):
         (sub / '.metadata_never_index').symlink_to(decoy)
         web_app._ensure_spotlight_excluded(sub)
         self.assertEqual(decoy.read_text(encoding='utf-8'), 'keep')
+
+    def test_teams_ledger_stamp_and_get_team_session_cached_and_isolated(self):
+        self.assertEqual(teams.ledger_stamp('missing', data_dir=self.data), 'team:0')
+        self.assertIsNone(teams.get_team_session('missing', data_dir=self.data))
+        self.assertFalse((self.data / 'teams.sqlite3').exists())
+
+        sid = 'team-cache-root-1'
+        teams.enable_team_session(sid, teams.daily_dev_preset(), data_dir=self.data)
+        teams.append_ledger_entry(sid, 'user', 'hello team', data_dir=self.data)
+        teams.bind_worker_session(sid, 'lead', 'worker-lead-1', 'codex', data_dir=self.data)
+
+        stamp1 = teams.ledger_stamp(sid, data_dir=self.data)
+        stamp_absent = teams.ledger_stamp('absent-sid', data_dir=self.data)
+        self.assertEqual(stamp_absent, f"team:0:0:{hash('') & 0xffff:04x}")
+        info1 = teams.get_team_session(sid, data_dir=self.data, allow_migration=False)
+        info_mig = teams.get_team_session(sid, data_dir=self.data, allow_migration=True)
+        self.assertIsNotNone(info1)
+        self.assertEqual(info_mig['workers']['lead']['worker_session_id'], 'worker-lead-1')
+        self.assertIsNone(teams.get_team_session('absent-sid', data_dir=self.data, allow_migration=False))
+
+        # Mutating returned structures must not poison cached entries.
+        info1['state']['status'] = 'mutated'
+        info1['config']['roles'][0]['name'] = 'mutated-role'
+        info1['workers']['lead']['provider'] = 'mutated-provider'
+
+        with patch.object(teams.sqlite3, 'connect', side_effect=AssertionError('unexpected teams sqlite open')):
+            for _ in range(20):
+                self.assertEqual(teams.ledger_stamp(sid, data_dir=self.data), stamp1)
+                self.assertEqual(teams.ledger_stamp('absent-sid', data_dir=self.data), stamp_absent)
+                cached_no_mig = teams.get_team_session(sid, data_dir=self.data, allow_migration=False)
+                cached_mig = teams.get_team_session(sid, data_dir=self.data, allow_migration=True)
+                self.assertEqual(cached_no_mig['state']['status'], 'idle')
+                self.assertNotEqual(cached_no_mig['config']['roles'][0]['name'], 'mutated-role')
+                self.assertEqual(cached_no_mig['workers']['lead']['provider'], 'codex')
+                self.assertEqual(cached_mig['workers']['lead']['worker_session_id'], 'worker-lead-1')
+                self.assertIsNone(teams.get_team_session('absent-sid', data_dir=self.data, allow_migration=False))
+                self.assertIsNone(teams.get_team_session('absent-sid', data_dir=self.data, allow_migration=True))
+
+        # In-process writes invalidate immediately via _write_rev/_invalidate_cache().
+        teams.update_team_state(sid, data_dir=self.data, status='running')
+        stamp2 = teams.ledger_stamp(sid, data_dir=self.data)
+        self.assertNotEqual(stamp2, stamp1)
+        self.assertEqual(teams.get_team_session(sid, data_dir=self.data, allow_migration=False)['state']['status'], 'running')
+
+        teams.append_ledger_entry(sid, 'role_reply', 'done', role_id='lead', data_dir=self.data)
+        stamp3 = teams.ledger_stamp(sid, data_dir=self.data)
+        self.assertNotEqual(stamp3, stamp2)
+
+        teams.advance_worker_cursor(sid, 'lead', 7, data_dir=self.data)
+        self.assertEqual(teams.get_team_session(sid, data_dir=self.data)['workers']['lead']['cursor_seq'], 7)
+
+        # External DB writes invalidate via DB/WAL stat fingerprint.
+        teams_db = self.data / 'teams.sqlite3'
+        with closing(sqlite3.connect(str(teams_db), timeout=3)) as ext:
+            ext.execute("UPDATE team_sessions SET state_json=? WHERE root_session_id=?", ('{"status":"external","enabled":true}', sid))
+            ext.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v8'")
+            ext.commit()
+        self.assertNotEqual(teams.ledger_stamp(sid, data_dir=self.data), stamp3)
+        ext_info = teams.get_team_session(sid, data_dir=self.data, allow_migration=False)
+        self.assertEqual(ext_info['state']['status'], 'external')
+        # allow_migration=True must not blindly hit allow_migration=False cache when unseeded.
+        mig_info = teams.get_team_session(sid, data_dir=self.data, allow_migration=True)
+        self.assertEqual(mig_info['state']['status'], 'external')
+        with patch.object(teams.sqlite3, 'connect', side_effect=AssertionError('unexpected teams sqlite open')):
+            self.assertEqual(teams.get_team_session(sid, data_dir=self.data, allow_migration=True)['state']['status'], 'external')
+
+    def test_observed_sessions_no_temp_btree_ordered_cached_and_include_prompt_false(self):
+        trae_a = 'a' * 24
+        trae_b = 'b' * 24
+        sid_a = session_hosts.register('trae', trae_a, str(self.data / 'a'))
+        sid_b = session_hosts.register('trae', trae_b, str(self.data / 'b'))
+        session_hosts.normalize_trae({
+            'hook_event_name': 'UserPromptSubmit',
+            'session_id': trae_b,
+            'cwd': str(self.data / 'b'),
+            'prompt': 'secret prompt B',
+        })
+        # Force sid_b older than sid_a in updated_at to verify ascending Python sort order.
+        with closing(session_hosts.database()) as db:
+            db.execute('UPDATE session_hosts SET updated_at=? WHERE session_id=?', (200.0, sid_a))
+            db.execute('UPDATE session_hosts SET updated_at=? WHERE session_id=?', (100.0, sid_b))
+            db.commit()
+            idx_row = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_session_hosts_updated_at'"
+            ).fetchone()
+            self.assertIsNotNone(idx_row)
+            plan = ' '.join(
+                str(r['detail'])
+                for r in db.execute(
+                    'EXPLAIN QUERY PLAN SELECT h.session_id,h.provider,h.native_session_id,h.cwd,'
+                    'h.updated_at,t.turn_id,t.open,t.prompt '
+                    'FROM session_hosts h LEFT JOIN trae_turns t ON t.session_id=h.session_id'
+                ).fetchall()
+            )
+            self.assertNotIn('USE TEMP B-TREE', plan.upper())
+        session_hosts._bump_read_cache()
+
+        executed_sql = []
+        real_connect = session_hosts.sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(executed_sql.append)
+            return conn
+
+        with patch.object(session_hosts.sqlite3, 'connect', side_effect=tracing_connect):
+            rows_no_prompt = session_hosts.observed_sessions(include_prompt=False)
+            rows_with_prompt = session_hosts.observed_sessions(include_prompt=True)
+
+        self.assertEqual([r['session_id'] for r in rows_no_prompt], [sid_b, sid_a])
+        self.assertEqual([r['session_id'] for r in rows_with_prompt], [sid_b, sid_a])
+        self.assertIsNone(rows_no_prompt[0]['prompt'])
+        self.assertEqual(rows_with_prompt[0]['prompt'], 'secret prompt B')
+        no_prompt_selects = [s for s in executed_sql if 'FROM session_hosts' in s and 't.prompt' not in s]
+        self.assertTrue(no_prompt_selects)
+        self.assertFalse(any('ORDER BY' in s.upper() for s in executed_sql if 'FROM session_hosts' in s))
+
+        # Mutating returned dicts must not corrupt cached entries.
+        rows_no_prompt[0]['cwd'] = 'corrupted'
+        rows_with_prompt[0]['prompt'] = 'corrupted'
+        with patch.object(session_hosts.sqlite3, 'connect', side_effect=AssertionError('unexpected session_hosts open')):
+            for _ in range(10):
+                p_false = session_hosts.observed_sessions(include_prompt=False)
+                p_true = session_hosts.observed_sessions(include_prompt=True)
+                self.assertEqual(p_false[0]['cwd'], str(self.data / 'b'))
+                self.assertIsNone(p_false[0]['prompt'])
+                self.assertEqual(p_true[0]['prompt'], 'secret prompt B')
+
+        # Writes invalidate immediately.
+        session_hosts.close_open_turns(sid_b)
+        refreshed = session_hosts.observed_sessions(include_prompt=False)
+        self.assertEqual(refreshed[0]['open'], 0)
+
+    def test_relay_connector_harness_cleans_owned_data_dir_only(self):
+        from tests import test_relay_connector
+        if not test_relay_connector.DEPS:
+            self.skipTest('relay connector dependencies missing')
+        owned = test_relay_connector.Harness(self)
+        owned_dir = Path(owned.data_dir)
+        self.assertTrue(owned_dir.is_dir())
+        owned.close()
+        self.assertFalse(owned_dir.exists())
+
+        caller_dir = self.data / 'caller-owned-connector'
+        caller_dir.mkdir()
+        borrowed = test_relay_connector.Harness(self, data_dir=str(caller_dir))
+        borrowed.close()
+        self.assertTrue(caller_dir.is_dir())
 
 
 if __name__ == '__main__':

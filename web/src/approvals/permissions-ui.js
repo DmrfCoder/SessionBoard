@@ -26,6 +26,7 @@ export function createPermissionUI({
   storage = null,
   onSelectTier = async () => ({ok: false}),
   onBeforeOpen = null,
+  deviceScope = () => '',
 } = {}) {
   const t = (key, vars, fallback) => (i18n && typeof i18n.t === 'function' ? i18n.t(key, vars, fallback) : (fallback ?? key));
 
@@ -33,7 +34,7 @@ export function createPermissionUI({
   let panelOpen = false;
   let readonlyNoteOpen = false;
   let turboConfirmPending = false;
-  let saving = false;
+  const tierUpdates = new Map();
   let errorText = '';
   let currentContext = null; // {mode: 'session'|'draft', sessionId, endpoint, tier, override, readonly, permissionsSnapshot}
   let bound = false;
@@ -98,6 +99,15 @@ export function createPermissionUI({
     if (wrap) wrap.hidden = true;
   }
 
+  function pendingTier(ctx) {
+    const entry = tierUpdates.get(ctx?.key);
+    if (entry?.until <= Date.now()) {
+      tierUpdates.delete(ctx.key);
+      return null;
+    }
+    return entry;
+  }
+
   function applyPillAppearance(ctx) {
     const wrap = byId('permission-control');
     const pill = byId('permission-pill');
@@ -120,6 +130,9 @@ export function createPermissionUI({
     const epName = endpointDisplayName(ctx.endpoint, ctx.permissionsSnapshot, t);
 
     pill.className = `permission-pill tier-${tier}` + (isReadonly ? ' is-readonly' : '') + (ctx.mode === 'draft' ? ' is-draft' : '') + (ctx.override ? ' is-overridden' : '');
+    const syncing = pendingTier(ctx)?.until === Infinity;
+    pill.classList?.toggle?.('is-optimistic-pending', syncing);
+    pill.setAttribute('aria-busy', String(syncing));
     pill.dataset.tier = tier;
     pill.dataset.endpoint = ctx.endpoint || '';
     pill.dataset.readonly = String(isReadonly);
@@ -175,44 +188,58 @@ export function createPermissionUI({
   }
 
   async function submitTier(nextTier) {
-    if (!currentContext || currentContext.mode !== 'session' || saving) return;
-    const sessionId = currentContext.sessionId;
-    saving = true;
-    errorText = '';
-    renderPanel();
+    const ctx = currentContext;
+    if (ctx?.mode !== 'session' || ctx.readonly || pendingTier(ctx)?.until === Infinity) return;
+    const {sessionId, key, scope, endpoint, permissionsSnapshot} = ctx;
+    const defaultTier = permissionsSnapshot?.endpoints?.[endpoint]?.tier || permissionsSnapshot?.tiers?.[endpoint];
+    const previous = pendingTier(ctx);
+    const update = {tier: nextTier || defaultTier || ctx.tier, override: nextTier, until: Infinity};
+    tierUpdates.set(key, update);
+    closePanel();
+    Object.assign(ctx, {tier: update.tier, override: update.override});
+    applyPillAppearance(ctx);
+    const current = () => currentContext?.key === key && deviceScope() === scope;
     try {
       const result = await onSelectTier(sessionId, nextTier);
-      if (result && result.ok) {
-        if (currentContext && currentContext.sessionId === sessionId) {
-          currentContext.tier = result.permission_tier || currentContext.tier;
-          currentContext.override = result.permission_override ?? null;
-          saving = false;
-          closePanel();
+      if (result?.ok) {
+        update.tier = result.permission_tier || update.tier;
+        update.override = result.permission_override ?? null;
+        const settledMs = 12000;
+        update.until = Date.now() + settledMs;
+        setTimeout(() => { if (tierUpdates.get(key) === update) tierUpdates.delete(key); }, settledMs)?.unref?.();
+        if (current()) {
+          Object.assign(currentContext, {tier: update.tier, override: update.override});
           applyPillAppearance(currentContext);
         }
         return;
       }
       if (result?.status === 403 && result?.error === 'remote_cap_exceeded') {
         const guidance = t('permissions.remoteCapGuidance', undefined, '请在电脑端操作或调整远程权限上限');
-        errorText = result.message
+        throw Error(result.message
           ? (result.message.includes('电脑端') ? result.message : `${result.message}（${guidance}）`)
-          : t('permissions.remoteCapExceeded', undefined, '受远程权限上限保护，当前远程设备无法切换至高于上限的权限档位；请在电脑端操作或调整远程上限。');
-      } else {
-        errorText = result?.message || t('permissions.saveFailed', {error: result?.error || t('permissions.networkError', undefined, '网络异常')}, '更新权限档位失败');
+          : t('permissions.remoteCapExceeded', undefined, '受远程权限上限保护，当前远程设备无法切换至高于上限的权限档位；请在电脑端操作或调整远程上限。'));
       }
+      throw Error(result?.message || result?.error || t('permissions.networkError', undefined, '网络异常'));
     } catch (err) {
+      if (previous?.until > Date.now()) tierUpdates.set(key, previous);
+      else tierUpdates.delete(key);
       const msg = err?.message || t('permissions.networkError', undefined, '网络异常');
-      errorText = t('permissions.saveFailed', {error: msg}, `更新权限档位失败：${msg}`);
-    } finally {
-      saving = false;
-      if (currentContext && currentContext.sessionId === sessionId) {
+      const failure = t('permissions.saveFailed', {error: msg}, `更新权限档位失败：${msg}`);
+      if (current()) {
+        currentContext.tier = previous?.until > Date.now() ? previous.tier : currentContext.serverTier;
+        currentContext.override = previous?.until > Date.now() ? previous.override : currentContext.serverOverride;
+        errorText = failure;
+        panelOpen = !currentContext.readonly;
+        applyPillAppearance(currentContext);
         renderPanel();
       }
+      if (globalThis.Tatai?.toast?.show) globalThis.Tatai?.toast?.show?.(failure, 'error');
+      else if (!current() && typeof globalThis.showListNotice === 'function') globalThis.showListNotice(failure);
     }
   }
 
   function handleTierClick(tier) {
-    if (!currentContext || currentContext.mode !== 'session' || saving) return;
+    if (!currentContext || currentContext.mode !== 'session' || pendingTier(currentContext)?.until === Infinity) return;
     if (tier === currentContext.tier) {
       closePanel();
       return;
@@ -240,6 +267,7 @@ export function createPermissionUI({
     }
 
     const ctx = currentContext;
+    const saving = pendingTier(ctx)?.until === Infinity;
     const epName = endpointDisplayName(ctx.endpoint, ctx.permissionsSnapshot, t);
     const defaultTier = ctx.permissionsSnapshot?.endpoints?.[ctx.endpoint]?.tier || ctx.permissionsSnapshot?.tiers?.[ctx.endpoint] || null;
     const allowed = allowedTiersForEndpoint(ctx.endpoint, ctx.permissionsSnapshot).filter((x) => CONFIGURABLE_TIERS.includes(x));
@@ -427,7 +455,9 @@ export function createPermissionUI({
       return;
     }
 
-    const sessionChanged = currentContext?.mode !== 'session' || currentContext?.sessionId !== task.session_id;
+    const scope = deviceScope();
+    const key = JSON.stringify([scope, task.session_id, endpoint]);
+    const sessionChanged = currentContext?.key !== key;
     if (sessionChanged) {
       panelOpen = false;
       readonlyNoteOpen = false;
@@ -435,12 +465,18 @@ export function createPermissionUI({
       errorText = '';
     }
 
+    const pending = readonly ? null : pendingTier({key});
+    const serverOverride = task.permission_override || null;
     currentContext = {
       mode: 'session',
       sessionId: task.session_id,
+      key,
+      scope,
       endpoint,
-      tier: readonly ? 'host' : tier,
-      override: readonly ? null : (task.permission_override || null),
+      tier: readonly ? 'host' : (pending?.tier || tier),
+      override: readonly ? null : (pending ? pending.override : serverOverride),
+      serverTier: tier,
+      serverOverride,
       readonly,
       permissionsSnapshot,
     };

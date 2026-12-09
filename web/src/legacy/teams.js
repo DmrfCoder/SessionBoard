@@ -9,6 +9,7 @@ const teamCatalogByComputer = new Map();
 let teamCatalogComputerId = '';
 let teamCatalog = {presets: [], roles: [], host_hints: {}};
 let teamCatalogLoaded = false;
+let teamCatalogRequest = null;
 
 const TEAM_ICON_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
@@ -20,8 +21,243 @@ function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
 
+const sessionTeamDetailCache = new Map();
+const SESSION_TEAM_DETAIL_LIMIT = 32;
+const SESSION_TEAM_DETAIL_FIELDS = [
+  'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
+  'max_role_cycles', 'auto_resume_on_restart',
+];
+const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
+const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
+let sessionTeamDetailRequest = null;
+let pendingSessionTeamModal = null;
+
+function sessionTeamDetailKey(sid) {
+  return JSON.stringify([activeTeamCatalogComputerId(), sid]);
+}
+
+function teamDetailViewIsCurrent(view) {
+  return view.computer === activeTeamCatalogComputerId() && view.selected === selected &&
+    (typeof selectionGeneration === 'undefined' || selectionGeneration === view.selectionGeneration) &&
+    (typeof draft === 'undefined' || !draft) &&
+    (typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(view.epoch));
+}
+
+function sessionTeamDetailView() {
+  return {
+    computer: activeTeamCatalogComputerId(), selected,
+    selectionGeneration: typeof selectionGeneration === 'undefined' ? null : selectionGeneration,
+    epoch: typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '',
+  };
+}
+
+function abortSessionTeamDetailFetch() {
+  const request = sessionTeamDetailRequest;
+  sessionTeamDetailRequest = null;
+  request?.controller?.abort();
+}
+
+function touchSessionTeamDetail(key, detail) {
+  sessionTeamDetailCache.delete(key);
+  sessionTeamDetailCache.set(key, detail);
+  if (sessionTeamDetailCache.size > SESSION_TEAM_DETAIL_LIMIT) {
+    sessionTeamDetailCache.delete(sessionTeamDetailCache.keys().next().value);
+  }
+}
+
+function sessionTeamStateSignature(team) {
+  if (!team?.enabled) return '';
+  return JSON.stringify([
+    team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
+    team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
+    Boolean(team.active_probe), team.active_probe?.ticks, team.active_probe?.label,
+    team.stage_index, team.total_stages, team.checkpoint, team.last_error, team.revision_count,
+    team.hop_count, team.budget_hop_count, team.final_gate_state?.status, team.final_gate_state?.round,
+    (team.roles || []).map(role => SESSION_TEAM_ROLE_FIELDS.map(field => role[field])),
+  ]);
+}
+
+function teamDetailListFields(value, fields) {
+  return Object.fromEntries(fields.filter(field => Object.hasOwn(value, field)).map(field => [field, value[field]]));
+}
+
+function mergeSessionTeamDetail(task, detail) {
+  const team = task.team;
+  const full = detail.team;
+  if (team?.enabled && team.slim !== undefined && full?.enabled && !full.slim) {
+    const roles = Array.isArray(team.roles) ? team.roles : [];
+    const fullRoles = new Map((full.roles || []).map(role => [role.id, role]));
+    const rosterMatches = roles.length === (team.role_count ?? roles.length) &&
+      roles.length === fullRoles.size &&
+      roles.every(role => typeof fullRoles.get(role.id)?.prompt === 'string');
+    const merged = {...team};
+    for (const field of SESSION_TEAM_DETAIL_FIELDS) {
+      if (Object.hasOwn(full, field)) merged[field] = full[field];
+    }
+    merged.roles = roles.map(role => {
+      const saved = fullRoles.get(role.id);
+      return saved ? {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)} : role;
+    });
+    const gate = team.final_gate_state;
+    const fullGate = full.final_gate_state;
+    if (gate && fullGate && gate.status === fullGate.status && gate.round === fullGate.round) {
+      merged.final_gate_state = {...fullGate, ...teamDetailListFields(gate, SESSION_TEAM_GATE_FIELDS)};
+    }
+    merged.slim = !rosterMatches || detail.stamp.content !== (task.content_stamp ?? null) ||
+      sessionTeamStateSignature(team) !== sessionTeamStateSignature(full);
+    task.team = merged;
+  } else if (!team?.enabled && task.has_team_resume_config && detail.team_resume_config && !task.team_resume_config) {
+    task.team_resume_config = detail.team_resume_config;
+  }
+}
+
+function hydrateTasksWithTeamDetails(taskList) {
+  for (const task of taskList) {
+    if (!task?.team?.slim && !(task?.has_team_resume_config && !task.team_resume_config)) continue;
+    const key = sessionTeamDetailKey(task.session_id);
+    const detail = sessionTeamDetailCache.get(key);
+    if (!detail) continue;
+    touchSessionTeamDetail(key, detail);
+    mergeSessionTeamDetail(task, detail);
+  }
+}
+
+function refreshSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || (typeof isShareGuest === 'function' && isShareGuest())) return Promise.resolve(null);
+  const key = sessionTeamDetailKey(sid);
+  const view = sessionTeamDetailView();
+  if (!teamDetailViewIsCurrent(view)) return Promise.resolve(null);
+  const pending = sessionTeamDetailRequest;
+  if (pending?.key === key && teamDetailViewIsCurrent(pending.view)) {
+    if (!force || pending.force) return pending.promise;
+    // A modal may need a request started after the list read that triggered background hydration.
+  }
+  abortSessionTeamDetailFetch();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const request = {key, view, force, controller};
+  sessionTeamDetailRequest = request;
+  const stale = () => sessionTeamDetailRequest !== request || controller?.signal.aborted ||
+    !teamDetailViewIsCurrent(view);
+
+  const load = async () => {
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+    try {
+      let baseline = task;
+      for (let attempt = 0; !stale(); attempt++) {
+        const requestedTeam = baseline.team;
+        const stamp = {content: baseline.content_stamp ?? null};
+        const cached = sessionTeamDetailCache.get(key);
+        const etag = cached?.stamp.etag;
+        const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/team', {
+          cache: 'no-store', signal: controller?.signal,
+          ...(etag && {headers: {'If-None-Match': etag}}),
+        });
+        if (stale()) return null;
+        let detail;
+        if (response.status === 304 && cached && etag) {
+          detail = {...cached, stamp: {...stamp, etag}, fetchedAt: Date.now()};
+        } else {
+          // Older boards and gateways may not expose the endpoint.
+          if (!response.ok) return null;
+          const data = await readJson(response);
+          if (stale() || !data?.ok || data.session_id !== sid) return null;
+          detail = {
+            team: data.team ?? null,
+            team_resume_config: data.team_resume_config ?? null,
+            has_team_resume_config: !!data.has_team_resume_config,
+            stamp: {...stamp, etag: response.headers?.get('etag') || null},
+            fetchedAt: Date.now(),
+          };
+        }
+        const index = tasks.findIndex(item => item.session_id === sid);
+        if (index < 0) return null;
+        const latest = tasks[index];
+        const listChangedInFlight = latest.team !== requestedTeam || (latest.content_stamp ?? null) !== stamp.content;
+        touchSessionTeamDetail(key, detail);
+        if (listChangedInFlight) {
+          mergeSessionTeamDetail(latest, detail);
+        } else if (detail.team?.enabled && !detail.team.slim) {
+          const team = {...detail.team, slim: false};
+          if (pendingTeamGateRulings.has(teamGateRulingKey(sid, view.epoch))) {
+            const [confirmed] = teamGateSnapshotTasks([latest]);
+            [tasks[index]] = applyPendingTeamGateRulings([{...confirmed, team}], view.epoch);
+          } else {
+            latest.team = team;
+          }
+        } else if (!detail.team?.enabled && detail.team_resume_config) {
+          latest.team_resume_config = detail.team_resume_config;
+          latest.has_team_resume_config = true;
+        } else {
+          mergeSessionTeamDetail(latest, detail);
+        }
+        // A forced read for the editor can retry once if a newer list arrived in flight.
+        const retry = force && attempt === 0 && listChangedInFlight && needsSessionTeamDetail(latest);
+        if (selected === sid && typeof showTask === 'function') showTask();
+        if (!retry) return detail;
+        baseline = latest;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (sessionTeamDetailRequest === request) sessionTeamDetailRequest = null;
+    }
+  };
+  request.promise = load();
+  return request.promise;
+}
+
+function needsSessionTeamDetail(task) {
+  return task?.team?.enabled ? !!task.team.slim : !!(task?.has_team_resume_config && !task.team_resume_config);
+}
+
+function ensureSessionTeamDetail(sid, {force = false} = {}) {
+  const task = tasks.find(item => item.session_id === sid);
+  if (task && !force) {
+    hydrateTasksWithTeamDetails([task]);
+    if (!needsSessionTeamDetail(task)) return Promise.resolve(sessionTeamDetailCache.get(sessionTeamDetailKey(sid)) || null);
+  }
+  return refreshSessionTeamDetail(sid, {force});
+}
+
+function cacheSessionTeamMutation(sid, data) {
+  if (!data || !Object.hasOwn(data, 'team')) return;
+  const key = sessionTeamDetailKey(sid);
+  if (sessionTeamDetailRequest?.key === key) abortSessionTeamDetailFetch();
+  const task = tasks.find(item => item.session_id === sid);
+  const detail = {
+    team: data.team,
+    team_resume_config: data.team_resume_config ?? null,
+    has_team_resume_config: data.has_team_resume_config ?? !data.team,
+    stamp: {content: task?.content_stamp ?? null, etag: null},
+    fetchedAt: Date.now(),
+  };
+  touchSessionTeamDetail(key, detail);
+  return detail;
+}
+
+function applySessionTeamConfigMutation(sid, data) {
+  const detail = cacheSessionTeamMutation(sid, data);
+  const task = tasks.find(item => item.session_id === sid);
+  if (!task || !detail) return;
+  task.team = detail.team;
+  task.has_team_resume_config = detail.has_team_resume_config;
+  if (detail.team_resume_config) task.team_resume_config = detail.team_resume_config;
+  else delete task.team_resume_config;
+  if (selected === sid && typeof showTask === 'function') showTask();
+}
+
 function resetTeamCatalogForActiveComputer() {
   const compId = activeTeamCatalogComputerId();
+  if (activeTeamModal && typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(activeTeamModal.epoch)) {
+    closeSessionTeamModal();
+  }
+  if (typeof closeStaleShareModal === 'function') closeStaleShareModal();
+  teamCatalogRequest?.abort?.();
+  teamCatalogRequest = null;
   teamCatalogComputerId = compId;
   teamCatalogLoaded = false;
   const cached = teamCatalogByComputer.get(compId);
@@ -36,10 +272,14 @@ async function loadTeamCatalog(force = false) {
   }
   if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
   const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  const stale = () => (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch))
+  teamCatalogRequest?.abort?.();
+  const request = typeof AbortController === 'function' ? new AbortController() : {};
+  teamCatalogRequest = request;
+  const timer = setTimeout(() => request.abort?.(), 15000);
+  const stale = () => teamCatalogRequest !== request || request.signal?.aborted || (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch))
     || activeTeamCatalogComputerId() !== compId;
   try {
-    const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
+    const res = await fetch('/api/teams/catalog', {cache: 'no-store', signal: request.signal});
     if (!res.ok || stale()) return teamCatalog;
     const data = await readJson(res);
     if (stale()) return teamCatalog;
@@ -55,6 +295,7 @@ async function loadTeamCatalog(force = false) {
     while (teamCatalogByComputer.size > 8) {
       teamCatalogByComputer.delete(teamCatalogByComputer.keys().next().value);
     }
+    activeTeamModal?.refreshCatalog?.();
     if (typeof draft !== 'undefined' && draft && draft.host === 'team') {
       if (!draft.team || !draft.teamCustomized) {
         const wantedId = draft.team?.id;
@@ -68,7 +309,11 @@ async function loadTeamCatalog(force = false) {
     if (typeof selected !== 'undefined' && selected && typeof showTask === 'function') {
       renderTeamMentionBar(tasks.find((x) => x.session_id === selected));
     }
-  } catch (e) {}
+  } catch {}
+  finally {
+    clearTimeout(timer);
+    if (teamCatalogRequest === request) teamCatalogRequest = null;
+  }
   return teamCatalog;
 }
 
@@ -224,20 +469,25 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   top.className = 'draft-team-top';
   const pills = document.createElement('div');
   pills.className = 'draft-team-presets';
-  const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
-  for (const p of presets) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
-    btn.textContent = p.name;
-    btn.title = p.description || p.name;
-    btn.addEventListener('click', () => {
-      const cloned = cloneTeamData(p);
-      Object.assign(teamCfg, cloned);
-      onUpdate();
-    });
-    pills.append(btn);
+  function refreshPresets() {
+    pills.replaceChildren();
+    const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
+    for (const p of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
+      btn.textContent = p.name;
+      btn.title = p.description || p.name;
+      btn.addEventListener('click', () => {
+        const cloned = cloneTeamData(p);
+        Object.assign(teamCfg, cloned);
+        onUpdate();
+      });
+      pills.append(btn);
+    }
   }
+  refreshPresets();
+  wrap.refreshPresets = refreshPresets;
   const manageBtn = document.createElement('button');
   manageBtn.type = 'button';
   manageBtn.className = 'subtle-button';
@@ -573,6 +823,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
 let activeTeamModal = null;
 
 function closeSessionTeamModal() {
+  pendingSessionTeamModal = null;
   if (activeTeamModal) {
     activeTeamModal.remove();
     activeTeamModal = null;
@@ -581,14 +832,44 @@ function closeSessionTeamModal() {
 
 async function openSessionTeamModal(sessionId) {
   const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  await loadTeamCatalog(true);
-  if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
-  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  if (activeTeamModal?.sessionId === sessionId && activeTeamModal?.epoch === myEpoch) {
+    const pending = activeTeamModal.pendingSubmission;
+    if (pending) {
+      await pending;
+      if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
+      return openSessionTeamModal(sessionId);
+    }
+    return activeTeamModal.catalogRefresh;
+  }
+  let task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
   if (!task) return;
+  if (pendingSessionTeamModal?.sid === sessionId && teamDetailViewIsCurrent(pendingSessionTeamModal.view)) return;
   closeSessionTeamModal();
+  if (teamCatalogComputerId !== activeTeamCatalogComputerId()) resetTeamCatalogForActiveComputer();
+  if (needsSessionTeamDetail(task)) {
+    const pending = {sid: sessionId, view: sessionTeamDetailView()};
+    pendingSessionTeamModal = pending;
+    try {
+      await ensureSessionTeamDetail(sessionId, {force: true});
+      if (pendingSessionTeamModal !== pending || !teamDetailViewIsCurrent(pending.view)) return;
+      task = tasks.find(item => item.session_id === sessionId);
+      if (!task) return;
+      if (needsSessionTeamDetail(task)) {
+        const message = task.team?.enabled
+          ? '无法加载完整的编队配置，请刷新会话后重试。'
+          : '无法加载上次的编队配置，请刷新会话后重试。';
+        const toast = globalThis.Tatai?.toast;
+        if (toast?.show) toast.show(message, 'error');
+        else if (typeof showListNotice === 'function') showListNotice(message);
+        return;
+      }
+    } finally {
+      if (pendingSessionTeamModal === pending) pendingSessionTeamModal = null;
+    }
+  }
 
   const isAlreadyTeam = !!task.team?.enabled;
-  const workingCfg = isAlreadyTeam
+  let workingCfg = isAlreadyTeam
     ? cloneTeamData({
       id: task.team.preset_id || 'session-team',
       name: task.team.name || '当前协同编队',
@@ -609,13 +890,30 @@ async function openSessionTeamModal(sessionId) {
   let immediatePrompt = '';
   let errText = '';
   let submitting = false;
+  let edited = false;
+  let editor;
 
   const backdrop = document.createElement('div');
   backdrop.className = 'team-modal-backdrop';
+  backdrop.sessionId = sessionId;
+  backdrop.epoch = myEpoch;
+  const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(myEpoch);
+  const current = () => activeTeamModal === backdrop && sameComputer();
+  backdrop.addEventListener('input', () => { edited = true; });
+  backdrop.addEventListener('change', () => { edited = true; });
+  function trackSubmission(run) {
+    return () => {
+      if (!current() || submitting) return;
+      const request = run().finally(() => { backdrop.pendingSubmission = null; });
+      backdrop.pendingSubmission = request;
+      return request;
+    };
+  }
   backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeSessionTeamModal(); });
   activeTeamModal = backdrop;
 
   const renderModal = () => {
+    const scrollTop = backdrop.firstElementChild?.scrollTop || 0;
     const dialog = document.createElement('div');
     dialog.className = 'team-modal-dialog';
     dialog.setAttribute('role', 'dialog');
@@ -641,10 +939,12 @@ async function openSessionTeamModal(sessionId) {
         : '当前会话的历史记录将随新编队继续使用。';
     dialog.append(head, sub);
 
-    dialog.append(buildCompactTeamEditor(workingCfg, () => {
+    editor = buildCompactTeamEditor(workingCfg, () => {
+      edited = true;
       if (!workingCfg.roles.some((r) => r.id === bindRoleId)) bindRoleId = workingCfg.roles[0]?.id || '';
       renderModal();
-    }, {showGate: true}));
+    }, {showGate: true});
+    dialog.append(editor);
 
     if (!isAlreadyTeam && !task.team_resume_config) {
       const bindWrap = document.createElement('label');
@@ -692,11 +992,10 @@ async function openSessionTeamModal(sessionId) {
     if (isAlreadyTeam && task.team.status !== 'running') {
       const exitB = document.createElement('button');
       exitB.type = 'button';
-      exitB.className = 'subtle-button';
+      exitB.className = 'subtle-button team-modal-exit' + (submitting ? ' is-action-busy' : '');
       exitB.disabled = submitting;
       exitB.textContent = '退出多 Agent 模式';
-      exitB.style.marginRight = 'auto';
-      exitB.addEventListener('click', async () => {
+      exitB.addEventListener('click', trackSubmission(async () => {
         submitting = true;
         errText = '';
         renderModal();
@@ -707,18 +1006,20 @@ async function openSessionTeamModal(sessionId) {
             body: JSON.stringify({action: 'disable'}),
           });
           const data = await readJson(res);
-          if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
           if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
-          closeSessionTeamModal();
+          if (!sameComputer()) return;
+          applySessionTeamConfigMutation(sessionId, data);
+          if (current()) closeSessionTeamModal();
           if (selected === sessionId) fullReload = true;
-          await refresh();
+          if (typeof refresh === 'function') void refresh({silent: true});
           if (typeof showNotice === 'function') showNotice('已退出多 Agent 模式，恢复为单模型会话');
         } catch (err) {
           errText = err?.message || '退出失败';
           submitting = false;
-          renderModal();
+          globalThis.Tatai?.toast?.show?.(errText, 'error');
+          if (current()) renderModal();
         }
-      });
+      }));
       actions.append(exitB);
     }
     const cancelB = document.createElement('button');
@@ -729,10 +1030,10 @@ async function openSessionTeamModal(sessionId) {
 
     const submitB = document.createElement('button');
     submitB.type = 'button';
-    submitB.className = 'send';
+    submitB.className = 'send' + (submitting ? ' is-action-busy' : '');
     submitB.disabled = submitting;
     submitB.textContent = submitting ? '正在保存…' : (isAlreadyTeam ? '保存编队变更' : '立即开启多 Agent 协作');
-    submitB.addEventListener('click', async () => {
+    submitB.addEventListener('click', trackSubmission(async () => {
       submitting = true;
       errText = '';
       renderModal();
@@ -749,24 +1050,44 @@ async function openSessionTeamModal(sessionId) {
         });
         const data = await readJson(res);
         if (!res.ok) throw Error(data.error || '操作失败');
-        closeSessionTeamModal();
-        shownRevision = -1;
-        fullReload = true;
-        if (typeof refresh === 'function') await refresh();
+        if (!sameComputer()) return;
+        applySessionTeamConfigMutation(sessionId, data);
+        if (current()) closeSessionTeamModal();
+        if (selected === sessionId) {
+          shownRevision = -1;
+          fullReload = true;
+        }
+        if (typeof refresh === 'function') void refresh({silent: true});
       } catch (err) {
         errText = err.message;
         submitting = false;
-        renderModal();
+        globalThis.Tatai?.toast?.show?.(errText, 'error');
+        if (current()) renderModal();
       }
-    });
+    }));
     actions.append(cancelB, submitB);
     dialog.append(actions);
 
     backdrop.replaceChildren(dialog);
+    dialog.scrollTop = scrollTop;
   };
 
   renderModal();
   document.body.append(backdrop);
+  backdrop.refreshCatalog = () => {
+    if (!current() || submitting) return;
+    const fresh = teamCatalog.presets.find(item => item.id === workingCfg.id) || teamCatalog.presets[0];
+    const focused = backdrop.contains?.(document.activeElement);
+    if (fresh && !isAlreadyTeam && !task.team_resume_config && !edited && !focused) {
+      workingCfg = cloneTeamData(fresh);
+      bindRoleId = workingCfg.roles.find(r => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
+      renderModal();
+    } else {
+      editor.refreshPresets();
+    }
+  };
+  backdrop.catalogRefresh = loadTeamCatalog(true);
+  return backdrop.catalogRefresh;
 }
 
 function _showCheckpointFeedback(card, message) {
@@ -780,79 +1101,163 @@ function _showCheckpointFeedback(card, message) {
   fb.textContent = message;
 }
 
-async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = '', ui = null) {
-  if (!sessionId) return;
-  const btn = ui?.btn || null;
-  const card = ui?.card || null;
-  const prevText = btn ? btn.textContent : '';
-  const taskBefore = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-  const cpBefore = taskBefore?.team?.checkpoint || null;
-  const isHarnessRetry = cpBefore?.kind === 'harness_unavailable' && harnessOverride !== 'cli';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = isHarnessRetry ? '检测桌面端连接中…' : '继续执行中…';
+const pendingTeamActions = new Map();
+const originalTeamActionTasks = new WeakMap();
+const TEAM_ACTION_SETTLE_MS = 5000;
+
+function teamActionKey(id, epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '') {
+  return JSON.stringify([epoch, id]);
+}
+
+function matchesTeamAction(task, attempt) {
+  return task.team?.status === attempt.previous.team.status
+    && task.team?.checkpoint?.checkpoint_id === attempt.previous.team.checkpoint?.checkpoint_id
+    && (!attempt.previous.prompt_at || (Number(task.prompt_at) || 0) <= Number(attempt.previous.prompt_at));
+}
+
+function overlayTeamAction(task) {
+  return {
+    ...task,
+    status: 'running',
+    last_error: '',
+    team: {...task.team, status: 'running', checkpoint: null, last_error: ''},
+  };
+}
+
+function applyPendingTeamActions(list, epoch) {
+  const now = Date.now();
+  for (const [key, attempt] of pendingTeamActions) {
+    if (attempt.until && now >= attempt.until) pendingTeamActions.delete(key);
   }
-  const existingFb = card?.querySelector?.('.team-checkpoint-feedback');
-  if (existingFb) existingFb.remove();
+  return list.map(task => {
+    const attempt = task && pendingTeamActions.get(teamActionKey(task.session_id, epoch));
+    if (!attempt?.previous) return task;
+    if (!matchesTeamAction(task, attempt)) return task;
+    attempt.previous = task;
+    attempt.displayed = overlayTeamAction(task);
+    originalTeamActionTasks.set(attempt.displayed, task);
+    return attempt.displayed;
+  });
+}
+
+async function runTeamAction(sessionId, body, {btn = null, card = null, label, fallback} = {}) {
+  if (!sessionId) return;
+  const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const key = teamActionKey(sessionId, epoch);
+  const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
+  const generation = typeof selectionGeneration === 'number' ? selectionGeneration : null;
+  const sameView = () => sameComputer() && (typeof selected === 'undefined' || selected === sessionId)
+    && (generation === null || generation === selectionGeneration);
+  const findIndex = () => Array.isArray(tasks) ? tasks.findIndex(task => task.session_id === sessionId) : -1;
+  const index = findIndex();
+  const task = index >= 0 ? tasks[index] : null;
+  const locked = pendingTeamActions.get(key);
+  if (locked && (!locked.until || (Date.now() < locked.until &&
+    (task === locked.displayed || (task && locked.previous && matchesTeamAction(task, locked)))))) return;
+  const attempt = {previous: task?.team ? task : null, displayed: null, until: 0};
+  pendingTeamActions.set(key, attempt);
+
+  const actionButtons = Array.from(card?.querySelectorAll?.('.team-checkpoint-actions button') || []);
+  if (btn && !actionButtons.includes(btn)) actionButtons.push(btn);
+  const previousButtons = actionButtons.map(button => ({button, disabled: button.disabled, text: button.textContent}));
+  for (const button of actionButtons) button.disabled = true;
+  if (btn) {
+    btn.textContent = label;
+    btn.classList?.add('is-action-busy');
+  }
+  function restoreButtons() {
+    for (const {button, disabled, text} of previousButtons) {
+      button.disabled = disabled;
+      button.textContent = text;
+    }
+    btn?.classList?.remove('is-action-busy');
+  }
+  card?.querySelector?.('.team-checkpoint-feedback')?.remove();
+  if (attempt.previous) {
+    attempt.displayed = overlayTeamAction(task);
+    originalTeamActionTasks.set(attempt.displayed, task);
+    tasks[index] = attempt.displayed;
+  }
+  card?.classList?.add('is-optimistic-pending');
+  const clearedTerminalFollowup = (body?.action === 'retry' || body?.action === 'continue_checkpoint')
+    && sameView() && typeof followup !== 'undefined' && followup && ['failed', 'canceled'].includes(followup.status);
+  const previousFollowup = clearedTerminalFollowup ? followup : undefined;
+  if (clearedTerminalFollowup) followup = null;
+  if (sameView()) {
+    if (card && typeof showTask === 'function') showTask();
+    else if (attempt.displayed && typeof $ === 'function' && $('team-flow-bar')) renderTeamFlowBar(attempt.displayed);
+  }
+  if (typeof renderList === 'function') renderList();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
   try {
-    const body = {action: 'continue_checkpoint', note};
-    if (harnessOverride) body.harness_override = harnessOverride;
-    if (cpBefore?.checkpoint_id) body.checkpoint_id = cpBefore.checkpoint_id;
-    const res = await fetch('/api/sessions/' + sessionId + '/team', {
+    const response = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '/team', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
+      signal: controller?.signal,
     });
-    const data = await readJson(res);
-    if (!res.ok) throw Error(data.error || '继续执行失败');
-    if (typeof refresh === 'function') await refresh();
-    if (isHarnessRetry) {
-      await new Promise((r) => setTimeout(r, 450));
-      if (typeof refresh === 'function') await refresh();
-      const taskAfter = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-      const cpAfter = taskAfter?.team?.checkpoint || null;
-      if (
-        taskAfter?.team?.status === 'paused_checkpoint'
-        && cpAfter?.kind === 'harness_unavailable'
-        && (!cpBefore?.checkpoint_id || cpAfter.checkpoint_id === cpBefore.checkpoint_id)
-      ) {
-        const host = String(cpAfter.blocked_host || '').toLowerCase();
-        const msg = host === 'codex'
-          ? '仍未检测到本机 Codex App 原生中继连接。若 Codex 桌面端刚打开或重启，请先在 Codex App 内点开或发送任意一条会话激活插件后再重试，或点击「本轮改用命令行通道继续」。'
-          : '仍未检测到对应桌面端桥接连接，请确认桌面端已打开且桥接插件已启用后再重试，或点击「本轮改用命令行通道继续」。';
-        _showCheckpointFeedback(card, msg);
-        followup = {...(followup || {}), notice: msg};
-        if (typeof showTask === 'function') showTask();
-      }
+    const data = await readJson(response);
+    if (!response.ok) throw new Error(data.error || fallback);
+    if (!sameComputer()) {
+      pendingTeamActions.delete(key);
+      return;
     }
-  } catch (err) {
-    const msg = err?.message || '继续下一阶段失败';
-    _showCheckpointFeedback(card, msg);
-    followup = {...(followup || {}), notice: msg};
-    if (typeof showTask === 'function') showTask();
+    cacheSessionTeamMutation(sessionId, data);
+    attempt.until = Date.now() + TEAM_ACTION_SETTLE_MS;
+    const at = findIndex();
+    if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
+      tasks[at] = {...attempt.previous, team: data.team};
+      pendingTeamActions.delete(key);
+      restoreButtons();
+    }
+    if (sameView()) {
+      if (typeof showTask === 'function') showTask();
+      if (card && typeof renderConversation === 'function') renderConversation();
+    }
+    if (typeof refresh === 'function') void refresh({silent: true});
+  } catch (error) {
+    pendingTeamActions.delete(key);
+    const at = sameComputer() ? findIndex() : -1;
+    if (at >= 0 && tasks[at] === attempt.displayed) tasks[at] = attempt.previous;
+    restoreButtons();
+    const message = controller?.signal?.aborted ? '请求超时，请刷新会话状态后重试' : error?.message || fallback;
+    const toast = globalThis.Tatai?.toast;
+    toast?.show?.(message, 'error');
+    if (!toast?.show && !sameView() && typeof showListNotice === 'function') showListNotice(message);
+    if (sameView()) {
+      if (clearedTerminalFollowup && followup === null) followup = previousFollowup;
+      _showCheckpointFeedback(card, message);
+      if (!toast?.show && !card?.isConnected && typeof followup !== 'undefined') followup = {...(followup || {}), notice: message};
+      if (typeof showTask === 'function') showTask();
+    }
+    if (sameComputer() && typeof renderList === 'function') renderList();
   } finally {
-    if (btn && btn.isConnected) {
-      btn.disabled = false;
-      btn.textContent = prevText;
-    }
+    if (timer !== null) clearTimeout(timer);
+    card?.classList?.remove('is-optimistic-pending');
   }
 }
 
-async function retryTeamSession(sessionId) {
-  if (!sessionId) return;
-  try {
-    const res = await fetch('/api/sessions/' + sessionId + '/team', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: 'retry'}),
-    });
-    const data = await readJson(res);
-    if (!res.ok) throw Error(data.error || '重试多模型协同失败');
-    if (typeof refresh === 'function') await refresh();
-  } catch (err) {
-    followup = {...(followup || {}), notice: '重试多模型协同失败：' + err.message};
-    if (typeof showTask === 'function') showTask();
-  }
+async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = '', ui = null) {
+  const task = Array.isArray(tasks) ? tasks.find(item => item.session_id === sessionId) : null;
+  const checkpoint = task?.team?.checkpoint;
+  const body = {action: 'continue_checkpoint', note};
+  if (harnessOverride) body.harness_override = harnessOverride;
+  if (checkpoint?.checkpoint_id) body.checkpoint_id = checkpoint.checkpoint_id;
+  const checkingDesktop = checkpoint?.kind === 'harness_unavailable' && harnessOverride !== 'cli';
+  return runTeamAction(sessionId, body, {
+    ...ui,
+    label: checkingDesktop ? '检测桌面端连接中…' : '继续执行中…',
+    fallback: '继续执行失败',
+  });
+}
+
+async function retryTeamSession(sessionId, triggerBtn) {
+  return runTeamAction(sessionId, {action: 'retry'}, {
+    btn: triggerBtn,
+    label: '重试中…',
+    fallback: '重试多模型协同失败',
+  });
 }
 
 // ----- Timeline Rendering for Team Events & Role Replies ----------------------------------------------------
@@ -1225,8 +1630,26 @@ function formatTeamHopLimitRatio(cp) {
 function teamHopTotalWithExemptProgress(cp) {
   const total = Number(cp.total_hop_count);
   const count = Number(cp.hop_count);
-  if (cp.hop_limit_kind === 'safety_cap' || cp.hop_count == null || cp.hop_count === '') return 0;
+  if (cp.hop_limit_kind === 'safety_cap' || cp.hop_limit_kind === 'stage_budget' || cp.hop_count == null || cp.hop_count === '') return 0;
   return Number.isFinite(total) && Number.isFinite(count) && total > count ? total : 0;
+}
+
+function formatTeamStageBudgetSummary(cp) {
+  if (!cp) return '';
+  const parts = [];
+  const secs = Number(cp.stage_exec_secs);
+  if (Number.isFinite(secs) && secs > 0) {
+    parts.push(secs < 30 ? '已执行 <1 分钟' : `已执行 ${Math.round(secs / 60)} 分钟`);
+  }
+  const tokens = Number(cp.stage_uncached_tokens);
+  if (Number.isFinite(tokens) && tokens > 0) {
+    parts.push(tokens < 10_000 ? '非缓存输入 <0.01M' : `非缓存输入 ${(tokens / 1_000_000).toFixed(2)}M`);
+  }
+  const total = Number(cp.total_hop_count);
+  if (Number.isFinite(total) && total > 0) {
+    parts.push(`累计 ${total} 波`);
+  }
+  return parts.join('，');
 }
 
 function renderTeamEventCard(item, sessionId) {
@@ -1300,6 +1723,11 @@ function renderTeamEventCard(item, sessionId) {
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     const card = document.createElement('section');
+    if (isServiceRestart && (!isCurrentPause || activeCp?.kind !== cpKind)) {
+      // Keep a DOM node for the conversation cache without rendering a historical recovery card.
+      card.hidden = true;
+      return card;
+    }
     card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
@@ -1322,21 +1750,35 @@ function renderTeamEventCard(item, sessionId) {
       title.className = 'team-checkpoint-title';
       const stallCount = Number(tm.stall_count);
       const isReworkLoop = tm.stall_kind === 'rework_loop';
-      const stallLabel = isReworkLoop ? '返修未收敛' : '无进展';
-      const pauseTitle = stallCount > 0
-        ? `连续 ${stallCount} 轮${stallLabel} · 已暂停`
-        : `${isReworkLoop ? '返修闭环未收敛' : '连续无进展'} · 自动止损暂停`;
+      const isExternalWaitStall = tm.stall_kind === 'external_wait_stall';
+      let pauseTitle;
+      if (isExternalWaitStall) {
+        pauseTitle = stallCount > 0
+          ? `外部依赖连续 ${stallCount} 轮无变化 · 已暂停`
+          : '外部依赖无变化 · 自动止损暂停';
+      } else {
+        const stallLabel = isReworkLoop ? '返修未收敛' : '无进展';
+        const stallFallback = isReworkLoop ? '返修闭环未收敛' : '连续无进展';
+        pauseTitle = stallCount > 0
+          ? `连续 ${stallCount} 轮${stallLabel} · 已暂停`
+          : `${stallFallback} · 自动止损暂停`;
+      }
       title.textContent = `${pauseTitle}（@${tm.next_role_mention || '成员'}）`;
       const detail = document.createElement('div');
-      detail.textContent = item.text || tm.reason || (isReworkLoop
-        ? '返修闭环连续多轮未收敛，已自动暂停。'
-        : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
+      detail.textContent = item.text || tm.reason || (isExternalWaitStall
+        ? '外部依赖连续多轮无进度变化，已自动暂停。'
+        : isReworkLoop
+          ? '返修闭环连续多轮未收敛，已自动暂停。'
+          : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
       textWrap.append(title, detail);
       const activeTrace = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
         ? activeCp.stall_trace : null;
       const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
       if (Array.isArray(trace)) {
-        const outcomes = new Map([['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转']]);
+        const outcomes = new Map([
+          ['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转'],
+          ['waiting', '等待推进'], ['wait_stall', '外部无变化'],
+        ]);
         const list = document.createElement('ul');
         list.className = 'team-checkpoint-trace-list';
         for (const entry of trace.slice(-5)) {
@@ -1368,6 +1810,8 @@ function renderTeamEventCard(item, sessionId) {
     } else if (isHopLimitPause) {
       const ratio = formatTeamHopLimitRatio(tm);
       const isSafetyCap = tm.hop_limit_kind === 'safety_cap';
+      const isStageBudget = tm.hop_limit_kind === 'stage_budget';
+      const stageSummary = isStageBudget ? formatTeamStageBudgetSummary(tm) : '';
       const totalHops = teamHopTotalWithExemptProgress(tm);
       const counts = [ratio, totalHops ? `累计 ${totalHops} 波` : ''].filter(Boolean).join('，');
       const mention = tm.next_role_mention || '成员';
@@ -1375,11 +1819,15 @@ function renderTeamEventCard(item, sessionId) {
       title.className = 'team-checkpoint-title';
       title.textContent = isSafetyCap
         ? `累计执行已达安全上限${ratio ? `（${ratio}）· ` : ' · '}确认是否继续（@${mention}）`
-        : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
+        : isStageBudget
+          ? `阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）· ` : ' · '}确认是否继续（@${mention}）`
+          : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
       const detail = document.createElement('div');
       detail.textContent = item.text || tm.reason || (isSafetyCap
         ? '本轮累计执行已达安全上限，已保留待派发任务等待你确认追加执行窗口。'
-        : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
+        : isStageBudget
+          ? '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。'
+          : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
       textWrap.append(title, detail);
     } else {
       textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
@@ -1430,21 +1878,21 @@ function renderTeamEventCard(item, sessionId) {
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `继续执行下一轮（@${tm.next_role_mention || '成员'}）`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       } else if (isHopLimitPause) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `放行继续执行（@${tm.next_role_mention || '成员'}）`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       }
     }
@@ -1994,10 +2442,26 @@ function renderTeamMentionBar(task) {
   }
 }
 
+function teamProbeWaitDisplay(probe) {
+  const label = String(probe?.label || '').trim() || '等待外部任务状态变化';
+  const ticks = Number(probe?.ticks);
+  const checks = Number.isFinite(ticks) && ticks > 0 ? `第 ${Math.floor(ticks)} 次检查 · ` : '';
+  return {
+    label,
+    summary: `轻量探针等待中（${checks}不消耗模型额度）：${label}`,
+    headline: `轻量探针等待中 · ${label}（${checks}零 Token）`,
+    subtext: `${label}（${checks}零 Token）`,
+  };
+}
+
 function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
-  if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+  const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+    ? teamFollowupTerminalState(task, followup)
+    : null;
+  const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
+  if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
@@ -2007,6 +2471,10 @@ function teamStateSummaryText(task) {
       const resumeHint = `点击上方「放行继续执行」${nextTarget}，或在下方输入指令收口。`;
       if (cp.hop_limit_kind === 'safety_cap') {
         return `本轮累计已执行${ratio ? ` ${ratio}` : '至安全上限'}并已暂停，${resumeHint}`;
+      }
+      if (cp.hop_limit_kind === 'stage_budget') {
+        const stageSummary = formatTeamStageBudgetSummary(cp);
+        return `本阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）` : ''}并已暂停，${resumeHint}`;
       }
       const totalHops = teamHopTotalWithExemptProgress(cp);
       const progress = totalHops ? `有效产出波次已免扣预算（累计 ${totalHops} 波），` : '';
@@ -2018,9 +2486,11 @@ function teamStateSummaryText(task) {
         : (cp.next_role_name ? `角色「${cp.next_role_name}」` : '当前角色');
       const stallCount = Number(cp.stall_count);
       const stallRounds = stallCount > 0 ? ` ${stallCount} ` : '多';
-      const stallSummary = cp.stall_kind === 'rework_loop'
-        ? `返修闭环连续${stallRounds}轮未收敛`
-        : `${whoLabel}连续${stallRounds}轮未见新进展`;
+      const stallSummary = cp.stall_kind === 'external_wait_stall'
+        ? `外部依赖连续${stallRounds}轮无进度变化，`
+        : cp.stall_kind === 'rework_loop'
+          ? `返修闭环连续${stallRounds}轮未收敛`
+          : `${whoLabel}连续${stallRounds}轮未见新进展`;
       return `${stallSummary}已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。`;
     }
     if (cp.kind === 'service_restart') {
@@ -2033,19 +2503,22 @@ function teamStateSummaryText(task) {
     }
     return `阶段「${cp.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${cp.next_role_mention || '下一角色'}，或在下方补充说明。`;
   }
-  if (tm.status === 'failed') {
-    const errText = tm.last_error || '协同编排发生异常';
-    const tail = task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
+  if (effectiveStatus === 'failed') {
+    const errText = tm.last_error || (term === 'failed' ? followup?.error : '') || '协同编排发生异常';
+    const tail = !term && task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
     return `多模型协同异常：${errText}${tail}`;
   }
-  if (tm.status === 'stopped') {
+  if (effectiveStatus === 'stopped') {
     return '已停止本轮多模型协同，可点击「重试」或直接输入新指令继续。';
   }
-  if (tm.status === 'running' && tm.final_gate_state?.status === 'reject') {
+  if (effectiveStatus === 'running' && tm.active_probe) {
+    return teamProbeWaitDisplay(tm.active_probe).summary;
+  }
+  if (effectiveStatus === 'running' && tm.final_gate_state?.status === 'reject') {
     const gate = tm.final_gate_state;
     return `终验第 ${gate.round || 1}/${gate.max_rejections ?? 2} 次打回返修中`;
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const parallelRoles = activeParallelTeamRoles(tm);
     if (parallelRoles.length > 1) {
       const multiInstance = hasDuplicateTeamRoles(parallelRoles);
@@ -2057,10 +2530,10 @@ function teamStateSummaryText(task) {
       return `并行执行中（${unitLabel}）${revPart}：${labels}`;
     }
   }
-  if (tm.phase_label && tm.status === 'running') {
+  if (tm.phase_label && effectiveStatus === 'running') {
     return [tm.phase_label, tm.active_task_brief].filter(Boolean).join(' · ');
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
     const revPart = tm.revision_count > 0 ? ` · 第 ${tm.revision_count} 次返修` : '';
     const matchedRole = (Array.isArray(tm.roles) ? tm.roles : []).find((r) => r.id === tm.active_role_id);
@@ -2072,7 +2545,7 @@ function teamStateSummaryText(task) {
     }
     return `正在协调多模型任务${stepPart}${revPart}…`;
   }
-  if (task.status === 'running') {
+  if (task.status === 'running' && !term) {
     return '底层会话正在收尾中，完成后可继续发起多模型协同。';
   }
   if (tm.last_error) {
@@ -2193,7 +2666,16 @@ function applyTeamGateRuling(task, ruling) {
   if (ruling.team.status === 'running') task.status = 'running';
 }
 
+function optimisticTeamGateRuling(team, action) {
+  const optimistic = {...team, final_gate_state: action === 'accept'
+    ? {...team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+  if (String(optimistic.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimistic.last_error;
+  if (action === 'rework') optimistic.status = 'running';
+  return optimistic;
+}
+
 function applyPendingTeamGateRulings(list, epoch) {
+  if (pendingTeamActions.size) list = applyPendingTeamActions(list, epoch);
   if (!pendingTeamGateRulings.size) return list;
   const now = Date.now();
   for (const [key, ruling] of pendingTeamGateRulings) {
@@ -2213,12 +2695,14 @@ function applyPendingTeamGateRulings(list, epoch) {
     // Keep the latest server fields for rollback and cache writes while the POST is pending.
     if (!ruling.settled) ruling.previous = task;
     const effective = {...task};
-    applyTeamGateRuling(effective, ruling);
+    applyTeamGateRuling(effective, ruling.settled
+      ? ruling : {...ruling, team: optimisticTeamGateRuling(task.team, ruling.action)});
     return effective;
   });
 }
 
 function teamGateSnapshotTasks(list) {
+  list = list.map(task => originalTeamActionTasks.get(task) || task);
   if (!pendingTeamGateRulings.size) return list;
   return list.map(task => {
     const ruling = task && pendingTeamGateRulings.get(teamGateRulingKey(task.session_id));
@@ -2377,10 +2861,7 @@ function renderTeamGateRulingBar(task) {
     const current = findTask();
     if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
         pendingTeamGateRulings.has(requestKey) || !current) return;
-    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
-      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
-    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
-    if (action === 'rework') optimisticTeam.status = 'running';
+    const optimisticTeam = optimisticTeamGateRuling(current.team, action);
     const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
       at: Date.now(), settled: false, previous: {...current}};
     pendingTeamGateRulings.set(requestKey, ruling);
@@ -2419,6 +2900,7 @@ function renderTeamGateRulingBar(task) {
       if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
       return;
     }
+    cacheSessionTeamMutation(sid, data);
     if (pendingTeamGateRulings.get(requestKey) === ruling) {
       Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
       delete ruling.previous;
@@ -2726,11 +3208,36 @@ function buildTeamFlowModel(task, msgs) {
     });
   }
 
+  let effectiveTeamStatus = tm.status;
+  let effectiveLastError = tm.last_error;
+  if (effectiveTeamStatus === 'running') {
+    const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+      ? teamFollowupTerminalState(task, followup)
+      : null;
+    if (term === 'failed') {
+      effectiveTeamStatus = 'failed';
+      effectiveLastError = followup?.error || tm.last_error;
+    } else if (term === 'stopped') {
+      effectiveTeamStatus = 'stopped';
+    }
+  }
+
   // Active running or paused node
   const activeBrief = String(tm.active_task_brief || liveInfo || '').trim();
   let activeRoleObj = null;
   let activeParallelRoles = [];
-  if (tm.status === 'running') {
+  const probeDisplay = effectiveTeamStatus === 'running' && tm.active_probe
+    ? teamProbeWaitDisplay(tm.active_probe) : null;
+  if (probeDisplay) {
+    if (nodes.length > 0) nodes.push({type: 'arrow', title: '等待外部任务状态变化'});
+    nodes.push({
+      type: 'node',
+      state: 'probing',
+      role_name: '轻量探针等待中',
+      subtext: probeDisplay.subtext,
+      title: probeDisplay.headline,
+    });
+  } else if (effectiveTeamStatus === 'running') {
     const parallelSlots = activeParallelTeamRoles(tm);
     if (parallelSlots.length > 1) {
       activeParallelRoles = parallelSlots;
@@ -2819,8 +3326,12 @@ function buildTeamFlowModel(task, msgs) {
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
     const isHarnessPause = cp.kind === 'harness_unavailable' || (!isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
-    const convergenceSubtext = cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
-    const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap' ? '安全上限触顶 · 待追加' : '预算触顶 · 待追加';
+    const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
+      ? '外部无变化 · 已止损'
+      : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
+    const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap'
+      ? '安全上限触顶 · 待追加'
+      : (cp.hop_limit_kind === 'stage_budget' ? '阶段闸门触发 · 待确认' : '预算触顶 · 待追加');
     const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
     const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === (cp.blocked_role_mention || cp.next_role_mention));
     const pausedLevel = teamRoleLevel(cp.routing_meta) || teamRoleLevel(cp) || teamRoleLevel(pausedRole);
@@ -2858,9 +3369,9 @@ function buildTeamFlowModel(task, msgs) {
     : null);
 
   if (effectivePlan?.length) {
-    const startUpcoming = tm.status === 'running'
+    const startUpcoming = effectiveTeamStatus === 'running'
       ? Math.max(executed.length + 1, Number(tm.stage_index || 0))
-      : tm.status === 'paused_checkpoint'
+      : effectiveTeamStatus === 'paused_checkpoint'
         ? (Number(tm.checkpoint?.next_stage_index ?? executed.length) + 1)
         : executed.length === 0 ? 0 : effectivePlan.length;
     for (let j = startUpcoming; j < effectivePlan.length; j++) {
@@ -2884,7 +3395,7 @@ function buildTeamFlowModel(task, msgs) {
     }
   }
 
-  const gate = teamGateFlowStatus(tm, latestGate);
+  const gate = teamGateFlowStatus(effectiveTeamStatus === tm.status ? tm : {...tm, status: effectiveTeamStatus}, latestGate);
   if (gate) {
     if (nodes.length) nodes.push({type: 'arrow', title: '结单前复核'});
     nodes.push({
@@ -2933,9 +3444,11 @@ function buildTeamFlowModel(task, msgs) {
   // Summary headline
   let tone = 'idle';
   let headline = `${tm.name || '多模型协同'} · 就绪`;
-  if (tm.status === 'running') {
+  if (effectiveTeamStatus === 'running') {
     tone = 'running';
-    if (gate?.status === 'reject') {
+    if (probeDisplay) {
+      headline = probeDisplay.headline;
+    } else if (gate?.status === 'reject') {
       headline = gate.label;
     } else if (activeParallelRoles.length > 1) {
       const multiInstance = hasDuplicateTeamRoles(activeParallelRoles);
@@ -2952,7 +3465,7 @@ function buildTeamFlowModel(task, msgs) {
       const hostPart = [activeRoleObj?.host ? providerName(activeRoleObj.host) : '', chan].filter(Boolean).join(' · ');
       headline = tm.phase_label || `当前执行：${who}${hostPart ? `（${hostPart}）` : ''}${activeBrief ? ` — ${activeBrief}` : ''}`;
     }
-  } else if (tm.status === 'paused_checkpoint') {
+  } else if (effectiveTeamStatus === 'paused_checkpoint') {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
@@ -2961,17 +3474,23 @@ function buildTeamFlowModel(task, msgs) {
     } else if (cpKind === 'hop_limit_guard') {
       headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
         ? `已暂停：本轮累计执行已达安全上限，待确认追加放行「${who}」`
-        : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
+        : tm.checkpoint.hop_limit_kind === 'stage_budget'
+          ? `已暂停：本阶段执行已达预算闸门，待确认继续放行「${who}」`
+          : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
     } else if (cpKind === 'convergence_guard') {
-      const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
-      headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;
+      if (tm.checkpoint.stall_kind === 'external_wait_stall') {
+        headline = `已暂停：外部依赖无变化，已止损，等待介入或放行「${who}」`;
+      } else {
+        const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
+        headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;
+      }
     } else {
       headline = `已暂停：等待「${who}」确认或连接桌面端`;
     }
-  } else if (tm.status === 'failed') {
+  } else if (effectiveTeamStatus === 'failed') {
     tone = 'failed';
-    headline = `协同异常：${tm.last_error || '执行中断'}`;
-  } else if (tm.status === 'stopped') {
+    headline = `协同异常：${effectiveLastError || '执行中断'}`;
+  } else if (effectiveTeamStatus === 'stopped') {
     tone = 'stopped';
     headline = '已停止本轮协同';
   } else if (gate?.status === 'fuse_warning') {
@@ -2989,12 +3508,12 @@ function buildTeamFlowModel(task, msgs) {
   }
 
   let progressText = '';
-  if (tm.status === 'running' && activeParallelRoles.length > 1) {
+  if (effectiveTeamStatus === 'running' && activeParallelRoles.length > 1) {
     const multiInstance = hasDuplicateTeamRoles(activeParallelRoles);
     progressText = tm.stage_index && tm.total_stages
       ? `第 ${tm.stage_index}/${tm.total_stages} 步 · ${activeParallelRoles.length} ${multiInstance ? '路并发' : '并行'}`
       : (multiInstance ? `${activeParallelRoles.length} 路并发` : `${activeParallelRoles.length} 角色并行`);
-  } else if (tm.stage_index && tm.total_stages && tm.status === 'running') {
+  } else if (tm.stage_index && tm.total_stages && effectiveTeamStatus === 'running') {
     progressText = `第 ${tm.stage_index}/${tm.total_stages} 步`;
   } else if (executed.length > 0) {
     progressText = `已流转 ${executed.length} 棒`;
@@ -3235,6 +3754,7 @@ async function submitTeamAcceptance(task, state, payload) {
     });
     const data = await readJson(response);
     if (!response.ok || !data?.ok || !data.team) throw new Error(data?.error || '更新验收清单失败');
+    if (sameComputer()) cacheSessionTeamMutation(sid, data);
     const current = currentTask();
     if (current) {
       current.team = data.team;
@@ -3276,7 +3796,7 @@ function renderTeamAcceptanceBar(task) {
   const cached = teamAcceptanceBySession.get(key);
   const source = task?.team?.acceptance_items || task?.acceptance_items;
   const syncing = source === undefined && !cached?.acknowledgedItems
-    && typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache;
+    && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
   const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
   let bar = $('team-acceptance-bar');
   if (!sid || (!task?.team?.enabled && !items.length)) {

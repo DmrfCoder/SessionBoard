@@ -6,35 +6,50 @@ function initialCustomTitleDraft(task){
     :cleanTaskTitle(task)
 }
 
-async function persistSessionCustomTitle(id,nextTitle){
+const failedSessionTitleDrafts=new Map();
+
+function persistSessionCustomTitle(id,nextTitle,{draft=nextTitle,onStart,onError}={}){
   const normalized=String(nextTitle??'').replace(/\s+/g,' ').trim().slice(0,120);
-  let response=await fetch('/api/sessions/'+id+'/title',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:normalized})});
-  if(response.status===403){
-    response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom_title:normalized,mark_read:false})});
-  }
-  let data={};
-  try{
-    data=typeof readJson==='function'?await readJson(response):JSON.parse(await response.text())
-  }catch(e){
-    if(!response.ok)throw e
-  }
-  if(!response.ok){
-    throw Error(data?.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
-  }
-  const target=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  if(target){
-    if(Object.prototype.hasOwnProperty.call(data,'custom_title')){
-      target.custom_title=data.custom_title||null;
-      if(typeof data.auto_title==='string')target.auto_title=data.auto_title;
-      if(typeof data.title==='string')target.title=data.title
-    }else{
-      const autoTitle=typeof target.auto_title==='string'?target.auto_title:(target.title||'');
-      target.auto_title=autoTitle;
-      target.custom_title=normalized||null;
-      target.title=normalized||autoTitle
+  const key=archiveOverrideKey(archiveScope(),id);
+  return changeSessionFields(
+    id,pendingTitleOverrides,
+    task=>{
+      const autoTitle=typeof task.auto_title==='string'?task.auto_title:(task.title||'');
+      return {auto_title:autoTitle,custom_title:normalized||null,title:normalized||autoTitle}
+    },
+    (task,patch)=>(task.custom_title||null)===patch.custom_title,
+    async(request,patch)=>{
+      const headers={'Content-Type':'application/json'};
+      let response=await request('/api/sessions/'+id+'/title',{
+        method:'POST',headers,body:JSON.stringify({title:normalized})
+      });
+      if(response.status===403){
+        response=await request('/api/sessions/'+id+'/read',{
+          method:'POST',headers,body:JSON.stringify({custom_title:normalized,mark_read:false})
+        })
+      }
+      let data={};
+      try{
+        data=(typeof readJson==='function'?await readJson(response):JSON.parse(await response.text()))||{}
+      }catch(e){}
+      if(!response.ok){
+        throw Error(data.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
+      }
+      const customTitle=Object.prototype.hasOwnProperty.call(data,'custom_title')?data.custom_title||null:patch.custom_title;
+      const autoTitle=typeof data.auto_title==='string'?data.auto_title:patch.auto_title;
+      return {auto_title:autoTitle,custom_title:customTitle,title:typeof data.title==='string'?data.title:customTitle||autoTitle}
+    },
+    ()=>{
+      failedSessionTitleDrafts.delete(key);
+      onStart?.()
+    },
+    (failure,scope)=>{
+      const error=uiText('detail.renameFailed','重命名失败：{error}',{error:failure.message||'请稍后重试'});
+      failedSessionTitleDrafts.set(key,{value:draft,error});
+      reportSessionMutationError(error,scope);
+      if(scope===archiveScope())onError?.()
     }
-  }
-  return {normalized,data,target}
+  )
 }
 
 function cleanTaskTitle(task){
@@ -141,6 +156,7 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
 
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
+  if(task?.is_repo_integrator===true)return worktreeIntegratorSubtitle(worktreeIntegratorInfo(task));
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
@@ -241,58 +257,78 @@ function taskRow(task,searchHit,searchQuery){
   }
   const title=document.createElement('div');
   title.className='task-title';
-  title.textContent=cleanTaskTitle(task);
+  if(task.is_repo_integrator===true){
+    title.className+=' task-integrator-title';
+    const badge=document.createElement('span');
+    badge.className='task-integrator-badge';
+    badge.textContent='集成与发布';
+    const project=document.createElement('span');
+    project.className='task-integrator-project';
+    project.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
+    project.title=project.textContent;
+    title.append(badge,project)
+  }else{
+    title.textContent=cleanTaskTitle(task)
+  }
   const time=document.createElement('span');
   time.className='task-time';
   time.textContent=dateTime.format(new Date((task.last_activity_at||task.updated_at)*1000));
   top.append(title,time);
   const bottom=document.createElement('div');
   bottom.className='task-bottom';
-  const dot=statusIcon(task);
-  const compactMeta=compactRowUsage(task);
-  const isActionState=!!(needsAction||task.status_pending||running);
-  const status=document.createElement('span');
-  status.className='state-tag'+(needsAction?' approval':running?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
-  if(pendingApprovals>0&&task.awaiting==='question'){
-    status.textContent=uiText('status.awaitingQuestion','待回答')
-  }else if(isStalled){
-    status.textContent=uiText('status.stalledCompact','已等待 {duration}',{duration:staleWaitDuration(staleSec,true)});
-    status.title=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗')
+  if(task.is_repo_integrator===true){
+    const subtitle=document.createElement('span');
+    subtitle.className='task-integrator-subtitle';
+    subtitle.textContent=taskStatusLabel(task);
+    subtitle.title=subtitle.textContent;
+    bottom.append(subtitle);
   }else{
-    status.textContent=taskStatusLabel(task)
-  }
-  if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
-  const hostProj=document.createElement('span');
-  hostProj.className='task-host-proj';
-  const proj=document.createElement('span');
-  proj.className='proj-tag';
-  proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
-  hostProj.append(hostIcon(task.team?.enabled?'team':task.provider),proj);
-  if(task.team?.enabled){
-    const ttag=document.createElement('span');
-    ttag.className='team-row-tag';
-    ttag.textContent='协同 '+(task.team.roles?.length||0);
-    ttag.title=task.team.name||'多 Agent 协同会话';
-    hostProj.append(ttag)
-  }
-  const sep=document.createElement('span');
-  sep.className='task-sep';
-  sep.textContent='·';
-  bottom.append(dot,status);
-  if(pendingApprovals>0){
-    const badge=document.createElement('span');
-    badge.className='approval-badge';
-    badge.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingApprovals});
-    bottom.append(badge)
-  }
-  bottom.append(hostProj,sep);
-  if(!isActionState&&compactMeta){
-    const meta=document.createElement('span');
-    const error=taskRowError(task);
-    meta.className='task-meta-info'+(error?' has-error':'');
-    meta.textContent=compactMeta;
-    if(error)meta.title=String(error);
-    bottom.append(meta)
+    const dot=statusIcon(task);
+    const compactMeta=compactRowUsage(task);
+    const isActionState=!!(needsAction||task.status_pending||running);
+    const status=document.createElement('span');
+    status.className='state-tag'+(needsAction?' approval':running?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
+    if(pendingApprovals>0&&task.awaiting==='question'){
+      status.textContent=uiText('status.awaitingQuestion','待回答')
+    }else if(isStalled){
+      status.textContent=uiText('status.stalledCompact','已等待 {duration}',{duration:staleWaitDuration(staleSec,true)});
+      status.title=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗')
+    }else{
+      status.textContent=taskStatusLabel(task)
+    }
+    if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
+    const hostProj=document.createElement('span');
+    hostProj.className='task-host-proj';
+    const proj=document.createElement('span');
+    proj.className='proj-tag';
+    proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
+    hostProj.append(hostIcon(task.team?.enabled?'team':task.provider),proj);
+    if(task.team?.enabled){
+      const ttag=document.createElement('span');
+      ttag.className='team-row-tag';
+      ttag.textContent='协同 '+(task.team.roles?.length||0);
+      ttag.title=task.team.name||'多 Agent 协同会话';
+      hostProj.append(ttag)
+    }
+    const sep=document.createElement('span');
+    sep.className='task-sep';
+    sep.textContent='·';
+    bottom.append(dot,status);
+    if(pendingApprovals>0){
+      const badge=document.createElement('span');
+      badge.className='approval-badge';
+      badge.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingApprovals});
+      bottom.append(badge)
+    }
+    bottom.append(hostProj,sep);
+    if(!isActionState&&compactMeta){
+      const meta=document.createElement('span');
+      const error=taskRowError(task);
+      meta.className='task-meta-info'+(error?' has-error':'');
+      meta.textContent=compactMeta;
+      if(error)meta.title=String(error);
+      bottom.append(meta)
+    }
   }
   a.append(top,bottom);
   if(creating){

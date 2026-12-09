@@ -14,7 +14,8 @@ import {forgetActive, listRecords, recordProblem, rememberActive, rememberSlugMa
 
 const ALIAS_STORAGE_KEY = 'tatai.computer.aliases';
 const MAX_WARM_CONNECTIONS = 4;
-const BG_PROBE_INTERVAL_MS = 30000;
+const BG_PROBE_INTERVAL_MS = 60000;
+const BG_METRICS_FRESH_MS = 55000;
 const MAX_KNOWN_COMPUTERS = 24;
 
 function relayOrigin(url) {
@@ -73,6 +74,7 @@ export function createComputerPool({
   initialScopeId = '',
   primaryConnection,
   primaryTransport,
+  tabRelay = null,
   net,
   unlock = unlockDeviceWithPin,
   onActiveConnectionChange = null,
@@ -95,6 +97,7 @@ export function createComputerPool({
   let scopeHint = typeof initialScopeId === 'string' ? initialScopeId : '';
   let primaryUsed = false;
   let probeTimer = 0;
+  let backgroundProbesPaused = false;
   let switchSeq = 0;
   let resolveReady = null;
   const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
@@ -289,6 +292,8 @@ export function createComputerPool({
       primaryUsed = true;
       conn = primaryConnection;
       tr = primaryTransport;
+    } else if (tabRelay) {
+      ({connection: conn, transport: tr} = tabRelay.createManagedRelay());
     } else {
       conn = new RelayConnection({url: endpoint, store: keys});
       tr = createRelayTransport({connection: conn, document: doc});
@@ -300,14 +305,17 @@ export function createComputerPool({
       transport: tr,
       started: false,
       lastUsedAt: Date.now(),
+      metricsAt: -Infinity,
+      metricsProbe: null,
       metrics: {total: 0, running: 0, unread: 0, pending: 0, attention: 0},
     };
     conn.subscribe((status) => {
+      if (status.state !== 'connected') abortBackgroundProbe(entry);
       if (status.agentName && entry.record.agentName !== status.agentName) {
         entry.record.agentName = status.agentName;
       }
       notify();
-      if (status.state === 'connected') {
+      if (status.state === 'connected' && !status.recovering) {
         pushKnownComputers(entry);
         if (entry.id !== activeId) probeBackgroundEntry(entry);
       }
@@ -317,37 +325,92 @@ export function createComputerPool({
     return entry;
   }
 
-  async function probeBackgroundEntry(entry) {
-    if (!entry || entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
-    try {
-      const res = await entry.transport.request('/api/sessions', {method: 'GET'});
-      if (!res?.ok || entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
+  function probeBackgroundEntry(entry, {force = false} = {}) {
+    const eligible = () => entry && entries.get(entry.id) === entry && entry.id !== activeId
+      && entry.connection?.status?.state === 'connected'
+      && !backgroundProbesPaused && doc?.visibilityState !== 'hidden';
+    if (!eligible()) return;
+    if (entry.metricsProbe) return entry.metricsProbe.promise;
+    if (!force && Date.now() - entry.metricsAt < BG_METRICS_FRESH_MS) return;
+
+    const AbortCtrl = win?.AbortController || globalThis.AbortController;
+    const controller = typeof AbortCtrl === 'function' ? new AbortCtrl() : null;
+    const probe = {controller, aborted: false, promise: null};
+    const current = () => eligible() && entry.metricsProbe === probe && !probe.aborted && !controller?.signal.aborted;
+    entry.metricsProbe = probe;
+    probe.promise = (async () => {
+      const options = {method: 'GET', cache: 'no-store'};
+      if (controller) options.signal = controller.signal;
+      let res = await entry.transport.request('/api/summary', options);
+      if (!current()) return;
+      const legacy = res?.status === 404 || res?.status === 403;
+      if (legacy) res = await entry.transport.request('/api/sessions', options);
+      if (!res?.ok || !current()) return;
       const data = await res.json();
-      if (entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
-      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-      const active = sessions.filter((s) => s && !s.board_archived);
+      if (!current()) return;
+      if (!legacy) {
+        const unread = data.unread_count ?? 0;
+        const pending = data.pending_count ?? data.needs_action_count ?? 0;
+        reportMetrics(entry.id, {
+          total: data.total_count ?? 0, running: data.active_running_count ?? data.running_count ?? 0,
+          unread, pending, attention: data.attention_count ?? unread + pending,
+        });
+        return;
+      }
+      if (!Array.isArray(data?.sessions)) return;
+      const active = data.sessions.filter((s) => s && !s.board_archived);
       const isPending = (s) => Boolean(
-        s.needs_approval
-        || Number(s.pending_approvals || 0) > 0
-        || s.awaiting === 'question'
-        || (s.status === 'running' && s.needs_input)
+        s.needs_approval || Number(s.pending_approvals || 0) > 0
+        || s.awaiting === 'question' || (s.status === 'running' && s.needs_input)
       );
-      entry.metrics = {
+      reportMetrics(entry.id, {
         total: active.length,
-        running: active.filter((s) => s.status === 'running' && !isPending(s)).length,
+        running: active.filter((s) => ['running', 'launching'].includes(s.status) && !isPending(s)).length,
         unread: active.filter((s) => s.unread).length,
         pending: active.filter(isPending).length,
-        attention: active.filter((s) => Boolean(
-          s.unread || s.needs_approval || Number(s.pending_approvals || 0) > 0 || s.awaiting || s.needs_input
-        )).length,
-      };
-      if (data?.ui_preferences && typeof data.ui_preferences === 'object') {
-        syncPreferences(data.ui_preferences, entry.id);
-      }
-      notify();
-    } catch {
-      // background probe is strictly best-effort
+        attention: active.filter((s) => Boolean(s.unread || s.awaiting || s.needs_input || isPending(s))).length,
+      });
+    })().catch(() => {
+      // Background metrics are best effort.
+    }).finally(() => {
+      if (entry.metricsProbe === probe) entry.metricsProbe = null;
+    });
+    return probe.promise;
+  }
+
+  function stopProbeTimer() {
+    if (probeTimer) win.clearInterval?.(probeTimer);
+    probeTimer = 0;
+  }
+
+  function pauseBackgroundProbes() {
+    backgroundProbesPaused = true;
+    stopProbeTimer();
+    for (const entry of entries.values()) abortBackgroundProbe(entry);
+  }
+
+  function abortBackgroundProbe(entry) {
+    const probe = entry.metricsProbe;
+    if (!probe) return;
+    entry.metricsProbe = null;
+    probe.aborted = true;
+    probe.controller?.abort();
+  }
+
+  function syncBackgroundMetrics(id, {force = true, afterCurrent = false} = {}) {
+    const entry = entries.get(id);
+    if (afterCurrent && entry?.metricsProbe) {
+      return entry.metricsProbe.promise.then(() => probeBackgroundEntry(entry, {force}));
     }
+    return probeBackgroundEntry(entry, {force});
+  }
+
+  function resumeBackgroundProbes() {
+    backgroundProbesPaused = false;
+    if (!entries.size || !activeId || probeTimer || doc?.visibilityState === 'hidden' || typeof win.setInterval !== 'function') return;
+    probeTimer = win.setInterval(() => {
+      for (const entry of entries.values()) probeBackgroundEntry(entry);
+    }, BG_PROBE_INTERVAL_MS);
   }
 
   function startWarmConnections() {
@@ -397,15 +460,7 @@ export function createComputerPool({
     onActiveConnectionChange?.(activeEntry.connection, activeEntry.record);
     startWarmConnections();
     for (const entry of entries.values()) pushKnownComputers(entry);
-    if (!probeTimer && typeof win.setInterval === 'function') {
-      probeTimer = win.setInterval(() => {
-        for (const entry of entries.values()) {
-          if (entry.id !== activeId && entry.connection?.status?.state === 'connected') {
-            probeBackgroundEntry(entry);
-          }
-        }
-      }, BG_PROBE_INTERVAL_MS);
-    }
+    resumeBackgroundProbes();
     notify();
     return toPublicItem(activeEntry);
   }
@@ -413,7 +468,7 @@ export function createComputerPool({
   async function switchTo(targetId) {
     const nextEntry = entries.get(targetId);
     if (!nextEntry) return null;
-    if (targetId === activeId) {
+    if (targetId === activeId && nextEntry.started) {
       nextEntry.connection.nudge?.();
       return toPublicItem(nextEntry);
     }
@@ -422,6 +477,7 @@ export function createComputerPool({
     const prevPub = prevEntry ? toPublicItem(prevEntry) : null;
 
     activeId = targetId;
+    abortBackgroundProbe(nextEntry);
     nextEntry.lastUsedAt = Date.now();
     rememberActive(activeId);
 
@@ -485,13 +541,15 @@ export function createComputerPool({
     // If re-authenticating an existing agent whose old connection stopped, rebuild its connection.
     const existing = entries.get(record.agentId);
     if (existing) {
-      try { existing.connection.stop('replaced'); } catch {}
+      abortBackgroundProbe(existing);
+      try { existing.connection.stop('replaced', existing.id); } catch {}
       try { existing.transport.dispose(); } catch {}
       entries.delete(record.agentId);
     }
     const entry = ensureEntry(record);
     rememberSlugMap([...entries.values()].map((e) => e.record), storage);
     await switchTo(entry.id);
+    if (!backgroundProbesPaused) resumeBackgroundProbes();
     for (const peer of entries.values()) pushKnownComputers(peer);
     return toPublicItem(entry);
   }
@@ -511,9 +569,11 @@ export function createComputerPool({
   async function remove(id) {
     const entry = entries.get(id);
     if (!entry) return false;
-    try { entry.connection.stop('removed'); } catch {}
+    abortBackgroundProbe(entry);
+    try { entry.connection.stop('removed', id); } catch {}
     try { entry.transport.dispose(); } catch {}
     entries.delete(id);
+    if (!entries.size) stopProbeTimer();
     discoveriesBySource.delete(id);
     const idx = order.indexOf(id);
     if (idx >= 0) order.splice(idx, 1);
@@ -550,9 +610,19 @@ export function createComputerPool({
     }
   }
 
+  function resumeAll(options) {
+    const active = entries.get(activeId);
+    for (const entry of entries.values()) {
+      if (entry.started && entry !== active) entry.connection.resume(options);
+    }
+    // Background connections must not hold up the active board's refresh.
+    return (active?.connection || primaryConnection).resume(options);
+  }
+
   function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0, attention = undefined} = {}) {
     const entry = entries.get(id);
     if (!entry) return;
+    entry.metricsAt = Date.now();
     const nextAttention = attention !== undefined && Number.isFinite(Number(attention))
       ? Math.max(0, Math.floor(Number(attention)))
       : (unread + pending);
@@ -583,10 +653,7 @@ export function createComputerPool({
   }
 
   function dispose() {
-    if (probeTimer) {
-      win.clearInterval?.(probeTimer);
-      probeTimer = 0;
-    }
+    pauseBackgroundProbes();
     for (const entry of entries.values()) {
       try { entry.connection.stop('disposed'); } catch {}
       try { entry.transport.dispose(); } catch {}
@@ -619,6 +686,10 @@ export function createComputerPool({
     remove,
     reconnect,
     nudgeAll,
+    resumeAll,
+    pauseBackgroundProbes,
+    resumeBackgroundProbes,
+    syncBackgroundMetrics,
     refreshPeers: syncRecordsFromStore,
     transportFor(id) {
       const entry = entries.get(id);

@@ -124,6 +124,9 @@ class ShareRouteIsolationTest(unittest.TestCase):
     def test_check_share_request_hard_isolates_single_session(self):
         scope_view = ShareScope(b'\x01' * 16, SID_1, 'view', 'readonly', '小明')
         scope_chat = ShareScope(b'\x02' * 16, SID_1, 'chat', 'readonly', '小红')
+        for scope in (scope_view, scope_chat):
+            path = f'/api/sessions/{SID_1}/archive-binding'
+            self.assertEqual(remote_routes.check_share_request('GET', path, [], 0, scope).status, 403)
 
         # Allowed read routes on SID_1.
         for path in (
@@ -464,6 +467,7 @@ class ShareEndToEndBoardTest(unittest.TestCase):
                 '/api/sessions',
                 f'/api/sessions/{SID_2}/messages',
                 f'/api/sessions/{self.sid1}/file?path=README.md',
+                f'/api/sessions/{self.sid1}/archive-binding',
                 '/api/shares',
                 '/api/approvals',
             ):

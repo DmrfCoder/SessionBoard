@@ -167,6 +167,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/health', False),
         ('/preview-frame.html', False),
         ('/mermaid-frame.html', False),
+        ('/visual-sandbox.html', False),
         ('/assets/mermaid-frame.js', False),
         ('/assets/mermaid-frame.css', False),
         ('/internal/service/activity', False),
@@ -177,6 +178,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/approvals', True),
         ('/api/approvals/' + TICKET_SAMPLE, True),
         ('/api/sessions', True),
+        ('/api/sessions?detail=full', True),
         ('/api/sessions/search?q=hello&limit=50&include_archived=0', True),
         ('/api/events', True),
         ('/api/models', True),
@@ -185,6 +187,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/folders', True),
         ('/api/projects', True),
         (f'/api/sessions/{SID}/confirmation', True),
+        (f'/api/sessions/{SID}/archive-binding', True),
         ('/api/host-icons/claude.png', True),
         ('/api/claude-usage-limits', True),
         ('/api/antigravity-transport', True),
@@ -210,6 +213,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/worktrees', True),
         (f'/api/sessions/{SID}/worktree/status', True),
         (f'/api/sessions/{SID}/worktree/diff?file=src%2FREADME.md', True),
+        (f'/api/sessions/{SID}/team', True),
         ('/api/shares', True),
         ('/api/share/session', False),
         ('/api/feishu/status', True),
@@ -238,6 +242,12 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/worktrees/settings', 'global_settings'),
         (f'/api/sessions/{SID}/worktree/merge-preview', True),
         (f'/api/sessions/{SID}/worktree/merge', True),
+        (f'/api/sessions/{SID}/worktree/resolve-conflict', True),
+        (f'/api/sessions/{SID}/worktree/skip-integration', True),
+        (f'/api/sessions/{SID}/worktree/integrator-deploy', True),
+        (f'/api/sessions/{SID}/worktree/integrator-troubleshoot', True),
+        (f'/api/sessions/{SID}/worktree/integrator-dismiss-blocker', True),
+        (f'/api/sessions/{SID}/worktree/integrator-cancel-queue', True),
         (f'/api/sessions/{SID}/worktree/remove', True),
         (f'/api/sessions/{SID}/worktree/wait-promote', True),
         (f'/api/sessions/{SID}/worktree/wait-cancel', True),
@@ -313,10 +323,11 @@ def _extract_web_api_calls():
     """Statically scan ``web/src/`` JS files for ``/api/...`` requests and normalize them to sample targets."""
     calls = []
     call_re = re.compile(
-        r"""(?:fetchBoardJson|requestWorktreeJson|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
+        r"""(?:fetchBoardJson|requestWorktreeJson|requestShareChange|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
     )
     js_files = sorted((ROOT / 'web' / 'src').rglob('*.js'))
     method_re = re.compile(r"""(?:method\s*:\s*|\(\s*)['"](GET|POST|PUT|DELETE|HEAD)['"]""", re.I)
+    worktree_action_re = re.compile(r"""\brequestWorktreeAction\(\s*[^,\n]+,\s*['"]([a-z0-9-]+)['"]""")
     for js_file in js_files:
         rel = js_file.relative_to(ROOT).as_posix()
         # Skip low-level transport/relay helper files where `/api/` appears only in comments/error strings.
@@ -338,6 +349,9 @@ def _extract_web_api_calls():
                 if 'Tatai.net.upload(' in match.group(0):
                     method = 'POST'
                     kind = 'image'
+                elif match.group(0).startswith('requestShareChange'):
+                    method = 'POST'
+                    kind = 'json'
                 elif match.group(0).startswith('requestWorktreeJson'):
                     # The helper posts exactly when its body argument is defined.
                     body = stmt.split(',', 1)[1].lstrip() if ',' in expr else ''
@@ -346,10 +360,15 @@ def _extract_web_api_calls():
                 else:
                     method = method_m.group(1).upper() if method_m else 'GET'
                     kind = 'json' if method in ('POST', 'PUT') else None
-                target = _reconstruct_js_api_target(expr)
-                if target is not None:
-                    calls.append((rel, lineno, method, target, kind))
-                    matched_line = True
+                target_exprs = [expr]
+                if '/worktree/${action}`' in expr:
+                    actions = worktree_action_re.findall('\n'.join(lines))
+                    target_exprs = [expr.replace('${action}', action) for action in actions]
+                for target_expr in target_exprs:
+                    target = _reconstruct_js_api_target(target_expr)
+                    if target is not None:
+                        calls.append((rel, lineno, method, target, kind))
+                        matched_line = True
             if not matched_line:
                 # Also catch URLs constructed into variables before calling Tatai.net.request/image
                 # (e.g. file-preview.js /file, markdown.js /file-raw, or multiline ES module helpers).
@@ -470,6 +489,8 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
         self.assertIn(('GET', '/api/events'), seen_paths)
         self.assertIn(('GET', '/api/sessions'), seen_paths)
         self.assertIn(('GET', '/api/sessions/search'), seen_paths)
+        self.assertIn(('POST', f'/api/sessions/{SID}/shares'), seen_paths)
+        self.assertIn(('POST', f'/api/shares/{SHARE_ID_SAMPLE}/revoke'), seen_paths)
         self.assertIn(('POST', '/api/worktrees/preflight'), seen_paths)
         for operation in ('status', 'diff'):
             self.assertIn(('GET', f'/api/sessions/{SID}/worktree/{operation}'), seen_paths)
@@ -529,6 +550,25 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
                 any(pred(sample) for pred, _ in server_table),
                 f'Whitelist route {r} sample {sample!r} matches no route in tatai/web/routes.py',
             )
+
+    def test_worktree_write_routes_enforce_method_path_and_json_limits(self):
+        json_headers = [('content-type', 'application/json')]
+        caps = remote_routes.CAPABILITY_DEFAULTS
+        for action in ('merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy',
+                       'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
+            path = f'/api/sessions/{SID}/worktree/{action}'
+            with self.subTest(action=action):
+                self.assertTrue(web_routes.WORKTREE_POST_PATH_RE.fullmatch(path))
+                self.assertTrue(remote_routes.check_request('POST', path, json_headers, 16 * 1024, caps).allowed)
+                for method, target, headers, length, status in (
+                    ('GET', path, [], 0, 403),
+                    ('POST', path + '/', json_headers, 2, 403),
+                    ('POST', path + '?job_id=anything', json_headers, 2, 400),
+                    ('POST', path, [('content-type', 'text/plain')], 2, 415),
+                    ('POST', path, json_headers, 16 * 1024 + 1, 413),
+                ):
+                    decision = remote_routes.check_request(method, target, headers, length, caps)
+                    self.assertEqual((decision.allowed, decision.status), (False, status), decision)
 
     def test_protocol_doc_section_11_3_mentions_new_whitelist_routes(self):
         doc = (ROOT / 'docs' / 'design' / 'relay-protocol.md').read_text(encoding='utf-8')
@@ -1384,6 +1424,7 @@ if DEPS:
             self.devices.append(dev)
             accepted = dev.handshake(identity, pair_res.agent_public)
             self.assertEqual(accepted.agent_name, '塔台联调机')
+            self.assertEqual(dev.session.version, 2)
 
             # 3. Sessions, summary, messages (?since=), inline transcript image, file preview & raw download.
             st, _, raw = dev.request('GET', '/api/sessions')
@@ -1398,12 +1439,16 @@ if DEPS:
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(raw)['remote']['state'], 'online')
 
-            st, _, raw = dev.request('GET', f'/api/sessions/{SID}/messages')
+            messages_path = f'/api/sessions/{SID}/messages'
+            st, headers, raw = dev.request('GET', messages_path)
             self.assertEqual(st, 200)
             msg_payload = json.loads(raw)
             self.assertEqual(len(msg_payload['messages']), 2)
             self.assertIn(SECRET_MSG, msg_payload['messages'][0]['text'])
             self.assertEqual(msg_payload['messages'][0]['images'][0]['url'], f'/api/sessions/{SID}/images/0/0')
+            tag = headers['etag']
+            st, headers, raw = dev.request('GET', messages_path, [('if-none-match', tag)])
+            self.assertEqual((st, headers['etag'], raw), (304, tag, b''))
 
             st, _, raw = dev.request('GET', f'/api/sessions/{SID}/messages?since=1')
             self.assertEqual(st, 200)
@@ -1472,6 +1517,39 @@ if DEPS:
             self.assertTrue(json.loads(raw)['ok'])
             self.assertEqual(len(self.stack.dispatched_followups), 1)
             self.assertIn(SECRET_PROMPT, self.stack.dispatched_followups[0]['spec']['clean_prompt'])
+
+            # Recovery requests traverse encrypted relay -> authenticated real Handler -> integrator core.
+            from tatai.core import worktree_integrator
+            from tatai.storage.stores import WorktreeStore
+            store = WorktreeStore(self.stack.data)
+            row = worktree_integrator.ensure_repo_integrator(store, self.stack.workspace)
+            recovery_sid = row['session_id']
+            base = f'/api/sessions/{recovery_sid}/worktree/'
+            with patch('tatai.core.dispatch.wake_worktree_waiters'), patch('tatai.core.board.wake_worktree_waiters'):
+                for path in (base + 'integrator-troubleshoot', f'/api/sessions/{recovery_sid}/followup'):
+                    st, _, raw = dev.request('POST', path, [('content-type', 'application/json')],
+                                            b'{"prompt":"inspect repository"}')
+                    self.assertEqual((st, json.loads(raw)['integrator_action']), (202, 'troubleshoot'))
+                    st, _, raw = dev.request('POST', base + 'integrator-cancel-queue',
+                                            [('content-type', 'application/json')], b'{}')
+                    self.assertEqual((st, json.loads(raw)['state']), (200, 'cancelled'))
+                blocked = {
+                    'batch_id': 'relay-blocked', 'batch_seq': 1, 'kind': 'deploy', 'state': 'blocked',
+                    'job_ids': [], 'source_sessions': [], 'sources': [], 'run_session_id': None,
+                    'launch_id': None, 'message': 'remote rejected', 'batch_size': 0,
+                    'target_branch': 'main', 'target_commit': 'test-head', 'post_deploy_commit': None,
+                    'queued_at': time.time(), 'started_at': None, 'completed_at': time.time(),
+                }
+                current = store.get_repo_integrator(str(self.stack.workspace))
+                store.update_repo_integrator(str(self.stack.workspace), status='blocked',
+                                             meta={**current['meta'], 'batches': [blocked]})
+                st, _, raw = dev.request('POST', base + 'integrator-dismiss-blocker',
+                                        [('content-type', 'application/json')], b'{"batch_id":"relay-blocked"}')
+                self.assertEqual((st, json.loads(raw)['state']), (200, 'dismissed'))
+                for action in ('integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
+                    st, _, _ = dev.request('POST', base + action + '?unexpected=1',
+                                           [('content-type', 'application/json')], b'{}')
+                    self.assertEqual(st, 400)
 
             # 6. Permissions & remote_cap approval ticket matrix.
             st, _, raw = dev.request('GET', '/api/permissions')
@@ -1565,6 +1643,8 @@ if DEPS:
             self.assertEqual(st, 200, raw)
             self.assertEqual(json.loads(raw)['settings'], {
                 'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': False,
+                'enforce_isolated_writes': True,
+                'sync_remote_before_deploy': True,
             })
             st, _, raw = dev.request('GET', '/api/worktrees')
             self.assertEqual(st, 200, raw)

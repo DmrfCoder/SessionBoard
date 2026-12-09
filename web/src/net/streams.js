@@ -2,6 +2,7 @@
 // announced in ACCEPT (max_streams, specification 8.2). Shared by requests (relay.js) and event streams
 // (events.js).
 
+import { requestHeadersFor } from '../relay/constants.js';
 import { abortError } from './response.js';
 
 // FIFO semaphore; waiting honours AbortSignal.
@@ -58,11 +59,16 @@ export function limiterFor(client, maxStreams) {
 
 // Open one stream; resolves with the core's response (at its head) and `release`, which frees the slot
 // (call it once the body is done or abandoned).
-export async function openStream(connection, {method = 'GET', path, headers = [], body = null, signal = null, wait = false} = {}) {
+export async function openStream(connection, {
+  method = 'GET', path, headers = [], body = null, signal = null, wait = false, prepareHeaders = null,
+} = {}) {
   const client = await connection.whenConnected({signal, wait});
   const release = await limiterFor(client, connection.status.maxStreams).acquire(signal);
   try {
-    return {response: await client.request({method, path, headers, body, signal}), release};
+    const allowed = requestHeadersFor(client.version ?? 1);
+    const prepared = prepareHeaders ? prepareHeaders(client) : headers;
+    const filtered = prepared.filter(([name]) => allowed.includes(name));
+    return {response: await client.request({method, path, headers: filtered, body, signal}), release};
   } catch (err) {
     release();
     throw err;

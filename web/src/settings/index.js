@@ -1,8 +1,9 @@
-// Settings 6-Tab Modal Controller (`Tatai.settings`, M4-1).
+// Settings Modal Controller (`Tatai.settings`, M4-1).
 // Works identically in local mode (`isRelay: false`) and encrypted relay web shell (`isRelay: true`)
 // with graceful degradation banner and full support for permitted remote actions.
 
 import {createAboutTab} from './about-tab.js';
+import {createAppearanceTab} from './appearance-tab.js';
 import {clear, el, noticeBox} from './dom.js';
 import {createFeishuTab} from './feishu-tab.js';
 import {createHostsTab} from './hosts-tab.js';
@@ -15,6 +16,7 @@ export const SETTINGS_TABS = [
   {id: 'hosts', label: '宿主接入', localOnly: false},
   {id: 'teams', label: '多 Agent 编队', localOnly: false},
   {id: 'permissions', label: '权限默认值', localOnly: false},
+  {id: 'appearance', label: '外观与皮肤', localOnly: false},
   {id: 'remote', label: '远程访问与设备', localOnly: false},
   {id: 'feishu', label: '通知与集成', localOnly: false},
   {id: 'storage', label: '数据与存储', localOnly: true},
@@ -37,6 +39,7 @@ export function createSettings({
   onPairingCountChanged = null,
   onDataCleared = null,
   onOpenOnboarding = null,
+  themes = null,
 } = {}) {
   const remoteNow = () => (typeof isRemote === 'function' ? Boolean(isRemote()) : Boolean(isRelay));
   let modalEl = null;
@@ -44,6 +47,7 @@ export function createSettings({
   let navButtons = new Map();
   let activeTabId = remoteNow() ? 'permissions' : 'hosts';
   let activeController = null;
+  let tabRequests = null;
   let isOpen = false;
   let keydownHandler = null;
   let lastAutoRefreshAt = 0;
@@ -64,9 +68,21 @@ export function createSettings({
       || doc.documentElement;
   }
 
-  function makeTabController(tabId) {
+  function makeTabController(tabId, signal) {
+    const transport = net?.transport;
+    const sameComputer = () => net?.transport === transport;
     const common = {
-      net,
+      net: {
+        transport,
+        settingsSignal: signal,
+        request(path, init = {}) {
+          if (!sameComputer()) throw new DOMException('已切换电脑', 'AbortError');
+          return net.request(path, {
+            signal: !init.method || init.method === 'GET' ? signal : undefined,
+            ...init,
+          });
+        },
+      },
       i18n,
       doc,
       isRelay: remoteNow(),
@@ -74,18 +90,20 @@ export function createSettings({
     };
     switch (tabId) {
       case 'hosts':
-        return createHostsTab({...common, onHealthChanged: (h) => hooks.onHealthChanged?.(h)});
+        return createHostsTab({...common, onHealthChanged: (h) => { if (!signal.aborted && sameComputer()) hooks.onHealthChanged?.(h); }});
       case 'teams':
         return createTeamsTab(common);
       case 'permissions':
-        return createPermissionsTab({...common, onPermissionsSaved: (s) => hooks.onPermissionsSaved?.(s)});
+        return createPermissionsTab({...common, onPermissionsSaved: (s) => { if (sameComputer()) hooks.onPermissionsSaved?.(s); }});
+      case 'appearance':
+        return createAppearanceTab({doc, themes, onNotify: common.onNotify});
       case 'remote':
         return createRemoteTab({
           ...common,
           setIntervalFn,
           clearIntervalFn,
           copyText,
-          onPairingCountChanged: (n) => hooks.onPairingCountChanged?.(n),
+          onPairingCountChanged: (n) => { if (!signal.aborted && sameComputer()) hooks.onPairingCountChanged?.(n); },
         });
       case 'feishu':
         return createFeishuTab({
@@ -95,7 +113,7 @@ export function createSettings({
           copyText,
         });
       case 'storage':
-        return createStorageTab({...common, onDataCleared: (d) => hooks.onDataCleared?.(d)});
+        return createStorageTab({...common, onDataCleared: (d) => { if (sameComputer()) hooks.onDataCleared?.(d); }});
       case 'about':
         return createAboutTab({
           ...common,
@@ -117,10 +135,12 @@ export function createSettings({
       else btn.classList.remove('active');
       btn.setAttribute('aria-selected', id === activeTabId ? 'true' : 'false');
     }
+    tabRequests?.abort();
     if (activeController && typeof activeController.destroy === 'function') {
       activeController.destroy();
     }
-    activeController = makeTabController(activeTabId);
+    tabRequests = new AbortController();
+    activeController = makeTabController(activeTabId, tabRequests.signal);
     if (bodyEl) {
       clear(bodyEl);
       const panel = el(doc, 'div', {className: 'cn-tab-panel', dataset: {tabPanel: activeTabId}});
@@ -235,10 +255,12 @@ export function createSettings({
   function close() {
     if (!isOpen) return;
     isOpen = false;
+    tabRequests?.abort();
     if (activeController && typeof activeController.destroy === 'function') {
       activeController.destroy();
     }
     activeController = null;
+    tabRequests = null;
     if (keydownHandler) {
       doc.removeEventListener?.('keydown', keydownHandler);
       keydownHandler = null;
@@ -262,11 +284,11 @@ export function createSettings({
     activeTab: () => activeTabId,
     refreshActive() {
       if (!isOpen || !activeController?.refresh) return Promise.resolve();
+      if (activeTabId === 'permissions' || activeTabId === 'appearance' || activeTabId === 'feishu') return Promise.resolve();
       const now = Date.now();
       if (now - lastAutoRefreshAt < 2500) return Promise.resolve();
       lastAutoRefreshAt = now;
-      if (activeTabId === 'permissions' || activeTabId === 'feishu') return Promise.resolve();
-      return activeController.refresh();
+      return activeController.refresh({background: true});
     },
   };
 }

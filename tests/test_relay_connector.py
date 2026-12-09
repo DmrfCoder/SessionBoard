@@ -11,6 +11,7 @@ RealRelayTest additionally runs the private relay server as a process when TATAI
 """
 import asyncio
 import contextlib
+import gzip
 import hashlib
 import http.server
 import json
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tatai.remote import crypto_available  # noqa: E402
+from tatai.remote.constants import SUPPORTED_VERSIONS  # noqa: E402
 from tatai.remote.link import websockets_available  # noqa: E402
 
 DEPS = crypto_available() and websockets_available()
@@ -57,6 +59,7 @@ if DEPS:
     from tatai.remote.link import (FATAL, NETWORK, RATE_LIMITED, REPLACED, ReconnectPolicy, RelayEndpoint, classify,
                                    verified_context)
     from tatai.remote.pairing import DevicePairing, parse_pairing_link
+    from tatai.remote import peer_hub
     from tatai.remote.schedule import agent_id_for, device_id_for
     from tatai.remote.service import RelayConfig, RelayService, RelayUnavailable
     from tatai.remote.session import (DataReceived, ResponseReceived, SecureSession, SessionClosed,
@@ -357,8 +360,8 @@ class Device:
         result = flow.receive_done(message)
         return identity, result
 
-    def handshake(self, identity, agent_public):
-        flow = DeviceHandshake(agent_id_for(agent_public), agent_public, identity, SystemRandomness())
+    def handshake(self, identity, agent_public, versions=SUPPORTED_VERSIONS):
+        flow = DeviceHandshake(agent_id_for(agent_public), agent_public, identity, SystemRandomness(), versions=versions)
         self.send(flow.start())
         self.send(flow.receive_reply(self.recv()))
         self.session = SecureSession('device', flow.result.keys, flow.result.version, time.monotonic())
@@ -436,6 +439,8 @@ class LocalService:
         self.sse = queue.Queue()
         self.sse_closed = threading.Event()
         self.slow = 0.0
+        self.summary = None
+        self.summary_status = 200
         self.big = os.urandom(2 * 1024 * 1024 + 123)
         owner = self
 
@@ -465,6 +470,8 @@ class LocalService:
 
             def do_GET(self):
                 entry = self._record()
+                if self.path == '/api/summary' and owner.summary is not None:
+                    return self._summary(entry)
                 if self.path == '/api/events':
                     return self._events()
                 if self.path == '/api/models':
@@ -477,6 +484,24 @@ class LocalService:
                     self.wfile.write(owner.big)
                     return
                 self._json(200, {'ok': True, 'seen': entry['path']}, [('Retry-After', '5')])
+
+            def _summary(self, entry):
+                plain = json.dumps(owner.summary).encode()
+                tag = '"' + hashlib.sha256(plain).hexdigest()[:24] + '"'
+                not_modified = self.headers.get('If-None-Match') == tag and owner.summary_status == 200
+                status = entry['status'] = 304 if not_modified else owner.summary_status
+                self.send_response(status)
+                self.send_header('ETag', tag)
+                if not_modified:
+                    self.end_headers()
+                    return
+                self.send_header('Content-Type', 'application/json')
+                if 'gzip' in self.headers.get('Accept-Encoding', ''):
+                    plain = gzip.compress(plain)
+                    self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Content-Length', str(len(plain)))
+                self.end_headers()
+                self.wfile.write(plain)
 
             def _body(self):
                 length = int(self.headers.get('Content-Length', '0'))
@@ -559,6 +584,7 @@ class Harness:
         self.test = test
         self.relay = relay or FakeRelay()
         self.local = local or LocalService()
+        self._owns_data_dir = data_dir is None
         self.data_dir = data_dir or tempfile.mkdtemp(prefix='tatai-connector-')
         self.events = []
         options = dict(data_dir=self.data_dir, enabled=True, relay_url=self.relay.url, local_port=self.local.port,
@@ -580,6 +606,8 @@ class Harness:
         self.service.stop()
         self.relay.stop()
         self.local.stop()
+        if self._owns_data_dir:
+            shutil.rmtree(self.data_dir, ignore_errors=True)
 
     def agent_id(self):
         return agent_id_for(self.service._connector.identity.public_raw)
@@ -998,6 +1026,12 @@ class WhitelistTest(unittest.TestCase):
         for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2', '?since=1&rev=abc'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
 
+    def test_row_get_archive_binding(self):
+        target = S + '/archive-binding'
+        self.assertOnly('GET', target)
+        self.assertNoQuery('GET', target)
+        self.assertEqual(decide('GET', '/api/sessions/not-a-uuid/archive-binding'), 403)
+
     def test_row_ui_preferences(self):
         self.assertEqual(decide('GET', '/api/ui-preferences'), 200)
         self.assertNoQuery('GET', '/api/ui-preferences')
@@ -1025,7 +1059,9 @@ class WhitelistTest(unittest.TestCase):
         for path in (
             '/api/worktrees/preflight', '/api/worktrees/preference',
             *(session_worktree + '/' + operation for operation in
-              ('merge-preview', 'merge', 'remove', 'wait-promote', 'wait-cancel')),
+              ('merge-preview', 'merge', 'resolve-conflict', 'skip-integration', 'integrator-deploy',
+               'integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue',
+               'remove', 'wait-promote', 'wait-cancel')),
         ):
             self.assertOnly('POST', path, 'application/json', 16 * 1024)
             self.assertNoQuery('POST', path, 'application/json', 2)
@@ -1174,7 +1210,7 @@ class WhitelistTest(unittest.TestCase):
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', (), None, 0, None),
+            ('GET', '/api/sessions', ('detail',), None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
             ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
@@ -1199,7 +1235,9 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/worktrees', (), None, 0, None),
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
+            ('GET', s + '/team', (), None, 0, None),
             ('GET', s + '/messages', ('rev', 'since', 'stamp'), None, 0, None),
+            ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
             ('GET', s + '/file', ('base', 'path'), None, 0, None),
@@ -1213,6 +1251,12 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/worktrees/settings', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', s + '/worktree/merge-preview', (), j, 16 * k, None),
             ('POST', s + '/worktree/merge', (), j, 16 * k, None),
+            ('POST', s + '/worktree/resolve-conflict', (), j, 16 * k, None),
+            ('POST', s + '/worktree/skip-integration', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-deploy', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-troubleshoot', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-dismiss-blocker', (), j, 16 * k, None),
+            ('POST', s + '/worktree/integrator-cancel-queue', (), j, 16 * k, None),
             ('POST', s + '/worktree/remove', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-promote', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
@@ -1381,6 +1425,19 @@ class ConnectorFlowTest(unittest.TestCase):
         self.assertEqual((status, json.loads(body)['sha256']), (200, hashlib.sha256(payload).hexdigest()))
         self.assertEqual(self.h.local.last()['bytes'], len(payload))
 
+    def test_integrator_recovery_actions_forward_body_and_reject_query(self):
+        device, _, _ = self.paired_session()
+        payload = json.dumps({'prompt': '检查远端权限', 'batch_id': 'blocked-test'}).encode()
+        for action in ('integrator-troubleshoot', 'integrator-dismiss-blocker', 'integrator-cancel-queue'):
+            path = S + '/worktree/' + action
+            status, _, body = device.request('POST', path, [('content-type', 'application/json')], payload)
+            self.assertEqual((status, json.loads(body)['sha256']), (200, hashlib.sha256(payload).hexdigest()))
+            self.assertEqual(self.h.local.last()['path'], path)
+            previous = self.h.local.last()
+            status, _, _ = device.request('POST', path + '?batch_id=bad', [('content-type', 'application/json')], b'{}')
+            self.assertEqual(status, 400)
+            self.assertEqual(self.h.local.last(), previous, 'rejected query must not reach local server')
+
     def test_identity_headers_and_transition_rules(self):
         device, identity, _ = self.paired_session()
         device.request('GET', '/api/sessions', [('accept', 'application/json'), ('last-event-id', '7')])
@@ -1406,6 +1463,86 @@ class ConnectorFlowTest(unittest.TestCase):
         self.assertNotIn('origin', post)
         self.assertNotIn('user-agent', post)
         self.assertEqual(post['host'], authority)
+
+    def test_v2_forwards_gzip_etag_and_304_but_v1_filters_them(self):
+        self.h.local.summary = {'message': 'a' * 2048}
+        device, identity, agent_key = self.paired_session()
+        st, headers, zipped = device.request('GET', '/api/summary', [('accept-encoding', 'gzip, identity;q=0.5')])
+        self.assertEqual((device.session.version, st, headers['content-encoding']), (2, 200, 'gzip'))
+        self.assertEqual(json.loads(gzip.decompress(zipped)), self.h.local.summary)
+        tag = headers['etag']
+        st, headers, body = device.request('GET', '/api/summary', [('if-none-match', tag), ('accept-encoding', 'gzip')])
+        self.assertEqual((st, headers, body), (304, {'etag': tag}, b''))
+
+        st, headers, body = device.request('GET', '/api/summary', [('accept-encoding', 'x-gzip, gzip;q=99')])
+        self.assertNotIn('content-encoding', headers)
+        self.assertNotIn('accept-encoding', headers_of(self.h.local.last()))
+        self.assertEqual(json.loads(body), self.h.local.summary)
+
+        old = self.h.device()
+        old.handshake(identity, agent_key, versions=(1,))
+        st, headers, body = old.request('GET', '/api/summary')
+        self.assertEqual((old.session.version, st, json.loads(body)), (1, 200, self.h.local.summary))
+        self.assertNotIn('etag', headers)
+        self.assertNotIn('accept-encoding', headers_of(self.h.local.last()))
+        self.assertNotIn('if-none-match', headers_of(self.h.local.last()))
+
+    def test_peer_summary_revalidation_and_bounded_gzip(self):
+        self.h.local.summary = {'total_count': 5, 'pending_count': 2, 'unread_count': 1,
+                                'active_running_count': 1, 'attention_count': 2, 'text': 'b' * 4096}
+        identity, agent_key = self.h.pair()
+        agent_id = b64url_encode(self.h.agent_id())
+        peer_hub.PeerStore(self.h.data_dir).save([{
+            'agent_id': agent_id, 'agent_public': b64url_encode(agent_key),
+            'device_private_pkcs8': b64url_encode(identity.to_pkcs8_pem()),
+            'relay_url': self.h.relay.url,
+        }])
+        hub = peer_hub.PeerHub(self.h.data_dir, allow_insecure_loopback=True)
+        self.addCleanup(hub.stop)
+        wait_for(lambda: hub.list_peers()[0]['attentionCount'] == 2)
+        self.assertEqual([entry['path'] for entry in self.h.local.requests], ['/api/summary'])
+
+        accept = (('accept', 'application/json'),)
+        st, headers, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
+        self.assertEqual((st, self.h.local.last()['status']), (200, 304))
+        self.assertEqual(json.loads(body), self.h.local.summary)
+        etag = dict(headers)['etag']
+        self.assertEqual(headers_of(self.h.local.last())['if-none-match'], etag)
+        self.assertTrue({'content-encoding', 'content-length'}.isdisjoint(dict(headers)))
+        st, _, body = hub.proxy_http(agent_id, 'GET', '/api/summary', (*accept, ('If-None-Match', etag)))
+        self.assertEqual((st, body), (304, b''))
+
+        self.h.local.summary['pending_count'] = 1
+        st, _, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
+        self.assertEqual((st, self.h.local.last()['status'], json.loads(body)['pending_count']), (200, 200, 1))
+        with mock.patch.object(peer_hub, 'MAX_RESPONSE_BODY', 1024):
+            with self.assertRaises(peer_hub.PeerError) as caught:
+                hub.proxy_http(agent_id, 'GET', '/api/summary')
+        self.assertEqual(caught.exception.code, 'response_too_large')
+        self.assertEqual(hub.proxy_http(agent_id, 'GET', '/api/summary', accept)[0], 200)
+
+        worker = hub._workers[agent_id]
+        self.h.local.summary_status = 500
+        hub._call_coro(worker._probe_summary_quiet())
+        self.assertEqual(self.h.local.last()['path'], '/api/summary')
+        for status in (403, 404):
+            self.h.local.summary_status = status
+            hub._call_coro(worker._probe_summary_quiet())
+            self.assertEqual([entry['path'] for entry in self.h.local.requests[-2:]], ['/api/summary', '/api/sessions'])
+
+        self.h.local.summary_status = 200
+        hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
+        self.h.service._connector._versions = (1,)
+        old_session = worker._session
+        hub._call_coro(worker._close_ws_quiet(worker._ws))
+        wait_for(lambda: worker._session is not None and worker._session is not old_session
+                 and worker._session.is_open)
+        st, headers, body = hub.proxy_http(agent_id, 'GET', '/api/summary', (*accept, ('if-none-match', etag)))
+        self.assertEqual((worker._session.version, st, json.loads(body)), (1, 200, self.h.local.summary))
+        self.assertFalse(worker._etag_cache)
+        self.assertNotIn('etag', dict(headers))
+        self.assertNotIn('if-none-match', headers_of(self.h.local.last()))
+        self.assertNotIn('accept-encoding', headers_of(self.h.local.last()))
 
     def test_eight_mebibyte_upload_is_streamed_with_flow_control(self):
         device, _, _ = self.paired_session()

@@ -36,8 +36,9 @@ function applyPendingNewSessions(serverList,{scope=pendingNewSessionScope(),auth
 
 function renderPendingNewSessions(){
   const total=$('total'),running=$('running');
-  if(total)total.textContent=tasks.length;
-  if(running)running.textContent=tasks.filter(task=>task.status==='running'||task.status==='launching'||task.is_draft_creating).length;
+  const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
+  if(total)total.textContent=ordinary.length;
+  if(running)running.textContent=ordinary.filter(task=>task.status==='running'||task.status==='launching'||task.is_draft_creating).length;
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
   if(typeof renderList==='function')renderList(false,true)
 }
@@ -100,7 +101,7 @@ function startDraft(preset,pendingDraft=null){
   if(!pendingDraft||draft!==pendingDraft){
     saveListScroll();
     select(null);
-    draft=pendingDraft||{host:['claude','antigravity','team','trae'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
+    draft=pendingDraft||{host:['codex','claude','antigravity','team','trae'].includes(preset?.host)?preset.host:'team',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
     $('prompt').value=pendingDraft?'':promptDrafts.load('new:'+draft.root);
     if(!pendingDraft&&typeof switchPendingPhotos==='function')switchPendingPhotos(null,'new:'+(draft.root||''));
     if(!pendingDraft&&draft.host==='team'&&typeof loadTeamCatalog==='function'){ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
@@ -202,23 +203,9 @@ function renderDraftIntro(){
 }
 
 
-async function draftTarget(d){
-  if(d.root&&(d.host==='antigravity'||d.host==='claude'||d.host==='team')){
-    return {folderPath:d.root}
-  }
-  try{
-    const response=await fetch('/api/projects'+(hookQueuedProvider(d.host)?'?host='+encodeURIComponent(d.host):''),{cache:'no-store'});
-    const data=await readJson(response);
-    if(!response.ok){
-      if(d.root)return {folderPath:d.root};
-      throw Error(data.error||'读取项目失败')
-    }
-    const project=(data.projects||[]).find(item=>item.rootPath===d.root);
-    return project?{projectId:project.projectId}:{folderPath:d.root}
-  }catch(err){
-    if(d.root)return {folderPath:d.root};
-    throw err
-  }
+function draftTarget(d){
+  if(d.root==='__chat__')return {chat:true};
+  return d.target||{folderPath:d.folderPath||d.root||''}
 }
 
 async function createDraftThread(d,body,launch,stillCurrent){
@@ -231,7 +218,7 @@ async function createDraftThread(d,body,launch,stillCurrent){
   try{
     return await send(launch)
   }catch(error){
-    if(error.status!==409||!stillCurrent()||!d.worktree)throw error;
+    if(launch?.worktree_mode!=='worktree'||error.status!==409||!stillCurrent()||!d.worktree)throw error;
     const code=worktreeErrorCode(error);
     if(code!=='worktree_disk_confirm_required'||!error.data.preflight)throw error;
     launch=await worktreeLaunchChoice(d.worktree,error.data.preflight);
@@ -242,11 +229,20 @@ async function createDraftThread(d,body,launch,stillCurrent){
 async function sendDraft(){
   const d=draft;
   if(!d||d.host==='trae'||d.sending||d.checkingWorktree)return;
+  if(d.host==='antigravity'&&typeof activeAntigravityTransportWrite==='function'&&activeAntigravityTransportWrite()?.until===Infinity){
+    d.error='正在切换通道，请稍候再创建会话';
+    renderDraftComposer();
+    return
+  }
   const originalText=$('prompt').value,text=originalText.trim();
   if(!text&&!pendingPhotos.length)return;
   const launchEpoch=pendingNewSessionEpoch(),launchScope=pendingNewSessionScope();
   const stillCurrent=()=>samePendingNewSessionEpoch(launchEpoch)&&launchScope===pendingNewSessionScope();
   const item={requestId:d.id,text,photos:pendingPhotos,imageIds:[],state:'creating',baselineCount:0,baselineMatches:0,createdAt:Date.now()/1000};
+  const progress=label=>{
+    item.progress=label;
+    if(draft===d&&stillCurrent())renderDraftIntro()
+  };
   d.creatingItem=item;
   d.sending=true;
   d.error='';
@@ -259,25 +255,34 @@ async function sendDraft(){
   conversationScroller.latest();
   renderDraftIntro();
   renderDraftComposer();
+  let photoProgressTimer=0;
   try{
-    const launch=d.worktree?.cwd&&typeof worktreeLaunchChoice==='function'?await worktreeLaunchChoice(d.worktree):{};
-    if(!stillCurrent())return;
+    const needsWorktree=d.worktree?.cwd&&typeof worktreeLaunchChoice==='function';
+    if(needsWorktree)progress('正在确认工作区…');
+    const launch=needsWorktree?await worktreeLaunchChoice(d.worktree):{};
+    if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
     if(!launch)throw Error('');
     const {photos,imageIds}=item;
+    if(photos.length)photoProgressTimer=setTimeout(()=>progress('正在上传图片…'),200);
     const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
     const uploadTarget={targetKey:'draft:'+d.id,compId:activeCompId};
+    const upload=photo=>{
+      if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
+      return Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type)
+    };
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(photos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4,uploadTarget)
+      await uploadPhotosConcurrently(photos,imageIds,upload,4,uploadTarget)
     }else{
       for(const photo of photos){
-        const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
+        const uploaded=await upload(photo);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
         imageIds.push(result.image_id)
       }
     }
-    if(!stillCurrent())return;
-    const target={...(d.target||await draftTarget(d))};
+    clearTimeout(photoProgressTimer);
+    if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
+    const target=draftTarget(d);
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
     if(d.host==='team'&&d.team)body.team=d.team;
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
@@ -287,11 +292,12 @@ async function sendDraft(){
       if(d.model)body.model=d.model
     }
     if(!stillCurrent())return;
+    progress('正在连接宿主并创建会话…');
     const data=await createDraftThread(d,body,launch,()=>draft===d&&stillCurrent());
     if(!stillCurrent())return;
     if(!data)throw Error('');
     if(data.worktree_wait?.status==='waiting'||data.queued===true)data.threadId=data.threadId||data.session_id;
-    else await awaitNewSession(data,stillCurrent);
+    else await awaitNewSession(data,stillCurrent,progress);
     if(!stillCurrent())return;
     if(!data.threadId||!idPattern.test(data.threadId))throw Error('创建会话未返回有效会话 ID');
     if(imageIds.length){
@@ -332,8 +338,13 @@ async function sendDraft(){
       renderDraftIntro();
       renderPendingPhotos();
       schedulePromptResize()
+    }else if(e.message){
+      const error='创建会话失败：'+e.message;
+      if(globalThis.Tatai?.toast?.show)globalThis.Tatai?.toast?.show?.(error,'error');
+      else if(typeof showListNotice==='function')showListNotice(error)
     }
   }finally{
+    clearTimeout(photoProgressTimer);
     d.sending=false;
     removePendingDraftSession(item.requestId);
     if(draft===d&&stillCurrent())renderDraftComposer()

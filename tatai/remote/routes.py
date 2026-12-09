@@ -145,7 +145,7 @@ S = '/api/sessions/' + UUID
 ROUTES = (
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),
-    Route('GET', '/api/sessions', note='会话列表'),
+    Route('GET', '/api/sessions', params=[Param('detail', 'full|slim')], note='会话列表'),
     Route('GET', '/api/sessions/search', params=[
         Param('q', _search_query), Param('limit', NUMBER), Param('include_archived', '0|1|true|false'),
     ], note='按消息关键字搜索会话'),
@@ -179,7 +179,9 @@ ROUTES = (
     Route('GET', '/api/worktrees'),
     Route('GET', S + '/worktree/status'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
+    Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
     Route('GET', S + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM)]),
+    Route('GET', S + '/archive-binding', note='会话绑定的外部问题档案信息'),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
     Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _preview_base_path)],
@@ -198,6 +200,12 @@ ROUTES = (
     Route('POST', '/api/worktrees/settings', body=JSON, max_body=1 * KIB, capability=GLOBAL_SETTINGS),
     Route('POST', S + '/worktree/merge-preview', body=JSON, max_body=16 * KIB),
     Route('POST', S + '/worktree/merge', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/resolve-conflict', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/skip-integration', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/integrator-deploy', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/integrator-troubleshoot', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/integrator-dismiss-blocker', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/integrator-cancel-queue', body=JSON, max_body=16 * KIB),
     Route('POST', S + '/worktree/remove', body=JSON, max_body=16 * KIB),
     Route('POST', S + '/worktree/wait-promote', body=JSON, max_body=16 * KIB),
     Route('POST', S + '/worktree/wait-cancel', body=JSON, max_body=16 * KIB),

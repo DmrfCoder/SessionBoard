@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as R from '../web/src/relay/index.js';
@@ -98,6 +98,7 @@ elif mode == 'handshake':
   const step1 = spawnSync(py, ['-c', script, 'step1'], { encoding: 'utf8' });
   assert.equal(step1.status, 0, step1.stderr);
   const info = JSON.parse(step1.stdout);
+  t.after(() => rmSync(info.tmp, { recursive: true, force: true }));
   const link = R.parseShareLink(info.url);
 
   // Interactive child process for one stateful Python AgentShareAuth exchange:

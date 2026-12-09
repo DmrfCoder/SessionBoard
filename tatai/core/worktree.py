@@ -1,6 +1,8 @@
 """Git worktrees owned by Tower and read-only inspection of external checkouts."""
+from __future__ import annotations
+
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import os
@@ -32,6 +34,10 @@ _ESTIMATE_LOCK = threading.Lock()
 _TERMINAL_SESSIONS = {'completed', 'stopped', 'failed', 'cancelled', 'canceled', 'idle', 'archived'}
 _MERGE_MODES = {'auto', 'ff-only', 'merge', 'squash'}
 AUTO_MERGE_STATUSES = frozenset({'active', 'ready_to_merge', 'merged'})
+AUTO_MERGE_WAIT_MESSAGES = {
+    'main_checkout_busy': '主目录当前忙碌，已排队等待主干空闲后自动合回',
+    'main_repo_dirty': '主仓有未提交改动或未完成的 Git 操作，已排队等待主仓干净后自动合回',
+}
 _GIT_CONTEXT = {
     'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX',
@@ -42,6 +48,40 @@ _GIT_CONTEXT = {
 
 class WorktreeError(RuntimeError):
     """A Git operation could not complete safely."""
+
+
+class _MainCheckoutDirty(WorktreeError):
+    """The main checkout changed after a successful merge preview."""
+
+
+class _MainMergeConflict(WorktreeError):
+    """Git reported merge conflicts and the original checkout was restored."""
+
+
+def sanitize_error_detail(text, *, max_chars=2000) -> str | None:
+    if text is None or max_chars <= 0:
+        return None
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', 'replace')
+    else:
+        text = str(text)
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]', '', text)
+    text = re.sub(r'(https?://)[^/\s?#]+@', r'\1***@', text, flags=re.IGNORECASE)
+    text = re.sub(r'(\bauthorization[ \t]*:[ \t]*)[^\n]*(?:\n[ \t]+[^\n]*)*', r'\1***', text, flags=re.IGNORECASE)
+    text = re.sub(r'(\bbearer\s+)\S+', r'\1***', text, flags=re.IGNORECASE)
+    text = re.sub(r'(\bx-access-token:)[^\s@]+', r'\1***', text, flags=re.IGNORECASE)
+    text = re.sub(r'\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat[-_][A-Za-z0-9_-]+)',
+                  '***', text, flags=re.IGNORECASE).strip()
+    if len(text) > max_chars:
+        suffix = '…（已截断）'
+        text = text[:max(0, max_chars - len(suffix))] + suffix[:max_chars]
+    return text or None
+
+
+def _git_failure_text(result):
+    outputs = (part.decode('utf-8', 'replace').strip() for part in (result.stderr, result.stdout) if part)
+    return '\n'.join(dict.fromkeys(part for part in outputs if part))
 
 
 def _git_env():
@@ -56,10 +96,13 @@ def _git(cwd, *args, check=True, timeout=30):
             ['git', '-C', os.fspath(cwd), *args], capture_output=True,
             env=_git_env(), timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        detail = _git_failure_text(exc)
+        raise WorktreeError(f'Git {args[0]} 执行超时（{timeout} 秒）' + (f'\n{detail}' if detail else '')) from exc
+    except OSError as exc:
         raise WorktreeError(f'Git {args[0]} 执行失败：{exc}') from exc
     if check and result.returncode:
-        message = result.stderr.decode('utf-8', 'replace').strip()
+        message = _git_failure_text(result)
         raise WorktreeError(message or f'Git {args[0]} 执行失败（{result.returncode}）')
     return result
 
@@ -151,10 +194,20 @@ def dirty_files(cwd):
     return [entry[3:] for entry in _git_paths(status.stdout)]
 
 
-def _operation_in_progress(cwd):
+def dirty_file_summary(cwd, limit=20):
+    """Return a bounded path list and the total number of dirty paths."""
+    files = dirty_files(cwd)
+    return {'files': files[:max(0, limit)], 'count': len(files)}
+
+
+def _ongoing_git_operation(cwd):
     git_dir = Path(_output(cwd, 'rev-parse', '--absolute-git-dir'))
     markers = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')
-    return any((git_dir / marker).exists() for marker in markers)
+    return next((marker for marker in markers if (git_dir / marker).exists()), None)
+
+
+def _operation_in_progress(cwd):
+    return bool(_ongoing_git_operation(cwd))
 
 
 def _is_secret_filename(name):
@@ -350,6 +403,202 @@ def _repo_lock(repo_root, worktrees_root):
         os.close(fd)
 
 
+def _remote_sync_receipt():
+    return {
+        'ok': True, 'state': 'skipped', 'branch': None, 'upstream': None, 'remote': None,
+        'remote_branch': None, 'before_commit': None, 'remote_commit': None, 'commit': None,
+        'pulled': False, 'pushed': False, 'merge_mode': None, 'reason': None, 'blocker': None,
+        'message': '', 'error_detail': None, 'at': time.time(),
+    }
+
+
+def _deploy_upstream(root, branch, receipt):
+    remote = _output(root, 'config', '--get', '--', f'branch.{branch}.remote', check=False)
+    merge_ref = _output(root, 'config', '--get', '--', f'branch.{branch}.merge', check=False)
+    valid_branch = (merge_ref.startswith('refs/heads/')
+                    and _git(root, 'check-ref-format', merge_ref, check=False).returncode == 0)
+    remote_branch = merge_ref.removeprefix('refs/heads/') if valid_branch else None
+    receipt.update(remote=remote or None, remote_branch=remote_branch,
+                   upstream=f'{remote}/{remote_branch}' if remote and remote_branch else None)
+    if remote == '.':
+        receipt.update(reason='local_upstream', message='主干跟踪本地分支，已跳过远端同步')
+    elif not remote and not _output(root, 'remote'):
+        receipt.update(reason='no_remote', message='仓库未配置 Git 远端，已跳过远端同步')
+    elif not remote or not valid_branch:
+        receipt.update(reason='no_upstream', message='主干未配置有效远端上游，已跳过远端同步')
+    else:
+        return remote, merge_ref
+    return None, None
+
+
+def _active_session_details(sessions):
+    if not isinstance(sessions, (list, tuple)):
+        return None
+    return ', '.join(
+        str(session.get('session_id') or session.get('title') or '') if isinstance(session, dict) else str(session)
+        for session in sessions[:3]
+    ) or None
+
+
+def _deploy_checkout_error(root, branch, commit, expected_branch, expected_commit, active_main_fn=None):
+    if (not branch or not commit or expected_branch and branch != expected_branch
+            or expected_commit and commit != expected_commit):
+        return f'当前分支：{branch or "未检出分支"}；HEAD：{commit or "不可用"}\n预期分支：{expected_branch}；HEAD：{expected_commit}'
+    if active_main_fn is not None and (busy := active_main_fn(root)):
+        message = '主仓有活跃会话或同步执行权已变化'
+        return f'{message}：{sessions}' if (sessions := _active_session_details(busy)) else message
+    if operation := _ongoing_git_operation(root):
+        return f'主仓有未完成的 Git 操作：{operation}'
+    dirt = dirty_file_summary(root)
+    if dirt['count']:
+        return '\n'.join([f'主仓存在 {dirt["count"]} 个未提交文件', *dirt['files']])
+    return None
+
+
+def _push_deploy_commit(root, branch, remote, merge_ref, commit, timeout, *, receipt=None):
+    upstream = _output(root, 'for-each-ref', '--format=%(refname)%09%(upstream)', '--', _local_ref(branch))
+    tracking_ref = dict(line.split('\t', 1) for line in upstream.splitlines()).get(_local_ref(branch), '')
+    if not tracking_ref.startswith('refs/remotes/') or _git(
+            root, 'check-ref-format', tracking_ref, check=False).returncode:
+        tracking_ref = None
+    previous = _commit(root, tracking_ref, check=False) if tracking_ref else None
+    result = _git(root, 'push', '--porcelain', '--no-force', '--no-follow-tags', '--recurse-submodules=no',
+                  '--', remote, f'{commit}:{merge_ref}', check=False, timeout=timeout)
+    if result.returncode:
+        if receipt is not None:
+            receipt['error_detail'] = sanitize_error_detail(_git_failure_text(result))
+        # Porcelain distinguishes concurrent branch updates from hook and protected-branch rejections.
+        rejected = f'!\t{commit}:{merge_ref}\t[rejected] '
+        retry = any(line in (rejected + '(non-fast-forward)', rejected + '(fetch first)')
+                    for line in os.fsdecode(result.stdout).splitlines())
+        return False, retry
+    if tracking_ref:
+        # Push normally updates this ref itself. Fence the fallback against concurrent fetches.
+        _git(root, 'update-ref', '--no-deref', '--', tracking_ref, commit, previous or '0' * len(commit), check=False)
+    return True, False
+
+
+def _fetch_deploy_commit(root, remote, merge_ref, timeout):
+    refs = _git(root, 'ls-remote', '--heads', '--', remote, merge_ref, timeout=timeout).stdout.splitlines()
+    if not any(line.partition(b'\t')[2] == os.fsencode(merge_ref) for line in refs):
+        return None
+    # A per-fetch ref avoids consuming FETCH_HEAD from a concurrent Git operation.
+    fetched_ref = f'refs/tower/deploy-fetch/{uuid.uuid4().hex}'
+    try:
+        _git(root, 'fetch', '--no-tags', '--no-prune', '--no-prune-tags', '--no-recurse-submodules',
+             '--no-write-fetch-head', '--',
+             remote, f'{merge_ref}:{fetched_ref}', timeout=timeout)
+        return _commit(root, fetched_ref)
+    finally:
+        _git(root, 'update-ref', '-d', '--', fetched_ref, check=False)
+
+
+def sync_main_with_remote_before_deploy(repo_root, *, expected_branch=None, expected_commit=None, active_main_fn=None,
+                                        store=None, data_dir=None, timeout=120, max_attempts=2) -> dict:
+    """Bring the checked-out main branch and its configured upstream to one deployable commit."""
+    receipt = _remote_sync_receipt()
+
+    def blocked(blocker, message, detail=None):
+        return {**receipt, 'ok': False, 'state': 'blocked', 'blocker': blocker, 'message': message,
+                'error_detail': sanitize_error_detail(detail) or receipt['error_detail'] or message}
+
+    try:
+        root = resolve_repo_root(repo_root)
+        if not root:
+            return blocked('invalid_repo', '未找到部署对应的 Git 主目录')
+        branch, head = _branch(root), _commit(root, 'HEAD', check=False)
+        receipt.update(branch=branch, before_commit=head or None, commit=head or None)
+        if detail := _deploy_checkout_error(root, branch, head, expected_branch, expected_commit, active_main_fn):
+            return blocked('main_checkout_changed', '主仓状态已变化，无法同步远端，请检查后重试部署', detail)
+        remote, merge_ref = _deploy_upstream(root, branch, receipt)
+        if not remote:
+            return receipt
+        locks = _worktrees_root(data_dir, store)
+        attempts = max(1, max_attempts)
+        for attempt in range(attempts):
+            try:
+                remote_commit = _fetch_deploy_commit(root, remote, merge_ref, timeout)
+            except WorktreeError as exc:
+                return blocked('remote_fetch_failed', '部署前读取或拉取远端上游失败，请检查远端配置、网络与访问权限', exc)
+            receipt['remote_commit'] = remote_commit
+            with _repo_lock(root, locks):
+                current_branch, current_head = _branch(root), _commit(root, 'HEAD', check=False)
+                detail = _deploy_checkout_error(root, current_branch, current_head, branch, head, active_main_fn)
+                if detail or _deploy_upstream(root, branch, {}) != (remote, merge_ref):
+                    return blocked('main_checkout_changed', '同步期间主仓或上游设置已变化，请检查后重试部署',
+                                   detail or f'预期上游：{remote} {merge_ref}')
+                if head == remote_commit:
+                    return {**receipt, 'state': 'synced' if receipt['pulled'] else 'up_to_date',
+                            'message': '主干与远端上游已对齐', 'error_detail': None}
+                if remote_commit and not _ancestor(root, remote_commit, head):
+                    mode = 'ff-only' if _ancestor(root, head, remote_commit) else 'merge'
+                    if mode == 'merge':
+                        common = _git(root, 'merge-base', '--', head, remote_commit, check=False)
+                        if common.returncode == 1:
+                            return blocked('unrelated_histories', '本地主干与远端上游没有共同祖先，已阻止部署',
+                                           _git_failure_text(common) or f'本地提交：{head}\n远端提交：{remote_commit}')
+                        if common.returncode != 0:
+                            return blocked('remote_merge_failed', '无法判断本地主干与远端上游的共同祖先',
+                                           _git_failure_text(common))
+                    try:
+                        _merge_in_main(root, mode, remote_commit, None, receipt['upstream'])
+                    except _MainMergeConflict as exc:
+                        return blocked('remote_merge_conflict', '部署前合并远端上游发生冲突，已回滚主干合并', exc)
+                    except WorktreeError as exc:
+                        return blocked('remote_merge_failed', '部署前合并远端上游失败，请核对主仓 Git 状态', exc)
+                    head = _commit(root, 'HEAD')
+                    receipt.update(commit=head, pulled=True, merge_mode=mode)
+                    if mode == 'ff-only':
+                        return {**receipt, 'state': 'synced', 'message': f'主干已快进到远端提交 {head[:8]}',
+                                'error_detail': None}
+            receipt['error_detail'] = None
+            try:
+                pushed, retry = _push_deploy_commit(root, branch, remote, merge_ref, head, timeout, receipt=receipt)
+            except WorktreeError as exc:
+                receipt['error_detail'] = sanitize_error_detail(exc)
+                pushed, retry = False, False
+            if pushed:
+                return {**receipt, 'state': 'synced' if receipt['pulled'] else 'pushed', 'pushed': True,
+                        'message': f'部署目标 {head[:8]} 已推送至远端上游'}
+            if not retry or attempt + 1 == attempts:
+                message = '远端上游持续更新，部署前推送失败，请重试部署' if retry else (
+                    '部署前推送远端上游失败，请检查网络、写权限及分支保护')
+                return blocked('remote_push_failed', message)
+    except (WorktreeError, OSError) as exc:
+        return blocked('git_error', '部署前远端同步异常，请核对主仓 Git 状态', exc)
+
+
+def push_main_to_remote(repo_root, *, expected_branch=None, expected_commit=None, store=None, data_dir=None,
+                        timeout=120) -> dict:
+    """Push a post-deployment commit without merging code that has yet to be deployed."""
+    receipt = _remote_sync_receipt()
+
+    def blocked(message, detail=None):
+        return {**receipt, 'ok': False, 'state': 'blocked', 'blocker': 'remote_push_failed', 'message': message,
+                'error_detail': sanitize_error_detail(detail) or receipt['error_detail'] or message}
+
+    try:
+        root = resolve_repo_root(repo_root)
+        if not root:
+            return blocked('未找到部署对应的 Git 主目录，无法推送部署后的提交')
+        with _repo_lock(root, _worktrees_root(data_dir, store)):
+            branch, head = _branch(root), _commit(root, 'HEAD', check=False)
+            receipt.update(branch=branch, before_commit=head or None, commit=head or None)
+            if detail := _deploy_checkout_error(root, branch, head, expected_branch, expected_commit):
+                return blocked('部署后主仓状态已变化，请核对分支、提交和工作区后重试', detail)
+            remote, merge_ref = _deploy_upstream(root, branch, receipt)
+        if not remote:
+            return receipt
+        pushed, retry = _push_deploy_commit(root, branch, remote, merge_ref, head, timeout, receipt=receipt)
+        if pushed:
+            return {**receipt, 'state': 'pushed', 'pushed': True, 'message': f'部署后提交 {head[:8]} 已推送至远端上游'}
+        if retry:
+            return blocked('部署后推送失败：远端上游已有新提交，请在下次部署前同步')
+    except (WorktreeError, OSError) as exc:
+        receipt['error_detail'] = sanitize_error_detail(exc)
+    return blocked('部署后推送远端上游失败，请检查网络、写权限及分支保护')
+
+
 def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_message=None, expected_branch=None,
                                   max_untracked_bytes=DEFAULT_AUTO_COMMIT_MAX_UNTRACKED_BYTES,
                                   store=None, data_dir=None) -> dict:
@@ -357,10 +606,11 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
     root = resolve_repo_root(repo_root)
     branch = None
 
-    def blocked(blocker, message, *, blockers=None, flagged_files=None):
+    def blocked(blocker, message, *, blockers=None, flagged_files=None, error_detail=None):
         return {
             'ok': False, 'state': 'blocked', 'blocker': blocker, 'blockers': blockers or [blocker],
-            'flagged_files': flagged_files or [], 'branch': branch, 'pushed': False, 'message': message,
+            'flagged_files': flagged_files or [], 'branch': branch, 'commit': None, 'pushed': False, 'message': message,
+            'error_detail': sanitize_error_detail(error_detail),
         }
 
     def clean():
@@ -373,12 +623,14 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
     if not root:
         return blocked('invalid_repo', '未找到部署对应的 Git 主目录')
     with _repo_lock(root, _worktrees_root(data_dir, store)):
-        if active_main_fn is not None and active_main_fn(root):
+        if active_main_fn is not None and (busy := active_main_fn(root)):
             branch = _branch(root)
-            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动')
+            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动',
+                           error_detail=_active_session_details(busy))
         branch = _branch(root)
-        if _operation_in_progress(root):
-            return blocked('main_operation_in_progress', '主目录仍有未完成的 Git 操作，已跳过部署后自动提交')
+        if operation := _ongoing_git_operation(root):
+            return blocked('main_operation_in_progress', '主目录仍有未完成的 Git 操作，已跳过部署后自动提交',
+                           error_detail=operation)
         if not branch or (expected_branch and branch != expected_branch):
             return blocked('branch_mismatch', '主目录当前分支与部署分支不符，已跳过部署后自动提交')
         scan = scan_unsafe_main_commit_files(root, max_untracked_bytes=max_untracked_bytes)
@@ -405,7 +657,7 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
                     raise WorktreeError('无法读取部署后自动提交的暂存结果')
                 msg = commit_message or f'chore(deploy): align main after full deployment ({branch})'
                 _git(root, 'commit', '-m', msg, timeout=120)
-            except WorktreeError:
+            except WorktreeError as exc:
                 try:
                     _git(root, 'reset', '--mixed', 'HEAD', check=False)
                 finally:
@@ -414,7 +666,7 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
                         original_index.replace(index)
                     else:
                         index.unlink(missing_ok=True)
-                return blocked('commit_failed', '部署后自动提交失败，已恢复暂存区并保留工作区改动')
+                return blocked('commit_failed', '部署后自动提交失败，已恢复暂存区并保留工作区改动', error_detail=exc)
 
         new_head = _commit(root, 'HEAD')
         return {
@@ -570,11 +822,55 @@ def _already_merged(root, branch, head, target, meta):
     )
 
 
-def _commit_list(cwd, *revisions):
-    result = _git(cwd, 'log', '-z', '--max-count=200', '--format=%H%x00%s', *revisions, '--')
+def _commit_list(cwd, *revisions, limit=200):
+    limit_args = (f'--max-count={limit}',) if limit is not None else ()
+    result = _git(cwd, 'log', '-z', *limit_args, '--format=%H%x00%s', *revisions, '--')
     fields = result.stdout.removesuffix(b'\0').split(b'\0') if result.stdout else []
     return [{'commit': os.fsdecode(sha), 'subject': subject.decode('utf-8', 'replace')}
             for sha, subject in zip(fields[::2], fields[1::2])]
+
+
+def _collect_merge_changes(root, before_commit, head_commit, merged_commit, *,
+                           already_merged=False, effective_mode=None):
+    """Summarize the source history and the net diff at the target."""
+    mechanical_prefixes = ('chore(worktree): auto-save before merge (', 'Squash ',
+                           'Merge branch ', 'Merge commit ')
+    try:
+        commits, files = [], []
+        if not already_merged and before_commit != merged_commit:
+            # Prefer commits from the source branch, including when squash creates a new commit.
+            commits = _commit_list(root, '--no-merges', f'{before_commit}..{head_commit}', limit=None)
+            if not commits and head_commit != merged_commit:
+                commits = _commit_list(root, '--no-merges', f'{before_commit}..{merged_commit}', limit=None)
+            paths = _git(root, 'diff', '--name-only', '-z', before_commit, merged_commit, '--').stdout
+            # Git paths can contain non-UTF-8 bytes. The summary is stored as SQLite text.
+            files = [path.decode('utf-8', 'replace') for path in paths.split(b'\0') if path]
+    except (WorktreeError, OSError):
+        return {}
+
+    subject = next((subject for commit in commits if (subject := commit['subject'].strip())
+                    and subject != 'Save Worktree changes' and not subject.startswith(mechanical_prefixes)), '')
+    empty = not commits and not files
+    return {
+        'summary': '无新增代码改动' if empty else subject[:160],
+        'summary_source': 'empty' if empty else 'commit' if subject else '',
+        'commit_count': len(commits), 'file_count': len(files),
+        'commits': [{'hash': commit['commit'][:8], 'subject': commit['subject'][:160]} for commit in commits[:12]],
+        'files_preview': files[:8], 'auto_saved_only': bool(commits and not subject),
+    }
+
+
+def _already_merged_changes(meta, *, root, target_branch, head_commit, target_commit, cleaned=False):
+    prior_merged = bool(cleaned or (
+        meta.get('merged_target') == target_branch and meta.get('merged_commit')
+        and (not head_commit or meta.get('merged_head') == head_commit)
+    ))
+    if prior_merged:
+        previous = meta.get('last_merge_changes')
+        if isinstance(previous, dict) and previous and previous.get('summary_source') != 'empty':
+            return dict(previous)
+        return {}
+    return _collect_merge_changes(root, target_commit, head_commit, target_commit, already_merged=True)
 
 
 def _unprotected_commits(record, path, head, base):
@@ -734,6 +1030,7 @@ def preview_merge(record, *, target_branch=None, mode='auto'):
     result = {
         'can_merge': False, 'can_fast_forward': False, 'blockers': blockers, 'conflict_files': [],
         'target_branch': target_branch, 'target_checked_out_in_main': False, 'mode': mode,
+        'main_dirty_files': [], 'main_dirty_count': 0,
     }
     try:
         checkout = _checkout_from_record(record)
@@ -754,7 +1051,9 @@ def preview_merge(record, *, target_branch=None, mode='auto'):
         target_ref = _local_ref(branch)
         in_main = _output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) == target_ref
         result['target_checked_out_in_main'] = in_main
-        if in_main and (dirty_files(root) or _operation_in_progress(root)):
+        main_dirty = dirty_file_summary(root)
+        result.update(main_dirty_files=main_dirty['files'], main_dirty_count=main_dirty['count'])
+        if in_main and (main_dirty['count'] or _operation_in_progress(root)):
             blockers.append('main_repo_dirty')
 
         target, head = _commit(root, target_ref), _commit(checkout, 'HEAD')
@@ -822,7 +1121,10 @@ def _merge_in_main(root, mode, head, commit_message, branch):
             if staged.returncode == 1:
                 _git(root, 'commit', '-m', commit_message or f'Squash {branch}', timeout=120)
     except WorktreeError as exc:
+        conflicted = False
         try:
+            if mode == 'merge':
+                conflicted = bool(_git(root, 'ls-files', '--unmerged', check=False).stdout)
             if (git_dir / 'MERGE_HEAD').exists():
                 _git(root, 'merge', '--abort', timeout=120)
             else:
@@ -832,6 +1134,8 @@ def _merge_in_main(root, mode, head, commit_message, branch):
                 (git_dir / 'SQUASH_MSG').unlink(missing_ok=True)
         except (WorktreeError, OSError) as rollback_exc:
             raise WorktreeError(f'{exc}\n主仓合并回滚失败：{rollback_exc}') from rollback_exc
+        if conflicted:
+            raise _MainMergeConflict(str(exc)) from exc
         raise
 
 
@@ -853,15 +1157,132 @@ def _execute_merge(record, preview, commit_message):
             '--', '.', f'{head}:{target_ref}', timeout=120,
         )
     else:
-        if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref
-                or dirty_files(root) or _operation_in_progress(root)):
-            raise WorktreeError('主仓在合并预检后已切换分支或产生改动')
+        if _output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref:
+            raise WorktreeError('主仓在合并预检后已切换分支，请重新预检')
+        if dirty_files(root) or _operation_in_progress(root):
+            raise _MainCheckoutDirty(_BLOCKER_MESSAGES['main_repo_dirty'])
         _merge_in_main(root, mode, head, commit_message, record['branch_name'])
     return _commit(root, target_ref)
 
 
+def _find_main_stash(root, marker):
+    fields = iter(_output(root, 'stash', 'list', '-z', '--format=%gd%x00%H%x00%gs').split('\0'))
+    for ref, oid, subject in zip(fields, fields, fields):
+        if subject.endswith(f': {marker}'):
+            return ref, oid
+    return None, None
+
+
+def _stash_untracked_candidates(root, stash_oid):
+    """Record stash paths that do not exist before apply, including ignored paths."""
+    tree = _commit(root, f'{stash_oid}^3', check=False)
+    if not tree:
+        return {}
+    candidates = {}
+    for entry in _git_paths(_git(root, 'ls-tree', '-r', '-z', tree).stdout):
+        header, name = entry.split('\t', 1)
+        mode, kind, oid = header.split()
+        path = Path(root) / name
+        if kind != 'blob':
+            continue
+        if (os.path.lexists(path) or path.parent.resolve() != path.parent
+                or any(parent.exists() and not parent.is_dir() for parent in path.parents
+                       if parent.is_relative_to(root))):
+            # Git can restore other paths before reporting this collision, so stop before apply.
+            raise WorktreeError(f'主仓已占用暂存中的未跟踪路径：{name}')
+        candidates[name] = mode, oid
+    return candidates
+
+
+def _remove_partial_stash_untracked(root, candidates):
+    """Remove only new files whose contents match the still-protected stash."""
+    for name, (mode, oid) in candidates.items():
+        path = Path(root) / name
+        if path.parent.resolve() != path.parent or not os.path.lexists(path):
+            continue
+        if mode == '120000':
+            matches = path.is_symlink() and os.fsencode(os.readlink(path)) == _git(root, 'cat-file', 'blob', oid).stdout
+        else:
+            matches = (
+                stat.S_ISREG(path.lstat().st_mode)
+                and _output(root, 'hash-object', f'--path={name}', '--', name) == oid
+            )
+        if matches:
+            path.unlink()
+
+
+def _restore_main_stash(root, marker, stash_oid, *, reset_on_failure):
+    receipt = {'stash_preserved': True, 'stash_ref': stash_oid}
+    try:
+        candidates = _stash_untracked_candidates(root, stash_oid) if reset_on_failure else {}
+        try:
+            _git(root, 'stash', 'apply', '--index', stash_oid, timeout=120)
+        except WorktreeError as exc:
+            if reset_on_failure:
+                try:
+                    _git(root, 'reset', '--merge', 'HEAD', timeout=120)
+                    _remove_partial_stash_untracked(root, candidates)
+                except (OSError, WorktreeError) as reset_exc:
+                    raise WorktreeError(f'{exc}\n主仓暂存还原清理失败：{reset_exc}') from reset_exc
+            raise
+
+        ref, oid = _find_main_stash(root, marker)
+        if oid != stash_oid:
+            raise WorktreeError('暂存已还原，但无法确认可安全删除的 stash 条目')
+        _git(root, 'stash', 'drop', ref)
+    except (OSError, WorktreeError) as exc:
+        return {**receipt, 'stash_error': str(exc)}
+    return {'stash_preserved': False, 'stash_ref': None}
+
+
+def _merge_with_main_stash(record, preview, commit_message):
+    root = record['repo_root']
+    target_ref = _local_ref(preview['target_branch'])
+    if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref
+            or _commit(root, target_ref) != preview['target_commit']):
+        raise WorktreeError('主仓在合并预检后已变化，请重新预检')
+    if _operation_in_progress(root):
+        raise _MainCheckoutDirty(_BLOCKER_MESSAGES['main_repo_dirty'])
+    if not dirty_files(root):
+        return _execute_merge(record, preview, commit_message), {}
+
+    marker = f'Tower worktree integration {uuid.uuid4().hex}'
+    try:
+        _git(root, 'stash', 'push', '--include-untracked', '-m', marker, timeout=120)
+    except WorktreeError as exc:
+        _, stash_oid = _find_main_stash(root, marker)
+        return None, {'error': str(exc), 'stash_preserved': bool(stash_oid), 'stash_ref': stash_oid}
+
+    _, stash_oid = _find_main_stash(root, marker)
+    if not stash_oid:
+        if not dirty_files(root):
+            return _execute_merge(record, preview, commit_message), {}
+        raise _MainCheckoutDirty('Git 未能暂存主仓改动，合回已取消')
+    if dirty_files(root):
+        receipt = _restore_main_stash(root, marker, stash_oid, reset_on_failure=False)
+        return None, {
+            'error': '暂存后主仓仍有改动，合回已取消', 'blockers': ['main_repo_dirty'],
+            **receipt,
+        }
+    try:
+        merged_commit = _execute_merge(record, preview, commit_message)
+    except WorktreeError as exc:
+        if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) == target_ref
+                and _commit(root, target_ref, check=False) == preview['target_commit']
+                and not _operation_in_progress(root) and not dirty_files(root)):
+            receipt = _restore_main_stash(root, marker, stash_oid, reset_on_failure=False)
+        else:
+            receipt = {'stash_preserved': True, 'stash_ref': stash_oid,
+                       'stash_error': '主仓状态已变化，请核对后使用保留的 stash 还原'}
+        return None, {'error': str(exc), **receipt}
+
+    return merged_commit, _restore_main_stash(root, marker, stash_oid, reset_on_failure=True)
+
+
 def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=False,
-                   commit_message=None, cleanup_after=True, store=None, data_dir=None):
+                   commit_message=None, cleanup_after=True, store=None, data_dir=None,
+                   deferred_deploy=None, skip_deploy=False, active_main_fn=None, ready_fn=None,
+                   stash_main=False):
     """Confirm repository and branch state, merge, and optionally clean the managed checkout."""
     if mode not in _MERGE_MODES:
         raise ValueError(f'Unsupported merge mode: {mode}')
@@ -875,30 +1296,106 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         if not current or current['repo_root'] != root:
             return {'ok': False, 'error': '未找到该仓库的托管 Worktree 记录'}
         record = current
-        if not _valid_managed_checkout(record, worktrees_root):
+        cleaned = record['status'] == 'cleaned' and deferred_deploy is not None
+        if not cleaned and not _valid_managed_checkout(record, worktrees_root):
             return {'ok': False, 'error': '托管 Worktree 路径或分支与记录不符'}
+        stash_receipt = {}
         try:
-            checkout = record['worktree_path']
-            if commit_dirty and dirty_files(checkout) and not _operation_in_progress(checkout):
-                _git(checkout, 'add', '-A', '--', '.')
-                _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
-            preview = preview_merge(record, target_branch=target_branch, mode=mode)
-            if not preview['can_merge']:
-                error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
-                return {**preview, 'ok': False, 'error': error}
-            merged_commit = _execute_merge(record, preview, commit_message)
+            if ready_fn and not ready_fn():
+                return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
+                        'blockers': ['worktree_session_running']}
+            meta = record['meta']
+            if deferred_deploy is not None:
+                requested = target_branch or (meta.get('merged_target') if cleaned else None)
+                branch = _local_branch(root, requested or meta.get('default_target_branch') or _branch(root))
+                blocker = ''
+                if not branch or branch == record['branch_name']:
+                    blocker = 'invalid_target_branch'
+                elif _branch(root) != branch:
+                    blocker = 'target_requires_checkout'
+                elif active_main_fn and active_main_fn(root):
+                    blocker = 'main_checkout_busy'
+                elif _operation_in_progress(root) or ((not stash_main or cleaned) and dirty_files(root)):
+                    blocker = 'main_repo_dirty'
+                if blocker:
+                    return {'ok': False, 'blockers': [blocker], 'error': _BLOCKER_MESSAGES[blocker]}
+                target_branch = branch
+            if cleaned:
+                target = _commit(root, 'HEAD')
+                if (target_branch != meta.get('merged_target') or not meta.get('merged_commit')
+                        or not _ancestor(root, meta['merged_commit'], target)):
+                    return {'ok': False, 'error': '目标分支已缺少原合回提交，请核对后再部署',
+                            'blockers': ['invalid_target_branch']}
+                preview = {'target_branch': target_branch, 'head_commit': meta.get('merged_head'),
+                           'target_commit': target,
+                           'already_merged': True, 'target_checked_out_in_main': True}
+                merged_commit = target
+            else:
+                checkout = record['worktree_path']
+                if commit_dirty and dirty_files(checkout) and not _operation_in_progress(checkout):
+                    _git(checkout, 'add', '-A', '--', '.')
+                    _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
+                preview = preview_merge(record, target_branch=target_branch, mode=mode)
+                can_stash = (
+                    stash_main and preview['blockers'] == ['main_repo_dirty']
+                    and preview['main_dirty_count'] and not _operation_in_progress(root)
+                )
+                if not preview['can_merge'] and not can_stash:
+                    error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
+                    return {**preview, 'ok': False, 'error': error}
+                if preview['target_checked_out_in_main'] and active_main_fn and active_main_fn(root):
+                    return {'ok': False, 'error': _BLOCKER_MESSAGES['main_checkout_busy'],
+                            'blockers': ['main_checkout_busy']}
+                if ready_fn and not ready_fn():
+                    return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
+                            'blockers': ['worktree_session_running']}
+                if can_stash:
+                    merged_commit, stash_receipt = _merge_with_main_stash(record, preview, commit_message)
+                    if merged_commit is None:
+                        return {**preview, 'ok': False, **stash_receipt}
+                    preview.update(can_merge=True, blockers=[])
+                else:
+                    merged_commit = _execute_merge(record, preview, commit_message)
+        except _MainCheckoutDirty as exc:
+            return {'ok': False, 'blockers': ['main_repo_dirty'], 'error': str(exc)}
         except WorktreeError as exc:
             return {'ok': False, 'error': str(exc)}
 
+        if preview['already_merged']:
+            merge_changes = _already_merged_changes(
+                meta, cleaned=cleaned, root=root, target_branch=preview['target_branch'],
+                head_commit=preview['head_commit'], target_commit=preview['target_commit'],
+            )
+        else:
+            merge_changes = _collect_merge_changes(
+                root, preview['target_commit'], preview['head_commit'], merged_commit,
+                effective_mode=preview.get('effective_mode'),
+            )
         merge_meta = {
             'merged_target': preview['target_branch'],
-            'merged_head': preview['head_commit'], 'merged_commit': merged_commit,
+            'merged_head': preview['head_commit'], 'merged_commit': merged_commit, 'auto_merge_armed': False,
         }
-        merged = store.update_worktree_meta(record['session_id'], merge_meta, status='merged') or {
-            **record, 'status': 'merged', 'meta': {**record['meta'], **merge_meta},
+        if merge_changes:
+            merge_meta['last_merge_changes'] = merge_changes
+        if (meta.get('auto_merge') or {}).get('state') == 'queued':
+            merge_meta['auto_merge'] = {**meta['auto_merge'], 'state': 'merged', 'blocker': '', 'blockers': [],
+                                        'merged_commit': merged_commit, 'target_branch': preview['target_branch'],
+                                        'at': time.time(), 'message': f'已合回 {preview["target_branch"]}'}
+        if deferred_deploy is not None:
+            merge_meta['deferred_deploy'] = {**deferred_deploy, 'target_branch': preview['target_branch'],
+                                            'merged_commit': merged_commit}
+            merge_meta['deferred_deploy_context'] = None
+        elif skip_deploy and (deferred := meta.get('deferred_deploy')) and deferred.get('requested'):
+            handoff = meta.get('deploy_handoff') or {}
+            if handoff.get('state') not in {'queued', 'started'} or handoff.get('request_at') != deferred.get('at'):
+                merge_meta['deferred_deploy'] = {**deferred, 'requested': False}
+        status = 'cleaned' if cleaned else 'merged'
+        merged = store.update_worktree_meta(record['session_id'], merge_meta, status=status) or {
+            **record, 'status': status, 'meta': {**record['meta'], **merge_meta},
         }
-        result = {**preview, 'ok': True, 'status': 'merged', 'merged_commit': merged_commit, 'record': merged}
-        if cleanup_after:
+        result = {**preview, **stash_receipt, 'ok': True, 'status': status,
+                  'merged_commit': merged_commit, 'record': merged, 'merge_changes': merge_changes}
+        if cleanup_after and not cleaned:
             cleanup = _remove_worktree(merged, worktrees_root, force=False, delete_branch=True, store=store)
             result['cleanup'] = cleanup
             if cleanup['ok']:
@@ -906,8 +1403,13 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         return result
 
 
+def stash_and_merge_worktree(record, **kwargs):
+    """Merge with explicit permission to temporarily stash main checkout changes."""
+    return merge_worktree(record, stash_main=True, **kwargs)
+
+
 def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, store=None,
-                        data_dir=None, ready_fn=None) -> dict:
+                        data_dir=None, ready_fn=None, finish_lock=None, busy_retry_limit=None) -> dict:
     """Save and merge a completed turn, retaining its branch and checkout for follow-ups."""
     result_fields = {
         'target_branch': target_branch or (record.get('meta') or {}).get('default_target_branch'),
@@ -922,6 +1424,7 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
     root, sid = record['repo_root'], record['session_id']
     worktrees_root = _worktrees_root(data_dir, store)
     with _repo_lock(root, worktrees_root):
+        arm_at = (record.get('meta') or {}).get('auto_merge_armed_at')
         record = store.get_worktree(sid)
         if (not record or record['repo_root'] != root or not record['managed_by_tower']
                 or record['status'] not in AUTO_MERGE_STATUSES):
@@ -929,18 +1432,47 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
                     'blocker': 'invalid_worktree', 'blockers': ['invalid_worktree'],
                     'error': '未找到该仓库可使用的托管 Worktree'}
         meta = record['meta']
+        if ready_fn is None:
+            # A direct merge uses the current record. A dispatched worker stays bound to its scheduled turn.
+            arm_at = meta.get('auto_merge_armed_at')
         branch = target_branch or meta.get('default_target_branch')
 
         def finish(state, fields=None, **details):
             result = {**result_fields, 'state': state, 'target_branch': branch, 'at': time.time(), **details}
-            updates = {'auto_merge': result, **(fields or {})}
-            saved = store.update_worktree_meta(
-                sid, updates, allowed_statuses=AUTO_MERGE_STATUSES,
-                **({'status': 'active'} if state == 'merged' else {}),
-            )
-            return {'ok': state != 'blocked', 'status': state, **result, 'record': saved}
+            with finish_lock or nullcontext():
+                current = store.get_worktree(sid)
+                updates = dict(fields or {})
+                same_turn = current and current['meta'].get('auto_merge_armed_at') == arm_at
+                if same_turn:
+                    updates.update(auto_merge=result, auto_merge_armed=state == 'queued')
+                saved = (store.update_worktree_meta(
+                    sid, updates, allowed_statuses=AUTO_MERGE_STATUSES,
+                    **({'status': 'active'} if state == 'merged' else {}),
+                ) if updates else current)
+            return {'ok': state in {'merged', 'skipped'}, 'status': state, **result, 'record': saved}
 
         def blocked(blocker, *, blockers=None, conflict_files=None, message=None):
+            if blocker in AUTO_MERGE_WAIT_MESSAGES:
+                previous = meta.get('auto_merge') or {}
+                queued_fields = {key: previous[key] for key in ('resolution_attempt',) if key in previous}
+                queued_at = previous.get('queued_at')
+                retry_count = previous.get('retry_count', 0)
+                if blocker == 'main_checkout_busy' and busy_retry_limit is not None:
+                    # The first busy result queues the merge. Only a retry dispatched while main
+                    # appeared idle can spend that queue's retry budget.
+                    retry_count += queued_at is not None
+                    queued_fields['max_retries'] = busy_retry_limit
+                    if retry_count >= busy_retry_limit:
+                        return finish(
+                            'blocked', blocker=blocker, blockers=blockers or [blocker],
+                            queued_at=queued_at, retry_count=retry_count, **queued_fields,
+                            message='主目录多次重新占用，自动合回已达重试上限，请手动合回',
+                        )
+                return finish(
+                    'queued', blocker=blocker, blockers=blockers or [blocker],
+                    queued_at=queued_at or time.time(), retry_count=retry_count,
+                    message=f'{AUTO_MERGE_WAIT_MESSAGES[blocker]} {branch}', **queued_fields,
+                )
             return finish('blocked', blocker=blocker, blockers=blockers or [blocker],
                           conflict_files=conflict_files or [],
                           message=message or _BLOCKER_MESSAGES.get(blocker) or 'Git 自动合回失败')
@@ -972,7 +1504,14 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             head, target = _commit(checkout, 'HEAD'), _commit(root, target_ref)
             result_fields['head_commit'] = head
             if not dirt and _already_merged(root, branch, head, target, meta):
-                return finish('skipped', reason='no_changes', merged_commit=target)
+                merge_changes = _already_merged_changes(
+                    meta, root=root, target_branch=branch, head_commit=head, target_commit=target,
+                )
+                fields = {'merged_target': branch, 'merged_head': head, 'merged_commit': target}
+                if merge_changes:
+                    fields['last_merge_changes'] = merge_changes
+                return finish('skipped', fields,
+                              reason='no_changes', merged_commit=target, merge_changes=merge_changes)
             if _branch(root) == branch:
                 if active_main_fn is not None and active_main_fn(root):
                     return blocked('main_checkout_busy')
@@ -1003,12 +1542,19 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             if reason := skip_reason():
                 return finish('skipped', reason=reason)
             merged_commit = _execute_merge(record, preview, commit_message=None)
+        except _MainCheckoutDirty:
+            return blocked('main_repo_dirty')
         except (WorktreeError, OSError) as exc:
             return blocked('git_error', message=str(exc))
 
         merged_head = preview['head_commit']
+        merge_changes = _collect_merge_changes(
+            root, preview['target_commit'], merged_head, merged_commit,
+            already_merged=preview['already_merged'], effective_mode=preview['effective_mode'],
+        )
         return finish('merged', {'merged_target': branch, 'merged_head': merged_head,
-                                'merged_commit': merged_commit}, merged_commit=merged_commit,
+                                'merged_commit': merged_commit, 'last_merge_changes': merge_changes},
+                      merged_commit=merged_commit, merge_changes=merge_changes,
                       merged_head=merged_head, merge_mode_used=preview['effective_mode'],
                       message=f'已自动合回 {branch}')
 

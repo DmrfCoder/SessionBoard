@@ -95,6 +95,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .relay-state{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:11.5px;font-weight:550;white-space:nowrap}
 .relay-state:before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}
 .relay-state.connected{display:none}
+.relay-state.recovering{color:#92400E}
 .relay-state.disconnected{color:var(--status-ask);display:inline-flex}
 .followup-state{flex:1 1 200px;min-width:0;margin:0;font-size:11.5px;line-height:1.45;color:var(--text-secondary)}
 .followup-state:empty{display:none}
@@ -126,7 +127,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .settings-toggle:hover:not(:disabled){border-color:var(--border-default);background:var(--bg-hover);color:var(--text-primary)}
 .settings-toggle[aria-expanded="true"]{border-color:var(--accent-ink);background:var(--bg-surface);color:var(--text-primary)}
 .settings-toggle .channel-dot{width:6px;height:6px;border-radius:50%;background:var(--green-600);flex:none}
-.settings-toggle .channel-dot.disconnected{background:var(--status-ask)}
+.settings-toggle .channel-dot:is(.disconnected,.recovering){background:var(--status-ask)}
 .settings-toggle #settings-summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .settings-toggle .chevron{font-size:13px;line-height:1;margin-top:-2px;transition:transform .15s ease;flex:none}
 .settings-toggle[aria-expanded="true"] .chevron{transform:rotate(180deg)}

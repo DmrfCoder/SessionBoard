@@ -2,7 +2,7 @@
 // Displays SQLite database path, size, table counts, ephemeral dir sizes,
 // dry-run preview & prune expired attachments, and double-confirmed Clear All Data (`CLEAR`).
 
-import {clearAdminStorage, fetchAdminStorage, pruneAdminStorage} from './api.js';
+import {createLatestSettingsLoad, clearAdminStorage, fetchAdminStorage, pruneAdminStorage} from './api.js';
 import {badge, clear, el, errorMessage, formatBytes, noticeBox} from './dom.js';
 
 const DIR_LABELS = {
@@ -34,7 +34,8 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
   let clearConfirmText = '';
   let includeCredentials = false;
   let loading = false;
-  let busy = false;
+  let busy = null;
+  const latestLoad = createLatestSettingsLoad();
   let feedback = null;
 
   async function load() {
@@ -42,32 +43,37 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
       render();
       return;
     }
+    if (!root || loading || busy) return;
+    const {signal, isCurrent} = latestLoad.start();
     loading = true;
     render();
     try {
-      const res = await fetchAdminStorage(net);
+      const res = await fetchAdminStorage(net, {signal});
+      if (!isCurrent()) return;
       if (res.ok) {
         inventory = res.data;
       } else {
         feedback = {text: errorMessage(res, '无法读取数据与存储信息'), tone: 'error'};
       }
-    } catch {
-      feedback = {text: '读取数据与存储信息失败', tone: 'error'};
+    } catch (error) {
+      if (isCurrent()) feedback = {text: error.message || '读取数据与存储信息失败', tone: 'error'};
     } finally {
-      loading = false;
-      render();
+      if (isCurrent()) {
+        loading = false;
+        render();
+      }
     }
   }
 
   async function runPrune(dryRun) {
-    if (isRelay || busy) return;
+    if (isRelay || busy || loading) return;
     const days = Number(maxAgeDays);
     if (!Number.isFinite(days) || days < 0 || days > 3650) {
       feedback = {text: '保留天数需为 0 至 3650 之间的数字', tone: 'warn'};
       render();
       return;
     }
-    busy = true;
+    busy = dryRun ? 'preview' : 'prune';
     feedback = null;
     render();
     try {
@@ -87,22 +93,23 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
       } else {
         feedback = {text: errorMessage(res, '清理过期文件失败'), tone: 'error'};
       }
-    } catch {
-      feedback = {text: '清理过期文件请求失败', tone: 'error'};
+    } catch (error) {
+      feedback = {text: error.message || '清理过期文件请求失败', tone: 'error'};
     } finally {
-      busy = false;
+      if (feedback?.tone === 'error') onNotify?.(feedback.text, 'error');
+      busy = null;
       render();
     }
   }
 
   async function runClearAll() {
-    if (isRelay || busy) return;
+    if (isRelay || busy || loading) return;
     if (clearConfirmText.trim() !== 'CLEAR') {
       feedback = {text: '请先在下方输入框准确输入 CLEAR 以确认清除全部数据', tone: 'warn'};
       render();
       return;
     }
-    busy = true;
+    busy = 'clear';
     feedback = null;
     render();
     try {
@@ -121,12 +128,24 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
       } else {
         feedback = {text: errorMessage(res, '清除全部数据失败'), tone: 'error'};
       }
-    } catch {
-      feedback = {text: '清除全部数据请求失败', tone: 'error'};
+    } catch (error) {
+      feedback = {text: error.message || '清除全部数据请求失败', tone: 'error'};
     } finally {
-      busy = false;
+      if (feedback?.tone === 'error') onNotify?.(feedback.text, 'error');
+      busy = null;
       render();
     }
+  }
+
+  function refreshButton() {
+    return el(doc, 'button', {
+      type: 'button',
+      className: `cn-btn cn-btn-secondary${loading ? ' is-action-busy' : ''}`,
+      disabled: loading || Boolean(busy),
+      text: loading ? '正在刷新统计…' : '刷新统计',
+      dataset: {action: 'storage-refresh'},
+      on: {click: () => load()},
+  });
   }
 
   function render() {
@@ -150,7 +169,7 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
     }
 
     if (!inventory) {
-      root.append(noticeBox(doc, '未能读取存储统计信息，请点击重试。', 'error'));
+      root.append(refreshButton());
       return;
     }
 
@@ -173,13 +192,7 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
           el(doc, 'h4', {className: 'cn-card-title', text: '状态数据库概览'}),
           badge(doc, formatBytes(inventory.total_data_bytes || 0), 'neutral'),
         ),
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-secondary',
-          disabled: loading || busy,
-          text: '刷新统计',
-          on: {click: () => load()},
-        }),
+        refreshButton(),
       ),
       el(
         doc,
@@ -239,7 +252,7 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
           min: 0,
           max: 3650,
           value: maxAgeDays,
-          disabled: busy,
+          disabled: Boolean(busy),
           dataset: {field: 'prune-max-age-days'},
           on: {input: (e) => { maxAgeDays = e.target.value; }},
         }),
@@ -258,17 +271,17 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
         {className: 'cn-btn-row'},
         el(doc, 'button', {
           type: 'button',
-          className: 'cn-btn cn-btn-secondary',
-          disabled: busy,
-          text: '预览可清理空间',
+          className: `cn-btn cn-btn-secondary${busy === 'preview' ? ' is-action-busy' : ''}`,
+          disabled: loading || Boolean(busy),
+          text: busy === 'preview' ? '正在预览…' : '预览可清理空间',
           dataset: {action: 'storage-prune-preview'},
           on: {click: () => runPrune(true)},
         }),
         el(doc, 'button', {
           type: 'button',
-          className: 'cn-btn cn-btn-primary',
-          disabled: busy,
-          text: '立即清理过期附件',
+          className: `cn-btn cn-btn-primary${busy === 'prune' ? ' is-action-busy' : ''}`,
+          disabled: loading || Boolean(busy),
+          text: busy === 'prune' ? '正在清理…' : '立即清理过期附件',
           dataset: {action: 'storage-prune-run'},
           on: {click: () => runPrune(false)},
         }),
@@ -277,6 +290,14 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
     root.append(pruneCard);
 
     // 3. Danger zone: Clear all data
+    const clearButton = el(doc, 'button', {
+      type: 'button',
+      className: `cn-btn cn-btn-danger${busy === 'clear' ? ' is-action-busy' : ''}`,
+      disabled: Boolean(busy) || loading || clearConfirmText.trim() !== 'CLEAR',
+      text: busy === 'clear' ? '清除中…' : '清除全部数据',
+      dataset: {action: 'storage-clear-all'},
+      on: {click: () => runClearAll()},
+    });
     const clearCard = el(
       doc,
       'div',
@@ -293,7 +314,7 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
         el(doc, 'input', {
           type: 'checkbox',
           checked: includeCredentials,
-          disabled: busy,
+          disabled: Boolean(busy),
           dataset: {field: 'clear-include-credentials'},
           on: {change: (e) => { includeCredentials = Boolean(e.target.checked); }},
         }),
@@ -309,23 +330,19 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
           className: 'cn-input cn-mono',
           value: clearConfirmText,
           placeholder: 'CLEAR',
-          disabled: busy,
+          disabled: Boolean(busy),
           dataset: {field: 'clear-confirm-input'},
-          on: {input: (e) => { clearConfirmText = e.target.value; render(); }},
+          on: {input: (e) => {
+            clearConfirmText = e.target.value;
+            clearButton.disabled = Boolean(busy) || loading || clearConfirmText.trim() !== 'CLEAR';
+          }},
         }),
       ),
       el(
         doc,
         'div',
         {className: 'cn-btn-row'},
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-danger',
-          disabled: busy || clearConfirmText.trim() !== 'CLEAR',
-          text: busy ? '清除中…' : '清除全部数据',
-          dataset: {action: 'storage-clear-all'},
-          on: {click: () => runClearAll()},
-        }),
+        clearButton,
       ),
     );
     root.append(clearCard);
@@ -337,10 +354,11 @@ export function createStorageTab({net, doc, isRelay, onNotify, onDataCleared}) {
       render();
       return load();
     },
-    refresh() {
-      return load();
+    refresh({background = false} = {}) {
+      if (!background || !inventory) return load();
     },
     destroy() {
+      latestLoad.cancel();
       root = null;
     },
   };

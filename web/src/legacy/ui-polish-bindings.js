@@ -92,7 +92,7 @@
     pinTaskBtn.addEventListener('click',()=>{
       const task=tasks.find(x=>x.session_id===selected);
       if(!task)return;
-      setPinned(task.session_id,!task.pinned,pinTaskBtn)
+      setPinned(task.session_id,!task.pinned)
     })
   }
 

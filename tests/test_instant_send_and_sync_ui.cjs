@@ -540,6 +540,33 @@ function messageRequests(h) {
   return h.requests.filter(({url}) => url.includes('/messages'));
 }
 
+function trackLoadingGrace(h) {
+  const timers = new Map();
+  const inserted = [];
+  h.scope.setTimeout = (fn, delay, ...args) => {
+    if (delay !== 100) return setTimeout(fn, delay, ...args);
+    const id = Symbol('loading grace');
+    timers.set(id, fn);
+    return id;
+  };
+  h.scope.clearTimeout = id => {
+    if (typeof id === 'symbol') timers.delete(id);
+    else clearTimeout(id);
+  };
+  const messages = h.getEl('messages');
+  const replace = messages.replaceChildren.bind(messages);
+  messages.replaceChildren = (...nodes) => {
+    inserted.push(...nodes.filter(node => node.className === 'conv-loading-shell'));
+    replace(...nodes);
+  };
+  return {timers, inserted, expire() {
+    for (const [id, fn] of timers) {
+      timers.delete(id);
+      fn();
+    }
+  }};
+}
+
 test('a completed conversation opens from memory while follow-up and confirmation sync in the background', async () => {
   const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
   let resolveFollowup, resolveConfirmation;
@@ -573,6 +600,31 @@ test('a completed conversation opens from memory while follow-up and confirmatio
   assert.equal(h.scope.confirmationBySession.get(SID_A).enabled, true);
   assert.equal(h.getEl('sync-state').hidden, true);
   assert.equal(messageRequests(h).length, 0);
+});
+
+test('a completed conversation keeps user source and skips fresh prefetch after leaving the detail', async () => {
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  const touches = [];
+  const h = createFullBoardFixture({
+    initialTasks: [task],
+    store: {get: async () => null, touch: (...args) => touches.push(args)},
+    fetchHandler: async url => boardReply(url.endsWith('/messages')
+      ? {messages: [{role: 'assistant', text: '最新回复'}], revision: 2, stamp: 'done'} : {}),
+  });
+  h.scope.navigateToTask(SID_A);
+  await h.scope.messagesBusy;
+  assert.equal(h.scope.messageCache.peek(SID_A).source, 'user');
+  assert.equal(messageRequests(h).length, 1);
+  h.scope.select(null);
+  touches.length = 0;
+  h.requests.length = 0;
+
+  assert.equal(h.scope.prefetchSession(task), undefined, 'fresh user cache exits before starting an async prefetch');
+  await h.scope.prefetchConversations();
+  await h.scope.prefetchConversations();
+  assert.equal(h.scope.messageCache.peek(SID_A).source, 'user');
+  assert.deepEqual(touches, [], 'list prefetch never rewrites the fresh user metadata');
+  assert.deepEqual(messageRequests(h), []);
 });
 
 test('completed details with a pending follow-up still refresh their messages', async () => {
@@ -610,16 +662,70 @@ test('a cold local detail waits for matching IndexedDB data and marks an unread 
   const disk = new Promise((resolve) => { loadFromDisk = resolve; });
   const task = {session_id: SID_A, status: 'completed', unread: true, content_stamp: 'done'};
   const h = createFullBoardFixture({initialTasks: [task], store: {get: () => disk}, fetchHandler: async () => boardReply({})});
+  const grace = trackLoadingGrace(h);
+  h.getEl('messages').append(makeEl('previous-session'));
   h.scope.navigateToTask(SID_A);
+  assert.equal(h.getEl('messages').children.length, 0, 'the previous detail is cleared immediately');
+  assert.equal(grace.timers.size, 1);
   assert.equal(messageRequests(h).length, 0);
   assert.equal(h.getEl('sync-state').hidden, true);
   assert.equal(h.scope.messagesLoading, false);
   loadFromDisk({messages: [{role: 'assistant', text: '本地缓存的最新回复'}], revision: 3, stamp: 'done'});
   await h.scope.messagesBusy;
   assert.equal(h.scope.serverMessages[0].text, '本地缓存的最新回复');
+  assert.ok(h.scope.messageCache.peek(SID_A).openedAt);
+  assert.equal(grace.timers.size, 0, 'the fast disk hit clears the 100ms timer');
+  assert.equal(grace.inserted.length, 0, 'the loading shell never appears');
   assert.equal(messageRequests(h).length, 0);
   assert.equal(h.requests.filter(({url, method}) => url === `/api/sessions/${SID_A}/read` && method === 'POST').length, 1);
   assert.equal(h.getEl('sync-state').hidden, true);
+});
+
+test('a slow IndexedDB read shows the loading shell after the grace period and a hit replaces it', async () => {
+  let resolveDisk;
+  const disk = new Promise(resolve => { resolveDisk = resolve; });
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  const h = createFullBoardFixture({initialTasks: [task], store: {get: () => disk}, fetchHandler: async () => boardReply({})});
+  h.scope.renderConversation = h.renderConversation;
+  const grace = trackLoadingGrace(h);
+  h.scope.select(SID_A);
+  assert.equal(grace.inserted.length, 0);
+  grace.expire();
+  assert.equal(h.getEl('messages').children[0].className, 'conv-loading-shell');
+  resolveDisk({messages: [], revision: 1, stamp: 'done'});
+  await h.scope.messagesBusy;
+  assert.equal(h.scope.shownRevision, 1);
+  assert.equal(grace.timers.size, 0);
+  assert.ok(!h.getEl('messages').children.includes(grace.inserted[0]));
+});
+
+test('switching away cancels the grace period and late disk data cannot affect the new detail', async () => {
+  let resolveDisk;
+  const disk = new Promise(resolve => { resolveDisk = resolve; });
+  const h = createFullBoardFixture({store: {get: () => disk}, fetchHandler: async () => boardReply({})});
+  const grace = trackLoadingGrace(h);
+  h.scope.select(SID_A);
+  const cacheLoad = vm.runInContext('pendingCacheLoad.promise', h.scope);
+  h.scope.messageCache.save(SID_B, [{role: 'assistant', text: 'B'}], 2, 'b');
+  h.scope.tasks = [{session_id: SID_B, status: 'completed', content_stamp: 'b'}];
+  h.scope.select(SID_B);
+  assert.equal(grace.timers.size, 0);
+  resolveDisk({messages: [{role: 'assistant', text: 'A'}], revision: 1, stamp: 'a'});
+  assert.equal(await cacheLoad, false);
+  assert.equal(h.scope.serverMessages[0].text, 'B');
+  assert.equal(grace.inserted.length, 0);
+});
+
+test('a fast network response following a disk miss cancels the loading shell', async () => {
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  const h = createFullBoardFixture({initialTasks: [task], store: {get: async () => null}, fetchHandler: async () =>
+    boardReply({messages: [{role: 'assistant', text: 'network'}], revision: 2, stamp: 'done'})});
+  const grace = trackLoadingGrace(h);
+  h.scope.select(SID_A);
+  await h.scope.messagesBusy;
+  assert.equal(h.scope.serverMessages[0].text, 'network');
+  assert.equal(grace.timers.size, 0);
+  assert.equal(grace.inserted.length, 0);
 });
 
 test('pointerdown starts a delta read that the click reuses while keeping cached messages visible', async () => {
@@ -675,13 +781,13 @@ test('refresh starts three concurrent reads for changed and unread completed tas
   const messageIds = () => h.requests.filter((request) => request.url.includes('/messages')).map((request) => request.url.split('/')[3]);
   await h.scope.refreshOnce();
   await firstBatchStarted;
-  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C], 'changed completed, then unread completed, before running');
+  assert.deepEqual(messageIds(), [SID_B, SID_D, SID_A, SID_C], 'running, then changed completed, then unread completed');
 
   sessions = [{...running, status: 'completed', content_stamp: 'b2'}, ...sessions.slice(1)];
   await h.scope.refreshOnce();
   for (const id of [SID_D, SID_A, SID_C]) pending.get(id)();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C, SID_B]);
+  assert.deepEqual(messageIds(), [SID_B, SID_D, SID_A, SID_C, SID_B]);
   assert.equal(h.scope.messageCache.peek(SID_B)?.stamp, 'b2');
 });
 
@@ -776,7 +882,7 @@ test('Mobile cross-device flow renders pending outbox immediately and bounds the
     .filter((r) => r.url.includes('/messages'))
     .map((r) => r.url.split('/')[3]);
   assert.equal(prefetchedSids.length, 4, 'the batch warms all four stale sessions');
-  assert.equal(prefetchedSids[0], SID_C, 'unread completed sessions prefetch first');
+  assert.deepEqual(prefetchedSids, [SID_A, SID_B, SID_C, SID_D], 'running first, then unread and read completed sessions');
   assert.ok(prefetchedSids.includes(SID_A), 'must prefetch running/pending_outbox session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_B), 'must prefetch running session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_C), 'must prefetch unread session');

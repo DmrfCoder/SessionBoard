@@ -12,8 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import claude_launch
 
 from tatai import paths
+from tatai.core import dispatch
+from tatai.core.worktree_guard import MAIN_READONLY_REASON
 from tatai.hosts.codex import watch
 from tatai.hosts.trae.adapter import TraeAdapter
+from tatai.web.handlers import worktree as handlers
 
 
 class ClaudeWorktreeTests(unittest.TestCase):
@@ -128,6 +131,27 @@ class TraeWorktreeTests(unittest.TestCase):
         self.assertIs(capabilities['supports_new_session'], False)
         self.assertIs(capabilities['supports_followup'], True)
         self.assertIn('只读观测与项目归并', capabilities['worktree_reason'])
+
+
+class MainReadonlyHostTests(unittest.TestCase):
+    def test_followups_recover_readonly_from_storage_for_every_cli_host(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(paths, 'DATA_DIR', Path(directory)):
+            root = str(Path(directory) / 'repo')
+            sid = 'readonly-session'
+            board = SimpleNamespace(lock=threading.RLock(), sessions={sid: {'cwd': '/stale', 'native_session_id': sid}})
+            handlers._bind_main_readonly(board, sid, root)
+            self.assertNotIn('main_readonly', board.sessions[sid])
+            for provider in ('codex', 'claude', 'antigravity'):
+                with self.subTest(provider=provider), patch.object(dispatch, f'launch_{provider}_followup') as launch:
+                    dispatch._launch_cli_followup_spec(board, sid, {
+                        'provider': provider, 'request_id': 'request-1', 'prompt': '读取代码',
+                    })
+                    options = launch.call_args.kwargs
+                    self.assertTrue(options['read_only'])
+                    self.assertEqual(options['cwd'], root)
+                    self.assertIn(MAIN_READONLY_REASON, options['prompt'])
+                    if provider == 'claude':
+                        self.assertTrue(options['read_only_shell'])
 
 
 if __name__ == '__main__':

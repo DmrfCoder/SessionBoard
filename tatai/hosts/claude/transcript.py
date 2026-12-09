@@ -9,7 +9,7 @@ from inline_images import capture_images
 import session_hosts
 
 from tatai import paths
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
+from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt, strip_prompt_prefixes
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -425,7 +425,8 @@ def read_claude_transcript(board, session_id):
         merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
         formatted = []
         images_map = {}
-        for message_index, item in enumerate(merged_items):
+        for item in merged_items:
+            message_index = len(formatted)
             item_path = item.get('_path') or root_path
             images = []
             for (part_index, _media) in item['images']:
@@ -436,6 +437,10 @@ def read_claude_transcript(board, session_id):
             if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
+            elif item['role'] == 'user':
+                text = strip_prompt_prefixes(text)
+            if item['role'] == 'user' and not text and not images:
+                continue
             (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), paths.DATA_DIR, cwd=task.get('cwd'))
             images_map.update(locations)
             msg = {

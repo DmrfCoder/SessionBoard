@@ -1,0 +1,638 @@
+"""Unit tests for intra-turn coordinator rotation, diff-budget review sharding, and terminal verification guard."""
+import sys
+import tempfile
+from pathlib import Path
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import confirmation_gate
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import final_gate, review_guard, team_orchestrator, teams
+from tatai.web import handler as web_handler
+
+
+class _IsolatedHealthTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.workspace = self.root / 'workspace'
+        self.data.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+        self.patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+        ]
+        for p in self.patches:
+            p.start()
+        followup_outbox._bump_cache()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+
+    def tearDown(self):
+        self.board.server_close()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+
+class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
+    def _setup_coord(
+        self,
+        root_sid,
+        *,
+        worker_sid='coord-worker-1',
+        cursor_seq=10,
+        ctx_tokens=0,
+        idle_age=0.0,
+        compaction_count=0,
+        last_turn_usage=None,
+        virtual_root=True,
+    ):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {
+            'enabled': True, 'host': 'codex', 'harness': 'cli', 'model': '', 'effort': 'high', 'max_rejections': 2,
+        }
+        teams.enable_team_session(root_sid, cfg, virtual_root=virtual_root)
+        coord_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        now = time.time()
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid,
+            'provider': 'antigravity',
+            'cwd': str(self.workspace),
+            'status': 'running',
+        }
+        worker_rec = {
+            'session_id': worker_sid,
+            'provider': coord_role['host'],
+            'cwd': str(self.workspace),
+            'status': 'completed',
+            'context_tokens': ctx_tokens,
+            'compaction_count': compaction_count,
+            'last_activity_at': now - idle_age,
+            'updated_at': now - idle_age,
+        }
+        if last_turn_usage is not None:
+            worker_rec['last_turn_usage'] = last_turn_usage
+        self.board.sessions[worker_sid] = worker_rec
+        teams.bind_worker_session(root_sid, '3-1', worker_sid, coord_role['host'], worker_sid)
+        if cursor_seq > 0:
+            teams.advance_worker_cursor(root_sid, '3-1', cursor_seq)
+        return cfg, coord_role
+
+    def test_ttl_constant_calibrated_to_540_seconds(self):
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 540.0)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_HARD_TOKENS, 280_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_UNCACHED, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
+
+    def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
+        root_sid = 'intra-cold-cache'
+        cfg, coord_role = self._setup_coord(
+            root_sid,
+            cursor_seq=0,
+            ctx_tokens=190_000,
+            idle_age=600.0,
+        )
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '大工程需求')
+        spec_seq = teams.append_ledger_entry(
+            root_sid, 'spec', '1. 必须保持向后兼容\n2. 只改核心模块', role_id='3-1',
+        )
+        teams.advance_worker_cursor(root_sid, '3-1', spec_seq)
+
+        captured_turn_specs = []
+        orig_builder = teams.build_worker_prompt_with_delta
+
+        def spy_builder(*args, **kwargs):
+            captured_turn_specs.append(kwargs.get('turn_spec'))
+            return orig_builder(*args, **kwargs)
+
+        with patch.object(teams, 'build_worker_prompt_with_delta', side_effect=spy_builder):
+            res = team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, coord_role, '子角色返回，请继续汇总',
+                allow_delegation=True,
+                dynamic_controller=True,
+                turn_start_seq=turn_start_seq,
+                worker_executor=lambda _r, _p, _i: ('继续推进下一步', 'coord-fresh-1'),
+                stop_event=Event(),
+            )
+
+        self.assertEqual(res['worker_sid'], 'coord-fresh-1')
+        self.assertTrue(res['reply_meta'].get('session_rotated'))
+        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+        self.assertEqual(captured_turn_specs, ['1. 必须保持向后兼容\n2. 只改核心模块'])
+        latest_coord = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'role_reply'][-1]
+        self.assertTrue(latest_coord['meta'].get('session_rotated'))
+        self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+
+    def test_intra_turn_rotates_on_hard_context_and_empirical_cold_miss(self):
+        # 1. Hard context (>= 280K) even when warm (idle_age = 30s)
+        root_hard = 'intra-hard-ctx'
+        cfg, coord_role = self._setup_coord(
+            root_hard,
+            cursor_seq=10,
+            ctx_tokens=290_000,
+            idle_age=30.0,
+        )
+        res_hard = team_orchestrator._execute_role_attempt(
+            self.board, root_hard, cfg, coord_role, '继续',
+            allow_delegation=True, dynamic_controller=True, turn_start_seq=10,
+            worker_executor=lambda _r, _p, _i: ('ok', 'coord-fresh-hard'),
+            stop_event=Event(),
+        )
+        self.assertEqual(res_hard['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
+
+        # 2. Empirical cold miss from ledger turn_metrics when ctx_tokens=0 and cache_read > 0 (< 25%)
+        root_miss = 'intra-cold-miss'
+        cfg2, coord_role2 = self._setup_coord(
+            root_miss,
+            worker_sid='coord-miss-w',
+            cursor_seq=2,
+            ctx_tokens=0,
+            idle_age=10.0,
+        )
+        turn_seq = teams.append_ledger_entry(root_miss, 'user', '大任务')
+        reply_seq = teams.append_ledger_entry(
+            root_miss, 'role_reply', '先派发', role_id='3-1',
+            meta={
+                'is_coordinator': True,
+                'turn_metrics': {
+                    'input_tokens': 190_000,
+                    'cache_write_tokens': 10_000,
+                    'cache_read_tokens': 20_000,  # 20k / 220k = 9.1% < 25%
+                },
+            },
+        )
+        teams.advance_worker_cursor(root_miss, '3-1', reply_seq)
+
+        res_miss = team_orchestrator._execute_role_attempt(
+            self.board, root_miss, cfg2, coord_role2, '汇总',
+            allow_delegation=True, dynamic_controller=True, turn_start_seq=turn_seq,
+            worker_executor=lambda _r, _p, _i: ('ok', 'coord-fresh-miss'),
+            stop_event=Event(),
+        )
+        self.assertEqual(res_miss['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cache_miss')
+
+    def test_intra_turn_no_rotation_when_small_context_or_warm_cache_and_fallback_guard(self):
+        # 1. Small context + warm cache hit -> NO rotation, and turn_spec NOT re-injected
+        root_warm = 'intra-warm-ok'
+        cfg, coord_role = self._setup_coord(
+            root_warm,
+            cursor_seq=0,
+            ctx_tokens=120_000,
+            idle_age=120.0,
+            last_turn_usage={'input_tokens': 5_000, 'cache_write_tokens': 0, 'cache_read_tokens': 115_000},
+        )
+        warm_turn_seq = teams.append_ledger_entry(root_warm, 'user', '普通需求')
+        warm_spec_seq = teams.append_ledger_entry(
+            root_warm, 'spec', '契约内容', role_id='3-1',
+        )
+        teams.advance_worker_cursor(root_warm, '3-1', warm_spec_seq)
+        seen_specs = []
+        orig_builder = teams.build_worker_prompt_with_delta
+
+        def spy_builder(*args, **kwargs):
+            seen_specs.append(kwargs.get('turn_spec'))
+            return orig_builder(*args, **kwargs)
+
+        with patch.object(teams, 'build_worker_prompt_with_delta', side_effect=spy_builder):
+            res_warm = team_orchestrator._execute_role_attempt(
+                self.board, root_warm, cfg, coord_role, '继续',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=warm_turn_seq,
+                worker_executor=lambda _r, _p, _i: ('ok', 'coord-worker-1'),
+                stop_event=Event(),
+            )
+        self.assertFalse(res_warm['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_warm['reply_meta'].get('rotation_reason'))
+        self.assertEqual(seen_specs, [None])
+
+        # 2. Helper fallback_ctx_tokens uses uncached (not summed cache_read_tokens) when ctx_tokens == 0
+        fallback_nonzero_cr, suffered_cr = team_orchestrator._coordinator_last_step_cold_miss(
+            {
+                'context_tokens': 0,
+                'last_turn_usage': {'input_tokens': 10_000, 'cache_write_tokens': 5_000, 'cache_read_tokens': 500_000},
+            },
+            root_warm, '3-1', 10,
+        )
+        self.assertEqual(fallback_nonzero_cr, 15_000)
+        self.assertFalse(suffered_cr)
+
+        # 2b. Real a25a10a5 pattern: cold 1st call (240K) + warm tool calls (688K cr) when ctx_tokens == 0
+        fallback_cold_first, _ = team_orchestrator._coordinator_last_step_cold_miss(
+            {
+                'context_tokens': 0,
+                'last_turn_usage': {'input_tokens': 240_000, 'cache_write_tokens': 0, 'cache_read_tokens': 688_000},
+            },
+            root_warm, '3-1', 10,
+        )
+        self.assertEqual(fallback_cold_first, 240_000)
+
+        # 3. Helper fallback_ctx_tokens uses input+cache_write when ctx_tokens == 0 and cache_read == 0
+        fallback_zero_cr, suffered_zero_cr = team_orchestrator._coordinator_last_step_cold_miss(
+            {
+                'context_tokens': 0,
+                'last_turn_usage': {'input_tokens': 150_000, 'cache_write_tokens': 40_000, 'cache_read_tokens': 0},
+            },
+            root_warm, '3-1', 10,
+        )
+        self.assertEqual(fallback_zero_cr, 190_000)
+        self.assertTrue(suffered_zero_cr)
+
+
+class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
+    def test_expand_delegates_to_plan_review_shards_by_diff_budget_when_available(self):
+        root_sid = 'diff-budget-wiring'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查变更')
+        changed = ['a.py', 'b.py', 'c.py', 'd.py']
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '完成编码', role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed},
+        )
+        item = (
+            roles['2-2'], '请审查改动', False, None, False, None,
+            {'slice': 'core', 'scope': ['a.py', 'b.py', 'c.py', 'd.py']},
+            {'action_mode': 'review'},
+        )
+
+        with patch.object(
+            review_guard, 'plan_review_shards_by_diff_budget',
+            return_value=[['a.py', 'b.py'], ['c.py', 'd.py']],
+            create=True,
+        ) as mock_planner:
+            expanded = team_orchestrator._expand_oversized_review_delegations(
+                [item],
+                root_sid=root_sid,
+                turn_start_seq=turn_start_seq,
+                cwd=str(self.workspace),
+                turn_start_head='deadbeef',
+                review_history={},
+            )
+
+        mock_planner.assert_called_once_with(
+            str(self.workspace),
+            changed,
+            base_ref='deadbeef',
+            max_files=team_orchestrator.AUTO_REVIEW_SHARD_MAX_FILES,
+            max_lines=team_orchestrator.AUTO_REVIEW_SHARD_MAX_LINES,
+            max_packet_chars=24000,
+            max_shards=min(team_orchestrator.AUTO_REVIEW_SHARD_CAP, team_orchestrator.MAX_PARALLEL_NONWRITE_BATCH),
+        )
+        self.assertEqual(len(expanded), 2)
+        self.assertEqual(expanded[0][6]['slice'], 'core-p1')
+        self.assertEqual(expanded[0][6]['scope'], ['a.py', 'b.py'])
+        self.assertEqual(expanded[1][6]['slice'], 'core-p2')
+        self.assertEqual(expanded[1][6]['scope'], ['c.py', 'd.py'])
+        self.assertTrue(all(x[7]['auto_sharded_review'] for x in expanded))
+        self.assertTrue(all(x[7]['auto_review_shards'] == 2 for x in expanded))
+
+    def test_expand_falls_back_when_planner_returns_single_shard(self):
+        root_sid = 'diff-budget-fallback'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查变更')
+        changed = [f'f{i}.py' for i in range(10)]
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '完成编码', role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed},
+        )
+        item = (
+            roles['2-2'], '请审查改动', False, None, False, None,
+            {'slice': 'core'},
+            {'action_mode': 'review'},
+        )
+        with patch.object(
+            review_guard, 'plan_review_shards_by_diff_budget',
+            return_value=[changed],
+            create=True,
+        ), patch.object(
+            team_orchestrator, '_measure_paths_change_scope',
+            return_value=(10, 120),
+        ):
+            expanded = team_orchestrator._expand_oversized_review_delegations(
+                [item],
+                root_sid=root_sid,
+                turn_start_seq=turn_start_seq,
+                cwd=str(self.workspace),
+                turn_start_head='deadbeef',
+                review_history={},
+            )
+        self.assertEqual(len(expanded), 2)
+
+
+class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
+    def _init_session(self, root_sid):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {
+            'enabled': True, 'host': 'codex', 'harness': 'cli', 'model': '', 'effort': 'high', 'max_rejections': 2,
+        }
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid,
+            'provider': 'antigravity',
+            'cwd': str(self.workspace),
+            'status': 'running',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        return cfg, roles
+
+    def test_bounce_conditions_skips_and_baseline_attribution(self):
+        # 0. Single-file single-write without failure/rework -> does NOT prematurely bounce before gate
+        sid_small = 'verify-guard-small'
+        cfg_s, roles_s = self._init_session(sid_small)
+        start_s = teams.append_ledger_entry(sid_small, 'user', '小修单文件')
+        teams.append_ledger_entry(
+            sid_small, 'role_reply', '已修改 one.py', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['one.py']},
+        )
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid_small, cfg_s, roles_s['3-1'], turn_start_seq=start_s,
+        ))
+
+        # 1. Substantial multi-file (>=3) code change without verification -> bounces once suggesting @1-2
+        sid = 'verify-guard-unit'
+        cfg, roles = self._init_session(sid)
+        start_seq = teams.append_ledger_entry(sid, 'user', '修复模块')
+        write_seq = teams.append_ledger_entry(
+            sid, 'role_reply', '已修改核心模块', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['core.py', 'api.py', 'util.py']},
+        )
+        teams.append_ledger_entry(
+            sid, 'role_reply', '<tower-verdict status="PASS">PASS</tower-verdict>', role_id='2-2',
+            meta={'is_coordinator': False, 'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS'},
+        )
+
+        bounce = team_orchestrator._coordinator_missing_verification_bounce(
+            sid, cfg, roles['3-1'], turn_start_seq=start_seq,
+        )
+        self.assertIsNotNone(bounce)
+        self.assertEqual(bounce['reason'], 'missing_terminal_verification')
+        self.assertEqual(bounce['latest_write_seq'], write_seq)
+        self.assertEqual(bounce['changed_files'], ['core.py', 'api.py', 'util.py'])
+        self.assertIn('to="1-2" mode="ops"', bounce['instruction'])
+
+        # 1b. Post-rework stale verification (even 1 file, after earlier write + verify) -> bounces!
+        sid_rework = 'verify-guard-rework'
+        cfg_rw, roles_rw = self._init_session(sid_rework)
+        start_rw = teams.append_ledger_entry(sid_rework, 'user', '返修后结单')
+        teams.append_ledger_entry(
+            sid_rework, 'role_reply', '初版实现', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['core.py']},
+        )
+        teams.append_ledger_entry(
+            sid_rework, 'role_reply', 'Ran 10 tests in 0.1s\nOK', role_id='1-2',
+            meta={'is_coordinator': False, 'permission_mode': 'standard', 'action_mode': 'ops'},
+        )
+        rework_seq = teams.append_ledger_entry(
+            sid_rework, 'role_reply', '返修完成', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['core.py']},
+        )
+        bounce_rw = team_orchestrator._coordinator_missing_verification_bounce(
+            sid_rework, cfg_rw, roles_rw['3-1'], turn_start_seq=start_rw,
+        )
+        self.assertIsNotNone(bounce_rw)
+        self.assertEqual(bounce_rw['reason'], 'missing_terminal_verification')
+        self.assertEqual(bounce_rw['latest_write_seq'], rework_seq)
+
+        # 2. Same write seq never bounces twice
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid, cfg, roles['3-1'], turn_start_seq=start_seq, last_bounced_verify_write_seq=write_seq,
+        ))
+
+        # 3. Unresolved failure without baseline attribution -> bounces with baseline reason
+        fail_seq = teams.append_ledger_entry(
+            sid, 'role_reply', '执行 pytest 失败: 2 failed, exit code 1', role_id='1-2',
+            meta={'is_coordinator': False, 'permission_mode': 'standard', 'action_mode': 'ops'},
+        )
+        bounce_fail = team_orchestrator._coordinator_missing_verification_bounce(
+            sid, cfg, roles['3-1'], turn_start_seq=start_seq,
+        )
+        self.assertIsNotNone(bounce_fail)
+        self.assertEqual(bounce_fail['reason'], 'unresolved_failure_without_baseline')
+        self.assertGreater(fail_seq, write_seq)
+
+        # 4. Baseline A/B attribution added -> skips bounce
+        teams.append_ledger_entry(
+            sid, 'role_reply', '经旧版复现与基线对照，上述 2 failed 属于存量问题。', role_id='1-2',
+            meta={'is_coordinator': False, 'permission_mode': 'standard', 'action_mode': 'ops'},
+        )
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid, cfg, roles['3-1'], turn_start_seq=start_seq,
+        ))
+
+        # 5. Passing verification after latest write -> skips bounce
+        sid_pass = 'verify-guard-pass'
+        cfg_p, roles_p = self._init_session(sid_pass)
+        start_p = teams.append_ledger_entry(sid_pass, 'user', '修复并验证')
+        teams.append_ledger_entry(
+            sid_pass, 'role_reply', '修改完成', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['core.py']},
+        )
+        teams.append_ledger_entry(
+            sid_pass, 'role_reply', 'Ran 12 tests in 0.2s\nOK', role_id='1-2',
+            meta={'is_coordinator': False, 'permission_mode': 'standard', 'action_mode': 'ops'},
+        )
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid_pass, cfg_p, roles_p['3-1'], turn_start_seq=start_p,
+        ))
+
+        # 6. Pure docs -> skips bounce
+        sid_doc = 'verify-guard-doc'
+        cfg_d, roles_d = self._init_session(sid_doc)
+        start_d = teams.append_ledger_entry(sid_doc, 'user', '改文档')
+        teams.append_ledger_entry(
+            sid_doc, 'role_reply', '更新文档', role_id='1-2',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['README.md', 'docs/guide.md']},
+        )
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid_doc, cfg_d, roles_d['3-1'], turn_start_seq=start_d,
+        ))
+
+        # 7. User confirmation after latest write -> skips bounce (respects waiver)
+        sid_waive = 'verify-guard-waive'
+        cfg_w, roles_w = self._init_session(sid_waive)
+        start_w = teams.append_ledger_entry(sid_waive, 'user', '改代码')
+        teams.append_ledger_entry(
+            sid_waive, 'role_reply', '已修改', role_id='2-1',
+            meta={'is_coordinator': False, 'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['app.py']},
+        )
+        teams.append_ledger_entry(sid_waive, 'user_confirmation', '豁免测试，直接结单', role_id='3-1')
+        self.assertIsNone(team_orchestrator._coordinator_missing_verification_bounce(
+            sid_waive, cfg_w, roles_w['3-1'], turn_start_seq=start_w,
+        ))
+
+    def test_run_dynamic_flow_bounces_for_verification_and_caps_at_once_per_write(self):
+        sid = 'verify-guard-e2e'
+        cfg, roles = self._init_session(sid)
+        turn_seq = teams.append_ledger_entry(sid, 'user', '修改 core.py 并收口')
+        coord_calls = []
+
+        def fake_exec(role, _prompt, instr):
+            rid = role['id']
+            mode = role.get('action_mode')
+            if rid == '3-1':
+                coord_calls.append(instr)
+                if len(coord_calls) == 1:
+                    return '<tower-delegate to="2-1" mode="code" scope="core.py,api.py,util.py">改代码</tower-delegate>', 'coord-1'
+                if len(coord_calls) == 2:
+                    return '<tower-delegate to="2-2" mode="review" scope="core.py,api.py,util.py">审查</tower-delegate>', 'coord-1'
+                if len(coord_calls) == 3:
+                    return '准备直接结单。', 'coord-1'
+                if len(coord_calls) == 4:
+                    self.assertIn('结单前终端验证拦截', instr)
+                    return '<tower-delegate to="1-2" mode="ops">执行单测</tower-delegate>', 'coord-1'
+                return '单测已通过，全部完成。', 'coord-1'
+            if rid == '2-1':
+                (self.workspace / 'core.py').write_text('OK = True\n', encoding='utf-8')
+                (self.workspace / 'api.py').write_text('API = True\n', encoding='utf-8')
+                (self.workspace / 'util.py').write_text('UTIL = True\n', encoding='utf-8')
+                return '已更新 core.py, api.py, util.py。', 'coder-1'
+            if rid == '2-2' and mode == 'review':
+                return '<tower-verdict status="PASS">PASS</tower-verdict>', 'rev-1'
+            if rid == '1-2' and mode == 'ops':
+                return 'Ran 4 tests in 0.1s\nOK', 'ops-1'
+            raise AssertionError(f'unexpected call: {rid} {mode}')
+
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }) as mock_gate:
+            outcome = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, roles['3-1'], '修改 core.py 并收口',
+                user_goal='修改 core.py 并收口', turn_start_seq=turn_seq,
+                turn_user_text='修改 core.py 并收口', worker_executor=fake_exec, stop_event=Event(),
+            )
+
+        self.assertEqual(outcome, 'completed')
+        mock_gate.assert_called_once()
+        self.assertEqual(len(coord_calls), 5)
+        sys_guards = [
+            e for e in teams.list_ledger_entries(sid)
+            if e['entry_kind'] == 'system' and (e.get('meta') or {}).get('missing_terminal_verification_guard')
+        ]
+        self.assertEqual(len(sys_guards), 1)
+        self.assertEqual(sys_guards[0]['meta']['reason'], 'missing_terminal_verification')
+
+
+class MermaidClosingGuardTests(_IsolatedHealthTestCase):
+    draft = '已核对事实。\n\n```mermaid\ngraph TD\nA --> B\n```'
+    rewrite = '已核对事实。\n\n```svg\n<svg/>\n```'
+
+    def _run_guard(self, sid, user_text, replies, *, gate=False, pipeline=False, goal=None, resume=False):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {'enabled': gate}
+        if pipeline:
+            cfg['mode'] = 'pipeline'
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        turn_seq = teams.append_ledger_entry(sid, 'user', user_text)
+        if resume:
+            teams.append_ledger_entry(sid, 'system', '结单图表退回', role_id=role['id'],
+                                      meta={'unsolicited_mermaid_guard': True, 'bounce_count': 1})
+        instructions = []
+        responses = iter(replies)
+
+        def worker(_role, _prompt, instruction):
+            instructions.append(instruction)
+            # The first draft must not enter the published team ledger before rewrite.
+            if len(instructions) > 1:
+                self.assertFalse(any(e['entry_kind'] == 'role_reply' for e in teams.list_ledger_entries(sid)))
+            return next(responses), 'mermaid-worker'
+
+        options = dict(user_goal=goal or user_text, turn_user_text=user_text,
+                       turn_start_seq=turn_seq, worker_executor=worker)
+        with patch.object(team_orchestrator, '_audit_closing_reply', return_value={'gate_verdict': 'PASS'}) as audit:
+            if pipeline:
+                state = team_orchestrator._run_pipeline_flow(
+                    self.board, sid, cfg, user_text, stage_plan=[{'role_id': role['id']}], **options,
+                )
+            else:
+                state = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, role, user_text, **options)
+        self.assertEqual(state, 'completed')
+        if gate:
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.kwargs['round_number'], 1)
+            self.assertEqual(audit.call_args.args[4]['clean_reply'], self.rewrite)
+        else:
+            audit.assert_not_called()
+        entries = teams.list_ledger_entries(sid, after_seq=turn_seq)
+        guards = [e for e in entries if e['entry_kind'] == 'system' and e['meta'].get('unsolicited_mermaid_guard')]
+        published = [e['text'] for e in entries if e['entry_kind'] == 'role_reply']
+        return instructions, guards, published
+
+    def test_dynamic_rewrites_with_final_gate_enabled_or_disabled(self):
+        for gate in (True, False):
+            with self.subTest(gate=gate):
+                instructions, guards, published = self._run_guard(
+                    f'mermaid-gate-{gate}', '请解释流程', [self.draft, self.rewrite], gate=gate,
+                )
+                self.assertEqual(len(instructions), 2)
+                self.assertIn('保留所有已经核实的事实', instructions[1])
+                self.assertIn('`svg` 或 `html-visual`', instructions[1])
+                self.assertEqual([e['meta']['bounce_count'] for e in guards], [1])
+                self.assertEqual(published, [self.rewrite])
+
+    def test_dynamic_allows_explicit_request_but_honors_new_denial(self):
+        explicit = '用 Mermaid 画流程图'
+        instructions, guards, published = self._run_guard('mermaid-allowed', explicit, [self.draft])
+        self.assertEqual((len(instructions), guards, published), (1, [], [self.draft]))
+        instructions, guards, published = self._run_guard(
+            'mermaid-denied', '不要用 Mermaid', [self.draft, self.rewrite], goal=explicit,
+        )
+        self.assertEqual((len(instructions), len(guards), published), (2, 1, [self.rewrite]))
+        prior_goal = team_orchestrator.goal_anchor.continue_team_goal(
+            '继续', [{'entry_kind': 'user', 'text': explicit}],
+        )
+        instructions, guards, published = self._run_guard(
+            'mermaid-prior-goal', '继续', [self.draft, self.rewrite], goal=prior_goal,
+        )
+        self.assertEqual((len(instructions), len(guards), published), (2, 1, [self.rewrite]))
+
+    def test_repeated_mermaid_is_removed_after_the_single_rewrite(self):
+        for pipeline in (False, True):
+            with self.subTest(pipeline=pipeline):
+                instructions, guards, published = self._run_guard(
+                    f'mermaid-repeat-{pipeline}', '请解释流程', [self.draft, self.draft], pipeline=pipeline,
+                )
+                self.assertEqual((len(instructions), len(guards), len(published)), (2, 1, 1))
+                self.assertIn('已核对事实。', published[0])
+                self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+    def test_same_turn_resume_does_not_restart_the_rewrite_budget(self):
+        indented_fence = '    ```mermaid\ngraph TD\n```\n\n已核对事实。'
+        instructions, guards, published = self._run_guard(
+            'mermaid-guard-resume', '请解释流程', [indented_fence], resume=True,
+        )
+        self.assertEqual((len(instructions), len(guards), len(published)), (1, 1, 1))
+        self.assertIn('已核对事实。', published[0])
+        self.assertNotIn('graph TD', published[0])
+        self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+
+if __name__ == '__main__':
+    unittest.main()

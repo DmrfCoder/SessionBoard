@@ -5,11 +5,14 @@ Each route is one branch of the if/elif chain the do_* method had before (backen
 moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
+import faulthandler
 from ipaddress import ip_address
 import json
 import logging
 import os
 import re
+import sys
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -31,11 +34,13 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
+from tatai.core import archive_bridge, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
+from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
@@ -44,20 +49,25 @@ from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.app import direct_bridge_available
+from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready, direct_bridge_available
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
 from tatai.hosts import registry as host_registry
 from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
-from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path, validate_next_path
+from tatai.web.auth import (
+    DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path,
+    is_visual_sandbox_path, validate_next_path,
+)
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences
+from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences, set_custom_session_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
+from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
     APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
+    VISUAL_SANDBOX_HTML,
 )
 from tatai.web.summary import get_service_activity, get_summary
 
@@ -66,13 +76,14 @@ _LOG = logging.getLogger(__name__)
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
 DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
-WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(merge-preview|merge|remove|wait-promote|wait-cancel|settings)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|remove|wait-promote|wait-cancel|settings)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -187,6 +198,11 @@ MERMAID_FRAME_CSP = (
     "default-src 'none'; script-src {origins}; style-src 'unsafe-inline' {origins}; img-src data: blob:; "
     "font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}"
 )
+VISUAL_SANDBOX_CSP = (
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; "
+    "object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {origins}"
+)
 MERMAID_HOST_RE = re.compile(r'(\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9.-]+)(?::([0-9]{1,5}))?')
 
 
@@ -211,18 +227,36 @@ def _is_mermaid_local_host(host):
     return address.is_loopback or address.is_link_local or address.is_private
 
 
-def get_mermaid_frame(self, path, match):
-    port = self.server.server_port
+def _frame_origins(port, host):
     origins = [f'http://127.0.0.1:{port}', f'http://localhost:{port}']
-    host = self.headers.get('Host', '')
     if _is_mermaid_local_host(host) and f'http://{host}' not in origins:
         origins.append(f'http://{host}')
+    return ' '.join(origins)
+
+
+def get_mermaid_frame(self, path, match):
+    origins = _frame_origins(self.server.server_port, self.headers.get('Host', ''))
     self.send_bytes(
         200,
         MERMAID_FRAME_HTML,
         'text/html; charset=utf-8',
         cache='no-cache',
-        extra_headers={'Content-Security-Policy': MERMAID_FRAME_CSP.format(origins=' '.join(origins))},
+        extra_headers={'Content-Security-Policy': MERMAID_FRAME_CSP.format(origins=origins)},
+    )
+
+
+def get_visual_sandbox(self, path, match):
+    origins = _frame_origins(self.server.server_port, self.headers.get('Host', ''))
+    self.send_bytes(
+        200,
+        VISUAL_SANDBOX_HTML,
+        'text/html; charset=utf-8',
+        cache='no-cache',
+        extra_headers={
+            'Content-Security-Policy': VISUAL_SANDBOX_CSP.format(origins=origins),
+            'X-Frame-Options': 'SAMEORIGIN',
+            'Referrer-Policy': 'no-referrer',
+        },
     )
 
 
@@ -244,7 +278,52 @@ def get_apple_touch_icon(self, path, match):
     self.send_bytes(200, APPLE_TOUCH_ICON_PNG, 'image/png', cache='public, max-age=86400')
 
 
+HEALTH_LOCK_TIMEOUT = 2.0
+_HEALTH_DUMP_INTERVAL = 30.0
+_health_dump_guard = threading.Lock()
+_last_health_dump_at = 0.0
+
+
+def _probe_board_lock(server, timeout=None):
+    """Verify board.lock can be acquired promptly so deadlocks fail health probes."""
+    global _last_health_dump_at
+    lock = getattr(server, 'lock', None)
+    acquire = getattr(lock, 'acquire', None)
+    release = getattr(lock, 'release', None)
+    if not callable(acquire) or not callable(release):
+        return True
+    wait = HEALTH_LOCK_TIMEOUT if timeout is None else float(timeout)
+    try:
+        acquired = acquire(timeout=wait)
+    except TypeError:
+        acquired = acquire()
+    if acquired:
+        release()
+        return True
+    now = time.monotonic()
+    should_dump = False
+    with _health_dump_guard:
+        if now - _last_health_dump_at >= _HEALTH_DUMP_INTERVAL:
+            _last_health_dump_at = now
+            should_dump = True
+    if should_dump:
+        try:
+            sys.stderr.write(f'\n[health] board.lock acquire timed out after {wait:.1f}s; dumping all threads:\n')
+            sys.stderr.flush()
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception:
+            pass
+    return False
+
+
 def get_health(self, path, match):
+    if not _probe_board_lock(self.server):
+        self.send_json(503, {
+            'error': 'board_lock_timeout',
+            'service': identity.SERVICE,
+            'pid': RUNTIME['pid'],
+        })
+        return
     status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
         'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
         'observed_since': self.server.observed_since}
@@ -366,7 +445,7 @@ def _notify_board_changed(server):
         bump()
 
 
-def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False):
+def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False, slim=False):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -383,6 +462,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
+    agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     pinned_map = load_pinned_sessions(server)
     custom_titles = load_custom_titles(server)
     board_state = _board_state(server)
@@ -396,7 +476,12 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     antigravity_stop_requests = _board_dict(board_state, 'antigravity_stop_requests')
     visibility = SimpleNamespace(rollout_paths=rollout_paths)
     question_views = []
+    readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     with server.lock:
+        records = worktree.worktree_store(server).list_worktrees()
+        deployments = worktree.deployment_records(server, records=records)
+        conflicts = worktree.conflict_records(server, records=records)
+        hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
         if prune_children:
             for cid in child_ids:
                 server.sessions.pop(cid, None)
@@ -404,20 +489,30 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             (
                 single_model_task_view(server, item, single_targets=single_targets)[1]
                 for item in server.sessions.values()
-                if is_visible_session(visibility, item, child_ids, hidden_team_workers)
+                if is_visible_session(visibility, item, child_ids, hidden_team_workers, hidden_deploys)
             ),
             key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
             reverse=True,
         )
+        sessions.extend(worktree_integrator.integrator_session_views(server, session_id=session_id))
         summaries = sessions if session_id is None else [
             task for task in sessions if task['session_id'] == session_id
         ]
         if not summaries:
             return []
         for task in summaries:
+            if task.get('is_repo_integrator'):
+                task['supports_mid_turn_followup'] = False
+                task['content_stamp'] = content_stamp(
+                    server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
+                    team_flags=team_flags, deploy_records=deployments,
+                )
+                continue
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
+            if (readonly.get(sid) or {}).get('main_readonly') is True:
+                task['main_readonly'] = True
             native_sid = single_targets.get(sid) or sid
             question_sids = [native_sid]
             auto_title = task.get('title') or ''
@@ -443,16 +538,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             pcount = pending_counts.get(native_sid, 0)
             task['pending_approvals'] = pcount
             task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
-            seen_at = read_markers.get(sid, 0)
-            task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
-            task['board_archived'] = board_archived(task, archived_sessions.get(sid))
             pinned_at = pinned_map.get(sid)
             task['pinned'] = isinstance(pinned_at, (int, float))
             if task['pinned']:
                 task['pinned_at'] = pinned_at
-            task.pop('app_unread', None)
             task['content_stamp'] = content_stamp(
                 server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
+                deploy_records=deployments, conflict_records=conflicts,
             )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
@@ -480,12 +572,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
             if pcount > 0:
                 task['needs_approval'] = True
-            if sid in history_ids and sid not in team_ids:
-                previous = teams.get_team_session(sid)
-                if previous:
-                    task['team_resume_config'] = previous['config']
-            if sid in team_ids:
-                tpub = teams.public_session_info(sid)
+            team_info = tpub = None
+            if sid in team_ids or sid in history_ids:
+                team_info = teams.get_team_session(sid)
+                tpub = teams.serialize_team_session(team_info, slim=slim)
+                if team_info and tpub is None:
+                    task['has_team_resume_config'] = True
+                    if not slim:
+                        task['team_resume_config'] = team_info['config']
                 if tpub:
                     task['team'] = tpub
                     if tpub.get('status') != 'running' and task.get('status') == 'running':
@@ -502,12 +596,6 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     external_worker_sids = [
                         worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
                     ]
-                    coord_id = tpub.get('coordinator_role') or 'lead'
-                    coord_wsid = None
-                    for r in (tpub.get('roles') or []):
-                        if isinstance(r, dict) and r.get('id') == coord_id and r.get('bound_worker_sid') and r.get('bound_worker_sid') != sid:
-                            coord_wsid = r['bound_worker_sid']
-                            break
                     ctx_task = None
                     ctx_role = None
                     running_in_place = (tpub.get('status') == 'running' and wsid == sid)
@@ -520,11 +608,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                 ctx_task = wtask_ctx
                                 ctx_role = slot_role_id
                                 break
-                    if ctx_task is None and not running_in_place and coord_wsid:
-                        ctask = server.sessions.get(coord_wsid)
-                        if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
-                            ctx_task = ctask
-                            ctx_role = coord_id
+                    if ctx_task is None and not running_in_place:
+                        coord_wsid = teams.coordinator_worker_sid(team_info)
+                        if coord_wsid and coord_wsid != sid:
+                            ctask = server.sessions.get(coord_wsid)
+                            if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
+                                ctx_task = ctask
+                                ctx_role = teams.coordinator_role_id(team_info['config'])
                     if isinstance(ctx_task, dict):
                         for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
                             val = ctx_task.get(ck)
@@ -543,6 +633,15 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                         if total_wpcount > 0:
                             task['pending_approvals'] = pcount + total_wpcount
                             task['needs_approval'] = True
+            task['supports_mid_turn_followup'] = session_supports_mid_turn_followup(
+                server, sid, task=task, team_info=team_info if tpub else None,
+                antigravity_mode=agy_mode, transcript_path=tpath_hint, antigravity_bridge_ready=agy_bridge_ready,
+            ) and not any(
+                session_followup_wait_reason(
+                    server, question_sid, server.sessions.get(question_sid) or {}, followups.get(question_sid) or {},
+                )
+                for question_sid in question_sids if question_sid != sid
+            )
             question_views.append((task, question_sids))
         question_sources = _snapshot_question_sources(
             server, {sid for _, sids in question_views for sid in sids}
@@ -550,7 +649,19 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     for task, question_sids in question_views:
         _, data, deadline = _find_session_questions(server, question_sids, question_sources)
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
+        if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
+            task['supports_mid_turn_followup'] = False
     worktree.annotate_sessions(server, sessions)
+    for task in summaries:
+        sid = task['session_id']
+        if task.get('worktree_conflict_running'):
+            task['supports_mid_turn_followup'] = False
+        task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread'):
+            task.pop(key, None)
+        task['board_archived'] = board_archived(task, archived_sessions.get(sid))
+    summaries.sort(key=lambda task: (task.get('last_activity_at') or task.get('updated_at') or 0, task['session_id']),
+                   reverse=True)
     # A Codex session can supply the project name for other sessions in its group.
     grouping = [
         dict(task, cwd=task['worktree']['repo_root']) if task['worktree'] else task
@@ -600,9 +711,10 @@ def get_sessions(self, path, match):
     backfill_claude_effort(self.server)
     principal = self.current_principal()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
+    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     sessions = _session_summary_rows(
         self.server, is_local=self.from_local_browser(), prune_children=True,
-        include_questions=include_questions,
+        include_questions=include_questions, slim='full' not in query.get('detail', ()),
     )
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
     ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
@@ -943,6 +1055,31 @@ def get_quota_usage(self, path, match):
     self.send_json(200, report)
 
 
+def get_archive_binding(self, path, match):
+    from tatai.core import teams
+
+    if self.current_principal().kind == 'share_guest':
+        self.send_json(403, {'error': 'forbidden'})
+        return
+
+    session_id = match.group(1)
+    with self.server.lock:
+        task = self.server.sessions.get(session_id)
+        if task is not None:
+            task = dict(task)
+    if (task and task.get('is_repo_integrator')) or worktree_integrator.integrator_row(self.server, session_id):
+        self.send_json(200, {'ok': True, 'bound': False, 'binding': None})
+        return
+    if task is None and not teams.has_team_history(session_id):
+        self.send_json(404, {'error': 'task not observed'})
+        return
+
+    aliases = (teams.resolve_single_model_target(session_id), (task or {}).get('native_session_id'))
+    candidates = tuple(dict.fromkeys(sid for sid in aliases if sid and sid != session_id))
+    binding = archive_bridge.fetch_session_binding(session_id, candidate_ids=candidates)
+    self.send_json(200, {'ok': True, 'bound': binding is not None, 'binding': binding})
+
+
 def get_messages(self, path, match):
     from tatai.core import teams
 
@@ -967,6 +1104,8 @@ def get_messages(self, path, match):
         task = self.server.sessions.get(session_id)
         if task is not None:
             task = dict(task)
+    if task is None:
+        task = next(iter(worktree_integrator.integrator_session_views(self.server, session_id=session_id)), None)
     has_history = teams.has_team_history(session_id)
     # The authorization check is scoped to the requested path for share guests.
     if task is None and not has_history and not is_guest and query.get('resolve_alias') == ['1']:
@@ -1014,10 +1153,10 @@ def get_messages(self, path, match):
         )
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
-    if task is not None:
-        landed = raw_messages
+    if task is not None and not task.get('is_repo_integrator'):
+        landed = [m for m in raw_messages if not (m.get('worktree_deploy_child') or m.get('worktree_conflict_child'))]
         if include_question_cards:
-            landed = [m for m in raw_messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
+            landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
         queued = self._public_queued_messages(session_id)
 
@@ -1321,7 +1460,26 @@ def post_antigravity_transport(self, path, match):
 
 
 def post_threads(self, path, match):
-    self.handle_create_thread()
+    try:
+        payload = self.read_browser_json(MAX_PROMPT_BODY)
+        if not isinstance(payload, dict):
+            raise ValueError('payload')
+        mode = payload.get('worktree_mode', 'auto')
+        if mode not in ('direct', 'worktree', 'wait_main', 'auto', 'readonly_main'):
+            raise ValueError('worktree_mode')
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (ValueError, TypeError, AttributeError):
+        self.send_json(400, {'error': '无效的项目或任务内容'})
+        return
+    if mode == 'readonly_main' and (payload.get('newFolder') or payload.get('chat') is True):
+        self.send_json(400, {'error': '请选择已有的 Git 主仓目录'})
+        return
+    if mode == 'direct' and payload.get('worktree_remember_pref') in (None, False):
+        self.launch_thread(payload)
+    else:
+        self.send_json(*worktree.WorktreeLaunch(self.server, payload).run(self))
 
 
 def post_upload(self, path, match):
@@ -1335,6 +1493,28 @@ def post_draft_upload(self, path, match):
 def post_followup(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
+    if worktree_integrator.integrator_row(self.server, sid):
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权操作集成与发布'})
+            return
+        try:
+            if '?' in self.path:
+                raise worktree.WorktreeRequestError('该接口不接受查询参数')
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+        except worktree.WorktreeRequestError as exc:
+            self.send_json(exc.status, exc.body)
+            return
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': 'invalid json'})
+            return
+        self.send_json(status, body)
+        return
     target = teams.resolve_single_model_target(sid)
     self.handle_followup(sid)
     if target and target != sid:
@@ -1344,6 +1524,31 @@ def post_followup(self, path, match):
 def post_interrupt(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
+    row, batch = worktree_integrator.stop_target(self.server, sid)
+    if row:
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权停止主干部署'})
+            return
+        if not batch or not batch['run_session_id']:
+            self.send_json(409, {'error': '当前没有可停止的部署回合'})
+            return
+        if not worktree_integrator.reserve_stop(self.server, batch):
+            self.send_json(409, {'error': '正在写入部署验收结果，请稍后刷新'})
+            return
+        send = self.send_json
+
+        def send_with_receipt(status, body):
+            if 200 <= status < 300 and body.get('ok') and not body.get('canceled'):
+                worktree_integrator.stopped(self.server, row, batch)
+            send(status, body)
+
+        self.send_json = send_with_receipt
+        try:
+            self.handle_interrupt(batch['run_session_id'])
+        finally:
+            self.send_json = send
+            worktree_integrator.release_stop(self.server, batch)
+        return
     target = teams.resolve_single_model_target(sid)
     self.handle_interrupt(sid)
     if target and target != sid:
@@ -1378,7 +1583,30 @@ def post_questions(self, path, match):
 
 
 def post_read(self, path, match):
-    self.handle_read(match.group(1))
+    sid = match.group(1)
+    try:
+        payload = self.read_browser_json(1024)
+        if isinstance(payload, dict) and 'custom_title' in payload:
+            known, custom_title, auto_title = set_custom_session_title(self.server, sid, payload['custom_title'])
+            if not known:
+                self.send_json(404, {'error': 'task not observed'})
+                return
+            if payload.get('mark_read', True) is not False:
+                self.server.mark_read(sid)
+                worktree.mark_deploy_children_read(self.server, sid)
+            self.send_json(200, {'ok': True, 'title': custom_title or auto_title,
+                                 'custom_title': custom_title, 'auto_title': auto_title})
+            return
+        known = worktree_integrator.mark_read(self.server, sid) or self.server.mark_read(sid)
+        if known:
+            worktree.mark_deploy_children_read(self.server, sid)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        self.send_json(400, {'error': 'invalid request'})
+        return
+    self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
 
 def post_archive(self, path, match):
@@ -1393,8 +1621,16 @@ def post_title(self, path, match):
     self.handle_title(match.group(1))
 
 
+def get_session_team(self, path, match):
+    self.handle_get_session_team(match.group(1))
+
+
 def post_session_team(self, path, match):
-    self.handle_session_team_action(match.group(1))
+    sid = match.group(1)
+    if worktree.main_readonly_root(self.server, sid):
+        self.send_json(409, {'error': worktree.worktree_guard.MAIN_READONLY_REASON})
+        return
+    self.handle_session_team_action(sid)
 
 
 def get_teams_catalog(self, path, match):
@@ -1710,6 +1946,7 @@ GET_ROUTES = [
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
     (lambda path: is_preview_frame_path(path), get_preview_frame),
     (is_mermaid_frame_path, get_mermaid_frame),
+    (is_visual_sandbox_path, get_visual_sandbox),
     (lambda path: path == '/assets/mermaid-frame.js', get_mermaid_frame_js),
     (lambda path: path == '/assets/mermaid-frame.css', get_mermaid_frame_css),
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
@@ -1723,6 +1960,7 @@ GET_ROUTES = [
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
+    (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
     (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),
@@ -1738,6 +1976,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
     (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),

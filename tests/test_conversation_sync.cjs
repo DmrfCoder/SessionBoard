@@ -47,6 +47,7 @@ function fixture(responses){
     assert.equal(scope.shownRevision,5);
     assert.equal(vm.runInContext('shownStamp',scope),'9:completed');
     assert.equal(saved.at(-1)[3],'9:completed','the cache remembers which board state it holds');
+    assert.equal(saved.at(-1)[4].source,'user','the foreground network response is protected');
   }
   {
     // Requests made while one is in flight run after it, one at a time: replies cannot cross.
@@ -140,20 +141,35 @@ function fixture(responses){
   {
     // Returning to the page refreshes at once; pushed events refresh too, including after a reconnect.
     const {scope,docListeners,listeners}=fixture([]);
+    const timers=new Set();
+    scope.setTimeout=(fn,ms)=>{const handle={fn,ms};timers.add(handle);return handle};
+    scope.clearTimeout=handle=>timers.delete(handle);
+    const pending=ms=>[...timers].find(handle=>handle.ms===ms);
+    const fire=ms=>{const handle=pending(ms);assert.ok(handle);timers.delete(handle);handle.fn()};
     let source;scope.EventSource=function(url){source=this;this.url=url;this.readyState=1;this.close=()=>{}};
     scope.connectEvents();
     assert.equal(source.url,'/api/events');
-    source.onmessage({data:'1.1'});await new Promise(r=>setTimeout(r,200));
+    source.onmessage({data:'1.1'});
+    assert.equal(pending(120),undefined);
     assert.equal(scope.refreshCalls,0,'the first event only tells the current version');
     assert.equal(vm.runInContext('liveEvents',scope),true);
-    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
+    source.onmessage({data:'1.2'});fire(120);
     assert.equal(scope.refreshCalls,1,'a change refreshes');
-    source.onerror();assert.equal(vm.runInContext('liveEvents',scope),false,'a broken stream falls back to quick polling');
-    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
-    assert.equal(scope.refreshCalls,2,'after a reconnect it refreshes once, in case something was missed');
-    docListeners.visibilitychange();listeners.focus();listeners.pageshow();await new Promise(r=>setTimeout(r,200));
+    source.onerror();
+    assert.equal(vm.runInContext('liveEvents',scope),true,'a stream error starts a grace period');
+    assert.ok(pending(5000));
+    assert.equal(pending(3000),undefined);
+    source.onmessage({data:'1.2'});
+    assert.equal(pending(5000),undefined,'recovery cancels the grace period');
+    assert.equal(pending(120),undefined,'the unchanged event does not request a refresh');
+    source.onerror();fire(5000);
+    assert.equal(vm.runInContext('liveEvents',scope),false,'a sustained error falls back to quick polling');
+    assert.ok(pending(3000));
+    source.onmessage({data:'1.3'});fire(120);
+    assert.equal(scope.refreshCalls,2,'a changed version after reconnect refreshes once');
+    assert.equal(pending(3000),undefined);
+    docListeners.visibilitychange();listeners.focus();listeners.pageshow();await tick();
     assert.equal(scope.refreshCalls,3,'returning to the page refreshes once');
-    vm.runInContext('clearTimeout(pollTimer)',scope);
   }
   {
     // Cold open in relay mode: awaits async IndexedDB hydration (pendingCacheLoad) before sending /messages,
@@ -196,6 +212,21 @@ function fixture(responses){
     vm.runInContext('shownStamp="done"',scope);
     await scope.refreshMessages();
     assert.equal(calls.length,0,'an empty conversation can have a fresh cache');
+  }
+  {
+    const {scope}=fixture([]);
+    scope.messageCache=scope.createMessageCache(null,80);
+    const done={session_id:'s1',status:'completed'};
+    assert.equal(scope.prefetchPriority(done),3);
+    assert.equal(scope.prefetchPriority({...done,unread:true}),2);
+    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),2);
+    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-5}),2);
+    for(const fields of [{status:'running'},{status:'launching'},{team:{status:'running'}},
+      {pending_outbox:[{}]},{needs_approval:true},{pending_approvals:1},{awaiting:'question'},{needs_input:true},{pinned:true}]){
+      assert.equal(scope.prefetchPriority({...done,...fields}),1,JSON.stringify(fields));
+    }
+    scope.messageCache.touch('s1',{opened:true});
+    assert.equal(scope.prefetchPriority(done),1);
   }
   {
     const {scope,calls}=fixture([{messages:[{text:'previous computer'}],revision:2,stamp:'done',delay:20},

@@ -29,20 +29,24 @@ import http.client
 import json
 import logging
 import queue
+import re
 import socket
 import threading
 import time
 
 from . import routes as routes_module
-from .constants import ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_RESPONSE_BODY, METHOD_NAMES
+from .constants import (
+    ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_HEADER_VALUE, MAX_RESPONSE_BODY, METHOD_NAMES,
+    request_headers_for, response_headers_for,
+)
 from .session import BufferFull
 from .wire import b64url_encode
 
 LOG = logging.getLogger('tatai.remote.forward')
 
 LOW_WATER = 64 * 1024
-REQUEST_HEADERS = {'accept': 'Accept', 'content-type': 'Content-Type', 'last-event-id': 'Last-Event-ID'}
-RESPONSE_HEADERS = ('content-type', 'content-length', 'cache-control', 'retry-after')
+_ENCODING_TOKEN = r'(?:gzip|identity)(?: *; *q=(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?'
+_ACCEPT_ENCODING = re.compile(rf'{_ENCODING_TOKEN}(?: *, *{_ENCODING_TOKEN})*', re.IGNORECASE | re.ASCII)
 WRITE_METHODS = ('POST', 'PUT')
 
 _ERROR_TEXT = {
@@ -87,15 +91,19 @@ def error_body(status):
     return json.dumps({'error': _ERROR_TEXT.get(status, '请求失败')}, ensure_ascii=False).encode('utf-8')
 
 
-def response_headers(message, event_stream):
+def response_headers(message, event_stream, version=1):
     """Only the protocol's response headers, with values the record layer accepts (printable ASCII, <= 512)."""
     out = []
-    for name in RESPONSE_HEADERS:
+    for name in response_headers_for(version):
         value = message.get(name)
-        if value is None or (event_stream and name == 'content-length'):
+        if value is None or (event_stream and name in ('content-length', 'content-encoding')):
             continue
         value = ' '.join(str(value).split())
-        if value and len(value) <= 512 and all(0x20 <= ord(ch) <= 0x7E for ch in value):
+        if name == 'content-encoding':
+            if value.lower() != 'gzip':
+                continue
+            value = 'gzip'
+        if value and len(value) <= MAX_HEADER_VALUE and all(0x20 <= ord(ch) <= 0x7E for ch in value):
             out.append((name, value))
     return out
 
@@ -103,7 +111,7 @@ def response_headers(message, event_stream):
 class _Exchange:
     __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'share_scope', 'method', 'target', 'headers', 'body_length',
                  'body', 'queued', 'max_queued', 'writable', 'aborted', 'sock', 'lock', 'status', 'bytes_in',
-                 'bytes_out', 'event_stream', 'started')
+                 'bytes_out', 'event_stream', 'started', 'version')
 
     def __init__(self, event):
         self.key = (event.conn_id, event.stream_id)
@@ -115,6 +123,7 @@ class _Exchange:
         self.target = event.path
         self.headers = list(event.headers)
         self.body_length = event.body_length
+        self.version = getattr(event, 'version', 1)
         self.body = queue.Queue()
         self.queued = 0            # body bytes received from the device, not yet acknowledged (connector thread)
         self.max_queued = 0
@@ -334,15 +343,18 @@ class LocalForwarder:
         authority = '%s:%d' % (self.local_host, self.local_port)
         headers = [('Host', authority)]
         seen = set()
+        allowed = request_headers_for(exchange.version)
         for name, value in exchange.headers:
             lname = name.lower() if isinstance(name, str) else ''
-            if lname in REQUEST_HEADERS:
+            if lname in allowed:
                 if lname in seen:
                     raise ValueError('duplicate request header')
-                if not isinstance(value, str) or len(value) > 512 or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
+                if not isinstance(value, str) or len(value) > MAX_HEADER_VALUE or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
                     raise ValueError('invalid request header')
                 seen.add(lname)
-                headers.append((REQUEST_HEADERS[lname], value))
+                if lname == 'accept-encoding' and not _ACCEPT_ENCODING.fullmatch(value.strip()):
+                    continue
+                headers.append((lname, value))
         if exchange.body_length:
             headers.append(('Content-Length', str(exchange.body_length)))
         if self.legacy_headers and exchange.method in WRITE_METHODS:
@@ -402,7 +414,8 @@ class LocalForwarder:
             status = response.status if 100 <= response.status <= 599 else 502
             exchange.status = status
             empty = response.length == 0 or status in (204, 304) or (100 <= status < 200)
-            self._posted_respond(exchange, status, response_headers(response.msg, exchange.event_stream), empty)
+            headers = response_headers(response.msg, exchange.event_stream, exchange.version)
+            self._posted_respond(exchange, status, headers, empty)
             responded = True
             if not empty:
                 self._relay_body(connection, response, exchange)

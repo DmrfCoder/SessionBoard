@@ -108,10 +108,63 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return float(ordered[lo] * (hi - idx) + ordered[hi] * (idx - lo))
 
 
+def _parse_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _safe_div(num: float, den: float) -> float | None:
     if den <= 0:
         return None
     return float(num) / float(den)
+
+
+def _is_coordinator_reply(role_id: str, meta: dict[str, Any]) -> bool:
+    """Determine whether a role_reply entry represents a coordinator turn rather than a worker receipt."""
+    explicit = meta.get('is_coordinator')
+    if explicit is not None:
+        return bool(explicit)
+    if meta.get('delegated_to'):
+        return True
+    action_mode = str(meta.get('action_mode') or '').strip().lower()
+    if action_mode in ('code', 'ops', 'review', 'plan', 'research') or meta.get('slot_id'):
+        return False
+    rid = (role_id or '').strip().lower()
+    return rid in ('3-1', '2-2', 'lead') or action_mode == 'escalate'
+
+
+def _has_model_metadata(meta: dict[str, Any]) -> bool:
+    """Return True if reply metadata carries a non-empty effective_model or model."""
+    return bool(
+        str(meta.get('effective_model') or '').strip()
+        or str(meta.get('model') or '').strip()
+    )
+
+
+TRACKED_MODEL_BUCKETS = ('gpt-6.1-sol', 'team-gpt-6.1', 'gpt-6.2-sol')
+
+
+def _model_family_bucket(raw_model: Any) -> str:
+    """Normalize provider-prefixed model names into comparison family buckets."""
+    text = str(raw_model or '').strip()
+    if not text:
+        return 'unknown'
+    lowered = text.lower()
+    if lowered in ('aiden_gw/gpt-6.1-sol', 'gpt-6.1-sol'):
+        return 'gpt-6.1-sol'
+    if lowered in ('aiden_gw/team-gpt-6.1', 'team-gpt-6.1'):
+        return 'team-gpt-6.1'
+    if lowered == 'gpt-6.2-sol':
+        return 'gpt-6.2-sol'
+    return text
 
 
 def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
@@ -126,11 +179,13 @@ def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
 
 
 def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
-    """Extract duration_ms and token breakdown (including uncached_tokens) from reply meta."""
+    """Extract duration_ms, human_wait_ms, raw_duration_ms and token breakdown from reply meta."""
     tm = meta.get('turn_metrics')
     if not isinstance(tm, dict):
         tm = {}
     duration_ms = _nonneg_num(tm.get('duration_ms'))
+    human_wait_ms = _nonneg_num(tm.get('human_wait_ms'))
+    raw_duration_ms = _nonneg_num(tm.get('raw_duration_ms'))
     input_tokens = _nonneg_num(tm.get('input_tokens'))
     cache_read_tokens = _nonneg_num(tm.get('cache_read_tokens'))
     cache_write_tokens = _nonneg_num(tm.get('cache_write_tokens'))
@@ -144,6 +199,8 @@ def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
 
     return {
         'duration_ms': duration_ms,
+        'human_wait_ms': human_wait_ms,
+        'raw_duration_ms': raw_duration_ms,
         'input_tokens': input_tokens,
         'cache_read_tokens': cache_read_tokens,
         'cache_write_tokens': cache_write_tokens,
@@ -261,15 +318,49 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
 
     sum_duration_ms = 0.0
     sum_uncached = 0.0
-    for e in replies:
-        rm = extract_reply_metrics(e['meta'])
-        sum_duration_ms += rm['duration_ms']
-        sum_uncached += rm['uncached_tokens']
+    turn_human_wait_ms = 0.0
+    pending_confirm_gap_ms = 0.0
+    prev_ts = turn['user_created_at']
+    reply_net_durations: dict[int, float] = {}
+
+    for e in entries:
+        ek = e['entry_kind']
+        ts = e['created_at']
+        if ek == 'user_confirmation':
+            gap_ms = max(0.0, (ts - prev_ts) * 1000.0)
+            pending_confirm_gap_ms += gap_ms
+        elif ek == 'role_reply':
+            rm = extract_reply_metrics(e['meta'])
+            dur = rm['duration_ms']
+            hw = rm['human_wait_ms']
+            if hw > 0.0:
+                turn_human_wait_ms += hw
+                net_dur = dur
+                pending_confirm_gap_ms = 0.0
+            elif pending_confirm_gap_ms > 0.0:
+                turn_human_wait_ms += pending_confirm_gap_ms
+                if dur >= pending_confirm_gap_ms * 0.7:
+                    net_dur = max(0.0, dur - min(dur, pending_confirm_gap_ms))
+                else:
+                    net_dur = dur
+                pending_confirm_gap_ms = 0.0
+            else:
+                net_dur = dur
+            reply_net_durations[id(e)] = net_dur
+            sum_duration_ms += net_dur
+            sum_uncached += rm['uncached_tokens']
+        if ts > prev_ts:
+            prev_ts = ts
+
+    if pending_confirm_gap_ms > 0.0:
+        turn_human_wait_ms += pending_confirm_gap_ms
 
     last_ts = max((e['created_at'] for e in entries), default=turn['user_created_at'])
     if last_ts > turn['user_created_at']:
-        wall_min = (last_ts - turn['user_created_at']) / 60.0
+        raw_wall_min = (last_ts - turn['user_created_at']) / 60.0
+        wall_min = max(0.0, raw_wall_min - turn_human_wait_ms / 60000.0)
     else:
+        raw_wall_min = (sum_duration_ms + turn_human_wait_ms) / 60000.0
         wall_min = sum_duration_ms / 60000.0
 
     is_escalated = (
@@ -308,6 +399,10 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
         'gates': gates,
         'unique_changed_files': unique_files,
         'wall_min': wall_min,
+        'raw_wall_min': raw_wall_min,
+        'human_wait_ms': turn_human_wait_ms,
+        'human_wait_min': turn_human_wait_ms / 60000.0,
+        'reply_net_durations': reply_net_durations,
         'sum_uncached_tokens': sum_uncached,
         'is_escalated': is_escalated,
         'is_direct_2_2': is_direct_2_2,
@@ -345,12 +440,31 @@ def evaluate_window(
     ops_1_2_calls = 0
     ops_2_1_calls = 0
     ops_demoted_count = 0
+    ops_low_effort_count = 0
+    code_demoted_from_count = 0
+    low_risk_asset_demoted_count = 0
+    review_routed_from_count = 0
+    coordinator_rotations_count = 0
+    coordinator_intra_turn_rotations_count = 0
+    ops_qa_lean_rotations_count = 0
+    disjoint_code_rotations_count = 0
+    review_round_ge2_revise_count = 0
+    auto_review_sharded_count = 0
+    missing_review_guard_count = 0
+    missing_verification_guard_count = 0
+    non_coord_reply_count = 0
+    non_coord_with_model_count = 0
 
     review_pass_count = 0
     review_revise_count = 0
     review_uncached_all: list[float] = []
     first_review_uncached: list[float] = []
     warm_rereview_uncached: list[float] = []
+    review_function_context_count = 0
+    review_light_tier_count = 0
+    review_warm_cache_expired_count = 0
+    review_rereview_count = 0
+    review_rereview_warm_or_light_count = 0
 
     rework_uncached = 0.0
     rework_duration_ms = 0.0
@@ -382,9 +496,32 @@ def evaluate_window(
     wall_min_per_file_vals: list[float] = []
     uncached_per_file_vals: list[float] = []
     total_unique_changed_files = 0
+    total_human_wait_ms = 0.0
+    human_wait_turns = 0
+
+    bucket_acc: dict[str, dict[str, Any]] = {
+        b: {
+            'code_1_2_steps': 0,
+            'code_1_2_revise_steps': 0,
+            'ops_1_2_steps': 0,
+            'ops_1_2_durations_sec': [],
+            'qa_steps': 0,
+            'qa_durations_sec': [],
+            'light_gate_total': 0,
+            'light_gate_pass': 0,
+            'light_gate_reject': 0,
+            'light_gate_error': 0,
+        }
+        for b in TRACKED_MODEL_BUCKETS
+    }
+    aiden_61_rework_escalated_count = 0
+    aiden_fallback_count = 0
 
     for turn in selected:
         info = _analyze_turn(turn)
+        if info['human_wait_ms'] > 0.0:
+            total_human_wait_ms += info['human_wait_ms']
+            human_wait_turns += 1
         if info['is_direct_2_2']:
             direct_2_2_turns += 1
         if info['is_pure_query_misfire']:
@@ -415,6 +552,8 @@ def evaluate_window(
 
         # Sequence scan inside turn for rework attribution + reply/gate aggregation
         in_rework = False
+        pending_1_2_code_buckets: list[str] = []
+        pending_sys_aiden_fallback_roles: set[str] = set()
         for entry in turn['entries']:
             ek = entry['entry_kind']
             meta = entry['meta']
@@ -422,19 +561,46 @@ def evaluate_window(
 
             if ek == 'gate':
                 total_gates += 1
+                g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
+                if meta.get('aiden_fallback_from'):
+                    aiden_fallback_count += 1
                 if str(meta.get('gate_tier') or '').strip().lower() == 'light':
                     light_gates += 1
-                g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
+                    g_bucket = _model_family_bucket(meta.get('model') or meta.get('effective_model'))
+                    if g_bucket in bucket_acc:
+                        b_stat = bucket_acc[g_bucket]
+                        b_stat['light_gate_total'] += 1
+                        if g_verdict == 'PASS':
+                            b_stat['light_gate_pass'] += 1
+                        elif g_verdict in GATE_REJECT_VERDICTS:
+                            b_stat['light_gate_reject'] += 1
+                        elif g_verdict == 'ERROR':
+                            b_stat['light_gate_error'] += 1
                 if g_verdict == 'REJECT':
                     in_rework = True
+                continue
+
+            if ek == 'system':
+                if meta.get('missing_independent_review_guard'):
+                    missing_review_guard_count += 1
+                if meta.get('missing_terminal_verification_guard'):
+                    missing_verification_guard_count += 1
+                if meta.get('kind') == 'aiden_model_fallback':
+                    aiden_fallback_count += 1
+                    if rid:
+                        pending_sys_aiden_fallback_roles.add(rid.lower())
                 continue
 
             if ek != 'role_reply':
                 continue
 
             total_role_replies += 1
+            if not _is_coordinator_reply(rid, meta):
+                non_coord_reply_count += 1
+                if _has_model_metadata(meta):
+                    non_coord_with_model_count += 1
             metrics = extract_reply_metrics(meta)
-            dur = metrics['duration_ms']
+            dur = info['reply_net_durations'].get(id(entry), metrics['duration_ms'])
             unc = metrics['uncached_tokens']
 
             total_duration_ms += dur
@@ -466,6 +632,46 @@ def evaluate_window(
 
             if meta.get('ops_demoted_from'):
                 ops_demoted_count += 1
+            if meta.get('ops_effort_optimized') == 'low':
+                ops_low_effort_count += 1
+            if meta.get('code_demoted_from'):
+                code_demoted_from_count += 1
+                if meta.get('code_demote_reason') == 'low_risk_assets':
+                    low_risk_asset_demoted_count += 1
+            if meta.get('review_routed_from'):
+                review_routed_from_count += 1
+            if meta.get('aiden_61_rework_escalated'):
+                aiden_61_rework_escalated_count += 1
+            if meta.get('aiden_fallback_from'):
+                rid_low = rid.lower()
+                if rid_low in pending_sys_aiden_fallback_roles:
+                    pending_sys_aiden_fallback_roles.discard(rid_low)
+                else:
+                    aiden_fallback_count += 1
+
+            m_bucket = _model_family_bucket(meta.get('effective_model') or meta.get('model'))
+            if m_bucket in bucket_acc:
+                b_stat = bucket_acc[m_bucket]
+                if rid == '1-2' and action_mode == 'code':
+                    b_stat['code_1_2_steps'] += 1
+                    pending_1_2_code_buckets.append(m_bucket)
+                elif rid == '1-2' and action_mode == 'ops':
+                    b_stat['ops_1_2_steps'] += 1
+                    b_stat['ops_1_2_durations_sec'].append(dur / 1000.0)
+                if rid == 'qa':
+                    b_stat['qa_steps'] += 1
+                    b_stat['qa_durations_sec'].append(dur / 1000.0)
+
+            rot_reason = str(meta.get('rotation_reason') or '').strip()
+            if meta.get('session_rotated'):
+                if rot_reason.startswith('coordinator_'):
+                    coordinator_rotations_count += 1
+                    if rot_reason.startswith('coordinator_intra_turn_'):
+                        coordinator_intra_turn_rotations_count += 1
+                elif rot_reason == 'ops_qa_lean_context_rotate':
+                    ops_qa_lean_rotations_count += 1
+                elif rot_reason == 'disjoint_code_slice_fresh':
+                    disjoint_code_rotations_count += 1
 
             verdict = str(meta.get('verdict') or '').strip().upper()
             if verdict in REVIEW_PASS_VERDICTS:
@@ -473,13 +679,36 @@ def evaluate_window(
             elif verdict in REVIEW_REVISE_VERDICTS:
                 review_revise_count += 1
 
-            if action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS):
+            is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
+            if is_review_step:
+                if verdict in REVIEW_REVISE_VERDICTS and pending_1_2_code_buckets:
+                    for code_b in pending_1_2_code_buckets:
+                        bucket_acc[code_b]['code_1_2_revise_steps'] += 1
+                pending_1_2_code_buckets.clear()
                 review_uncached_all.append(unc)
-                if 'review_warm_reuse' in meta and meta.get('review_warm_reuse') is not None:
-                    if bool(meta.get('review_warm_reuse')):
-                        warm_rereview_uncached.append(unc)
-                    else:
-                        first_review_uncached.append(unc)
+                if meta.get('auto_sharded_review'):
+                    auto_review_sharded_count += 1
+                review_diff_mode = str(meta.get('review_diff_mode') or '').strip().lower()
+                if review_diff_mode == 'function_context':
+                    review_function_context_count += 1
+                review_tier = str(meta.get('review_tier') or '').strip().lower()
+                if review_tier == 'light':
+                    review_light_tier_count += 1
+                warm_skipped_reason = str(meta.get('review_warm_skipped_reason') or '').strip().lower()
+                if warm_skipped_reason == 'cache_expired':
+                    review_warm_cache_expired_count += 1
+                is_warm_reuse = bool(meta.get('review_warm_reuse'))
+                if is_warm_reuse:
+                    warm_rereview_uncached.append(unc)
+                else:
+                    first_review_uncached.append(unc)
+                rev_round = _parse_int(meta.get('review_round'))
+                if rev_round is not None and rev_round >= 2:
+                    review_rereview_count += 1
+                    if is_warm_reuse or warm_skipped_reason == 'cache_expired' or review_tier == 'light':
+                        review_rereview_warm_or_light_count += 1
+                    if verdict in REVIEW_REVISE_VERDICTS:
+                        review_round_ge2_revise_count += 1
 
             if str(meta.get('host') or '').strip().lower() == 'antigravity':
                 ag_in += metrics['input_tokens']
@@ -506,8 +735,13 @@ def evaluate_window(
         'ops_1_2_calls': ops_1_2_calls,
         'ops_2_1_calls': ops_2_1_calls,
         'ops_demoted_count': ops_demoted_count,
+        'ops_low_effort_count': ops_low_effort_count,
+        'code_demoted_from_count': code_demoted_from_count,
+        'low_risk_asset_demoted_count': low_risk_asset_demoted_count,
+        'review_routed_from_count': review_routed_from_count,
     }
 
+    review_total_count = len(review_uncached_all)
     layer2 = {
         'review_revise_rate': _safe_div(review_revise_count, review_pass_count + review_revise_count),
         'rework_token_share': _safe_div(rework_uncached, total_uncached),
@@ -522,6 +756,19 @@ def evaluate_window(
         'escalated_p90_handoffs': _percentile(escalated_handoffs, 90.0),
         'light_gate_hit_rate': _safe_div(light_gates, total_gates),
         'pure_query_gate_misfires': pure_query_gate_misfires,
+        'coordinator_rotations_count': coordinator_rotations_count,
+        'coordinator_intra_turn_rotations_count': coordinator_intra_turn_rotations_count,
+        'ops_qa_lean_rotations_count': ops_qa_lean_rotations_count,
+        'disjoint_code_rotations_count': disjoint_code_rotations_count,
+        'review_round_ge2_revise_count': review_round_ge2_revise_count,
+        'auto_review_sharded_count': auto_review_sharded_count,
+        'missing_review_guard_count': missing_review_guard_count,
+        'missing_verification_guard_count': missing_verification_guard_count,
+        'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
+        'review_function_context_rate': _safe_div(review_function_context_count, review_total_count),
+        'review_light_tier_share': _safe_div(review_light_tier_count, review_total_count),
+        'review_warm_cache_expired_count': review_warm_cache_expired_count,
+        'review_rereview_warm_or_light_rate': _safe_div(review_rereview_warm_or_light_count, review_rereview_count),
     }
 
     layer3 = {
@@ -562,12 +809,44 @@ def evaluate_window(
         'changed_file_turns': len(wall_min_per_file_vals),
     }
 
+    meta = {
+        'human_wait_min': total_human_wait_ms / 60000.0,
+        'human_wait_turns': human_wait_turns,
+    }
+
+    model_comparison = {
+        'buckets': {
+            b: {
+                'code_1_2_steps': st['code_1_2_steps'],
+                'code_1_2_revise_steps': st['code_1_2_revise_steps'],
+                'code_1_2_revise_rate': _safe_div(st['code_1_2_revise_steps'], st['code_1_2_steps']),
+                'ops_1_2_steps': st['ops_1_2_steps'],
+                'ops_1_2_median_duration_sec': (
+                    statistics.median(st['ops_1_2_durations_sec']) if st['ops_1_2_durations_sec'] else None
+                ),
+                'qa_steps': st['qa_steps'],
+                'qa_median_duration_sec': (
+                    statistics.median(st['qa_durations_sec']) if st['qa_durations_sec'] else None
+                ),
+                'light_gate_total': st['light_gate_total'],
+                'light_gate_pass': st['light_gate_pass'],
+                'light_gate_reject': st['light_gate_reject'],
+                'light_gate_error': st['light_gate_error'],
+            }
+            for b, st in bucket_acc.items()
+        },
+        'aiden_61_rework_escalated_count': aiden_61_rework_escalated_count,
+        'aiden_fallback_count': aiden_fallback_count,
+    }
+
     return {
         'counts': counts,
+        'meta': meta,
         'layer1_pyramid': layer1,
         'layer2_efficiency': layer2,
         'layer3_guardrails': layer3,
         'unit_normalized': unit_normalized,
+        'model_comparison': model_comparison,
     }
 
 
@@ -590,6 +869,10 @@ METRIC_SPECS: list[tuple[str, str, str, str, str, float | None, float | None, st
     ('escalated_p90_handoffs', 'layer2_efficiency', '升级轮 P90 交接次数', 'num', 'le', 20.0, 28.0, '<= 20'),
     ('light_gate_hit_rate', 'layer2_efficiency', '轻量门禁命中率 (light gate)', 'pct', 'info', None, None, '参考观测'),
     ('pure_query_gate_misfires', 'layer2_efficiency', '纯问答误触发门禁数', 'int', 'le', 0.0, 2.0, '0'),
+    ('review_function_context_rate', 'layer2_efficiency', 'Review 函数上下文占比 (function_context)', 'pct', 'info', None, None, '参考观测'),
+    ('review_light_tier_share', 'layer2_efficiency', '轻量 Review 分层占比 (light tier)', 'pct', 'info', None, None, '参考观测'),
+    ('review_warm_cache_expired_count', 'layer2_efficiency', 'Review 热复用缓存过期次数 (cache_expired)', 'int', 'info', None, None, '参考观测'),
+    ('review_rereview_warm_or_light_rate', 'layer2_efficiency', '二轮+重审热复用/轻量占比 (round>=2)', 'pct', 'info', None, None, '参考观测'),
     # Layer 3
     ('post_review_gate_reject_rate', 'layer3_guardrails', '过审后终验打回率', 'pct', 'le_strict', 0.15, 0.22, '<= 15%'),
     ('user_followup_defect_rate', 'layer3_guardrails', '用户追问返工/缺陷信号率', 'pct', 'defect_guard', None, None, '不劣化于基线 (<= 8%)'),
@@ -827,6 +1110,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     cur_win = report['windows']['current']
     base_win = report['windows']['baseline']
     cur_cnt = report['current']['counts']
+    cur_meta = report['current'].get('meta') or {}
+    cur_hw_min = float(cur_meta.get('human_wait_min') or 0.0)
     verdict = report['verdict']
     comp = report['comparison']
 
@@ -837,14 +1122,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **当前窗口**: `{cur_win['start_iso']}` ~ `{cur_win['end_iso']}` "
         f"(轮次 {cur_cnt['turns']} | 升级轮 {cur_cnt['escalated_turns']} | "
         f"2-2直答 {cur_cnt['direct_2_2_turns']} | 回复 {cur_cnt['role_replies']} | "
-        f"变更轮 {cur_cnt['changed_file_turns']})",
+        f"变更轮 {cur_cnt['changed_file_turns']} | 人工等待 {cur_hw_min:.1f}m)",
     ]
     if base_win is not None and report['baseline'] is not None:
         base_cnt = report['baseline']['counts']
+        base_meta = report['baseline'].get('meta') or {}
+        base_hw_min = float(base_meta.get('human_wait_min') or 0.0)
         lines.append(
             f"- **对比基线**: `{base_win['start_iso']}` ~ `{base_win['end_iso']}` "
             f"(轮次 {base_cnt['turns']} | 升级轮 {base_cnt['escalated_turns']} | "
-            f"变更轮 {base_cnt['changed_file_turns']})"
+            f"变更轮 {base_cnt['changed_file_turns']} | 人工等待 {base_hw_min:.1f}m)"
         )
     else:
         lines.append('- **对比基线**: 未启用 (`--baseline-hours 0`)')
@@ -876,8 +1163,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         ['high_tier_duration_share', 'high_tier_uncached_share', 'low_tier_code_share', 'high_tier_ops_share'],
     )
     l1 = report['current']['layer1_pyramid']
-    if l1['ops_demoted_count']:
-        lines.append(f"\n> ℹ️ 运维自动降阶记录 (`ops_demoted_from`): {l1['ops_demoted_count']} 次")
+    lines.append(
+        f"\n> ℹ️ 角色降阶/分流记录: 运维降阶 (`ops_demoted_from`) {l1['ops_demoted_count']} 次 | "
+        f"运维低档优化 (`ops_effort_optimized=low`) {l1.get('ops_low_effort_count', 0)} 次 | "
+        f"编码降阶 (`code_demoted_from`) {l1['code_demoted_from_count']} 次 | "
+        f"低风险资产降阶 (`low_risk_assets`) {l1['low_risk_asset_demoted_count']} 次 | "
+        f"Review 分流 (`review_routed_from`) {l1['review_routed_from_count']} 次"
+    )
 
     _append_section(
         'Layer 2 — 效率与四支柱指标',
@@ -893,17 +1185,34 @@ def render_markdown(report: dict[str, Any]) -> str:
             'escalated_p90_handoffs',
             'light_gate_hit_rate',
             'pure_query_gate_misfires',
+            'review_function_context_rate',
+            'review_light_tier_share',
+            'review_warm_cache_expired_count',
+            'review_rereview_warm_or_light_rate',
         ],
     )
     l2 = report['current']['layer2_efficiency']
     if l2['first_review_avg_uncached_tokens'] is not None or l2['warm_rereview_avg_uncached_tokens'] is not None:
         lines.append(
-            f"\n> Review 拆分 (`review_warm_reuse`): 首次 Review 均值 "
+            f"\n> Review 拆分 (`review_warm_reuse`): 首次冷审均值 "
             f"`{_fmt_val(l2['first_review_avg_uncached_tokens'], 'int')}` "
             f"({cur_cnt['first_reviews']} 次) vs 热复用重审均值 "
             f"`{_fmt_val(l2['warm_rereview_avg_uncached_tokens'], 'int')}` "
             f"({cur_cnt['warm_rereviews']} 次)"
         )
+    lines.append(
+        f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次"
+        f" (回合内 {l2['coordinator_intra_turn_rotations_count']} 次) | "
+        f"运维/QA瘦身轮换 (`ops_qa_lean_context_rotate`) {l2.get('ops_qa_lean_rotations_count', 0)} 次 | "
+        f"独立切片编码轮换 (`disjoint_code_slice_fresh`) {l2.get('disjoint_code_rotations_count', 0)} 次 | "
+        f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
+    )
+    lines.append(
+        f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
+        f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
+        f"缺终端验证拦截 (`missing_terminal_verification_guard`) {l2['missing_verification_guard_count']} 次 | "
+        f"非主控回执模型覆盖率 (`effective_model`/`model`) {_fmt_val(l2['receipt_model_metadata_rate'], 'pct')}"
+    )
 
     _append_section(
         'Layer 3 — 质量防放水红线',
@@ -926,6 +1235,46 @@ def render_markdown(report: dict[str, Any]) -> str:
             'uncached_tokens_per_changed_file_mean',
         ],
     )
+
+    mc = report['current'].get('model_comparison') or {}
+    buckets = mc.get('buckets') or {}
+    has_61_activity = any(
+        (buckets.get(b) or {}).get(k, 0) > 0
+        for b in ('gpt-6.1-sol', 'team-gpt-6.1')
+        for k in ('code_1_2_steps', 'ops_1_2_steps', 'qa_steps', 'light_gate_total')
+    )
+    rework_esc = int(mc.get('aiden_61_rework_escalated_count') or 0)
+    aiden_fb = int(mc.get('aiden_fallback_count') or 0)
+    if has_61_activity or rework_esc > 0 or aiden_fb > 0:
+        lines.extend([
+            '',
+            '## 模型分层对照（6.1-sol vs 6.2-sol）',
+            '',
+            '| 模型桶 | 1-2:code (打回率) | 1-2:ops (中位耗时) | @qa (中位耗时) | Light Gate (通过/打回/报错) |',
+            '|---|---:|---:|---:|---:|',
+        ])
+        for b in TRACKED_MODEL_BUCKETS:
+            st = buckets.get(b) or {}
+            rev_rate = _fmt_val(st.get('code_1_2_revise_rate'), 'pct')
+            ops_med = (
+                f"{st['ops_1_2_median_duration_sec']:.1f}s"
+                if st.get('ops_1_2_median_duration_sec') is not None else '-'
+            )
+            qa_med = (
+                f"{st['qa_median_duration_sec']:.1f}s"
+                if st.get('qa_median_duration_sec') is not None else '-'
+            )
+            lines.append(
+                f"| {b} | {st.get('code_1_2_steps', 0)} ({rev_rate}) | "
+                f"{st.get('ops_1_2_steps', 0)} ({ops_med}) | "
+                f"{st.get('qa_steps', 0)} ({qa_med}) | "
+                f"{st.get('light_gate_total', 0)} ({st.get('light_gate_pass', 0)}/"
+                f"{st.get('light_gate_reject', 0)}/{st.get('light_gate_error', 0)}) |"
+            )
+        lines.append(
+            f"\n> ℹ️ Aiden 6.1 分层策略: 返工自动升阶至 6.2 (`aiden_61_rework_escalated`) {rework_esc} 次 | "
+            f"网关模型降级 (`aiden_fallback`) {aiden_fb} 次"
+        )
 
     return '\n'.join(lines) + '\n'
 

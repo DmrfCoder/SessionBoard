@@ -1,10 +1,10 @@
-// Relay protocol v1 constants. The normative source is docs/design/relay-protocol.md;
+// Relay protocol constants. The normative source is docs/design/relay-protocol.md;
 // tatai/remote/constants.py mirrors every value here, keep the two in sync.
 
 const ascii = (text) => new TextEncoder().encode(text);
 
 export const PROTOCOL_VERSION = 1;
-export const SUPPORTED_VERSIONS = Object.freeze([1]);
+export const SUPPORTED_VERSIONS = Object.freeze([2, 1]);
 export const ENVELOPE_VERSION = 1;
 export const HELLO_FRAMING = 1;
 export const LINK_VERSION = 1;
@@ -81,8 +81,14 @@ export const MAX_PATH_BYTES = 2048;
 export const MAX_HEADERS = 8;
 export const MAX_HEADER_NAME = 32;
 export const MAX_HEADER_VALUE = 512;
-export const REQUEST_HEADERS = Object.freeze(['accept', 'content-type', 'last-event-id']);
-export const RESPONSE_HEADERS = Object.freeze(['cache-control', 'content-length', 'content-type', 'retry-after']);
+export const REQUEST_HEADERS_V1 = Object.freeze(['accept', 'content-type', 'last-event-id']);
+export const RESPONSE_HEADERS_V1 = Object.freeze(['cache-control', 'content-length', 'content-type', 'retry-after']);
+export const REQUEST_HEADERS_V2 = Object.freeze([...REQUEST_HEADERS_V1, 'accept-encoding', 'if-none-match']);
+export const RESPONSE_HEADERS_V2 = Object.freeze([...RESPONSE_HEADERS_V1, 'content-encoding', 'etag']);
+export const REQUEST_HEADERS = REQUEST_HEADERS_V1;
+export const RESPONSE_HEADERS = RESPONSE_HEADERS_V1;
+export const requestHeadersFor = (version) => version >= 2 ? REQUEST_HEADERS_V2 : REQUEST_HEADERS_V1;
+export const responseHeadersFor = (version) => version >= 2 ? RESPONSE_HEADERS_V2 : RESPONSE_HEADERS_V1;
 export const EVENT_STREAM_TYPE = 'text/event-stream';
 
 export const InnerType = Object.freeze({

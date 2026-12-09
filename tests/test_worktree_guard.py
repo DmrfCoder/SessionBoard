@@ -5,12 +5,61 @@ import tempfile
 import unittest
 
 from tatai.core.worktree_guard import (
+    DEPLOY_HANDOFF_TAG,
+    MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
     build_worktree_prompt_context,
+    detect_worktree_deploy_intent,
     evaluate_antigravity_tool_call,
+    evaluate_main_readonly_guard,
     evaluate_worktree_deploy_command,
+    extract_worktree_deploy_handoff,
     inject_worktree_prompt_context,
+    strip_worktree_deploy_handoff_tag,
 )
+
+
+class MainReadonlyGuardTests(unittest.TestCase):
+    def test_allows_only_recognized_reads(self):
+        for tool, payload in (
+            ('Read', {'file_path': '/repo/file'}), ('view_file', {}), ('Grep', {}), ('Glob', {}),
+            ('Bash', {'command': 'git status --short'}), ('run_command', '{"CommandLine":"git log -2"}'),
+            ('Bash', {'command': 'git -C "/Main Repo" diff --name-only'}),
+            ('Bash', {'command': 'git show HEAD:README.md'}), ('Bash', {'command': 'git branch --list "feat/*"'}),
+            ('Bash', {'command': 'ls -la'}), ('Bash', {'command': 'cat "with spaces.txt"'}),
+            ('Bash', {'command': 'rg -n "a|b" src'}), ('Bash', {'command': 'grep -n abc file'}),
+            ('Bash', {'command': 'head -n 5 file'}), ('Bash', {'command': 'tail -n 5 file'}),
+            ('Bash', {'command': 'find . -name "*.py" -print'}), ('Bash', {'command': "sed -n '1,3p' file"}),
+        ):
+            with self.subTest(tool=tool, payload=payload):
+                self.assertTrue(evaluate_main_readonly_guard(tool, payload, repo_root='/repo')['allow'])
+
+    def test_fails_closed_for_unknown_tools_and_possible_shell_writes(self):
+        for tool in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Patch', 'Create', 'Delete',
+                     'mcp__unknown__tool', 'Agent', 'send_command_input'):
+            with self.subTest(tool=tool):
+                self.assertEqual(evaluate_main_readonly_guard(tool, {}, repo_root='/repo')['reason'],
+                                 MAIN_READONLY_REASON)
+        for command in (
+            'cat file > output', 'ls 2>&1', 'ls && cat a', 'cat a | head', 'ls\ncat a', 'ls; touch a',
+            'ls "$(touch a)"', 'ls `touch a`', 'cat <(touch a)', 'ls &', 'echo nope >file',
+            'sed -i "" "s/a/b/" file', 'sed -n "1w outfile" file', 'perl -pi -e s/a/b/ file',
+            'rm a', 'mv a b', 'cp a b', 'mkdir a', 'touch a', 'find . -delete', 'find . -exec touch a {} +',
+            'find . -fprint a', 'rg --pre=./script x', 'rg -nz x', 'make test', 'python -m unittest',
+            'git branch new', 'git branch --list -D new', 'git branch -avM renamed',
+            'git diff --output=result', 'git diff --outp=result', 'git diff --ext-diff',
+            'git grep -O./script pattern', 'git grep --open-files-in-pager=./script pattern',
+            'git -c alias.read=checkout read foo', 'env PATH=/tmp git status',
+            *(f'git {verb} main' for verb in ('commit', 'checkout', 'reset', 'merge', 'rebase', 'stash',
+                                             'clean', 'apply', 'cherry-pick', 'add', 'push')),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(evaluate_main_readonly_guard('Bash', {'command': command},
+                                                               repo_root='/repo')['reason'], MAIN_READONLY_REASON)
+        self.assertFalse(evaluate_main_readonly_guard('Bash', {'command': 'ls', 'cmd': 'touch a'},
+                                                      repo_root='/repo')['allow'])
+        self.assertFalse(evaluate_main_readonly_guard('Bash', {'command': 'ls', 'env': {'PATH': '/repo'}},
+                                                      repo_root='/repo')['allow'])
 
 
 class WorktreeGuardTests(unittest.TestCase):
@@ -56,6 +105,70 @@ class WorktreeGuardTests(unittest.TestCase):
             tool, {'CommandLine': command, 'cwd': str(self.worktree)}, repo_root=self.repo,
             worktree_path=self.worktree, branch_name='tower/test', target_branch='main',
         )
+
+    def test_recognizes_explicit_deployment_requests(self):
+        for prompt in (
+            '部署', '请发布到线上', '把这个版本部署到生产环境', '测试通过后部署',
+            '修复登录并部署到生产环境', '改完以后基于主分支直接部署',
+            '请在本机安装 Tower', '覆盖安装最新版', '先合并再发布',
+            'Please deploy to production.', 'Fix the bug and deploy to staging',
+            'Could you reinstall the desktop app?', 'Publish the new version to npm',
+        ):
+            with self.subTest(prompt=prompt):
+                intent = detect_worktree_deploy_intent(prompt)
+                self.assertTrue(intent['requested'])
+                self.assertTrue(intent['deploy_summary'])
+
+    def test_discussion_source_edits_and_negated_deployments_are_not_requests(self):
+        for prompt in (
+            '不要部署', '暂不发布', '先别上线', '禁止本轮部署', '改完后部署，等我确认',
+            '先部署，再补测。不要实际部署', '排查部署失败', '修复部署脚本', '部署流程设计',
+            '希望部署时基于主干执行', '我想知道怎么合回并发布', '部署成功了吗',
+            '请设计一个部署流程：\n1. 合回主干。\n2. 部署到生产。', '发布部署流程文档', '发布公告',
+            '安装依赖', '部署并发问题', '上线状态', 'Release notes', 'Publish the deployment guide',
+            'Investigate deployment failures', 'Fix the deployment script',
+            'Design a workflow to merge and deploy', 'Should we deploy after merging?',
+            "Don't deploy, just build.", 'Do not deploy to production', 'Skip deployment',
+            'Please verify the deployment', 'Run a local build', '> Please deploy to production',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
+
+    def test_handoff_requires_a_standalone_declaration_and_ignores_templates(self):
+        summary = '合回后将当前版本部署到生产'
+        tag = f'<{DEPLOY_HANDOFF_TAG}>{summary}</{DEPLOY_HANDOFF_TAG}>'
+        reply = f'测试通过。\n\n{tag}'
+        self.assertEqual(extract_worktree_deploy_handoff(reply), summary)
+        self.assertEqual(strip_worktree_deploy_handoff_tag(reply), '测试通过。')
+        for text in (
+            build_worktree_prompt_context(self.worktree, self.repo),
+            f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>',
+            f'```xml\n{tag}\n```', f'`{tag}`', f'> {tag}', f'例如 {tag}', f'示例：\n{tag}',
+            f'{tag}\n下一段说明', f'{tag}\n{tag}', f'<{DEPLOY_HANDOFF_TAG}>   </{DEPLOY_HANDOFF_TAG}>',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_worktree_deploy_handoff(text), '')
+
+    def test_common_production_deployment_commands_block_without_blocking_builds(self):
+        for command in (
+            'npm publish', 'pnpm run deploy', 'yarn run release', 'bun run publish',
+            'twine upload dist/*', 'cargo publish', 'gem push build.gem', 'poetry publish', 'uv publish',
+            'vercel deploy --prod', 'netlify deploy --prod', 'wrangler deploy', 'fly deploy', 'flyctl deploy',
+            'firebase --project demo deploy', 'serverless deploy', 'sls deploy', 'npx cdk deploy',
+            'terraform -chdir=infra apply', 'pulumi up', 'helm install app ./chart', 'helm upgrade app ./chart',
+            'kubectl --context prod apply -f app.yml', 'kubectl rollout restart deployment/app',
+            'kubectl set image deployment/app app=image:latest', 'docker push prod/app',
+            'gh release create v1', 'fastlane deploy', 'fastlane release', 'fastlane beta',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.deploy(command)['allow'])
+        for command in (
+            'make build', 'npm run build', 'pnpm test', 'pytest', 'cargo build', 'docker build .',
+            'vercel build', 'netlify deploy', 'terraform plan', 'helm template app ./chart',
+            'kubectl rollout status deployment/app', 'gh release list', 'npm run test -- deploy',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command)['allow'])
 
     def test_deployment_commands_are_denied(self):
         for command in (

@@ -21,6 +21,8 @@ from tatai.core.permissions import PermissionSettings
 from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
+from tatai.storage import db_path
+from tatai.storage.wal_keeper import db_and_wal_signature
 
 
 def _raw_host_sources(board, task, *, discover_children=False, continuations=None):
@@ -93,7 +95,7 @@ def _outbox_stamp(session_id, outbox_stamps, include_outbox):
     return followup_outbox.session_stamp(session_id)
 
 
-def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None):
+def _session_content_stamp(board, task, *, include_outbox, continuations, outbox_stamps, team_flags):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     sessions = vars(board).get('sessions', {})
@@ -138,25 +140,120 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 
+def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None,
+                  deploy_records=None, conflict_records=None, _visited=frozenset()):
+    from tatai.web.handlers import worktree
+
+    if task.get('is_repo_integrator'):
+        info = task['integrator']
+        with board.lock:
+            children = [dict(board.sessions.get(sid) or {}, session_id=sid) for batch in info['batches']
+                        if (sid := batch['run_session_id'])]
+        child_stamps = [
+            (_session_content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
+                                    outbox_stamps=outbox_stamps, team_flags=team_flags),
+             transcript_metrics_version(child))
+            for child in children
+        ]
+        lease = info.get('repo_lease') or {}
+        holder = lease['holder_id'] if lease and lease['expires_at'] > time.time() else None
+        state = {key: value for key, value in info.items() if key != 'repo_lease'}
+        return 'i' + _stamp_digest((state, holder, child_stamps))
+
+    stamp = _session_content_stamp(
+        board, task, include_outbox=include_outbox, continuations=continuations,
+        outbox_stamps=outbox_stamps, team_flags=team_flags,
+    )
+    sid = task.get('session_id')
+    if not sid or sid in _visited:
+        return stamp
+    if deploy_records is None or conflict_records is None:
+        records = worktree.worktree_store(board).list_worktrees()
+        if deploy_records is None:
+            deploy_records = worktree.deployment_records(board, records=records)
+        if conflict_records is None:
+            conflict_records = worktree.conflict_records(board, records=records)
+    if conflict := conflict_records.get(sid):
+        meta = conflict['meta']
+        auto = meta.get('auto_merge') or {}
+        signature = (worktree.conflict_activity_signature(conflict), auto.get('request_id'),
+                     auto.get('job_id'), auto.get('state'), auto.get('attempt'))
+        stamp = f'{stamp}:c{_stamp_digest(signature)}'
+    record = deploy_records.get(sid)
+    if not record:
+        return stamp
+    with board.lock:
+        children = worktree._record_children(board, record)
+        child_tasks = [dict(board.sessions.get(entry['session_id']) or {}, session_id=entry['session_id'])
+                       for entry in children if entry['session_id'] not in _visited]
+        state = worktree._deploy_status(
+            board, record['meta'].get('deploy_handoff') or {}, worktree._active_deploy_child(board, children),
+        )
+    child_stamps = [
+        (content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
+                       outbox_stamps=outbox_stamps, team_flags=team_flags, deploy_records=deploy_records,
+                       conflict_records=conflict_records, _visited=_visited | {sid}),
+         transcript_metrics_version(child), child.get('current_turn_usage'), child.get('current_turn_tokens'))
+        for child in child_tasks
+    ]
+    meta = record['meta']
+    deployment = (meta.get('auto_merge'), meta.get('deploy_handoff'), meta.get('post_deploy_commit'),
+                  state, children, child_stamps)
+    return f'{stamp}:d{_stamp_digest(deployment)}'
+
+
+def _worktree_signature_inputs(board):
+    """Reuse Worktree data while the commit revision and DB fingerprint stay stable."""
+    from tatai.core import worktree_integrator
+    from tatai.web.handlers import worktree
+
+    store = worktree.worktree_store(board)
+    path = db_path(store.data_dir)
+    fingerprint = (store.write_revision(), db_and_wal_signature(path))
+    key = (path, fingerprint)
+    cached = vars(board).get('_worktree_signature_inputs_cache')
+    if cached is not None and cached[0] == key:
+        return cached[1]
+
+    records = store.list_worktrees()
+    inputs = (worktree.deployment_records(board, records=records), worktree_integrator.hidden_session_ids(board),
+              worktree_integrator.integrator_session_views(board), worktree.conflict_records(board, records=records))
+    # Do not cache a mix of rows read across a concurrent commit.
+    if (store.write_revision(), db_and_wal_signature(path)) == fingerprint:
+        board._worktree_signature_inputs_cache = (key, inputs)
+    return inputs
+
+
 def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
+    from tatai.web.handlers import worktree
     continuations = cli_continuations.all_continuations()
     outbox_stamps = followup_outbox.unlanded_stamps()
     team_flags = teams.runtime_flags()
     with board.lock:
+        deployments, integrator_children, integrators, conflicts = _worktree_signature_inputs(board)
+        hidden_deploys = worktree.hidden_deploy_session_ids(
+            board, records=deployments, integrator_children=integrator_children,
+        )
         custom_titles = getattr(board, 'custom_titles', None) or {}
         read_markers = getattr(board, 'read_markers', None) or {}
         archived_sessions = getattr(board, 'archived_sessions', None) or {}
         tasks = {sid: dict(task) for sid, task in board.sessions.items()}
+        for task in integrators:
+            tasks[task['session_id']] = {**task, **worktree_integrator.integrator_runtime_fields(board, task)}
+        activity_views = {
+            sid: worktree.apply_conflict_activity_guard(board, tasks[sid], record)
+            for sid, record in conflicts.items() if sid in tasks
+        }
         rows = [[
             sid,
             task.get('status'),
             task.get('endpoint'),
-            task.get('last_activity_at'),
+            activity_views.get(sid, task).get('last_activity_at'),
             task.get('subagent_activity_at'),
             task.get('active_subagents'),
-            bool(task.get('app_unread')),
+            bool(activity_views.get(sid, task).get('app_unread')),
             read_markers.get(sid, 0),
             archived_sessions.get(sid),
             custom_titles.get(sid),
@@ -165,6 +262,13 @@ def board_signature(board, *, transcript_snapshot=None):
             (getattr(board, 'followups', {}).get(sid) or {}).get('error'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('client_request_id'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('dismissed'),
+            task.get('turn_id'),
+            task.get('stop_requested'),
+            (getattr(board, 'claude_stop_requests', {}) or {}).get(sid),
+            (getattr(board, 'antigravity_stop_requests', {}) or {}).get(sid),
+            transcript_metrics_version(task) if sid in hidden_deploys else None,
+            task.get('total_tokens') if sid in hidden_deploys else None,
+            worktree.conflict_activity_signature(conflicts.get(sid)),
         ] for sid, task in sorted(tasks.items())]
     if transcript_snapshot is not None:
         from tatai.core.board import board_archived
@@ -178,11 +282,17 @@ def board_signature(board, *, transcript_snapshot=None):
         task = tasks[sid]
         stamp = content_stamp(
             board, task, continuations=continuations, outbox_stamps=outbox_stamps, team_flags=team_flags,
+            deploy_records=deployments, conflict_records=conflicts,
         )
         row.append(stamp)
         if (transcript_snapshot is not None and task.get('session_id')
-                and is_visible_session(board, task, continuation_ids, hidden_workers)):
+                and is_visible_session(board, task, continuation_ids, hidden_workers, hidden_deploys)):
             _, view = single_model_task_view(session_view, task, single_targets=team_flags[2])
+            if record := conflicts.get(sid):
+                view = worktree.apply_conflict_activity_guard(board, view, record)
+            if record := deployments.get(sid):
+                with board.lock:
+                    worktree.project_deploy_activity(board, view, record)
             transcript_snapshot[sid] = (
                 view.get('status'), stamp, view.get('last_activity_at') or view.get('updated_at') or 0,
                 board_archived(view, row[8]),

@@ -19,6 +19,7 @@
 //   record), 'storage' (the key store failed), 'crypto' (no WebCrypto), 'stopped' (stop() without reason)
 // - agentOnline: true while connected, false after agent_offline, otherwise null (unknown)
 // - session: increases with every established session (event streams reopen on a new one)
+// - protocolVersion: the negotiated version while connected, 1 otherwise
 //
 // Everything that touches the outside world is injected (WebSocket, timers, clock, randomness, the key
 // store and the client factory), so tests drive it with fakes or a loopback relay.
@@ -27,6 +28,7 @@ import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
 import { cryptoAvailable } from '../relay/crypto.js';
 import { LinkUnreachable, openLink } from './link.js';
+import { isTransientDisconnect, RECOVERY_GRACE_MS, recoveryDeadline, WAKE_AFTER_MS, WakeRecovery } from './recovery.js';
 import { recordProblem } from './records.js';
 
 const TERMINAL = new Set(['revoked', 'keyLost', 'unpaired', 'storage', 'crypto', 'stopped', 'pairing']);
@@ -72,6 +74,8 @@ export class RelayConnection {
   #agentId = null; #status; #listeners = new Set(); #generation = 0; #client = null; #socket = null;
   #retryTimer = null; #tickTimer = null; #attempt = 0;
 
+  #wake = new WakeRecovery(); #connectingSince = 0;
+
   constructor({
     url, store, WebSocket = globalThis.WebSocket, timers = defaultTimers, random = Math.random,
     makeClient = (options) => new RelayClient(options), cryptoAvailable: available = cryptoAvailable,
@@ -84,7 +88,7 @@ export class RelayConnection {
     this.#makeClient = makeClient;
     this.#available = available;
     this.#status = Object.freeze({state: 'idle', reason: null, code: null, agentOnline: null, agentName: null,
-      attempt: 0, retryAt: null, session: 0, terminal: false, maxStreams: 0});
+      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0, protocolVersion: 1});
   }
 
   get status() { return this.#status; }
@@ -100,6 +104,7 @@ export class RelayConnection {
   #set(changes) {
     const next = {...this.#status, ...changes};
     next.terminal = next.state === 'stopped';
+    next.protocolVersion = next.state === 'connected' ? this.#client?.version ?? 1 : 1;
     this.#status = Object.freeze(next);
     for (const listener of [...this.#listeners]) {
       try { listener(this.#status); } catch { /* a listener's problem is its own */ }
@@ -116,35 +121,62 @@ export class RelayConnection {
     this.#connect();
   }
 
-  // Terminal: closes the current link and fails everything waiting.
   stop(reason = 'stopped') {
+    this.#wake.reset();
+    this.#discardLink();
+    this.#set({state: 'stopped', reason, retryAt: null, recovering: false, recoveryUntil: null});
+  }
+
+  nudge() {
+    const {state, recoveryUntil} = this.#status;
+    if (state === 'waiting') {
+      this.#timers.clearTimeout(this.#retryTimer);
+      this.#retryTimer = null;
+      this.#connect();
+    } else if (state === 'connecting' && recoveryUntil && recoveryUntil <= Date.now()) {
+      this.#wake.startRetries();
+      this.#restart(Date.now() + RECOVERY_GRACE_MS);
+    }
+  }
+
+  resume(options) {
+    return this.#wake.resume(this, options, {
+      startedAt: this.#connectingSince,
+      timers: this.#timers,
+      beginProbe: () => this.#set({recovering: true, recoveryUntil: Date.now() + RECOVERY_GRACE_MS}),
+      finishProbe: () => this.#set({recovering: false, recoveryUntil: null}),
+      restart: (deadline) => this.#restart(deadline),
+    });
+  }
+
+  #restart(recoveryUntil) {
+    this.#discardLink();
+    this.#attempt = 0;
+    this.#connect({recovering: recoveryUntil !== null, recoveryUntil});
+  }
+
+  #discardLink() {
     this.#generation++;
     this.#timers.clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
     this.#stopTicks();
     const client = this.#client;
-    this.#client = null;
+    const socket = this.#socket;
+    this.#client = this.#socket = null;
     if (client) client.close(ErrorCode.SHUTDOWN).catch(() => {});
-    this.#set({state: 'stopped', reason, agentOnline: this.#status.agentOnline, retryAt: null});
-  }
-
-  // Retry now when waiting (the page came back online or into view).
-  nudge() {
-    if (this.#status.state !== 'waiting') return;
-    this.#timers.clearTimeout(this.#retryTimer);
-    this.#retryTimer = null;
-    this.#connect();
+    try { socket?.close(); } catch { /* already closed */ }
   }
 
   // Resolves with the connected RelayClient. Rejects at once when stopped, or (unless `wait`) when the last
   // attempt failed in a way that makes waiting pointless (computer offline, relay unreachable ...); rejects
   // after `timeoutMs` (unless `wait`); rejects with the signal's reason when aborted.
   whenConnected({signal = null, timeoutMs = 15000, wait = false} = {}) {
-    const ready = () => this.#status.state === 'connected' && this.#client;
+    const ready = () => this.#status.state === 'connected' && !this.#status.recovering && this.#client;
     if (ready()) return Promise.resolve(this.#client);
     const refusal = () => {
       if (this.#status.terminal) return new Error(`relay connection stopped: ${this.#status.reason}`);
-      if (!wait && FAST_FAIL.has(this.#status.reason)) return new Error(`relay connection unavailable: ${this.#status.reason}`);
+      if (!wait && FAST_FAIL.has(this.#status.reason)
+          && !(this.#status.recovering && isTransientDisconnect(this.#status.reason))) return new Error(`relay connection unavailable: ${this.#status.reason}`);
       return null;
     };
     const refused = refusal();
@@ -173,10 +205,11 @@ export class RelayConnection {
 
   // ----- attempts -------------------------------------------------------------------------------------------
 
-  async #connect() {
+  async #connect(recovery = {}) {
     const generation = ++this.#generation;
     this.#attempt++;
-    this.#set({state: 'connecting', attempt: this.#attempt, retryAt: null});
+    this.#connectingSince = Date.now();
+    this.#set({state: 'connecting', attempt: this.#attempt, retryAt: null, ...recovery});
     let record;
     try {
       record = await this.#store.get(this.#agentId);
@@ -214,7 +247,8 @@ export class RelayConnection {
       const accepted = await client.connect(this.#agentId);
       if (generation !== this.#generation) return;
       this.#attempt = 0;
-      this.#set({state: 'connected', reason: null, code: null, agentOnline: true, agentName: accepted.agentName,
+      this.#wake.reset();
+      this.#set({state: 'connected', reason: null, code: null, agentOnline: true, recovering: false, recoveryUntil: null, agentName: accepted.agentName,
         attempt: 0, session: this.#status.session + 1, maxStreams: accepted.maxStreams});
     } catch {
       // The client reports protocol failures through onclose; anything else (the record vanished meanwhile).
@@ -224,7 +258,22 @@ export class RelayConnection {
 
   #startTicks(client) {
     this.#stopTicks();
-    this.#tickTimer = this.#timers.setInterval(() => { client.tick().catch(() => {}); }, 1000);
+    let lastTickAt = Date.now();
+    this.#tickTimer = this.#timers.setInterval(() => {
+      if (client !== this.#client) return;
+      const now = Date.now();
+      const elapsed = now - lastTickAt;
+      lastTickAt = now;
+      if (this.#status.state === 'connected') {
+        if (this.#status.recovering) return;
+        // A queued heartbeat can run before the browser dispatches its foreground events.
+        if (elapsed >= WAKE_AFTER_MS) {
+          this.resume({hiddenMs: elapsed});
+          return;
+        }
+      }
+      client.tick().catch(() => {});
+    }, 1000);
   }
 
   #stopTicks() {
@@ -246,14 +295,18 @@ export class RelayConnection {
       this.#set({code});
       return;
     }
-    const delay = backoffDelay(reason, this.#attempt, this.#random);
+    const wakeDelay = this.#wake.retryDelay(reason);
+    const delayMs = wakeDelay ?? backoffDelay(reason, this.#attempt, this.#random) * 1000;
+    const recoveryUntil = recoveryDeadline(this.#status, reason);
+    const recovering = wakeDelay !== null
+      || (this.#status.state === 'connected' && this.#status.recovering && isTransientDisconnect(reason));
     const agentOnline = reason === 'offline' ? false : reason === 'rekey' ? true : null;
     const waitGeneration = this.#generation;
-    this.#set({state: 'waiting', reason, code, agentOnline, retryAt: Date.now() + delay * 1000});
     this.#retryTimer = this.#timers.setTimeout(() => {
       this.#retryTimer = null;
       if (waitGeneration === this.#generation && this.#status.state === 'waiting') this.#connect();
-    }, delay * 1000);
+    }, delayMs);
+    this.#set({state: 'waiting', reason, code, agentOnline, recovering, recoveryUntil, retryAt: Date.now() + delayMs});
   }
 }
 

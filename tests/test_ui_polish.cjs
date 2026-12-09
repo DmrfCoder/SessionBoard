@@ -828,15 +828,15 @@ test('Markdown file preview supports uppercase MMD fences', () => {
   assert.equal(drawer.querySelector('.code-block-lang').textContent, 'mermaid · 图表');
 });
 
-test('Mermaid fences retain ordinary code blocks when rendering is unsupported, throws, or is unavailable', () => {
+test('Mermaid fences retain readable code when rendering is unsupported, throws, or is unavailable', () => {
   const {scope} = createHarness();
   const container = makeEl('div');
   const renderers = [
-    {render: () => ({ok: false, reason: 'unsupported'})},
-    {render: () => { throw new Error('render failed'); }},
-    undefined,
+    [{render: () => ({ok: false, reason: 'unsupported'})}, null],
+    [{render: () => { throw new Error('render failed'); }}, '图表渲染失败'],
+    [undefined, null],
   ];
-  for (const mermaid of renderers) {
+  for (const [mermaid, status] of renderers) {
     scope.Tatai.mermaid = mermaid;
     scope.renderMarkdown(container, '```mermaid\nsequenceDiagram\n```');
     const wrap = container.querySelector('.code-block-wrap');
@@ -845,6 +845,7 @@ test('Mermaid fences retain ordinary code blocks when rendering is unsupported, 
     assert.equal(wrap.querySelector('.code-block-lang').textContent, 'mermaid');
     assert.equal(wrap.querySelector('pre').hidden, false);
     assert.ok(wrap.querySelector('.code-copy-btn'));
+    assert.equal(wrap.querySelector('.mermaid-status')?.textContent ?? null, status);
   }
 });
 
@@ -867,11 +868,16 @@ test('async Mermaid upgrades visible source into a labeled ultra-wide preview wi
   assert.deepEqual(calls, [raw]);
   assert.equal(pre.hidden, false);
   assert.equal(wrap.querySelector('.mermaid-preview-stage'), null);
+  const status = wrap.querySelector('.code-block-bar .mermaid-status');
+  assert.equal(status.textContent, '图表加载中…');
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(wrap.querySelector('.mermaid-retry-btn').hidden, true);
   resolveRender({ok: true, dataUrl: MERMAID_DATA_URL, diagramLabel: '时序图', width: 1700, height: 430});
   await new Promise(setImmediate);
   const stage = wrap.querySelector('.mermaid-preview-stage');
   const hint = wrap.querySelector('.mermaid-mobile-scroll-hint');
   const trigger = stage.querySelector('.mermaid-preview-trigger');
+  assert.equal(wrap.querySelector('.mermaid-status'), null);
   assert.equal(wrap.querySelector('.code-block-lang').textContent, 'mermaid · 时序图');
   assert.equal(stage.classList.contains('is-wide-diagram'), true);
   assert.equal(stage.classList.contains('is-ultra-wide-diagram'), true);
@@ -892,7 +898,11 @@ test('async Mermaid leaves failures readable and discards late results for detac
   const container = makeEl('div');
   scope.document.body.append(container);
   const source = '```mermaid\nstateDiagram-v2\n```';
-  for (const render of [() => Promise.resolve({ok: false, reason: 'syntax'}), () => Promise.reject(new Error('render failed'))]) {
+  for (const [render, status] of [
+    [() => Promise.resolve({ok: false, reason: 'syntax'}), '图表语法异常'],
+    [() => Promise.reject(new Error('render failed')), '图表渲染失败'],
+    [() => Promise.resolve({ok: false, reason: 'unsupported'}), null],
+  ]) {
     scope.Tatai.mermaid = {render};
     scope.renderMarkdown(container, source);
     const wrap = container.querySelector('.code-block-wrap');
@@ -900,6 +910,8 @@ test('async Mermaid leaves failures readable and discards late results for detac
     assert.equal(wrap.querySelector('.mermaid-preview-stage'), null);
     assert.equal(wrap.querySelector('pre').hidden, false);
     assert.equal(wrap.querySelector('.code-block-lang').textContent, 'mermaid');
+    assert.equal(wrap.querySelector('.mermaid-status')?.textContent ?? null, status);
+    assert.equal(Boolean(wrap.querySelector('.mermaid-retry-btn')), Boolean(status));
   }
   let resolveRender;
   scope.Tatai.mermaid = {render: () => new Promise(resolve => { resolveRender = resolve; })};
@@ -913,6 +925,41 @@ test('async Mermaid leaves failures readable and discards late results for detac
   assert.equal(detached.querySelector('pre').hidden, false);
 });
 
+test('Mermaid timeout keeps source visible and clicking retry upgrades it to preview', async () => {
+  const {scope} = createHarness();
+  const container = makeEl('div');
+  scope.document.body.append(container);
+  const attempts = [];
+  const raw = 'flowchart TD\nA --> B\n';
+  scope.Tatai.mermaid = {render: source => {
+    assert.equal(source, raw);
+    return new Promise(resolve => attempts.push(resolve));
+  }};
+  scope.renderMarkdown(container, '```mermaid\n' + raw + '```');
+  const bar = container.querySelector('.code-block-bar');
+  const status = bar.querySelector('.mermaid-status');
+  const retry = bar.querySelector('.mermaid-retry-btn');
+  const pre = container.querySelector('pre');
+  attempts[0]({ok: false, reason: 'timeout'});
+  await new Promise(setImmediate);
+  assert.equal(status.textContent, '图表加载超时');
+  assert.equal(retry.textContent, '重试');
+  assert.equal(retry.hidden, false);
+  assert.equal(pre.hidden, false);
+
+  retry.dispatch('click');
+  retry.dispatch('click');
+  assert.equal(attempts.length, 2);
+  assert.equal(retry.hidden, true);
+  assert.equal(status.textContent, '图表加载中…');
+  attempts[1]({ok: true, dataUrl: MERMAID_DATA_URL, width: 320, height: 180});
+  await new Promise(setImmediate);
+  assert.equal(container.querySelector('.code-block-wrap').dataset.mermaidView, 'preview');
+  assert.equal(container.querySelector('img.mermaid-preview-img').src, MERMAID_DATA_URL);
+  assert.equal(bar.querySelector('.mermaid-feedback'), null);
+  assert.equal(pre.hidden, true);
+});
+
 test('streaming Mermaid debounces the newest message and mounts cached renders synchronously', async () => {
   const sid = 'cccc0003-0000-4000-8000-000000000003';
   const h = createHarness({selected: sid, tasks: [{session_id: sid, provider: 'codex', status: 'running'}]});
@@ -920,21 +967,32 @@ test('streaming Mermaid debounces the newest message and mounts cached renders s
   const timers = new Map();
   let nextTimer = 0;
   let cached = null;
+  let warmups = 0;
   h.scope.setTimeout = (fn, ms) => { timers.set(++nextTimer, {fn, ms}); return nextTimer; };
   h.scope.clearTimeout = id => timers.delete(id);
   h.scope.Tatai.mermaid = {
     getCached: () => cached,
+    isSupported: source => source.startsWith('flowchart LR'),
+    warmup: () => { warmups++; },
     render(source) {
       calls.push(source);
       cached = {ok: true, dataUrl: MERMAID_DATA_URL, diagramLabel: '流程图', width: 960, height: 480};
       return Promise.resolve(cached);
     },
   };
+  h.scope.serverMessages = [{
+    role: 'assistant', phase: 'final_answer',
+    text: '```js\nlet a = 1\n```\n\n```mermaid\nunsupported diagram\n```',
+  }];
+  h.scope.renderConversation();
+  assert.equal(warmups, 0);
+  assert.equal(calls.length, 0);
   const item = text => ({role: 'assistant', phase: 'final_answer', text: '```mermaid\nflowchart LR\n' + text + '\n```'});
   h.scope.serverMessages = [item('A -->')];
   h.scope.renderConversation();
   const messages = h.getEl('messages');
   const first = messages.querySelector('.code-block-wrap');
+  assert.equal(warmups, 1, 'prewarms before the first debounced render');
   assert.equal(first.querySelector('pre').hidden, false);
   assert.deepEqual([...timers.values()].map(timer => timer.ms), [180]);
   h.scope.serverMessages = [item('A --> B')];
@@ -955,6 +1013,7 @@ test('streaming Mermaid debounces the newest message and mounts cached renders s
   assert.ok(messages.querySelector('.mermaid-preview-stage'));
   assert.equal(timers.size, 0);
   assert.equal(calls.length, 1);
+  assert.equal(warmups, 2, 'a cached render does not request another warmup');
 });
 
 test('formal final_answer and user messages render in full without 48-line truncation while commentary and code blocks still fold', () => {

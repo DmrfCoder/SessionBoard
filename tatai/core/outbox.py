@@ -6,6 +6,7 @@ import re
 
 import followup_outbox
 
+from tatai.core.prompts import strip_prompt_prefixes
 from tatai.core.transcripts import read_transcript
 
 _ISO_FRAC_RE = re.compile(r'\.(\d+)(?=(?:[+-]\d{2}:?\d{2})?$)')
@@ -106,7 +107,7 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
             )
             if mapped is not None:
                 m_state, m_stopped, m_error = mapped
-                text = st.get('original_prompt') or ''
+                text = strip_prompt_prefixes(st.get('original_prompt') or '')
                 raw_paths = st.get('image_paths') or []
                 image_ids = [Path(p).name for p in raw_paths if isinstance(p, str) and p]
                 exact = any(

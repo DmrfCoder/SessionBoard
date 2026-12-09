@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from tatai.remote.link import websockets_available
 from tatai.remote.peer_hub import PeerError, PeerHub, PeerStore, parse_target_input
 from tatai.remote.relay_server import RelayServer
 from tatai.remote.service import RelayConfig, RelayService
+from tatai.storage import wal_keeper
 from tatai.web import handler as web_handler
 
 DEPS = crypto_available() and websockets_available()
@@ -196,7 +198,9 @@ class PeerHubEndToEndTest(unittest.TestCase):
             },
         ])
         self.peer_data_dir = tempfile.mkdtemp(prefix='tower-peer-b-')
+        self.addCleanup(shutil.rmtree, self.peer_data_dir, True)
         self.hub_data_dir = tempfile.mkdtemp(prefix='tower-peer-a-')
+        self.addCleanup(shutil.rmtree, self.hub_data_dir, True)
         self.connector_token = 'peer-b-connector-token-0123456789'
         self.relay_url = f'http://{self.relay.host}/tower'
 
@@ -327,7 +331,10 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
             {'session_id': SAMPLE_SID, 'title': 'Peer B Session', 'status': 'completed'},
         ])
         self.peer_data_dir = tempfile.mkdtemp(prefix='tower-peer-http-b-')
+        self.addCleanup(shutil.rmtree, self.peer_data_dir, True)
         self.board_data_dir = Path(tempfile.mkdtemp(prefix='tower-board-http-a-'))
+        self.addCleanup(shutil.rmtree, self.board_data_dir, True)
+        self.addCleanup(wal_keeper.close_wal_keeper, self.board_data_dir)
         self.relay_url = f'http://{self.relay.host}/tower'
 
         cfg = RelayConfig(

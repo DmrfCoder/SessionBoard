@@ -1,8 +1,114 @@
 // Showing the selected task: header, actions, inline rename and composer.
 
-let titleEditSessionId=null,titleEditSaving=false,titleEditError='',titleEditRequestId=0;
+let titleEditSessionId=null,titleEditError='',titleEditRequestId=0;
+const ARCHIVE_BINDING_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const archiveBindingBySession=new Map();
+let archiveBindingRequest=null;
+
+function archiveBindingKey(id,task){
+  if(!id||(typeof draft!=='undefined'&&draft)||task?.is_draft_creating||task?.is_repo_integrator
+    ||(typeof isShareGuest==='function'&&isShareGuest()))return null;
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  return scope+id
+}
+
+function safeArchiveBindingUrl(raw){
+  if(typeof raw!=='string')return null;
+  const value=raw.trim();
+  if(!/^https?:\/\/[^\s/\\?#]/i.test(value))return null;
+  try{
+    const url=new URL(value);
+    return (url.protocol==='http:'||url.protocol==='https:')&&url.hostname?url.href:null
+  }catch(e){return null}
+}
+
+function renderDetailArchiveBinding(binding){
+  const el=$('detail-archive-binding');
+  if(!el)return;
+  const title=binding?.title;
+  if(!title){
+    if(!el.hidden||el.dataset.sig){
+      el.hidden=true;
+      el.textContent='';
+      delete el.dataset.sig
+    }
+    return
+  }
+  const url=safeArchiveBindingUrl(binding.url);
+  const sig=JSON.stringify([title,url]);
+  if(el.dataset.sig===sig)return;
+  const chip=document.createElement(url?'a':'span');
+  chip.className=url?'detail-archive-binding-link':'detail-archive-binding-chip';
+  chip.title='问题档案：'+title+(url?'（点击打开）':'');
+  if(url){
+    chip.href=url;
+    chip.target='_blank';
+    chip.rel='noopener noreferrer'
+  }
+  const label=document.createElement('span');
+  label.className='detail-archive-binding-label';
+  label.textContent='问题档案 ·';
+  const name=document.createElement('span');
+  name.className='detail-archive-binding-name';
+  name.textContent=title;
+  chip.appendChild(label);
+  chip.appendChild(name);
+  el.textContent='';
+  el.appendChild(chip);
+  el.dataset.sig=sig;
+  el.hidden=false
+}
+
+function abortArchiveBindingFetch(){
+  archiveBindingRequest?.abort();
+  archiveBindingRequest=null
+}
+
+function clearArchiveBindings(){
+  archiveBindingBySession.clear();
+  renderDetailArchiveBinding(null)
+}
+
+async function refreshArchiveBinding({force=false}={}){
+  const id=selected;
+  const findTask=()=>typeof tasks!=='undefined'?tasks.find(x=>x.session_id===id):null;
+  const key=archiveBindingKey(id,findTask());
+  const uuidPattern=typeof idPattern !== 'undefined' && idPattern ? idPattern : ARCHIVE_BINDING_UUID_RE;
+  if(!key||!uuidPattern.test(id)){
+    abortArchiveBindingFetch();
+    renderDetailArchiveBinding(null);
+    return
+  }
+  if(force)abortArchiveBindingFetch();
+  if(typeof fetchBoardJson!=='function')return;
+  const cached=archiveBindingBySession.get(key);
+  if(archiveBindingRequest||(!force&&cached&&Date.now()<cached.expiresAt))return;
+  const generation=typeof selectionGeneration==='number'?selectionGeneration:0;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const controller=typeof AbortController==='function'?new AbortController():{
+    signal:{aborted:false},
+    abort(){this.signal.aborted=true}
+  };
+  archiveBindingRequest=controller;
+  let binding=null;
+  try{
+    const data=await fetchBoardJson('/api/sessions/'+id+'/archive-binding',{signal:controller.signal});
+    const title=typeof data?.binding?.title==='string'?data.binding.title.trim():'';
+    if(data?.ok===true&&data.bound===true&&title)binding={title,url:safeArchiveBindingUrl(data.binding.url)}
+  }catch(e){
+    // The extension is optional, including when a remote board lacks this route.
+  }finally{
+    if(archiveBindingRequest===controller)archiveBindingRequest=null
+  }
+  if(controller.signal.aborted||selected!==id||key!==archiveBindingKey(id,findTask())
+    ||(typeof selectionGeneration==='number'&&generation!==selectionGeneration)
+    ||(typeof currentComputerEpoch==='function'&&epoch!==currentComputerEpoch()))return;
+  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?15000:5000)});
+  if(typeof showTask==='function'&&(cached?.binding?.title!==binding?.title||cached?.binding?.url!==binding?.url))showTask()
+}
 
 function syncTitleEditorUI(task){
+  const pending=!!task&&typeof sessionMutationBusy==='function'&&sessionMutationBusy(pendingTitleOverrides,task.session_id);
   const isDraft=typeof draft!=='undefined'&&!!draft;
   const editing=!!(task&&!isDraft&&titleEditSessionId&&titleEditSessionId===task.session_id);
   const head=$('detail-head');
@@ -11,34 +117,26 @@ function syncTitleEditorUI(task){
   const renameBtn=$('rename-task-inline');
   const editor=$('detail-title-editor');
   const projEl=$('detail-title-proj');
-  const input=$('detail-title-input');
-  const saveBtn=$('detail-title-save');
-  const cancelBtn=$('detail-title-cancel');
   const resetBtn=$('detail-title-reset');
   const errEl=$('detail-title-error');
   const moreRenameBtn=$('detail-rename-btn');
   if(wrap)wrap.classList?.toggle?.('is-editing',editing);
   if(head)head.classList?.toggle?.('is-editing-title',editing);
   if(titleEl)titleEl.hidden=editing;
-  if(renameBtn)renameBtn.hidden=!task||isDraft||editing;
+  if(renameBtn){
+    renameBtn.hidden=!task||isDraft||editing;
+    renameBtn.disabled=pending;
+    renameBtn.classList?.toggle?.('is-action-busy',pending)
+  }
   if(editor)editor.hidden=!editing;
-  if(moreRenameBtn)moreRenameBtn.disabled=!task||isDraft;
+  if(moreRenameBtn)moreRenameBtn.disabled=!task||isDraft||pending;
   if(editing){
     if(projEl){
       const proj=String(task.project_name||'').trim();
       projEl.textContent=proj?proj+' ·':'';
       projEl.hidden=!proj
     }
-    if(input)input.disabled=titleEditSaving;
-    if(saveBtn){
-      saveBtn.disabled=titleEditSaving;
-      saveBtn.textContent=titleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
-    }
-    if(cancelBtn)cancelBtn.disabled=titleEditSaving;
-    if(resetBtn){
-      resetBtn.hidden=!task.custom_title;
-      resetBtn.disabled=titleEditSaving
-    }
+    if(resetBtn)resetBtn.hidden=!task.custom_title;
     if(errEl){
       errEl.textContent=titleEditError;
       errEl.hidden=!titleEditError
@@ -52,13 +150,13 @@ function syncTitleEditorUI(task){
 function startTitleEdit(){
   if((typeof draft!=='undefined'&&draft)||!selected)return;
   const task=tasks.find(x=>x.session_id===selected);
-  if(!task)return;
+  if(!task||sessionMutationBusy(pendingTitleOverrides,task.session_id))return;
   if(typeof closeDetailMore==='function')closeDetailMore();
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
   titleEditRequestId++;
   titleEditSessionId=task.session_id;
-  titleEditSaving=false;
-  titleEditError='';
+  const failed=failedSessionTitleDrafts.get(archiveOverrideKey(archiveScope(),task.session_id));
+  titleEditError=failed?.error||'';
   const input=$('detail-title-input');
   if(input){
     const initial=typeof initialCustomTitleDraft==='function'
@@ -66,53 +164,37 @@ function startTitleEdit(){
       :(typeof task.custom_title==='string'&&task.custom_title.trim()
         ?task.custom_title.trim()
         :(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim()));
-    input.value=initial
+    input.value=failed?.value??initial
   }
   syncTitleEditorUI(task);
   if(input){
     input.focus?.();
-    input.select?.()
+    if(!failed)input.select?.()
   }
 }
 
 function cancelTitleEdit(rerender=true){
-  const hadEdit=!!titleEditSessionId||titleEditSaving||!!titleEditError;
+  const hadEdit=!!titleEditSessionId;
   titleEditRequestId++;
   titleEditSessionId=null;
-  titleEditSaving=false;
   titleEditError='';
   if(!hadEdit&&!rerender)return;
   const task=selected?tasks.find(x=>x.session_id===selected):null;
   syncTitleEditorUI(task)
 }
 
-async function saveCustomTitle(sessionId,nextTitle){
-  const id=sessionId;
-  if(!id||titleEditSaving)return false;
-  const reqId=++titleEditRequestId;
-  titleEditSaving=true;
-  titleEditError='';
-  const currentTask=tasks.find(x=>x.session_id===selected);
-  syncTitleEditorUI(currentTask);
-  try{
-    await persistSessionCustomTitle(id,nextTitle);
-    if(reqId===titleEditRequestId){
-      titleEditSaving=false;
-      titleEditSessionId=null;
-      titleEditError=''
-    }
-    if(typeof listSignature!=='undefined')listSignature='';
-    if(typeof renderList==='function')renderList();
-    if(selected===id||reqId===titleEditRequestId)showTask();
-    return true
-  }catch(e){
-    if(reqId===titleEditRequestId){
-      titleEditSaving=false;
-      titleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
-      syncTitleEditorUI(tasks.find(x=>x.session_id===selected))
-    }
-    return false
-  }
+function saveCustomTitle(id,nextTitle){
+  let requestId;
+  return persistSessionCustomTitle(id,nextTitle,{
+    draft:$('detail-title-input')?.value??nextTitle,
+    onStart:()=>{
+      cancelTitleEdit(true);
+      requestId=titleEditRequestId
+    },
+    onError:()=>{
+      if(selected===id&&requestId===titleEditRequestId)startTitleEdit()
+    },
+  })
 }
 
 function submitTitleEdit(){
@@ -129,6 +211,7 @@ function resetTitleEdit(){
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
   if(!selected){
+    renderDetailArchiveBinding(null);
     cancelTitleEdit(false);
     if(draft){renderDraft();return}
     if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
@@ -155,6 +238,8 @@ function showTask(){
     if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
   }
   syncTitleEditorUI(guest?null:task);
+  const bindingKey=archiveBindingKey(selected,task);
+  renderDetailArchiveBinding(bindingKey?archiveBindingBySession.get(bindingKey)?.binding:null);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
@@ -203,6 +288,9 @@ function showTask(){
     pinBtn.setAttribute('aria-pressed',String(pinned));
     pinBtn.setAttribute('aria-label',pinTip);
     pinBtn.classList?.toggle('is-pinned',pinned);
+    pinBtn.disabled=!!task&&typeof sessionMutationBusy==='function'&&sessionMutationBusy(pendingPinOverrides,task.session_id);
+    pinBtn.classList?.toggle('is-action-busy',pinBtn.disabled);
+    pinBtn.setAttribute('aria-busy',String(pinBtn.disabled));
     const pinLabelEl=typeof pinBtn.querySelector==='function'?pinBtn.querySelector('.sr-only'):null;
     if(pinLabelEl)pinLabelEl.textContent=pinLabel;
     else pinBtn.textContent=pinLabel;
@@ -217,8 +305,8 @@ function showTask(){
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    const roleCount=task?.team?.roles?.length||0;
-    const reopen=!!task?.team_resume_config;
+    const roleCount=task?.team?.roles?.length||task?.team?.role_count||0;
+    const reopen=!!(task?.team_resume_config||task?.has_team_resume_config);
     const teamLabel=isTeam?('协同编队 ('+roleCount+')'):reopen?'重新开启多 Agent':'开启多 Agent';
     const teamTip=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':teamLabel;
     teamBtn.hidden=guest||!task||(task.provider==='trae'&&!isTeam&&!reopen);

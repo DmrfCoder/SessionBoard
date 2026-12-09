@@ -33,9 +33,20 @@ from tatai.hosts.origins import apply_session_origin
 
 
 COMPLETION_GRACE_SECONDS = 20
+MID_TURN_IDLE_GRACE_SECONDS = 8.0
+SIDECAR_UNREPLIED_IDLE_SECONDS = 45.0
+SIDECAR_UNREPLIED_IDLE_POLLS = 3
 _COMPLETION_EVENTS = frozenset({
     'Stop', 'team_turn_done', 'browser_followup', 'host_idle_verified', 'board_stopped', 'stopped_by_board',
 })
+
+
+def _idle_streaks(board):
+    streaks = getattr(board, '_agy_idle_streaks', None)
+    if not isinstance(streaks, dict):
+        streaks = {}
+        board._agy_idle_streaks = streaks
+    return streaks
 
 
 def _sync_subagent_fields(target, item):
@@ -188,6 +199,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if not existing_row.get('is_team_worker'):
                     existing_row['is_team_worker'] = True
                     changed = True
+            elif existing_row is not None and existing_row.get('is_team_worker'):
+                from tatai.core import worktree_integrator
+
+                if existing_row.get('worktree_deploy_source') or worktree_integrator.integrator_parent(board, sid):
+                    existing_row.pop('is_team_worker', None)
+                    changed = True
             if observed_sessions.is_ignored_background_session(
                 existing_row,
                 title=item.get('title'),
@@ -306,6 +323,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
             if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
                 changed = True
             summary_title = item.get('summary_title')
+            if not summary_title and current.get('title') == 'Antigravity 任务':
+                summary_title = item.get('title')
             if summary_title and current.get('title') != summary_title:
                 current['title'] = summary_title
                 changed = True
@@ -356,7 +375,22 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current['last_activity_at'] = activity_at
                 current['updated_at'] = max(current.get('updated_at', 0), item['updated_at'])
                 changed = True
-            if current.get('status_pending') and item.get('idle') and not active_hook and not active_bridge and not sidecar_running:
+            streaks = _idle_streaks(board)
+            idle_verified = bool(
+                item.get('idle')
+                and not item.get('status_unknown')
+                and not item.get('running')
+            )
+            mid_turn_sent_at = fstate.get('mid_turn_sent_at') or current.get('mid_turn_sent_at')
+            mid_turn_grace = bool(
+                isinstance(mid_turn_sent_at, (int, float))
+                and now - mid_turn_sent_at < MID_TURN_IDLE_GRACE_SECONDS
+                and current.get('last_event') != 'board_stopped'
+                and sid not in antigravity_stops(board)
+            )
+            if mid_turn_grace:
+                idle_verified = False
+            if current.get('status_pending') and idle_verified and not active_hook and not active_bridge and not sidecar_running:
                 started = current.pop('turn_started_at', None)
                 if isinstance(item.get('last_turn_duration_ms'), int):
                     current['last_turn_duration_ms'] = item['last_turn_duration_ms']
@@ -367,6 +401,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current.update(status='completed', status_pending=False, last_event='host_idle_verified',
                                updated_at=now, completed_at=now)
                 antigravity_stops(board).pop(sid, None)
+                streaks.pop(sid, None)
                 changed = True
                 if sid in pending_cli_followups(board):
                     dispatch_queued.append(sid)
@@ -375,37 +410,99 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current.update(status='running', status_pending=False)
                 if not current.get('turn_started_at'):
                     current['turn_started_at'] = item.get('turn_started_at') or item.get('prompt_at') or now
+                streaks.pop(sid, None)
                 changed = True
-            elif (current.get('status') == 'running' and item.get('idle') and not active_hook
-                  and not active_bridge and (
-                      sid in antigravity_stops(board)
-                      or current.get('last_event') == 'background_wait'
-                      or now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)
-                  )):
-                from tatai.core import team_orchestrator
-                if team_orchestrator.is_team_run_active(sid):
-                    current.update(worker_status='completed', updated_at=now, last_activity_at=now)
-                    antigravity_stops(board).pop(sid, None)
-                    changed = True
-                    if sidecar_running:
-                        sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+            elif current.get('status') == 'running':
+                if not idle_verified or active_hook or active_bridge:
+                    streaks.pop(sid, None)
                 else:
-                    started = current.pop('turn_started_at', None)
-                    if isinstance(item.get('last_turn_duration_ms'), int):
-                        current['last_turn_duration_ms'] = item['last_turn_duration_ms']
-                    elif isinstance(started, (int, float)):
-                        current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                    current.pop('current_turn_tokens', None)
-                    current.pop('current_turn_usage', None)
-                    current.pop('desktop_awaiting_question', None)
-                    current.update(status='completed', status_pending=False, app_unread=True, last_event='host_idle_verified',
-                                   updated_at=now, completed_at=now)
-                    antigravity_stops(board).pop(sid, None)
-                    changed = True
-                    if sidecar_running:
-                        sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
-                    if sid in pending_cli_followups(board):
-                        dispatch_queued.append(sid)
+                    can_converge = (
+                        sid in antigravity_stops(board)
+                        or current.get('last_event') == 'background_wait'
+                    )
+                    if not can_converge:
+                        if not sidecar_running:
+                            streaks.pop(sid, None)
+                            can_converge = (now - float(current.get('updated_at') or 0) > 5)
+                        else:
+                            submitted_at = float(fstate.get('submitted_at') or fstate.get('updated_at') or 0.0)
+                            last_touch = max(
+                                float(current.get('updated_at') or 0.0),
+                                float(fstate.get('updated_at') or 0.0),
+                                submitted_at,
+                            )
+                            tail_awaiting = bool(item.get('tail_awaiting_reply'))
+                            tail_final = bool(item.get('tail_is_final_answer'))
+                            last_final_at = float(item.get('last_final_answer_at') or 0.0)
+                            has_post_dispatch_reply = bool(
+                                tail_final
+                                and not tail_awaiting
+                                and last_final_at > 0
+                                and last_final_at >= submitted_at - 2.0
+                            )
+                            is_team_sidecar = bool(
+                                is_team_worker
+                                or fstate.get('internal_team_step')
+                                or current.get('is_team_worker')
+                            )
+                            needs_unreplied_guard = bool(
+                                sidecar_running
+                                and not has_post_dispatch_reply
+                                and (tail_awaiting or is_team_sidecar)
+                            )
+                            if not needs_unreplied_guard:
+                                streaks.pop(sid, None)
+                                elapsed_base = max(
+                                    float(current.get('updated_at') or 0.0),
+                                    float(fstate.get('updated_at') or 0.0),
+                                )
+                                can_converge = (now - elapsed_base > 8)
+                            else:
+                                activity_val = float(activity_at or 0.0)
+                                prev = streaks.get(sid)
+                                if (
+                                    prev is None
+                                    or prev.get('key') != submitted_at
+                                    or activity_val > float(prev.get('activity_at') or 0.0) + 1e-6
+                                ):
+                                    streak = 1
+                                else:
+                                    streak = int(prev.get('count') or 0) + 1
+                                streaks[sid] = {
+                                    'key': submitted_at,
+                                    'count': streak,
+                                    'activity_at': activity_val,
+                                }
+                                can_converge = (
+                                    streak >= SIDECAR_UNREPLIED_IDLE_POLLS
+                                    and (now - last_touch) > SIDECAR_UNREPLIED_IDLE_SECONDS
+                                )
+                    if can_converge:
+                        streaks.pop(sid, None)
+                        from tatai.core import team_orchestrator
+                        if team_orchestrator.is_team_run_active(sid):
+                            current.update(worker_status='completed', updated_at=now, last_activity_at=now)
+                            antigravity_stops(board).pop(sid, None)
+                            changed = True
+                            if sidecar_running:
+                                sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+                        else:
+                            started = current.pop('turn_started_at', None)
+                            if isinstance(item.get('last_turn_duration_ms'), int):
+                                current['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                            elif isinstance(started, (int, float)):
+                                current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                            current.pop('current_turn_tokens', None)
+                            current.pop('current_turn_usage', None)
+                            current.pop('desktop_awaiting_question', None)
+                            current.update(status='completed', status_pending=False, app_unread=True, last_event='host_idle_verified',
+                                           updated_at=now, completed_at=now)
+                            antigravity_stops(board).pop(sid, None)
+                            changed = True
+                            if sidecar_running:
+                                sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+                            if sid in pending_cli_followups(board):
+                                dispatch_queued.append(sid)
             if current.get('status') == 'running':
                 if isinstance(item.get('turn_started_at'), (int, float)) and (
                     not current.get('turn_started_at') or item['turn_started_at'] > current['turn_started_at']
@@ -435,6 +532,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current.pop('desktop_awaiting_question', None)
                     changed = True
             else:
+                streaks.pop(sid, None)
                 current.pop('current_turn_tokens', None)
                 current.pop('current_turn_usage', None)
                 answered_step = current.get('answered_desktop_question_step')

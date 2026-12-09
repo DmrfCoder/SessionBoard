@@ -7,6 +7,8 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
+  if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
   const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
@@ -19,10 +21,14 @@ function select(id,markAsRead=false,opts=null){
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
+  if(typeof abortArchiveBindingFetch==='function')abortArchiveBindingFetch();
+  if(typeof abortFollowupFetch==='function')abortFollowupFetch();
+  if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   syncFailed=false;
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
@@ -116,6 +122,7 @@ function select(id,markAsRead=false,opts=null){
     })
   }
   if(id){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
@@ -135,6 +142,10 @@ function select(id,markAsRead=false,opts=null){
     }
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
+        void refreshSessionTeamDetail(id,{force:!!task.team.slim});
+      }
+      if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
     }
@@ -156,7 +167,10 @@ function initNavigation(){
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
   if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
     const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
-    initialId=(pref&&tasks.some(x=>x&&x.session_id===pref))?pref:(tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null);
+    initialId=pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
+      tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
+      tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
+    );
   }
   const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
@@ -175,6 +189,7 @@ function navigateToTask(id,markAsRead=true){
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
   if(selected===id&&!draft){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}

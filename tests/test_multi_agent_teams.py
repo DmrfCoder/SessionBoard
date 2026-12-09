@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 from threading import Barrier, Event, Lock
+from threading import enumerate as enumerate_threads
 import time
 from types import SimpleNamespace
 import unittest
@@ -25,7 +26,7 @@ import session_hosts
 from read_session import concise_messages
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, hook_bridge, team_orchestrator, teams
 from tatai.core.events import content_stamp
 from tatai.core.transcripts import read_transcript
 from tatai.hosts.antigravity import app as agy_app
@@ -403,6 +404,7 @@ class WorkerReplyExtractionTests(unittest.TestCase):
 
 class MultiAgentTeamsTests(unittest.TestCase):
     def setUp(self):
+        self.initial_threads = set(enumerate_threads())
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.data = self.root / 'data'
@@ -435,6 +437,10 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def tearDown(self):
         self.board.server_close()
+        # Keep the test data patches active until this test's orchestration exits.
+        for thread in enumerate_threads():
+            if thread not in self.initial_threads and thread.name.startswith('team-orch-'):
+                thread.join(timeout=3.0)
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
@@ -1497,12 +1503,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
              patch.object(self.board, 'available_models', return_value=[]), \
              patch.object(team_orchestrator, 'AppServerBridge', FakeAppServerBridge):
             team_orchestrator.start_team_turn(self.board, sid, prompt='请重构设置面板并实机验收')
-            ok_paused = _wait_until(
-                lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') in {'paused_checkpoint', 'failed', 'idle'},
-                timeout=6.0,
-            )
+            settled = _wait_until(lambda: not team_orchestrator.is_team_run_active(sid), timeout=6.0)
             pub_now = teams.public_session_info(sid, data_dir=self.data)
-            self.assertTrue(ok_paused, f'team never settled: {pub_now}')
+            self.assertTrue(settled, f'team never settled: {pub_now}')
             self.assertEqual(pub_now.get('status'), 'paused_checkpoint', f'unexpected state: {pub_now}')
 
             # Root session stayed running across Step 1 settle (no premature completion!)
@@ -1593,6 +1596,46 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(len(live_msgs), 1)
         self.assertEqual(live_msgs[0]['text'], '正在检查代码结构…')
         self.assertEqual(live_msgs[0]['team_meta']['actual_harness'], 'app')
+
+    def test_worker_attempt_surfaces_and_drains_hook_diagnostics_even_with_empty_reply(self):
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
+        role = next(role for role in cfg['roles'] if role['id'] == cfg['coordinator_role'])
+        extension = hook_bridge.archive_bridge.HookExtension(
+            'test-archive', 'test archive', 'http://127.0.0.1:1', None, frozenset({'hook_policy'}),
+        )
+        for index, reply in enumerate(('处理完成', '')):
+            with self.subTest(reply=reply):
+                root_sid = f'aaaaaaaa-1111-4222-8333-44444444444{index}'
+                worker_sid = f'bbbbbbbb-1111-4222-8333-44444444444{index}'
+                self.board.sessions[root_sid] = {'cwd': str(self.workspace), 'provider': 'antigravity'}
+                teams.enable_team_session(root_sid, cfg, data_dir=self.data)
+
+                def worker(*_):
+                    for _ in range(3 if reply else 2):
+                        hook_bridge.request_policy(self.board, {
+                            'hook_event_name': 'PreToolUse', 'provider': 'antigravity', 'session_id': worker_sid,
+                            'team_root_session_id': root_sid, 'is_coordinator': True, 'tool_name': 'read_file',
+                        })
+                    return reply, worker_sid
+
+                with patch.object(hook_bridge, '_hook_bridge_disabled', return_value=False), \
+                        patch.object(hook_bridge.archive_bridge, 'hook_extensions', return_value=[extension]), \
+                        patch.object(hook_bridge, '_request_extension',
+                                     return_value={'permissionDecision': 'deny', 'reason': '等待入口登记'}):
+                    args = (self.board, root_sid, cfg, role, '运行测试')
+                    options = {'worker_executor': worker}
+                    if reply:
+                        team_orchestrator._execute_role_attempt(*args, **options)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '未返回任何有效内容'):
+                            team_orchestrator._execute_role_attempt(*args, **options)
+                rows = [row for row in teams.list_ledger_entries(root_sid)
+                        if row['meta'].get('event') == 'hook_policy_diagnostic']
+                self.assertEqual(len(rows), 1)
+                for detail in ('test-archive', '等待入口登记', '已熔断' if reply else '未熔断'):
+                    self.assertIn(detail, rows[0]['text'])
+                self.assertEqual(rows[0]['meta']['worker_session_id'], worker_sid)
+                self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id=worker_sid), [])
 
     def test_verdict_parsing_empty_reply_guard_and_startup_recovery(self):
         # Verdict parsing: last tag wins + explicit unformatted failure line does NOT silently pass
@@ -1871,9 +1914,14 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_coordinator_reply_stays_visible_during_read_only_commit_and_waits_for_required_gate(self):
         answer = '核对完成，请按已验证的结果结单。'
-        for read_only in (True, False):
-            with self.subTest(read_only=read_only):
-                sid = f'gate-reply-transition-{read_only}'
+        cases = (
+            (True, '请按回执结单，并用 Mermaid 绘图', [['role_live'], ['role_live']]),
+            (True, '请按回执结单', [[], []]),
+            (False, '请按回执结单，并用 Mermaid 绘图', [[], [], []]),
+        )
+        for index, (read_only, prompt, expected_samples) in enumerate(cases):
+            with self.subTest(read_only=read_only, prompt=prompt):
+                sid = f'gate-reply-transition-{index}'
                 self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
                                             'cwd': str(self.workspace), 'status': 'completed'}
                 cfg = teams.daily_dev_preset()
@@ -1932,10 +1980,10 @@ class MultiAgentTeamsTests(unittest.TestCase):
                      patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=capture_before_commit), \
                      patch.object(self.board, 'bump_event_seq', side_effect=capture_commit_notification), \
                      patch.object(final_gate, 'evaluate', side_effect=audit) as evaluate:
-                    team_orchestrator.start_team_turn(self.board, sid, prompt='请按回执结单', turn_read_only=read_only)
+                    team_orchestrator.start_team_turn(self.board, sid, prompt=prompt, turn_read_only=read_only)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     self.assertEqual(visible_replies(), ['role_reply'])
-                self.assertEqual(samples, [['role_live'], ['role_live']] if read_only else [[], [], []])
+                self.assertEqual(samples, expected_samples)
                 self.assertEqual(commit_notifications, [[('role_reply', 'final_answer')]])
                 self.assertEqual(evaluate.call_count, 0 if read_only else 1)
                 reply = next(msg for msg in team_orchestrator.read_team_transcript(self.board, sid)['messages']
@@ -2258,7 +2306,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
             '2. 从第一性原理出通用优化方案并编码落地'
         )
         team_orchestrator.start_team_turn(self.board, sid_dyn, prompt=casual_prompt, worker_executor=fake_dyn_exec)
-        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid_dyn, data_dir=self.data) or {}).get('status') == 'idle'))
+        self.assertTrue(_wait_until(lambda: teams.public_session_info(sid_dyn, data_dir=self.data)['status'] == 'idle'))
+        self.assertEqual(teams.public_session_info(sid_dyn, data_dir=self.data)['status'], 'idle')
         self.assertEqual(dyn_calls, ['lead', 'operator', 'lead'])
 
     def test_dynamic_delegation_pause_resumes_back_to_coordinator_and_dedups_checkpoint(self):

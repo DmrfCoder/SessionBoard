@@ -1,5 +1,5 @@
 """Exercise the macOS installer with temporary bundles and real process locks."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -16,9 +16,12 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import urlopen
+
+from tatai.install import guards
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'macos/scripts/install-app.sh'
@@ -326,6 +329,54 @@ class InstallAppScriptTests(unittest.TestCase):
     def test_bash_syntax(self):
         subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
 
+    def test_launch_timeout_reports_last_unmet_readiness_condition(self):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+        argv = ['-', *self.args(offline=False)]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+
+        app = SimpleNamespace(pid=123, alive=lambda: True)
+        backend = SimpleNamespace(pid=456, parent=app.pid)
+        executable = self.target / 'Contents/MacOS/Tower'
+        runtime = installer.releases / 'old'
+        launch_command = Mock()
+        namespace.update(
+            processes=lambda: {app.pid: app},
+            executable_path=lambda pid: executable,
+            read_json=lambda path: {'content_hash': 'new', 'version': 'code-new'},
+            subprocess=SimpleNamespace(run=launch_command, TimeoutExpired=subprocess.TimeoutExpired),
+        )
+
+        for recorded, released, final_health, diagnostic in (
+            (None, True, None, '等待 menubar.lock 记录新 App PID'),
+            (app.pid, True, None, '等待新 App PID 123 持有 menubar.lock'),
+            (app.pid, False, None, '等待健康接口 /health?scope=runtime 返回 HTTP 200'),
+            (app.pid, False, {'runtime': {'version': 'code-old'}},
+             f'运行时内容哈希不匹配（期望 new，实际运行时路径 {runtime}）'),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                clock = SimpleNamespace(
+                    monotonic=Mock(side_effect=[0, 0, 0, 74.9, 74.9, 75]),
+                    sleep=Mock(),
+                )
+                namespace.update(time=clock, lock_pid=lambda path: recorded,
+                                 file_lock=lambda path: nullcontext(released))
+                launch_command.reset_mock()
+                with patch.object(installer, 'health', side_effect=[None, final_health]), \
+                     patch.object(installer, 'service_from_health', return_value=(backend, runtime)), \
+                     self.assertRaises(namespace['InstallError']) as error:
+                    installer.launch(executable, (set(), set()), expected_payload=self.target / PAYLOAD)
+
+                launch_command.assert_called_once()
+                self.assertEqual(launch_command.call_args.kwargs['timeout'], 75)
+                self.assertEqual(clock.sleep.call_count, 2)
+                self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.1)
+                self.assertIn('等待新 App 与健康后端超时（75 秒）', str(error.exception))
+                self.assertIn(diagnostic, str(error.exception))
+
     def test_legacy_guard_blocks_and_force_explicitly_allows(self):
         self.set_status(self.legacy, 'running')
         result = self.run_install('--skip-relaunch')
@@ -360,6 +411,60 @@ class InstallAppScriptTests(unittest.TestCase):
             stdout, stderr = installer.communicate(timeout=15)
             result = subprocess.CompletedProcess(installer.args, installer.returncode, ''.join(initial) + stdout, stderr)
         self.assert_installed(result)
+
+    def run_with_guard_reads(self, reads, *args):
+        script = SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY\n', 1)[0]
+        source, entry = script.rsplit('\ntry:\n', 1)
+        namespace = {'__name__': __name__}
+        argv = ['-', *self.args('--skip-relaunch', *args)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=Mock())
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True), patch.object(signal, 'signal'), \
+             patch.object(guards, 'list_active_team_runs_multi', side_effect=reads) as read, \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            namespace['time'] = clock
+            status = 0
+            try:
+                exec(compile('try:\n' + entry, str(SCRIPT), 'exec'), namespace)
+            except SystemExit as exc:
+                status = exc.code
+        result = subprocess.CompletedProcess(argv, status, stdout.getvalue(), stderr.getvalue())
+        return result, read.call_count, [call.args[0] for call in clock.sleep.call_args_list]
+
+    def test_wait_idle_retries_transient_team_database_errors_and_resumes_install(self):
+        result, reads, sleeps = self.run_with_guard_reads([
+            RuntimeError('cannot read team database'), sqlite3.OperationalError('database is locked'), [], [],
+        ], '--wait-idle', '30')
+        self.assert_installed(result)
+        self.assertEqual(reads, 4)
+        self.assertEqual(sleeps, [2, 2])
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=1/5 error=cannot read team database', result.stdout)
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=2/5 error=database is locked', result.stdout)
+        self.assertEqual(result.stdout.count('TEAM_GUARD=IDLE'), 2)
+
+    def test_wait_idle_exits_after_consecutive_team_database_errors(self):
+        failure = sqlite3.OperationalError('database is locked')
+        result, reads, sleeps = self.run_with_guard_reads(failure, '--wait-idle', '30')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(reads, 6)
+        self.assertEqual(sleeps, [2] * 5)
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=5/5 error=database is locked', result.stdout)
+        self.assertIn('INSTALL_STATUS=FAILED database is locked', result.stderr)
+        self.assertNotIn('INSTALL_PHASE=staging', result.stdout)
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+
+    def test_team_database_error_exits_without_retry_when_waiting_is_unavailable(self):
+        for args in ((), ('--wait-idle', '0'), ('--wait-idle', '30', '--dry-run')):
+            with self.subTest(args=args):
+                failure = RuntimeError('cannot read team database')
+                result, reads, sleeps = self.run_with_guard_reads(failure, *args)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(reads, 1)
+                self.assertEqual(sleeps, [])
+                self.assertIn('INSTALL_STATUS=FAILED cannot read team database', result.stderr)
+                self.assertNotIn('INSTALL_PHASE=staging', result.stdout)
 
     def test_dry_run_checks_sig_and_guard_without_staging(self):
         result = self.run_install('--dry-run', offline=False)

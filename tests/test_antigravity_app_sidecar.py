@@ -826,6 +826,8 @@ sys.exit(1)
         tpath = self._write_transcript(self.native, [
             {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
              'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n测试停止与兜底\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-22T01:00:05Z', 'content': '已完成。'},
         ])
         sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
         self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))

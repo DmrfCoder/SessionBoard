@@ -9,42 +9,57 @@ function renderHostChoice(){
   if(newTaskHost==='trae')$('new-task-note').textContent='请在 TRAE IDE 中打开工作区并新建会话。看板可查看已有的 TRAE Worktree。'
 }
 
-let newTaskProjectsRequest=0;
+const newTaskProjectCache=new Map();
+let newTaskProjectsRequest=null,newTaskFolderRequest=null;
+
+function renderNewTaskProjects(data,{initial=false,stale,context}){
+  const select=$('project-select'),previous=select.value,root=newTaskRoot;
+  const projects=Array.isArray(data?.projects)?data.projects:[];
+  const preferred=root&&projects.find(project=>project.rootPath===root);
+  const keepCurrent=!initial&&(previous==='__chat__'||previous==='__folder__'||projects.some(project=>project.projectId===previous));
+  const promotePreset=!initial&&preferred&&previous==='__folder__'&&
+    folderView?.path===root&&!$('folder-new-name').value&&!context.userChanged;
+  newTaskProjects=projects;
+  select.replaceChildren(new Option('不选择项目（纯聊天）','__chat__'),...projects.map(project=>new Option(project.name||project.rootPath||project.projectId,project.projectId)),new Option('选择其他文件夹…','__folder__'));
+  select.value=keepCurrent&&!promotePreset?previous:(preferred?.projectId||(root?'__folder__':projects[0]?.projectId||'__chat__'));
+  if(initial&&select.value==='__folder__'&&root&&!preferred){
+    $('folder-picker').hidden=false;
+    void openFolder(root).then(ok=>{if(ok===false&&!stale()&&select.value==='__folder__'&&!context.userChanged)void openFolder()})
+  }else if(initial||select.value!==previous){
+    select.dispatchEvent(new Event('change'))
+  }
+  if(newTaskHost==='claude'){
+    renderHostChoice();
+    const pending=data?.needsTrust||[];
+    if(pending.length)$('new-task-note').textContent+='\n未列出（需先在 Claude 里信任一次该文件夹）：'+pending.join('、');
+  }
+}
+
 async function loadNewTaskProjects(){
-  const projectSelect=$('project-select'),host=newTaskHost;
-  const request=++newTaskProjectsRequest,epoch=worktreeEpoch();
-  const stale=()=>request!==newTaskProjectsRequest||host!==newTaskHost||epoch!==worktreeEpoch()||$('new-task-modal').hidden;
-  projectSelect.replaceChildren(new Option('正在读取项目…',''));
-  renderNewTaskWorktree();
-  $('create-new-task').disabled=true;
+  const host=newTaskHost,epoch=worktreeEpoch();
+  newTaskProjectsRequest?.controller.abort();
+  if(newTaskProjectsRequest?.epoch!==epoch)newTaskProjectCache.clear();
+  const context={controller:new AbortController(),epoch,userChanged:false};
+  newTaskProjectsRequest=context;
+  const stale=()=>newTaskProjectsRequest!==context||host!==newTaskHost||epoch!==worktreeEpoch()||$('new-task-modal').hidden;
+  const select=$('project-select');
+  const onChange=event=>{if(event.isTrusted)context.userChanged=true};
+  select.addEventListener?.('change',onChange);
+  const key=JSON.stringify([epoch,host]);
+  const cached=newTaskProjectCache.get(key);
+  $('create-new-task').disabled=host==='trae';
   $('new-task-error').textContent='';
+  renderNewTaskProjects(cached,{initial:true,stale,context});
   try{
-    const response=await fetch('/api/projects'+(hookQueuedProvider(host)?'?host='+encodeURIComponent(host):''),{cache:'no-store'});
-    const data=await readJson(response);
+    const data=await fetchBoardJson('/api/projects'+(hookQueuedProvider(host)?'?host='+encodeURIComponent(host):''),{signal:context.controller.signal});
     if(stale())return;
-    if(!response.ok)throw Error(data.error||'读取项目失败');
-    const projects=data.projects||[];
-    newTaskProjects=projects;
-    projectSelect.replaceChildren(new Option('不选择项目（纯聊天）','__chat__'),...projects.map(project=>new Option(project.name||project.rootPath||project.projectId,project.projectId)),new Option('选择其他文件夹…','__folder__'));
-    const preferred=newTaskRoot&&projects.find(project=>project.rootPath===newTaskRoot);
-    if(preferred)projectSelect.value=preferred.projectId;else if(newTaskRoot)projectSelect.value='__folder__';else projectSelect.value=projects.length?projects[0].projectId:'__chat__';
-    if(newTaskRoot&&!preferred){
-      folderView=null;
-      $('folder-picker').hidden=false;
-      openFolder(newTaskRoot).then(ok=>{if(ok===false&&!stale())openFolder()});
-      renderFolderTrust()
-    }else projectSelect.dispatchEvent(new Event('change'));
-    if(host==='claude'){
-      renderHostChoice();
-      const pending=(data.needsTrust||[]);
-      if(pending.length)$('new-task-note').textContent+='\n未列出（需先在 Claude 里信任一次该文件夹）：'+pending.join('、');
-    }
-    $('create-new-task').disabled=host==='trae'
+    newTaskProjectCache.set(key,data);
+    renderNewTaskProjects(data,{stale,context})
   }catch(e){
-    if(stale())return;
-    projectSelect.replaceChildren(new Option('无法读取项目',''));
-    $('create-new-task').disabled=true;
-    $('new-task-error').textContent=e.message
+    if(stale()||context.controller.signal.aborted||cached)return;
+    $('new-task-error').textContent='读取项目失败，可继续使用纯聊天或选择文件夹'
+  }finally{
+    select.removeEventListener?.('change',onChange)
   }
 }
 
@@ -69,14 +84,16 @@ function renderNewTaskWorktree(){
 
 async function openFolder(path){
   const request=++folderRequest,epoch=worktreeEpoch();
+  newTaskFolderRequest?.abort();
+  const controller=new AbortController();
+  newTaskFolderRequest=controller;
+  const stale=()=>request!==folderRequest||epoch!==worktreeEpoch()||$('new-task-modal').hidden||$('project-select').value!=='__folder__';
   folderView=null;
   renderFolderTrust();
   $('folder-list').replaceChildren(Object.assign(document.createElement('div'),{className:'folder-empty',textContent:'正在读取…'}));
   try{
-    const response=await fetch('/api/folders'+(path?'?path='+encodeURIComponent(path):''),{cache:'no-store'});
-    const data=await readJson(response);
-    if(request!==folderRequest||epoch!==worktreeEpoch())return;
-    if(!response.ok)throw Error(data.error||'读取文件夹失败');
+    const data=await fetchBoardJson('/api/folders'+(path?'?path='+encodeURIComponent(path):''),{signal:controller.signal});
+    if(stale())return;
     folderView=data;
     $('folder-current').textContent=data.path.replace(data.home,'~')||'~';
     $('folder-up').disabled=!data.parent;
@@ -92,36 +109,38 @@ async function openFolder(path){
     renderFolderTrust();
     return true
   }catch(e){
-    if(request!==folderRequest||epoch!==worktreeEpoch())return;
+    if(stale()||controller.signal.aborted)return;
     $('folder-list').replaceChildren(Object.assign(document.createElement('div'),{className:'folder-empty',textContent:e.message}));
     return false
   }
 }
 
 // A Claude or Antigravity session launched via CLI binds its conversation ID as soon as its stream/hook arrives.
-async function awaitNewSession(data,stillCurrent=()=>true){
+async function awaitNewSession(data,stillCurrent=()=>true,onProgress=()=>{}){
   if(!data.pending)return;
   const agy=data.hostId==='antigravity';
   if(!agy&&!data.threadId)return;
   const ready=()=>data.threadId&&(data.session||tasks.some(task=>task.session_id===data.threadId));
   const deadline=Date.now()+20000;
+  onProgress(agy&&!data.threadId?'正在等待 Antigravity 创建会话…':'会话已启动，正在同步…');
   for(let i=0;i<133&&!ready()&&Date.now()<deadline;i++){
     await new Promise(r=>setTimeout(r,150));
     if(!stillCurrent()||ready())return;
     if(agy&&data.launchId&&!data.threadId){
       try{
-        const response=await fetch('/api/antigravity-launch/'+data.launchId,{cache:'no-store'});
-        if(response.ok){
-          const info=await readJson(response);
-          if(info.threadId){
-            data.threadId=info.threadId;
-            if(info.session)data.session=info.session
-          }
+        const info=await fetchBoardJson('/api/antigravity-launch/'+data.launchId,{},Math.max(1,deadline-Date.now()));
+        if(!stillCurrent())return;
+        if(info.threadId){
+          data.threadId=info.threadId;
+          if(info.session)data.session=info.session;
+          onProgress('会话已启动，正在同步…')
         }
       }catch(e){}
     }
     if(!stillCurrent()||ready())return;
-    await refresh()
+    const pending=refresh();
+    if(typeof waitForMessageSource==='function')await waitForMessageSource(pending,null,Math.max(1,deadline-Date.now()));
+    else await pending
   }
   if(stillCurrent()&&!ready())throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「'+antigravitySidecarTitle()+'」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
 }
@@ -129,8 +148,10 @@ async function awaitNewSession(data,stillCurrent=()=>true){
 function openNewTask(preset={}){
   disposeWorktreeChoice(newTaskWorktree);
   newTaskWorktree=null;
-  if(preset.host)newTaskHost=preset.host;
+  newTaskHost=preset.host||'team';
   newTaskRoot=preset.root||'';
+  folderView=null;
+  newTaskFolderRequest?.abort();
   $('folder-new-name').value='';
   $('new-task-modal').hidden=false;
   $('new-task-error').textContent='';

@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 
 from tatai.storage.db import (
@@ -661,10 +662,16 @@ def save_feishu_state(data_dir, state, *, extra_sources=None):
 
 
 class WorktreeStore:
-    """Session worktrees, repository preferences, and durable FIFO launch reservations."""
+    """Session worktrees, launch reservations, and repository integration state."""
+
+    _revision_lock = threading.Lock()
+    _revisions = {}
 
     _SETTINGS_KEY = 'worktree_settings'
-    _SETTINGS_DEFAULTS = {'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True}
+    _SETTINGS_DEFAULTS = {
+        'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
+        'sync_remote_before_deploy': True,
+    }
     _WORKTREE_FIELDS = frozenset({
         'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',
         'host', 'channel', 'managed_by_tower', 'status', 'size_bytes', 'file_count',
@@ -673,9 +680,22 @@ class WorktreeStore:
     _WAITER_FIELDS = frozenset({
         'payload', 'waiting_for', 'status', 'dirty_warning', 'error_message', 'started_at',
     })
+    _INTEGRATION_JOB_FIELDS = frozenset({
+        'state', 'blocker', 'message', 'head_commit', 'merged_commit', 'deploy_requested',
+        'deploy_summary', 'conflict_attempts', 'meta', 'blocked_at', 'completed_at',
+    })
+    _INTEGRATOR_FIELDS = frozenset({
+        'session_id', 'host', 'title', 'active_run_session_id', 'active_batch_id',
+        'status', 'last_deployed_commit', 'meta',
+    })
 
     def __init__(self, data_dir=None):
         self.data_dir = resolve_data_dir(data_dir)
+
+    def write_revision(self):
+        """Return the in-process revision shared by Worktree stores for this data directory."""
+        with self._revision_lock:
+            return self._revisions.get(self.data_dir, 0)
 
     def _settings_with_defaults(self, saved):
         saved = saved if isinstance(saved, dict) else {}
@@ -705,8 +725,9 @@ class WorktreeStore:
             column = field + '_json'
             if column in result:
                 result[field] = json.loads(result.pop(column))
-        if 'managed_by_tower' in result:
-            result['managed_by_tower'] = bool(result['managed_by_tower'])
+        for field in ('managed_by_tower', 'deploy_requested'):
+            if field in result:
+                result[field] = bool(result[field])
         return result
 
     @staticmethod
@@ -727,15 +748,19 @@ class WorktreeStore:
             if read_schema_version(conn) == SCHEMA_VERSION:
                 return [self._decode(row) for row in conn.execute(sql, params)]
 
-        # The first Worktree query can be the first access to a v1 database.
+        # The first Worktree query may need to upgrade an older database.
         with open_db(self.data_dir) as conn:
             return [self._decode(row) for row in conn.execute(sql, params)]
 
     @contextmanager
     def _write(self):
         ensure_migrated(self.data_dir)
-        with open_db(self.data_dir) as conn, write_transaction(conn):
-            yield conn
+        with open_db(self.data_dir) as conn:
+            with write_transaction(conn):
+                yield conn
+            if conn.total_changes:
+                with self._revision_lock:
+                    self._revisions[self.data_dir] = self._revisions.get(self.data_dir, 0) + 1
 
     def _insert(self, table, session_id, values, *, ignore_existing=False):
         now = time.time()
@@ -754,18 +779,19 @@ class WorktreeStore:
             ).fetchone())
 
     @staticmethod
-    def _update_in_tx(conn, table, session_id, values, expected_status):
+    def _update_in_tx(conn, table, record_id, values, expected_status, *,
+                      key='session_id', status_field='status'):
         values = dict(values, updated_at=time.time())
         assignments = ', '.join(f'{key}=?' for key in values)
-        sql = f'UPDATE {table} SET {assignments} WHERE session_id=?'
-        params = (*values.values(), session_id)
+        sql = f'UPDATE {table} SET {assignments} WHERE {key}=?'
+        params = (*values.values(), record_id)
         if expected_status is not None:
-            sql += ' AND status=?'
+            sql += f' AND {status_field}=?'
             params += (expected_status,)
         if conn.execute(sql, params).rowcount != 1:
             return None
         return WorktreeStore._decode(conn.execute(
-            f'SELECT * FROM {table} WHERE session_id=?', (session_id,)
+            f'SELECT * FROM {table} WHERE {key}=?', (record_id,)
         ).fetchone())
 
     def _list(self, table, *, repo_root=None, status=None):
@@ -913,6 +939,266 @@ class WorktreeStore:
                     (error_message, time.time()),
                 )
         return recovered
+
+    def create_integration_job(
+        self, job_id, *, repo_root, worktree_session_id, bound_session_id, turn_key,
+        branch_name, target_branch, state='queued', deploy_requested=False, deploy_summary=None,
+        head_commit=None, blocker=None, message=None, conflict_attempts=0, meta=None,
+        blocked_at=None, completed_at=None,
+    ):
+        """Create a job once per worktree turn and return the existing row on retry."""
+        with self._write() as conn:
+            now = time.time()
+            conn.execute(
+                """INSERT INTO worktree_integration_jobs (
+                       job_id, repo_root, worktree_session_id, bound_session_id, turn_key,
+                       branch_name, target_branch, state, deploy_requested, deploy_summary,
+                       head_commit, blocker, message, conflict_attempts, meta_json,
+                       created_at, updated_at, blocked_at, completed_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(worktree_session_id, turn_key) DO NOTHING""",
+                (job_id, str(repo_root), worktree_session_id, bound_session_id, turn_key,
+                 branch_name, target_branch, state, deploy_requested, deploy_summary,
+                 head_commit, blocker, message, conflict_attempts, _json_dumps({} if meta is None else meta),
+                 now, now, blocked_at, completed_at),
+            )
+            return self._decode(conn.execute(
+                'SELECT * FROM worktree_integration_jobs WHERE worktree_session_id=? AND turn_key=?',
+                (worktree_session_id, turn_key),
+            ).fetchone())
+
+    def get_integration_job(self, job_id):
+        rows = self._read('SELECT * FROM worktree_integration_jobs WHERE job_id=?', (job_id,))
+        return rows[0] if rows else None
+
+    def get_integration_job_by_turn(self, worktree_session_id, turn_key):
+        rows = self._read(
+            'SELECT * FROM worktree_integration_jobs WHERE worktree_session_id=? AND turn_key=?',
+            (worktree_session_id, turn_key),
+        )
+        return rows[0] if rows else None
+
+    def get_latest_integration_job(self, worktree_session_id):
+        rows = self._read(
+            """SELECT * FROM worktree_integration_jobs WHERE worktree_session_id=?
+               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+            (worktree_session_id,),
+        )
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _integration_job_filter(repo_root, worktree_session_id, state, deploy_requested):
+        conditions, params = [], []
+        for column, value in (
+            ('repo_root', str(repo_root) if repo_root is not None else None),
+            ('worktree_session_id', worktree_session_id),
+            ('deploy_requested', deploy_requested),
+        ):
+            if value is not None:
+                conditions.append(f'{column}=?')
+                params.append(value)
+        if state is not None:
+            states = (state,) if isinstance(state, str) else tuple(state)
+            conditions.append('state IN (' + ', '.join('?' for _ in states) + ')' if states else '0')
+            params.extend(states)
+        return (' WHERE ' + ' AND '.join(conditions) if conditions else ''), params
+
+    def list_integration_jobs(self, *, repo_root=None, worktree_session_id=None, state=None,
+                              deploy_requested=None, limit=None):
+        where, params = self._integration_job_filter(repo_root, worktree_session_id, state, deploy_requested)
+        sql = f'SELECT * FROM worktree_integration_jobs{where} ORDER BY created_at, rowid'
+        if limit is not None:
+            sql += ' LIMIT ?'
+            params.append(max(0, int(limit)))
+        return self._read(sql, params)
+
+    def count_integration_jobs(self, *, repo_root=None, worktree_session_id=None, state=None,
+                               deploy_requested=None):
+        where, params = self._integration_job_filter(repo_root, worktree_session_id, state, deploy_requested)
+        rows = self._read(f'SELECT COUNT(*) AS total FROM worktree_integration_jobs{where}', params)
+        return rows[0]['total'] if rows else 0
+
+    def integration_job_stats(self, *, repo_root=None):
+        where, params = self._integration_job_filter(repo_root, None, None, None)
+        rows = self._read(
+            f'SELECT state, COUNT(*) AS total FROM worktree_integration_jobs{where} GROUP BY state', params,
+        )
+        return {row['state']: row['total'] for row in rows}
+
+    def update_integration_job(self, job_id, *, expected_state=None, **fields):
+        with self._write() as conn:
+            return self._update_in_tx(
+                conn, 'worktree_integration_jobs', job_id,
+                self._encode(fields, self._INTEGRATION_JOB_FIELDS), expected_state,
+                key='job_id', status_field='state',
+            )
+
+    def patch_integration_job_meta(self, job_id, updates):
+        with self._write() as conn:
+            row = conn.execute(
+                'SELECT meta_json FROM worktree_integration_jobs WHERE job_id=?', (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            meta = dict(json.loads(row['meta_json']), **updates)
+            return self._update_in_tx(
+                conn, 'worktree_integration_jobs', job_id, {'meta_json': _json_dumps(meta)}, None,
+                key='job_id',
+            )
+
+    @staticmethod
+    def _lease_ttl(lease_ttl):
+        if not _is_finite_number(lease_ttl) or lease_ttl <= 0:
+            raise ValueError('lease_ttl must be a finite positive number')
+        return lease_ttl
+
+    @staticmethod
+    def _cleanup_expired_leases_in_tx(conn, now, repo_root):
+        sql = 'DELETE FROM worktree_repo_leases WHERE expires_at<=?'
+        params = (now,)
+        if repo_root is not None:
+            sql += ' AND repo_root=?'
+            params += (repo_root,)
+        return conn.execute(sql, params).rowcount
+
+    @staticmethod
+    def _acquire_lease_in_tx(conn, repo_root, holder_kind, holder_id, owner_session_id, now, lease_ttl):
+        cursor = conn.execute(
+            """INSERT INTO worktree_repo_leases (
+                   repo_root, holder_kind, holder_id, owner_session_id, acquired_at, heartbeat_at, expires_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repo_root) DO NOTHING""",
+            (repo_root, holder_kind, holder_id, owner_session_id, now, now, now + lease_ttl),
+        )
+        if cursor.rowcount != 1:
+            return None
+        return dict(conn.execute('SELECT * FROM worktree_repo_leases WHERE repo_root=?', (repo_root,)).fetchone())
+
+    def claim_next_integration_job(self, repo_root, *, holder_id=None, lease_ttl=120.0):
+        """Reserve the FIFO head and repository as one SQLite write."""
+        repo_root, ttl = str(repo_root), self._lease_ttl(lease_ttl)
+        with self._write() as conn:
+            now = time.time()
+            self._cleanup_expired_leases_in_tx(conn, now, repo_root)
+            row = conn.execute(
+                """SELECT job_id, worktree_session_id, bound_session_id FROM worktree_integration_jobs
+                   WHERE repo_root=? AND state='queued'
+                     AND NOT EXISTS (SELECT 1 FROM worktree_repo_leases WHERE repo_root=?)
+                   ORDER BY created_at, rowid LIMIT 1""",
+                (repo_root, repo_root),
+            ).fetchone()
+            if row is None:
+                return None
+            job_id = row['job_id']
+            lease = self._acquire_lease_in_tx(
+                conn, repo_root, 'merge', job_id if holder_id is None else holder_id,
+                row['bound_session_id'] or row['worktree_session_id'], now, ttl,
+            )
+            if lease is None:
+                return None
+            job = self._update_in_tx(
+                conn, 'worktree_integration_jobs', job_id,
+                {'state': 'merging', 'blocker': None, 'message': None, 'blocked_at': None}, 'queued',
+                key='job_id', status_field='state',
+            )
+            if job is None:
+                raise RuntimeError(f'Integration job {job_id} could not be claimed')
+            return job
+
+    def acquire_repo_lease(self, repo_root, *, holder_kind, holder_id, owner_session_id=None, lease_ttl=120.0):
+        repo_root, ttl = str(repo_root), self._lease_ttl(lease_ttl)
+        with self._write() as conn:
+            now = time.time()
+            self._cleanup_expired_leases_in_tx(conn, now, repo_root)
+            return self._acquire_lease_in_tx(conn, repo_root, holder_kind, holder_id, owner_session_id, now, ttl)
+
+    def get_repo_lease(self, repo_root):
+        rows = self._read(
+            'SELECT * FROM worktree_repo_leases WHERE repo_root=? AND expires_at>?',
+            (str(repo_root), time.time()),
+        )
+        return rows[0] if rows else None
+
+    def list_repo_leases(self, *, include_expired=False):
+        where = '' if include_expired else ' WHERE expires_at>?'
+        return self._read(f'SELECT * FROM worktree_repo_leases{where} ORDER BY repo_root',
+                          () if include_expired else (time.time(),))
+
+    def repo_lease_stats(self):
+        rows = self._read(
+            'SELECT holder_kind, COUNT(*) AS total FROM worktree_repo_leases WHERE expires_at>? GROUP BY holder_kind',
+            (time.time(),),
+        )
+        return {row['holder_kind']: row['total'] for row in rows}
+
+    def cleanup_expired_repo_leases(self, *, repo_root=None):
+        if not db_exists(self.data_dir):
+            return 0
+        with self._write() as conn:
+            return self._cleanup_expired_leases_in_tx(conn, time.time(), str(repo_root) if repo_root is not None else None)
+
+    def renew_repo_lease(self, repo_root, *, holder_kind, holder_id, lease_ttl=120.0, acquired_at=None):
+        with self._write() as conn:
+            return self._renew_repo_lease_in_tx(conn, repo_root, holder_kind=holder_kind, holder_id=holder_id,
+                                                lease_ttl=lease_ttl, acquired_at=acquired_at)
+
+    def _renew_repo_lease_in_tx(self, conn, repo_root, *, holder_kind, holder_id, lease_ttl, acquired_at=None):
+        now = time.time()
+        sql = """UPDATE worktree_repo_leases SET heartbeat_at=?, expires_at=?
+                 WHERE repo_root=? AND holder_kind=? AND holder_id=? AND expires_at>?"""
+        params = (now, now + self._lease_ttl(lease_ttl), str(repo_root), holder_kind, holder_id, now)
+        if acquired_at is not None:
+            sql += ' AND acquired_at=?'
+            params += (acquired_at,)
+        return conn.execute(sql, params).rowcount == 1
+
+    def release_repo_lease(self, repo_root, *, holder_kind, holder_id, acquired_at=None):
+        with self._write() as conn:
+            sql = 'DELETE FROM worktree_repo_leases WHERE repo_root=? AND holder_kind=? AND holder_id=?'
+            params = (str(repo_root), holder_kind, holder_id)
+            if acquired_at is not None:
+                sql += ' AND acquired_at=?'
+                params += (acquired_at,)
+            return conn.execute(sql, params).rowcount == 1
+
+    def upsert_repo_integrator(self, repo_root, session_id, *, title, **fields):
+        values = self._encode(dict(fields, session_id=session_id, title=title), self._INTEGRATOR_FIELDS)
+        assignments = ', '.join(f'{key}=excluded.{key}' for key in (*values, 'updated_at'))
+        with self._write() as conn:
+            now = time.time()
+            values.update(repo_root=str(repo_root), created_at=now, updated_at=now)
+            placeholders = ', '.join('?' for _ in values)
+            conn.execute(
+                f"""INSERT INTO worktree_repo_integrators ({', '.join(values)}) VALUES ({placeholders})
+                    ON CONFLICT(repo_root) DO UPDATE SET {assignments}""",
+                tuple(values.values()),
+            )
+            return self._decode(conn.execute(
+                'SELECT * FROM worktree_repo_integrators WHERE repo_root=?', (str(repo_root),),
+            ).fetchone())
+
+    def get_repo_integrator(self, repo_root):
+        rows = self._read('SELECT * FROM worktree_repo_integrators WHERE repo_root=?', (str(repo_root),))
+        return rows[0] if rows else None
+
+    def get_repo_integrator_by_session(self, session_id):
+        rows = self._read('SELECT * FROM worktree_repo_integrators WHERE session_id=?', (session_id,))
+        return rows[0] if rows else None
+
+    def list_repo_integrators(self, *, status=None):
+        return self._list('worktree_repo_integrators', status=status)
+
+    def update_repo_integrator(self, repo_root, *, expected_status=None, **fields):
+        with self._write() as conn:
+            return self._update_in_tx(
+                conn, 'worktree_repo_integrators', str(repo_root),
+                self._encode(fields, self._INTEGRATOR_FIELDS), expected_status, key='repo_root',
+            )
+
+    def delete_repo_integrator(self, repo_root):
+        with self._write() as conn:
+            return conn.execute(
+                'DELETE FROM worktree_repo_integrators WHERE repo_root=?', (str(repo_root),),
+            ).rowcount == 1
 
 
 def get_worktree_store(data_dir=None):

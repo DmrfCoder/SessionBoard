@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import tempfile
 import threading
 import unittest
@@ -57,6 +58,7 @@ class RelayServerTest(unittest.TestCase):
         self.relay = _RunningRelay()
         self.local = LocalService()
         self.data_dir = tempfile.mkdtemp(prefix='tower-relay-srv-')
+        self.addCleanup(shutil.rmtree, self.data_dir, True)
         self.services = []
         self.devices = []
 

@@ -3,6 +3,17 @@
 // (e.g. en-US) can drop in without touching rendering code.
 
 export const ZH_CN = {
+  integratorDock: {
+    title: '集成与发布',
+    expand: '展开集成与发布',
+    collapse: '收起集成与发布',
+    blocked: '{count} 个受阻',
+    deploying: '{count} 个发布中',
+    queued: '{count} 个排队',
+    pendingMerge: '待合回 {count}',
+    pendingDeploy: '待部署 {count}',
+    idle: '全部空闲',
+  },
   common: {
     all: '全部',
     close: '关闭',
@@ -167,6 +178,10 @@ export const ZH_CN = {
     copyAria: '复制代码块',
     expandLines: '展开全部（共 {count} 行）',
     collapseLines: '收起',
+    htmlVisualTitle: 'HTML 交互图',
+    htmlVisualFailed: '交互图加载失败',
+    svgLang: 'SVG · 矢量图',
+    svgAlt: 'SVG 图表预览',
     mermaidLang: 'mermaid · 图表',
     mermaidPreview: '预览',
     mermaidSource: '源码',
@@ -175,6 +190,11 @@ export const ZH_CN = {
     mermaidAlt: 'Mermaid 图表预览',
     mermaidViewSwitchAria: '切换图表预览与源码',
     mermaidScrollHint: '左右滑动查看 · 点图放大',
+    mermaidLoading: '图表加载中…',
+    mermaidTimeout: '图表加载超时',
+    mermaidSyntax: '图表语法异常',
+    mermaidFailed: '图表渲染失败',
+    mermaidRetry: '重试',
   },
   filePreview: {
     copyContent: '复制全文',

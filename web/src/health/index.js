@@ -3,6 +3,7 @@
 // hook-spool pending events, Remote Relay & Feishu channel health, and one-click repair/reconnect.
 
 import {
+  createLatestSettingsLoad,
   fetchAdminHealth,
   installHostHooks,
   reconnectFeishu,
@@ -59,6 +60,7 @@ export function createHealth({
   let busyAction = null;
   let feedback = null;
   let keydownHandler = null;
+  const latestLoad = createLatestSettingsLoad();
 
   const hooks = {onNotify, onOpenSettings, onSummaryChange};
 
@@ -82,6 +84,9 @@ export function createHealth({
   }
 
   async function refreshSummary() {
+    if (loading) return health;
+    const {signal, isCurrent} = latestLoad.start();
+    const transport = net.transport;
     if (remoteNow()) {
       const remoteSummary = {
         overall_status: 'ok',
@@ -96,7 +101,8 @@ export function createHealth({
     }
     if (capabilities && capabilities.get().console === false) return null;
     try {
-      const res = await fetchAdminHealth(net, {probe: false, refresh: false});
+      const res = await fetchAdminHealth(net, {probe: false, refresh: false, signal});
+      if (!isCurrent() || transport !== net.transport || remoteNow()) return null;
       if (res.ok) {
         capabilities?.set({console: true, pin: true});
         applySummary(res.data);
@@ -112,31 +118,39 @@ export function createHealth({
   }
 
   async function load({probe = true, refresh = false} = {}) {
+    const {signal, isCurrent} = latestLoad.start();
+    const transport = net.transport;
+    const applies = () => isCurrent() && transport === net.transport && !remoteNow();
     if (remoteNow()) {
       loading = false;
       renderBody();
       return null;
     }
     loading = true;
+    if (feedback?.tone === 'error') feedback = null;
     renderBody();
     try {
-      const res = await fetchAdminHealth(net, {probe, refresh});
+      const res = await fetchAdminHealth(net, {probe, refresh, signal});
+      if (!applies()) return null;
       if (res.ok) {
         applySummary(res.data);
       } else {
         feedback = {text: errorMessage(res, '获取健康状态失败'), tone: 'error'};
       }
-    } catch {
-      feedback = {text: '获取健康状态失败，请检查本地服务连接', tone: 'error'};
+    } catch (error) {
+      if (applies()) feedback = {text: error.message || '获取健康状态失败，请检查本地服务连接', tone: 'error'};
     } finally {
-      loading = false;
-      renderBody();
+      if (isCurrent()) {
+        loading = false;
+        renderBody();
+      }
     }
     return health;
   }
 
   async function runRepairHost(hostId, action = 'repair') {
     if (remoteNow() || busyAction) return;
+    const transport = net.transport;
     busyAction = `${hostId}:${action}`;
     feedback = null;
     renderBody();
@@ -148,13 +162,14 @@ export function createHealth({
         const label = HOST_DISPLAY_NAMES[hostId] || hostId;
         feedback = {text: `${label} ${action === 'install' ? '插件已安装' : '钩子与插件已重装修复'}`, tone: 'ok'};
         hooks.onNotify?.(feedback.text, 'ok');
-        await load({probe: true, refresh: true});
+        if (isOpen && transport === net.transport) void load({probe: true, refresh: true});
         return;
       }
       feedback = {text: errorMessage(res, '修复宿主插件失败'), tone: res.status === 409 ? 'warn' : 'error'};
-    } catch {
-      feedback = {text: '修复请求发送失败', tone: 'error'};
+    } catch (error) {
+      feedback = {text: error.message || '修复请求发送失败', tone: 'error'};
     } finally {
+      if (feedback?.tone === 'error' || feedback?.tone === 'warn') hooks.onNotify?.(feedback.text, 'error');
       busyAction = null;
       renderBody();
     }
@@ -162,6 +177,7 @@ export function createHealth({
 
   async function runReconnect(target) {
     if (remoteNow() || busyAction) return;
+    const transport = net.transport;
     busyAction = `reconnect:${target}`;
     feedback = null;
     renderBody();
@@ -170,13 +186,14 @@ export function createHealth({
       if (res.ok) {
         feedback = {text: target === 'remote' ? '已触发远程中继重新连接' : '已触发飞书长连接重新连接', tone: 'ok'};
         hooks.onNotify?.(feedback.text, 'ok');
-        await load({probe: false, refresh: false});
+        if (isOpen && transport === net.transport) void load({probe: false, refresh: false});
         return;
       }
       feedback = {text: errorMessage(res, '重新连接失败'), tone: 'error'};
-    } catch {
-      feedback = {text: '重新连接请求失败', tone: 'error'};
+    } catch (error) {
+      feedback = {text: error.message || '重新连接请求失败', tone: 'error'};
     } finally {
+      if (feedback?.tone === 'error' || feedback?.tone === 'warn') hooks.onNotify?.(feedback.text, 'error');
       busyAction = null;
       renderBody();
     }
@@ -450,12 +467,21 @@ export function createHealth({
     }
 
     if (loading && !health) {
-      bodyEl.append(el(doc, 'div', {className: 'cn-loading', text: '正在执行四家宿主、通道与钩子健康检查…'}));
+      bodyEl.append(el(doc, 'div', {className: 'cn-skeleton', attrs: {role: 'status', 'aria-busy': 'true'}},
+        el(doc, 'span', {className: 'cn-muted', text: '正在执行宿主、通道与钩子健康检查…'}),
+        ...[1, 2, 3].map(() => el(doc, 'span', {className: 'cn-skeleton-line', attrs: {'aria-hidden': 'true'}})),
+      ));
       return;
     }
 
     if (!health) {
-      bodyEl.append(noticeBox(doc, '未能读取健康诊断数据，请点击「重新检测」。', 'error'));
+      bodyEl.append(el(doc, 'button', {
+        type: 'button',
+        className: 'cn-btn cn-btn-secondary',
+        text: '重新检测',
+        dataset: {action: 'health-refresh'},
+        on: {click: () => load({probe: true, refresh: true})},
+      }));
       return;
     }
 
@@ -478,8 +504,9 @@ export function createHealth({
         el(doc, 'button', {
           type: 'button',
           className: 'cn-btn cn-btn-secondary',
-          disabled: loading || Boolean(busyAction),
-          text: loading ? '检测中…' : '重新检测（实时探测）',
+          disabled: Boolean(busyAction),
+          attrs: {'aria-busy': String(loading)},
+          text: loading ? '正在检测，点击重新开始' : '重新检测（实时探测）',
           dataset: {action: 'health-refresh'},
           on: {click: () => load({probe: true, refresh: true})},
         }),
@@ -560,6 +587,8 @@ export function createHealth({
   }
 
   function close() {
+    latestLoad.cancel();
+    loading = false;
     if (!isOpen) return;
     isOpen = false;
     if (keydownHandler) {
@@ -578,6 +607,7 @@ export function createHealth({
   return {
     open,
     close,
+    destroy: close,
     load,
     refreshSummary,
     bindHooks,

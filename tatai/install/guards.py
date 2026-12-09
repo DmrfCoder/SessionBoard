@@ -18,7 +18,9 @@ class ActiveTeamRunsError(RuntimeError):
 
 
 def _query_team_session_rows(db_path):
-    base_uri = db_path.resolve().as_uri()
+    db_path = db_path.resolve()
+    read_uri = f'{db_path.as_uri()}?mode=ro'
+    wal = db_path.with_name(db_path.name + '-wal')
 
     def query(uri):
         with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
@@ -29,17 +31,38 @@ def _query_team_session_rows(db_path):
                 'FROM team_sessions ORDER BY updated_at DESC'
             ).fetchall()
 
+    def checkpointed_snapshot():
+        try:
+            if wal.stat().st_size != 0:
+                return None
+        except FileNotFoundError:
+            pass
+        # Also detect commits checkpointed into the main file during the read.
+        info = db_path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    for delay in (0.05, 0.1):
+        try:
+            return query(read_uri)
+        except sqlite3.OperationalError:
+            time.sleep(delay)
+
     try:
-        return query(f'{base_uri}?mode=ro')
+        return query(read_uri)
     except sqlite3.OperationalError:
         # An immutable reader can miss uncheckpointed commits in a live WAL.
-        wal = db_path.with_name(db_path.name + '-wal')
-        if wal.exists():
+        snapshot = checkpointed_snapshot()
+        if snapshot is None:
             raise
-        rows = query(f'{base_uri}?mode=ro&immutable=1')
-        if wal.exists():
-            return query(f'{base_uri}?mode=ro')
-        return rows
+        try:
+            rows = query(f'{read_uri}&immutable=1')
+        except sqlite3.OperationalError:
+            if checkpointed_snapshot() == snapshot:
+                raise
+        else:
+            if checkpointed_snapshot() == snapshot:
+                return rows
+        return query(read_uri)
 
 
 def _resolve_active_role_name(config, state, active_role_id):

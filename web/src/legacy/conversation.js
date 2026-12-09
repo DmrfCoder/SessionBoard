@@ -1,6 +1,13 @@
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 let pendingCacheLoad=null;
+const CACHE_LOADING_GRACE_MS=100;
+let conversationLoadingTimer=null;
+
+function cancelConversationLoading(){
+  if(conversationLoadingTimer!==null)clearTimeout(conversationLoadingTimer);
+  conversationLoadingTimer=null
+}
 
 function loadingConversationNode(text){
   if(typeof document==='undefined'||typeof document.createElement!=='function')return empty(text||'正在加载对话内容…');
@@ -35,6 +42,8 @@ function loadingConversationNode(text){
 
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
+  cancelConversationLoading();
+  if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
@@ -44,13 +53,23 @@ function applyCachedConversation(id,entry){
 }
 
 function showCachedConversation(id,generation=selectionGeneration){
+  if(generation!==selectionGeneration||selected!==id)return Promise.resolve(false);
+  cancelConversationLoading();
   const peeked=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
   if(applyCachedConversation(id,peeked)){
     pendingCacheLoad=null;
     return Promise.resolve(true)
   }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
-  else messages.replaceChildren(loadingConversationNode('正在加载对话内容…'));
+  else{
+    messages.replaceChildren();
+    conversationLoadingTimer=setTimeout(()=>{
+      conversationLoadingTimer=null;
+      if(generation!==selectionGeneration||selected!==id||shownRevision>=0||serverMessages.length
+        ||(typeof optimisticItems==='function'&&optimisticItems(id).length))return;
+      messages.replaceChildren(loadingConversationNode('正在加载对话内容…'))
+    },CACHE_LOADING_GRACE_MS);
+  }
   const loader=(async()=>{
     try{
       if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
@@ -80,15 +99,20 @@ function showCachedConversation(id,generation=selectionGeneration){
 }
 
 function conversationIsRunning(task,status){
-  return task?.team?.enabled?task.team.status==='running':task?.status==='running'||['starting','running'].includes(status)
+  if(task?.worktree_deploy_running===true)return true;
+  if(task?.team?.enabled){
+    if(['failed','canceled'].includes(status))return false;
+    return task.team.status==='running'
+  }
+  return task?.status==='running'||['starting','running'].includes(status)
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
-  if(questionPrompt)return false;
+  if(questionPrompt||item.worktree_deploy_child===true||item.worktree_conflict_child===true)return false;
   const meta=item.team_meta;
   const kind=meta?.kind||item.kind;
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
@@ -192,6 +216,7 @@ function renderTeamOrchestrationGroup(groups,nodes,inProgress,keep){
 function hasTeamFinalReplyAfter(groups,end){
   for(let i=end;i<groups.length;i++){
     const group=groups[i];
+    if(group.conflictProcess)continue;
     const first=group.items?.[0];
     if(first?.team_meta?.kind==='user_confirmation')continue;
     if(group.optimistic||first?.role==='user')break;
@@ -205,10 +230,32 @@ function hasTeamFinalReplyAfter(groups,end){
   return false
 }
 
-function groupTeamOrchestration(groups,nodes,liveGroup,keep){
+function groupConversationFolds(groups,nodes,liveGroup,keep,currentTask){
   const result=[];
+  const batchSegments=new Map();
+  const conflictSegments=new Map();
+  const latestConflictStep=groups.findLast(group=>group.conflictProcess&&!group.conflictInteraction);
   let start=0;
   while(start<groups.length){
+    const conflictGroup=groups[start].conflictProcess;
+    if(conflictGroup){
+      const steps=[],body=[],confirmations=[];
+      let end=start;
+      while(groups[end]?.conflictProcess===conflictGroup){
+        const step=groups[end];
+        if(step.conflictInteraction)confirmations.push(nodes[end]);
+        else{steps.push(step);body.push(nodes[end])}
+        end++
+      }
+      if(steps.length){
+        const segment=conflictSegments.get(conflictGroup)||0;
+        conflictSegments.set(conflictGroup,segment+1);
+        result.push(renderWorktreeConflictProcess(steps,body,keep,currentTask,steps.at(-1)===latestConflictStep,segment));
+      }
+      result.push(...confirmations);
+      start=end;
+      continue
+    }
     let end=start,team=false;
     // An ordinary process run joins only when it touches a team step in the same run.
     while(groups[end]?.processLike||groups[end]?.orchestration){
@@ -216,20 +263,159 @@ function groupTeamOrchestration(groups,nodes,liveGroup,keep){
       end++;
     }
     if(end===start)end++;
-    const children=nodes.slice(start,end);
-    if(team){
+    if(groups[start].deployProcess){
+      const deployGroup=groups[start].deployProcess;
+      while(groups[end]?.deployProcess===deployGroup)end++;
+      let segment=groups[start].start;
+      if(groups[start].batchSeq){
+        segment=batchSegments.get(deployGroup)||0;
+        batchSegments.set(deployGroup,segment+1)
+      }
+      result.push(renderWorktreeDeployProcess(groups[start],nodes.slice(start,end),keep,segment));
+    }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
-      result.push(renderTeamOrchestrationGroup(steps,children,live&&!hasTeamFinalReplyAfter(groups,end),keep));
-    }else result.push(...children);
+      result.push(renderTeamOrchestrationGroup(steps,nodes.slice(start,end),live&&!hasTeamFinalReplyAfter(groups,end),keep));
+    }else result.push(...nodes.slice(start,end));
     start=end;
   }
   return result
 }
 
+let pendingWorktreeBatch=null;
+
+function openWorktreeBatch(sessionId,batchId,batchSeq){
+  pendingWorktreeBatch=batchId||batchSeq?{sessionId,batchId,batchSeq,epoch:worktreeEpoch()}:null;
+  navigateToTask(sessionId);
+  if(typeof revealIntegratorDock==='function')revealIntegratorDock(sessionId)
+}
+
+function scrollToPendingWorktreeBatch(){
+  const target=pendingWorktreeBatch;
+  if(!target)return;
+  if(selected!==target.sessionId||target.epoch!==worktreeEpoch()){
+    pendingWorktreeBatch=null;
+    return
+  }
+  const card=[...messages.children].findLast(node=>target.batchId
+    ?node.dataset.batchId===target.batchId:node.dataset.batchSeq===String(target.batchSeq));
+  if(!card)return;
+  pendingWorktreeBatch=null;
+  const scroll=()=>{
+    if(selected===target.sessionId&&target.epoch===worktreeEpoch()&&card.parentNode===messages){
+      card.tabIndex=-1;
+      card.focus?.({preventScroll:true});
+      card.scrollIntoView({block:'nearest'})
+    }
+  };
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(scroll);
+  else scroll()
+}
+
+function renderWorktreeDeployProcess(group,nodes,keep,segment){
+  const foldKey=selected+':'+group.deployProcess+':'+segment;
+  keep.add(foldKey);
+  let cached=messageNodes.get(foldKey);
+  if(!cached){
+    const node=document.createElement('details');
+    node.className='worktree-deploy-process process-details';
+    node.dataset.foldKey=foldKey;
+    node.dataset.scrollKey=foldKey;
+    node.open=readFoldExpanded(foldKey)===true;
+    node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
+    const summary=document.createElement('summary');
+    summary.className='process-summary';
+    summary.textContent=group.batchKind==='troubleshoot'?'排查过程':
+      group.batchSeq?worktreeBatchName(group.batchSeq)+'部署过程':'主干部署过程';
+    const body=document.createElement('div');
+    body.className='worktree-deploy-process-body process-list';
+    node.append(summary,body);
+    cached={node,body};
+    messageNodes.set(foldKey,cached)
+  }
+  syncConversationChildren(cached.body,nodes);
+  return cached.node
+}
+
+function worktreeConflictStatus(task){
+  const auto=task?.worktree?.auto_merge;
+  const job=task?.worktree?.latest_integration_job;
+  const sameJob=!auto?.job_id||!job?.job_id||auto.job_id===job.job_id;
+  return {
+    running:task?.worktree_conflict_running===true,
+    state:auto?.state||job?.state,
+    blocker:auto?.blocker||(sameJob?job?.blocker:null),
+    requestId:auto?.request_id||(sameJob?job?.meta?.request_id:null),
+    attempt:auto?.attempt||(sameJob?job?.conflict_attempts:null)
+  }
+}
+
+function renderWorktreeConflictProcess(groupSteps,nodes,keep,currentTask,isLatestConflictGroup,segment){
+  const group=groupSteps[0].conflictProcess;
+  const foldKey=selected+':'+group+':'+segment;
+  const items=groupSteps.map(step=>step.items[0]);
+  const trigger=items.find(item=>item.worktree_conflict_trigger===true)||items[0];
+  const last=items.findLast(item=>item.worktree_conflict_state);
+  let state=last?.worktree_conflict_state||'completed';
+  const attempt=trigger.worktree_conflict_attempt;
+  if(isLatestConflictGroup){
+    const live=worktreeConflictStatus(currentTask);
+    const identified=group!=='conflict:default'&&!group.startsWith('conflict:idx:');
+    const matching=live.requestId&&identified?group==='conflict:'+live.requestId
+      :(!attempt||!live.attempt||Number(attempt)===Number(live.attempt));
+    if(matching){
+      if(live.running||['conflict_returning','resolving_conflict'].includes(live.state))state='running';
+      else if(live.state==='blocked'&&(live.attempt||live.requestId||!live.blocker||['merge_conflict','conflict_limit_reached'].includes(live.blocker)))state='blocked';
+      else if(live.state==='merged'||(live.attempt&&['queued','pending','merging'].includes(live.state)))state='completed';
+    }
+  }
+  keep.add(foldKey);
+  let cached=messageNodes.get(foldKey);
+  if(!cached){
+    const node=worktreeNode('details','','worktree-conflict-process process-details');
+    node.dataset.foldKey=foldKey;
+    node.dataset.scrollKey=foldKey;
+    node.open=readFoldExpanded(foldKey)===true;
+    node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
+    const summary=worktreeNode('summary','','process-summary worktree-conflict-summary');
+    const dot=worktreeNode('span','','worktree-conflict-dot');
+    const title=worktreeNode('span','','worktree-conflict-title');
+    const meta=worktreeNode('span','','worktree-conflict-meta');
+    const arrow=worktreeNode('span','','worktree-conflict-arrow');
+    dot.setAttribute('aria-hidden','true');
+    arrow.setAttribute('aria-hidden','true');
+    summary.append(dot,title,meta,arrow);
+    const body=worktreeNode('div','','worktree-conflict-process-body process-list');
+    node.append(summary,body);
+    cached={node,title,meta,body};
+    messageNodes.set(foldKey,cached)
+  }
+  cached.node.dataset.state=state;
+  const title=(trigger.worktree_conflict_manual?'合回解冲突':'自动合回解冲突')+
+    ({running:'中',completed:'已完成',blocked:'未完成'}[state]||'');
+  const files=worktreeList(trigger.worktree_conflict_files);
+  const meta=[attempt?'第 '+attempt+' 次':'',files.length?files.length+' 个冲突文件':trigger.worktree_conflict_branch].filter(Boolean).join(' · ');
+  if(cached.title.textContent!==title)cached.title.textContent=title;
+  if(cached.meta.textContent!==meta)cached.meta.textContent=meta;
+  syncConversationChildren(cached.body,nodes);
+  return cached.node
+}
+
+let lastConversationRender=null;
+
+function syncWorktreeConflictConversation(task){
+  const previous=lastConversationRender;
+  if(!previous||previous.id!==task?.session_id||!serverMessages.length||
+    (typeof selectionGeneration!=='undefined'&&previous.generation!==selectionGeneration))return;
+  const status=worktreeConflictStatus(task);
+  if((status.running||previous.conflict.length)&&JSON.stringify(status)!==previous.conflictStatus)renderConversation();
+}
+
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
+  const conflictStatus=worktreeConflictStatus(currentTask);
+  const conflictRunning=conflictStatus.running;
   if(typeof reconcileTeamGateFromMessages==='function'&&reconcileTeamGateFromMessages(currentTask)){
     if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
     renderTeamGateRulingState(selected);
@@ -244,6 +430,14 @@ function renderConversation(){
     const isTeamCard=teamConversationCards.has(kind);
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
     const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
+    const confirmation=kind==='user_confirmation'||rawItem.kind==='user_confirmation';
+    const conflictProcess=rawItem.worktree_conflict_child===true?rawItem.worktree_conflict_group||'conflict:default'
+      :confirmation&&groups.at(-1)?.conflictProcess;
+    const deployChild=rawItem.worktree_deploy_child===true;
+    const batchProcess=deployChild&&currentTask?.is_repo_integrator===true&&
+      (rawItem.batch_id||rawItem.batch_seq);
+    const deployProcess=deployChild&&rawItem.role!=='user'&&!isWorktreeDeployFinal(rawItem)&&
+      (batchProcess?'batch:'+batchProcess:rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -251,8 +445,17 @@ function renderConversation(){
     }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
       item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
         ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
-    }else if(kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
+    }else if(!deployChild&&kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
       item={...rawItem,phase:'final_answer'};
+    }
+    if(conflictProcess||deployChild){
+      const conflictInteraction=!!conflictProcess&&rawItem.worktree_conflict_trigger!==true&&(questionPrompt||confirmation);
+      const processEntryOnly=!!(deployProcess||conflictProcess)&&!isTeamCard&&!boundary&&!questionPrompt&&
+        item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
+        item.worktree_conflict_trigger!==true&&!item.team_meta?.changed_files?.length&&!item.next_step?.active;
+      groups.push({key:'server-'+index,start:index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
+        batchSeq:batchProcess&&item.batch_seq,batchKind:item.batch_kind,items:[item]});
+      continue
     }
     const orchestration=isTeamOrchestrationItem(item,questionPrompt);
     const process=!isTeamCard&&!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
@@ -266,7 +469,8 @@ function renderConversation(){
     }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
-  const sessionRunning=conversationIsRunning(currentTask,typeof followup!=='undefined'?followup?.status:null);
+  const activeFollowupForConv=(typeof followup!=='undefined'&&followup&&!(typeof isStaleFollowup==='function'&&isStaleFollowup(currentTask,followup)))?followup:null;
+  const sessionRunning=conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
@@ -296,7 +500,8 @@ function renderConversation(){
   }
   let latestUserTimeSec=0;
   for(const m of serverMessages){
-    if(m?.role==='user'&&m.team_meta?.kind!=='user_confirmation'){
+    if(m?.role==='user'&&m.worktree_conflict_child!==true&&m.worktree_deploy_child!==true&&
+      m.team_meta?.kind!=='user_confirmation'&&m.kind!=='user_confirmation'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
@@ -322,7 +527,7 @@ function renderConversation(){
       continue
     }
     const base=Number.isInteger(item.baselineCount)?item.baselineCount:null;
-    const at=groups.findIndex(other=>{
+    let at=groups.findIndex(other=>{
       if(other.optimistic){
         const otherTime=parseMsgTimeSec(other.optimistic.createdAt);
         if(!SETTLED_STATES.has(other.optimistic.state)){
@@ -344,21 +549,24 @@ function renderConversation(){
       }
       return false
     });
+    const conflictGroup=groups[at-1]?.conflictProcess;
+    if(conflictGroup)while(groups[at]?.conflictProcess===conflictGroup)at++;
     groups.splice(at<0?groups.length:at,0,group)
   }
   let nodes=[];
   const keep=new Set();
   const extraLastMs=typeof latestServerMessageMs==='function'?latestServerMessageMs(currentTask):0;
   const liveStaleSec=sessionRunning&&typeof runningStaleSeconds==='function'?runningStaleSeconds(currentTask,Date.now(),extraLastMs):0;
-  const liveSubagents=sessionRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
-  const liveMetricsInfo=sessionRunning&&typeof liveTurnMetricsInfo==='function'?liveTurnMetricsInfo(currentTask,Date.now()):null;
+  const liveSubagents=sessionRunning&&!conflictRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
+  const liveMetricsInfo=sessionRunning&&!conflictRunning&&typeof liveTurnMetricsInfo==='function'?liveTurnMetricsInfo(currentTask,Date.now()):null;
   const liveMetricsText=liveMetricsInfo?.text||'';
   const liveMetricsTitle=liveMetricsInfo?.title||'';
   let attachedLiveSubagents=false;
   let hasLiveProcess=false;
+  const business=[],conflict=[];
   for(const group of groups){
     keep.add(group.key);
-    const isLive=!!(group.process&&sessionRunning&&group===lastServerGroup);
+    const isLive=!!(group.process&&sessionRunning&&!conflictRunning&&group===lastServerGroup);
     if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
@@ -366,8 +574,10 @@ function renderConversation(){
     const teamPauseSig = currentTask?.team
       ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}`
       : '';
+    const turnSignatures=group.conflictProcess&&!group.conflictInteraction?conflict:business;
     const signatures=(group.items||[group.optimistic]).map(item=>{
       const base=JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value);
+      turnSignatures.push(base);
       return item?.team_meta?.kind==='checkpoint'?`${base}|cp:${teamPauseSig}`:base;
     });
     let cached=messageNodes.get(group.key);
@@ -384,7 +594,8 @@ function renderConversation(){
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
-      const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
+      const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
+        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
@@ -410,14 +621,14 @@ function renderConversation(){
     }
     nodes.push(cached.node);
   }
-  if(groups.some(group=>group.orchestration)){
+  if(groups.some(group=>group.orchestration||group.deployProcess||group.conflictProcess)){
     // An explanation or a submitted card reply can interrupt the stream while the team still runs.
-    const liveGroup=currentTask?.team?.enabled&&sessionRunning?groups.findLast(group=>{
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning&&!conflictRunning&&currentTask.team.status==='running'?groups.findLast(group=>{
       const first=group.items?.[0];
       return first&&first.kind!=='compaction'&&first.team_meta?.kind!=='user_confirmation'&&
         (!group.questionPrompt||first.phase==='final_answer');
     }):null;
-    nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
+    nodes=groupConversationFolds(groups,nodes,liveGroup,keep,currentTask);
   }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
     const subKey='live-subagents';
@@ -451,43 +662,134 @@ function renderConversation(){
     }
   }
   if(!nodes.length)nodes.push(empty(uiText('conversation.empty','还没有可显示的文字消息。')));
+  let businessNodeIndex=0;
+  const conflictView=[conflictRunning];
+  for(const node of nodes){
+    if(node.classList?.contains?.('worktree-conflict-process')){
+      node.dataset.viewportKey=node.dataset.foldKey;
+      conflictView.push(node.dataset.state);
+    }else if(node.dataset){
+      node.dataset.viewportKey='business:'+businessNodeIndex++;
+    }
+  }
   syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
-  conversationScroller.afterRender();
+  const previous=lastConversationRender;
+  const generation=typeof selectionGeneration==='undefined'?null:selectionGeneration;
+  const sameMessages=(before,after)=>before.length===after.length&&before.every((sig,index)=>sig===after[index]);
+  const conflictStatusSignature=JSON.stringify(conflictStatus);
+  const preserveViewport=!!(previous?.id===selected&&previous.generation===generation&&previous.finalOnly===finalOnly&&
+    previous.provider===provider&&business.length&&sameMessages(previous.business,business)&&
+    (previous.preserveViewport||!sameMessages(previous.conflict,conflict)||
+      !sameMessages(previous.conflictView,conflictView)));
+  lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
+    conflictStatus:conflictStatusSignature,preserveViewport};
+  conversationScroller.afterRender({preserveViewport});
+  scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }
 
 const markedReadStamps=new Map();
+const READ_SETTLE_MS=5000;
+let scopedReadChannel;
 
-async function markRead(id){
-  if(!id)return;
-  const inflight=typeof readingIds!=='undefined'?readingIds:null;
-  if(inflight?.has(id))return;
-  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  const stamp=task?.content_stamp||null,wasUnread=!!task?.unread;
-  inflight?.add(id);
-  if(task&&task.unread){
-    task.unread=false;
-    if(typeof renderList==='function')renderList()
+function readScope(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function readMatches(task,entry){
+  return !!task&&task.status===entry.status&&(task.content_stamp||null)===entry.stamp
+}
+
+function applyMarkedReadStamps(items,scope=readScope(),authoritative=true,startedAt=Date.now()){
+  for(const [key,entry] of markedReadStamps){
+    if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)markedReadStamps.delete(key);
   }
-  let ok=false;
-  try{
-    const response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    ok=!!response?.ok
-  }catch(e){}finally{
-    inflight?.delete(id)
-  }
-  const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  if(ok){
-    if(stamp)markedReadStamps.set(id,stamp);
-    if(typeof broadcastSessionRead==='function')broadcastSessionRead(id,stamp);
-    if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
-      current.unread=false;
-      if(typeof renderList==='function')renderList()
+  return items.map(task=>{
+    if(!task)return task;
+    const key=scope+task.session_id;
+    const entry=markedReadStamps.get(key);
+    if(!entry)return task;
+    if(authoritative&&entry.settled&&(!readMatches(task,entry)||!task.unread)){
+      markedReadStamps.delete(key);
+      return task
     }
-  }else if(wasUnread&&current&&current.status==='completed'){
-    current.unread=true;
-    if(typeof renderList==='function')renderList()
-  }
+    return task.unread&&readMatches(task,entry)?{...task,unread:false}:task
+  })
+}
+
+function confirmedReadSnapshot(task,scope=readScope()){
+  const entry=task&&markedReadStamps.get(scope+task.session_id);
+  if(!entry||!readMatches(task,entry))return task;
+  return {...task,unread:entry.settled?false:entry.wasUnread}
+}
+
+function redrawMarkedReads(){
+  if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
+  if(typeof renderListPreservingTitleInput==='function')renderListPreservingTitleInput();
+  else if(typeof renderList==='function')renderList()
+}
+
+function syncScopedSessionReads(){
+  if(scopedReadChannel||typeof BroadcastChannel!=='function')return scopedReadChannel;
+  try{
+    const channel=new BroadcastChannel('tatai.scoped-read-sync');
+    channel.unref?.();
+    channel.onmessage=({data})=>{
+      if(data?.scope!==readScope()||typeof data.id!=='string')return;
+      const task=tasks.find(item=>item.session_id===data.id);
+      const key=data.scope+data.id;
+      if(readMatches(task,data)&&task.unread&&!markedReadStamps.has(key)){
+        const {scope,stamp,status}=data;
+        markedReadStamps.set(key,{scope,stamp,status,settled:true,expiresAt:Date.now()+READ_SETTLE_MS});
+        task.unread=false;
+        redrawMarkedReads()
+      }
+      if(typeof kick==='function')kick()
+    };
+    scopedReadChannel=channel
+  }catch(e){}
+  return scopedReadChannel
+}
+
+function markRead(id,{quiet=false,redraw=true}={}){
+  const task=tasks.find(item=>item.session_id===id);
+  if(!id||!task)return Promise.resolve(false);
+  const scope=readScope(),key=scope+id;
+  if(readingIds.has(key))return markedReadStamps.get(key).request;
+  const entry={scope,stamp:task.content_stamp||null,status:task.status,wasUnread:!!task.unread,settled:false};
+  readingIds.add(key);
+  markedReadStamps.set(key,entry);
+  task.unread=false;
+  entry.request=(async()=>{
+    try{
+      const response=await fetch('/api/sessions/'+id+'/read',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:globalThis.AbortSignal?.timeout?.(20000)
+      });
+      if(!response?.ok)throw Error('HTTP '+response?.status);
+      entry.settled=true;
+      entry.expiresAt=Date.now()+READ_SETTLE_MS;
+      if(typeof updateComputerSnapshotTask==='function'){
+        updateComputerSnapshotTask(scope,id,item=>{if(readMatches(item,entry))item.unread=false})
+      }
+      try{syncScopedSessionReads()?.postMessage({scope,id,stamp:entry.stamp,status:entry.status})}catch(e){}
+      return true
+    }catch(error){
+      markedReadStamps.delete(key);
+      if(scope===readScope()){
+        const current=tasks.find(item=>item.session_id===id);
+        if(readMatches(current,entry))current.unread=entry.wasUnread;
+        if(redraw)redrawMarkedReads()
+      }
+      if(!quiet){
+        const message='标为已读失败，请重试';
+        if(typeof reportSessionMutationError==='function')reportSessionMutationError(message,scope);
+        else globalThis.Tatai?.toast?.show?.(message,'error')
+      }
+      return false
+    }finally{readingIds.delete(key)}
+  })();
+  if(redraw)redrawMarkedReads();
+  return entry.request
 }

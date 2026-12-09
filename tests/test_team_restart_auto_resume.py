@@ -2,9 +2,9 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -13,8 +13,10 @@ for _p in (str(ROOT_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from tatai import paths
+from tatai import paths, storage
 from tatai.core import team_orchestrator, teams
+from tatai.core.board import Board
+from tatai.core.followup_state import session_busy
 
 
 def _wait_until(predicate, timeout=6.0, interval=0.03):
@@ -27,6 +29,8 @@ def _wait_until(predicate, timeout=6.0, interval=0.03):
 
 
 class _DummyBoard:
+    reconcile_created_team_thread = Board.reconcile_created_team_thread
+
     def __init__(self, workspace):
         self.lock = threading.RLock()
         self.sessions = {}
@@ -100,10 +104,50 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         }
         teams.enable_team_session(sid, cfg, data_dir=self.data)
 
+    def _seed_created_session(self, *, coder_harness='cli'):
+        sid = str(uuid.uuid4())
+        self._seed_session(sid, self._make_dynamic_cfg(coder_harness=coder_harness))
+        self.board.sessions[sid].update(created_by_board=True, is_team_root=True)
+        self._persist_running_thread(sid)
+        return sid
+
+    def _persist_running_thread(self, sid):
+        threads = storage.load_created_threads(self.data)
+        threads[sid] = dict(self.board.sessions[sid], status='running', status_pending=True)
+        storage.save_created_threads(self.data, threads)
+
+    def _seed_restart_pause(self, sid, *, expired=False, required_hosts=()):
+        now = time.time()
+        cp = {
+            'checkpoint_id': 'restart-1',
+            'kind': 'service_restart',
+            'auto_resume_at': now - 10,
+            'auto_resume_until': now - 1 if expired else now + 60,
+            'dynamic_resume_role_id': 'coder',
+            'dynamic_coordinator_role_id': 'lead',
+            'pending_instruction': '继续执行',
+            'required_hosts': list(required_hosts),
+        }
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint=cp, phase_label='重启恢复中')
+        return cp
+
+    def _assert_settled(self, sid, status, reason=None):
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['status'], status)
+        self.assertIsNone(state['checkpoint'])
+        self.assertIsNone(state.get('inflight_checkpoint'))
+        self.assertIsNone(state.get('phase_label'))
+        self.assertFalse(session_busy(self.board, sid))
+        persisted = storage.load_created_threads(self.data)[sid]
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        self.assertEqual(persisted['status'], 'completed')
+        self.assertFalse(persisted['status_pending'])
+        if reason:
+            for record in (state, self.board.sessions[sid], persisted):
+                self.assertIn(reason, record['last_error'])
+
     def test_reconcile_schedules_precise_checkpoint_auto_resume_and_completes(self):
-        sid = 'restart-precise-1'
-        cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='cli')
-        self._seed_session(sid, cfg)
+        sid = self._seed_created_session()
         now = time.time()
         inflight = {
             'dynamic_resume_role_id': 'coder',
@@ -137,6 +181,7 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
 
         st = teams.get_team_session(sid)['state']
         self.assertEqual(st['status'], 'paused_checkpoint')
+        self.assertEqual(storage.load_created_threads(self.data)[sid]['status'], 'completed')
         self.assertIsNone(st['inflight_checkpoint'])
         self.assertEqual(len(st['restart_recovery_attempts']), 1)
         cp = st['checkpoint']
@@ -170,10 +215,12 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
             # Past grace delay -> triggered immediately for CLI-only step
             cp_ready = dict(cp, auto_resume_at=time.time() - 1)
             teams.update_team_state(sid, checkpoint=cp_ready)
+            self._persist_running_thread(sid)
             team_orchestrator._poll_native_resume(self.board, {sid: cp_ready}, set())
             start_mock.assert_called_once()
 
-        self.assertTrue(_wait_until(lambda: (teams.get_team_session(sid)['state']['status']) == 'idle'))
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self._assert_settled(sid, 'idle')
         # Resumed directly at coder -> reviewer -> lead (never re-ran initial lead!)
         self.assertEqual(executed_roles, ['coder', 'reviewer', 'lead'])
         final_st = teams.get_team_session(sid)['state']
@@ -409,23 +456,88 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertIn('防循环保护', st_loop['last_error'])
 
     def test_manual_stop_cancels_pending_service_restart_recovery(self):
-        sid = 'restart-manual-stop'
-        self._seed_session(sid, self._make_dynamic_cfg(auto_resume=True))
+        sid = self._seed_created_session()
         teams.update_team_state(
             sid, status='running',
             inflight_checkpoint={'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': time.time() - 2},
         )
         with patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
             team_orchestrator.reconcile_interrupted_team_sessions(self.board)
-        self.assertEqual(teams.get_team_session(sid)['state']['status'], 'paused_checkpoint')
+        paused = teams.get_team_session(sid)['state']
+        self.assertEqual(paused['status'], 'paused_checkpoint')
+        self._persist_running_thread(sid)
 
         team_orchestrator.interrupt_team_session(self.board, sid)
+        stale_candidate = dict(paused['checkpoint'], auto_resume_until=time.time() - 1)
+        team_orchestrator._poll_native_resume(self.board, {sid: stale_candidate}, set())
+        self._assert_settled(sid, 'stopped', '在看板上停止')
         st = teams.get_team_session(sid)['state']
-        self.assertEqual(st['status'], 'stopped')
-        self.assertIsNone(st['checkpoint'])
-        self.assertIsNone(st['inflight_checkpoint'])
         self.assertEqual(st['restart_recovery_attempts'], [])
         self.assertFalse(team_orchestrator._is_auto_resumable(st, time.time()))
+
+    def test_startup_expires_restart_checkpoint_and_reconciles_legacy_terminal_threads(self):
+        expired_sid = self._seed_created_session()
+        cp = self._seed_restart_pause(expired_sid, expired=True)
+        terminal_sessions = {}
+        for status in ('stopped', 'failed', 'completed', 'idle'):
+            sid = self._seed_created_session()
+            terminal_sessions[status] = sid
+            teams.update_team_state(
+                sid, status=status, checkpoint=cp, phase_label='重启恢复中',
+                last_turn_outcome='completed' if status == 'idle' else status,
+            )
+        # The newer observed record may already be complete when the created-thread row is stale.
+        self.board.sessions[terminal_sessions['completed']]['status'] = 'completed'
+        unrelated = str(uuid.uuid4())
+        self.board.sessions[unrelated] = {'session_id': unrelated, 'status': 'running'}
+        self._persist_running_thread(unrelated)
+        unrelated_before = storage.load_created_threads(self.data)[unrelated]
+
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch:
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+        watch.assert_not_called()
+        self._assert_settled(expired_sid, 'failed', '超过时效窗口')
+        for status, sid in terminal_sessions.items():
+            with self.subTest(status=status):
+                self._assert_settled(sid, status)
+        self.assertEqual(storage.load_created_threads(self.data)[unrelated], unrelated_before)
+
+    def test_offline_native_host_fails_when_running_watcher_reaches_deadline(self):
+        sid = self._seed_created_session(coder_harness='app')
+        cp = self._seed_restart_pause(sid, required_hosts=['codex'])
+        with patch.object(team_orchestrator, 'NATIVE_AUTO_RESUME_INTERVAL', 0.01), \
+                patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(False, 'offline', {})) as health, \
+                patch.object(team_orchestrator, 'start_team_turn') as start:
+            team_orchestrator._ensure_native_resume_watcher(self.board, [sid])
+            self.assertTrue(_wait_until(lambda: health.called))
+            self.assertEqual(teams.get_team_session(sid)['state']['status'], 'paused_checkpoint')
+            teams.update_team_state(sid, checkpoint=dict(cp, auto_resume_until=time.time() - 1))
+            self.assertTrue(_wait_until(lambda: self.board._team_native_resume_thread is None))
+        start.assert_not_called()
+        self._assert_settled(sid, 'failed', '所需宿主通道未能就绪')
+
+    def test_restart_executor_start_failure_clears_checkpoint(self):
+        sid = self._seed_created_session()
+        cp = self._seed_restart_pause(sid)
+        with patch.object(team_orchestrator.threading.Thread, 'start', side_effect=RuntimeError('执行器无法启动')), \
+                patch.object(team_orchestrator, 'probe_workspace_access', return_value=(True, '')), \
+                self.assertLogs(team_orchestrator._LOG, level='ERROR'):
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+        self._assert_settled(sid, 'failed', '执行器无法启动')
+
+    def test_restart_executor_disconnect_after_start_settles_instead_of_pausing_again(self):
+        sid = self._seed_created_session(coder_harness='app')
+        cp = self._seed_restart_pause(sid, required_hosts=['codex'])
+
+        def disconnected(role, _prompt, _instruction):
+            raise team_orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='执行器已失联')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            auto_resume_until=cp['auto_resume_until'], worker_executor=disconnected,
+        )
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self._assert_settled(sid, 'failed', '执行器已失联')
 
     def test_interrupt_team_session_cancels_antigravity_remote_and_supports_force_and_cleanup(self):
         sid = 'team-agy-stop-root'

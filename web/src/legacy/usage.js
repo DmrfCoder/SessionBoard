@@ -59,9 +59,13 @@ function syncQuotaVisibility(){
 function durationText(ms){
   if(!Number.isFinite(ms))return '';
   const seconds=Math.max(0,ms/1000);
-  if(seconds<60)return (seconds<10?seconds.toFixed(1):Math.round(seconds))+'秒';
-  const minutes=Math.floor(seconds/60);
-  return minutes<60?minutes+'分'+Math.round(seconds%60)+'秒':Math.floor(minutes/60)+'小时'+minutes%60+'分'
+  if(seconds<9.95)return seconds.toFixed(1)+'秒';
+  const totalSec=Math.round(seconds);
+  if(totalSec<60)return totalSec+'秒';
+  const minutes=Math.floor(totalSec/60);
+  const remSec=totalSec%60;
+  if(minutes<60)return minutes+'分'+remSec+'秒';
+  return Math.floor(minutes/60)+'小时'+(minutes%60)+'分'
 }
 
 function durationTextLive(ms){
@@ -101,18 +105,26 @@ function normalizeEpochMs(val){
 
 function selectedTurnMetrics(task){
   if(!task||typeof selected==='undefined'||selected!==task.session_id)return null;
-  if(typeof currentTurnMetrics!=='undefined'&&currentTurnMetrics&&typeof currentTurnMetrics==='object')return currentTurnMetrics;
-  if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
-    for(let i=serverMessages.length-1;i>=0;i--){
-      const m=serverMessages[i];
-      if(m?.role==='assistant'&&m.turn_metrics&&typeof m.turn_metrics==='object')return m.turn_metrics;
-      if(m?.role==='user')break
-    }
+  const history=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
+  const latestTurnMessage=history.findLast(m=>(m?.role==='user'||m?.role==='assistant')&&
+    m.kind!=='user_confirmation'&&m.team_meta?.kind!=='user_confirmation'&&m.kind!=='compaction');
+  if(task.worktree_conflict_running!==true&&latestTurnMessage?.worktree_conflict_child!==true&&
+    typeof currentTurnMetrics!=='undefined'&&currentTurnMetrics&&typeof currentTurnMetrics==='object')return currentTurnMetrics;
+  for(let i=history.length-1;i>=0;i--){
+    const m=history[i];
+    if(m?.worktree_conflict_child===true||m?.kind==='user_confirmation'||m?.team_meta?.kind==='user_confirmation')continue;
+    if(m?.role==='assistant'&&m.turn_metrics&&typeof m.turn_metrics==='object')return m.turn_metrics;
+    if(m?.role==='user')break
   }
   return null
 }
 
 function liveTurnStartMs(task,liveMetrics){
+  if(task?.worktree_deploy_running===true&&task.team?.status!=='running'){
+    const handoff=task.worktree?.deploy_handoff||task.worktree?.auto_merge?.deploy_handoff;
+    return normalizeEpochMs(task.turn_started_at)||normalizeEpochMs(handoff?.started_at)||
+      normalizeEpochMs(handoff?.request_at)||normalizeEpochMs(handoff?.at)
+  }
   const m=liveMetrics||selectedTurnMetrics(task);
   const fromMetrics=normalizeEpochMs(m?.started_at);
   if(fromMetrics>0)return fromMetrics;
@@ -122,7 +134,7 @@ function liveTurnStartMs(task,liveMetrics){
   if(fromPrompt>0)return fromPrompt;
   if(task&&typeof selected!=='undefined'&&selected===task.session_id&&typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
     for(let i=serverMessages.length-1;i>=0;i--){
-      if(serverMessages[i]?.role==='user'){
+      if(serverMessages[i]?.role==='user'&&serverMessages[i].worktree_conflict_child!==true){
         const ums=normalizeEpochMs(serverMessages[i]?.timestamp);
         if(ums>0)return ums;
         break
@@ -178,10 +190,11 @@ function turnMetricsBadgeText(metrics){
 }
 
 function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
-  if(!task)return null;
-  const running=task.team?(task.team.status==='running'):(task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
+  if(!task||task.worktree_conflict_running===true)return null;
+  const deploying=task.worktree_deploy_running===true&&task.team?.status!=='running';
+  const running=deploying||(task.team?(task.team.status==='running'):(task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
   if(!running)return null;
-  const m=liveMetrics||selectedTurnMetrics(task);
+  const m=deploying?null:liveMetrics||selectedTurnMetrics(task);
   const startedMs=liveTurnStartMs(task,m);
   const elapsedMs=startedMs>0?Math.max(0,nowMs-startedMs):(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
   let usageObj=null;
@@ -197,13 +210,17 @@ function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
   return {text:bits.join(' · '),title:tip,elapsedMs,tokens:tok}
 }
 
+function detailUsageIsRunning(task){
+  return task?.worktree_conflict_running!==true&&(task?.status==='running'||task?.worktree_deploy_running===true)
+}
+
 function usageText(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return '';
-  if(task.status==='running'){
+  if(detailUsageIsRunning(task)){
     const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
     return live?live.text:''
   }
-  if(task.status!=='completed')return '';
+  if(task.status!=='completed'&&task.worktree_conflict_running!==true)return '';
   const m=liveMetrics||selectedTurnMetrics(task);
   const bits=[];
   if(task.last_error)bits.push('上一轮出错结束：'+String(task.last_error).replace(/\s+/g,' ').slice(0,80));
@@ -216,11 +233,11 @@ function usageText(task,nowMs=Date.now(),liveMetrics=null){
 
 function usageTooltip(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return '';
-  if(task.status==='running'){
+  if(detailUsageIsRunning(task)){
     const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
     return live?live.title:''
   }
-  if(task.status!=='completed')return '';
+  if(task.status!=='completed'&&task.worktree_conflict_running!==true)return '';
   const m=liveMetrics||selectedTurnMetrics(task);
   const dur=Number.isFinite(task.last_turn_duration_ms)?task.last_turn_duration_ms:(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
   const usageSrc=(task.last_turn_usage&&Number.isFinite(task.last_turn_usage.total_tokens))?task.last_turn_usage:(m&&Number.isFinite(m.tokens)?m:(Number.isFinite(task.last_turn_tokens)?{tokens:task.last_turn_tokens}:null));
@@ -232,13 +249,41 @@ function contextTokensShort(tokens){
   return tokens>=1000?Math.round(tokens/1000)+'K':exactTokensText(tokens)
 }
 
+let worktreeDeployUsageTimer=null;
+
+function syncWorktreeDeployUsageTimer(task){
+  // The regular timer follows the parent team status. Tick here while only its deployment is active.
+  const needsTick=current=>current?.worktree_deploy_running===true&&
+    (current.team?current.team.status!=='running':current.status!=='running');
+  if(!needsTick(task)){
+    if(worktreeDeployUsageTimer!==null)clearInterval(worktreeDeployUsageTimer);
+    worktreeDeployUsageTimer=null;
+    return
+  }
+  if(worktreeDeployUsageTimer!==null||typeof setInterval!=='function')return;
+  worktreeDeployUsageTimer=setInterval(()=>{
+    const current=typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)&&
+      typeof tasks!=='undefined'?tasks.find(item=>item.session_id===selected):null;
+    if(!needsTick(current)){syncWorktreeDeployUsageTimer(current);return}
+    if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+    renderDetailUsage(current);
+    const thinking=$('messages')?.querySelector?.('.live-thinking-card');
+    if(thinking&&typeof updateLiveThinkingCard==='function'){
+      const info=liveTurnMetricsInfo(current);
+      updateLiveThinkingCard(thinking,info?.text,info?.title)
+    }
+  },1000);
+  worktreeDeployUsageTimer?.unref?.()
+}
+
 function renderDetailUsage(task,nowMs=Date.now()){
   const el=typeof $==='function'?$('detail-usage'):null;
   if(!el)return;
   const text=usageText(task,nowMs);
   el.textContent=text;
   el.title=usageTooltip(task,nowMs);
-  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text));
+  el.classList?.toggle?.('is-live',!!(detailUsageIsRunning(task)&&text));
+  syncWorktreeDeployUsageTimer(task);
   const badge=$('detail-context-usage');
   if(!badge)return;
   const tokens=task?.context_tokens,limit=task?.context_limit;

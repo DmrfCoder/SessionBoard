@@ -11,6 +11,7 @@ import { RelayHeaders } from '../web/src/net/response.js';
 import { EventStreamParser } from '../web/src/net/sse.js';
 import { StreamLimiter } from '../web/src/net/streams.js';
 import { COPY } from '../web/src/remote/copy.js';
+import { createComputerPool } from '../web/src/remote/computer-pool.js';
 import { BACKOFF, RelayConnection, backoffDelay, classifyClose } from '../web/src/remote/connection.js';
 import { LinkUnreachable, relayEndpoint } from '../web/src/remote/link.js';
 import {
@@ -22,6 +23,127 @@ import { describeStatus } from '../web/src/remote/status.js';
 const { ErrorCode } = R;
 const A = R.b64urlEncode(new Uint8Array(32).fill(7));
 const S = R.b64urlEncode(new Uint8Array(16).fill(9));
+
+test('relay computer pool coalesces summary reads and pauses hidden probes', async (t) => {
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const doc = {visibilityState: 'visible'};
+  const win = {
+    setInterval(fn, ms) { assert.equal(ms, 60000); return (this.probe = fn); },
+    clearInterval(fn) { assert.equal(fn, this.probe); this.probe = null; },
+  };
+  const requests = [];
+  let finish;
+  const primaryTransport = {
+    request(path, options) {
+      if (options.method === 'POST') return Promise.resolve({ok: true});
+      requests.push({path, signal: options.signal});
+      return new Promise((resolve) => { finish = resolve; });
+    },
+    dispose() {},
+  };
+  const pool = createComputerPool({
+    doc, win, endpoint: 'wss://test.invalid/v1/client',
+    primaryConnection: {status: {state: 'connected'}, start() {}, stop() {}, subscribe() {}},
+    primaryTransport, net: {use() {}}, keys: {get: async () => null},
+  });
+  t.after(() => pool.dispose());
+  const {privateKey} = await crypto.subtle.generateKey({name: 'ECDSA', namedCurve: 'P-256'}, false, ['sign', 'verify']);
+  const publicKey = Uint8Array.of(4, ...new Uint8Array(64));
+  const record = (id) => ({agentId: id, slug: id, agentPublic: publicKey, devicePublic: publicKey, devicePrivateKey: privateKey});
+  const a = record('alpha'), b = record('beta');
+  pool.init(a, [a, b]);
+  await pool.switchTo(b.agentId);
+  win.probe();
+  const pending = pool.syncBackgroundMetrics(a.agentId);
+  assert.deepEqual(requests.map(({path}) => path), ['/api/summary']);
+  finish({ok: true, json: async () => ({
+    total_count: 8, active_running_count: 2, running_count: 4, unread_count: 3,
+    pending_count: 1, needs_action_count: 2, attention_count: 3,
+  })});
+  await pending;
+  const alpha = pool.list().find(({id}) => id === a.agentId);
+  assert.deepEqual([alpha.totalCount, alpha.runningCount, alpha.unreadCount, alpha.pendingCount, alpha.attentionCount],
+    [8, 2, 3, 1, 3]);
+  now += 54999;
+  win.probe();
+  assert.equal(requests.length, 1);
+
+  now += 1;
+  doc.visibilityState = 'hidden';
+  win.probe();
+  assert.equal(requests.length, 1);
+  pool.pauseBackgroundProbes();
+  assert.equal(win.probe, null);
+  doc.visibilityState = 'visible';
+  pool.resumeBackgroundProbes();
+  win.probe();
+  assert.equal(requests.length, 2);
+  pool.pauseBackgroundProbes();
+  assert.equal(requests.at(-1).signal.aborted, true);
+  finish({ok: false, status: 404});
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2, 'an interrupted summary cannot start a fallback list request');
+});
+
+test('relay pool discards paused and removed probes without AbortController and restarts the empty pool timer on bind', async (t) => {
+  const abortDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', {configurable: true, value: undefined});
+  t.after(() => Object.defineProperty(globalThis, 'AbortController', abortDescriptor));
+
+  const {privateKey} = await crypto.subtle.generateKey({name: 'ECDSA', namedCurve: 'P-256'}, false, ['sign', 'verify']);
+  const publicKey = Uint8Array.of(4, ...new Uint8Array(64));
+  const record = (id) => ({agentId: id, slug: id, agentPublic: publicKey, devicePublic: publicKey, devicePrivateKey: privateKey});
+  const a = record('alpha'), b = record('beta');
+  const requests = [];
+  const win = {
+    probe: null,
+    setInterval(fn, ms) { assert.equal(ms, 60000); return (this.probe = fn); },
+    clearInterval(fn) { assert.equal(fn, this.probe); this.probe = null; },
+  };
+  const pool = createComputerPool({
+    win, doc: {visibilityState: 'visible'}, endpoint: 'wss://test.invalid/v1/client',
+    primaryConnection: {status: {state: 'connected'}, start() {}, stop() {}, subscribe() {}},
+    primaryTransport: {
+      request(path, options) {
+        if (options.method === 'POST') return Promise.resolve({ok: true});
+        assert.equal('signal' in options, false);
+        return new Promise((finish) => requests.push({path, finish}));
+      },
+      dispose() {},
+    },
+    net: {use() {}}, keys: {get: async () => null, delete: async () => {}},
+    unlock: async ({slug}) => record(slug),
+  });
+  t.after(() => pool.dispose());
+  pool.init(a, [a, b]);
+  await pool.switchTo(b.agentId);
+
+  win.probe();
+  const paused = pool.syncBackgroundMetrics(a.agentId);
+  pool.pauseBackgroundProbes();
+  pool.resumeBackgroundProbes();
+  win.probe();
+  const removed = pool.syncBackgroundMetrics(a.agentId);
+  requests[0].finish({ok: false, status: 404});
+  await paused;
+  assert.deepEqual(requests.map(({path}) => path), ['/api/summary', '/api/summary']);
+  assert.strictEqual(pool.syncBackgroundMetrics(a.agentId), removed, 'the old probe cannot clear a replacement probe');
+
+  await pool.remove(a.agentId);
+  requests[1].finish({ok: false, status: 403});
+  await removed;
+  assert.equal(requests.length, 2, 'a removed peer cannot start a fallback read');
+  assert.ok(win.probe);
+  await pool.remove(b.agentId);
+  assert.equal(win.probe, null, 'no timer remains after the last peer is removed');
+  await pool.bind({slug: 'gamma', pin: '123456'});
+  assert.ok(win.probe, 'binding into an empty, unpaused pool restores the timer');
+  pool.pauseBackgroundProbes();
+  await pool.remove('gamma');
+  await pool.bind({slug: 'delta', pin: '123456'});
+  assert.equal(win.probe, null, 'binding preserves the paused state');
+});
 
 // ----- pairing page logic --------------------------------------------------------------------------------
 
@@ -178,7 +300,7 @@ test('the status line says relay, computer and state; the banner explains proble
   const base = { state: 'connected', reason: null, agentOnline: true, agentName: 'Mac mini', retryAt: null };
   assert.deepEqual(describeStatus(base), { tone: 'ok', line: '经中继连接 · Mac mini · 已连接', agent: '电脑在线', detail: null, retry: false });
   const offline = describeStatus({ ...base, state: 'waiting', reason: 'offline', agentOnline: false, retryAt: 10000 }, { now: 3000 });
-  assert.equal(offline.tone, 'warn');
+  assert.equal(offline.tone, 'error');
   assert.equal(offline.agent, '电脑不在线');
   assert.equal(offline.detail, `${COPY.reason.offline}（7 秒后重试）`);
   assert.equal(offline.retry, true);

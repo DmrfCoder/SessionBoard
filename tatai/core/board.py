@@ -29,7 +29,7 @@ from tatai.core.followup_state import _clear_settled_followup, has_queued_follow
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
-from tatai.core.prompts import editable_prompt
+from tatai.core.prompts import clean_automatic_title, editable_prompt
 from tatai.core.quota_usage import QuotaUsage
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.remote import routes as remote_routes
@@ -133,7 +133,11 @@ class Board(ThreadingHTTPServer):
                         row['is_team_root'] = True
                     self.sessions[sid] = row
             for sid, row in list(self.sessions.items()):
-                self.sessions[sid] = observed_sessions.metadata(row, restoring=True)
+                restored_row = observed_sessions.metadata(row, restoring=True)
+                fallback = {'codex': '未命名任务', 'claude': 'Claude 任务', 'antigravity': 'Antigravity 任务'}.get(restored_row['provider'])
+                if fallback and restored_row.get('title'):
+                    restored_row['title'] = clean_automatic_title(restored_row['title']) or fallback
+                self.sessions[sid] = restored_row
         except (OSError, ValueError, TypeError) as exc:
             print('SessionBoard observation metadata unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
         pruned_created = False
@@ -339,21 +343,47 @@ class Board(ThreadingHTTPServer):
         storage.record_followup_request(fr_dir, session_id, request_id, now, extra_sources=fr_extra)
 
     def save_created_threads(self):
-        created = {
-            sid: task for sid, task in self.sessions.items()
-            if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
-        }
-        ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
-        storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
+        with self.lock:
+            created = {
+                sid: task for sid, task in self.sessions.items()
+                if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
+            }
+            ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+            storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
         persist_observed(self)
 
+    def reconcile_created_team_thread(self, session_id, settlement, *, stale_only=False):
+        """Settle the existing created-thread row without rebuilding other session records."""
+        ct_dir, _ = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+        if not storage.db_exists(ct_dir):
+            return False
+        with self.lock, storage.open_db(ct_dir) as conn, storage.write_transaction(conn):
+            row = conn.execute(
+                'SELECT payload_json FROM created_threads WHERE session_id=?', (session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            payload = json.loads(row['payload_json'])
+            if stale_only and payload.get('status') != 'running' and not payload.get('status_pending'):
+                return False
+            payload.update(settlement)
+            conn.execute(
+                'UPDATE created_threads SET updated_at=?, payload_json=? WHERE session_id=?',
+                (payload['updated_at'], json.dumps(payload, ensure_ascii=False, allow_nan=False), session_id),
+            )
+        return True
+
     def mark_read(self, session_id):
+        from tatai.web.handlers.worktree import mark_conflict_guard_read
+
         with self.lock:
             task = self.sessions.get(session_id)
             if task is None:
                 return False
             _, view = single_model_task_view(self, task)
-            seen_at = view.get('last_activity_at', view.get('updated_at', 0))
+            seen_at = mark_conflict_guard_read(self, session_id, task=view)
+            if seen_at is None:
+                seen_at = view.get('last_activity_at') or view.get('updated_at') or 0
             new_seen = max(self.read_markers.get(session_id, 0), seen_at)
             self.read_markers[session_id] = new_seen
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
@@ -439,6 +469,8 @@ class Board(ThreadingHTTPServer):
                 if title and current.get('title') in {'未命名任务', 'Untitled task'}:
                     current['title'] = title
                 if when >= current.get('updated_at', 0):
+                    from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
+                    observe_conflict_guard_user_prompt(self, session_id, title, when)
                     _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
                 from tatai.core import team_orchestrator
@@ -1165,7 +1197,7 @@ def board_archived(task, archived_at):
         if started and max(started) > archived_at:
             return False
         return True
-    return task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
+    return (task.get('last_activity_at') or task.get('updated_at') or 0) <= archived_at
 
 
 def _clear_expired_archive_locked(board, session_id, task):

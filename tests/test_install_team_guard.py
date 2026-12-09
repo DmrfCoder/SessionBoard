@@ -98,31 +98,84 @@ class GuardsUnitTests(unittest.TestCase):
         (self.data / 'teams.sqlite3').write_bytes(b'')
         self.assertEqual(guards.list_active_team_runs(self.data), [])
 
-    def test_query_time_wal_failure_falls_back_after_sidecars_are_removed(self):
+    def open_wal_db(self):
+        db = self.data / 'teams.sqlite3'
+        writer = sqlite3.connect(db)
+        self.addCleanup(writer.close)
+        self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+        writer.execute('CREATE TABLE team_sessions (root_session_id, config_json, state_json, updated_at)')
+        writer.execute('INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+                       ('active-in-wal-db', '{}', '{"status":"running"}', 100))
+        writer.commit()
+        return db, writer
+
+    def test_query_time_wal_failure_falls_back_with_missing_or_empty_wal(self):
         if os.getuid() == 0:
             self.skipTest('The ordinary SQLite reader must be unable to create WAL sidecars')
-        db = self.data / 'teams.sqlite3'
-        with closing(sqlite3.connect(db)) as conn:
-            self.assertEqual(conn.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
-            conn.execute('CREATE TABLE team_sessions (root_session_id, config_json, state_json, updated_at)')
-            conn.execute('INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
-                         ('active-in-wal-db', '{}', '{"status":"running"}', 100))
-            conn.commit()
-            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
-        sidecars = [db.with_name(db.name + suffix) for suffix in ('-wal', '-shm')]
-        for sidecar in sidecars:
-            sidecar.unlink(missing_ok=True)
+        db, writer = self.open_wal_db()
+        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        writer.close()
+        wal = db.with_name(db.name + '-wal')
+        shm = db.with_name(db.name + '-shm')
+        wal.unlink(missing_ok=True)
+        shm.unlink(missing_ok=True)
         self.assertEqual(db.read_bytes()[18:20], b'\x02\x02')
-        self.addCleanup(self.data.chmod, 0o700)
-        self.data.chmod(0o500)
+        for empty_wal in (False, True):
+            with self.subTest(empty_wal=empty_wal):
+                if empty_wal:
+                    wal.touch()
+                self.data.chmod(0o500)
+                try:
+                    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+                        conn.execute('PRAGMA query_only=ON')
+                        with self.assertRaises(sqlite3.OperationalError):
+                            conn.execute('SELECT * FROM team_sessions').fetchall()
+                    result = guards.list_active_team_runs_multi([self.data], now=101)
+                    self.assertEqual([run['session_id'] for run in result], ['active-in-wal-db'])
+                    self.assertFalse(shm.exists())
+                    if empty_wal:
+                        self.assertEqual(wal.stat().st_size, 0)
+                    else:
+                        self.assertFalse(wal.exists())
+                finally:
+                    self.data.chmod(0o700)
 
-        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
-            conn.execute('PRAGMA query_only=ON')
-            with self.assertRaises(sqlite3.OperationalError):
-                conn.execute('SELECT * FROM team_sessions').fetchall()
-        result = guards.list_active_team_runs(self.data, now=101)
+    def test_nonempty_wal_is_read_normally_or_fails_closed(self):
+        db, _ = self.open_wal_db()
+        self.assertGreater(db.with_name(db.name + '-wal').stat().st_size, 0)
+        failure = sqlite3.OperationalError('unable to open database file')
+        with patch.object(sqlite3, 'connect', side_effect=failure) as connect, patch.object(guards.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'unable to open database file') as raised:
+                guards.list_active_team_runs_multi([self.data], now=101)
+            self.assertIs(raised.exception.__cause__, failure)
+        self.assertEqual([call.args[0] for call in connect.call_args_list], [db.as_uri() + '?mode=ro'] * 3)
+        result = guards.list_active_team_runs_multi([self.data], now=101)
         self.assertEqual([run['session_id'] for run in result], ['active-in-wal-db'])
-        self.assertFalse(any(sidecar.exists() for sidecar in sidecars))
+
+    def test_discards_immutable_snapshot_if_wal_grows_during_read(self):
+        db, writer = self.open_wal_db()
+        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        self.assertEqual(db.with_name(db.name + '-wal').stat().st_size, 0)
+        connect = sqlite3.connect
+
+        class RacingReader(sqlite3.Connection):
+            def close(self):
+                super().close()
+                writer.execute('INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+                               ('new-in-wal', '{}', '{"status":"running"}', 102))
+                writer.commit()
+
+        def connect_after_failures(database, **kwargs):
+            if calls.call_count <= 3:
+                raise sqlite3.OperationalError('unable to open database file')
+            if 'immutable=1' in database:
+                return connect(database, factory=RacingReader, **kwargs)
+            return connect(database, **kwargs)
+
+        with patch.object(sqlite3, 'connect', side_effect=connect_after_failures) as calls, \
+             patch.object(guards.time, 'sleep'):
+            result = guards.list_active_team_runs_multi([self.data], now=103)
+        self.assertEqual([run['session_id'] for run in result], ['new-in-wal', 'active-in-wal-db'])
 
     def test_multi_aggregates_and_keeps_the_latest_record_with_its_source(self):
         desktop, legacy = guards.default_tower_data_dirs(self.data)

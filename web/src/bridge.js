@@ -7,9 +7,11 @@
 //   Tatai.computers  local multi-computer hub facade (talks only to local `/api/peers*` via DirectTransport).
 //   Tatai.i18n       UI copy dictionary and `t(key, vars)` helper (web/src/i18n/zh-CN.js).
 //   Tatai.approvals  unified approval ticket cards & composer permission tier UI (web/src/approvals/).
-//   Tatai.settings   seven-tab console settings modal (web/src/settings/).
+//   Tatai.settings   console settings modal (web/src/settings/).
+//   Tatai.themes     appearance preferences and theme switching (web/src/themes/).
 //   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
 //   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
+import {createToast} from './toast.js';
 import {createApprovals} from './approvals/index.js';
 import {createCapabilities} from './capabilities.js';
 import {createLocalComputerManager} from './computers/local-manager.js';
@@ -17,6 +19,7 @@ import {mountComputerSwitcher} from './computers/switcher.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import { createMermaidRenderer } from './mermaid/index.js';
+import { createVisualRenderer } from './visual/index.js';
 import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
 import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
@@ -24,8 +27,10 @@ import {createSettings} from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import {createTabBadge} from './tab-badge.js';
+import {createThemeManager} from './themes/index.js';
 
 const doc = globalThis.document;
+const themes = createThemeManager({document: doc, window: globalThis});
 const capabilities = createCapabilities({isRelay: false});
 const base = pageBase();
 const canCacheImages = typeof globalThis.indexedDB === 'object' && globalThis.indexedDB !== null
@@ -54,24 +59,29 @@ const computers = createLocalComputerManager({
 
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities});
+const toast = createToast({document: doc});
 const settings = createSettings({
+  onNotify: toast.show,
   net,
   i18n,
   isRelay: false,
   isRemote: () => computers.isActiveRemote(),
   activeComputerName: () => computers.active()?.name || '',
+  themes,
 });
 const health = createHealth({
+  onNotify: toast.show,
   net,
   i18n,
   isRelay: false,
   isRemote: () => computers.isActiveRemote(),
   capabilities,
 });
-const onboarding = createOnboarding({net, i18n, isRelay: false});
+const onboarding = createOnboarding({net, i18n, isRelay: false, onNotify: toast.show});
 const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
 const mermaid = createMermaidRenderer({window: globalThis, document: doc});
+const visual = createVisualRenderer({window: globalThis, document: doc, basePath: base});
 
 const switcher = mountComputerSwitcher({
   manager: computers,
@@ -93,18 +103,27 @@ if (typeof globalThis.addEventListener === 'function') {
       computers.dispose();
       directImages?.dispose();
       mermaid.dispose();
+      visual.dispose();
+      settings.close();
+      themes.dispose();
+      health.destroy();
+      onboarding.close();
+      toast.dispose();
     }
   });
 }
 
 globalThis.Tatai = {
   capabilities,
+  toast,
   net,
   computers,
   i18n,
   mermaid,
+  visual,
   approvals,
   settings,
+  themes,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,

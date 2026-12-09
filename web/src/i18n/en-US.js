@@ -1,4 +1,15 @@
 export const EN_US = {
+  integratorDock: {
+    title: 'Integration & release',
+    expand: 'Expand integration and release',
+    collapse: 'Collapse integration and release',
+    blocked: 'Blocked · {count}',
+    deploying: 'Deploying · {count}',
+    queued: 'Queued · {count}',
+    pendingMerge: 'To merge · {count}',
+    pendingDeploy: 'To deploy · {count}',
+    idle: 'All idle',
+  },
   sidebar: {
     searchPlaceholder: 'Search title, messages, project, or ID (/)',
     searchMessagesLoading: 'Searching messages…',
@@ -11,5 +22,21 @@ export const EN_US = {
     confirmationQuestion: 'Q',
     confirmationAnswer: 'A',
     questionPrompt: 'Confirmation requested',
+  },
+  codeBlock: {
+    htmlVisualTitle: 'Interactive HTML diagram',
+    htmlVisualFailed: 'Could not load interactive diagram',
+    svgLang: 'SVG · Vector diagram',
+    svgAlt: 'SVG diagram preview',
+    mermaidPreview: 'Preview',
+    mermaidSource: 'Source',
+    mermaidZoom: 'Enlarge',
+    mermaidZoomAria: 'Enlarge diagram',
+    mermaidViewSwitchAria: 'Switch between diagram and source',
+    mermaidLoading: 'Loading diagram…',
+    mermaidTimeout: 'Diagram loading timed out',
+    mermaidSyntax: 'Diagram syntax error',
+    mermaidFailed: 'Could not render diagram',
+    mermaidRetry: 'Retry',
   },
 };

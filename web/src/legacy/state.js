@@ -15,7 +15,7 @@ try{if(typeof idbPhotoDraftStore==='function')photoDraftStorage=idbPhotoDraftSto
 const photoDrafts=typeof createPhotoDraftStore==='function'?createPhotoDraftStore(photoDraftStorage):null;
 let conversationStore=null;
 try{conversationStore=idbConversationStore()}catch(e){}
-const messageCache=createMessageCache(conversationStore,60);
+const messageCache=createMessageCache(conversationStore,80);
 const boardSnapshotCache=typeof createBoardSnapshotCache==='function'?createBoardSnapshotCache(draftStorage):null;
 let initialTasksLoaded=false,tasksHydratedFromCache=false,hydratedSelectedId=null;
 

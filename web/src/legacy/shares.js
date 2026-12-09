@@ -31,17 +31,59 @@ function formatShareExpiry(ts){
 }
 
 let shareModalEl=null;
+let disposeShareModal=null;
+let syncShareModal=null;
+const shareChangesBySession=new Map();
+const creatingShares=new Set();
+const SHARE_SETTLE_MS=5000;
 
 function closeSessionShareModal(){
   if(shareModalEl){
+    disposeShareModal?.();
+    disposeShareModal=null;
+    syncShareModal=null;
     shareModalEl.remove();
     shareModalEl=null;
   }
 }
 
+function closeStaleShareModal(){
+  if(shareModalEl&&typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(shareModalEl.epoch)){
+    closeSessionShareModal()
+  }
+}
+
+async function requestShareChange(path,body){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),20000);
+  try{
+    const response=await fetch(path,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),
+      signal:controller.signal,
+    });
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'分享操作失败');
+    return data
+  }catch(error){
+    if(controller.signal.aborted)throw Error('请求超时，请刷新分享列表后重试');
+    throw error
+  }finally{
+    clearTimeout(timer)
+  }
+}
+
 async function openSessionShareModal(sessionId){
   if(!sessionId||isShareGuest())return;
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const scopeKey=JSON.stringify([scope,sessionId]);
+  if(shareModalEl?.scopeKey===scopeKey&&shareModalEl?.epoch===epoch)return;
   closeSessionShareModal();
+  function changes(){
+    return shareChangesBySession.get(scopeKey);
+  }
   const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===sessionId):null;
   const isTrae=task?.provider==='trae';
   const isTeam=!!task?.team?.enabled;
@@ -54,7 +96,6 @@ async function openSessionShareModal(sessionId){
     passcode:'',
     label:'',
     loading:true,
-    creating:false,
     error:'',
     relayEnabled:true,
     relayOnline:true,
@@ -65,20 +106,60 @@ async function openSessionShareModal(sessionId){
 
   const backdrop=document.createElement('div');
   backdrop.className='share-modal-backdrop';
+  backdrop.scopeKey=scopeKey;
+  backdrop.epoch=epoch;
+  let listRequest=null;
+  const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
+  const current=()=>shareModalEl===backdrop&&sameComputer();
+  function rememberChange(id,change){
+    const items=changes()||new Map();
+    if(change){
+      items.set(id,change);
+      shareChangesBySession.set(scopeKey,items)
+    }else{
+      items.delete(id);
+      if(!items.size)shareChangesBySession.delete(scopeKey)
+    }
+  }
+  function settleChange(id,change){
+    change.until=Date.now()+SHARE_SETTLE_MS;
+    setTimeout(()=>{if(changes()?.get(id)===change)rememberChange(id,null)},SHARE_SETTLE_MS)
+  }
+  function visibleShares(){
+    const visible=new Map(state.shares.map(item=>[item.share_id,item]));
+    for(const [id,change] of changes()||[]){
+      if(change.until&&Date.now()>=change.until)continue;
+      if(change.revoked)visible.delete(id);
+      else if(change.item&&!visible.has(id))visible.set(id,change.item)
+    }
+    return [...visible.values()]
+  }
+  function report(error,fallback){
+    state.error=error?.message||fallback;
+    const toast=globalThis.Tatai?.toast;
+    if(toast?.show)toast.show(state.error,'error');
+    else if(!current()&&typeof showListNotice==='function')showListNotice(state.error)
+  }
   backdrop.id='share-session-modal';
   backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeSessionShareModal()});
   const keyHandler=e=>{
-    if(e.key==='Escape'){
-      closeSessionShareModal();
-      document.removeEventListener('keydown',keyHandler);
-    }
+    if(e.key==='Escape')closeSessionShareModal();
   };
   document.addEventListener('keydown',keyHandler);
+  disposeShareModal=()=>{
+    listRequest?.abort();
+    document.removeEventListener('keydown',keyHandler)
+  };
   document.body.append(backdrop);
   shareModalEl=backdrop;
+  syncShareModal=()=>{render();void loadShares({silent:true})};
 
   function render(){
-    if(shareModalEl!==backdrop)return;
+    if(!current())return;
+    const focused=document.activeElement;
+    const field=backdrop.contains?.(focused)?focused.dataset?.shareField:null;
+    const selection=field?[focused.selectionStart,focused.selectionEnd]:null;
+    const scrollTop=backdrop.querySelector?.('.share-modal-body')?.scrollTop||0;
     backdrop.replaceChildren();
     const modal=document.createElement('div');
     modal.className='share-modal';
@@ -223,6 +304,7 @@ async function openSessionShareModal(sessionId){
     const passInput=document.createElement('input');
     passInput.type='text';
     passInput.maxLength=64;
+    passInput.dataset.shareField='passcode';
     passInput.placeholder='留空则凭链接直接进入';
     passInput.value=state.passcode;
     passInput.addEventListener('input',e=>{state.passcode=e.target.value});
@@ -235,6 +317,7 @@ async function openSessionShareModal(sessionId){
     const lblInput=document.createElement('input');
     lblInput.type='text';
     lblInput.maxLength=60;
+    lblInput.dataset.shareField='label';
     lblInput.placeholder='例如：发给前端同学联调';
     lblInput.value=state.label;
     lblInput.addEventListener('input',e=>{state.label=e.target.value});
@@ -244,13 +327,13 @@ async function openSessionShareModal(sessionId){
     createSec.append(extraRow);
 
     const submitRow=document.createElement('div');
-    submitRow.style.display='flex';
-    submitRow.style.justifyContent='flex-end';
+    submitRow.className='share-create-actions';
     const createBtn=document.createElement('button');
+    const creating=creatingShares.has(scopeKey);
     createBtn.type='button';
-    createBtn.className='send';
-    createBtn.disabled=state.creating||!state.relayEnabled;
-    createBtn.textContent=state.creating?'正在生成…':'生成分享链接';
+    createBtn.className='send'+(creating?' is-action-busy':'');
+    createBtn.disabled=creating||!state.relayEnabled;
+    createBtn.textContent=creating?'正在生成…':'生成分享链接';
     createBtn.addEventListener('click',createShare);
     submitRow.append(createBtn);
     createSec.append(submitRow);
@@ -304,15 +387,16 @@ async function openSessionShareModal(sessionId){
     listSec.className='share-section';
     const listTitle=document.createElement('h3');
     listTitle.className='share-section-title';
-    listTitle.textContent='本会话生效中的分享链接（'+state.shares.length+'）';
+    const shares=visibleShares();
+    listTitle.textContent='本会话生效中的分享链接（'+shares.length+'）';
     listSec.append(listTitle);
 
-    if(state.loading){
+    if(state.loading&&!shares.length){
       const emp=document.createElement('div');
       emp.className='share-empty';
       emp.textContent='正在读取分享记录…';
       listSec.append(emp);
-    }else if(!state.shares.length){
+    }else if(!shares.length){
       const emp=document.createElement('div');
       emp.className='share-empty';
       emp.textContent='暂无生效中的分享链接。';
@@ -320,7 +404,7 @@ async function openSessionShareModal(sessionId){
     }else{
       const listEl=document.createElement('div');
       listEl.className='share-list';
-      for(const item of state.shares){
+      for(const item of shares){
         const row=document.createElement('div');
         row.className='share-item';
         const main=document.createElement('div');
@@ -370,7 +454,7 @@ async function openSessionShareModal(sessionId){
         rev.type='button';
         rev.className='subtle-button share-revoke-btn';
         rev.textContent='撤销';
-        rev.addEventListener('click',()=>revokeOne(item.share_id,rev));
+        rev.addEventListener('click',()=>revokeOne(item.share_id));
         acts.append(rev);
 
         row.append(main,acts);
@@ -382,80 +466,106 @@ async function openSessionShareModal(sessionId){
 
     modal.append(head,body);
     backdrop.append(modal);
+    body.scrollTop=scrollTop;
+    if(field){
+      const input=field==='passcode'?passInput:lblInput;
+      input.focus?.({preventScroll:true});
+      input.setSelectionRange?.(...selection)
+    }
   }
 
-  async function loadShares(){
-    state.loading=true;
-    render();
+  async function loadShares({silent=false}={}){
+    if(!current())return;
+    listRequest?.abort();
+    const controller=new AbortController();
+    listRequest=controller;
+    if(!silent){
+      state.loading=true;
+      render()
+    }
     try{
-      const data=await fetchBoardJson('/api/shares?session_id='+encodeURIComponent(sessionId));
+      const data=await fetchBoardJson('/api/shares?session_id='+encodeURIComponent(sessionId),{signal:controller.signal});
+      if(!current()||controller!==listRequest||controller.signal.aborted)return;
       state.shares=Array.isArray(data.shares)?data.shares:[];
       state.relayEnabled=data.relay_enabled!==false;
-      state.relayOnline=data.relay_online!==false;
-      state.error='';
-    }catch(e){
-      state.error='读取分享列表失败：'+(e?.message||'请稍后重试');
+      state.relayOnline=data.relay_online!==false
+    }catch(error){
+      if(current()&&controller===listRequest&&!controller.signal.aborted&&!silent){
+        state.error='读取分享列表失败：'+(error?.message||'请稍后重试')
+      }
     }finally{
-      state.loading=false;
-      render();
+      if(current()&&controller===listRequest&&!controller.signal.aborted){
+        state.loading=false;
+        render()
+      }
     }
   }
 
   async function createShare(){
-    if(state.creating)return;
-    state.creating=true;
+    if(!current()||creatingShares.has(scopeKey)||!state.relayEnabled)return;
+    creatingShares.add(scopeKey);
     state.error='';
     render();
+    const submittedPasscode=state.passcode,submittedLabel=state.label;
     try{
-      const chosenPasscode=String(state.passcode||'').trim();
-      const resp=await fetch('/api/sessions/'+encodeURIComponent(sessionId)+'/shares',{
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({
-          mode:state.mode,
-          tool_policy:state.mode==='view'?'readonly':state.tool_policy,
-          expires_in:state.expires_in,
-          passcode:chosenPasscode,
-          label:String(state.label||'').trim(),
-        }),
+      const chosenPasscode=String(submittedPasscode||'').trim();
+      const data=await requestShareChange('/api/sessions/'+encodeURIComponent(sessionId)+'/shares',{
+        mode:state.mode,
+        tool_policy:state.mode==='view'?'readonly':state.tool_policy,
+        expires_in:state.expires_in,
+        passcode:chosenPasscode,
+        label:String(submittedLabel||'').trim(),
       });
-      const data=await readJson(resp);
-      if(!resp.ok)throw Error(data.error||'生成分享链接失败');
+      if(data.share?.share_id){
+        const item=data.share;
+        state.shares=[item,...state.shares.filter(share=>share.share_id!==item.share_id)];
+        const change={item};
+        rememberChange(item.share_id,change);
+        settleChange(item.share_id,change)
+      }
       state.justCreated=data.share||null;
       state.justPasscode=chosenPasscode;
-      state.passcode='';
-      state.label='';
-      if(state.justCreated?.url){
-        copyText(state.justCreated.url).catch(()=>{});
-      }
-      await loadShares();
-    }catch(e){
-      state.error=e?.message||'生成分享链接失败';
+      if(state.passcode===submittedPasscode)state.passcode='';
+      if(state.label===submittedLabel)state.label='';
+      if(current()&&state.justCreated?.url)copyText(state.justCreated.url).catch(()=>{});
+      if(!current())globalThis.Tatai?.toast?.show?.('分享链接已生成，可在会话的分享列表中查看','success')
+    }catch(error){
+      report(error,'生成分享链接失败')
     }finally{
-      state.creating=false;
-      render();
+      creatingShares.delete(scopeKey);
+      if(shareModalEl?.scopeKey===scopeKey)syncShareModal?.()
     }
   }
 
-  async function revokeOne(shareId,btn){
-    if(btn)btn.disabled=true;
+  async function revokeOne(shareId){
+    if(!current()||changes()?.get(shareId)?.revoked)return;
+    const previousItem=visibleShares().find(item=>item.share_id===shareId);
+    if(!previousItem)return;
+    const change={revoked:true};
+    rememberChange(shareId,change);
+    state.error='';
+    const previousLink=state.justCreated?.share_id===shareId?state.justCreated:null;
+    const previousPasscode=state.justPasscode;
+    if(previousLink){
+      state.justCreated=null;
+      state.justPasscode=''
+    }
+    render();
     try{
-      const resp=await fetch('/api/shares/'+encodeURIComponent(shareId)+'/revoke',{
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({}),
-      });
-      const data=await readJson(resp);
-      if(!resp.ok)throw Error(data.error||'撤销失败');
-      if(state.justCreated?.share_id===shareId){
-        state.justCreated=null;
-        state.justPasscode='';
+      await requestShareChange('/api/shares/'+encodeURIComponent(shareId)+'/revoke',{});
+      state.shares=state.shares.filter(item=>item.share_id!==shareId);
+      settleChange(shareId,change)
+    }catch(error){
+      const restored={item:previousItem};
+      rememberChange(shareId,restored);
+      settleChange(shareId,restored)
+      if(!state.justCreated&&previousLink){
+        state.justCreated=previousLink;
+        state.justPasscode=previousPasscode
       }
-      await loadShares();
-    }catch(e){
-      state.error=e?.message||'撤销失败';
-      if(btn)btn.disabled=false;
-      render();
+      report(error,'撤销失败')
+    }finally{
+      if(shareModalEl?.scopeKey===scopeKey)syncShareModal?.()
     }
   }
 

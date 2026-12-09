@@ -30,7 +30,9 @@ def _use_legacy_agy_cli():
     )
 
 
-def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False):
+def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
+                                read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
+                                read_only_tool_denial=None):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
@@ -213,7 +215,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             on_complete=_on_agy_complete,
             clean_prompt=clean_prompt,
             read_only=effective_read_only,
-            read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
+            read_only_tool_denial=read_only_tool_denial or (workflow_tool_denial if workflow_read_only else None),
         )
 
     now = time.time()

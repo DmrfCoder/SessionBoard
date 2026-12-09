@@ -642,7 +642,7 @@ class AntigravityActivityThrottleAndMetadataTests(unittest.TestCase):
                     handler.record_antigravity_activity(child_q)
                     self.assertEqual(board.save_observed_sessions.call_count, 6)
 
-    def test_preinvocation_omits_empty_metadata_and_keeps_nonempty_user_markdown(self):
+    def test_preinvocation_combines_team_delta_and_goal_anchor_without_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp).resolve()
             tpath = data_dir / 'transcript.jsonl'
@@ -656,21 +656,17 @@ class AntigravityActivityThrottleAndMetadataTests(unittest.TestCase):
                     'native_session_id': '11111111-1111-4111-8111-111111111111',
                     'goal_transcript': tpath,
                 }
-                empty_anchor = {'system_message': '恢复目标文本', 'user_markdown': ''}
-                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=empty_anchor), \
-                        patch('cli_continuations.consume_unsynced_for_app', return_value=None):
+                anchor = {'system_message': '恢复目标文本', 'user_markdown': '目标提示'}
+                delta = {'system_message': '编队增量', 'user_markdown': '编队提示'}
+                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=anchor), \
+                        patch('cli_continuations.consume_unsynced_for_app', return_value=None), \
+                        patch('tatai.core.teams.consume_worker_delta_for_desktop_hook', return_value=delta) as consume:
                     output, wait, _, _ = handler.antigravity_decide(event)
+                consume.assert_called_once_with(event['root_board_sid'])
                 self.assertIsNone(wait)
-                sys_msg = output['injectSteps'][0]['systemMessage']
-                self.assertEqual(sys_msg['systemMessage'], '恢复目标文本')
-                self.assertNotIn('metadata', sys_msg)
-
-                nonempty_delta = {'system_message': 'CLI 增量', 'user_markdown': 'CLI 提示'}
-                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=empty_anchor), \
-                        patch('cli_continuations.consume_unsynced_for_app', return_value=nonempty_delta):
-                    output2, _, _, _ = handler.antigravity_decide(event)
-                sys_msg2 = output2['injectSteps'][0]['systemMessage']
-                self.assertEqual(sys_msg2['metadata'], {'user_markdown': 'CLI 提示'})
+                self.assertEqual(output['injectSteps'], [
+                    {'systemMessage': {'systemMessage': '恢复目标文本\n\n编队增量'}},
+                ])
 
 
 if __name__ == '__main__':

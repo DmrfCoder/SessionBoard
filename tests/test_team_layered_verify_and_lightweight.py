@@ -18,7 +18,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import dispatch, final_gate, team_orchestrator, teams
+from tatai.core import dispatch, final_gate, final_gate_evidence, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -404,10 +404,26 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_failure_signal=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, previous_rejection=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, explicit_full_verification=True)), 'full')
+        # Heavy delivery requires full review even with independent review and passing verification.
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'full')
+        self.assertEqual(
+            final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True, has_independent_review=False)),
+            'full',
+        )
+        self.assertEqual(
+            final_gate.classify_gate_mode(
+                cfg,
+                dict(large_reviewed_ctx, heavy_delivery=True, changed_files=['tatai/core/auth.py'], acceptance_items=one_unmet),
+            ),
+            'full',
+        )
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=three_unmet)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_failure_signal=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'full')
+        self.assertEqual(
+            final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True, has_passing_verification=False)),
+            'full',
+        )
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, acceptance_items=three_unmet)), 'full')
 
         # Pure query with stale unmet items and claims_completion (no heavy delivery, zero execution) -> 'skip'
@@ -437,9 +453,9 @@ class LayeredVerifyUnitTests(unittest.TestCase):
             'full',
         )
 
-        # resolve_gate_target steps down effort to 'medium' on light tier and sets gate_tier
+        # Light gates use low effort on Codex and Claude, and medium on Antigravity.
         target_light = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
-        self.assertEqual(target_light['effort'], 'medium')
+        self.assertEqual(target_light['effort'], 'low')
         self.assertEqual(target_light['gate_tier'], 'light')
         self.assertEqual(target_light['model'], 'gpt-6.2-sol')
 
@@ -450,14 +466,25 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(target_agy_light['model'], 'gemini-4-neon-medium')
         self.assertEqual(target_agy_light['gate_tier'], 'light')
 
+        agy_cfg['final_gate']['model'] = 'gemini-4-neon-xhigh'
+        self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='light')['model'],
+                         'gemini-4-neon-medium')
+        self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='full')['model'],
+                         'gemini-4-neon-xhigh')
+
+        claude_cfg = json.loads(json.dumps(cfg))
+        claude_cfg['final_gate'].update(host='claude', effort='high')
+        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='light')['effort'], 'low')
+        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='full')['effort'], 'high')
+
         target_default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
         self.assertEqual(target_default_full['effort'], 'medium')
         self.assertEqual(target_default_full['gate_tier'], 'full')
 
         xhigh_cfg = json.loads(json.dumps(cfg))
         xhigh_cfg['final_gate']['effort'] = 'xhigh'
-        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'medium')
-        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'medium')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'low')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'low')
         target_full = final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='full')
         self.assertEqual(target_full['effort'], 'xhigh')
         self.assertEqual(target_full['gate_tier'], 'full')
@@ -624,6 +651,158 @@ class LayeredVerifyUnitTests(unittest.TestCase):
                 with self.subTest(reply=reply):
                     self.assertEqual(team_orchestrator._step_has_stall_signal({'clean_reply': reply}), expected)
 
+    def test_step_status_extraction_code_block_ignoring_and_prompt_guidance(self):
+        # 1) Code blocks (fenced ``` / ~~~ and inline `) are ignored and preserved
+        sample = (
+            '示例：行内 `<tower-step-status>failed</tower-step-status>` 不应触发。\n'
+            '```xml\n<tower-step-status>blocked</tower-step-status>\n```\n'
+            '~~~\n<tower-step-status>failed</tower-step-status>\n~~~\n'
+            '实际已完成。\n'
+            '<tower-step-status>invalid</tower-step-status>\n'
+            '<tower-step-status>  OK  </tower-step-status>'
+        )
+        status, cleaned = teams.extract_and_strip_step_status(sample)
+        self.assertEqual(status, 'ok')
+        self.assertIn('`<tower-step-status>failed</tower-step-status>`', cleaned)
+        self.assertIn('<tower-step-status>blocked</tower-step-status>', cleaned)
+        self.assertNotIn('<tower-step-status>invalid</tower-step-status>', cleaned)
+        self.assertNotIn('<tower-step-status>  OK  </tower-step-status>', cleaned)
+        self.assertEqual(teams.clean_display_reply(sample), cleaned)
+
+        # Only inside code spans -> returns (None, original)
+        only_code = '用法说明：`<tower-step-status>failed</tower-step-status>`'
+        self.assertEqual(teams.extract_and_strip_step_status(only_code), (None, only_code))
+
+        # Multiple outside valid tags -> last valid wins
+        multi = 'first\n<tower-step-status>ok</tower-step-status>\nsecond\n<tower-step-status>BLOCKED</tower-step-status>'
+        self.assertEqual(teams.extract_and_strip_step_status(multi), ('blocked', 'first\n\nsecond'))
+
+        # Prompt guidance: included for non-coordinator non-expect_verdict workers, omitted otherwise
+        sid = 'step-status-prompt-test'
+        cfg = teams.tiered_dev_preset()
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        worker_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-1'], '实现功能', is_coordinator=False, expect_verdict=False, data_dir=self.data,
+        )
+        coord_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-2'], '规划任务', is_coordinator=True, expect_verdict=False, data_dir=self.data,
+        )
+        review_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, roles['2-2'], '审查代码', is_coordinator=False, expect_verdict=True, data_dir=self.data,
+        )
+        self.assertIn('<tower-step-status>ok</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status>failed</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status>blocked</tower-step-status>', worker_prompt)
+        self.assertIn('<tower-step-status progress="...">waiting</tower-step-status>', worker_prompt)
+        self.assertIn('不要用反引号包裹', worker_prompt)
+        self.assertNotIn('`<tower-step-status>', worker_prompt)
+        self.assertNotIn('<tower-step-status>', coord_prompt)
+        self.assertNotIn('<tower-step-status>', review_prompt)
+        self.assertNotIn('<tower-step-status progress=', coord_prompt)
+        self.assertNotIn('<tower-step-status progress=', review_prompt)
+
+    def test_step_status_details_use_only_the_last_valid_tag(self):
+        self.assertEqual(teams.VALID_STEP_STATUSES, ('ok', 'waiting', 'failed', 'blocked'))
+        code = (
+            '`<tower-step-status progress="ignored">ok</tower-step-status>`\n'
+            '```xml\n<tower-step-status progress="ignored">failed</tower-step-status>\n```'
+        )
+        sample = (
+            '任务仍在运行\n<tower-step-status PROGRESS="  100->145\t  queued\nQ5  "> Waiting </tower-step-status>\n'
+            '<tower-step-status progress="old">invalid</tower-step-status>\n' + code
+        )
+        cleaned = '任务仍在运行\n\n' + code
+        self.assertEqual(teams.extract_and_strip_step_status_details(sample), ('waiting', '100->145 queued Q5', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status(sample), ('waiting', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status_details(sample + '\n<tower-step-status>ok</tower-step-status>'),
+                         ('ok', '', cleaned))
+        self.assertEqual(teams.extract_and_strip_step_status_details(code), (None, '', code))
+        long_tag = f"<tower-step-status note='x>y' progress='{('x' * 241)}'>blocked</tower-step-status>"
+        self.assertEqual(teams.extract_and_strip_step_status_details(long_tag), ('blocked', 'x' * 240, ''))
+
+    def test_waiting_receipts_yield_to_hard_error_and_verdict(self):
+        text = '单测运行超时，外部作业仍在运行'
+        waiting = {'step_status': 'waiting', 'step_progress': 'steps=145'}
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': waiting}]))
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': text + '\n<tower-step-status progress="100->145">waiting</tower-step-status>'},
+        ]))
+        self.assertFalse(team_orchestrator._step_has_stall_signal({'clean_reply': '', 'reply_meta': waiting}))
+        for adverse in ({'worker_error': 'process crashed'}, *({'verdict': v} for v in ('REVISE', 'FAIL', 'REJECT'))):
+            with self.subTest(adverse=adverse):
+                meta = {**waiting, **adverse}
+                self.assertTrue(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': meta}]))
+
+    def test_final_gate_evidence_detects_attributed_adverse_status_tags(self):
+        for status in ('waiting', 'failed', 'blocked'):
+            with self.subTest(status=status):
+                result = final_gate_evidence.build_evidence_ledger(receipts=[{
+                    'text': f'<tower-step-status progress="steps=100->145; queued=1">{status}</tower-step-status>',
+                    'meta': {'step_status': 'waiting'},
+                }])
+                self.assertEqual(result['deterministic_checks']['has_unresolved_failure'], status != 'waiting')
+
+    def test_failure_signal_three_tier_priority_and_strict_fallback(self):
+        # Tier 3 benign prose: lowercase `failed` enum, `failed changes` test name, `skipped` counts
+        benign_prose = [
+            '状态枚举新增 pending / running / failed / completed，已同步迁移。',
+            'test_reconcile_failed_changes (tests.test_sync.SyncTests) ... ok\nRan 8 tests in 0.12s\n\nOK',
+            'Ran 14 tests in 0.25s\n\nOK (skipped=2)',
+            '2 skipped, 10 passed in 0.3s',
+            '环境无真机，跳过部分测试；其余单测全部通过。',
+        ]
+        for text in benign_prose:
+            with self.subTest(benign=text):
+                self.assertFalse(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': {}}]))
+                self.assertFalse(team_orchestrator._step_has_stall_signal({'clean_reply': text, 'reply_meta': {}}))
+
+        # Tier 3 real uppercase/structured failures still detected
+        real_failures = [
+            'Ran 10 tests in 0.2s\n\nFAILED (failures=1)',
+            'FAILED (errors=2)',
+            'FAILED tests/test_core.py::test_budget',
+            'FAIL: test_budget (tests.test_core.CoreTests)',
+            'ERROR: test_budget (tests.test_core.CoreTests)',
+            '1 failed, 9 passed',
+        ]
+        for text in real_failures:
+            with self.subTest(failure=text):
+                self.assertTrue(team_orchestrator._receipts_have_failure_signal([{'text': text, 'meta': {}}]))
+                self.assertTrue(team_orchestrator._step_has_stall_signal({'clean_reply': text, 'reply_meta': {}}))
+
+        # Tier 2 structured step_status overrides Tier 3 regex (both ok and failed/blocked)
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': '文档引用了 Traceback (most recent call last) 与 FAILED (failures=1)', 'meta': {'step_status': 'ok'}},
+        ]))
+        self.assertFalse(team_orchestrator._receipts_have_failure_signal([
+            {'text': '文档引用了 1 failed\n<tower-step-status>ok</tower-step-status>', 'meta': {}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成说明', 'meta': {'step_status': 'failed'}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '等待外部权限\n<tower-step-status>blocked</tower-step-status>', 'meta': {}},
+        ]))
+        # Inline code status tag is ignored -> falls back to Tier 3 regex
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '示例 `<tower-step-status>ok</tower-step-status>`，但结果 1 failed', 'meta': {}},
+        ]))
+
+        # Tier 1 orchestrator hard facts cannot be overridden by step_status='ok'
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成', 'meta': {'worker_error': 'process crashed', 'step_status': 'ok'}},
+        ]))
+        self.assertTrue(team_orchestrator._receipts_have_failure_signal([
+            {'text': '已完成', 'meta': {'verdict': 'REVISE', 'step_status': 'ok'}},
+        ]))
+        self.assertTrue(team_orchestrator._step_has_stall_signal({
+            'clean_reply': '   ', 'reply_meta': {'step_status': 'ok'},
+        }))
+        self.assertTrue(team_orchestrator._step_has_stall_signal({
+            'clean_reply': '完成', 'verdict': 'REVISE', 'reply_meta': {'step_status': 'ok'},
+        }))
+
     def test_terminal_wave_failure_and_verification_scoping_helpers(self):
         cfg = teams.tiered_dev_preset()
         roles = {r['id']: r for r in teams.active_roles(cfg)}
@@ -788,6 +967,41 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         teams.enable_team_session(sid, cfg, data_dir=self.data)
         return cfg
 
+    def test_execute_role_step_once_extracts_and_strips_step_status(self):
+        sid = 'exec-step-status-0001'
+        cfg = teams.tiered_dev_preset()
+        self._init_session(sid, cfg)
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '2-1')
+        res = team_orchestrator._execute_role_step_once(
+            self.board,
+            sid,
+            cfg,
+            role,
+            '实现并自测',
+            worker_executor=lambda *_: (
+                '已完成实现，示例 `<tower-step-status>failed</tower-step-status>`。\n'
+                '<tower-step-status>OK</tower-step-status>',
+                'w-2-1',
+            ),
+        )
+        self.assertEqual(res['reply_meta'].get('step_status'), 'ok')
+        self.assertNotIn('step_progress', res['reply_meta'])
+        self.assertNotIn('<tower-step-status>OK</tower-step-status>', res['clean_reply'])
+        self.assertIn('`<tower-step-status>failed</tower-step-status>`', res['clean_reply'])
+
+        waiting = team_orchestrator._execute_role_step_once(
+            self.board, sid, cfg, role, '查询外部作业',
+            worker_executor=lambda *_: (
+                'Q1 仍在运行。\n<tower-step-status progress=" 100->145  ">waiting</tower-step-status>',
+                'w-2-1',
+            ),
+        )
+        self.assertEqual(waiting['reply_meta']['step_status'], 'waiting')
+        self.assertEqual(waiting['reply_meta']['step_progress'], '100->145')
+        self.assertEqual(waiting['clean_reply'], 'Q1 仍在运行。')
+        receipt = teams.list_ledger_entries(sid, data_dir=self.data)[-1]
+        self.assertEqual(receipt['meta']['step_progress'], '100->145')
+
     def test_e2e_trivial_bug_fix_uses_targeted_contract_and_skips_heavy_gate(self):
         sid = '2b000010-0000-4000-8000-000000000010'
         self._init_session(sid)
@@ -822,7 +1036,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.assertFalse(any(e['entry_kind'] == 'gate' for e in entries))
 
     def test_e2e_medium_fix_uses_light_gate_and_explicit_full_or_failure_uses_full_gate(self):
-        # 1) Medium 3-file edit -> light gate (effort='medium', gate_tier='light')
+        # 1) Medium 3-file edit -> light gate (effort='low', gate_tier='light')
         sid_med = '2b000011-0000-4000-8000-000000000011'
         self._init_session(sid_med)
         lead_calls_med = {'n': 0}
@@ -847,13 +1061,13 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
 
         gate_eval.assert_called_once()
         target_med = gate_eval.call_args.args[0]
-        self.assertEqual(target_med['effort'], 'medium')
+        self.assertEqual(target_med['effort'], 'low')
         self.assertEqual(target_med['gate_tier'], 'light')
         gate_entries_med = [e for e in teams.list_ledger_entries(sid_med) if e['entry_kind'] == 'gate']
         self.assertEqual(gate_entries_med[-1]['meta']['gate_tier'], 'light')
 
         # 2) Reset repo clean, then run trivial 1-file fix where worker receipt has failure signal -> full gate!
-        # With explicit xhigh config, full preserves xhigh while light caps to medium.
+        # With explicit xhigh config, full preserves xhigh while light uses low.
         _git(self.repo, 'checkout', '--', '.')
         sid_fail = '2b000012-0000-4000-8000-000000000012'
         cfg_fail = teams.daily_dev_preset()
@@ -882,7 +1096,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         target_fail = gate_eval_fail.call_args.args[0]
         self.assertEqual(target_fail['effort'], 'xhigh')
         self.assertEqual(target_fail['gate_tier'], 'full')
-        self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'medium')
+        self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'low')
 
         # 3) Trivial 1-file fix where user explicitly demands full regression -> full gate with default medium effort!
         _git(self.repo, 'checkout', '--', '.')
@@ -1936,7 +2150,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                             f'<tower-delegate to="2-2" mode="review" slice="核心">第 {round_number} 轮核心审查</tower-delegate>'
                             f'<tower-delegate to="2-2" mode="review" slice="入口">第 {round_number} 轮入口审查</tower-delegate>', None,
                         )
-                    if '执行反馈' in instruction:
+                    if '执行反馈' in instruction or '结单前审查拦截' in instruction:
                         return '已核对结果，交付完成。', None
                     return '<tower-delegate to="2-1" mode="code">实现变更</tower-delegate>', None
 
@@ -2001,7 +2215,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         return second_summary, None
                     if '终验门禁驳回单' in instruction:
                         return '<tower-delegate to="3-1" escalate="true">请接管复核</tower-delegate>', None
-                    if '执行反馈' in instruction:
+                    if '执行反馈' in instruction or '结单前审查拦截' in instruction:
                         return '初版已交付。', None
                     return '<tower-delegate to="2-1" mode="code">实现初版接口</tower-delegate>', None
 
@@ -2023,7 +2237,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '3-1'])
+                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '2-2', '3-1'])
                 self.assertEqual(evaluate.call_count, 2)
                 entries = teams.list_ledger_entries(sid)
                 worker_reply, = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-1']
@@ -2249,6 +2463,72 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             )
         self.assertIsNotNone(meta_pre)
         self.assertEqual(meta_pre['gate_tier'], 'full')
+
+    def test_audit_closing_reply_persists_fail_up_diagnostics_and_eval_snapshot(self):
+        from tatai.web.handlers import worktree
+
+        cfg = teams.tiered_dev_preset()
+        lead = next(role for role in teams.active_roles(cfg) if role['id'] == cfg['coordinator_role'])
+        goal = '修复登录'
+        cases = (
+            ('2 skipped: 移动端用例未实测', '已完成修改。', 'fail_up_skip_or_warning'),
+            ('事后复检 /health 返回 HTTP 200', '已完成上线部署。', 'fail_up_unbacked_heavy_claim'),
+            ('专职回执：云端部署成功，退出码 0', '已完成修改。', 'fail_up_heavy_delivery'),
+        )
+        for index, (receipt, closing, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                sid = f'89d58c1d-0000-4000-8000-00000000028{index}'
+                self._init_session(sid, cfg)
+                start_seq = teams.append_ledger_entry(sid, 'user', goal)
+                teams.append_ledger_entry(
+                    sid, 'role_reply', receipt, role_id='1-2',
+                    meta={'action_mode': 'ops', 'permission_mode': 'standard', 'changed_files': ['mod0.py']},
+                )
+                draft = f'原稿开头。{closing}' + '详情' * 700 + '原稿结尾。'
+                checkout = {
+                    'managed_by_tower': True, 'worktree_path': str(self.repo),
+                    'repo_root': str(self.root / 'fictional-main'), 'branch_name': 'tower/test',
+                    'meta': {'default_target_branch': 'main'},
+                }
+
+                def command(target, cwd, temp, prompt):
+                    return ['cli'], prompt, None
+
+                def process(command, *, cwd, env, prompt, timeout, stop_event):
+                    self.assertEqual(timeout, final_gate.FULL_GATE_TIMEOUT)
+                    raise final_gate.GateProcessError('退出码 1', stderr_tail='终验诊断')
+
+                with patch.object(worktree, 'bound_worktree', return_value=checkout), \
+                        patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(1, 3)), \
+                        patch.object(final_gate, '_gate_command', side_effect=command), \
+                        patch.object(final_gate, '_run_process', side_effect=process), \
+                        patch.object(final_gate, 'evaluate', wraps=final_gate.evaluate) as evaluate:
+                    audit = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, lead, {'clean_reply': draft, 'reply_meta': {'host': 'antigravity'}},
+                        cfg['final_gate'], str(self.repo), user_goal=goal, turn_user_text=goal,
+                        turn_start_seq=start_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+
+                self.assertEqual(evaluate.call_args.kwargs['gate_tier'], 'full')
+                self.assertEqual(evaluate.call_args.kwargs['coordinator_host'], 'antigravity')
+                self.assertNotIn('timeout', evaluate.call_args.kwargs)
+                state = teams.get_team_session(sid)['state']['final_gate_state']
+                ledger, = [entry['meta'] for entry in teams.list_ledger_entries(sid) if entry['entry_kind'] == 'gate']
+                for persisted in (audit, state, ledger):
+                    self.assertEqual(persisted['gate_verdict'], 'ERROR')
+                    self.assertEqual(persisted['tier_reason'], reason)
+                    self.assertIsInstance(persisted['duration_ms'], int)
+                    self.assertIn('worktree_deferred', persisted['active_rule_packs'])
+                    self.assertIn('终验诊断', persisted['error_detail_tail'])
+                    self.assertEqual(persisted['attempt_count'], 1)
+                    self.assertFalse(persisted['timed_out'])
+                    snapshot = persisted['eval_snapshot']
+                    self.assertEqual(len(snapshot['draft_excerpt']), 1200)
+                    self.assertTrue(snapshot['draft_excerpt'].startswith('原稿开头。'))
+                    self.assertTrue(snapshot['draft_excerpt'].endswith('原稿结尾。'))
+                    self.assertEqual(snapshot['receipt_count'], 1)
+                    self.assertEqual(snapshot['changed_file_count'], 1)
+                    self.assertTrue(snapshot['worktree_deploy_deferred'])
 
     def test_audit_closing_reply_cross_turn_acceptance_isolation(self):
         cfg = teams.tiered_dev_preset()

@@ -1,5 +1,22 @@
 /* ================= MOBILE LAYOUT & KEYBOARD-OPEN UX ================= */
 .mobile-only-ctrl,#mobile-compose-fab,#mobile-aux-toggle{display:none}
+.tablet-only-ctrl{display:none}
+
+@media (min-width:761px) and (any-pointer:coarse),(min-width:761px) and (hover:none){
+  #shell.tablet-chrome-ready .tablet-only-ctrl:not([hidden]){display:inline-flex;align-items:center;gap:4px}
+  #shell.tablet-chrome-ready #detail-head.is-editing-title #tablet-worktree-toggle{display:none}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle{min-height:40px}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle .mobile-chrome-icon{font-size:16px;line-height:1}
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[data-tone="paused"]::before{
+    content:"";width:6px;height:6px;border-radius:50%;background:var(--status-ask);flex:none
+  }
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[aria-expanded="true"]{
+    background:var(--bg-muted);border-color:var(--border-strong);color:var(--text-primary)
+  }
+  #shell.tablet-chrome-ready #tablet-worktree-toggle[aria-expanded="true"] .mobile-chrome-icon{transform:rotate(180deg)}
+  #shell.tablet-chrome-ready:not(.tablet-worktree-open) #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){display:none}
+  #shell.tablet-chrome-ready.tablet-worktree-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){max-height:min(45dvh,340px);overflow-y:auto}
+}
 
 @media(max-width:760px){
   html,body{width:100%;height:100%;min-width:0;overflow:hidden;overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
@@ -16,11 +33,13 @@
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
   .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}
-  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
+  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap:not(:has(.connection.recovering,.connection.error)){display:none}
   .connection{display:none;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
   .connection::before{content:"";width:6.5px;height:6.5px;border-radius:50%;background:#16A34A;box-shadow:0 0 0 2px rgba(22,163,74,.18);flex:none}
   .connection.loading{display:inline-flex;background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
   .connection.loading::before{background:#9CA3AF;box-shadow:none;animation:computer-pulse 1.2s ease-in-out infinite}
+  .connection.recovering{display:inline-flex;background:var(--amber-50);border-color:#FDE68A;color:#92400E}
+  .connection.recovering::before{background:var(--status-ask)}
   .connection.error{display:inline-flex;background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
   .connection.error::before{background:var(--status-err);box-shadow:0 0 0 2px rgba(220,38,38,.18)}
   .brand:not(:has(.connection.loading,.connection.error,#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle{flex:1;min-width:0;width:auto;justify-content:flex-start;padding:0 13px;gap:7px;color:var(--text-tertiary)}
@@ -192,13 +211,22 @@
   #shell.mobile-detail #mobile-aux-toggle,#shell.mobile-detail #mobile-header-collapse{min-height:34px;flex:none}
   #shell.mobile-detail #mobile-header-collapse{background:transparent}
   #shell.mobile-detail #detail-head.is-editing-title .mobile-only-ctrl,
-  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#detail-context-usage,.detail-actions),
+  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-context-usage,.detail-actions),
   #shell.mobile-detail.mobile-header-collapsed #detail-head,
   #shell.mobile-detail:not(.mobile-header-collapsed) #mobile-header-restore,
   #shell.mobile-detail:has(#detail-head[hidden]) #mobile-header-restore{display:none}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-head:not(.is-editing-title){
     height:auto;min-height:40px;flex-wrap:wrap;padding-bottom:4px
   }
+  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){
+    max-height:min(45dvh,340px);overflow-y:auto
+  }
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(#detail-archive-binding:not([hidden])){
+    height:auto;min-height:56px;padding-block:4px
+  }
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> #detail-archive-binding:not([hidden])){display:flex}
+  .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}
+  #detail-archive-binding .detail-archive-binding-name{max-width:100%}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{max-width:40%;overflow:hidden;text-overflow:ellipsis}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open .detail-actions{order:1;flex:1 0 100%;flex-wrap:wrap}
   #shell.mobile-detail #mobile-header-restore{

@@ -19,6 +19,7 @@ import server
 from tatai.core import board as core_board
 from tatai.core import archive_bridge
 from tatai.web import handler as web_handler
+from tatai.web.handlers import antigravity as antigravity_handler
 import claude_statusline
 import antigravity_statusline
 from tatai.hosts.antigravity import state as antigravity_state
@@ -220,7 +221,7 @@ class AntigravityHttpTests(unittest.TestCase):
         sys_msg = inject_steps[0]['systemMessage']
         self.assertIn('顺便补上单元测试', sys_msg['systemMessage'])
         self.assertIn('已完成单元测试补充与验证', sys_msg['systemMessage'])
-        self.assertIn('顺便补上单元测试', sys_msg['metadata']['user_markdown'])
+        self.assertNotIn('metadata', sys_msg)
 
         # Next Desktop App prompt has no duplicate injection
         next_app = self.hook('PreInvocation', invocationNum=3)
@@ -297,6 +298,43 @@ class AntigravityHttpTests(unittest.TestCase):
             })
             self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True)
             self.assertTrue(started.wait(timeout=2.0))
+
+    def test_question_survives_soft_external_policy_only_after_local_checks(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        question = {'name': 'ask_question',
+                    'args': {'questions': [{'question': '采用哪种方案？', 'options': ['方案 A', '方案 B']}]}}
+        soft = {'block': '扩展正在等待登记', 'enforced': False}
+        with patch.object(antigravity_handler.hook_bridge, 'request_policy', return_value=soft) as policy:
+            local = self.hook('PreToolUse', toolCall=question)
+            self.assertIsNone(local['wait'])
+            self.assertEqual(local['output']['reason'], soft['block'])
+            invalid = self.hook('PreToolUse', cliRunner=True,
+                                toolCall={'name': 'ask_question', 'args': {'questions': [{}]}})
+            self.assertIsNone(invalid['wait'])
+            self.assertEqual(invalid['output']['decision'], 'deny')
+            with patch.object(antigravity_handler, 'check_worktree_deploy_guard',
+                              return_value={'reason': 'Worktree 本地拒绝'}):
+                rejected = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertIsNone(rejected['wait'])
+            self.assertEqual(rejected['output']['reason'], 'Worktree 本地拒绝')
+            with self.board.lock:
+                self.board.followups[sid] = {'status': 'running', 'guest_tool_policy': 'owner_approval'}
+            # Exercise the existing guest approval branch with a question not on its allowlist.
+            with patch.object(antigravity_handler, '_ANTIGRAVITY_READONLY_TOOLS', frozenset()), \
+                    patch.object(web_handler.Handler, '_open_guest_antigravity_approval') as approval:
+                guest = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+                self.assertEqual(guest['wait']['kind'], 'permission')
+                approval.assert_called_once()
+            with self.board.lock:
+                self.board.followups.pop(sid)
+            policy.return_value = {**soft, 'enforced': True}
+            forced = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertIsNone(forced['wait'])
+            self.assertEqual(forced['output']['reason'], soft['block'])
+            policy.return_value = soft
+            allowed = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertEqual(allowed['wait']['kind'], 'question')
+            self.assertIsNone(allowed['output'])
 
     def test_child_cli_question_routes_to_root_session_while_desktop_passes_through(self):
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']
@@ -737,7 +775,7 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertIs(c_usage.get('installed'), False)
             self.assertIs(c_usage.get('cliMissing'), True)
 
-    def test_multi_message_queue_edit_promote_delete_and_auto_dispatch(self):
+    def test_multi_message_queue_edit_reject_send_now_delete_and_auto_dispatch(self):
         self.hook('PreInvocation', invocationNum=1)
         sid = session_hosts.canonical('antigravity', self.native)
 
@@ -772,15 +810,17 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(st_edit, 200)
         self.assertEqual([q['text'] for q in r_edit['queued_messages']], ['第一条排队任务', '第二条已修改'])
 
-        # Send-now promotes second message to queue head and asks client to interrupt running turn
+        # CLI-mode send-now leaves the running turn and queue order intact.
         st_now, r_now = self.browser('POST', f'/api/sessions/{sid}/followup', {
             'send_now': 'req_queue_two',
         })
-        self.assertEqual(st_now, 200)
-        self.assertTrue(r_now.get('need_interrupt'))
-        self.assertEqual([q['request_id'] for q in r_now['queued_messages']], ['req_queue_two', 'req_queue_one'])
+        self.assertEqual(st_now, 409)
+        self.assertIn('不支持运行中直接追问', r_now['error'])
+        self.assertNotIn('need_interrupt', r_now)
+        _, followup = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual([q['request_id'] for q in followup['queued_messages']], ['req_queue_one', 'req_queue_two'])
 
-        # Delete first message by explicit request_id while keeping promoted item intact
+        # Delete the first message by explicit request_id and keep the edited message.
         st_del, r_del = self.browser('POST', f'/api/sessions/{sid}/followup', {
             'cancel': True,
             'request_id': 'req_queue_one',
@@ -788,7 +828,7 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(st_del, 200)
         self.assertEqual([q['request_id'] for q in r_del['queued_messages']], ['req_queue_two'])
 
-        # Completing the native turn auto-dispatches the promoted, edited message
+        # Completing the native turn auto-dispatches the edited message.
         launched_prompts = []
 
         def fake_build_cmd(*args, **kwargs):

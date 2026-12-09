@@ -19,7 +19,8 @@
     "teams.css",
     "shares.css",
     "computers.css",
-    "worktree.css"
+    "worktree.css",
+    "theme-peach-cat.css"
   ],
   "legacy": [
     "base-path.js",

@@ -557,6 +557,77 @@ test('Settings and Health degrade gracefully in relay shell mode without calling
   assert.equal(net.calls.some((c) => c.path.startsWith('/api/feishu/')), true);
 });
 
+test('Appearance switches and persists themes in both local and remote settings', async (t) => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {createThemeManager} = await importWebModule('themes/index.js');
+
+  for (const {isRelay, defaultTab} of [
+    {isRelay: false, defaultTab: 'hosts'},
+    {isRelay: true, defaultTab: 'permissions'},
+  ]) {
+    const {doc} = createMockDocument();
+    doc.readyState = 'loading';
+    const stored = new Map();
+    const localStorage = {
+      getItem: (key) => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, value),
+    };
+    const themes = createThemeManager({document: doc, window: {localStorage}});
+    const subscribe = themes.subscribe;
+    const themeListener = t.mock.fn();
+    t.mock.method(themes, 'subscribe', (render) => subscribe((...args) => {
+      themeListener(...args);
+      render(...args);
+    }));
+    const onNotify = t.mock.fn();
+    const settings = createSettings({
+      net: makeFakeNet({}),
+      isRelay,
+      document: doc,
+      themes,
+      onNotify,
+      setIntervalFn: () => 1,
+      clearIntervalFn: () => {},
+    });
+
+    try {
+      await settings.open();
+      const appearance = doc.querySelector('[data-settings-tab="appearance"]');
+      assert.equal(appearance?.textContent, '外观与皮肤');
+      assert.equal(doc.querySelector('[role="tab"][aria-selected="true"]').dataset.settingsTab, defaultTab);
+      appearance.click();
+      const group = doc.querySelector('[role="radiogroup"]');
+      const classic = group.querySelector('[role="radio"][data-theme-id="classic"]');
+      const peach = group.querySelector('[role="radio"][data-theme-id="peach-cat"]');
+      assert.equal(doc.documentElement.dataset.theme, 'classic');
+      assert.equal(classic.getAttribute('aria-checked'), 'true');
+      assert.equal(peach.getAttribute('aria-checked'), 'false');
+
+      peach.click();
+      assert.equal(doc.documentElement.dataset.theme, 'peach-cat');
+      assert.equal(localStorage.getItem('tatai.ui.theme'), 'peach-cat');
+      assert.deepEqual(onNotify.mock.calls[0]?.arguments, ['已切换为「蜜桃金点猫」皮肤', 'ok']);
+      assert.equal(classic.getAttribute('aria-checked'), 'false');
+      assert.equal(peach.getAttribute('aria-checked'), 'true');
+
+      classic.click();
+      assert.equal(doc.documentElement.dataset.theme, 'classic');
+      assert.equal(localStorage.getItem('tatai.ui.theme'), 'classic');
+      assert.equal(classic.getAttribute('aria-checked'), 'true');
+      assert.equal(peach.getAttribute('aria-checked'), 'false');
+      assert.equal(themeListener.mock.callCount(), 2);
+
+      settings.close();
+      assert.doesNotThrow(() => themes.set('peach-cat'));
+      assert.equal(doc.documentElement.dataset.theme, 'peach-cat');
+      assert.equal(themeListener.mock.callCount(), 2);
+    } finally {
+      settings.close();
+      themes.dispose();
+    }
+  }
+});
+
 // ----- 4. Health Panel (M4-2) ------------------------------------------------------------------------------
 
 test('Health panel highlights unverified versions, log failures, spool count, and runs one-click repair/reconnect', async () => {
@@ -868,6 +939,9 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
   const postedThreads = [];
   const postedQuestions = [];
   const scope = {
+    AbortController,
+    setTimeout,
+    clearTimeout,
     $: (id) => controls.get(id) || null,
     document: doc,
     Option: function Option(text, value) {
