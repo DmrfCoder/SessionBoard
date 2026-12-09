@@ -9,16 +9,28 @@ under one root gets the same name: the Codex project name when there is one,
 otherwise the folder name.
 """
 from functools import lru_cache
+import os
 from pathlib import Path
 
 FALLBACK_NAME = '本地任务'
+
+
+def _canonical_path(path):
+    """Resolve symlinks so symlinked checkouts merge with their real path."""
+    cleaned = path.rstrip('/') or '/'
+    try:
+        resolved = os.path.realpath(cleaned)
+        return resolved.rstrip('/') or '/'
+    except (OSError, ValueError):
+        return cleaned
 
 
 @lru_cache(maxsize=1024)
 def _git_root(cwd):
     """The main checkout of the git repository containing ``cwd``, or None."""
     try:
-        path = Path(cwd)
+        path = Path(_canonical_path(cwd))
+        home = Path(_canonical_path(str(Path.home())))
         for folder in (path, *path.parents):
             marker = folder / '.git'
             if marker.is_dir():
@@ -30,13 +42,15 @@ def _git_root(cwd):
                     gitdir = Path(text[len('gitdir:'):].strip())
                     if not gitdir.is_absolute():
                         gitdir = (folder / gitdir).resolve()
+                    else:
+                        gitdir = Path(_canonical_path(str(gitdir)))
                     parts = gitdir.parts
                     if len(parts) >= 3 and parts[-2] == 'worktrees' and parts[-3] == '.git':
                         main = Path(*parts[:-3])
                         if main.is_dir():
-                            return str(main)
+                            return _canonical_path(str(main))
                 return str(folder)
-            if folder == Path.home():
+            if folder == home:
                 return None
     except (OSError, ValueError):
         return None
@@ -57,9 +71,15 @@ def project_root(cwd, known_roots=()):
     enclosing known project folder (Codex App projects need not be git repos)."""
     if not isinstance(cwd, str) or not cwd.strip():
         return ''
-    cwd = cwd.rstrip('/') or '/'
-    root = _git_root(cwd) or cwd
-    enclosing = [known for known in known_roots if _inside(root, known)]
+    canonical_cwd = _canonical_path(cwd)
+    root = _git_root(canonical_cwd) or canonical_cwd
+    enclosing = []
+    for known in known_roots:
+        if not isinstance(known, str) or not known.strip():
+            continue
+        canonical_known = _canonical_path(known)
+        if _inside(root, canonical_known):
+            enclosing.append(canonical_known)
     return max(enclosing, key=len) if enclosing else root
 
 
@@ -80,7 +100,7 @@ def apply(tasks, codex_roots=None):
     for task in tasks:
         root, name = task['project_root'], task.get('project_name')
         if (root and task.get('provider', 'codex') == 'codex' and isinstance(name, str) and name.strip()
-                and name != Path(task.get('cwd') or '').name):
+                and name not in {Path(task.get('cwd') or '').name, Path(root).name}):
             names.setdefault(root, name.strip())
     for task in tasks:
         root = task['project_root']
