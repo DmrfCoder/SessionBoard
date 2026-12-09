@@ -22,7 +22,8 @@ _PLAN = re.compile(
     r'|不是我(?:上线|部署|发布|安装|重启|同步|打包|构建)的|并非(?:本轮|本次|我|由我)(?:上线|部署|发布|安装|重启|同步)'
     r'|(?:另一(?:条|个)|其他|别的)会话(?:同步|上线|部署|发布|安装|完成)'
     r'|尚未|还没|未能|没有|无需|不用|不必|未(?:实际|成功|完成|执行)|待(?:执行|安排|完成)|'
-    r'--wait-idle\b|排队|等待(?:合回|安装|执行|会话|收尾)|合回后|(?:先前|此前|上次|上轮|上一轮)(?:已|曾)',
+    r'--wait-idle\b|排队|等待(?:合回|安装|执行|会话|收尾)|合回后|(?:先前|此前|上次|上轮|上一轮)(?:已|曾)'
+    r'|昨晚|昨天|前天|上周|上个月|刚才检查发现你(?:部署|上线|发布)',
     re.I,
 )
 _REQUEST_PREFIX = re.compile(
@@ -38,7 +39,7 @@ _BROWSER = r'(?:无头)?浏览器'
 _END_TO_END = r'[^，,。；;\n]{0,16}?(?:端到端|实测|验证|测试|回归)'
 _SHARED_SCOPE = r'\s*(?:和|与|及|以及|或|、|/)\s*'
 _OPERATIONS = {
-    'install': r'(?:(?:覆盖|重新)?安装(?!包)|\b(?:re)?install(?:ed|ation)?\b)',
+    'install': r'(?:(?:覆盖|重新)?安装(?!包|环境|目录|路径|位置|列表|清单)|\b(?:re)?install(?:ed|ation)?\b)',
     'upgrade': r'(?:(?:覆盖)?升级|\bupgrad(?:e|ed)\b)',
     'restart': r'(?:重启|重新启动|\brestart(?:ed)?\b)',
     'deploy': r'(?:上线部署|部署|上线|\bdeploy(?:ed|ment)?\b)',
@@ -61,11 +62,11 @@ _HEAVY_RE = re.compile(
 )
 _PAST_HEAVY = re.compile(r'\b(?:(?:re)?installed|upgraded|restarted|deployed|released|packaged|built)$', re.I)
 _DONE_BEFORE = re.compile(
-    r'(?:已(?:经)?(?:成功|实际|完成|执行|运行|跑完|通过)?|成功(?:完成)?|完成(?:了)?|'
+    r'(?:已(?!(?:经)?(?:收到|知|了解|明白|看到|阅|记录|确认收到))(?:经)?(?:成功|实际|完成|执行|运行|跑完|通过)?|成功(?:完成)?|完成(?:了)?|'
     r'\b(?:successfully|completed|passed|finished))[^，,。；;\n]{0,28}$', re.I,
 )
 _DONE_AFTER = re.compile(
-    r'完成(?:了)?|通过(?:了)?|成功(?:了)?|完毕|已生效|\b(?:succeeded|passed|completed|success|done|OK)\b|'
+    r'完成(?!率|度)(?:了)?|通过(?!率)(?:了)?|成功(?!率)(?:了)?|完毕|已生效|\b(?:succeeded|passed|completed|success|done|OK)\b|'
     r'(?:退出码|exit code)\s*[:：=]?\s*0\b|HTTP\s+2\d\d\b', re.I,
 )
 _NOT_DONE = re.compile(
@@ -179,7 +180,7 @@ def _heavy_evidence(text, *, completion=True):
                 if (
                     (shared_completion and not _CONDITIONAL.match(suffix))
                     or (_PAST_HEAVY.fullmatch(match.group()) and not _CONDITIONAL.match(suffix))
-                    or (result and not _CONDITIONAL.match(suffix[result.end():]))
+                    or (result and not _CONDITIONAL.match(suffix) and not _CONDITIONAL.match(suffix[result.end():]))
                 ):
                     found.setdefault(match.lastgroup, segment)
                     for operation, source in pending:

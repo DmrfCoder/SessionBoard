@@ -7453,9 +7453,6 @@ def _audit_closing_reply(
             )['has_failure_signal']
         else:
             has_failure_signal = True
-    explicit_full_verification = bool(
-        _FULL_VERIFY_DEMAND_RE.search(turn_user_text or '') or _FULL_VERIFY_DEMAND_RE.search(user_goal or '')
-    )
     has_passing_verification = (not has_failure_signal) and _receipts_have_passing_verification(
         receipt_entries,
         changed_files=attributed_changed_files,
@@ -7556,6 +7553,26 @@ def _audit_closing_reply(
     )
     last_snap = team_state.get('last_verified_snapshot')
     prior_snap_matches = isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap)
+    zero_side_effect = (
+        not executed_roles
+        and not attributed_changed_files
+        and not turn_committed
+        and not signals['heavy_ops_evidenced']
+    )
+    has_unmet_required = any(
+        item.get('required') and item.get('status') in ('pending', 'failed')
+        for item in active_items
+    )
+    is_zero_effect_query_turn = bool(
+        zero_side_effect
+        and not heavy_delivery_request
+        and not explicit_closing_request
+        and not has_unmet_required
+        and (pure_query or discussion_or_planning)
+    )
+    turn_full_verify = (not pure_query) and bool(_FULL_VERIFY_DEMAND_RE.search(stripped_turn_text or ''))
+    inherit_goal_full_verify = (not is_zero_effect_query_turn) and bool(_FULL_VERIFY_DEMAND_RE.search(user_goal or ''))
+    explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
         'executed_roles': executed_roles,
@@ -7571,7 +7588,7 @@ def _audit_closing_reply(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
         'has_skip_or_warning_signal': signals['has_skip_or_warning_signal'],
-        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims),
+        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and not is_zero_effect_query_turn,
         'explicit_closing_request': explicit_closing_request,
         'claims_completion': bool(_COMPLETION_CLAIM_RE.search(_UNFINISHED_CLAIM_RE.sub('', draft))),
         'changed_file_count': changed_file_count,

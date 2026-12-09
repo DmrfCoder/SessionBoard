@@ -1,11 +1,21 @@
 """Tests for zero-side-effect pure-query / status-recap / design-review final-gate bypass."""
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
+from threading import Event
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from tatai.core import final_gate, final_gate_evidence, teams
+import confirmation_gate
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import final_gate, final_gate_evidence, team_orchestrator, teams
+from tatai.web import handler as web_handler
 
 
 PRODUCTION_MISFIRE_CASES = (
@@ -127,11 +137,18 @@ class PureQueryGateBypassTests(unittest.TestCase):
             '修复bug',
             '我觉得可以，按这个来',
             '听起来方案可以，开始做吧',
+            '精简一下代码并重构',
+            '精简一下代码',
+            '把这段代码精简下',
         )
         for prompt in imperative_prompts:
             with self.subTest(prompt=prompt):
                 self.assertFalse(teams.is_acceptance_query(prompt), prompt)
                 self.assertFalse(teams.is_planning_or_discussion_prompt(prompt), prompt)
+
+        for delivery_prompt in ('请帮我上线', '部署上线'):
+            with self.subTest(delivery_prompt=delivery_prompt):
+                self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt=delivery_prompt))
 
         # A lying agent claiming deployment without doing anything on a real delivery request MUST fail up.
         lying_draft = '我已经帮你部署上线完成，服务已生效。'
@@ -181,6 +198,176 @@ class PureQueryGateBypassTests(unittest.TestCase):
             with self.subTest(activity=activity):
                 mode, reason = final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'acceptance_items': [], **activity})
                 self.assertEqual(mode, 'full', (activity, mode, reason))
+
+    def test_production_qa_recap_inventory_status_and_conditional_user_action_prompts(self):
+        qa_prompts = (
+            '我要同步周报，你给我言简意赅地介绍清楚本项目的背景、当前进展',
+            '给我用背景、现状的方式，各自一句话介绍清楚',
+            '进展这里，要讲清楚当前的效果和能力、未解决的问题',
+            '太长了，背景和进展各自只要一两句话',
+            '当前能力与线上整体表现、未解决问题再给我精简下，只要最核心的结论，冗余修饰和描述不要',
+            '当前设备安装了哪些和逆向相关的skill',
+            '测试阻塞点在哪',
+            '阅读理解下https://example.com/doc这篇文档',
+            '我已经部署了，你看下生效没',
+            '我要先上线是吧，上线之后你才能评测',
+            '我已经合入了，你看下状态如何',
+            '本机 mac 自你的优化生效后的流量降下来了吗',
+            '目前已经发布上线了，你看下服务端下载完ios的固件了吗',
+            '回到 skill 建设主线，总结一下当前进展',
+        )
+        for prompt in qa_prompts:
+            with self.subTest(prompt=prompt):
+                self.assertTrue(teams.is_acceptance_query(prompt), prompt)
+                self.assertEqual(teams.extract_user_acceptance_items(prompt), [], prompt)
+                self.assertFalse(
+                    final_gate.has_heavy_delivery_request(turn_user_prompt=prompt, pure_query=True),
+                    prompt,
+                )
+
+        # Standalone observed context and deferred user-action question without pure_query override.
+        self.assertFalse(teams._has_imperative_execution_clause('我已经合入了'))
+        self.assertFalse(
+            final_gate.has_heavy_delivery_request(turn_user_prompt='我要先上线是吧，上线之后你才能评测')
+        )
+
+    def test_prior_tree_verified_without_activity_or_closeout_claim_skips(self):
+        pending_items = [{'item_key': 'k1', 'required': True, 'status': 'pending'}]
+        ctx = {
+            'prior_tree_verified': True,
+            'executed_roles': [],
+            'changed_files': [],
+            'workspace_changed': False,
+            'turn_committed': False,
+            'acceptance_items': pending_items,
+            'claims_completion': False,
+            'explicit_closing_request': False,
+        }
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'no_delivery_activity'))
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**ctx, 'claims_completion': True}),
+            ('light', 'prior_tree_closeout'),
+        )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**ctx, 'executed_roles': ['ops']}),
+            ('light', 'prior_tree_closeout'),
+        )
+        self.assertFalse(
+            final_gate.has_heavy_delivery_signal(
+                draft='上线后能直接在客户端监控里看到热启单独的请求量与成功率',
+            )
+        )
+        self.assertTrue(final_gate.has_heavy_delivery_signal(draft='新版本上线成功'))
+
+
+class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.workspace = self.root / 'workspace'
+        self.data.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+        self.patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+        ]
+        for p in self.patches:
+            p.start()
+        followup_outbox._bump_cache()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+
+    def tearDown(self):
+        self.board.server_close()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _init_git_repo(self):
+        env = {
+            'GIT_AUTHOR_NAME': 'Test',
+            'GIT_AUTHOR_EMAIL': 't@example.com',
+            'GIT_COMMITTER_NAME': 'Test',
+            'GIT_COMMITTER_EMAIL': 't@example.com',
+            'PATH': '/usr/bin:/bin:/usr/local/bin',
+        }
+        subprocess.run(['git', '-C', str(self.workspace), 'init'], check=True, capture_output=True, env=env)
+        (self.workspace / 'README.md').write_text('init\n', encoding='utf-8')
+        subprocess.run(['git', '-C', str(self.workspace), 'add', 'README.md'], check=True, capture_output=True, env=env)
+        subprocess.run(['git', '-C', str(self.workspace), 'commit', '-m', 'init'], check=True, capture_output=True, env=env)
+
+    def test_zero_effect_pure_query_skips_gate_despite_historical_goal_and_draft_mentions(self):
+        self._init_git_repo()
+        root_sid = 'pure-qa-e2e-skip'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        turn_seq = teams.append_ledger_entry(
+            root_sid, 'user', '目前已经发布上线了，你看下服务端下载完ios的固件了吗',
+        )
+        draft = (
+            '41.4.0 已上线实验，本机 Mac 昨晚 22:47 重启生效至今已连续运行约 11 小时；'
+            '| Skill 名称 | 核心用途 | 已安装环境 |\n'
+            '上线后能直接在客户端监控里看到热启单独的请求量与成功率。'
+        )
+        with patch.object(final_gate, 'evaluate', side_effect=AssertionError('gate must skip')) as mock_eval:
+            audit = team_orchestrator._audit_closing_reply(
+                self.board, root_sid, cfg, roles['3-1'],
+                {'clean_reply': draft, 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
+                user_goal='请修复并全链路端到端验证后部署上线',
+                turn_user_text='目前已经发布上线了，你看下服务端下载完ios的固件了吗',
+                turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
+            )
+        self.assertIsNone(audit)
+        mock_eval.assert_not_called()
+
+    def test_real_delivery_turn_with_unbacked_claim_still_triggers_full_gate(self):
+        self._init_git_repo()
+        root_sid = 'delivery-unbacked-claim-full'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        for prompt, user_goal in (
+            ('帮我部署上线', '请修复并部署上线'),
+            ('继续推进', '请修复并部署上线'),
+        ):
+            with self.subTest(prompt=prompt):
+                turn_seq = teams.append_ledger_entry(root_sid, 'user', prompt)
+                with patch.object(final_gate, 'evaluate', return_value={
+                    'verdict': 'REJECT', 'summary': 'missing receipts', 'hard_issues': [], 'item_updates': [],
+                }) as mock_eval:
+                    audit = team_orchestrator._audit_closing_reply(
+                        self.board, root_sid, cfg, roles['3-1'],
+                        {'clean_reply': '已完成本机安装并部署上线。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                        teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
+                        user_goal=user_goal,
+                        turn_user_text=prompt,
+                        turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
+                    )
+                self.assertIsNotNone(audit)
+                self.assertEqual(audit['gate_tier'], 'full')
+                self.assertEqual(audit['tier_reason'], 'fail_up_unbacked_heavy_claim')
+                self.assertEqual(mock_eval.call_args.kwargs['gate_tier'], 'full')
 
 
 if __name__ == '__main__':
