@@ -290,11 +290,11 @@ function renderDetailUsage(task,nowMs=Date.now()){
   badge.hidden=!Number.isFinite(tokens)||tokens<=0||!Number.isFinite(limit)||limit<=0;
   if(badge.hidden)return;
   const ratio=tokens/limit,percent=Math.floor(ratio*100+1e-9);
+  const compactions=Number.isFinite(task?.compaction_count)&&task.compaction_count>=0?Math.floor(task.compaction_count):0;
   badge.className='context-usage'+(ratio>=0.85?' is-danger':ratio>=0.7?' is-warning':'');
-  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%)';
+  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%) · 已压缩 '+compactions+' 次';
   const sourceRole=(!task.team||task.team.enabled!==false)&&typeof task.context_source_role==='string'?task.context_source_role.trim():'';
-  badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token'
-    +(task.compaction_count>0?' · 已压缩 '+task.compaction_count+' 次':'')
+  badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token · 已压缩 '+compactions+' 次'
     +(sourceRole?' · 当前角色: '+sourceRole:'')
 }
 

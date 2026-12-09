@@ -208,7 +208,10 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     'context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at',
                 ):
                     if key in stats and (key != 'cwd' or not task.get('cwd')):
-                        task[key] = stats[key]
+                        value = stats[key]
+                        if key == 'compaction_count':
+                            value = max(int(task.get(key) or 0), int(value or 0))
+                        task[key] = value
                 if 'last_error' in stats:
                     if stats['last_error']:
                         task['last_error'] = stats['last_error']

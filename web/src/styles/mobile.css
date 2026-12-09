@@ -227,7 +227,7 @@
   #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> #detail-archive-binding:not([hidden])){display:flex}
   .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}
   #detail-archive-binding .detail-archive-binding-name{max-width:100%}
-  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{max-width:40%;overflow:hidden;text-overflow:ellipsis}
+  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{order:2;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open .detail-actions{order:1;flex:1 0 100%;flex-wrap:wrap}
   #shell.mobile-detail #mobile-header-restore{
     align-self:flex-end;flex:none;margin:2px 8px;min-height:32px;max-width:calc(100% - 16px)

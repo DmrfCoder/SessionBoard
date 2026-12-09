@@ -2100,9 +2100,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
     context_source_role: 'coder',
     team: {enabled: true},
   });
-  assert.match(usageBadge.title, /512,000 Token · 已压缩 1 次 · 当前角色: coder$/);
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 1 次');
+  assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 1 次 · 当前角色: coder');
   usageEnv.renderDetailUsage({context_tokens: 120000, context_limit: 512000});
-  assert.doesNotMatch(usageBadge.title, /当前角色/);
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 0 次');
+  assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 0 次');
 
   // Verify-tier badge (`verify_mode`, with `verify_tier` fallback) on handoff cards & team assistant headers, plus light-gate badge
   for (const [tier, expectedLabel, expectedCls, expectedTip] of [

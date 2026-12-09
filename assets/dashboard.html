@@ -240,7 +240,7 @@
 #detail-id{display:inline-flex;align-items:center;gap:4.5px;flex:none;color:var(--text-secondary);font-weight:540}
 #detail-usage{font-variant-numeric:tabular-nums;color:var(--text-tertiary)}
 #detail-usage.is-live{display:inline-flex;align-items:center;gap:4px;padding:0.5px 7px;border-radius:999px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;color:#1D4ED8;font-size:11px;font-weight:600;line-height:1.4}
-.context-usage{padding:1px 6px;border-radius:999px;background:var(--gray-100,#F3F4F6);color:var(--text-secondary,#4B5563);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.context-usage{flex:none;padding:1px 6px;border-radius:999px;background:var(--gray-100,#F3F4F6);color:var(--text-secondary,#4B5563);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .context-usage.is-warning{background:#FEF3C7;color:#92400E}
 .context-usage.is-danger{background:#FEE2E2;color:#991B1B}
 .compaction-event{display:flex;align-items:center;justify-content:center;gap:8px;margin:8px auto;color:var(--text-secondary);font-size:11px;line-height:1.4}
@@ -1073,7 +1073,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> #detail-archive-binding:not([hidden])){display:flex}
   .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}
   #detail-archive-binding .detail-archive-binding-name{max-width:100%}
-  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{max-width:40%;overflow:hidden;text-overflow:ellipsis}
+  #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{order:2;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open .detail-actions{order:1;flex:1 0 100%;flex-wrap:wrap}
   #shell.mobile-detail #mobile-header-restore{
     align-self:flex-end;flex:none;margin:2px 8px;min-height:32px;max-width:calc(100% - 16px)
@@ -20324,11 +20324,11 @@ function renderDetailUsage(task,nowMs=Date.now()){
   badge.hidden=!Number.isFinite(tokens)||tokens<=0||!Number.isFinite(limit)||limit<=0;
   if(badge.hidden)return;
   const ratio=tokens/limit,percent=Math.floor(ratio*100+1e-9);
+  const compactions=Number.isFinite(task?.compaction_count)&&task.compaction_count>=0?Math.floor(task.compaction_count):0;
   badge.className='context-usage'+(ratio>=0.85?' is-danger':ratio>=0.7?' is-warning':'');
-  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%)';
+  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%) · 已压缩 '+compactions+' 次';
   const sourceRole=(!task.team||task.team.enabled!==false)&&typeof task.context_source_role==='string'?task.context_source_role.trim():'';
-  badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token'
-    +(task.compaction_count>0?' · 已压缩 '+task.compaction_count+' 次':'')
+  badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token · 已压缩 '+compactions+' 次'
     +(sourceRole?' · 当前角色: '+sourceRole:'')
 }
 
