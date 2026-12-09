@@ -1771,14 +1771,21 @@ def _expand_oversized_review_delegations(
         chunks = None
         planner = getattr(review_guard, 'plan_review_shards_by_diff_budget', None)
         if callable(planner):
+            planner_kwargs = {
+                'base_ref': turn_start_head,
+                'max_files': AUTO_REVIEW_SHARD_MAX_FILES,
+                'max_lines': AUTO_REVIEW_SHARD_MAX_LINES,
+                'max_packet_chars': 24000,
+                'max_shards': min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
+            }
+            if _accepts_kwarg(planner, 'separate_low_risk'):
+                planner_kwargs['separate_low_risk'] = True
+            if _accepts_kwarg(planner, 'is_low_risk_path_fn'):
+                planner_kwargs['is_low_risk_path_fn'] = _is_low_risk_asset_path
             planned = planner(
                 cwd,
                 actual_files,
-                base_ref=turn_start_head,
-                max_files=AUTO_REVIEW_SHARD_MAX_FILES,
-                max_lines=AUTO_REVIEW_SHARD_MAX_LINES,
-                max_packet_chars=24000,
-                max_shards=min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
+                **planner_kwargs,
             )
             if isinstance(planned, (list, tuple)) and len(planned) > 1:
                 chunks = [list(c) for c in planned if c]
@@ -1835,8 +1842,12 @@ def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]
     rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
     if external_paths or not rel_paths:
         return (len(clean_paths), 999)
-    current_head = _git_head_sha(cwd) if base_ref else ''
-    diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
+    resolve_fn = getattr(review_guard, '_resolve_effective_diff_base', None)
+    if base_ref and callable(resolve_fn):
+        diff_base = resolve_fn(cwd, rel_paths, base_ref)
+    else:
+        current_head = _git_head_sha(cwd) if base_ref else ''
+        diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
     env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
     try:
         proc = subprocess.run(
@@ -1876,6 +1887,18 @@ def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]
                     if raw_line.startswith('?? '):
                         upath = raw_line[3:].strip().strip('"')
                         untracked_set.add(os.path.normpath(upath))
+            if untracked_set and base_ref and diff_base:
+                paths_in_tree_fn = getattr(review_guard, '_paths_in_git_tree', None)
+                is_tree_fn = getattr(review_guard, '_is_git_tree_object', None)
+                if callable(paths_in_tree_fn) and (
+                    len(diff_base) >= 2 or (callable(is_tree_fn) and is_tree_fn(cwd, base_ref))
+                ):
+                    already_in_base = paths_in_tree_fn(cwd, base_ref, sorted(untracked_set))
+                    if already_in_base:
+                        untracked_set = {
+                            p for p in untracked_set
+                            if os.path.normpath(p).replace('\\', '/') not in already_in_base
+                        }
             for rel in missing:
                 if os.path.normpath(rel) not in untracked_set:
                     continue
@@ -3571,6 +3594,7 @@ def _role_routing_metadata(role, phase_label=''):
         **({'code_demote_reason': role['code_demote_reason']} if role.get('code_demote_reason') else {}),
         **({'auto_sharded_review': True} if role.get('auto_sharded_review') else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
+        **({'review_snapshot_incremental': True} if role.get('review_snapshot_incremental') else {}),
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'aiden_route_tier': role['aiden_route_tier']} if role.get('aiden_route_tier') else {}),
         **({'aiden_fallback_from': role['aiden_fallback_from']} if role.get('aiden_fallback_from') else {}),
@@ -4859,6 +4883,8 @@ def _execute_role_attempt(
     review_warm_reuse=False,
     review_round=1,
     prior_review_findings=None,
+    review_diff_truncated=False,
+    review_snapshot_incremental=False,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     if stop_event is not None and stop_event.is_set():
@@ -5172,6 +5198,10 @@ def _execute_role_attempt(
         review_prompt_kw['review_round'] = review_round
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'prior_review_findings'):
         review_prompt_kw['prior_review_findings'] = prior_review_findings or None
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_truncated'):
+        review_prompt_kw['review_diff_truncated'] = bool(review_diff_truncated)
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_snapshot_incremental'):
+        review_prompt_kw['review_snapshot_incremental'] = bool(review_snapshot_incremental)
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -7804,6 +7834,7 @@ def _prepare_review_step_context(
             'review_tier': None,
             'review_diff_mode': None,
             'review_diff_truncated': False,
+            'review_snapshot_incremental': False,
             'review_warm_skipped_reason': None,
         }
     rkey = _review_slice_key(slice_label, scope_paths)
@@ -7910,15 +7941,20 @@ def _prepare_review_step_context(
             elif used_warm_bindings is not None:
                 used_warm_bindings.add(candidate_binding)
 
-    is_incremental_rereview = bool(warm_eligible or warm_skipped_reason == 'cache_expired')
+    prev_snapshot_sha = str(prev_rev.get('snapshot_tree_sha') or '').strip() if isinstance(prev_rev, dict) else ''
+    is_incremental_rereview = bool(
+        warm_eligible or warm_skipped_reason == 'cache_expired' or (review_round >= 2 and prev_snapshot_sha)
+    )
+    use_snapshot_incremental = bool(is_incremental_rereview and prev_snapshot_sha)
     if is_incremental_rereview:
-        diff_base_ref = prev_rev.get('head_sha') or turn_start_head
+        prev_head_sha = prev_rev.get('head_sha') if isinstance(prev_rev, dict) else ''
+        diff_base_ref = prev_snapshot_sha or prev_head_sha or turn_start_head
         target_files = _turn_changed_files_since(
             root_sid,
             prev_rev.get('last_review_seq') or 0,
             scope_paths=scope_paths,
             cwd=gate_cwd,
-            base_ref=diff_base_ref,
+            base_ref=prev_head_sha or turn_start_head,
             fallback=not bool(scope_paths),
         )
         evidence_since_seq = prev_rev.get('last_review_seq') or turn_start_seq
@@ -7940,13 +7976,20 @@ def _prepare_review_step_context(
         target_files = _normalize_review_rel_paths(scope_paths, cwd=gate_cwd)
 
     objective_evidence = _collect_review_objective_evidence(root_sid, evidence_since_seq)
+    diff_packet_kwargs = {
+        'base_ref': diff_base_ref,
+        'objective_evidence': objective_evidence or None,
+    }
+    if _accepts_kwarg(review_guard.build_function_context_diff_packet, 'is_incremental_snapshot'):
+        diff_packet_kwargs['is_incremental_snapshot'] = use_snapshot_incremental
     diff_context, diff_meta = review_guard.build_function_context_diff_packet(
         gate_cwd,
         target_files,
-        base_ref=diff_base_ref,
-        objective_evidence=objective_evidence or None,
+        **diff_packet_kwargs,
     )
-    if target_files:
+    if use_snapshot_incremental and diff_meta.get('mode') == 'incremental_empty':
+        eff_file_count, eff_lines = (0, 0)
+    elif target_files:
         eff_file_count, eff_lines = _measure_paths_change_scope(
             gate_cwd, target_files, base_ref=diff_base_ref,
         )
@@ -7996,6 +8039,7 @@ def _prepare_review_step_context(
     effective_role['review_tier'] = review_tier
     effective_role['review_diff_mode'] = diff_meta.get('mode')
     effective_role['review_diff_truncated'] = bool(diff_meta.get('truncated'))
+    effective_role['review_snapshot_incremental'] = bool(use_snapshot_incremental)
     effective_role['review_warm_skipped_reason'] = warm_skipped_reason or None
 
     return {
@@ -8013,6 +8057,7 @@ def _prepare_review_step_context(
         'review_tier': review_tier,
         'review_diff_mode': diff_meta.get('mode'),
         'review_diff_truncated': bool(diff_meta.get('truncated')),
+        'review_snapshot_incremental': bool(use_snapshot_incremental),
         'review_warm_skipped_reason': warm_skipped_reason or None,
     }
 
@@ -8047,12 +8092,14 @@ def _record_review_history_entry(
     )
     merged_files = _normalize_review_rel_paths([*(scope_paths or ()), *(reviewed_files or ())], cwd=cwd)
     last_findings = str(sub_res.get('clean_reply') or '').strip()[:700] if verdict == 'REVISE' else ''
+    snap_fn = getattr(review_guard, 'capture_worktree_snapshot_tree', None)
     if rkey in review_history and (
         warm_reuse
         or str(review_history[rkey].get('verdict') or '').strip().upper() == 'REVISE'
     ):
         existing_files = _normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd)
         combined_files = list(dict.fromkeys([*existing_files, *merged_files]))
+        snapshot_tree_sha = snap_fn(cwd, combined_files) if (cwd and combined_files and callable(snap_fn)) else ''
         review_history[rkey]['last_review_seq'] = max(
             int(review_history[rkey].get('last_review_seq') or 0),
             reply_seq,
@@ -8067,7 +8114,12 @@ def _record_review_history_entry(
             review_history[rkey]['head_sha'] = resolved_head
         else:
             review_history[rkey].setdefault('head_sha', '')
+        if snapshot_tree_sha:
+            review_history[rkey]['snapshot_tree_sha'] = snapshot_tree_sha
+        else:
+            review_history[rkey].setdefault('snapshot_tree_sha', '')
     else:
+        snapshot_tree_sha = snap_fn(cwd, merged_files) if (cwd and merged_files and callable(snap_fn)) else ''
         review_history[rkey] = {
             'binding_role_id': actual_binding_id,
             'last_review_seq': reply_seq,
@@ -8075,6 +8127,7 @@ def _record_review_history_entry(
             'verdict': verdict,
             'reviewed_files': merged_files,
             'head_sha': resolved_head,
+            'snapshot_tree_sha': snapshot_tree_sha,
             'last_findings': last_findings,
             'recorded_at': time.time(),
         }
@@ -8952,6 +9005,8 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                     )
                 except _HarnessUnavailablePause as pause:
                     remaining_ser = [
@@ -9213,6 +9268,8 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                     )
                     return (b_idx, sub_res, None, None)
                 except _HarnessUnavailablePause as pause_exc:

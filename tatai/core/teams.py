@@ -4912,6 +4912,8 @@ def build_worker_prompt_with_delta(
     review_warm_reuse=False,
     review_round=1,
     prior_review_findings=None,
+    review_diff_truncated=False,
+    review_snapshot_incremental=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -5024,6 +5026,7 @@ def build_worker_prompt_with_delta(
         or (role_spec.get('permission_mode') == 'read_only'
             and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'}))
     )
+    clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if is_review_step:
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
@@ -5034,6 +5037,14 @@ def build_worker_prompt_with_delta(
             "当差异包已内置完整函数级上下文且未截断时，优先直接基于差异包与前置客观验证回执一次给出结论，严禁整文件反复分段通读或跨片读取无关文件。"
             "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
         )
+        if review_diff_truncated:
+            parts.append(
+                "差异包截断边界：严禁通读整文件源码，仅可按上方 git diff --stat 统计定向读取被截断的具体代码块（hunk）行区间。"
+            )
+        elif clean_review_diff:
+            parts.append(
+                "工具读取收敛：差异包已完整包含本片改动，严禁重复整文件通读未变更区域；仅在确需核对外调签名时允许最小行区间抽查。"
+            )
         if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round >= 2:
             monotone_lines = [
                 f'当前为第 {review_round} 轮复审，严格遵循单调收敛原则：'
@@ -5041,6 +5052,10 @@ def build_worker_prompt_with_delta(
                 '严禁对未改动代码或极端理论叠加边界继续发散挑刺。'
                 '若上一轮阻塞缺陷均已闭合且增量无新回归，必须直接给出 PASS 放行。'
             ]
+            if review_snapshot_incremental:
+                monotone_lines.append(
+                    '当前差异包已基于上一轮审查快照自动提取为纯增量 diff（仅含一审之后的新增改动），严禁对一审已通过且未改动的代码重新通读。'
+                )
             if isinstance(prior_review_findings, str) and prior_review_findings.strip():
                 monotone_lines.append(f'上一轮待闭合阻塞缺陷摘要：\n{prior_review_findings.strip()[:900]}')
             parts.append('\n'.join(monotone_lines))
@@ -5048,7 +5063,6 @@ def build_worker_prompt_with_delta(
         parts.append(
             "同轮热复审纪律：当前沿用上轮审查热会话，仅核对返修后的增量差异是否彻底修复此前阻塞缺陷且未引入新回归，严禁从头重读未改动文件。"
         )
-    clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if clean_review_diff and (action == 'review' or role_spec.get('review_gate') or not is_coordinator):
         parts.append(
             "本单精准代码差异包（系统已按归因变更自动提取，请直接从此切入审查，无需满仓盲读）：\n"

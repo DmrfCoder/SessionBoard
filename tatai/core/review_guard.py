@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -83,12 +84,13 @@ _REVIEW_DEEP_RISK_RE = re.compile(
     r'(?<![a-z0-9])(?:'
     r'auth(?:n|z|enticat[a-z]*|oriz[a-z]*)?|oauth[a-z0-9]*|'
     r'security|sanitiz[a-z]*|mask[-_ ]?canary|redact[a-z]*|desensitiz[a-z]*|'
-    r'mutex[a-z]*|(?:dead|spin|rw)?locks?|migrations?|schemas?|sandbox[a-z]*|csp|'
-    r'sql[-_ ]?inject[a-z]*|xxe|ssrf|csrf|xss|'
-    r'secrets?|credentials?|private[-_ ]?keys?|deploy[a-z]*|'
+    r'mutex[a-z]*|(?:dead|spin|rw)[-_ ]?locks?|threading\.r?lock|file[-_ ]?locks?|race[-_ ]?conditions?|'
+    r'(?:db|sql|table|database|storage)[-_ ]?(?:schemas?|migrations?)|schema[-_ ]?migrations?|'
+    r'sandbox[a-z]*|csp|sql[-_ ]?inject[a-z]*|xxe|ssrf|csrf|xss|'
+    r'secrets?|credentials?|private[-_ ]?keys?|'
     r'hook[-_ ]?polic(?:y|ies)|pre[-_ ]?tool[-_ ]?use'
     r')(?![a-z0-9])'
-    r'|脱敏|安全漏洞|安全边界|鉴权|权限绕过|并发|死锁',
+    r'|脱敏|安全漏洞|安全边界|鉴权|权限绕过|死锁|竞态',
     re.IGNORECASE,
 )
 
@@ -261,8 +263,14 @@ def _bound_packet_text(text: str, cap: int, *, has_stat_header: bool = False) ->
     return text[:cap - len(marker)].rstrip() + marker, True
 
 
-def _run_git(cwd: str, args: list[str], *, timeout: float = 5.0) -> subprocess.CompletedProcess[str] | None:
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+def _run_git(
+    cwd: str,
+    args: list[str],
+    *,
+    timeout: float = 5.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    git_env = env if env is not None else dict(os.environ, GIT_OPTIONAL_LOCKS='0')
     try:
         return subprocess.run(
             ['git', '-C', cwd, *args],
@@ -270,7 +278,7 @@ def _run_git(cwd: str, args: list[str], *, timeout: float = 5.0) -> subprocess.C
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=git_env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -284,14 +292,101 @@ _RUST_JAVA_SWIFT_EXTS = frozenset({'.rs', '.java', '.kt', '.kts', '.swift'})
 _MD_EXTS = frozenset({'.md', '.markdown'})
 
 
+def _is_git_tree_object(cwd: str, ref: str) -> bool:
+    proc = _run_git(cwd, ['cat-file', '-t', ref])
+    return bool(proc and proc.returncode == 0 and (proc.stdout or '').strip() == 'tree')
+
+
+def _paths_in_git_tree(cwd: str, tree_ref: str, rel_paths: list[str]) -> set[str]:
+    if not cwd or not tree_ref or not rel_paths:
+        return set()
+    proc = _run_git(cwd, ['ls-tree', '-r', '--name-only', '-z', tree_ref, '--', *rel_paths])
+    if proc is None or proc.returncode != 0:
+        return set()
+    found: set[str] = set()
+    for raw in (proc.stdout or '').split('\0'):
+        cleaned = raw.strip()
+        if cleaned:
+            found.add(os.path.normpath(cleaned).replace('\\', '/'))
+    return found
+
+
+def capture_worktree_snapshot_tree(cwd: str | None, paths: Any = None) -> str:
+    """Capture a non-mutating 40-char git tree SHA of the working tree using a temporary index."""
+    if not cwd or not isinstance(cwd, str) or not os.path.isdir(cwd):
+        return ''
+    repo_proc = _run_git(cwd, ['rev-parse', '--is-inside-work-tree'])
+    if repo_proc is None or repo_proc.returncode != 0 or (repo_proc.stdout or '').strip().lower() != 'true':
+        return ''
+
+    clean_paths = _clean_unique_paths(paths) if paths is not None else []
+    try:
+        with tempfile.TemporaryDirectory(prefix='tower-review-idx-') as tmp_dir:
+            tmp_index = os.path.join(tmp_dir, 'index')
+            env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_INDEX_FILE=tmp_index)
+
+            # Seed temporary index from HEAD when available; unborn repos start empty.
+            _run_git(cwd, ['read-tree', 'HEAD'], env=env)
+
+            if clean_paths:
+                rel_paths, _ = _split_repo_paths(cwd, clean_paths)
+                if rel_paths:
+                    ls_proc = _run_git(cwd, ['ls-files', '-z', '--', *rel_paths], env=env)
+                    tracked_in_head = (
+                        {p for p in (ls_proc.stdout or '').split('\0') if p}
+                        if ls_proc and ls_proc.returncode == 0
+                        else set()
+                    )
+                    add_targets = [
+                        p for p in rel_paths
+                        if os.path.lexists(os.path.join(cwd, p)) or p in tracked_in_head
+                    ]
+                    if add_targets:
+                        add_proc = _run_git(cwd, ['add', '-A', '--', *add_targets], env=env)
+                        if add_proc is None or add_proc.returncode != 0:
+                            for p in add_targets:
+                                _run_git(cwd, ['add', '-A', '--', p], env=env)
+            else:
+                add_proc = _run_git(cwd, ['add', '-A'], env=env)
+                if add_proc is None or add_proc.returncode != 0:
+                    return ''
+
+            tree_proc = _run_git(cwd, ['write-tree'], env=env)
+            sha = (tree_proc.stdout or '').strip() if tree_proc and tree_proc.returncode == 0 else ''
+            if re.fullmatch(r'[0-9a-fA-F]{40}', sha):
+                return sha.lower()
+            return ''
+    except OSError:
+        return ''
+
+
 def _resolve_diff_base(cwd: str, base_ref: str | None) -> list[str]:
     if not base_ref:
         return []
     head_proc = _run_git(cwd, ['rev-parse', 'HEAD'])
     current_head = (head_proc.stdout or '').strip() if head_proc and head_proc.returncode == 0 else ''
-    if current_head and base_ref != current_head:
+    if current_head:
+        return [base_ref] if base_ref != current_head else []
+    type_proc = _run_git(cwd, ['cat-file', '-t', base_ref])
+    if type_proc and type_proc.returncode == 0 and (type_proc.stdout or '').strip() in {'tree', 'commit'}:
         return [base_ref]
     return []
+
+
+def _resolve_effective_diff_base(cwd: str, rel_paths: list[str], base_ref: str | None) -> list[str]:
+    diff_base = _resolve_diff_base(cwd, base_ref)
+    if diff_base and rel_paths and _is_git_tree_object(cwd, diff_base[0]):
+        # git diff <tree> ignores untracked paths missing from .git/index; pair with a fresh
+        # snapshot tree for files not newly untracked since diff_base[0] so untracked edits diff cleanly.
+        untracked_paths = _list_untracked_rel_paths(cwd, rel_paths)
+        in_base = _paths_in_git_tree(cwd, diff_base[0], untracked_paths) if untracked_paths else set()
+        brand_new_set = set(untracked_paths) - in_base
+        snap_paths = [p for p in rel_paths if os.path.normpath(p).replace('\\', '/') not in brand_new_set]
+        if snap_paths:
+            current_snap = capture_worktree_snapshot_tree(cwd, snap_paths)
+            if current_snap:
+                return [diff_base[0], current_snap]
+    return diff_base
 
 
 def _list_untracked_rel_paths(cwd: str, rel_paths: list[str]) -> list[str]:
@@ -502,8 +597,20 @@ def _render_untracked_file_block(cwd: str, upath: str) -> tuple[str, int]:
     return skeleton, len(lines)
 
 
-def _collect_untracked_section(cwd: str, rel_paths: list[str]) -> str:
+def _collect_untracked_section(
+    cwd: str,
+    rel_paths: list[str],
+    *,
+    base_ref: str | None = None,
+) -> str:
     untracked_paths = _list_untracked_rel_paths(cwd, rel_paths)
+    if base_ref and untracked_paths:
+        in_tree = _paths_in_git_tree(cwd, base_ref, untracked_paths)
+        if in_tree:
+            untracked_paths = [
+                p for p in untracked_paths
+                if os.path.normpath(p).replace('\\', '/') not in in_tree
+            ]
     untracked_blocks: list[str] = []
     for upath in untracked_paths:
         block, _ = _render_untracked_file_block(cwd, upath)
@@ -595,7 +702,7 @@ def estimate_file_diff_bytes(
     if not rel_paths:
         return {}
 
-    diff_base = _resolve_diff_base(cwd, base_ref)
+    diff_base = _resolve_effective_diff_base(cwd, rel_paths, base_ref)
     diff_proc = _run_git(cwd, ['diff', '--function-context', *diff_base, '--', *rel_paths], timeout=5.0)
     if diff_proc is None or diff_proc.returncode != 0:
         return {}
@@ -605,7 +712,15 @@ def estimate_file_diff_bytes(
     parsed = _parse_function_context_sizes(diff_proc.stdout or '', rel_set)
     estimates.update(parsed)
 
-    for upath in _list_untracked_rel_paths(cwd, rel_paths):
+    untracked_paths = _list_untracked_rel_paths(cwd, rel_paths)
+    if diff_base and untracked_paths:
+        in_tree = _paths_in_git_tree(cwd, diff_base[0], untracked_paths)
+        if in_tree:
+            untracked_paths = [
+                p for p in untracked_paths
+                if os.path.normpath(p).replace('\\', '/') not in in_tree
+            ]
+    for upath in untracked_paths:
         if upath in rel_set and estimates.get(upath, 0) == 0:
             block, _ = _render_untracked_file_block(cwd, upath)
             estimates[upath] = len(block)
@@ -735,6 +850,67 @@ def _build_pack_units(
     return units
 
 
+def _needed_shard_count(
+    group_paths: list[str],
+    group_lines: int,
+    group_chars: int,
+    *,
+    eff_max_files: int,
+    eff_max_lines: int,
+    target_budget: int,
+) -> int:
+    if len(group_paths) <= 1:
+        return 1
+    oversized = (
+        len(group_paths) > eff_max_files
+        or (len(group_paths) >= 4 and group_lines > eff_max_lines)
+        or (len(group_paths) >= 2 and group_chars > target_budget)
+    )
+    if not oversized:
+        return 1
+    return min(
+        len(group_paths),
+        max(
+            2,
+            math.ceil(group_chars / target_budget) if group_chars > 0 else 2,
+            math.ceil(len(group_paths) / eff_max_files),
+        ),
+    )
+
+
+def _pack_group_shards(
+    group_paths: list[str],
+    weights: dict[str, int],
+    target_budget: int,
+    eff_max_files: int,
+    shard_count: int,
+) -> list[list[str]]:
+    if not group_paths:
+        return []
+    eff_shards = min(shard_count, len(group_paths))
+    if eff_shards <= 1:
+        return [group_paths]
+
+    units = _build_pack_units(group_paths, weights, target_budget)
+    # If pairing collapsed all files into fewer units than needed (e.g. > max_files all sharing a stem),
+    # fall back to individual files so sharding can still separate them cleanly.
+    if len(units) < 2:
+        units = [(weights[p], idx, [idx]) for idx, p in enumerate(group_paths)]
+
+    units.sort(key=lambda item: (-item[0], item[1]))
+    bins: list[dict[str, Any]] = [{'weight': 0, 'indices': []} for _ in range(eff_shards)]
+    for unit_weight, _, unit_indices in units:
+        eligible = [b for b in bins if len(b['indices']) + len(unit_indices) <= eff_max_files]
+        pool = eligible or bins
+        chosen = min(pool, key=lambda b: (b['weight'], len(b['indices'])))
+        chosen['weight'] += unit_weight
+        chosen['indices'].extend(unit_indices)
+
+    non_empty = [sorted(b['indices']) for b in bins if b['indices']]
+    non_empty.sort(key=lambda idxs: idxs[0])
+    return [[group_paths[idx] for idx in idxs] for idxs in non_empty]
+
+
 def plan_review_shards_by_diff_budget(
     cwd: str | None,
     paths: Any,
@@ -744,6 +920,8 @@ def plan_review_shards_by_diff_budget(
     max_lines: int = 500,
     max_packet_chars: int = 24000,
     max_shards: int = 3,
+    separate_low_risk: bool = False,
+    is_low_risk_path_fn: Callable[[str], bool] | None = None,
 ) -> list[list[str]]:
     """Plan deterministic review file shards sized so each shard fits function_context."""
     clean_paths = _clean_unique_paths(paths)
@@ -768,10 +946,18 @@ def plan_review_shards_by_diff_budget(
     weights: dict[str, int] = {}
     line_counts: dict[str, int] = {}
     if cwd and os.path.isdir(cwd) and rel_paths:
-        diff_base = _resolve_diff_base(cwd, base_ref)
+        diff_base = _resolve_effective_diff_base(cwd, rel_paths, base_ref)
         numstat = _collect_numstat_line_counts(cwd, rel_paths, diff_base)
+        untracked_paths = _list_untracked_rel_paths(cwd, rel_paths)
+        if diff_base and untracked_paths:
+            in_tree = _paths_in_git_tree(cwd, diff_base[0], untracked_paths)
+            if in_tree:
+                untracked_paths = [
+                    p for p in untracked_paths
+                    if os.path.normpath(p).replace('\\', '/') not in in_tree
+                ]
         untracked_lines: dict[str, int] = {}
-        for upath in _list_untracked_rel_paths(cwd, rel_paths):
+        for upath in untracked_paths:
             if upath not in numstat:
                 _, u_lines = _render_untracked_file_block(cwd, upath)
                 untracked_lines[upath] = u_lines
@@ -795,39 +981,56 @@ def plan_review_shards_by_diff_budget(
         or (len(clean_paths) >= 4 and total_lines > eff_max_lines)
         or (len(clean_paths) >= 2 and total_est_chars > target_budget)
     )
+
+    if separate_low_risk and eff_max_shards >= 2:
+        low_fn = is_low_risk_path_fn or _default_is_low_risk_path
+        prod_paths = [p for p in clean_paths if not low_fn(p)]
+        low_paths = [p for p in clean_paths if low_fn(p)]
+        if prod_paths and low_paths and (
+            oversized or (len(low_paths) >= 2 and total_est_chars > int(target_budget * 0.5))
+        ):
+            prod_chars = sum(weights[p] for p in prod_paths)
+            prod_lines = sum(line_counts[p] for p in prod_paths)
+            low_chars = sum(weights[p] for p in low_paths)
+            low_lines = sum(line_counts[p] for p in low_paths)
+
+            raw_prod_shards = _needed_shard_count(
+                prod_paths,
+                prod_lines,
+                prod_chars,
+                eff_max_files=eff_max_files,
+                eff_max_lines=eff_max_lines,
+                target_budget=target_budget,
+            )
+            raw_low_shards = _needed_shard_count(
+                low_paths,
+                low_lines,
+                low_chars,
+                eff_max_files=eff_max_files,
+                eff_max_lines=eff_max_lines,
+                target_budget=target_budget,
+            )
+            prod_shard_count = min(raw_prod_shards, max(1, eff_max_shards - 1))
+            low_shard_count = min(raw_low_shards, max(1, eff_max_shards - prod_shard_count))
+            prod_shards = _pack_group_shards(prod_paths, weights, target_budget, eff_max_files, prod_shard_count)
+            low_shards = _pack_group_shards(low_paths, weights, target_budget, eff_max_files, low_shard_count)
+            return [*prod_shards, *low_shards]
+
     if not oversized:
         return [clean_paths]
 
     shard_count = min(
         eff_max_shards,
-        len(clean_paths),
-        max(
-            2,
-            math.ceil(total_est_chars / target_budget) if total_est_chars > 0 else 2,
-            math.ceil(len(clean_paths) / eff_max_files),
+        _needed_shard_count(
+            clean_paths,
+            total_lines,
+            total_est_chars,
+            eff_max_files=eff_max_files,
+            eff_max_lines=eff_max_lines,
+            target_budget=target_budget,
         ),
     )
-    if shard_count <= 1:
-        return [clean_paths]
-
-    units = _build_pack_units(clean_paths, weights, target_budget)
-    # If pairing collapsed all files into fewer units than needed (e.g. > max_files all sharing a stem),
-    # fall back to individual files so sharding can still separate them cleanly.
-    if len(units) < 2:
-        units = [(weights[p], idx, [idx]) for idx, p in enumerate(clean_paths)]
-
-    units.sort(key=lambda item: (-item[0], item[1]))
-    bins: list[dict[str, Any]] = [{'weight': 0, 'indices': []} for _ in range(shard_count)]
-    for unit_weight, _, unit_indices in units:
-        eligible = [b for b in bins if len(b['indices']) + len(unit_indices) <= eff_max_files]
-        pool = eligible or bins
-        chosen = min(pool, key=lambda b: (b['weight'], len(b['indices'])))
-        chosen['weight'] += unit_weight
-        chosen['indices'].extend(unit_indices)
-
-    non_empty = [sorted(b['indices']) for b in bins if b['indices']]
-    non_empty.sort(key=lambda idxs: idxs[0])
-    return [[clean_paths[idx] for idx in idxs] for idxs in non_empty]
+    return _pack_group_shards(clean_paths, weights, target_budget, eff_max_files, shard_count)
 
 
 def build_function_context_diff_packet(
@@ -837,6 +1040,7 @@ def build_function_context_diff_packet(
     max_chars: int = 24000,
     base_ref: str | None = None,
     objective_evidence: str | None = None,
+    is_incremental_snapshot: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Build a tiered git diff packet preferring full function context when it fits `max_chars`."""
     if not cwd or not changed_files:
@@ -889,7 +1093,7 @@ def build_function_context_diff_packet(
         bounded, truncated = _bound_packet_text('\n\n'.join(parts), cap, has_stat_header=False)
         return bounded, _make_meta('fallback', bounded, truncated)
 
-    diff_base = _resolve_diff_base(cwd, base_ref)
+    diff_base = _resolve_effective_diff_base(cwd, rel_paths, base_ref)
 
     stat_proc = _run_git(cwd, ['diff', '--stat', *diff_base, '--', *rel_paths])
     if stat_proc is None or stat_proc.returncode != 0:
@@ -897,7 +1101,11 @@ def build_function_context_diff_packet(
     stat_out = (stat_proc.stdout or '').strip()
     stat_section = f'变更统计（git diff --stat）：\n{stat_out}' if stat_out else ''
 
-    untracked_section = _collect_untracked_section(cwd, rel_paths)
+    untracked_section = _collect_untracked_section(
+        cwd,
+        rel_paths,
+        base_ref=diff_base[0] if diff_base else None,
+    )
 
     def _assemble(diff_header: str, diff_out: str) -> tuple[str, bool, bool]:
         diff_section = f'{diff_header}{diff_out}' if diff_out else ''
@@ -932,6 +1140,11 @@ def build_function_context_diff_packet(
         diff_out = (diff_proc.stdout or '').strip()
         assembled, has_stat_header, has_content = _assemble(header, diff_out)
         if not has_content:
+            if is_incremental_snapshot:
+                empty_msg = '本片文件在上一轮审查快照之后无新增代码改动（增量 diff 为空）。'
+                parts = [p for p in (evidence_section, empty_msg) if p]
+                bounded, truncated = _bound_packet_text('\n\n'.join(parts), cap, has_stat_header=False)
+                return bounded, _make_meta('incremental_empty', bounded, truncated)
             return _fallback_summary()
         if len(assembled) <= cap:
             return assembled, _make_meta(mode, assembled, False)
@@ -994,6 +1207,33 @@ def _default_is_low_risk_path(path: str) -> bool:
     return False
 
 
+_COMMENT_LINE_PREFIXES = ('#', '//', '/*', '*', '"""', "'''")
+
+
+def _extract_changed_diff_lines(diff_text: str) -> str:
+    """Return only changed non-comment lines from unified diff text (or non-comment snippet lines)."""
+    if not diff_text:
+        return ''
+    lines = diff_text.splitlines()
+    marker_lines = [
+        line for line in lines
+        if (line.startswith('+') and not line.startswith('+++'))
+        or (line.startswith('-') and not line.startswith('---'))
+    ]
+    is_unified = bool(marker_lines) or any(
+        line.startswith(('diff --git ', '@@ ', '+++ ', '--- ')) for line in lines
+    )
+    if is_unified:
+        kept = [
+            line[1:]
+            for line in marker_lines
+            if not line[1:].lstrip().startswith(_COMMENT_LINE_PREFIXES)
+        ]
+        return '\n'.join(kept)
+    kept = [line for line in lines if not line.lstrip().startswith(_COMMENT_LINE_PREFIXES)]
+    return '\n'.join(kept)
+
+
 def _matches_deep_risk_keyword(text: str) -> bool:
     if not text:
         return False
@@ -1043,19 +1283,33 @@ def classify_review_tier(
         eff_lines = _count_diff_changed_lines(diff_text)
 
     has_explicit_effort = bool(str(explicit_effort or '').strip())
-    deep_reasons: list[str] = []
+    low_risk_fn = is_low_risk_path_fn or _default_is_low_risk_path
+    is_all_low_risk = bool(clean_files and all(low_risk_fn(p) for p in clean_files))
+    has_high_risk_path = bool(clean_files and final_gate.has_high_risk_changed_files(clean_files))
+    has_sensitive_path = bool(clean_files and final_gate.has_sensitive_changes(clean_files))
+    has_high_risk_or_sensitive_path = has_high_risk_path or has_sensitive_path
 
-    if clean_files and final_gate.has_high_risk_changed_files(clean_files):
+    if is_all_low_risk and not has_high_risk_or_sensitive_path and eff_lines <= 800:
+        return {
+            'tier': 'light',
+            'recommended_effort': None if has_explicit_effort else 'medium',
+            'reasons': ['low_risk_assets'],
+        }
+
+    deep_reasons: list[str] = []
+    if has_high_risk_path:
         deep_reasons.append('high_risk_path')
-    if clean_files and final_gate.has_sensitive_changes(clean_files):
+    if has_sensitive_path:
         deep_reasons.append('sensitive_path')
 
     non_test_paths = [p for p in clean_files if not _is_test_or_doc_path(p)]
-    if any(_matches_deep_risk_keyword(p) for p in non_test_paths) or _matches_deep_risk_keyword(brief or '') or _matches_deep_risk_keyword(diff_text or ''):
+    changed_diff = _extract_changed_diff_lines(diff_text or '')
+    if (
+        any(_matches_deep_risk_keyword(p) for p in non_test_paths)
+        or _matches_deep_risk_keyword(brief or '')
+        or _matches_deep_risk_keyword(changed_diff)
+    ):
         deep_reasons.append('deep_risk_keyword')
-
-    if eff_file_count >= 5 or eff_lines > 250:
-        deep_reasons.append('large_change_volume')
 
     if deep_reasons:
         return {
@@ -1064,24 +1318,23 @@ def classify_review_tier(
             'reasons': deep_reasons,
         }
 
-    low_risk_fn = is_low_risk_path_fn or _default_is_low_risk_path
-    light_reasons: list[str] = []
-    if clean_files and all(low_risk_fn(p) for p in clean_files):
-        light_reasons.append('low_risk_assets')
-    if (
+    is_rereview = (
         isinstance(review_round, int)
         and not isinstance(review_round, bool)
         and review_round >= 2
-        and 0 < eff_file_count <= 3
-        and 0 <= eff_lines <= 80
-    ):
-        light_reasons.append('rereview_micro')
-
-    if light_reasons:
+    )
+    if is_rereview and (clean_files or eff_file_count > 0) and 0 <= eff_file_count <= 4 and 0 <= eff_lines <= 80:
         return {
             'tier': 'light',
             'recommended_effort': None if has_explicit_effort else 'medium',
-            'reasons': light_reasons,
+            'reasons': ['rereview_micro'],
+        }
+
+    if eff_file_count >= 5 or eff_lines > 250:
+        return {
+            'tier': 'deep',
+            'recommended_effort': None,
+            'reasons': ['large_change_volume'],
         }
 
     return {

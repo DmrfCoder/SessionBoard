@@ -299,6 +299,8 @@ class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
             max_lines=team_orchestrator.AUTO_REVIEW_SHARD_MAX_LINES,
             max_packet_chars=24000,
             max_shards=min(team_orchestrator.AUTO_REVIEW_SHARD_CAP, team_orchestrator.MAX_PARALLEL_NONWRITE_BATCH),
+            separate_low_risk=True,
+            is_low_risk_path_fn=team_orchestrator._is_low_risk_asset_path,
         )
         self.assertEqual(len(expanded), 2)
         self.assertEqual(expanded[0][6]['slice'], 'core-p1')

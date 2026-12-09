@@ -794,6 +794,322 @@ class ReviewPromptDisciplineTests(_ReviewOptTestCase):
         self.assertIn('P1: foo.py:12 缺判空', prompt)
         self.assertNotIn('同轮热复审纪律', prompt)
 
+    def test_review_prompt_guardrails_for_truncated_complete_and_snapshot_incremental(self):
+        root_sid = 'prompt-guardrails-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        reviewer = dict(roles['2-2'], action_mode='review', permission_mode='read_only', review_gate=True)
+
+        p_trunc, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            reviewer,
+            '审查大变更',
+            action_mode='review',
+            review_diff_context='变更统计（git diff --stat）：\n src/a.py | 900 +++\n...',
+            review_diff_truncated=True,
+            review_round=1,
+        )
+        self.assertIn('差异包截断边界：严禁通读整文件源码', p_trunc)
+        self.assertNotIn('工具读取收敛：差异包已完整包含本片改动', p_trunc)
+
+        p_full, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            reviewer,
+            '复审小改点',
+            action_mode='review',
+            review_diff_context='代码差异（git diff --function-context）：\n+return []',
+            review_diff_truncated=False,
+            review_snapshot_incremental=True,
+            review_round=2,
+            prior_review_findings='P1: missing guard',
+        )
+        self.assertIn('工具读取收敛：差异包已完整包含本片改动', p_full)
+        self.assertNotIn('差异包截断边界：严禁通读整文件源码', p_full)
+        self.assertIn('当前差异包已基于上一轮审查快照自动提取为纯增量 diff', p_full)
+
+        p_round2_no_snap, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            reviewer,
+            '复审非快照',
+            action_mode='review',
+            review_diff_context='代码差异（git diff --function-context）：\n+return []',
+            review_diff_truncated=False,
+            review_snapshot_incremental=False,
+            review_round=2,
+        )
+        self.assertNotIn('当前差异包已基于上一轮审查快照自动提取为纯增量 diff', p_round2_no_snap)
+
+
+class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
+    def test_uncommitted_round1_to_round2_snapshot_incremental_rereview_after_cache_expired(self):
+        turn_start_head = self._init_git_repo()
+        # Commit baseline src/engine.py so Round-1 edit is a large uncommitted delta
+        (self.workspace / 'src' / 'engine.py').write_text(
+            'def run_engine(items):\n    return len(items)\n',
+            encoding='utf-8',
+        )
+        _git(self.workspace, 'add', 'src/engine.py')
+        _git(self.workspace, 'commit', '-q', '-m', 'add engine baseline')
+        turn_start_head = team_orchestrator._git_head_sha(str(self.workspace))
+
+        root_sid = 'snap-inc-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '实现 engine 大改并审查')
+
+        # Round 1: uncommitted 160-line edit in src/engine.py + uncommitted untracked file
+        r1_lines = ['def round1_helper():', '    total = 0']
+        r1_lines.extend(f'    total += {i}  # round1_body_{i}' for i in range(160))
+        r1_lines.extend(['    return total', '', 'def run_engine(items):', '    return round1_helper() + len(items)'])
+        (self.workspace / 'src' / 'engine.py').write_text('\n'.join(r1_lines) + '\n', encoding='utf-8')
+        (self.workspace / 'src' / 'untracked_note.py').write_text(
+            '\n'.join(f'NOTE_{i} = {i}' for i in range(95)) + '\n',
+            encoding='utf-8',
+        )
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已完成 Round 1 编码',
+            role_id='2-1',
+            meta={
+                'permission_mode': 'write',
+                'action_mode': 'code',
+                'changed_files': ['src/engine.py', 'src/untracked_note.py'],
+            },
+        )
+
+        codex_reviewer = dict(roles['2-2'], host='codex', model='gpt-5.4', effort='high', action_mode='review')
+        r1_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='一审 engine',
+            slice_label='engine',
+            scope_paths=['src/engine.py', 'src/untracked_note.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(r1_ctx['review_round'], 1)
+        self.assertFalse(r1_ctx['review_snapshot_incremental'])
+
+        rev1_seq = teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '<tower-verdict>REVISE</tower-verdict> P1: items 为空时需校验',
+            role_id='2-2',
+            meta={'review_gate': True, 'verdict': 'REVISE'},
+        )
+        review_history = {}
+        team_orchestrator._record_review_history_entry(
+            review_history,
+            r1_ctx['rkey'],
+            {
+                'seq': rev1_seq,
+                'verdict': 'REVISE',
+                'clean_reply': 'P1: items 为空时需校验',
+                'worker_binding_role_id': '2-2#review',
+            },
+            r1_ctx['step_role'],
+            scope_paths=['src/engine.py', 'src/untracked_note.py'],
+            reviewed_files=r1_ctx['reviewed_files'],
+            cwd=cwd,
+        )
+        snap_sha = review_history['engine'].get('snapshot_tree_sha', '')
+        self.assertRegex(snap_sha, r'^[0-9a-f]{40}$')
+
+        # Without git commit: make a small 5-line Round-2 fix in src/engine.py; leave untracked_note.py unchanged
+        r2_lines = ['def round1_helper():', '    total = 0']
+        r2_lines.extend(f'    total += {i}  # round1_body_{i}' for i in range(160))
+        r2_lines.extend([
+            '    return total',
+            '',
+            'def run_engine(items):',
+            '    if not items:  # round2_fix_guard',
+            '        return 0  # round2_fix_zero',
+            '    # round2_fix_tail',
+            '    return round1_helper() + len(items)',
+        ])
+        (self.workspace / 'src' / 'engine.py').write_text('\n'.join(r2_lines) + '\n', encoding='utf-8')
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已修复 items 空值校验',
+            role_id='2-1',
+            meta={
+                'permission_mode': 'write',
+                'action_mode': 'code',
+                'changed_files': ['src/engine.py'],
+            },
+        )
+
+        # Simulate cache_expired (> 600s idle)
+        now = time.time()
+        review_history['engine']['recorded_at'] = now - 650.0
+        self.board.sessions['w-snap-stale'] = {
+            'session_id': 'w-snap-stale',
+            'provider': 'codex',
+            'context_tokens': 10_000,
+            'last_activity_at': now - 650.0,
+            'updated_at': now - 650.0,
+        }
+        teams.bind_worker_session(root_sid, '2-2#review', 'w-snap-stale', 'codex', 'w-snap-stale')
+
+        r2_codex = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            codex_reviewer,
+            ('gpt-5.4', 'high'),
+            brief='二审 engine 修复',
+            slice_label='recheck-engine',
+            scope_paths=['src/engine.py', 'src/untracked_note.py'],
+            review_history=review_history,
+            turn_start_head=turn_start_head,
+        )
+        self.assertFalse(r2_codex['warm_reuse'])
+        self.assertEqual(r2_codex['review_warm_skipped_reason'], 'cache_expired')
+        self.assertEqual(r2_codex['review_round'], 2)
+        self.assertTrue(r2_codex['review_snapshot_incremental'])
+        self.assertTrue(r2_codex['step_role'].get('review_snapshot_incremental'))
+        self.assertIn('round2_fix_guard', r2_codex['diff_context'])
+        self.assertIn('round2_fix_tail', r2_codex['diff_context'])
+        self.assertNotIn('round1_body_100', r2_codex['diff_context'])
+        self.assertNotIn('NOTE_50', r2_codex['diff_context'])
+        self.assertEqual(r2_codex['review_tier'], 'light')
+        self.assertEqual(r2_codex['step_role']['effort'], 'medium')
+        self.assertEqual(r2_codex['codex_options'][1], 'medium')
+        self.assertTrue(team_orchestrator._role_routing_metadata(r2_codex['step_role']).get('review_snapshot_incremental'))
+
+        # Verify Antigravity also downgrades cleanly to gemini-4-neon-medium on cache_expired Round 2
+        agy_reviewer = {
+            'id': '2-2',
+            'name': '高阶架构评审',
+            'mention': '2-2',
+            'host': 'antigravity',
+            'harness': 'app',
+            'model': 'gemini-4-neon-high',
+            'effort': 'high',
+            'permission_mode': 'read_only',
+            'action_mode': 'review',
+            'review_gate': True,
+        }
+        self.board.sessions['w-agy-stale'] = {
+            'session_id': 'w-agy-stale',
+            'provider': 'antigravity',
+            'context_tokens': 10_000,
+            'last_activity_at': now - 650.0,
+            'updated_at': now - 650.0,
+        }
+        teams.bind_worker_session(root_sid, '2-2#agy-rev', 'w-agy-stale', 'antigravity', 'w-agy-stale')
+        agy_hist = {
+            'engine': dict(review_history['engine'], binding_role_id='2-2#agy-rev'),
+        }
+        r2_agy = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            agy_reviewer,
+            None,
+            brief='二审 engine 修复',
+            slice_label='recheck-engine',
+            scope_paths=['src/engine.py', 'src/untracked_note.py'],
+            review_history=agy_hist,
+            turn_start_head=turn_start_head,
+        )
+        self.assertFalse(r2_agy['warm_reuse'])
+        self.assertEqual(r2_agy['review_warm_skipped_reason'], 'cache_expired')
+        self.assertTrue(r2_agy['review_snapshot_incremental'])
+        self.assertEqual(r2_agy['review_tier'], 'light')
+        self.assertEqual(r2_agy['step_role']['effort'], 'medium')
+        self.assertEqual(r2_agy['step_role']['model'], 'gemini-4-neon-medium')
+
+    def test_low_risk_shard_separation_in_expand_auto_review_shards(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'low-risk-shard-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '批量修改业务与测试文档并审查')
+
+        (self.workspace / 'tests').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'docs').mkdir(parents=True, exist_ok=True)
+        prod_files = ['src/backfetch.py', 'src/bf_helper.py', 'src/maintainer.py']
+        for idx, rel in enumerate(prod_files):
+            body = '\n'.join(f'VAR_{idx}_{j} = {j}  # production logic line {j}' for j in range(180))
+            (self.workspace / rel).write_text(body + '\n', encoding='utf-8')
+        low_files = ['tests/test_a.py', 'tests/test_b.py', 'docs/guide.md']
+        for idx, rel in enumerate(low_files):
+            body = '\n'.join(f'# low risk line {idx}_{j} for test or documentation' for j in range(120))
+            (self.workspace / rel).write_text(body + '\n', encoding='utf-8')
+
+        all_files = [*prod_files, *low_files]
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            '已完成业务与单测文档修改',
+            role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': all_files},
+        )
+
+        reviewer = dict(roles['2-2'], host='codex', model='gpt-5.4', effort='high', action_mode='review')
+        delegations = [(
+            reviewer,
+            '审查全部分片修改',
+            False,
+            None,
+            False,
+            None,
+            {'scope': all_files, 'slice': 'all-changes'},
+            {'action_mode': 'review'},
+        )]
+        expanded = team_orchestrator._expand_oversized_review_delegations(
+            delegations,
+            root_sid=root_sid,
+            turn_start_seq=turn_start_seq,
+            cwd=cwd,
+            turn_start_head=turn_start_head,
+            review_history={},
+        )
+        self.assertGreaterEqual(len(expanded), 2)
+        shard_scopes = [item[6]['scope'] for item in expanded]
+        # Verify production files and low-risk files are never mixed in the same shard
+        has_prod_shard = False
+        has_low_shard = False
+        for scope in shard_scopes:
+            is_low_only = all(team_orchestrator._is_low_risk_asset_path(p) for p in scope)
+            has_any_low = any(team_orchestrator._is_low_risk_asset_path(p) for p in scope)
+            if is_low_only:
+                has_low_shard = True
+            else:
+                self.assertFalse(has_any_low, f'Mixed low-risk and production paths in shard: {scope}')
+                has_prod_shard = True
+            ctx = team_orchestrator._prepare_review_step_context(
+                self.board,
+                root_sid,
+                cwd,
+                turn_start_seq,
+                reviewer,
+                ('gpt-5.4', 'high'),
+                brief='审查分片',
+                scope_paths=scope,
+                review_history={},
+                turn_start_head=turn_start_head,
+            )
+            if is_low_only:
+                self.assertEqual(ctx['review_tier'], 'light')
+                self.assertEqual(ctx['step_role']['effort'], 'medium')
+            else:
+                self.assertIn(ctx['review_tier'], ('standard', 'deep'))
+                self.assertEqual(ctx['step_role']['effort'], 'high')
+        self.assertTrue(has_prod_shard)
+        self.assertTrue(has_low_shard)
+
 
 if __name__ == '__main__':
     unittest.main()

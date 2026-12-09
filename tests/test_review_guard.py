@@ -336,6 +336,17 @@ class ClassifyReviewTierTests(unittest.TestCase):
         self.assertEqual(micro['recommended_effort'], 'medium')
         self.assertIn('rereview_micro', micro['reasons'])
 
+        # Round >= 2 with 0 newly changed files since snapshot (incremental_empty) -> light/medium
+        empty_inc = review_guard.classify_review_tier(
+            ['src/a.py', 'src/b.py'],
+            file_count=0,
+            changed_lines=0,
+            review_round=2,
+        )
+        self.assertEqual(empty_inc['tier'], 'light')
+        self.assertEqual(empty_inc['recommended_effort'], 'medium')
+        self.assertIn('rereview_micro', empty_inc['reasons'])
+
         # Round >= 2 major rework (> 80 lines) stays standard (high rigor)
         major_rework = review_guard.classify_review_tier(
             ['src/a.py'],
@@ -354,6 +365,90 @@ class ClassifyReviewTierTests(unittest.TestCase):
         )
         self.assertEqual(sec_r2['tier'], 'deep')
         self.assertIsNone(sec_r2['recommended_effort'])
+
+        # Round >= 2 micro fix with 4 files (<= 4) and <= 80 lines -> light/medium
+        micro_4 = review_guard.classify_review_tier(
+            ['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py'],
+            changed_lines=48,
+            review_round=2,
+        )
+        self.assertEqual(micro_4['tier'], 'light')
+        self.assertEqual(micro_4['recommended_effort'], 'medium')
+        self.assertIn('rereview_micro', micro_4['reasons'])
+
+    def test_context_and_comment_lines_do_not_trigger_deep_while_changed_line_does(self):
+        context_only_diff = (
+            'diff --git a/src/handler.py b/src/handler.py\n'
+            '--- a/src/handler.py\n'
+            '+++ b/src/handler.py\n'
+            '@@ -10,6 +10,7 @@ def auth_wrapper(req):\n'
+            '     # sanitize_input() note in untouched comment\n'
+            '     clean = sanitize_input(req)\n'
+            '+    # TODO: check auth later\n'
+            '+    result = format_output(clean)\n'
+            '     return result\n'
+        )
+        res_ctx = review_guard.classify_review_tier(
+            ['src/handler.py'],
+            diff_text=context_only_diff,
+            changed_lines=2,
+        )
+        self.assertEqual(res_ctx['tier'], 'standard')
+        self.assertEqual(res_ctx['reasons'], ['standard_default'])
+
+        added_sec_diff = (
+            'diff --git a/src/handler.py b/src/handler.py\n'
+            '--- a/src/handler.py\n'
+            '+++ b/src/handler.py\n'
+            '@@ -10,5 +10,6 @@ def run(req):\n'
+            '     raw = req.body\n'
+            '+    clean = sanitize_input(raw)\n'
+            '     return clean\n'
+        )
+        res_added = review_guard.classify_review_tier(
+            ['src/handler.py'],
+            diff_text=added_sec_diff,
+            changed_lines=1,
+        )
+        self.assertEqual(res_added['tier'], 'deep')
+        self.assertIn('deep_risk_keyword', res_added['reasons'])
+
+    def test_generic_words_stay_standard_while_real_risk_terms_trigger_deep(self):
+        benign = review_guard.classify_review_tier(
+            ['src/layout.py'],
+            brief='更新 JSON schema 字段并优化并发分片和 scroll lock 逻辑，方便后续 deploy 验证',
+            diff_text='+    schema_cfg = {"lock": False, "deploy_preview": True}\n',
+            changed_lines=12,
+        )
+        self.assertEqual(benign['tier'], 'standard')
+        self.assertEqual(benign['reasons'], ['standard_default'])
+
+        for files, brief, diff in (
+            (['src/db.py'], 'Apply db_schema_migration v2', ''),
+            (['src/pool.py'], '', '+    # handle\n+    avoid_deadlock(workers)\n'),
+            (['tatai/core/auth_service.py'], 'Small refactor', ''),
+            (['.github/workflows/deploy.yml'], 'Update workflow trigger', ''),
+        ):
+            with self.subTest(files=files, brief=brief, diff=diff):
+                res = review_guard.classify_review_tier(
+                    files,
+                    brief=brief,
+                    diff_text=diff,
+                    changed_lines=10,
+                )
+                self.assertEqual(res['tier'], 'deep')
+
+    def test_low_risk_shard_ignores_brief_keywords_and_six_test_files(self):
+        six_tests = [f'tests/test_part_{i}.py' for i in range(1, 7)] + ['docs/notes.md']
+        res = review_guard.classify_review_tier(
+            six_tests,
+            brief='验证日志脱敏与 auth 边界场景的单元测试覆盖',
+            diff_text='+    assert mask_canary("x") == "x"\n',
+            changed_lines=320,
+        )
+        self.assertEqual(res['tier'], 'light')
+        self.assertEqual(res['recommended_effort'], 'medium')
+        self.assertEqual(res['reasons'], ['low_risk_assets'])
 
     def test_explicit_effort_never_overridden(self):
         res = review_guard.classify_review_tier(
@@ -582,6 +677,124 @@ class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
             )
             self.assertEqual(len(shards), 2)
             self.assertEqual(sorted(p for s in shards for p in s), sorted(names))
+
+    def test_separate_low_risk_splits_prod_and_test_doc_shards_into_disjoint_tiers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            files = {
+                'pkg/engine.py': 70,
+                'pkg/router.py': 70,
+                'tests/test_engine.py': 50,
+                'docs/overview.md': 50,
+            }
+            originals = {
+                p: _write_large_function_file(root / p, f'fn_{i}', n)
+                for i, (p, n) in enumerate(files.items())
+            }
+            base_sha = _commit_temp_git_repo(root, 'base')
+            for p, orig in originals.items():
+                edited = list(orig)
+                edited[25] = '    step_25 = "changed"'
+                (root / p).write_text('\n'.join(edited) + '\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'edit prod and tests')
+
+            shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root),
+                ['pkg/engine.py', 'tests/test_engine.py', 'pkg/router.py', 'docs/overview.md'],
+                base_ref=base_sha,
+                max_packet_chars=24000,
+                max_shards=3,
+                separate_low_risk=True,
+            )
+            self.assertLessEqual(len(shards), 3)
+            self.assertGreaterEqual(len(shards), 2)
+            self.assertEqual(
+                sorted(p for s in shards for p in s),
+                ['docs/overview.md', 'pkg/engine.py', 'pkg/router.py', 'tests/test_engine.py'],
+            )
+            low_shards = [s for s in shards if all(review_guard._default_is_low_risk_path(p) for p in s)]
+            prod_shards = [s for s in shards if all(not review_guard._default_is_low_risk_path(p) for p in s)]
+            self.assertEqual(len(low_shards) + len(prod_shards), len(shards))
+            self.assertGreaterEqual(len(low_shards), 1)
+            self.assertGreaterEqual(len(prod_shards), 1)
+            for ls in low_shards:
+                self.assertEqual(review_guard.classify_review_tier(ls, changed_lines=80)['tier'], 'light')
+            for ps in prod_shards:
+                self.assertIn(review_guard.classify_review_tier(ps, changed_lines=80)['tier'], {'standard', 'deep'})
+
+
+class SnapshotTreeAndIncrementalDiffTests(unittest.TestCase):
+    def test_snapshot_tree_non_mutating_and_incremental_diff_for_tracked_and_untracked(self):
+        self.assertEqual(review_guard.capture_worktree_snapshot_tree(''), '')
+        with tempfile.TemporaryDirectory() as plain_dir:
+            self.assertEqual(review_guard.capture_worktree_snapshot_tree(plain_dir), '')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            tracked = root / 'app.py'
+            tracked.write_text('def calc(x):\n    y = x + 1\n    return y\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'base')
+
+            # Round 1 uncommitted changes: edit tracked file + create untracked file
+            tracked.write_text('def calc(x):\n    y = x + 100\n    return y\n', encoding='utf-8')
+            untracked = root / 'helper.py'
+            untracked.write_text('def helper_v1():\n    return "round1_marker"\n', encoding='utf-8')
+
+            index_file = root / '.git' / 'index'
+            index_bytes_before = index_file.read_bytes()
+            status_before = subprocess.run(
+                ['git', '-C', str(root), 'status', '--porcelain'],
+                capture_output=True, text=True, check=True,
+            ).stdout
+
+            snap1 = review_guard.capture_worktree_snapshot_tree(str(root), ['app.py', 'helper.py'])
+            self.assertRegex(snap1, r'^[0-9a-f]{40}$')
+
+            # Verify real index, working tree status, and stash list were untouched
+            self.assertEqual(index_file.read_bytes(), index_bytes_before)
+            status_after = subprocess.run(
+                ['git', '-C', str(root), 'status', '--porcelain'],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertEqual(status_after, status_before)
+            stash_out = subprocess.run(
+                ['git', '-C', str(root), 'stash', 'list'],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertEqual(stash_out.strip(), '')
+
+            # 0 changes since snap1 -> incremental_empty
+            empty_pkt, empty_meta = review_guard.build_function_context_diff_packet(
+                str(root),
+                ['app.py', 'helper.py'],
+                base_ref=snap1,
+                is_incremental_snapshot=True,
+            )
+            self.assertEqual(empty_meta['mode'], 'incremental_empty')
+            self.assertFalse(empty_meta['truncated'])
+            self.assertEqual(empty_pkt, '本片文件在上一轮审查快照之后无新增代码改动（增量 diff 为空）。')
+
+            # Round 2 small edits to both tracked and untracked uncommitted files
+            tracked.write_text('def calc(x):\n    y = x + 100\n    return y + 1\n', encoding='utf-8')
+            untracked.write_text('def helper_v1():\n    return "round2_marker"\n', encoding='utf-8')
+
+            inc_pkt, inc_meta = review_guard.build_function_context_diff_packet(
+                str(root),
+                ['app.py', 'helper.py'],
+                base_ref=snap1,
+                is_incremental_snapshot=True,
+            )
+            self.assertEqual(inc_meta['mode'], 'function_context')
+            self.assertFalse(inc_meta['truncated'])
+            # Must contain only Round 2 deltas, NOT Round 1 initial baseline (+1 -> +100) or full untracked dump
+            self.assertIn('-    return y', inc_pkt)
+            self.assertIn('+    return y + 1', inc_pkt)
+            self.assertNotIn('-    y = x + 1', inc_pkt)
+            self.assertIn('-    return "round1_marker"', inc_pkt)
+            self.assertIn('+    return "round2_marker"', inc_pkt)
+            self.assertNotIn('新建未跟踪文件预览', inc_pkt)
 
 
 class UntrackedStructuralSkeletonTests(unittest.TestCase):
