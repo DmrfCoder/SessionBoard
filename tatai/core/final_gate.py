@@ -189,6 +189,11 @@ def _changed_path(path):
     return str(path).strip().removesuffix(' (已删除/还原)').replace('\\', '/')
 
 
+def is_ephemeral_doc_fetch_artifact(path):
+    """Recognize files below the temporary Docx fetch directory."""
+    return 'doc-fetch-resources' in _changed_path(path).lower().split('/')[:-1]
+
+
 def _is_doc_or_test_path(path):
     parts = path.lower().split('/')
     name = parts[-1]

@@ -1167,7 +1167,7 @@ _NON_GIT_SKIP_DIRS = frozenset({
     '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache',
     '.mypy_cache', '.ruff_cache', 'dist', 'build', '.gradle', '.idea',
     '.ui-audit', 'Pods', 'DerivedData', 'target', '.next', 'artifacts',
-    'logs', 'tmp', 'cache',
+    'logs', 'tmp', 'cache', 'doc-fetch-resources',
 })
 
 _TOWER_STATE_FILES = frozenset({
@@ -1202,6 +1202,10 @@ def _snapshot_non_git_workspace(
         roots = []
         for rel in norm_scopes:
             full = os.path.join(cwd, rel)
+            if final_gate.is_ephemeral_doc_fetch_artifact(rel) or (
+                rel.rsplit('/', 1)[-1].lower() == 'doc-fetch-resources' and os.path.isdir(full)
+            ):
+                continue
             real_dir = Path(os.path.realpath(os.path.dirname(full)))
             if any(real_dir.is_relative_to(path) for path in nested_data_dirs):
                 continue
@@ -1237,7 +1241,11 @@ def _snapshot_non_git_workspace(
                     rel = f'{rel_prefix}/{name}' if rel_prefix else name
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if name in _NON_GIT_SKIP_DIRS or (not norm_scopes and name.startswith('.')):
+                            if (
+                                name in _NON_GIT_SKIP_DIRS
+                                or name.lower() == 'doc-fetch-resources'
+                                or (not norm_scopes and name.startswith('.'))
+                            ):
                                 continue
                             if depth + 1 > max_depth:
                                 continue
@@ -1245,7 +1253,9 @@ def _snapshot_non_git_workspace(
                                 continue
                             stack.append((entry.path, rel, depth + 1))
                         elif entry.is_file(follow_symlinks=False):
-                            if inside_data_dir and _is_tower_state_file(name):
+                            if final_gate.is_ephemeral_doc_fetch_artifact(rel) or (
+                                inside_data_dir and _is_tower_state_file(name)
+                            ):
                                 continue
                             st = entry.stat(follow_symlinks=False)
                             snap[rel] = ('FS', st.st_mtime_ns, st.st_size)
@@ -1290,6 +1300,8 @@ def _snapshot_workspace_files(cwd, *, scope_paths=None, external_scope=False):
             continue
         code = entry[:2].decode('ascii')
         rel = os.fsdecode(entry[3:])
+        if code == '??' and final_gate.is_ephemeral_doc_fetch_artifact(rel):
+            continue
         if 'R' in code or 'C' in code:
             # In porcelain -z the destination comes first, followed by the old path.
             next(entries, None)
@@ -1313,11 +1325,34 @@ def _diff_workspace_snapshots(before, after):
     return sorted(changed)[:40]
 
 
-def _collect_external_changes(cwd, roots, before, trajectory):
+def _tracked_doc_fetch_changes(changed, before, after):
+    """Keep tracked-file provenance when the snapshot is later reduced to ledger paths."""
+    for entry in changed:
+        path = entry.removesuffix(_DELETION_SUFFIX)
+        if final_gate.is_ephemeral_doc_fetch_artifact(path) and any(
+            snapshot.get(path, ('??',))[0] not in {'??', 'FS'} for snapshot in (before, after)
+        ):
+            yield path
+
+
+def _without_ephemeral_doc_fetch_changes(changed, tracked=()):
+    return [
+        path for path in changed if not final_gate.is_ephemeral_doc_fetch_artifact(path)
+        or final_gate._changed_path(path) in tracked
+    ]
+
+
+def _collect_external_changes(cwd, roots, before, trajectory, *, tracked_doc_fetch=None):
     changes = {}
     for root, scopes in roots.items():
         after = _snapshot_workspace_files(root, scope_paths=scopes, external_scope=True)
-        for entry in _filter_files_by_scope(_diff_workspace_snapshots(before[root], after), scopes, fallback=False):
+        scoped = _filter_files_by_scope(_diff_workspace_snapshots(before[root], after), scopes, fallback=False)
+        if tracked_doc_fetch is not None:
+            tracked_doc_fetch.update(
+                absolute_path for path in _tracked_doc_fetch_changes(scoped, before[root], after)
+                if (absolute_path := _external_path(cwd, os.path.join(root, path)))
+            )
+        for entry in scoped:
             path = _external_path(cwd, os.path.join(root, entry.removesuffix(_DELETION_SUFFIX)))
             if path:
                 changes[path] = path + (_DELETION_SUFFIX if entry.endswith(_DELETION_SUFFIX) else '')
@@ -2236,20 +2271,23 @@ def _latest_write_receipt_seq(receipt_entries, roles=None):
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
         _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
-        if not (is_reviewer and perm == 'read_only') and (
-            perm == 'write' or action_mode == 'code' or _step_changed_files(meta)
-        ):
+        if is_reviewer and perm == 'read_only':
+            continue
+        has_change_evidence = any(
+            key in meta for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
+        )
+        # Mode alone is a write hint only for legacy receipts without attribution.
+        if _step_changed_files(meta) or (not has_change_evidence and (perm == 'write' or action_mode == 'code')):
             latest_write_seq = max(latest_write_seq, seq)
     return latest_write_seq
 
 
 def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
-    """Ignore failures/REVISE before the latest write or superseded by a later passing verification."""
+    """Ignore failures resolved by a later write, covering review, or passing verification."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
     latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
-    if latest_write_seq <= 0:
-        return _receipts_have_failure_signal(entries_list)
+    superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq)
 
     indexed = []
     for idx, entry in enumerate(entries_list, start=1):
@@ -2264,10 +2302,19 @@ def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
             return True
         verdict = str(meta.get('verdict') or '').strip().upper()
         if is_reviewer:
-            if verdict in {'REVISE', 'FAIL', 'REJECT'}:
+            if seq in superseded_reviews:
+                continue
+            if not verdict:
+                verdict, _ = teams.parse_verdict(entry.get('text'), default=None)
+            if verdict in {'REVISE', 'FAIL', 'REJECT', 'REQUEST_CHANGES'} or (
+                (latest_write_seq <= 0 or not _review_entry_is_clean(entry))
+                and _receipts_have_failure_signal([entry])
+            ):
                 return True
             continue
         if _receipts_have_failure_signal([entry]):
+            if latest_write_seq <= 0:
+                return True
             def _same_actor(other_role, other_mode):
                 if role_id and other_role == role_id:
                     return True
@@ -2296,7 +2343,8 @@ def _step_changed_files(result, *, scoped=False):
     if local is None:
         local = result.get('changed_files', meta.get('changed_files'))
     external = result.get('external_changed_files', meta.get('external_changed_files'))
-    return [*(local or ()), *(external or ())]
+    tracked = meta.get('tracked_doc_fetch_paths', result.get('tracked_doc_fetch_paths')) or ()
+    return _without_ephemeral_doc_fetch_changes([*(local or ()), *(external or ())], tracked)
 
 
 _PHASE_BRIEF_PART_RE = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+')
@@ -5488,6 +5536,7 @@ def _execute_role_attempt(
     state = (info or {}).get('state', {})
     turn_read_only = bool(state.get('turn_read_only'))
     coordinated_workflow = bool(root_req_id and root_req_id.startswith('workflow_') and team_cfg.get('mode') == 'dynamic')
+    effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
     coord_id = teams.coordinator_role_id(team_cfg)
     entry_id = teams.entry_role_id(team_cfg)
     is_coordinator = (
@@ -5805,6 +5854,8 @@ def _execute_role_attempt(
             dynamic_controller and not preserve_active_roles
             and state.get('active_internal_worktree_task') != 'resolve_conflict'
         )
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_escalation'):
+        review_prompt_kw['allow_escalation'] = effective_allow_escalation
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -5906,7 +5957,10 @@ def _execute_role_attempt(
             phase_label=phase_label or None,
             active_worker_sid=None,
             active_worker_baseline=0,
-            hold_coordinator_draft=defer_terminal_commit or (defer_commit and cancel_event is None) or not allow_terminal_mermaid,
+            hold_coordinator_draft=(
+                defer_terminal_commit or (defer_commit and cancel_event is None) or not allow_terminal_mermaid
+                or (dynamic_controller and is_coordinator and not effective_allow_escalation)
+            ),
             active_role_can_delegate=bool(allow_delegation),
             active_role_is_coordinator=is_coordinator,
             active_harness=planned_harness,
@@ -6205,22 +6259,31 @@ def _execute_role_attempt(
     changed_files = []
     scoped_changed_files = None
     external_changed_files = []
+    tracked_doc_fetch = set()
     if not step_is_read_only:
         after_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
         raw_diff = _diff_workspace_snapshots(before_files, after_files)
+        tracked_doc_fetch.update(_tracked_doc_fetch_changes(raw_diff, before_files, after_files))
         trajectory = inspect_step_tool_trajectory(board, worker_sid, baseline_count=baseline_count, cwd=cwd)
-        external_changed_files = _collect_external_changes(cwd, external_roots, before_external, trajectory)
+        external_changed_files = _collect_external_changes(
+            cwd, external_roots, before_external, trajectory, tracked_doc_fetch=tracked_doc_fetch,
+        )
+        external_changed_files = _without_ephemeral_doc_fetch_changes(external_changed_files, tracked_doc_fetch)
         changed_files, scoped_changed_files = attribute_step_changed_files(
             cwd, root_sid, raw_diff, trajectory, parallel_group=parallel_group,
             norm_scope_paths=norm_scope_paths, sibling_scope_paths=sibling_scope_paths,
             snapshot_started_at=snapshot_started_at, external_changed_files=external_changed_files,
         )
+        changed_files = _without_ephemeral_doc_fetch_changes(changed_files, tracked_doc_fetch)
+        if scoped_changed_files is not None:
+            scoped_changed_files = _without_ephemeral_doc_fetch_changes(scoped_changed_files, tracked_doc_fetch)
         ActiveWorkspaceClaims.record_touched(cwd, root_sid, changed_files)
     if canceled or (cancel_event is not None and cancel_event.is_set()):
         raise _SubtaskCanceledByCoordinator({
             'changed_files': changed_files,
             'scoped_changed_files': scoped_changed_files,
             'external_changed_files': external_changed_files,
+            'tracked_doc_fetch_paths': sorted(tracked_doc_fetch),
         })
     cancel_tasks = _parse_cancel_tasks(raw_reply) if is_coordinator else []
     raw_reply = _CANCEL_TASK_RE.sub('', raw_reply).strip()
@@ -6237,8 +6300,9 @@ def _execute_role_attempt(
         )
     delegations = (
         teams.parse_delegations_v4(delegation_reply, teams.active_roles(team_cfg))
-        if allow_delegation else []
+        if allow_delegation or (dynamic_controller and is_coordinator) else []
     )
+    blocked_escalations = []
     if delegations and team_cfg.get('mode') != 'pipeline':
         # Choose the controller transfer before committing the reply so only the
         # actual target appears in the transcript.
@@ -6246,15 +6310,18 @@ def _execute_role_attempt(
             item for item in delegations
             if item[0]['id'] == coord_id and role['id'] != coord_id
             and (item[7].get('escalate') or role['id'] == entry_id)
-        ), None) if allow_escalation and not coordinated_workflow else None
+        ), None) if effective_allow_escalation and allow_delegation else None
         if upgrade:
             delegations = [(*upgrade[:7], dict(upgrade[7], escalate=True))]
         else:
-            delegations = [
-                item for item in delegations
-                if not item[7].get('escalate')
-                and not (entry_id != coord_id and role['id'] == entry_id and item[0]['id'] == coord_id)
-            ]
+            allowed = []
+            for item in delegations:
+                target_id = item[0]['id']
+                if item[7].get('escalate') or (entry_id != coord_id and role['id'] == entry_id and target_id == coord_id):
+                    blocked_escalations.append(target_id)
+                elif allow_delegation:
+                    allowed.append(item)
+            delegations = allowed
     elif delegations:
         delegations = [item for item in delegations if not item[7].get('escalate')]
     if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
@@ -6290,6 +6357,9 @@ def _execute_role_attempt(
             if has_probe_tag and not teams.parse_verdict(delegation_reply, default=None)[0]:
                 probe_error = '探针格式无效。每次只能提交一个闭合的探针标签，expect 须为 exit0、change 或 nonempty'
     has_probe = bool(probe_directive or probe_error)
+    blocked_escalation_draft = (
+        dynamic_controller and is_coordinator and blocked_escalations and not delegations and not has_probe
+    )
     raw_duration_ms = max(0, round((time.monotonic() - step_started_monotonic) * 1000))
     human_wait_ms = min(raw_duration_ms, max(0, round(float(step_wait_stats.get('human_wait_secs') or 0.0) * 1000)))
     step_duration_ms = max(0, raw_duration_ms - human_wait_ms)
@@ -6380,6 +6450,7 @@ def _execute_role_attempt(
         'changed_files': changed_files,
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
+        **({'tracked_doc_fetch_paths': sorted(tracked_doc_fetch)} if tracked_doc_fetch else {}),
         'verdict': verdict,
         **({'step_status': step_status} if step_status else {}),
         **({'step_progress': step_progress} if step_progress else {}),
@@ -6400,6 +6471,7 @@ def _execute_role_attempt(
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
+        'blocked_escalations': blocked_escalations,
         'probe_directive': probe_directive,
         'probe_error': probe_error,
         'cancel_tasks': cancel_tasks,
@@ -6418,7 +6490,7 @@ def _execute_role_attempt(
     _check_step_cancellation(stop_event)
     if cancel_event is not None and cancel_event.is_set():
         raise _SubtaskCanceledByCoordinator(reply_meta)
-    if not defer_commit and not (defer_terminal_commit and terminal_reply):
+    if not defer_commit and not blocked_escalation_draft and not (defer_terminal_commit and terminal_reply):
         _commit_role_reply(
             board, root_sid, role, result, clear_active_worker=not update_slot,
             allow_mermaid=allow_terminal_mermaid or not terminal_reply,
@@ -7091,6 +7163,11 @@ def _review_entry_is_clean(entry):
     text = str(entry.get('text') or '')
     if not text.strip():
         return False
+    if not verdict and teams.parse_verdict(text, default=None)[0] in {'REVISE', 'FAIL', 'REJECT'}:
+        return False
+    step_status, _ = _step_status_and_progress(text, meta)
+    if step_status in {'failed', 'blocked'}:
+        return False
     if _REVIEW_VERDICT_REVISE_RE.search(text):
         return False
     cleaned = _BENIGN_REVIEW_PHRASE_RE.sub(' ', text)
@@ -7099,23 +7176,62 @@ def _review_entry_is_clean(entry):
     return True
 
 
-def _receipts_have_clean_independent_review(receipt_entries, roles):
-    """Return True iff a read-only independent reviewer cleanly reviewed at/after the latest write."""
-    role_map = roles or {}
-    latest_write_seq = _latest_write_receipt_seq(receipt_entries, role_map)
+def _review_entry_scope(entry):
+    meta = entry.get('meta') or {}
+    paths = teams.normalize_delegate_scope(meta.get('scope_paths'))
+    scopes = teams.normalize_delegate_scope([path.removesuffix(_DELETION_SUFFIX) for path in paths])
+    return scopes, teams.normalize_delegate_slice(meta.get('slice_label'))
+
+
+def _review_entry_is_superseded(target_seq, target_entry, recent_reviews):
+    """A later independent review must cover the full scope of this finding."""
+    if _review_entry_is_clean(target_entry):
+        return False
+    scopes, slice_label = _review_entry_scope(target_entry)
+    later_clean = [
+        _review_entry_scope(entry) for seq, entry in recent_reviews
+        if seq > target_seq and _review_entry_is_clean(entry)
+    ]
+    if any(not later_scopes and not later_slice for later_scopes, later_slice in later_clean):
+        return True
+    if scopes:
+        reviewed_paths = {path for later_scopes, _ in later_clean for path in later_scopes}
+        return all(any(
+            path == '.' or target == path or target.startswith(path + '/') for path in reviewed_paths
+        ) for target in scopes)
+    return bool(slice_label and any(
+        not later_scopes and later_slice == slice_label for later_scopes, later_slice in later_clean
+    ))
+
+
+def _recent_independent_reviews(receipt_entries, role_map, latest_write_seq):
     reviews = []
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
         _, _, perm, _, is_reviewer = _receipt_role_flags(entry, role_map)
-        if is_reviewer and perm == 'read_only':
+        if seq >= latest_write_seq and is_reviewer and perm == 'read_only':
             reviews.append((seq, entry))
+    return reviews
 
-    if not reviews:
-        return False
-    recent_reviews = [(seq, entry) for seq, entry in reviews if seq >= latest_write_seq]
-    if not recent_reviews:
-        return False
-    return all(_review_entry_is_clean(entry) for _, entry in recent_reviews)
+
+def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq):
+    reviews = _recent_independent_reviews(receipt_entries, role_map, latest_write_seq)
+    return {
+        seq for seq, entry in reviews if not (entry.get('meta') or {}).get('worker_error')
+        and _review_entry_is_superseded(seq, entry, reviews)
+    }
+
+
+def _receipts_have_clean_independent_review(receipt_entries, roles):
+    """Require at least one clean review and full coverage of findings since the latest write."""
+    role_map = roles or {}
+    recent_reviews = _recent_independent_reviews(
+        receipt_entries, role_map, _latest_write_receipt_seq(receipt_entries, role_map),
+    )
+    return any(_review_entry_is_clean(entry) for _, entry in recent_reviews) and all(
+        _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews)
+        for seq, entry in recent_reviews
+    )
 
 
 def _resolve_turn_started_at(root_sid, turn_start_seq, entries):
@@ -7287,6 +7403,8 @@ def _audit_closing_reply(
         cwd, initial_workspace, workspace, attributed_changed_files, include_snapshot_diff=False,
     )
     latest_write_seq = _latest_write_receipt_seq(receipt_entries, roles)
+    superseded_reviews = _superseded_review_seqs(receipt_entries, roles, latest_write_seq)
+    receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
     signals = final_gate_evidence.extract_receipt_signals(receipts, latest_write_seq=latest_write_seq, roles=roles)
     unbacked_heavy_claims = set(final_gate_evidence.detect_heavy_ops(draft)).difference(signals['heavy_ops_evidenced'])
     has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles)
@@ -7754,6 +7872,8 @@ def _entry_coordinator_missing_review_bounce(
     turn_start_seq,
     write_role_ids,
     last_bounced_review_seq=None,
+    last_bounced_write_seq=None,
+    allow_escalation=True,
 ):
     """Enforce an independent read-only review before an entry coordinator closes out delegated code edits."""
     if not current_role or current_role.get('id') != entry_id or entry_id == coord_id:
@@ -7805,7 +7925,10 @@ def _entry_coordinator_missing_review_bounce(
 
     if delegated_write_seq <= 0 or not delegated_changed_files:
         return None
-    if last_bounced_review_seq is not None and latest_review_seq <= last_bounced_review_seq:
+    if (
+        last_bounced_review_seq is not None and latest_review_seq <= last_bounced_review_seq
+        and (last_bounced_write_seq is None or delegated_write_seq <= last_bounced_write_seq)
+    ):
         return None
     if last_user_confirm_seq > delegated_write_seq:
         return None
@@ -7838,7 +7961,7 @@ def _entry_coordinator_missing_review_bounce(
             reviewer_hint = f'@{alt_reviewer["mention"]}'
         else:
             coord_role = roles.get(coord_id)
-            if coord_role is None:
+            if coord_role is None or not allow_escalation:
                 return None
             delegate_tag = (
                 f'<tower-delegate to="{coord_role["mention"]}" escalate="true">'
@@ -8970,6 +9093,7 @@ def _run_dynamic_flow(
     roles_by_id = {role['id']: role for role in teams.active_roles(team_cfg)}
     coord_id = teams.coordinator_role_id(team_cfg)
     entry_id = coord_id if team_cfg.get('mode') == 'pipeline' else teams.entry_role_id(team_cfg)
+    coordinated_workflow = bool(root_req_id and root_req_id.startswith('workflow_') and team_cfg.get('mode') == 'dynamic')
     current_role = start_role
     pending_escalation_takeover = False
     if escalated_to_coordinator and current_role['id'] == coord_id and frame.get('blocked_role') is None:
@@ -9120,13 +9244,17 @@ def _run_dynamic_flow(
     gate_state = initial_state.get('final_gate_state') or {}
     write_role_ids = set()
 
-    def track_writer(role_id, permission, changed):
-        if changed and permission in {'write', 'standard'} and not initial_state.get('turn_read_only'):
+    def track_writer(role_id, permission, changed, tracked_doc_fetch=()):
+        if (permission in {'write', 'standard'} and not initial_state.get('turn_read_only')
+                and _without_ephemeral_doc_fetch_changes(changed, tracked_doc_fetch)):
             write_role_ids.add(role_id)
 
     def track_step_writer(role, result):
         meta = result['reply_meta']
-        track_writer(role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True))
+        track_writer(
+            role['id'], meta['permission_mode'], _step_changed_files(result, scoped=True),
+            meta.get('tracked_doc_fetch_paths') or (),
+        )
 
     if (frame is not None or gate_state.get('status') == 'reject') and not initial_state.get('turn_read_only'):
         entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
@@ -9150,10 +9278,12 @@ def _run_dynamic_flow(
             track_writer(
                 entry['role_id'], meta.get('permission_mode'),
                 [*(changed or ()), *(meta.get('external_changed_files') or ())],
+                meta.get('tracked_doc_fetch_paths') or (),
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
     last_bounced_review_seq = None
+    last_bounced_write_seq = None
     bounced_review_ledger_seq = 0
     last_bounced_verify_write_seq = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
@@ -9340,6 +9470,11 @@ def _run_dynamic_flow(
         sync_stage_acceptance()
         track_step_writer(coordinator, result)
         _cancel_running_subtasks(board, root_sid, ctx, coordinator, result.get('cancel_tasks') or ())
+        if result.get('blocked_escalations') and not (
+            result['delegations'] or result.get('probe_directive') or result.get('probe_error')
+        ):
+            unanswered_followups.append(image_prompt(question, spec.get('image_paths') or []))
+            return
         new_delegations = [
             _normalize_delegation_tuple(item, include_routing=True) for item in result['delegations']
         ]
@@ -9412,6 +9547,8 @@ def _run_dynamic_flow(
             _save_inflight_checkpoint(root_sid, updated, state_lock=state_lock)
 
     while budget_hops <= hop_budget or pending_coordinator_summary:
+        allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
+        effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
         closing_step = pending_coordinator_summary
         if frame is not None and frame.get('blocked_role') is not None:
             # Resuming mid-delegation batch: run the previously blocked sub-worker and any
@@ -9470,7 +9607,7 @@ def _run_dynamic_flow(
                     image_paths=coordinator_images,
                     allow_delegation=can_del,
                     dynamic_controller=True,
-                    allow_escalation=not escalated_to_coordinator and coord_id in roles_by_id,
+                    allow_escalation=effective_allow_escalation,
                     expect_verdict=False,
                     step_index=total_hops + 1,
                     total_steps=None,
@@ -9506,6 +9643,33 @@ def _run_dynamic_flow(
             pending_escalation_takeover = False
             first_step = False
             track_step_writer(current_role, res)
+            if res.get('blocked_escalations') and not (
+                res['delegations'] or res.get('probe_directive') or res.get('probe_error')
+            ):
+                prior_bounces = sum(
+                    entry['entry_kind'] == 'system' and bool((entry.get('meta') or {}).get('blocked_escalation_guard'))
+                    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+                )
+                exhausted = prior_bounces >= 1 or budget_hops >= hop_budget or _stage_budget_reached()
+                teams.append_ledger_entry(
+                    root_sid, 'system',
+                    '本轮不允许升级交棒，已拦截主控草稿。' + ('本轮无法继续收口。' if exhausted else '已退回主控改写。'),
+                    role_id=current_role['id'],
+                    meta={
+                        'kind': 'blocked_escalation_guard', 'blocked_escalation_guard': True,
+                        'bounce_count': prior_bounces + 1, 'targets': res['blocked_escalations'],
+                    },
+                )
+                board.bump_event_seq()
+                if exhausted:
+                    raise RuntimeError('本轮不允许升级交棒，主控未提供可交付的回复，协同流程已终止。')
+                pending_coordinator_summary = True
+                current_prompt = (
+                    '本轮不允许升级或直接派单给架构总控，上一条交棒草稿已拦截。'
+                    '请由当前主控继续执行允许的委派，或直接向用户说明已完成的结果和实际阻塞。'
+                    '请勿把内部交棒说明写入用户回复。'
+                )
+                continue
             tracker.observe_coordinator_progress(exec_role, res, sync_stage_acceptance())
             delegations = [
                 _normalize_delegation_tuple(item, include_routing=True)
@@ -9610,9 +9774,12 @@ def _run_dynamic_flow(
                         turn_start_seq=turn_start_seq,
                         write_role_ids=write_role_ids,
                         last_bounced_review_seq=last_bounced_review_seq,
+                        last_bounced_write_seq=last_bounced_write_seq,
+                        allow_escalation=effective_allow_escalation,
                     )
                     if missing_review is not None:
                         last_bounced_review_seq = missing_review['latest_review_seq']
+                        last_bounced_write_seq = missing_review['latest_write_seq']
                         bounced_review_ledger_seq = teams.append_ledger_entry(
                             root_sid,
                             'system',
@@ -10089,7 +10256,8 @@ def _run_dynamic_flow(
                 external = changes.get('external_changed_files') or []
                 if files or external:
                     role = handle.role
-                    track_writer(role['id'], role['permission_mode'], [*files, *external])
+                    tracked_doc_fetch = changes.get('tracked_doc_fetch_paths') or ()
+                    track_writer(role['id'], role['permission_mode'], [*files, *external], tracked_doc_fetch)
                     teams.append_ledger_entry(
                         root_sid, 'role_reply', note, role_id=role['id'],
                         meta={
@@ -10098,6 +10266,7 @@ def _run_dynamic_flow(
                             'permission_mode': role['permission_mode'],
                             'changed_files': changes.get('changed_files') or [],
                             'scoped_changed_files': files, 'external_changed_files': external,
+                            **({'tracked_doc_fetch_paths': tracked_doc_fetch} if tracked_doc_fetch else {}),
                         },
                     )
                     board.bump_event_seq()
@@ -10707,7 +10876,7 @@ def _run_dynamic_flow(
                     coord_id=coord_id,
                     turn_start_seq=turn_start_seq,
                     write_role_ids=write_role_ids,
-                    last_bounced_review_seq=None,
+                    allow_escalation=effective_allow_escalation,
                 )
                 if gate_enabled else None
             )
