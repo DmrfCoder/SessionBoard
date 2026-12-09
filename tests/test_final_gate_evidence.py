@@ -480,3 +480,20 @@ class RulePackTests(unittest.TestCase):
         for kwargs, expected in cases:
             with self.subTest(kwargs=kwargs):
                 self.assertEqual(evidence.select_active_rule_packs(**kwargs), ['core', *expected])
+
+    def test_external_prerequisites_activate_the_waiver_rules(self):
+        blockers = (
+            '缺少正式签名测试包', '证书指纹校验失败', '签名指纹不匹配',
+            '平台要求本人二次确认，返回确认链接', '申请卡在人工权限审批，等待审批码',
+            '实发推送需用户授权', '用户确认外部操作后才能继续',
+            '外部服务端测试环境尚未开放', '缺少服务端测试入口',
+        )
+        for text in blockers:
+            with self.subTest(text=text):
+                receipt = {'role': 'qa', 'reply': text}
+                self.assertTrue(evidence.extract_receipt_signals([receipt])['uncontrollable_env_signal'])
+                self.assertIn('human_or_env_waiver', evidence.select_active_rule_packs(receipts=[receipt]))
+                self.assertTrue(evidence.is_actionable_waiver_reason(text))
+        for text in ('需人工确认报告措辞', '是否回改原文由用户决定', '本机客户端已排队安装，等人工确认'):
+            with self.subTest(text=text):
+                self.assertFalse(evidence.is_actionable_waiver_reason(text))

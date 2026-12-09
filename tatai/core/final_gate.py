@@ -169,6 +169,15 @@ def apply_non_blocking_separation(audit):
     return result
 
 
+def actionable_user_waiver_issues(notes):
+    """Identify advisory notes describing an external prerequisite for user action."""
+    return [
+        issue for issue in notes or ()
+        if isinstance(issue, dict) and issue.get('action_required') == 'needs_user_waiver'
+        and final_gate_evidence.is_actionable_waiver_reason(str(issue.get('reason') or ''))
+    ]
+
+
 def _nonneg_int(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
