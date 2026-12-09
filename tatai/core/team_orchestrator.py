@@ -2495,25 +2495,74 @@ class _ConvergenceTracker:
         self.role_stall_counts: dict[str, int] = dict(state.get('role_stall_counts') or {})
         self.role_wait_stall_counts: dict[str, int] = dict(state.get('role_wait_stall_counts') or {})
         self.role_last_step: dict[str, dict] = dict(state.get('role_last_step') or {})
-        self.rework_loop_streak = state.get('rework_loop_streak', 0)
-        self.last_revise_mention = state.get('last_revise_mention', '')
         self.passed_acceptance_count = state.get('passed_acceptance_count', passed_acceptance_count)
         self.role_traces: dict[str, list[dict]] = {
             rid: list(trace[-_STALL_TRACE_LIMIT:]) for rid, trace in (state.get('role_traces') or {}).items()
         }
-        self.rework_trace: list[dict] = list((state.get('rework_trace') or [])[-_STALL_TRACE_LIMIT:])
+        self.rework_buckets: dict[str, dict] = {
+            key: self._copy_rework_bucket(bucket)
+            for key, bucket in (state.get('rework_buckets') or {}).items()
+        }
+        if 'rework_buckets' not in state and any(
+            state.get(key) for key in ('rework_loop_streak', 'last_revise_mention', 'rework_trace')
+        ):
+            self.rework_buckets['default'] = {
+                'key': 'default', 'slice': None, 'files': [], 'pending_rework': True,
+                'reworked_since_revise': True, 'streak': _safe_nonneg_int(state.get('rework_loop_streak')),
+                'last_revise_mention': state.get('last_revise_mention', ''),
+                'trace': list((state.get('rework_trace') or [])[-_STALL_TRACE_LIMIT:]),
+            }
+
+    @staticmethod
+    def _copy_rework_bucket(bucket):
+        snapshot = dict(bucket, files=list(bucket['files']), trace=list(bucket['trace'][-_STALL_TRACE_LIMIT:]))
+        if 'review_evidence' in bucket:
+            # Each role's evidence list is replaced, never mutated in place.
+            snapshot['review_evidence'] = dict(bucket['review_evidence'])
+        return snapshot
+
+    @staticmethod
+    def _bucket_rank(bucket):
+        trace = bucket['trace']
+        return bucket['streak'], _safe_nonneg_int(trace[-1].get('round')) if trace else 0
+
+    def _strongest_rework_bucket(self, slice_label=None, scope_paths=None):
+        slice_label = teams.normalize_delegate_slice(slice_label)
+        files = teams.normalize_delegate_scope(scope_paths)
+        return max(
+            (bucket for bucket in self.rework_buckets.values()
+             if self._matches_dispatch(bucket, slice_label, files)),
+            key=self._bucket_rank, default={},
+        )
+
+    @property
+    def rework_loop_streak(self):
+        return self._strongest_rework_bucket().get('streak', 0)
+
+    @property
+    def last_revise_mention(self):
+        return self._strongest_rework_bucket().get('last_revise_mention', '')
+
+    @property
+    def rework_trace(self):
+        return self._strongest_rework_bucket().get('trace', [])
 
     def checkpoint_state(self):
         """Preserve the convergence window across budget and harness pauses."""
+        bucket = self._strongest_rework_bucket()
         return {
             'role_stall_counts': dict(self.role_stall_counts),
             'role_wait_stall_counts': dict(self.role_wait_stall_counts),
             'role_last_step': dict(self.role_last_step),
-            'rework_loop_streak': self.rework_loop_streak,
-            'last_revise_mention': self.last_revise_mention,
+            'rework_buckets': {
+                key: self._copy_rework_bucket(bucket)
+                for key, bucket in self.rework_buckets.items()
+            },
+            'rework_loop_streak': bucket.get('streak', 0),
+            'last_revise_mention': bucket.get('last_revise_mention', ''),
             'passed_acceptance_count': self.passed_acceptance_count,
             'role_traces': {rid: list(trace) for rid, trace in self.role_traces.items()},
-            'rework_trace': list(self.rework_trace),
+            'rework_trace': list(bucket.get('trace', ())),
         }
 
     def observe_coordinator_progress(self, role, result, passed_acceptance_count):
@@ -2521,8 +2570,11 @@ class _ConvergenceTracker:
         meta = result.get('reply_meta') or {}
         if self._acceptance_advanced(passed_acceptance_count):
             self._clear_stalls()
-        elif meta.get('permission_mode', role.get('permission_mode')) == 'write' and _step_changed_files(result, scoped=True):
-            self._clear_other_role_stalls({role['id']})
+        elif meta.get('permission_mode', role.get('permission_mode')) == 'write':
+            files = _normalize_review_rel_paths(_step_changed_files(result, scoped=True))
+            if files:
+                self._mark_reworked(files)
+                self._clear_other_role_stalls({role['id']}, preserve=self._unreworked_reviewers())
 
     def observe_probe(self, role, probe_res):
         """Account for a probe completion without recording a delegation wave."""
@@ -2547,22 +2599,104 @@ class _ConvergenceTracker:
         self.passed_acceptance_count = passed_acceptance_count
         return advanced
 
-    def _clear_stalls(self, *, preserve=()):
+    def _clear_stalls(self, *, preserve=(), clear_rework=True):
         for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
             for rid in mapping.keys() - preserve:
                 del mapping[rid]
-        self.rework_loop_streak = 0
-        self.last_revise_mention = ''
-        self.rework_trace.clear()
+        if clear_rework:
+            self.rework_buckets.clear()
 
     def reset_for_phase_transition(self, reason=''):
         """Start a new convergence window while retaining the acceptance baseline."""
         self._clear_stalls()
         self.role_traces.clear()
 
-    def stall_trace_for(self, role, stall_kind):
-        trace = self.rework_trace if stall_kind == 'rework_loop' else self.role_traces.get(role['id'], ())
+    def stall_trace_for(self, role, stall_kind, *, slice_label=None, scope_paths=None):
+        if stall_kind == 'rework_loop':
+            trace = self._strongest_rework_bucket(slice_label, scope_paths).get('trace', ())
+        else:
+            trace = self.role_traces.get(role['id'], ())
         return list(trace)
+
+    @staticmethod
+    def _review_range(dispatch):
+        slice_label = teams.normalize_delegate_slice(dispatch.get('slice'))
+        scope = teams.normalize_delegate_scope(dispatch.get('scope'))
+        files = sorted(set(scope) | set(_normalize_review_rel_paths(dispatch.get('reviewed_files'))))
+        key = dispatch.get('review_slice_key') or _review_slice_key(slice_label, scope)
+        if slice_label:
+            key = f'slice:{key}'
+        else:
+            key = _review_slice_key(None, files)
+        return key, slice_label, files
+
+    @staticmethod
+    def _matches_review(bucket, slice_label, files):
+        if bucket['files'] and files:
+            return teams.scopes_overlap(bucket['files'], files)
+        if slice_label:
+            return bucket['slice'] == slice_label
+        return not files and bucket['key'] == 'default'
+
+    @classmethod
+    def _matches_dispatch(cls, bucket, slice_label, files):
+        return (
+            not (slice_label or files)
+            or bucket['key'] == 'default'
+            or (files and not teams.is_narrow_scope(files))
+            or cls._matches_review(bucket, slice_label, files)
+        )
+
+    def _mark_reworked(self, files):
+        # Absolute external paths cannot prove a write in a repo-relative scope.
+        local_files = [path for path in files if teams.is_narrow_scope([path])]
+        for bucket in self.rework_buckets.values():
+            scope = bucket['files']
+            if bucket['pending_rework'] and (
+                not teams.is_narrow_scope(scope) or (local_files and teams.scopes_overlap(scope, local_files))
+            ):
+                bucket['reworked_since_revise'] = True
+
+    def _unreworked_reviewers(self):
+        return {
+            rid for rid, step in self.role_last_step.items()
+            if any(key in self.rework_buckets and not self.rework_buckets[key]['reworked_since_revise']
+                   for key in step.get('review_bucket_keys', ()))
+        }
+
+    def _observe_revise(self, dispatch, role, result, round_number, *, clean):
+        key, slice_label, files = self._review_range(dispatch)
+        bucket = max(
+            (item for item in self.rework_buckets.values()
+             if item['pending_rework'] and self._matches_review(item, slice_label, files)),
+            key=lambda item: (item['slice'] == slice_label, item['key'] == key, self._bucket_rank(item)),
+            default=None,
+        )
+        if bucket is None:
+            if key in self.rework_buckets:
+                key = f'{key}/{_review_slice_key(None, files)}'
+            bucket = self.rework_buckets[key] = {
+                'key': key, 'slice': slice_label, 'files': files, 'pending_rework': False,
+                'reworked_since_revise': False, 'streak': 0, 'last_revise_mention': '', 'trace': [],
+            }
+        progressed = not bucket['pending_rework'] or bucket['reworked_since_revise']
+        if progressed:
+            bucket['streak'] = bucket['streak'] + 1 if bucket['pending_rework'] else 0
+            bucket['trace'].append(_stall_trace_entry(round_number, role, 'fail', result))
+            del bucket['trace'][:-_STALL_TRACE_LIMIT]
+            bucket.update(pending_rework=True, reworked_since_revise=False, last_revise_mention=role['mention'])
+            bucket.pop('review_evidence', None)
+        bucket['slice'] = bucket['slice'] or slice_label
+        bucket['files'] = sorted(set(bucket['files']) | set(files))
+
+        repeat = False
+        if clean:
+            evidence_by_role = bucket.setdefault('review_evidence', {})
+            prior = evidence_by_role.get(role['id'])
+            new_evidence = _step_evidence_keys(result) - set(prior or ())
+            repeat = prior is not None and not new_evidence
+            evidence_by_role[role['id']] = (sorted(new_evidence) + (prior or []))[:_EVIDENCE_KEY_LIMIT]
+        return bucket['key'], repeat
 
     def _clear_other_role_stalls(self, changed_by, *, preserve=()):
         for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
@@ -2586,7 +2720,7 @@ class _ConvergenceTracker:
             round_number = 1 + max(
                 (
                     entry['round']
-                    for trace in (*self.role_traces.values(), self.rework_trace)
+                    for trace in (*self.role_traces.values(), *(bucket['trace'] for bucket in self.rework_buckets.values()))
                     if trace
                     for entry in (trace[-1],)
                     if isinstance(entry.get('round'), int) and not isinstance(entry.get('round'), bool)
@@ -2594,47 +2728,67 @@ class _ConvergenceTracker:
                 ),
                 default=0,
             )
-        revise_step = next(((role, result) for role, _, _, result in steps
-                            if role.get('review_gate') and result.get('verdict') == 'REVISE'), None)
+        revise_steps = []
         by_role = {}
         changed_by = set()
-        receipt_stall_roles = set()
+        written_files = set()
+        receipt_failures = {}
         waiting_roles = set()
         for role, brief, dispatch, result in steps:
             meta = result.get('reply_meta') or {}
             rid = role['id']
-            hard_failure = not review_passed(role, result) and _step_has_stall_signal(result)
-            status, progress = _step_status_and_progress(result.get('clean_reply') or '', meta)
+            reply = result.get('clean_reply') or ''
+            status, progress = _step_status_and_progress(reply, meta)
+            clean_revise = False
+            if role.get('review_gate') and result.get('verdict') == 'REVISE':
+                clean_revise = bool(reply.strip()) and not meta.get('worker_error') and status not in {'failed', 'blocked'}
+                revise_steps.append((role, dispatch, result, clean_revise))
+            hard_failure = not (review_passed(role, result) or clean_revise) and _step_has_stall_signal(result)
             progress_fp = None
             if hard_failure:
-                receipt_stall_roles.add(rid)
-            elif status == 'waiting' and not review_passed(role, result):
+                receipt_failures.setdefault(rid, (role, result))
+            elif status == 'waiting' and not (review_passed(role, result) or clean_revise):
                 waiting_roles.add(rid)
                 progress_fp = _external_progress_fingerprint(result, progress)
             is_writer = meta.get('permission_mode', role.get('permission_mode')) == 'write'
-            files = set(teams.normalize_delegate_scope([
-                path.removesuffix(_DELETION_SUFFIX) for path in _step_changed_files(result, scoped=True)
-            ]))
+            files = set(_normalize_review_rel_paths(_step_changed_files(result, scoped=True)))
             if is_writer and files:
                 changed_by.add(rid)
+                written_files.update(files)
             by_role.setdefault(rid, []).append((role, brief, dispatch, result, is_writer, files, progress_fp))
 
-        wave_reset = not receipt_stall_roles and (acceptance_advanced or any(
+        wave_reset = not receipt_failures and (acceptance_advanced or any(
             review_passed(role, result) for role, _, _, result in steps
         ))
-        if wave_reset:
-            self._clear_stalls(preserve=waiting_roles)
+        if acceptance_advanced:
+            self.rework_buckets.clear()
+        if written_files:
+            self._mark_reworked(list(written_files))
+        # Apply all approvals before recording rejections. A rejection still needs
+        # attention when two reviews in the same wave disagree on a range.
+        for role, _, dispatch, result in steps:
+            if review_passed(role, result):
+                _, slice_label, files = self._review_range(dispatch)
+                for key, bucket in list(self.rework_buckets.items()):
+                    if not (slice_label or files) or self._matches_review(bucket, slice_label, files):
+                        del self.rework_buckets[key]
 
-        if revise_step:
-            revise_role, revise_result = revise_step
-            self.rework_loop_streak += 1
-            self.last_revise_mention = revise_role['mention']
-            self.rework_trace.append(_stall_trace_entry(round_number, revise_role, 'fail', revise_result))
-            del self.rework_trace[:-_STALL_TRACE_LIMIT]
+        preserve = waiting_roles | self._unreworked_reviewers()
+        if wave_reset:
+            self._clear_stalls(preserve=preserve, clear_rework=False)
 
         # New writes invalidate stale histories while current failures still accumulate.
         if changed_by:
-            self._clear_other_role_stalls(changed_by, preserve=receipt_stall_roles | waiting_roles)
+            self._clear_other_role_stalls(changed_by, preserve=receipt_failures.keys() | preserve)
+
+        review_keys_by_role = {}
+        progressed_reviewers = set()
+        for role, dispatch, result, clean_revise in revise_steps:
+            key, repeat = self._observe_revise(dispatch, role, result, round_number, clean=clean_revise)
+            if clean_revise:
+                review_keys_by_role.setdefault(role['id'], set()).add(key)
+                if not repeat:
+                    progressed_reviewers.add(role['id'])
 
         any_progressed = bool(wave_reset)
         for rid, role_steps in by_role.items():
@@ -2645,8 +2799,9 @@ class _ConvergenceTracker:
             scope_paths = sorted({path for _, _, dispatch, *_ in role_steps
                                   for path in dispatch.get('scope') or ()})
             changed_files = set().union(*(step[5] for step in role_steps))
-            stall_signal = rid in receipt_stall_roles
+            stall_signal = rid in receipt_failures
             prev_step = self.role_last_step.get(rid)
+            review_keys = review_keys_by_role.get(rid, set())
             waiting_steps = [step for step in role_steps if step[6] is not None]
             regular_steps = [step for step in role_steps if step[6] is None]
             step_evidence = set().union(*(_step_evidence_keys(step[3]) for step in regular_steps))
@@ -2673,7 +2828,11 @@ class _ConvergenceTracker:
             is_writer = any(step[4] for step in regular_steps)
             empty_write = any(writer and not files for _, _, _, _, writer, files, _ in regular_steps)
             previous_files = prev_step['changed_files'] if prev_step else ()
-            if wave_reset or all(review_passed(step[0], step[3]) for step in regular_steps):
+            if review_keys and not stall_signal:
+                regular_stalled = rid not in progressed_reviewers and not (prev_step or {}).get('had_failure')
+                if regular_stalled and self.role_stall_counts.get(rid):
+                    review_keys.update((prev_step or {}).get('review_bucket_keys', ()))
+            elif wave_reset or all(review_passed(step[0], step[3]) for step in regular_steps):
                 regular_stalled = False
             elif is_writer:
                 overlap_repeat = (
@@ -2726,15 +2885,13 @@ class _ConvergenceTracker:
             outcome = 'fail' if stall_signal else 'wait_stall' if wait_stalled else (
                 'repeat' if regular_stalled else 'waiting' if waiting_steps else 'pass'
             )
-            summary_role, _, _, summary_result, *_ = next((
-                step for step in role_steps
-                if stall_signal and not review_passed(step[0], step[3]) and _step_has_stall_signal(step[3])
-            ), (waiting_steps or role_steps)[0])
+            summary_step = (waiting_steps or role_steps)[0]
+            summary_role, summary_result = receipt_failures.get(rid, (summary_step[0], summary_step[3]))
             trace = self.role_traces.setdefault(rid, [])
             trace.append(_stall_trace_entry(round_number, summary_role, outcome, summary_result,
                                             changed_files=changed_files, empty_write=empty_write))
             del trace[:-_STALL_TRACE_LIMIT]
-            if wave_reset and not waiting_steps:
+            if wave_reset and not waiting_steps and not review_keys:
                 continue
             tokens, length = _phase_brief_tokens(brief)
             self.role_stall_counts[rid] = self.role_stall_counts.get(rid, 0) + 1 if stalled else 0
@@ -2757,15 +2914,19 @@ class _ConvergenceTracker:
                 'had_failure': stall_signal,
                 'evidence_keys': stored_evidence,
             }
+            if review_keys and not stall_signal:
+                self.role_last_step[rid]['review_bucket_keys'] = sorted(review_keys)
             # Keep the last known progress through empty polls and hard failures.
             if waiting_steps or (stall_signal and previous_wait):
                 self.role_last_step[rid].update(
                     was_waiting=True,
                     progress_fingerprint=(progress_fp or prev_progress_fp) if waiting_steps else prev_progress_fp,
                 )
-        return bool(by_role) and revise_step is None and any_progressed
+        if acceptance_advanced:
+            self.rework_buckets.clear()
+        return not revise_steps and any_progressed
 
-    def should_pause(self, role):
+    def should_pause(self, role, *, slice_label=None, scope_paths=None):
         if self.limit <= 0:
             return None
         wait_count = self.role_wait_stall_counts.get(role['id'], 0)
@@ -2774,16 +2935,26 @@ class _ConvergenceTracker:
                 f"角色「{role['name']}」（@{role['mention']}）的外部依赖连续 {wait_count} 轮无进度变化，"
                 '为避免重复巡检消耗额度已自动暂停。'
             )
-        if self.rework_loop_streak >= self.limit and (
-            role.get('permission_mode') == 'write' or role.get('review_gate')
-        ):
-            count = self.rework_loop_streak
-            return 'rework_loop', count, (
-                f"「编码 ↔ @{self.last_revise_mention} 审查」闭环已连续 {count} 轮打回仍未收敛，"
-                '为避免反复拉锯消耗额度已自动暂停。'
-            )
+        if role.get('permission_mode') == 'write' or role.get('review_gate'):
+            bucket = self._strongest_rework_bucket(slice_label, scope_paths)
+            count = bucket.get('streak', 0)
+            if count >= self.limit:
+                stalled_slice = bucket['slice'] or teams.normalize_delegate_slice(slice_label)
+                scope_note = f'（分片：{stalled_slice}）' if stalled_slice else ''
+                return 'rework_loop', count, (
+                    f"「编码 ↔ @{bucket['last_revise_mention']} 审查」闭环已连续 {count} 轮打回仍未收敛，"
+                    '为避免反复拉锯消耗额度已自动暂停。' + scope_note
+                )
         count = self.role_stall_counts.get(role['id'], 0)
         if count >= self.limit:
+            review_keys = self.role_last_step.get(role['id'], {}).get('review_bucket_keys')
+            slice_label = teams.normalize_delegate_slice(slice_label)
+            files = teams.normalize_delegate_scope(scope_paths)
+            if review_keys and not any(
+                not bucket['reworked_since_revise'] and self._matches_dispatch(bucket, slice_label, files)
+                for key, bucket in self.rework_buckets.items() if key in review_keys
+            ):
+                return None
             return 'role_stall', count, (
                 f"角色「{role['name']}」（@{role['mention']}）已连续 {count} 轮未产生实质新进展"
                 '（持续失败/阻塞或重复同类任务），为避免原地空转消耗额度已自动暂停。'
@@ -8879,8 +9050,14 @@ def _run_dynamic_flow(
 
     def observe_completed_wave(steps):
         nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
-        numbered_steps = [(role, brief, dict(dispatch, wave_number=total_hops), result)
-                          for role, brief, dispatch, result in steps]
+        numbered_steps = [
+            (role, brief, dict(
+                dispatch, wave_number=total_hops,
+                review_slice_key=review_context['rkey'],
+                reviewed_files=review_context['reviewed_files'],
+            ), result)
+            for role, brief, dispatch, result, review_context in steps
+        ]
         accepted = passed_acceptance_count()
         wave_productive = tracker.observe_wave(numbered_steps, accepted)
         if steps and pre_gate_budget_baseline is not None:
@@ -9698,7 +9875,8 @@ def _run_dynamic_flow(
                 feedback_blocks.append(feedback)
                 pos += 1
                 continue
-            convergence_pause = tracker.should_pause(routed_role) if not skip_handoff_log else None
+            convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
+            convergence_pause = tracker.should_pause(routed_role, **convergence_scope) if not skip_handoff_log else None
             if convergence_pause:
                 stall_kind, stall_count, reason = convergence_pause
                 remaining_ser = [
@@ -9719,7 +9897,8 @@ def _run_dynamic_flow(
                     stall_count=stall_count,
                     stall_limit=role_cycle_limit,
                     stall_kind=stall_kind,
-                    stall_trace=tracker.stall_trace_for(routed_role, stall_kind),
+                    stall_trace=tracker.stall_trace_for(routed_role, stall_kind, **convergence_scope),
+                    convergence_state=tracker.checkpoint_state(),
                     escalated_to_coordinator=escalated_to_coordinator,
                     allow_cli_fallback=allow_cli_fallback,
                     effort_override=effort_override,
@@ -9829,7 +10008,9 @@ def _run_dynamic_flow(
                             break
                         if cand_role.get('permission_mode') != 'read_only' and batch_role_counts.get(cand_rid, 0) >= 1:
                             break
-                        if tracker.should_pause(cand_role):
+                        if tracker.should_pause(
+                            cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_meta.get('scope'),
+                        ):
                             break
                         batch_role_counts[cand_rid] = batch_role_counts.get(cand_rid, 0) + 1
                         if cand_role.get('permission_mode') == 'standard':
@@ -9855,7 +10036,9 @@ def _run_dynamic_flow(
                                 break
                             if any(teams.scopes_overlap(prev, cand_scope) for prev in batch_scopes):
                                 break
-                            if tracker.should_pause(cand_role):
+                            if tracker.should_pause(
+                                cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_scope,
+                            ):
                                 break
                             batch_scopes.append(cand_scope)
                             batch_routed.append(cand_role)
@@ -10060,7 +10243,7 @@ def _run_dynamic_flow(
                 track_step_writer(step_role, sub_res)
                 last_executed_role = step_role
                 role_total_calls[step_role['id']] = prior_calls + 1
-                observe_completed_wave([(step_role, brief, parallel_meta, sub_res)])
+                observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
                 pos = batch_end
                 continue
@@ -10344,7 +10527,7 @@ def _run_dynamic_flow(
                         review_updated = True
                     track_step_writer(b_role, sub_res)
                     last_executed_role = b_role
-                    wave_steps.append((b_role, batch[b_idx][1], batch[b_idx][6], sub_res))
+                    wave_steps.append((b_role, batch[b_idx][1], batch[b_idx][6], sub_res, rev_ctx))
                     feedback_blocks.append(_format_delegation_feedback(
                         b_role, sub_res, slice_label=s_info['slice_label'],
                     ))
@@ -10363,7 +10546,7 @@ def _run_dynamic_flow(
                     raise InterruptedError('协同任务已停止')
                 has_healthy_sibling = any(
                     not (res.get('reply_meta') or {}).get('worker_error')
-                    for _, _, _, res in wave_steps
+                    for _, _, _, res, _ in wave_steps
                 )
                 if batch_size > 1 and wave_steps and has_healthy_sibling:
                     for b_idx, err_exc in fatal_errors:
@@ -10415,16 +10598,18 @@ def _run_dynamic_flow(
                             'worker_binding_role_id': s_info.get('worker_binding_role_id') or b_role['id'],
                         }
                         _commit_role_reply(board, root_sid, b_role, synth_res)
-                        wave_steps.append((b_role, batch[b_idx][1], batch[b_idx][6], synth_res))
+                        wave_steps.append((
+                            b_role, batch[b_idx][1], batch[b_idx][6], synth_res, batch_review_ctx[b_idx],
+                        ))
                         feedback_blocks.append(_format_delegation_feedback(
                             b_role, synth_res, slice_label=s_info['slice_label'],
                         ))
                 else:
                     raise fatal_errors[0][1]
 
-            for rid in {role['id'] for role, _, _, _ in wave_steps}:
+            for rid in {role['id'] for role, *_ in wave_steps}:
                 role_total_calls[rid] = role_total_calls.get(rid, 0) + 1
-            _accumulate_stage_usage([res for _, _, _, res in wave_steps], batch_wall_secs)
+            _accumulate_stage_usage([res for _, _, _, res, _ in wave_steps], batch_wall_secs)
             observe_completed_wave(wave_steps)
 
             if paused_items:
