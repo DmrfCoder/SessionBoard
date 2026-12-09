@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
+import app_server_bridge
 import confirmation_gate
 import followup_outbox
 import session_hosts
@@ -634,6 +635,176 @@ class MermaidClosingGuardTests(_IsolatedHealthTestCase):
         self.assertIn('已核对事实。', published[0])
         self.assertNotIn('graph TD', published[0])
         self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+
+class ReworkEscalationScopeTests(_IsolatedHealthTestCase):
+    def test_revision_brief_re_avoids_prefix_and_bare_revision_false_positives(self):
+        for non_rework in (
+            'Add prefix handling for routes',
+            'Support prefixed keys and prefixes',
+            'Check git revision and file revision metadata',
+        ):
+            with self.subTest(non_rework=non_rework):
+                self.assertIsNone(team_orchestrator._REVISION_BRIEF_RE.search(non_rework))
+
+        for rework in (
+            '按审查意见返修',
+            '根据审查意见修复边界',
+            're-fix timeout check',
+            'refix edge case',
+            'revision fix for parser',
+            'revision pass required',
+        ):
+            with self.subTest(rework=rework):
+                self.assertIsNotNone(team_orchestrator._REVISION_BRIEF_RE.search(rework))
+
+    def test_record_review_history_supersedes_and_shrinks_unresolved_files(self):
+        rev_role = {'id': '2-2', 'worker_binding_role_id': '2-2'}
+        history = {}
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-p1',
+            {'seq': 10, 'verdict': 'REVISE', 'clean_reply': 'fix bug in a.py and b.py'},
+            rev_role,
+            scope_paths=['a.py', 'b.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'REVISE')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], ['a.py', 'b.py'])
+
+        # Partial PASS under a different slice key shrinks unresolved_files
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-fix-a',
+            {'seq': 11, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=['a.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'REVISE')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], ['b.py'])
+        self.assertEqual(history['slice:m1-scripts-fix-a']['unresolved_files'], [])
+
+        # Full coverage across remaining file supersedes the older REVISE entry
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-fix-b',
+            {'seq': 12, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=['b.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'SUPERSEDED')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], [])
+        self.assertEqual(history['slice:m1-scripts-p1']['superseded_by'], 'slice:m1-scripts-fix-b')
+        self.assertFalse(team_orchestrator._has_active_review_revise(history))
+
+        # Unscoped whole-repo PASS also supersedes covered REVISE entries
+        history2 = {}
+        team_orchestrator._record_review_history_entry(
+            history2,
+            'slice:m1-p1',
+            {'seq': 20, 'verdict': 'REVISE', 'clean_reply': 'fix x.py'},
+            rev_role,
+            scope_paths=['x.py'],
+            cwd=str(self.workspace),
+        )
+        team_orchestrator._record_review_history_entry(
+            history2,
+            'slice:m1-full-recheck',
+            {'seq': 21, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=[],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history2['slice:m1-p1']['verdict'], 'SUPERSEDED')
+        self.assertEqual(history2['slice:m1-p1']['superseded_by'], 'slice:m1-full-recheck')
+
+    def test_is_aiden_code_rework_scopes_review_revise_and_gate_rejects(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        review_history = {
+            'slice:app-ui': {
+                'verdict': 'REVISE',
+                'reviewed_files': ['App.tsx'],
+                'unresolved_files': ['App.tsx'],
+            },
+        }
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0):
+            # 1. Disjoint new slice does NOT escalate on another slice's REVISE
+            disjoint_rework = team_orchestrator._is_aiden_code_rework(
+                review_history,
+                scope_paths=['.env.example', 'configcheck.go'],
+                slice_label='m2-configcheck-env',
+                brief='Implement env config check',
+                cwd=str(self.workspace),
+            )
+            self.assertFalse(disjoint_rework)
+            routed_disjoint = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Implement env config check', False, None, False, None,
+                 {'slice': 'm2-configcheck-env', 'scope': ['.env.example', 'configcheck.go']},
+                 {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=disjoint_rework,
+            )
+            self.assertEqual(routed_disjoint['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertFalse(routed_disjoint.get('aiden_61_rework_escalated'))
+
+            # 2. Overlapping slice DOES escalate
+            overlap_rework = team_orchestrator._is_aiden_code_rework(
+                review_history,
+                scope_paths=['App.tsx', 'App.test.tsx'],
+                slice_label='app-ui-fix',
+                brief='Fix App rendering',
+                cwd=str(self.workspace),
+            )
+            self.assertTrue(overlap_rework)
+            routed_overlap = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Fix App rendering', False, None, False, None,
+                 {'slice': 'app-ui-fix', 'scope': ['App.tsx', 'App.test.tsx']},
+                 {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=overlap_rework,
+            )
+            self.assertEqual(routed_overlap['model'], 'gpt-6.2-sol')
+            self.assertTrue(routed_overlap.get('aiden_61_rework_escalated'))
+
+            # 3. After gate_rejects > 0: untouched files stay 6.1, already-written files escalate to 6.2
+            fresh_after_reject = team_orchestrator._is_aiden_code_rework(
+                {},
+                scope_paths=['wave2/new.go'],
+                slice_label='wave2-new',
+                brief='Add wave2 handler',
+                gate_rejects=1,
+                turn_written_files=['wave1/app.go'],
+                cwd=str(self.workspace),
+            )
+            self.assertFalse(fresh_after_reject)
+            routed_fresh = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Add wave2 handler', False, None, False, None,
+                 {'slice': 'wave2-new', 'scope': ['wave2/new.go']}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=fresh_after_reject,
+            )
+            self.assertEqual(routed_fresh['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertFalse(routed_fresh.get('aiden_61_rework_escalated'))
+
+            touched_after_reject = team_orchestrator._is_aiden_code_rework(
+                {},
+                scope_paths=['wave1/app.go'],
+                slice_label='wave1-fix',
+                brief='Update wave1 app',
+                gate_rejects=1,
+                turn_written_files=['wave1/app.go'],
+                cwd=str(self.workspace),
+            )
+            self.assertTrue(touched_after_reject)
+            routed_touched = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Update wave1 app', False, None, False, None,
+                 {'slice': 'wave1-fix', 'scope': ['wave1/app.go']}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=touched_after_reject,
+            )
+            self.assertEqual(routed_touched['model'], 'gpt-6.2-sol')
+            self.assertTrue(routed_touched.get('aiden_61_rework_escalated'))
 
 
 if __name__ == '__main__':

@@ -1365,7 +1365,10 @@ _FULL_VERIFY_DEMAND_RE = re.compile(
     r'全量测试|全量回归|完整单测|完整回归|全部单测|跑完所有测试|打包|签名|发布|部署|make\s+test\b(?!-)',
     re.IGNORECASE,
 )
-_REVISION_BRIEF_RE = re.compile(r'返修|审查意见|复核修复|打回|re-?fix|revision', re.IGNORECASE)
+_REVISION_BRIEF_RE = re.compile(
+    r'返修|审查意见|复核修复|打回|\bre-?fix\b|\brevision\s+(?:fix|pass|round|required)\b',
+    re.IGNORECASE,
+)
 _BENIGN_FAILURE_PHRASE_RE = re.compile(
     r'(?:'
     r'\b0\s*(?:failed|failures?|errors?|skipped|timed?\s*out|timeouts?)\b'
@@ -7563,15 +7566,24 @@ def _audit_closing_reply(
         item.get('required') and item.get('status') in ('pending', 'failed')
         for item in active_items
     )
-    is_zero_effect_query_turn = bool(
-        zero_side_effect
-        and not heavy_delivery_request
-        and not explicit_closing_request
-        and not has_unmet_required
-        and (pure_query or discussion_or_planning)
+    is_short_or_continuation = (
+        not goal_anchor.is_substantive_goal(stripped_turn_text)
+        or goal_anchor.is_short_choice_approval(stripped_turn_text)
+        or len((stripped_turn_text or '').strip()) <= 8
     )
+    has_turn_imperative = teams._has_imperative_execution_clause(stripped_turn_text or '')
+    has_turn_acceptance_mandate = bool(teams.extract_user_acceptance_items(stripped_turn_text or ''))
+    has_turn_delivery_obligation = bool(
+        heavy_delivery_request
+        or explicit_closing_request
+        or has_unmet_required
+        or has_turn_imperative
+        or has_turn_acceptance_mandate
+        or (is_short_or_continuation and not pure_query and not discussion_or_planning)
+    )
+    is_zero_obligation_turn = bool(zero_side_effect and not has_turn_delivery_obligation)
     turn_full_verify = (not pure_query) and bool(_FULL_VERIFY_DEMAND_RE.search(stripped_turn_text or ''))
-    inherit_goal_full_verify = (not is_zero_effect_query_turn) and bool(_FULL_VERIFY_DEMAND_RE.search(user_goal or ''))
+    inherit_goal_full_verify = (not is_zero_obligation_turn) and bool(_FULL_VERIFY_DEMAND_RE.search(user_goal or ''))
     explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
@@ -7584,11 +7596,11 @@ def _audit_closing_reply(
         'discussion_or_planning': discussion_or_planning,
         'heavy_delivery_request': heavy_delivery_request,
         'has_evidenced_heavy_delivery': bool(signals['heavy_ops_evidenced']),
-        'heavy_delivery': final_gate.has_heavy_delivery_signal(
+        'heavy_delivery': False if is_zero_obligation_turn else final_gate.has_heavy_delivery_signal(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
         'has_skip_or_warning_signal': signals['has_skip_or_warning_signal'],
-        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and not is_zero_effect_query_turn,
+        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and not is_zero_obligation_turn,
         'explicit_closing_request': explicit_closing_request,
         'claims_completion': bool(_COMPLETION_CLAIM_RE.search(_UNFINISHED_CLAIM_RE.sub('', draft))),
         'changed_file_count': changed_file_count,
@@ -8516,14 +8528,52 @@ def _is_deterministic_routine_ops(brief: str, *, is_revision: bool = False) -> b
     return bool(_OPS_DETERMINISTIC_ROUTINE_RE.search(text))
 
 
-def _has_active_review_revise(review_history) -> bool:
-    """Return True when any tracked review slice still has an unresolved REVISE verdict."""
+def _has_active_review_revise(review_history, *, scope_paths=None, slice_label=None, cwd=None) -> bool:
+    """Return True when tracked review history still has an unresolved REVISE verdict matching target scope."""
     if not isinstance(review_history, dict):
         return False
-    return any(
-        isinstance(v, dict) and str(v.get('verdict') or '').strip().upper() == 'REVISE'
-        for v in review_history.values()
-    )
+    target_files = set(_normalize_review_rel_paths(scope_paths, cwd=cwd))
+    clean_slice = str(slice_label).strip() if slice_label else ''
+    for key, entry in review_history.items():
+        if not isinstance(entry, dict) or str(entry.get('verdict') or '').strip().upper() != 'REVISE':
+            continue
+        if not target_files:
+            return True
+        rev_files = set(_normalize_review_rel_paths(
+            entry.get('unresolved_files') or entry.get('reviewed_files'),
+            cwd=cwd,
+        ))
+        key_slice = str(key).split(':', 1)[-1].strip()
+        if not rev_files or (target_files & rev_files) or (clean_slice and clean_slice == key_slice):
+            return True
+    return False
+
+
+def _is_aiden_code_rework(
+    review_history,
+    *,
+    scope_paths=None,
+    slice_label=None,
+    brief='',
+    gate_rejects=0,
+    turn_written_files=None,
+    cwd=None,
+) -> bool:
+    """Return True when a 1-2:code dispatch is reworking prior code rather than starting a fresh slice."""
+    if _has_active_review_revise(
+        review_history, scope_paths=scope_paths, slice_label=slice_label, cwd=cwd,
+    ):
+        return True
+    if _REVISION_BRIEF_RE.search(brief or ''):
+        return True
+    if int(gate_rejects or 0) > 0:
+        target_files = set(_normalize_review_rel_paths(scope_paths, cwd=cwd))
+        if not target_files:
+            return True
+        written = set(_normalize_review_rel_paths(turn_written_files, cwd=cwd))
+        if target_files & written:
+            return True
+    return False
 
 
 def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
@@ -9095,6 +9145,7 @@ def _record_review_history_entry(
         review_history[rkey]['review_count'] = int(review_history[rkey].get('review_count') or 0) + 1
         review_history[rkey]['verdict'] = verdict
         review_history[rkey]['reviewed_files'] = combined_files
+        review_history[rkey]['unresolved_files'] = list(combined_files) if verdict == 'REVISE' else []
         review_history[rkey]['last_findings'] = last_findings
         review_history[rkey]['recorded_at'] = time.time()
         if resolved_head:
@@ -9113,11 +9164,33 @@ def _record_review_history_entry(
             'review_count': 1,
             'verdict': verdict,
             'reviewed_files': merged_files,
+            'unresolved_files': list(merged_files) if verdict == 'REVISE' else [],
             'head_sha': resolved_head,
             'snapshot_tree_sha': snapshot_tree_sha,
             'last_findings': last_findings,
             'recorded_at': time.time(),
         }
+    if verdict == 'PASS':
+        pass_files = set(_normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd))
+        for other_key, entry in review_history.items():
+            if (
+                other_key == rkey
+                or not isinstance(entry, dict)
+                or str(entry.get('verdict') or '').strip().upper() != 'REVISE'
+            ):
+                continue
+            unresolved = _normalize_review_rel_paths(
+                entry.get('unresolved_files') or entry.get('reviewed_files'),
+                cwd=cwd,
+            )
+            if not pass_files or (unresolved and set(unresolved).issubset(pass_files)):
+                entry['verdict'] = 'SUPERSEDED'
+                entry['unresolved_files'] = []
+                entry['superseded_by'] = rkey
+            elif unresolved and pass_files:
+                rem = [p for p in unresolved if p not in pass_files]
+                if len(rem) < len(unresolved):
+                    entry['unresolved_files'] = rem
 
 
 def _persist_recent_review_history(root_sid, review_history):
@@ -9402,11 +9475,19 @@ def _run_dynamic_flow(
     state_lock = threading.RLock()
     gate_state = initial_state.get('final_gate_state') or {}
     write_role_ids = set()
+    turn_written_files = set()
 
     def track_writer(role_id, permission, changed, tracked_doc_fetch=()):
+        filtered_changed = _without_ephemeral_doc_fetch_changes(changed, tracked_doc_fetch)
         if (permission in {'write', 'standard'} and not initial_state.get('turn_read_only')
-                and _without_ephemeral_doc_fetch_changes(changed, tracked_doc_fetch)):
-            write_role_ids.add(role_id)
+                and filtered_changed):
+            with state_lock:
+                write_role_ids.add(role_id)
+                clean_paths = [
+                    p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p
+                    for p in filtered_changed
+                ]
+                turn_written_files.update(_normalize_review_rel_paths(clean_paths, cwd=gate_cwd))
 
     def track_step_writer(role, result):
         meta = result['reply_meta']
@@ -10182,10 +10263,19 @@ def _run_dynamic_flow(
 
         def _route_item(idx):
             item = delegations[idx]
-            explicit_rework = bool(
-                _has_active_review_revise(review_history)
-                or gate_rejects > 0
-                or _REVISION_BRIEF_RE.search(item[1] or '')
+            item_parallel = item[6] or {}
+            scope_paths = item_parallel.get('scope') or item_parallel.get('scope_paths')
+            slice_label = item_parallel.get('slice') or item_parallel.get('slice_label')
+            with state_lock:
+                written_snapshot = set(turn_written_files)
+            explicit_rework = _is_aiden_code_rework(
+                review_history,
+                scope_paths=scope_paths,
+                slice_label=slice_label,
+                brief=item[1] or '',
+                gate_rejects=gate_rejects,
+                turn_written_files=written_snapshot,
+                cwd=gate_cwd,
             )
             return _route_dynamic_delegation(
                 item,
