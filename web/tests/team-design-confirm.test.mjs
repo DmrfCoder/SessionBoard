@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {test} from 'node:test';
@@ -453,5 +454,36 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   assert.equal(
     $('prompt').placeholder,
     '方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @3-1…',
+  );
+});
+
+test('mobile dark-mode CSS preserves readable contrast for design_confirm markdown code, file refs, links, tables, and feedback', () => {
+  const mobileCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/mobile.css'), 'utf8');
+  const teamsCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/teams.css'), 'utf8');
+
+  // Mobile inline code must inherit --bg-muted instead of hardcoding a light hex over dark containers.
+  assert.match(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:var\(--bg-muted/);
+  assert.doesNotMatch(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:#F4F4F5/i);
+
+  // Extract the dark-mode media block containing .team-checkpoint-card.is-design-confirm.
+  const darkIdx = teamsCss.indexOf('@media(prefers-color-scheme:dark){\n  .team-gate-ruling-bar');
+  assert.ok(darkIdx >= 0, 'expected dark-mode media block in teams.css');
+  const darkBlock = teamsCss.slice(darkIdx, teamsCss.indexOf('@media(max-width:640px)', darkIdx));
+
+  assert.match(
+    darkBlock,
+    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal code:not\(pre code\):not\(\.file-code-ref\)\{[^}]*background:#222C3E;color:#EDF2FB/,
+  );
+  assert.match(
+    darkBlock,
+    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal :is\(a,a\.file-ref,a\.conv-ref,code\.file-code-ref\)\{color:#93C5FD\}/,
+  );
+  assert.match(
+    darkBlock,
+    /\.team-checkpoint-card\.is-design-confirm \.team-design-proposal tr:nth-child\(even\)\{background:#1E283D\}/,
+  );
+  assert.match(
+    darkBlock,
+    /\.team-checkpoint-card\.is-design-confirm \.team-checkpoint-feedback\{[^}]*color:#FCA5A5/,
   );
 });
