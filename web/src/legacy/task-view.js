@@ -330,4 +330,5 @@ function showTask(){
   }
   $('open-app').href='codex://threads/'+encodeURIComponent(selected);
   renderComposer(task);
+  if(typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
 }

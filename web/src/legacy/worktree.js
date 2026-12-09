@@ -1073,6 +1073,9 @@ function drawWorktreeDetail(state){
   const {task,detail,notice,busy,autoMergeRequest}=state;
   const waiting=task.worktree_wait,wt=task.worktree,warning=task.main_concurrency_warning;
   const bar=$('worktree-detail');
+  const keepBottom=()=>{
+    if(worktreeStateCurrent(state)&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
+  };
   if(task.main_readonly===true){
     if(state.drawn==='readonly_main')return;
     state.drawn='readonly_main';
@@ -1081,10 +1084,13 @@ function drawWorktreeDetail(state){
     bar.replaceChildren(worktreeNode('span','主仓只读问答（禁写）· 不阻塞主干集成',
       'worktree-badge worktree-badge-readonly worktree-main-readonly'));
     bar.hidden=false;
+    keepBottom();
     return
   }
   if(task.is_repo_integrator===true){
+    const previousDraw=state.drawn;
     drawWorktreeIntegrator(state,bar);
+    if(state.drawn!==previousDraw)keepBottom();
     return
   }
   delete bar.dataset.integrator;
@@ -1271,7 +1277,8 @@ function drawWorktreeDetail(state){
     line.setAttribute('role',state.noticeError?'alert':'status');
     bar.append(line)
   }
-  bar.hidden=!bar.childNodes.length
+  bar.hidden=!bar.childNodes.length;
+  keepBottom()
 }
 
 async function runWorktreeAction(state,run){

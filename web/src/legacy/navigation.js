@@ -32,6 +32,8 @@ function select(id,markAsRead=false,opts=null){
   if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
+  if(typeof lastSelectedSyncSig!=='undefined')lastSelectedSyncSig='';
+  if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=null;
   conversationScroller.reset();
   if(selected&&selected!==id&&typeof sessionNodeCaches!=='undefined'&&messageNodes.size){
     sessionNodeCaches.delete(selected);
@@ -128,6 +130,9 @@ function select(id,markAsRead=false,opts=null){
     }
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
+    const head=$('detail-head'),composer=$('composer-area');
+    if(head)head.hidden=false;
+    if(composer)composer.hidden=false;
     showCachedConversation(id,gen);
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'

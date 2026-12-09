@@ -363,4 +363,5 @@ function renderQuestions({preserveDismissal=false}={}){
     }
     forms.append(form)
   }
+  if(selected&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
 }
