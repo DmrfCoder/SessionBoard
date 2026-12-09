@@ -538,5 +538,103 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
         self.assertEqual(sys_guards[0]['meta']['reason'], 'missing_terminal_verification')
 
 
+class MermaidClosingGuardTests(_IsolatedHealthTestCase):
+    draft = '已核对事实。\n\n```mermaid\ngraph TD\nA --> B\n```'
+    rewrite = '已核对事实。\n\n```svg\n<svg/>\n```'
+
+    def _run_guard(self, sid, user_text, replies, *, gate=False, pipeline=False, goal=None, resume=False):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {'enabled': gate}
+        if pipeline:
+            cfg['mode'] = 'pipeline'
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        turn_seq = teams.append_ledger_entry(sid, 'user', user_text)
+        if resume:
+            teams.append_ledger_entry(sid, 'system', '结单图表退回', role_id=role['id'],
+                                      meta={'unsolicited_mermaid_guard': True, 'bounce_count': 1})
+        instructions = []
+        responses = iter(replies)
+
+        def worker(_role, _prompt, instruction):
+            instructions.append(instruction)
+            # The first draft must not enter the published team ledger before rewrite.
+            if len(instructions) > 1:
+                self.assertFalse(any(e['entry_kind'] == 'role_reply' for e in teams.list_ledger_entries(sid)))
+            return next(responses), 'mermaid-worker'
+
+        options = dict(user_goal=goal or user_text, turn_user_text=user_text,
+                       turn_start_seq=turn_seq, worker_executor=worker)
+        with patch.object(team_orchestrator, '_audit_closing_reply', return_value={'gate_verdict': 'PASS'}) as audit:
+            if pipeline:
+                state = team_orchestrator._run_pipeline_flow(
+                    self.board, sid, cfg, user_text, stage_plan=[{'role_id': role['id']}], **options,
+                )
+            else:
+                state = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, role, user_text, **options)
+        self.assertEqual(state, 'completed')
+        if gate:
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.kwargs['round_number'], 1)
+            self.assertEqual(audit.call_args.args[4]['clean_reply'], self.rewrite)
+        else:
+            audit.assert_not_called()
+        entries = teams.list_ledger_entries(sid, after_seq=turn_seq)
+        guards = [e for e in entries if e['entry_kind'] == 'system' and e['meta'].get('unsolicited_mermaid_guard')]
+        published = [e['text'] for e in entries if e['entry_kind'] == 'role_reply']
+        return instructions, guards, published
+
+    def test_dynamic_rewrites_with_final_gate_enabled_or_disabled(self):
+        for gate in (True, False):
+            with self.subTest(gate=gate):
+                instructions, guards, published = self._run_guard(
+                    f'mermaid-gate-{gate}', '请解释流程', [self.draft, self.rewrite], gate=gate,
+                )
+                self.assertEqual(len(instructions), 2)
+                self.assertIn('保留所有已经核实的事实', instructions[1])
+                self.assertIn('`svg` 或 `html-visual`', instructions[1])
+                self.assertEqual([e['meta']['bounce_count'] for e in guards], [1])
+                self.assertEqual(published, [self.rewrite])
+
+    def test_dynamic_allows_explicit_request_but_honors_new_denial(self):
+        explicit = '用 Mermaid 画流程图'
+        instructions, guards, published = self._run_guard('mermaid-allowed', explicit, [self.draft])
+        self.assertEqual((len(instructions), guards, published), (1, [], [self.draft]))
+        instructions, guards, published = self._run_guard(
+            'mermaid-denied', '不要用 Mermaid', [self.draft, self.rewrite], goal=explicit,
+        )
+        self.assertEqual((len(instructions), len(guards), published), (2, 1, [self.rewrite]))
+        prior_goal = team_orchestrator.goal_anchor.continue_team_goal(
+            '继续', [{'entry_kind': 'user', 'text': explicit}],
+        )
+        instructions, guards, published = self._run_guard(
+            'mermaid-prior-goal', '继续', [self.draft, self.rewrite], goal=prior_goal,
+        )
+        self.assertEqual((len(instructions), len(guards), published), (2, 1, [self.rewrite]))
+
+    def test_repeated_mermaid_is_removed_after_the_single_rewrite(self):
+        for pipeline in (False, True):
+            with self.subTest(pipeline=pipeline):
+                instructions, guards, published = self._run_guard(
+                    f'mermaid-repeat-{pipeline}', '请解释流程', [self.draft, self.draft], pipeline=pipeline,
+                )
+                self.assertEqual((len(instructions), len(guards), len(published)), (2, 1, 1))
+                self.assertIn('已核对事实。', published[0])
+                self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+    def test_same_turn_resume_does_not_restart_the_rewrite_budget(self):
+        indented_fence = '    ```mermaid\ngraph TD\n```\n\n已核对事实。'
+        instructions, guards, published = self._run_guard(
+            'mermaid-guard-resume', '请解释流程', [indented_fence], resume=True,
+        )
+        self.assertEqual((len(instructions), len(guards), len(published)), (1, 1, 1))
+        self.assertIn('已核对事实。', published[0])
+        self.assertNotIn('graph TD', published[0])
+        self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -81,10 +81,14 @@ export class WakeRecovery {
 }
 
 // Mobile browsers may report the same wake through several lifecycle events.
-export function listenForWake(doc, win, onWake) {
+export function listenForWake(doc, win, onWake, onHide) {
   let hiddenAt = doc.visibilityState === 'hidden' ? Date.now() : null;
   let lastWakeAt = -Infinity;
-  const rememberHidden = () => { hiddenAt ??= Date.now(); };
+  const rememberHidden = () => {
+    if (hiddenAt !== null) return;
+    hiddenAt = Date.now();
+    onHide?.();
+  };
   const wake = (event) => {
     if (doc.visibilityState !== 'visible') return;
     const now = Date.now();

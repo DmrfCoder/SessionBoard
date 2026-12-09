@@ -40,8 +40,15 @@ const WORKTREE_SETTINGS = [
     section: 'worktree-auto-commit-deploy',
     title: '全量部署后自动提交主干',
     label: '全量部署后自动提交主干',
-    description: '全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净；若检测到疑似敏感文件、未忽略临时目录或超大文件将整次阻断提醒，暂不自动执行 git push。',
-    note: '不自动推送远端',
+    description: '全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净。若检测到疑似敏感文件、未忽略临时目录或超大文件，将阻断自动提交并提示。',
+    note: '开启远端同步时自动推送，关闭时仅保留本地提交',
+  },
+  {
+    key: 'sync_remote_before_deploy',
+    section: 'worktree-sync-remote-deploy',
+    title: '部署前同步并推送远端',
+    label: '部署前同步并推送远端',
+    description: '主干部署前自动拉取远端更新，与本地主干合并并推送到远端上游，再部署同步后的提交。部署后产生的新提交也会推送。无远端或未配置上游分支时自动跳过，部署前合并冲突或推送失败时阻断部署。',
   },
   {
     key: 'enforce_isolated_writes',

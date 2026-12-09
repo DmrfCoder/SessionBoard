@@ -142,9 +142,9 @@ class ShareSessionOpened:
 
 class RemoteRequest:
     """A request from an authenticated device or isolated share guest."""
-    __slots__ = ('conn_id', 'device_id', 'share_scope', 'stream_id', 'method', 'path', 'headers', 'body_length')
+    __slots__ = ('conn_id', 'device_id', 'share_scope', 'stream_id', 'method', 'path', 'headers', 'body_length', 'version')
 
-    def __init__(self, conn_id, device_id, event, share_scope=None):
+    def __init__(self, conn_id, device_id, event, share_scope=None, version=1):
         self.conn_id = conn_id
         self.device_id = device_id
         self.share_scope = share_scope
@@ -153,6 +153,7 @@ class RemoteRequest:
         self.path = event.path
         self.headers = event.headers
         self.body_length = event.body_length
+        self.version = version
 
 
 class RemoteRequestData:
@@ -606,7 +607,9 @@ class AgentConnector:
     def _on_session_events(self, conn, events):
         for event in events:
             if isinstance(event, RequestReceived):
-                self._events.append(RemoteRequest(conn.id, conn.device_id, event, share_scope=conn.share_scope))
+                self._events.append(RemoteRequest(
+                    conn.id, conn.device_id, event, share_scope=conn.share_scope, version=conn.version,
+                ))
             elif isinstance(event, DataReceived):
                 self._events.append(RemoteRequestData(conn.id, event))
             elif isinstance(event, StreamCancelled):

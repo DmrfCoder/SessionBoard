@@ -17,6 +17,7 @@ from tatai.web import handler as web_handler
 from tatai.web import routes as web_routes
 import session_hosts
 from tatai.core import board as core_board
+from tatai.core.worktree_guard import WORKTREE_DEPLOY_CONSTRAINT
 from tatai.hosts.codex import watch as codex_watch
 from tatai import paths
 import observed_sessions as observations
@@ -71,6 +72,25 @@ class ObservedSessionsTest(unittest.TestCase):
         with patch.object(web_routes,'relay_connected',return_value=False),patch.object(session_hosts,'status',return_value={}):
             handler.do_GET()
         self.assertEqual([row['session_id'] for row in handler.send_json.call_args.args[1]['sessions']],[SID])
+
+    def test_worktree_title_and_followup_edit_payload_are_clean_after_restore(self):
+        raw = WORKTREE_DEPLOY_CONSTRAINT + '\n\n调整订阅筛选'
+        observations.upsert(self.path, [dict(item(), title=raw[:120])])
+        board = self.board()
+        self.assertEqual(board.sessions[SID]['title'], '未命名任务')
+
+        handler = web_handler.Handler.__new__(web_handler.Handler)
+        handler.server = board
+        handler.record_plugin_activity({'hook_event_name': 'UserPromptSubmit', 'session_id': OTHER,
+                                        'turn_id': 'new-turn', 'prompt': raw})
+        self.assertEqual(board.sessions[OTHER]['title'], '调整订阅筛选')
+
+        board.followups[SID] = {'status': 'completed', 'confirmation_pending': True, 'original_prompt': raw}
+        with patch.object(session_hosts, 'owner', return_value={'provider': 'codex'}):
+            followup, _, known = handler._session_followup_payload(SID, messages=[])
+        self.assertTrue(known)
+        self.assertEqual(followup['original_prompt'], '调整订阅筛选')
+        self.assertEqual(board.followups[SID]['original_prompt'], raw)
 
     def test_running_restore_waits_for_real_host_read_and_never_assumes_completion(self):
         observations.upsert(self.path,[item(status='running')])

@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote, urlsplit
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
 from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, annotation_info, clean_user_input
 from observed_sessions import clean_model_name, is_ignored_background_session
+from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
 
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
@@ -49,7 +50,6 @@ WORKFLOW_TRIGGER_RE = re.compile(
 )
 WORKFLOW_REQUEST_ID_RE = re.compile(r'''\srequest(?:[-_]id)?\s*=\s*(["'])([^"']+)\1''')
 MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
-WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 BOARD_IMAGES_SUFFIX_RE = re.compile(r'\n\n<codex-board-images>\n.*?\n</codex-board-images>\s*$', re.DOTALL)
 ANNOTATION_VIEW_TIME_RE = re.compile(
     r'last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?\s*\}'
@@ -398,11 +398,11 @@ def _clean_board_title(text):
     """Strip board relay/workspace wrappers so board-created sessions get a clean title."""
     if not isinstance(text, str):
         return None
-    body = WORKSPACE_PREFIX_RE.sub('', text.strip())
+    body = clean_automatic_title(text)
     opening = '<待确认的用户需求>\n'
     closing = '\n</待确认的用户需求>'
     if body.startswith('请先理解并复述下面的用户需求') and opening in body and body.endswith(closing):
-        body = body.split(opening, 1)[1][:-len(closing)].strip()
+        body = strip_prompt_prefixes(body.split(opening, 1)[1][:-len(closing)]).strip()
     quote_header = '用户新问题：\n'
     quote_sep = '\n\n引用消息（JSON 数据）：\n'
     if body.startswith('请回答下面的用户新问题。') and quote_header in body and quote_sep in body:
@@ -957,8 +957,8 @@ def first_title(path):
                     title = _clean_board_title(followup)
                     if title:
                         return title
-                if record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
-                    text = clean_user_input(record.get('content'))
+                elif record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+                    text = clean_automatic_title(clean_user_input(record.get('content')))
                     if text:
                         return text.splitlines()[0][:120]
     except OSError:
@@ -1585,8 +1585,7 @@ def _scan_desktop_summaries_with_health(gemini_home=None):
             previous = summaries.get(cid)
             if previous and previous.get('updated_at', 0.0) > updated_at:
                 continue
-            raw_title = data.get('title')
-            title = raw_title.strip()[:500] if isinstance(raw_title, str) and raw_title.strip() else None
+            title = clean_automatic_title(data.get('title'))[:500] or None
             summaries[cid] = {
                 'native_session_id': cid,
                 'summary_title': title,

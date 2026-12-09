@@ -565,6 +565,136 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertEqual(self.apply(shell)['hookSpecificOutput']['permissionDecision'], 'deny')
                 self.assertEqual(self.apply(edit)['hookSpecificOutput']['permissionDecision'], 'deny')
 
+    def test_workflow_read_only_coordinators_use_registered_shell_policy(self):
+        self._enable_tiered_team()
+        self.register_extension('workflow', events=['PreToolUse'])
+        read_only = {'block': hook_bridge._READONLY_REASON, 'enforced': True}
+        denied = {'block': '策略拒绝命令', 'enforced': True}
+        allowed_response = {'output': {'decision': 'allow'}}
+        for role_id, worker_sid, provider, shell in (
+            ('2-2', WORKER, 'antigravity', 'run_command'),
+            ('3-1', ROOT, 'codex', 'Bash'),
+        ):
+            teams.bind_worker_session(ROOT, role_id, worker_sid, provider)
+            for cold_start in (False, True):
+                with self.subTest(role=role_id, cold_start=cold_start):
+                    sid = f'cold-{role_id}' if cold_start else worker_sid
+                    slot = {'role_id': role_id, 'worker_sid': sid, 'permission_mode': 'read_only', 'read_only': True}
+                    teams.update_team_state(
+                        ROOT, status='running', turn_id='workflow_check', turn_read_only=True,
+                        active_role_id=role_id, active_role_is_coordinator=True,
+                        active_worker_sid=None if cold_start else sid, active_roles=[] if cold_start else [slot],
+                    )
+                    fields = {'session_id': sid, 'provider': provider, 'turn_id': 'host-turn'}
+                    if cold_start:
+                        fields.update(team_root_session_id=ROOT, team_role_id=role_id, is_coordinator=True,
+                                      team_permission_mode='read_only', team_role_read_only=True)
+                    shell_fields = dict(fields, tool_name=shell, tool_input={'command': 'git add report.txt'})
+                    with patch.object(hook_bridge.archive_bridge, '_open_json_request',
+                                      return_value=allowed_response) as transport:
+                        self.assertEqual(self.request('PreToolUse', **shell_fields), {})
+                        self.assertEqual(transport.call_args.args[0].id, 'workflow')
+                        payload = json.loads(transport.call_args.kwargs['body'])
+                        self.assertEqual(payload['team_role_id'], role_id)
+                        self.assertIs(payload['is_coordinator'], True)
+                        self.assertIs(payload['team_turn_read_only'], True)
+                        self.assertIs(payload['team_worker_read_only'], False)
+                        self.assertIs(payload['team_role_read_only'], False)
+                        self.assertIs(payload['enforce'], True)
+                        for tool in ('write_to_file', 'Edit'):
+                            self.assertEqual(self.request('PreToolUse', tool_name=tool, **fields), read_only)
+
+                        transport.return_value = {'output': {'decision': 'deny', 'reason': denied['block']}}
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), denied)
+                        transport.return_value = None
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+                        for error in (ConnectionRefusedError, TimeoutError, RuntimeError):
+                            transport.side_effect = error
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+
+                    with patch.object(hook_bridge.archive_bridge, 'hook_extensions', return_value=[]):
+                        for _ in range(4):
+                            self.assertEqual(self.request('PreToolUse', **shell_fields), read_only)
+
+    def test_workflow_coordinator_read_only_flags_and_explicit_worker_restriction(self):
+        self._enable_tiered_team()
+        self.register_extension('workflow')
+        teams.bind_worker_session(ROOT, '2-2', WORKER, 'antigravity')
+        teams.update_team_state(
+            ROOT, status='running', turn_id='workflow_check', turn_read_only=False,
+            active_role_id='2-2', active_role_is_coordinator=True, active_worker_sid=WORKER,
+            active_roles=[{'role_id': '2-2', 'worker_sid': WORKER, 'permission_mode': 'read_only', 'read_only': True}],
+        )
+        shell = dict(session_id=WORKER, provider='antigravity', tool_name='run_command',
+                     tool_input={'CommandLine': 'git add report.txt'})
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'decision': 'allow'}) as post:
+            for flag in ('workflow_read_only', 'enforce_workflow_read_only', 'team_turn_read_only'):
+                with self.subTest(flag=flag):
+                    self.assertEqual(self.request('PreToolUse', **shell, **{flag: True}), {})
+                    payload = post.call_args.args[1]
+                    self.assertTrue(payload['workflow_read_only'] or payload['team_turn_read_only'])
+                    self.assertIs(payload['team_worker_read_only'], False)
+                    self.assertIs(payload['team_role_read_only'], False)
+            for flags in ({}, {'team_turn_read_only': True, 'team_worker_read_only': True}):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.request('PreToolUse', **shell, **flags),
+                                     {'block': hook_bridge._WORKER_SHELL_REASON, 'enforced': True})
+                    payload = post.call_args.args[1]
+                    self.assertIs(payload['team_worker_read_only'], True)
+                    self.assertIs(payload['team_role_read_only'], not flags)
+
+    def test_workflow_read_only_workers_keep_local_shell_restrictions(self):
+        from tatai.core import final_gate
+
+        cfg = self._enable_tiered_team()
+        next(role for role in cfg['roles'] if role['id'] == '3-1')['permission_mode'] = 'read_only'
+        teams.update_team_session_config(ROOT, cfg)
+        self.register_extension('workflow')
+        cases = (
+            ('delegated-1-2', '1-2', {}, {}, False),
+            ('delegated-2-1', '2-1', {}, {}, False),
+            ('review', '2-2#review', {}, {}, False),
+            ('plan', '2-2#plan', {}, {}, False),
+            ('research', '2-2#research', {}, {}, False),
+            ('slot-id', '2-2', {'slot_id': '2-2#batch:1'}, {}, False),
+            ('action-mode', '2-2', {'action_mode': 'review'}, {}, False),
+            ('nested', '2-2', {}, {'session_id': 'nested-agent', 'subagent': True}, False),
+            ('app-final-gate', '2-2', {}, {'native_session_id': 'gate-conv'}, True),
+            ('static-read-only', '3-1', {}, {}, True),
+            ('non-workflow', '2-2', {}, {}, True),
+            ('root-delegated', '2-2', {}, {'root_board_sid': ROOT, 'team_role_id': '2-2#review'}, False),
+            ('cold-delegated', '2-2', {}, {'session_id': 'cold-delegate', 'team_root_session_id': ROOT,
+                                         'team_role_id': '2-2', 'team_action_mode': 'plan',
+                                         'team_permission_mode': 'read_only', 'team_role_read_only': True}, False),
+        )
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'decision': 'allow'}) as post, \
+                patch.object(final_gate, '_active_app_gates', {'gate-conv'}):
+            for name, role_key, slot_fields, event_fields, coordinator in cases:
+                with self.subTest(case=name):
+                    sid = ROOT if name == 'root-delegated' else f'worker-{name}'
+                    role_id = teams.base_role_id(role_key)
+                    teams.bind_worker_session(ROOT, role_key, sid, 'antigravity')
+                    slot = {'role_id': role_id, 'worker_sid': sid, 'permission_mode': 'read_only',
+                            'read_only': True, **slot_fields}
+                    teams.update_team_state(
+                        ROOT, status='running', turn_id='team-turn' if name == 'non-workflow' else 'workflow_check',
+                        turn_read_only=True, active_role_id=role_id, active_worker_sid=sid,
+                        active_role_is_coordinator=coordinator, active_roles=[slot],
+                    )
+                    fields = {'session_id': sid, 'root_board_sid': sid, **event_fields}
+                    if name == 'cold-delegated':
+                        fields.pop('root_board_sid')
+                    self.assertEqual(self.request(
+                        'PreToolUse', provider='antigravity', is_coordinator=name not in {'delegated-1-2', 'delegated-2-1'},
+                        tool_name='run_command', tool_input={'CommandLine': 'git add report.txt'}, **fields,
+                    ), {'block': hook_bridge._WORKER_SHELL_REASON, 'enforced': True})
+                    payload = post.call_args.args[1]
+                    self.assertIs(payload['is_coordinator'], coordinator)
+                    self.assertIs(payload['team_worker_read_only'], True)
+                    self.assertIs(payload['team_role_read_only'], True)
+
     def test_worker_read_only_shell_commands(self):
         mutates = hook_bridge._is_mutating_shell_command
         for tool_input in (None, {}, {'cmd': []}, {'script': ' '}):
@@ -691,6 +821,85 @@ class HookBridgeTests(unittest.TestCase):
             self.assertIsNone(hook_bridge.runner_read_only_denial(
                 self.board, ROOT, 'antigravity', 'cli-native', 'run_command', {'command': 'git status'}))
             self.assertTrue(post.call_args.args[1]['is_child_continuation'])
+
+    def _continuation_ids(self, provider):
+        root_native = '409abf19-01c7-4e2b-9168-234c82073114'
+        child_native = '7d3e2a10-5b6c-4d8e-9f01-23456789abcd'
+        root_sid = session_hosts.canonical(provider, root_native)
+        child_sid = session_hosts.canonical(provider, child_native)
+        return root_native, root_sid, child_native, child_sid
+
+    def _post_continuation(self, provider, root_sid, child_sid, child_native):
+        event = {'hook_event_name': 'PreToolUse', 'provider': provider, 'session_id': child_sid,
+                 'native_session_id': child_native, 'is_child_continuation': True,
+                 'cli_runner': True, 'tool_name': 'Read'}
+        with patch.object(hook_bridge.cli_continuations, 'root_for_child',
+                          side_effect=lambda sid, prov: root_sid if sid == child_sid else None), \
+                patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            hook_bridge.request_policy(self.board, event)
+        return post.call_args.args[1]
+
+    def test_continuation_carries_the_root_native_id_from_the_board(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                self.board.sessions = {root_sid: {'provider': provider, 'native_session_id': root_native}}
+                payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                self.assertTrue(payload['is_child_continuation'])
+                self.assertEqual(payload['host_session_id'], root_sid)
+                self.assertEqual(payload['native_session_id'], child_native)
+                self.assertEqual(payload['host_native_session_id'], root_native)
+                self.assertEqual(session_hosts.canonical(provider, payload['host_native_session_id']),
+                                 payload['host_session_id'])
+
+    def test_continuation_falls_back_to_the_session_hosts_table(self):
+        with patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'):
+            for provider in ('claude', 'antigravity'):
+                with self.subTest(provider=provider):
+                    root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                    self.assertEqual(session_hosts.register(provider, root_native), root_sid)
+                    self.board.sessions = {}
+                    payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                    self.assertEqual(payload['host_native_session_id'], root_native)
+
+    def test_root_turn_carries_its_own_native_id(self):
+        for provider in ('claude', 'antigravity'):
+            with self.subTest(provider=provider):
+                root_native, root_sid, _, _ = self._continuation_ids(provider)
+                self.board.sessions = {}
+                event = {'hook_event_name': 'PreToolUse', 'provider': provider, 'session_id': root_sid,
+                         'native_session_id': root_native, 'tool_name': 'Read'}
+                with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+                    hook_bridge.request_policy(self.board, event)
+                payload = post.call_args.args[1]
+                self.assertFalse(payload['is_child_continuation'])
+                self.assertEqual(payload['host_native_session_id'], payload['native_session_id'])
+                self.assertEqual(payload['host_native_session_id'], root_native)
+
+    def test_root_native_id_is_omitted_when_unknown_or_unverifiable(self):
+        with patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'):
+            for provider in ('claude', 'antigravity'):
+                root_native, root_sid, child_native, child_sid = self._continuation_ids(provider)
+                cases = {
+                    'unknown root': {},
+                    'board native does not map to the root': {
+                        root_sid: {'provider': provider, 'native_session_id': child_native}},
+                    'malformed board native': {root_sid: {'provider': provider, 'native_session_id': 'not-a-uuid'}},
+                    'empty board native': {root_sid: {'provider': provider, 'native_session_id': ''}},
+                }
+                for label, sessions in cases.items():
+                    with self.subTest(provider=provider, case=label):
+                        self.board.sessions = sessions
+                        payload = self._post_continuation(provider, root_sid, child_sid, child_native)
+                        self.assertTrue(payload['is_child_continuation'])
+                        self.assertEqual(payload['host_session_id'], root_sid)
+                        self.assertNotIn('host_native_session_id', payload)
+        codex_sid = '01a248d1-541b-72d0-ad16-386b3cda0088'
+        event = {'hook_event_name': 'PreToolUse', 'provider': 'codex', 'session_id': codex_sid,
+                 'native_session_id': codex_sid, 'tool_name': 'Read'}
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            hook_bridge.request_policy(self.board, event)
+        self.assertNotIn('host_native_session_id', post.call_args.args[1])
 
     def test_stop_skips_background_and_reports_board_interrupt(self):
         with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:

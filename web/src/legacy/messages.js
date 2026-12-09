@@ -187,9 +187,41 @@ function processSnippet(text){
   return clean.length>52?clean.slice(0,51)+'…':clean
 }
 
-function formatMessageTime(ts){
-  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):Date.parse(ts);
-  return ms?dateTime.format(new Date(ms)):''
+const messageDateFormatters=new Map();
+
+function messageDateParts(date,formatter){
+  if(!formatter)return [date.getFullYear(),date.getMonth()+1,date.getDate()];
+  const parts=formatter.formatToParts(date);
+  return ['year','month','day'].map(type=>Number(parts.find(part=>part.type===type).value));
+}
+
+function formatMessageTime(ts,now=Date.now()){
+  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):
+    (typeof ts==='number'?ts:Date.parse(ts));
+  const date=new Date(ms);
+  if(!ms||!Number.isFinite(date.getTime()))return '';
+  const time=dateTime.format(date);
+  if(!time)return '';
+
+  const timeZone=dateTime.resolvedOptions?.().timeZone;
+  let formatter=messageDateFormatters.get(timeZone);
+  if(timeZone&&!formatter){
+    formatter=new Intl.DateTimeFormat('en-US',{
+      timeZone,calendar:'gregory',year:'numeric',month:'2-digit',day:'2-digit'
+    });
+    messageDateFormatters.set(timeZone,formatter);
+  }
+  const [year,month,day]=messageDateParts(date,formatter);
+  const [currentYear,currentMonth,currentDay]=messageDateParts(new Date(now),formatter);
+  if(year===currentYear&&month===currentMonth&&day===currentDay)return '今天 '+time;
+
+  // Use UTC only for calendar arithmetic so a DST transition cannot shift the date.
+  const yesterday=new Date(0);
+  yesterday.setUTCFullYear(currentYear,currentMonth-1,currentDay-1);
+  if(year===yesterday.getUTCFullYear()&&month===yesterday.getUTCMonth()+1&&day===yesterday.getUTCDate()){
+    return '昨天 '+time;
+  }
+  return String(month).padStart(2,'0')+'-'+String(day).padStart(2,'0')+' '+time;
 }
 
 function formatSubagentTime(ts){
@@ -522,8 +554,143 @@ function compactionEventNode(item){
   return node
 }
 
+function worktreeResolveSourceTitle(sid,fallbackTitle){
+  const task=sid&&typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(t=>t.session_id===sid):null;
+  return task?.custom_title||task?.title||fallbackTitle||sid||'未命名会话'
+}
+
+function worktreeSourceLinkNode(sid,title){
+  const canNavigate=sid&&typeof tasks!=='undefined'&&Array.isArray(tasks)&&
+    tasks.some(t=>t.session_id===sid)&&typeof navigateToTask==='function';
+  const node=canNavigate?worktreeButton(title,()=>navigateToTask(sid),'worktree-source-link'):
+    worktreeNode('span',title,'worktree-source-label');
+  node.title=title;
+  return node
+}
+
+function worktreeChangeScaleText(commitCount,fileCount){
+  const files=fileCount>0?fileCount+' 个文件':fileCount===0?'无新增文件变动':'';
+  return [commitCount>0?commitCount+' 笔提交':'',files].filter(Boolean).join(' · ')
+}
+
+function worktreeChangeSummary(item){
+  return item.change_summary?.trim()||item.commits?.[0]?.subject?.trim()||
+    (item.change_summary_source==='empty'||(item.commit_count===0&&item.file_count===0)?'无新增代码改动':'')
+}
+
+function worktreeShortCommit(hash){
+  return String(hash||'').slice(0,8)
+}
+
+function worktreeChangeDetailsNode({commits=[],commitCount,filesPreview=[],fileCount,branches=[],targetBranch,merges=[]}){
+  if(commits.length<=1&&!branches.length&&!filesPreview.length&&merges.length<=1)return null;
+  const details=worktreeNode('details','','worktree-change-details');
+  details.open=false;
+  details.append(worktreeNode('summary','变更明细'));
+  const body=worktreeNode('div','','worktree-change-details-body');
+  const sections=[
+    ['Worktree 分支',branches.map(branch=>[branch,targetBranch].filter(Boolean).join(' → ')),'worktree-change-branches'],
+    [commitCount>commits.length?'提交预览（共 '+commitCount+' 笔）':'提交',
+      commits.map(commit=>[worktreeShortCommit(commit.hash),commit.subject].filter(Boolean).join(' · ')),'worktree-change-commits'],
+    [fileCount>filesPreview.length?'文件预览（共 '+fileCount+' 个）':'文件',filesPreview,'worktree-change-files'],
+    ['合回记录',merges.length>1?merges.map(({summary,shortCommit,branch},index)=>
+      [summary,shortCommit,branch].filter(Boolean).join(' · ')||'第 '+(index+1)+' 次合回'):[],'worktree-change-merges'],
+  ];
+  for(const [label,entries,className] of sections){
+    const values=entries.filter(Boolean);
+    if(!values.length)continue;
+    const list=worktreeNode('ul','',className);
+    list.append(...values.map(value=>worktreeNode('li',value)));
+    body.append(worktreeNode('strong',label),list)
+  }
+  details.append(body);
+  return details
+}
+
+function groupWorktreeBatchSources(sourceSessions){
+  const groups=new Map();
+  for(const entry of sourceSessions){
+    if(!entry)continue;
+    const source=typeof entry==='string'?{session_id:entry,title:entry}:entry;
+    const sid=source.session_id;
+    const key=sid||source;
+    if(!groups.has(key))groups.set(key,{
+      sid,title:'',explicit:null,summaries:new Set(),commitCount:null,fileCount:null,
+      commits:new Map(),filesPreview:new Set(),branches:new Set(),shortCommits:new Set(),merges:[],
+    });
+    const group=groups.get(key);
+    group.title ||= source.title;
+    if(source.implicit===false)group.explicit=true;
+    else if(source.implicit===true&&group.explicit===null)group.explicit=false;
+    if(Number.isInteger(source.commit_count))group.commitCount=(group.commitCount??0)+source.commit_count;
+    if(Number.isInteger(source.file_count))group.fileCount=(group.fileCount??0)+source.file_count;
+    for(const commit of source.commits||[]){
+      const key=worktreeShortCommit(commit.hash)||commit.subject;
+      if(key&&!group.commits.has(key))group.commits.set(key,commit)
+    }
+    for(const file of source.files_preview||[])if(file)group.filesPreview.add(file);
+    const {branch_name:branch}=source;
+    const shortCommit=worktreeShortCommit(source.merged_commit);
+    const summary=worktreeChangeSummary(source);
+    if(branch)group.branches.add(branch);
+    if(shortCommit)group.shortCommits.add(shortCommit);
+    if(summary)group.summaries.add(summary);
+    group.merges.push({summary,shortCommit,branch})
+  }
+  return [...groups.values()].map(({summaries,commits,filesPreview,branches,shortCommits,...group})=>({
+    ...group,summaries:[...summaries],commits:[...commits.values()],
+    filesPreview:[...filesPreview],branches:[...branches],shortCommits:[...shortCommits],
+  }))
+}
+
+function worktreeChangeHeadline(summaries,sourceTitle,commitCount,mergeCount=1){
+  const line=worktreeNode('div','','worktree-change-headline');
+  const headings=worktreeNode('div','','worktree-change-headings');
+  headings.append(...(summaries.length?summaries:[sourceTitle]).map(text=>worktreeNode('strong',text,'worktree-change-summary')));
+  line.append(headings);
+  if(commitCount>1)line.append(worktreeNode('span','共 '+commitCount+' 笔提交','worktree-change-pill'));
+  if(mergeCount>1)line.append(worktreeNode('span',mergeCount+' 次合回','worktree-change-pill'));
+  return line
+}
+
+function worktreeChangeMetaNode(sid,title,summaryVisible,commitCount,fileCount){
+  const meta=worktreeNode('div','','worktree-change-meta');
+  const scale=worktreeChangeScaleText(commitCount,fileCount);
+  if(scale)meta.append(worktreeNode('span',scale,'worktree-change-scale'));
+  const source=worktreeSourceLinkNode(sid,title);
+  if(summaryVisible)meta.append(source);
+  else if(source.tagName.toLowerCase()==='button'){
+    source.textContent='查看来源会话';
+    source.setAttribute('aria-label','查看来源会话 '+title);
+    meta.append(source)
+  }
+  return meta
+}
+
+function worktreeBatchSourcesNode(sourceSessions,targetBranch){
+  const list=worktreeNode('ul','','worktree-batch-sources');
+  list.setAttribute('role','list');
+  for(const group of groupWorktreeBatchSources(sourceSessions)){
+    const source=worktreeNode('li','','worktree-batch-source');
+    const title=worktreeResolveSourceTitle(group.sid,group.title);
+    const summary=worktreeChangeHeadline(group.summaries,title,group.commitCount,group.merges.length);
+    if(group.explicit!==null)summary.prepend(worktreeNode('span',group.explicit?'主动发布':'顺带合入',
+      'worktree-change-pill '+(group.explicit?'worktree-role-explicit':'worktree-role-implicit')));
+    source.append(summary);
+    const meta=worktreeChangeMetaNode(group.sid,title,group.summaries.length>0,group.commitCount,group.fileCount);
+    if(group.shortCommits.length)meta.append(worktreeNode('code',group.shortCommits.join(' · '),'worktree-change-ref'));
+    if(meta.childNodes.length)source.append(meta);
+    const details=worktreeChangeDetailsNode({...group,targetBranch});
+    if(details)source.append(details);
+    list.append(source)
+  }
+  return list
+}
+
 function worktreeDeployEventNode(item){
-  const batch=!!(item.batch_id||item.batch_seq);
+  const troubleshoot=item.batch_kind==='troubleshoot'||item.kind==='troubleshoot';
+  const batch=troubleshoot||!!(item.batch_id||item.batch_seq);
+  const sources=typeof item.source_sessions==='string'?[item.source_sessions].filter(Boolean):item.source_sessions;
   const states={
     queued:['排队中','worktree-lifecycle-neutral'],
     running:['主干部署中…','worktree-lifecycle-neutral'],
@@ -535,21 +702,30 @@ function worktreeDeployEventNode(item){
   card.className='worktree-alert worktree-deploy-event '+tone;
   const heading=document.createElement('strong');
   if(batch){
+    card.classList.add('worktree-batch-event');
     const batchStage=worktreeBatchStage(item);
-    heading.textContent=worktreeBatchName(item.batch_seq)+batchStage+
-      worktreeBatchSize(item.batch_size??item.source_sessions?.length);
+    heading.textContent=troubleshoot?'受阻排查与修复 · '+batchStage:
+      worktreeBatchName(item.batch_seq)+batchStage+worktreeBatchSize(item.batch_size??sources?.length);
     if(item.batch_id)card.dataset.batchId=item.batch_id;
     if(item.batch_seq)card.dataset.batchSeq=String(item.batch_seq);
-    card.classList.toggle('worktree-auto-merge-success',batchStage==='已发布');
-    card.classList.toggle('worktree-lifecycle-neutral',!['已发布','部署受阻'].includes(batchStage));
+    const completed=['已发布','排查已完成'].includes(batchStage);
+    card.classList.toggle('worktree-auto-merge-success',completed);
+    card.classList.toggle('worktree-lifecycle-neutral',!completed&&!['部署受阻','排查受阻'].includes(batchStage));
   }else heading.textContent=item.title||stage;
-  card.append(heading);
   const context=[
     !batch&&item.title&&item.title!==stage?stage:'',
+    troubleshoot&&item.target_batch_seq?'针对'+worktreeBatchName(item.target_batch_seq):'',
     item.target_branch?(batch?'目标分支 ':'已合回 ')+item.target_branch:'',
-    String(item.target_commit||item.merged_commit||'').slice(0,8),
+    worktreeShortCommit(item.target_commit||item.merged_commit),
   ].filter(Boolean).join(' · ');
-  if(context){
+  if(batch){
+    heading.className='worktree-event-kicker';
+    const header=worktreeNode('header','','worktree-event-header');
+    header.append(heading);
+    if(context)header.append(worktreeNode('code',context,'worktree-change-ref'));
+    card.append(header)
+  }else card.append(heading);
+  if(!batch&&context){
     const meta=document.createElement('div');
     meta.className='worktree-deploy-event-meta';
     meta.textContent=context;
@@ -560,14 +736,21 @@ function worktreeDeployEventNode(item){
     text.textContent=!batch&&item.event_state==='blocked'?worktreeDeployBlockerText(item.text):item.text;
     card.append(text)
   }
-  if(batch&&Array.isArray(item.source_sessions)&&item.source_sessions.length){
-    const sources=worktreeNode('ul','','worktree-sessions worktree-batch-sources');
-    for(const source of item.source_sessions){
-      const title=source.title||source.session_id||'未命名会话';
-      const ref=[source.branch_name,String(source.merged_commit||'').slice(0,8)].filter(Boolean).join(' · ');
-      sources.append(worktreeNode('li',[title,ref].filter(Boolean).join(' · ')))
-    }
-    card.append(sources)
+  if(batch&&Array.isArray(sources)&&sources.length)card.append(worktreeBatchSourcesNode(sources,item.target_branch));
+  const sync=item.pre_deploy_sync;
+  const syncLabels={
+    synced:'部署前已同步远端',
+    pushed:'部署前已推送远端',
+    up_to_date:'部署前已与远端对齐',
+    blocked:'部署前同步远端受阻',
+    skipped:'已跳过部署前远端同步',
+  };
+  if(sync&&Object.hasOwn(syncLabels,sync.state)&&!(sync.state==='skipped'&&sync.reason==='disabled')){
+    const label=sync.reason==='manual_skip_once'?'已按本次操作跳过部署前远端同步':sync.message||syncLabels[sync.state];
+    const receipt=worktreeNode('div',label,'worktree-pre-deploy-sync');
+    if(sync.state==='blocked')receipt.setAttribute('role','alert');
+    else receipt.classList.add('worktree-deploy-event-meta');
+    card.append(receipt)
   }
   const commit=item.post_deploy_commit;
   if(commit){
@@ -579,21 +762,47 @@ function worktreeDeployEventNode(item){
       card.append(note)
     }
   }
+  const details=worktreeErrorDetails(item.error_detail,sync?.error_detail,commit?.error_detail);
+  if(details)card.append(details);
   return card
 }
 
 function worktreeIntegrationEventNode(item){
-  const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-auto-merge-success');
-  const heading=worktreeNode('strong',item.title||'已合回主干');
-  const context=[
-    item.source_title||item.source_session_id,
-    item.branch_name&&item.target_branch?item.branch_name+' → '+item.target_branch:item.branch_name||item.target_branch,
-    String(item.merged_commit||'').slice(0,8),
-  ].filter(Boolean).join(' · ');
-  card.append(heading);
-  if(context)card.append(worktreeNode('div',context,'worktree-deploy-event-meta'));
-  const note=item.text||item.message;
-  if(note)card.append(worktreeNode('div',note));
+  if(item.event_kind==='blocker_dismissed'){
+    const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-integration-event worktree-lifecycle-neutral');
+    card.append(worktreeNode('strong',item.title||'部署受阻已解除','worktree-event-kicker'));
+    const note=item.text||item.message;
+    if(note&&note!==card.textContent)card.append(worktreeNode('div',note,'worktree-change-note'));
+    return card
+  }
+  const card=worktreeNode('section','','worktree-alert worktree-deploy-event worktree-auto-merge-success worktree-integration-event');
+  const header=worktreeNode('header','','worktree-event-header');
+  header.append(worktreeNode('strong',item.title||'已合回主干','worktree-event-kicker'));
+  const autoMessage='程序自动合回主干';
+  const manualMessage='手动合回主干';
+  const notes=[item.text,item.message];
+  const kind=item.event_kind||item.kind;
+  const method=kind==='auto_merge'?'自动合回':kind==='manual_merge'?'手动合回':
+    notes.includes(autoMessage)?'自动合回':notes.includes(manualMessage)?'手动合回':'';
+  if(method)header.append(worktreeNode('span',method,'worktree-change-pill'));
+  const ref=[item.target_branch,worktreeShortCommit(item.merged_commit)].filter(Boolean).join(' · ');
+  if(ref)header.append(worktreeNode('code',ref,'worktree-change-ref'));
+  card.append(header);
+
+  const title=worktreeResolveSourceTitle(item.source_session_id,item.source_title);
+  const summary=worktreeChangeSummary(item);
+  card.append(worktreeChangeHeadline(summary?[summary]:[],title,item.commit_count));
+  const meta=worktreeChangeMetaNode(item.source_session_id,title,Boolean(summary),item.commit_count,item.file_count);
+  if(item.deploy_requested)meta.append(worktreeNode('span','已请求部署','worktree-change-pill'));
+  if(meta.childNodes.length)card.append(meta);
+  const note=notes.find(text=>text&&text!==autoMessage&&text!==manualMessage);
+  if(note)card.append(worktreeNode('div',note,'worktree-change-note'));
+
+  const details=worktreeChangeDetailsNode({
+    commits:item.commits??[],commitCount:item.commit_count,filesPreview:item.files_preview??[],fileCount:item.file_count,
+    branches:item.branch_name?[item.branch_name]:[],targetBranch:item.target_branch,
+  });
+  if(details)card.append(details);
   return card
 }
 
@@ -641,7 +850,7 @@ function processEntry(item,entryKey=''){
 }
 
 function renderUserConfirmationCard(item){
-  const meta=item.team_meta;
+  const meta=item.team_meta||{};
   const section=document.createElement('section');
   section.className='message user-confirmation-card';
   section.dataset.kind='user_confirmation';
@@ -699,11 +908,37 @@ function renderUserConfirmationCard(item){
   return section
 }
 
+function worktreeConflictTriggerNode(item){
+  const note=worktreeNode('div','','worktree-conflict-trigger-note');
+  const heading=worktreeNode('div','','worktree-conflict-trigger-heading');
+  const attempt=item.worktree_conflict_attempt;
+  const label=item.worktree_conflict_trigger===true
+    ?(item.worktree_conflict_manual?'手动触发解冲突':'系统自动触发解冲突')+(attempt?'（第 '+attempt+' 次）':'')
+    :'解冲突内部消息';
+  heading.append(worktreeNode('strong',label),copyButton(item));
+  note.append(heading);
+  if(item.worktree_conflict_branch)note.append(worktreeNode('div','目标分支 '+item.worktree_conflict_branch));
+  const files=worktreeList(item.worktree_conflict_files);
+  if(files.length){
+    const list=worktreeNode('ul','','worktree-conflict-trigger-files');
+    for(const file of files)list.append(worktreeNode('li',file));
+    note.append(list)
+  }
+  if(item.text){
+    const prompt=worktreeNode('details');
+    prompt.append(worktreeNode('summary','内部任务说明'),worktreeNode('pre',item.text));
+    note.append(prompt)
+  }
+  return note
+}
+
 function messageNode(item,msgKey=''){
+  if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
   if(item.kind==='compaction')return compactionEventNode(item);
-  if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
+  if(item.team_meta?.kind==='user_confirmation'||item.kind==='user_confirmation')return renderUserConfirmationCard(item);
+  if(item.worktree_conflict_child===true&&item.role==='user')return worktreeConflictTriggerNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
@@ -785,7 +1020,8 @@ function messageNode(item,msgKey=''){
   if(isWorktreeDeployFinal(item)){
     const badge=document.createElement('span');
     badge.className='worktree-badge worktree-deploy-reply-badge';
-    badge.textContent='主干部署'+(item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
+    badge.textContent=(item.batch_kind==='troubleshoot'?'主仓排查':'主干部署')+
+      (item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
     head.append(badge)
   }
   if(guestParsed){
@@ -814,6 +1050,7 @@ function messageNode(item,msgKey=''){
     const time=formatMessageTime(item.timestamp);
     if(time){
       const when=document.createElement('span');
+      when.className='message-time';
       when.textContent=time;
       head.append(when)
     }

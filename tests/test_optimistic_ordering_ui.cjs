@@ -507,9 +507,49 @@ test('plain-text 4xx gateway rejection becomes failed (not uncertain) and rolls 
   assert.equal(item502.state, 'uncertain', '502 HTML must remain uncertain');
 });
 
+test('message timestamps include the date in the time formatter’s time zone', () => {
+  const {scope} = createFixture();
+  scope.dateTime = new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Shanghai'});
+  const cases = [
+    ['2026-12-07T16:15:00Z', '2026-12-08T03:47:00Z', '今天 11:47'],
+    ['2026-12-08T16:15:00Z', '2026-12-08T03:47:00Z', '昨天 11:47'],
+    ['2026-12-09T16:15:00Z', '2026-12-08T03:47:00Z', '12-08 11:47'],
+    ['2026-01-07T03:15:00Z', '2026-01-05T01:05:00Z', '01-05 09:05'],
+    ['2026-12-08T03:15:00Z', '2025-12-08T03:47:00Z', '12-08 11:47'],
+    ['2025-12-31T16:15:00Z', '2025-12-31T03:47:00Z', '昨天 11:47'],
+    ['2024-02-29T16:15:00Z', '2024-02-29T03:47:00Z', '昨天 11:47'],
+  ];
+  for (const [now, timestamp, expected] of cases) {
+    assert.equal(scope.formatMessageTime(timestamp, Date.parse(now)), expected, timestamp);
+  }
+  assert.equal(scope.formatMessageTime('invalid'), '');
+
+  scope.dateTime = new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit', timeZone: 'America/New_York'});
+  assert.equal(scope.formatMessageTime('2026-03-08T16:00:00Z', Date.parse('2026-03-09T04:30:00Z')), '昨天 12:00');
+
+  const localNow = new Date(2026, 11, 8, 23).getTime();
+  const localMessage = new Date(2026, 11, 8, 11, 47).getTime();
+  scope.dateTime = {format: () => '11:47'};
+  assert.equal(scope.formatMessageTime(localMessage, localNow), '今天 11:47');
+  scope.dateTime = {format: () => ''};
+  assert.equal(scope.formatMessageTime(localMessage, localNow), '');
+});
+
+test('sending and synchronized user messages use the same date and time', () => {
+  const {scope} = createFixture();
+  const timestamp = '2020-01-05T09:05:00Z';
+  const item = {text: '消息', state: 'sending', createdAt: Date.parse(timestamp)};
+  const pending = scope.optimisticNode(item);
+  const synced = scope.messageNode({role: 'user', text: item.text, timestamp});
+  assert.equal(pending.querySelector('.message-time').textContent, '01-05 09:05');
+  assert.equal(synced.querySelector('.message-time').textContent, '01-05 09:05');
+  scope.formatMessageTime = undefined;
+  assert.equal(scope.optimisticNode(item).querySelector('.message-time').textContent, '09:05');
+});
+
 test('uncertain bubble renders timestamp and working dismiss-button without retry-button, works offline when !fromServer, and does not disable nextStepNode', async () => {
   const f = createFixture({provider: 'antigravity'});
-  const created = tsSec('2026-04-01T14:25:00Z');
+  const created = tsSec('2020-04-01T14:25:00Z');
   const localUncertain = {
     sessionId: 'sess-order-1',
     requestId: 'req-unc-local',
@@ -530,9 +570,8 @@ test('uncertain bubble renders timestamp and working dismiss-button without retr
   assert.equal(head.children[0].textContent, '使用者');
   assert.match(head.children[1].textContent, /^送达结果待核对：暂时连不上/);
   // Timestamp span rendered after state
-  const expectedStamp = f.scope.dateTime.format(new Date(created * 1000));
   assert.equal(head.children[2].tag, 'span');
-  assert.equal(head.children[2].textContent, expectedStamp);
+  assert.equal(head.children[2].textContent, '04-01 14:25');
   // No retry button on uncertain, YES dismiss button
   assert.equal(head.children.filter(c => c.className === 'retry-button').length, 0);
   const dismissBtn = head.children.find(c => c.className === 'dismiss-button');

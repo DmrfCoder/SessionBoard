@@ -30,7 +30,7 @@ from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import image_prompt
+from tatai.core.prompts import clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
@@ -780,12 +780,13 @@ class ClaudeHandlers:
                 fstate = self.server.followups.get(sid) or {}
                 active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
                 person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
+                session_title = clean_automatic_title(event.get('session_title'))
                 if current is None:
                     if not person_prompt:
                         return
-                    prompt = (event.get('prompt') or '').strip()
+                    prompt = (editable_prompt(event.get('prompt')) or '').strip()
                     if observed_sessions.is_ignored_background_session(
-                        title=event.get('session_title') or prompt,
+                        title=session_title or prompt,
                         prompt=prompt,
                     ):
                         self.server.excluded_sessions.add(sid)
@@ -800,8 +801,8 @@ class ClaudeHandlers:
                     changed = True
                 if cwd:
                     current.update(cwd=cwd, project_name=Path(cwd).name)
-                if event.get('session_title'):
-                    current['title'] = event['session_title']
+                if session_title:
+                    current['title'] = session_title
                 if active_cli:
                     current['last_activity_at'] = now
                     current['updated_at'] = now

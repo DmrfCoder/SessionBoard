@@ -5,11 +5,14 @@ Each route is one branch of the if/elif chain the do_* method had before (backen
 moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
+import faulthandler
 from ipaddress import ip_address
 import json
 import logging
 import os
 import re
+import sys
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -37,6 +40,7 @@ from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
+from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
@@ -45,7 +49,7 @@ from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.app import direct_bridge_available
+from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready, direct_bridge_available
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
@@ -79,7 +83,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
-WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|remove|wait-promote|wait-cancel|settings)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|remove|wait-promote|wait-cancel|settings)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -274,7 +278,52 @@ def get_apple_touch_icon(self, path, match):
     self.send_bytes(200, APPLE_TOUCH_ICON_PNG, 'image/png', cache='public, max-age=86400')
 
 
+HEALTH_LOCK_TIMEOUT = 2.0
+_HEALTH_DUMP_INTERVAL = 30.0
+_health_dump_guard = threading.Lock()
+_last_health_dump_at = 0.0
+
+
+def _probe_board_lock(server, timeout=None):
+    """Verify board.lock can be acquired promptly so deadlocks fail health probes."""
+    global _last_health_dump_at
+    lock = getattr(server, 'lock', None)
+    acquire = getattr(lock, 'acquire', None)
+    release = getattr(lock, 'release', None)
+    if not callable(acquire) or not callable(release):
+        return True
+    wait = HEALTH_LOCK_TIMEOUT if timeout is None else float(timeout)
+    try:
+        acquired = acquire(timeout=wait)
+    except TypeError:
+        acquired = acquire()
+    if acquired:
+        release()
+        return True
+    now = time.monotonic()
+    should_dump = False
+    with _health_dump_guard:
+        if now - _last_health_dump_at >= _HEALTH_DUMP_INTERVAL:
+            _last_health_dump_at = now
+            should_dump = True
+    if should_dump:
+        try:
+            sys.stderr.write(f'\n[health] board.lock acquire timed out after {wait:.1f}s; dumping all threads:\n')
+            sys.stderr.flush()
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception:
+            pass
+    return False
+
+
 def get_health(self, path, match):
+    if not _probe_board_lock(self.server):
+        self.send_json(503, {
+            'error': 'board_lock_timeout',
+            'service': identity.SERVICE,
+            'pid': RUNTIME['pid'],
+        })
+        return
     status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
         'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
         'observed_since': self.server.observed_since}
@@ -396,7 +445,7 @@ def _notify_board_changed(server):
         bump()
 
 
-def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False):
+def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False, slim=False):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -413,6 +462,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
+    agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     pinned_map = load_pinned_sessions(server)
     custom_titles = load_custom_titles(server)
     board_state = _board_state(server)
@@ -428,7 +478,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     question_views = []
     readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     with server.lock:
-        deployments = worktree.deployment_records(server)
+        records = worktree.worktree_store(server).list_worktrees()
+        deployments = worktree.deployment_records(server, records=records)
+        conflicts = worktree.conflict_records(server, records=records)
         hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
         if prune_children:
             for cid in child_ids:
@@ -450,10 +502,19 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             return []
         for task in summaries:
             if task.get('is_repo_integrator'):
+                task['supports_mid_turn_followup'] = False
                 task['content_stamp'] = content_stamp(
                     server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
                     team_flags=team_flags, deploy_records=deployments,
                 )
+                active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
+                if active_run_sid:
+                    question_views.append((
+                        task,
+                        _question_sids_for_session(
+                            active_run_sid, team_ids=team_ids, single_targets=single_targets,
+                        ),
+                    ))
                 continue
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
@@ -491,7 +552,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['pinned_at'] = pinned_at
             task['content_stamp'] = content_stamp(
                 server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
-                deploy_records=deployments,
+                deploy_records=deployments, conflict_records=conflicts,
             )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
@@ -519,12 +580,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
             if pcount > 0:
                 task['needs_approval'] = True
-            if sid in history_ids and sid not in team_ids:
-                previous = teams.get_team_session(sid)
-                if previous:
-                    task['team_resume_config'] = previous['config']
-            if sid in team_ids:
-                tpub = teams.public_session_info(sid)
+            team_info = tpub = None
+            if sid in team_ids or sid in history_ids:
+                team_info = teams.get_team_session(sid)
+                tpub = teams.serialize_team_session(team_info, slim=slim)
+                if team_info and tpub is None:
+                    task['has_team_resume_config'] = True
+                    if not slim:
+                        task['team_resume_config'] = team_info['config']
                 if tpub:
                     task['team'] = tpub
                     if tpub.get('status') != 'running' and task.get('status') == 'running':
@@ -541,12 +604,6 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     external_worker_sids = [
                         worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
                     ]
-                    coord_id = tpub.get('coordinator_role') or 'lead'
-                    coord_wsid = None
-                    for r in (tpub.get('roles') or []):
-                        if isinstance(r, dict) and r.get('id') == coord_id and r.get('bound_worker_sid') and r.get('bound_worker_sid') != sid:
-                            coord_wsid = r['bound_worker_sid']
-                            break
                     ctx_task = None
                     ctx_role = None
                     running_in_place = (tpub.get('status') == 'running' and wsid == sid)
@@ -559,11 +616,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                 ctx_task = wtask_ctx
                                 ctx_role = slot_role_id
                                 break
-                    if ctx_task is None and not running_in_place and coord_wsid:
-                        ctask = server.sessions.get(coord_wsid)
-                        if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
-                            ctx_task = ctask
-                            ctx_role = coord_id
+                    if ctx_task is None and not running_in_place:
+                        coord_wsid = teams.coordinator_worker_sid(team_info)
+                        if coord_wsid and coord_wsid != sid:
+                            ctask = server.sessions.get(coord_wsid)
+                            if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
+                                ctx_task = ctask
+                                ctx_role = teams.coordinator_role_id(team_info['config'])
                     if isinstance(ctx_task, dict):
                         for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
                             val = ctx_task.get(ck)
@@ -582,6 +641,15 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                         if total_wpcount > 0:
                             task['pending_approvals'] = pcount + total_wpcount
                             task['needs_approval'] = True
+            task['supports_mid_turn_followup'] = session_supports_mid_turn_followup(
+                server, sid, task=task, team_info=team_info if tpub else None,
+                antigravity_mode=agy_mode, transcript_path=tpath_hint, antigravity_bridge_ready=agy_bridge_ready,
+            ) and not any(
+                session_followup_wait_reason(
+                    server, question_sid, server.sessions.get(question_sid) or {}, followups.get(question_sid) or {},
+                )
+                for question_sid in question_sids if question_sid != sid
+            )
             question_views.append((task, question_sids))
         question_sources = _snapshot_question_sources(
             server, {sid for _, sids in question_views for sid in sids}
@@ -589,12 +657,16 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     for task, question_sids in question_views:
         _, data, deadline = _find_session_questions(server, question_sids, question_sources)
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
+        if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
+            task['supports_mid_turn_followup'] = False
     worktree.annotate_sessions(server, sessions)
     for task in summaries:
         sid = task['session_id']
-        has_unread = task.pop('app_unread', False)
-        task['unread'] = (task.get('status') == 'completed' and has_unread
-                          and (task.get('last_activity_at') or task.get('updated_at') or 0) > read_markers.get(sid, 0))
+        if task.get('worktree_conflict_running'):
+            task['supports_mid_turn_followup'] = False
+        task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread'):
+            task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))
     summaries.sort(key=lambda task: (task.get('last_activity_at') or task.get('updated_at') or 0, task['session_id']),
                    reverse=True)
@@ -647,9 +719,10 @@ def get_sessions(self, path, match):
     backfill_claude_effort(self.server)
     principal = self.current_principal()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
+    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     sessions = _session_summary_rows(
         self.server, is_local=self.from_local_browser(), prune_children=True,
-        include_questions=include_questions,
+        include_questions=include_questions, slim='full' not in query.get('detail', ()),
     )
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
     ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
@@ -1089,7 +1162,7 @@ def get_messages(self, path, match):
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
     if task is not None and not task.get('is_repo_integrator'):
-        landed = [m for m in raw_messages if not m.get('worktree_deploy_child')]
+        landed = [m for m in raw_messages if not (m.get('worktree_deploy_child') or m.get('worktree_conflict_child'))]
         if include_question_cards:
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
@@ -1317,13 +1390,36 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
             task.pop('desktop_awaiting_question', None)
 
 
-def _session_question_sources(self, session_id):
+def _question_sids_for_session(session_id, *, team_ids=None, single_targets=None):
     from tatai.core import teams
-    if self.current_principal().kind != 'share_guest' and teams.is_team_session(session_id):
+    is_team = (session_id in team_ids) if team_ids is not None else teams.is_team_session(session_id)
+    if is_team:
         state = (teams.get_team_session(session_id) or {}).get('state') or {}
         primary_sid = state.get('active_worker_sid') or session_id
-        sids = _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state))
+        return _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state))
+    if single_targets is not None:
+        return [single_targets.get(session_id) or session_id]
+    return [teams.question_session_id(session_id)]
+
+
+def _integrator_row_for_questions(handler, session_id):
+    if handler.current_principal().kind == 'share_guest':
+        return None
+    return worktree_integrator.integrator_row(handler.server, session_id)
+
+
+def _session_question_sources(self, session_id):
+    is_guest = self.current_principal().kind == 'share_guest'
+    integrator = _integrator_row_for_questions(self, session_id)
+    if integrator is not None:
+        active_sid = integrator.get('active_run_session_id')
+        if not active_sid:
+            return [], {}
+        sids = _question_sids_for_session(active_sid)
+    elif not is_guest:
+        sids = _question_sids_for_session(session_id)
     else:
+        from tatai.core import teams
         sids = [teams.question_session_id(session_id)]
     with self.server.lock:
         sources = _snapshot_question_sources(self.server, sids)
@@ -1332,9 +1428,15 @@ def _session_question_sources(self, session_id):
 
 def _session_questions(self, session_id):
     sids, sources = _session_question_sources(self, session_id)
+    if not sids:
+        if _integrator_row_for_questions(self, session_id) is not None:
+            return {'connected': True, 'pending': []}
+        return None
     sid, data, _ = _find_session_questions(self.server, sids, sources)
     if data is None and sid in sources:
         data, _ = _build_session_questions_for_sid(self.server, sid, *sources[sid], probe_native=True)
+    if data is None and _integrator_row_for_questions(self, session_id) is not None:
+        return {'connected': True, 'pending': []}
     return data
 
 
@@ -1429,7 +1531,26 @@ def post_followup(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
     if worktree_integrator.integrator_row(self.server, sid):
-        self.send_json(409, {'error': '请通过集成与发布总览发起部署'})
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': '访客无权操作集成与发布'})
+            return
+        try:
+            if '?' in self.path:
+                raise worktree.WorktreeRequestError('该接口不接受查询参数')
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+        except worktree.WorktreeRequestError as exc:
+            self.send_json(exc.status, exc.body)
+            return
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': 'invalid json'})
+            return
+        self.send_json(status, body)
         return
     target = teams.resolve_single_model_target(sid)
     self.handle_followup(sid)
@@ -1484,18 +1605,24 @@ def post_questions(self, path, match):
     sid = match.group(1)
     target = teams.resolve_single_model_target(sid)
     answer_sid = sid
-    if self.current_principal().kind != 'share_guest' and teams.is_team_session(sid):
+    integrator = _integrator_row_for_questions(self, sid)
+    if self.current_principal().kind != 'share_guest' and (integrator is not None or teams.is_team_session(sid)):
         sids, sources = _session_question_sources(self, sid)
-        answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+        if sids:
+            answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+        elif integrator is not None:
+            self.send_json(409, {'error': '当前没有待回答的问题'})
+            return
     self.handle_question_answer(answer_sid)
-    if target and target != sid:
+    if (target and target != sid) or answer_sid != sid:
         self.server.bump_event_seq()
     notify = getattr(self.server, 'notify_feishu_question_answered', None)
     if callable(notify):
-        try:
-            notify(sid)
-        except Exception:
-            pass
+        for notify_sid in dict.fromkeys((sid, answer_sid)):
+            try:
+                notify(notify_sid)
+            except Exception:
+                pass
 
 
 def post_read(self, path, match):
@@ -1535,6 +1662,10 @@ def post_pin(self, path, match):
 
 def post_title(self, path, match):
     self.handle_title(match.group(1))
+
+
+def get_session_team(self, path, match):
+    self.handle_get_session_team(match.group(1))
 
 
 def post_session_team(self, path, match):
@@ -1872,6 +2003,7 @@ GET_ROUTES = [
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
+    (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
     (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),

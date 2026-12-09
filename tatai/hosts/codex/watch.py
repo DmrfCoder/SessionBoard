@@ -15,6 +15,7 @@ import project_groups
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core.prompts import clean_automatic_title
 from tatai.hosts.codex.app import app_unread_ids, codex_task
 from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
 from tatai.hosts.origins import apply_session_origin
@@ -207,7 +208,10 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     'context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at',
                 ):
                     if key in stats and (key != 'cwd' or not task.get('cwd')):
-                        task[key] = stats[key]
+                        value = stats[key]
+                        if key == 'compaction_count':
+                            value = max(int(task.get(key) or 0), int(value or 0))
+                        task[key] = value
                 if 'last_error' in stats:
                     if stats['last_error']:
                         task['last_error'] = stats['last_error']
@@ -320,9 +324,14 @@ def _display_project_name(cwd, project, project_names):
         return project_name or '本地任务'
     if cwd in project_names:
         return project_names[cwd]
-    # Resolve linked worktrees to the main checkout, preserving the session cwd.
-    project_root = project_groups.project_root(cwd, tuple(project_names))
-    return project_names.get(project_root) or Path(project_root).name or '本地任务'
+    # Resolve linked worktrees and symlinks to the main checkout, preserving the session cwd.
+    canonical_names = {}
+    for root, name in (project_names or {}).items():
+        canonical = project_groups.project_root(root)
+        if canonical:
+            canonical_names.setdefault(canonical, name)
+    project_root = project_groups.project_root(cwd, tuple(canonical_names))
+    return canonical_names.get(project_root) or project_names.get(project_root) or Path(project_root).name or '本地任务'
 
 
 def refresh_display_metadata(board):
@@ -371,12 +380,10 @@ def refresh_display_metadata(board):
                             stale_ephemeral_candidates.append(session_id)
                             continue
                         thread = result.get('thread') or {}
-                        name = thread.get('name')
-                        if isinstance(name, str) and name.strip():
-                            clean_name = name.strip()
-                            if task.get('title') != clean_name:
-                                task['title'] = clean_name
-                                changed = True
+                        name = clean_automatic_title(thread.get('name'))
+                        if name and task.get('title') != name:
+                            task['title'] = name
+                            changed = True
                         cwd = thread.get('cwd') or task.get('cwd')
                         if isinstance(cwd, str) and task.get('cwd') != cwd:
                             task['cwd'] = cwd

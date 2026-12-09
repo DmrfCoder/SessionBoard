@@ -280,6 +280,7 @@ test('typing while agent is actively running switches send button to queue mode'
 
 test('queued panel inline edit, delete, and send-now actions invoke backend endpoints cleanly', async () => {
   const f = createFixture();
+  f.task.supports_mid_turn_followup = true;
   f.scope.queuedMessages = [
     {request_id: 'req-q1001', text: '旧消息一', images: []},
     {request_id: 'req-q1002', text: '旧消息二', images: []},
@@ -324,17 +325,12 @@ test('queued panel inline edit, delete, and send-now actions invoke backend endp
         body: {
           ok: true,
           promoted: body.send_now,
-          need_interrupt: true,
+          mid_turn: true,
+          dispatched: true,
           followup: f.scope.followup,
-          queued_messages: [
-            {request_id: 'req-q1002', text: '修改后的消息二', images: []},
-            {request_id: 'req-q1001', text: '旧消息一', images: []},
-          ],
+          queued_messages: [{request_id: 'req-q1001', text: '旧消息一', images: []}],
         },
       };
-    }
-    if (url.endsWith('/interrupt')) {
-      return {ok: true, status: 202, body: {ok: true, notice: '已请求停止'}};
     }
     if (body && body.cancel) {
       return {
@@ -343,7 +339,7 @@ test('queued panel inline edit, delete, and send-now actions invoke backend endp
           ok: true,
           canceled: body.request_id,
           followup: f.scope.followup,
-          queued_messages: [{request_id: 'req-q1002', text: '修改后的消息二', images: []}],
+          queued_messages: [],
         },
       };
     }
@@ -361,22 +357,99 @@ test('queued panel inline edit, delete, and send-now actions invoke backend endp
   assert.equal(f.scope.queuedEditingId, null);
   assert.equal(f.getEl('queued-list').children[1].findAll(n => n.classList.contains('queued-item-text'))[0].textContent, '修改后的消息二');
 
-  // 2. Send-now promotes item and interrupts running turn
+  // Send the edited item without stopping the running turn.
+  f.scope.optimisticItems(f.task.session_id).push({
+    requestId: 'req-q1002', text: '修改后的消息二', state: 'queued', willQueue: true,
+  });
   const sendNowBtn = f.getEl('queued-list').children[1].findAll(n => n.dataset.queuedAct === 'send-now')[0];
+  assert.equal(sendNowBtn.title, '直接追问（不停止当前任务）');
+  assert.equal(sendNowBtn.getAttribute('aria-label'), sendNowBtn.title);
+  assert.equal(f.getEl('queued-sub').textContent, '本轮结束后自动发送 · 可点右侧直接追问');
   sendNowBtn.dispatch('click');
+  const sending = f.getEl('queued-list').children[1].findAll(n => n.dataset.queuedAct === 'send-now')[0];
+  assert.equal(sending.title, '正在直接发送追问…');
+  assert.equal(sending.getAttribute('aria-label'), sending.title);
+  assert.equal(f.getEl('queued-sub').textContent, sending.title);
   await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
-  assert.equal(f.requests[1].body.send_now, 'req-q1002');
-  assert.equal(f.requests[2].url, '/api/sessions/sess-queue-1/interrupt');
-  assert.equal(f.scope.queuedMessages[0].request_id, 'req-q1002');
+  assert.deepEqual(f.requests[1], {
+    url: '/api/sessions/sess-queue-1/followup', method: 'POST', body: {send_now: 'req-q1002'},
+  });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.scope.queuedMessages.length, 1);
+  assert.equal(f.getEl('queued-list').children.length, 1);
 
-  // 3. Delete remaining second item
-  const delBtn = f.getEl('queued-list').children[1].findAll(n => n.dataset.queuedAct === 'delete')[0];
+  const delBtn = f.getEl('queued-list').children[0].findAll(n => n.dataset.queuedAct === 'delete')[0];
   delBtn.dispatch('click');
   await new Promise(r => setImmediate(r));
-  assert.deepEqual(f.requests[3].body, {cancel: true, request_id: 'req-q1001'});
-  assert.equal(f.scope.queuedMessages.length, 1);
-  assert.equal(f.getEl('queued-count').textContent, '1');
+  assert.deepEqual(f.requests[2].body, {cancel: true, request_id: 'req-q1001'});
+  assert.equal(f.scope.queuedMessages.length, 0);
+  assert.equal(f.getEl('queued-panel').hidden, true);
+});
+
+test('queued actions redraw when the live session gains or loses mid-turn support', () => {
+  const f = createFixture();
+  f.scope.queuedMessages = [{request_id: 'req-q', text: '排队追问'}];
+  const renderedActions = () => {
+    f.scope.renderQueuedPanel(f.task);
+    return f.getEl('queued-list').findAll(n => n.dataset.queuedAct).map(n => n.dataset.queuedAct);
+  };
+  assert.deepEqual(renderedActions(), ['edit', 'delete']);
+  assert.equal(f.getEl('queued-sub').textContent, '本轮结束后自动发送（如需插队请先停止当前任务）');
+  f.task.supports_mid_turn_followup = false;
+  assert.deepEqual(renderedActions(), ['edit', 'delete']);
+  f.task.supports_mid_turn_followup = true;
+  assert.deepEqual(renderedActions(), ['send-now', 'edit', 'delete']);
+  f.task.supports_mid_turn_followup = false;
+  assert.deepEqual(renderedActions(), ['edit', 'delete']);
+
+  f.task.status = 'stopped';
+  f.scope.followup = {status: 'waiting_relay'};
+  assert.deepEqual(renderedActions(), ['edit', 'delete']);
+  f.scope.followup = null;
+  assert.deepEqual(renderedActions(), ['send-now', 'edit', 'delete']);
+});
+
+test('stopped or completed sessions can send a residual queued message', async () => {
+  for (const status of ['stopped', 'completed']) {
+    const f = createFixture();
+    f.task.status = status;
+    f.scope.followup = null;
+    f.scope.queuedMessages = [{request_id: 'req-q', text: '上轮排队消息'}];
+    f.setPostHandler(async () => ({ok: true, body: {
+      mid_turn: false, dispatched: true, queued_messages: [],
+    }}));
+    f.scope.renderQueuedPanel(f.task);
+    const sendButton = () => f.getEl('queued-list').findAll(n => n.dataset.queuedAct === 'send-now')[0];
+    assert.equal(sendButton().title, '发送这条排队消息');
+    assert.equal(sendButton().getAttribute('aria-label'), sendButton().title);
+    assert.equal(f.getEl('queued-sub').textContent, '当前任务已结束，可手动发送或编辑/删除');
+    sendButton().dispatch('click');
+    assert.equal(sendButton().title, '正在发送…');
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(f.requests, [{
+      url: '/api/sessions/sess-queue-1/followup', method: 'POST', body: {send_now: 'req-q'},
+    }]);
+    assert.equal(f.scope.queuedMessages.length, 0);
+    assert.equal(f.getEl('queued-panel').hidden, true);
+  }
+});
+
+test('a mid-turn capability conflict reports the error and leaves the message queued', async () => {
+  const f = createFixture();
+  f.task.supports_mid_turn_followup = true;
+  const queued = [{request_id: 'req-q', text: '排队追问'}];
+  f.scope.queuedMessages = queued;
+  const error = '当前对话不支持运行中直接追问，请等待本轮结束或先手动停止当前任务';
+  f.setPostHandler(async () => ({ok: false, status: 409, body: {error}}));
+  f.scope.renderQueuedPanel(f.task);
+  f.getEl('queued-list').findAll(n => n.dataset.queuedAct === 'send-now')[0].dispatch('click');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(f.requests, [{
+    url: '/api/sessions/sess-queue-1/followup', method: 'POST', body: {send_now: 'req-q'},
+  }]);
+  assert.equal(f.getEl('followup-state').textContent, '发送排队消息失败：' + error);
+  assert.deepEqual(f.scope.queuedMessages, queued);
+  assert.equal(f.getEl('queued-list').children.length, 1);
 });
 
 test('compiled dashboard mounts #queued-panel above #composer-card with queued-panel styles', () => {
@@ -384,6 +457,7 @@ test('compiled dashboard mounts #queued-panel above #composer-card with queued-p
   const qIdx = compiled.indexOf('id="queued-panel"');
   const cIdx = compiled.indexOf('id="composer-card"');
   assert.ok(qIdx > 0 && cIdx > 0 && qIdx < cIdx, '#queued-panel must sit directly above #composer-card');
+  assert.match(compiled, /id="queued-sub"/);
   assert.match(compiled, /\.queued-panel\{/);
   assert.match(compiled, /\.queued-act-btn\{/);
 });

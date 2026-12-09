@@ -165,7 +165,7 @@ export class SecureSession {
     const run = this.#recvChain.then(async () => {
       if (this.state === 'closed') return [];
       try {
-        const frame = mux.parseFrame(await this.#records.open(record));
+        const frame = mux.parseFrame(await this.#records.open(record), this.version);
         this.#lastReceived = now;
         return this.#handle(frame);
       } catch (err) {
@@ -247,7 +247,7 @@ export class SecureSession {
     if (!Number.isInteger(bodyLength) || bodyLength < 0 || bodyLength > MAX_REQUEST_BODY) throw new RangeError('request body too large');
     if (this.#lastStream >= MAX_STREAM_ID) throw new TypeError('stream ids exhausted; reconnect');
     const streamId = this.#lastStream + 1;
-    const frame = mux.encodeRequest(streamId, method, path, headers, bodyLength);
+    const frame = mux.encodeRequest(streamId, method, path, headers, bodyLength, this.version);
     this.#lastStream = streamId;
     const stream = new Stream(streamId);
     stream.bodyLength = bodyLength;
@@ -261,7 +261,7 @@ export class SecureSession {
     this.#requireOpen();
     const stream = this.#stream(streamId);
     if (this.role !== 'agent' || stream.responded) throw new TypeError('response already sent');
-    this.#queue.push(mux.encodeResponse(streamId, status, headers, endStream));
+    this.#queue.push(mux.encodeResponse(streamId, status, headers, endStream, this.version));
     stream.responded = true;
     if (endStream) {
       stream.localEnd = true;

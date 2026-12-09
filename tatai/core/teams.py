@@ -5,6 +5,8 @@ Zero hardcoded business roles: the engine operates purely on generic role attrib
 `can_delegate`, `review_gate`, `pause_after`, `prompt`). Built-in roles and presets
 are editable starter seed data stored in `<DATA_DIR>/teams.sqlite3`.
 """
+from __future__ import annotations
+
 from contextlib import closing
 import copy
 import hashlib
@@ -20,6 +22,7 @@ import unicodedata
 import uuid
 
 from tatai import paths
+from tatai.core.probe_wait import probe_limits
 from tatai.storage.wal_keeper import (
     ensure_wal_keeper,
     harden_db_permissions,
@@ -35,6 +38,8 @@ VALID_ARCHIVE_MODES = ('auto', 'coordinator_write', 'read_only', 'skip_context',
 VALID_SESSION_POLICIES = ('auto', 'reuse', 'fresh')
 VALID_ROLE_LEVELS = ('', '1-2', '2-1', '2-2', '3-1')
 DEFAULT_TEAM_CATALOG_PATH = Path(__file__).resolve().with_name('default_team_catalog.json')
+DEFAULT_STAGE_BUDGET_MINUTES = 90
+DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS = 3_500_000
 _OPERATOR_ROLE_IDS = {'operator', 'browser', 'computer', 'ui_operator', 'runner'}
 _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
@@ -63,10 +68,16 @@ VERDICT_TAG_RE = re.compile(
 ACCEPTANCE_TAG_RE = re.compile(r'<tower-acceptance\b([^>]*)>(.*?)</tower-acceptance\s*>', re.DOTALL | re.IGNORECASE)
 SPEC_TAG_RE = re.compile(r'<tower-spec\b[^>]*>(.*?)</tower-spec\s*>', re.DOTALL | re.IGNORECASE)
 _SPEC_LIMIT = 4000
-VALID_STEP_STATUSES = ('ok', 'failed', 'blocked')
+VALID_STEP_STATUSES = ('ok', 'waiting', 'failed', 'blocked')
+_INLINE_CODE_PATTERN = r'(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)'
 _STEP_STATUS_SCAN_RE = re.compile(
-    r'(?P<tag><tower-step-status\b[^>]*>(?P<value>.*?)</tower-step-status\s*>)'
-    r'|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)',
+    r'''(?P<tag><tower-step-status\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*)>(?P<value>.*?)</tower-step-status\s*>)'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.IGNORECASE,
+)
+_PROBE_SCAN_RE = re.compile(
+    r'''<tower-(?P<kind>probe|delegate|verdict)(?P<attrs>(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?)>'''
+    r'(?P<body>.*?)</tower-(?P=kind)\s*>|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
 )
 _ACCEPTANCE_OPEN_TAIL_RE = re.compile(r'<tower-acceptance\b.*\Z', re.DOTALL | re.IGNORECASE)
@@ -86,6 +97,9 @@ TIERED_DEV_DEFAULT_RESEARCH_ROUTE = {
 }
 WAIT_TAG_RE = re.compile(r'<tower-wait>(.*?)</tower-wait>', re.DOTALL | re.IGNORECASE)
 _RUNBOOK_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
+_CONTROL_FENCE_RE = re.compile(
+    r'^[ \t]*((?:>[ \t]*)*)((?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE,
+)
 _RUNBOOK_MARKER_RE = re.compile(
     r'(?P<open>^[ \t]*<tower-runbook-note[ \t]*>)'
     r'|(?P<close></tower-runbook-note[ \t]*>[ \t]*(?=\r?$))'
@@ -390,6 +404,8 @@ def daily_dev_preset():
         'max_hops': 20,
         'max_revisions': 2,
         'max_role_cycles': 3,
+        'stage_budget_minutes': DEFAULT_STAGE_BUDGET_MINUTES,
+        'stage_budget_uncached_tokens': DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS,
         'final_gate': dict(DEFAULT_FINAL_GATE),
         'research_route': dict(DEFAULT_RESEARCH_ROUTE),
         'roles': [
@@ -478,6 +494,8 @@ def _tiered_dev_v1_preset():
         'max_hops': 20,
         'max_revisions': 2,
         'max_role_cycles': 6,
+        'stage_budget_minutes': DEFAULT_STAGE_BUDGET_MINUTES,
+        'stage_budget_uncached_tokens': DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS,
         'final_gate': {
             'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
             'effort': 'xhigh', 'max_rejections': 2,
@@ -631,7 +649,7 @@ _FIRST_LINE_DIRECT_ANSWER = (
 )
 
 
-def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @qa'):
+def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @qa', allow_escalation=True):
     return (
         '② 强串行 + 重体力/高噪音/专职通道（全量回归、重型构建部署、真机/浏览器操作、海量原始日志提取）'
         f'及单一外部会话/日志取证：直派单个专职低阶（{heavy_mentions}），不升级；'
@@ -639,7 +657,8 @@ def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @
         '一律作为只读调研或并行验证，严禁一线主控长时间自行翻查原始日志或扫全仓，'
         f'首棒一波并发派单回收（单点派 <tower-delegate to="{mention}" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
         f'跨多模块或全仓定位互不重叠时并发拆多张 @{mention} mode="research" 分片，多端同步取证可并发派出），不升级；'
-        '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，收到精简回执后按边界直答、收口或单独升级。'
+        '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，'
+        + ('收到精简回执后按边界直答、收口或单独升级。' if allow_escalation else '收到精简回执后由当前主控统筹推进。')
     )
 
 
@@ -1348,13 +1367,14 @@ def _migrate_tiered_dev_v2(conn, now):
         preset = json.loads(row['spec_json'])
     except json.JSONDecodeError:
         return
+    optional_fields = ('research_route', 'stage_budget_minutes', 'stage_budget_uncached_tokens')
     legacy = validate_team_config(_tiered_dev_v1_preset())
     legacy.pop('entry_role')
-    legacy.pop('research_route')
-    if isinstance(preset, dict) and {key: value for key, value in preset.items() if key != 'research_route'} == legacy:
+    for key in optional_fields:
+        legacy.pop(key, None)
+    if isinstance(preset, dict) and {key: value for key, value in preset.items() if key not in optional_fields} == legacy:
         latest = validate_team_config(tiered_dev_preset())
-        if 'research_route' in preset:
-            latest['research_route'] = preset['research_route']
+        latest.update({key: preset[key] for key in optional_fields if key in preset})
         conn.execute(
             "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
             (json.dumps(latest, ensure_ascii=False), now),
@@ -1545,6 +1565,8 @@ def _migrate_daily_dev_v3(conn, now):
     preset['roles'].extend(role for role_id, role in roles.items() if role_id not in templates)
     preset.setdefault('final_gate', dict(DEFAULT_FINAL_GATE))
     preset.setdefault('max_role_cycles', latest['max_role_cycles'])
+    preset.setdefault('stage_budget_minutes', latest['stage_budget_minutes'])
+    preset.setdefault('stage_budget_uncached_tokens', latest['stage_budget_uncached_tokens'])
     conn.execute(
         "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='daily-dev'",
         (json.dumps(preset, ensure_ascii=False), now),
@@ -1823,6 +1845,15 @@ def normalize_research_route(raw):
     }
 
 
+def _normalize_stage_budget(value, default, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return default
+    try:
+        return max(0, min(maximum, int(value)))
+    except ValueError:
+        return default
+
+
 def validate_team_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('编队配置格式不正确')
@@ -1889,6 +1920,12 @@ def validate_team_config(raw):
         'max_hops': max_hops,
         'max_revisions': max_revisions,
         'max_role_cycles': max_role_cycles,
+        'stage_budget_minutes': _normalize_stage_budget(
+            raw.get('stage_budget_minutes'), DEFAULT_STAGE_BUDGET_MINUTES, 1440,
+        ),
+        'stage_budget_uncached_tokens': _normalize_stage_budget(
+            raw.get('stage_budget_uncached_tokens'), DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS, 100_000_000,
+        ),
         'auto_resume_on_restart': auto_resume_on_restart,
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'research_route': normalize_research_route(raw.get('research_route')),
@@ -1980,8 +2017,9 @@ def _session_overrides(config, baseline):
 def _legacy_session_overrides(config, baseline, snapshot):
     """Infer intent for rows saved before the session recorded explicit overrides."""
     overrides = _session_overrides(config, baseline)
-    if 'research_route' not in snapshot:
-        overrides.pop('research_route', None)
+    for key in ('research_route', 'stage_budget_minutes', 'stage_budget_uncached_tokens'):
+        if key not in snapshot:
+            overrides.pop(key, None)
     preset_id = config['id']
     if preset_id not in ('daily-dev', 'tiered-dev'):
         return overrides
@@ -1989,6 +2027,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
     factory = validate_team_config(tiered_dev_preset() if tiered else daily_dev_preset())
     early_tiered = validate_team_config(_tiered_dev_v1_preset()) if tiered else None
     for key in tuple(overrides.keys() - {'roles', 'role_order', 'final_gate', 'research_route',
+                                        'stage_budget_minutes', 'stage_budget_uncached_tokens',
                                         'entry_role', 'coordinator_role'}):
         if config[key] == factory[key] or (early_tiered and config[key] == early_tiered[key]):
             overrides.pop(key)
@@ -2158,6 +2197,8 @@ def load_catalog(data_dir=None):
                         if isinstance(preset, dict):
                             preset.setdefault('entry_role', preset.get('coordinator_role'))
                             preset.setdefault('research_route', dict(DEFAULT_RESEARCH_ROUTE))
+                            preset.setdefault('stage_budget_minutes', DEFAULT_STAGE_BUDGET_MINUTES)
+                            preset.setdefault('stage_budget_uncached_tokens', DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS)
                         presets.append(preset)
                     except json.JSONDecodeError:
                         continue
@@ -3185,8 +3226,14 @@ def format_acceptance_block(root_sid, *, required_only=False, active_items=None,
     return '\n'.join(lines)
 
 
-def public_session_info(root_session_id, data_dir=None):
-    info = get_team_session(root_session_id, data_dir=data_dir)
+def public_session_info(root_session_id, data_dir=None, *, slim=False):
+    return serialize_team_session(
+        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir, slim=slim,
+    )
+
+
+def serialize_team_session(info, data_dir=None, *, slim=False):
+    """Project an already-loaded team session for the API."""
     if not info or info['state'].get('enabled', True) is not True:
         return None
     cfg = info['config']
@@ -3194,7 +3241,41 @@ def public_session_info(root_session_id, data_dir=None):
     roles = cfg.get('roles') or []
     active_role_id = st.get('active_role_id')
     active_role = next((r for r in roles if r['id'] == active_role_id or r['mention'] == active_role_id), None)
-    return {
+    gate_state = st.get('final_gate_state')
+    if slim and isinstance(gate_state, dict):
+        gate_state = {
+            key: gate_state[key]
+            for key in ('status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss')
+            if key in gate_state
+        }
+    public_roles = []
+    for role in roles:
+        public_role = {
+            'id': role['id'],
+            'mention': role['mention'],
+            'name': role['name'],
+            'color': role['color'],
+            'host': role['host'],
+            'model': role['model'],
+            'level': normalize_role_level(role.get('level')),
+            'enabled': role.get('enabled', True),
+            'optional': role.get('optional', False),
+        }
+        if not slim:
+            public_role.update(
+                harness=role['harness'],
+                effort=role['effort'],
+                permission_mode=role['permission_mode'],
+                archive_mode=role.get('archive_mode') if role.get('archive_mode') in VALID_ARCHIVE_MODES else 'auto',
+                session_policy=role.get('session_policy') if role.get('session_policy') in VALID_SESSION_POLICIES else 'auto',
+                can_delegate=role['can_delegate'],
+                review_gate=role['review_gate'],
+                pause_after=role['pause_after'],
+                prompt=role.get('prompt', ''),
+                bound_worker_sid=(info['workers'].get(role['id']) or {}).get('worker_session_id'),
+            )
+        public_roles.append(public_role)
+    payload = {
         'enabled': True,
         'preset_id': cfg.get('id'),
         'name': cfg.get('name'),
@@ -3204,12 +3285,12 @@ def public_session_info(root_session_id, data_dir=None):
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
+        'stage_budget_minutes': cfg.get('stage_budget_minutes', DEFAULT_STAGE_BUDGET_MINUTES),
+        'stage_budget_uncached_tokens': cfg.get('stage_budget_uncached_tokens', DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS),
         'auto_resume_on_restart': cfg.get('auto_resume_on_restart', True) is not False,
-        'final_gate': cfg['final_gate'],
-        'research_route': cfg['research_route'],
         'phase_label': st.get('phase_label'),
-        'final_gate_state': st.get('final_gate_state'),
-        'acceptance_items': list_acceptance_items(root_session_id, data_dir=data_dir),
+        'active_probe': st.get('active_probe'),
+        'final_gate_state': gate_state,
         'status': st.get('status', 'idle'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
@@ -3230,31 +3311,17 @@ def public_session_info(root_session_id, data_dir=None):
         'checkpoint': st.get('checkpoint'),
         'last_error': st.get('last_error'),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
-        'roles': [
-            {
-                'id': r['id'],
-                'mention': r['mention'],
-                'name': r['name'],
-                'color': r['color'],
-                'host': r['host'],
-                'harness': r['harness'],
-                'model': r['model'],
-                'effort': r['effort'],
-                'level': normalize_role_level(r.get('level')),
-                'permission_mode': r['permission_mode'],
-                'archive_mode': r.get('archive_mode') if r.get('archive_mode') in VALID_ARCHIVE_MODES else 'auto',
-                'session_policy': r.get('session_policy') if r.get('session_policy') in VALID_SESSION_POLICIES else 'auto',
-                'can_delegate': r['can_delegate'],
-                'review_gate': r['review_gate'],
-                'pause_after': r['pause_after'],
-                'enabled': r.get('enabled', True),
-                'optional': r.get('optional', False),
-                'prompt': r.get('prompt', ''),
-                'bound_worker_sid': (info['workers'].get(r['id']) or {}).get('worker_session_id'),
-            }
-            for r in roles
-        ],
+        'roles': public_roles,
     }
+    if slim:
+        payload.update(slim=True, role_count=len(public_roles))
+    else:
+        payload.update(
+            final_gate=cfg['final_gate'],
+            research_route=cfg['research_route'],
+            acceptance_items=list_acceptance_items(info['root_session_id'], data_dir=data_dir),
+        )
+    return payload
 
 
 def enable_team_session(
@@ -3289,6 +3356,7 @@ def enable_team_session(
                 'active_role_id': None,
                 'active_worker_sid': None,
                 'active_roles': [],
+                'active_probe': None,
                 'stage_index': 0,
                 'total_stages': len(clean_cfg['roles']),
                 'hop_count': 0,
@@ -3403,6 +3471,14 @@ def enable_team_session(
 
 def update_team_session_config(root_session_id, team_config, data_dir=None):
     clean_cfg = validate_team_config(team_config)
+    omitted = [
+        key for key in ('description', 'final_gate', 'research_route',
+                        'stage_budget_minutes', 'stage_budget_uncached_tokens')
+        if key not in team_config
+    ]
+    roles_without_prompt = [
+        role for raw, role in zip(team_config['roles'], clean_cfg['roles']) if 'prompt' not in raw
+    ]
     ensure_seeded(data_dir)
     now = time.time()
     with _lock:
@@ -3415,11 +3491,15 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             ).fetchone()
             if not row:
                 raise KeyError(root_session_id)
-            omitted = [key for key in ('description', 'research_route') if key not in team_config]
-            if omitted:
+            if omitted or roles_without_prompt:
                 previous = _resolve_session_config(conn, json.loads(row['config_json']))
                 for key in omitted:
                     clean_cfg[key] = previous[key]
+                previous_roles = _role_index(previous)
+                for role in roles_without_prompt:
+                    old_role = previous_roles.get(role['id'])
+                    if old_role is not None:
+                        role['prompt'] = old_role['prompt']
             state = json.loads(row['state_json'])
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
@@ -3564,7 +3644,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_sid=None, checkpoint=None, active_roles=[], active_harness=None,
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
-                phase_label=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
+                phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
                 inflight_checkpoint=None, restart_recovery_attempts=[],
                 single_model_role_id=coordinator_role_id(config),
             )
@@ -4068,48 +4148,58 @@ def extract_and_strip_spec(text):
     return (spec_text, cleaned)
 
 
-def _iter_step_status_matches(text):
-    """Yield `<tower-step-status>` matches outside Markdown fences and inline code spans."""
-    if '<tower-step-status' not in text.lower():
-        return
+def _iter_control_matches(text, pattern, group):
+    """Yield control blocks outside Markdown fences and inline code spans."""
     fence = None
     start = 0
-    for match in _RUNBOOK_FENCE_RE.finditer(text):
-        marker, info = match.groups()
+    for match in _CONTROL_FENCE_RE.finditer(text):
+        quote, list_marker, marker, info = match.groups()
+        quote_depth = quote.count('>')
         if fence:
-            if marker[0] == fence[0] and len(marker) >= len(fence) and not info.strip():
+            delim, depth = fence
+            if (quote_depth == depth and not list_marker and marker[0] == delim[0]
+                    and len(marker) >= len(delim) and not info.strip()):
                 fence = None
                 start = match.end()
         elif marker[0] == '~' or '`' not in info:
-            for token in _STEP_STATUS_SCAN_RE.finditer(text, start, match.start()):
-                if token.group('tag') is not None:
+            for token in pattern.finditer(text, start, match.start()):
+                if token.group(group) is not None:
                     yield token
-            fence = marker
+            fence = marker, quote_depth
     if not fence:
-        for token in _STEP_STATUS_SCAN_RE.finditer(text, start):
-            if token.group('tag') is not None:
+        for token in pattern.finditer(text, start):
+            if token.group(group) is not None:
                 yield token
 
 
-def extract_and_strip_step_status(text):
-    """Extract the last valid `<tower-step-status>` outside code blocks and strip all outside tags."""
+def extract_and_strip_step_status_details(text) -> tuple[str | None, str, str]:
+    """Extract the last valid status and its progress, stripping tags outside Markdown code."""
     raw = text if isinstance(text, str) else ''
-    if not raw:
-        return (None, '')
-    matches = list(_iter_step_status_matches(raw))
+    if '<tower-step-status' not in raw.lower():
+        return (None, '', raw)
+    matches = list(_iter_control_matches(raw, _STEP_STATUS_SCAN_RE, 'tag'))
     if not matches:
-        return (None, raw)
+        return (None, '', raw)
     status = None
+    progress = ''
     parts = []
     pos = 0
     for match in matches:
         candidate = (match.group('value') or '').strip().lower()
         if candidate in VALID_STEP_STATUSES:
             status = candidate
+            attrs = _parse_tag_attrs(match.group('attrs'))
+            progress = ' '.join(attrs.get('progress', '').split())[:240].rstrip()
         parts.append(raw[pos:match.start()])
         pos = match.end()
     parts.append(raw[pos:])
     cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', ''.join(parts)).strip()
+    return (status, progress, cleaned)
+
+
+def extract_and_strip_step_status(text) -> tuple[str | None, str]:
+    """Extract the last valid status and strip tags outside Markdown code."""
+    status, _, cleaned = extract_and_strip_step_status_details(text)
     return (status, cleaned)
 
 
@@ -4189,11 +4279,47 @@ def strip_runbook_notes(text, *, strip_open_tail=False):
     return ''.join(parts)
 
 
+def parse_probe_directive(text) -> dict | None:
+    """Parse one executable probe outside Markdown, with delegation and review taking precedence."""
+    if not isinstance(text, str) or '<tower-probe' not in text.lower():
+        return None
+    control = strip_acceptance_tags(strip_runbook_notes(text))
+    matches = list(_iter_control_matches(control, _PROBE_SCAN_RE, 'kind'))
+    if len(matches) != 1 or matches[0]['kind'].lower() != 'probe':
+        return None
+    match = matches[0]
+    attrs = _parse_tag_attrs(match['attrs'])
+    expect = attrs.get('expect', 'exit0').strip().lower()
+    command = match['body'].strip()
+    if expect not in {'exit0', 'change', 'nonempty'}:
+        return None
+    return {
+        'command': command,
+        'expect': expect,
+        'label': ' '.join(attrs.get('label', '').split())[:120] or '等待外部依赖',
+        'baseline': attrs.get('baseline'),
+        **probe_limits(interval=attrs.get('interval'), timeout=attrs.get('timeout'), cmd_timeout=attrs.get('cmd_timeout')),
+    }
+
+
+def strip_probe_tags(text) -> str:
+    if not isinstance(text, str):
+        return ''
+    if '<tower-probe' not in text.lower():
+        return text
+    parts, pos = [], 0
+    for match in _iter_control_matches(text, _PROBE_SCAN_RE, 'kind'):
+        if match['kind'].lower() == 'probe':
+            parts.append(text[pos:match.start()])
+            pos = match.end()
+    return ''.join([*parts, text[pos:]])
+
+
 def clean_display_reply(text):
     """Strip internal team envelopes and control blocks from a displayed reply."""
     if not isinstance(text, str):
         return ''
-    s = strip_runbook_notes(strip_team_envelopes(text))
+    s = strip_probe_tags(strip_runbook_notes(strip_team_envelopes(text)))
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
     _, s = extract_and_strip_step_status(s)
@@ -4635,8 +4761,7 @@ def parse_user_mention(prompt, roles):
 
 MAX_DELTA_CHARS = 14000
 _ROLE_REPLY_DELTA_CHARS = 2400
-_DELTA_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
-_DELTA_FENCE_LANGUAGE_RE = re.compile(r'[a-zA-Z0-9_+#.-]+')
+_MARKDOWN_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
 _HTML_DOCUMENT_START_RE = re.compile(
     r'<(?:html(?=[ \t\n\f\r/>])|!doctype(?=[ \t\n\f\r]))', re.IGNORECASE | re.ASCII,
 )
@@ -4737,27 +4862,89 @@ def _is_visual_html_document(source):
             raw_text = tag
 
 
-def _iter_delta_html_fences(text):
-    """Yield HTML/SVG fence spans while consuming every other Markdown fence as code."""
+def _iter_markdown_fences(text):
+    """Yield top-level fenced blocks, including a final fence left open at EOF."""
     opening = None
-    for match in _DELTA_FENCE_RE.finditer(text):
+    for match in _MARKDOWN_FENCE_RE.finditer(text):
         marker, info = match.groups()
         if opening:
             start, delimiter, language, body_start = opening
-            if marker.startswith(delimiter) and not info.rstrip(' ').strip('`~'):
-                if language:
-                    yield start, match.end(), language, body_start, match.start()
+            if marker.startswith(delimiter) and not info.strip(' \t'):
+                yield start, match.end(), language, body_start, match.start()
                 opening = None
         elif marker[0] == '~' or '`' not in info:
-            token = _DELTA_FENCE_LANGUAGE_RE.match(info.lstrip(_JS_TRIM_SPACE))
-            language = token.group().lower() if token else ''
-            if language != 'html' and language not in _VISUAL_DELTA_LABELS:
-                language = ''
+            tokens = info.strip(_JS_TRIM_SPACE).split(None, 1)
+            language = tokens[0].lower() if tokens else ''
             opening = match.start(), marker, language, match.end()
     if opening:
         start, _, language, body_start = opening
-        if language:
-            yield start, len(text), language, body_start, len(text)
+        yield start, len(text), language, body_start, len(text)
+
+
+_MERMAID_LANGUAGES = {'mermaid', 'mmd'}
+
+
+def contains_mermaid_fence(text):
+    return any(language in _MERMAID_LANGUAGES for _, _, language, _, _ in _iter_markdown_fences(text or ''))
+
+
+def _strip_mermaid_fences(text):
+    parts = []
+    pos = 0
+    for start, end, language, _, _ in _iter_markdown_fences(text):
+        if language in _MERMAID_LANGUAGES:
+            parts.extend((text[pos:start], '（已省略未请求的 Mermaid 图。）'))
+            pos = end
+    return ''.join([*parts, text[pos:]])
+
+
+_MERMAID_NAME = r'(?<![a-z0-9_.+#-])(?:mermaid|mmd)(?![a-z0-9_+#-]|\.[a-z0-9])'
+_MERMAID_FORMAT = rf'[`“"\']?{_MERMAID_NAME}[`”"\']?'
+_MERMAID_VISUAL = r'(?:svg|html(?:-visual)?)(?![a-z0-9_-])'
+_MERMAID_REQUEST_RE = re.compile(
+    rf'(?:用|使用|采用|改用|切换到|输出|生成|画|绘制|给我|给出|提供|制作|需要)'
+    rf'[ \t]*(?:(?:一[张个幅]|格式为)[ \t]*)?{_MERMAID_FORMAT}'
+    rf'|(?:绘制|画|输出|生成|给我|提供)[^。！？、，；\n]{{0,12}}(?:的|用)[ \t]*{_MERMAID_FORMAT}'
+    rf'|(?:请[ \t]*)?{_MERMAID_FORMAT}[ \t]*(?:格式(?:输出|绘制)|画(?:图|流程图))'
+    rf'|\b(?:use|draw|render|generate|create|output|produce|provide|show|give\s+me|switch\s+to)\s+'
+    rf'(?:(?:me|a|an|the|one)\s+)*{_MERMAID_FORMAT}'
+    rf'|\b(?:i(?:[’\']d|\s+would)\s+like|i\s+(?:want|need))\s+(?:a|an|the)\s+{_MERMAID_FORMAT}'
+    rf'|\b(?:draw|render|generate|create|output|show)\b[^.!?;,\n]{{0,45}}'
+    rf'\b(?:in|with|using)\s+{_MERMAID_FORMAT}',
+    re.IGNORECASE,
+)
+_MERMAID_DENIAL_RE = re.compile(
+    rf'(?:不(?:要|用|必|能|再|允许|建议|准|需要|想|可|应|使用|采用|输出|生成|画|绘制|提供|制作)'
+    rf'|禁止|别|去掉|删除|取消|避免)[^。！？、，；：\n]{{0,16}}'
+    rf'{_MERMAID_FORMAT}'
+    rf'|\b(?:no|not|never|cannot|(?:don|can|couldn|won|wouldn|shouldn|mustn|doesn|didn)[’\']t'
+    rf'|without|avoid|forbid|disable|remove|omit|instead\s+of)\b'
+    rf'[^.!?;,\n]{{0,38}}{_MERMAID_FORMAT}'
+    rf'|{_MERMAID_FORMAT}[^。！？、，；：.!?;,\r\n]{{0,8}}(?:改成|改为|换成|换为|替换(?:为|成))'
+    rf'[ \t]*[`“"\']?{_MERMAID_VISUAL}'
+    rf'|\b(?:replace|switch\s+from|change|convert)\s+(?:(?:the|a|an|this|that)\s+)?{_MERMAID_FORMAT}'
+    rf'(?:\s+(?:diagram|chart|flowchart|graph|block|code)){{0,2}}\s+(?:with|to|into)\s+[`"\']?{_MERMAID_VISUAL}',
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_mermaid(*texts):
+    """Look for an affirmative format request and give an explicit denial precedence."""
+    requested = False
+    for text in texts:
+        if not text:
+            continue
+        parts = []
+        pos = 0
+        for start, end, _, _, _ in _iter_markdown_fences(text):
+            parts.extend((text[pos:start], '\n'))
+            pos = end
+        prose = ''.join([*parts, text[pos:]])
+        prose = re.sub(r'^ {0,3}>[^\r\n]*', '', prose, flags=re.MULTILINE)
+        if _MERMAID_DENIAL_RE.search(prose):
+            return False
+        requested |= bool(_MERMAID_REQUEST_RE.search(prose))
+    return requested
 
 
 def _summarize_role_reply(text):
@@ -4768,7 +4955,9 @@ def _summarize_role_reply(text):
     remaining = _ROLE_REPLY_DELTA_CHARS
     truncated = False
     pos = 0
-    for start, end, language, body_start, body_end in _iter_delta_html_fences(source):
+    for start, end, language, body_start, body_end in _iter_markdown_fences(source):
+        if language != 'html' and language not in _VISUAL_DELTA_LABELS:
+            continue
         body = source[body_start:body_end]
         label = _VISUAL_DELTA_LABELS.get(language)
         if language == 'html' and _is_visual_html_document(body):
@@ -4873,15 +5062,15 @@ def _worker_visual_guidance(role_spec):
     family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
     name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
     preference = {
-        'gemini': '优先用 `html-visual`，可用标签页、点击展开详情或图例高亮。',
-        'claude': '优先用 `html-visual` 交互图或精排 `svg`。',
+        'gemini': '优先用 `html-visual`。',
+        'claude': '优先用 `html-visual` 或精排 `svg`。',
     }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
     return (
-        '需要图解时，Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏。'
+        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
+        '简单文字或列表能说清时不必强画。'
         + preference
-        + '仅在用户明确要求或极简直线流程（≤10 节点）时使用 `mermaid`。'
-        '图表须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片等外部资源。'
-        '禁用 `100vh`（含 `min-height: 100vh`）。'
+        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
+        '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
     )
 
 
@@ -4893,6 +5082,7 @@ def build_worker_prompt_with_delta(
     *,
     cursor_seq=0,
     allow_delegation=False,
+    allow_escalation=True,
     expect_verdict=False,
     user_goal='',
     role_mandates=None,
@@ -4907,6 +5097,7 @@ def build_worker_prompt_with_delta(
     verify_mode=None,
     parallel_scope_note=None,
     allow_async_wait=None,
+    allow_probe=True,
     turn_spec=None,
     review_diff_context=None,
     review_warm_reuse=False,
@@ -5152,10 +5343,18 @@ def build_worker_prompt_with_delta(
                 if r['id'] in {'1-2', 'researcher', 'ops', 'operator', 'qa', 'verifier'}
             ]
             heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
-            first_line_protocol += _first_line_research_policy(researcher['mention'], heavy_mentions=heavy_mentions)
+            first_line_protocol += _first_line_research_policy(
+                researcher['mention'], heavy_mentions=heavy_mentions, allow_escalation=allow_escalation,
+            )
         first_line_protocol += _FIRST_LINE_LIVE_SMALL_TASK_SCOPE
         coord = next((r for r in roles if r['id'] == coord_id), None)
-        if allow_delegation and coord:
+        if not allow_escalation:
+            coord_mention = coord['mention'] if coord else coord_id
+            first_line_protocol += (
+                f'本轮禁止向架构总控 @{coord_mention} 升级交棒或直接派单。'
+                '由你保持主控身份，继续统筹允许的委派，或向用户说明结果和阻塞。'
+            )
+        elif allow_delegation and coord:
             first_line_protocol += (
                 _FIRST_LINE_ESCALATION_POLICY
                 + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，在回复末尾单独输出 '
@@ -5190,6 +5389,18 @@ def build_worker_prompt_with_delta(
             "若派出的验证/测试角色因环境或工具受限未能完成检查，严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，"
             "必须改派合适的执行角色（或要求其改用独立临时目录的无头浏览器兜底）重新取证，留下真实子角色回执后再收口。"
             + _COORDINATOR_HEAVY_OPERATIONS
+        )
+    if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
+            and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
+            and action != 'review' and not role_spec.get('review_gate')):
+        parts.append(
+            '可脚本化查询的外部长任务优先用原生等待探针。单独输出 '
+            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0" label="等待说明">'
+            '只读查询命令</tower-probe>。等待期间零 Token、零编排跳数，命中、变化、超时或用户追问时继续。'
+            'expect 可选 exit0（退出码 0）、nonempty（退出码 0 且输出非空）、change（输出或退出码变化）。'
+            'change 可选 baseline 属性指定初始输出，缺省取首次查询。探针不可与委派或裁决同发。'
+            '可用 curl GET/HEAD、jq、文件读取和受限管道。'
+            '无法脚本化时，按 waiting 状态和 progress 进度指纹回报外部等待。'
         )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
@@ -5292,7 +5503,9 @@ def build_worker_prompt_with_delta(
         parts.append(
             "步骤状态标记：推荐在回复末尾单独一行直接输出 <tower-step-status>ok</tower-step-status>、"
             "<tower-step-status>failed</tower-step-status> 或 <tower-step-status>blocked</tower-step-status>"
-            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或外部阻塞）。"
+            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或需要介入的外部阻塞）。"
+            '外部异步任务仍在运行或排队时使用 <tower-step-status progress="...">waiting</tower-step-status>。'
+            "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
     async_wait_enabled = (

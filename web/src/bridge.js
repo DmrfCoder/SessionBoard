@@ -7,7 +7,8 @@
 //   Tatai.computers  local multi-computer hub facade (talks only to local `/api/peers*` via DirectTransport).
 //   Tatai.i18n       UI copy dictionary and `t(key, vars)` helper (web/src/i18n/zh-CN.js).
 //   Tatai.approvals  unified approval ticket cards & composer permission tier UI (web/src/approvals/).
-//   Tatai.settings   seven-tab console settings modal (web/src/settings/).
+//   Tatai.settings   console settings modal (web/src/settings/).
+//   Tatai.themes     appearance preferences and theme switching (web/src/themes/).
 //   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
 //   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
 import {createToast} from './toast.js';
@@ -26,8 +27,10 @@ import {createSettings} from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import {createTabBadge} from './tab-badge.js';
+import {createThemeManager} from './themes/index.js';
 
 const doc = globalThis.document;
+const themes = createThemeManager({document: doc, window: globalThis});
 const capabilities = createCapabilities({isRelay: false});
 const base = pageBase();
 const canCacheImages = typeof globalThis.indexedDB === 'object' && globalThis.indexedDB !== null
@@ -64,6 +67,7 @@ const settings = createSettings({
   isRelay: false,
   isRemote: () => computers.isActiveRemote(),
   activeComputerName: () => computers.active()?.name || '',
+  themes,
 });
 const health = createHealth({
   onNotify: toast.show,
@@ -101,6 +105,7 @@ if (typeof globalThis.addEventListener === 'function') {
       mermaid.dispose();
       visual.dispose();
       settings.close();
+      themes.dispose();
       health.destroy();
       onboarding.close();
       toast.dispose();
@@ -118,6 +123,7 @@ globalThis.Tatai = {
   visual,
   approvals,
   settings,
+  themes,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,

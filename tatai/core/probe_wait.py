@@ -1,0 +1,510 @@
+"""Bounded, read-only polling for the dynamic team controller."""
+from __future__ import annotations
+
+import ast
+import builtins
+import codecs
+import hashlib
+import os
+import re
+import selectors
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+from tatai.core.worktree_guard import _main_readonly_git
+
+PROBE_MIN_INTERVAL_SECS, PROBE_MAX_INTERVAL_SECS, PROBE_DEFAULT_INTERVAL_SECS = 5, 300, 30
+PROBE_MIN_TIMEOUT_SECS, PROBE_MAX_TIMEOUT_SECS, PROBE_DEFAULT_TIMEOUT_SECS = 10, 3600, 600
+PROBE_MIN_CMD_TIMEOUT_SECS, PROBE_MAX_CMD_TIMEOUT_SECS, PROBE_DEFAULT_CMD_TIMEOUT_SECS = 2, 60, 20
+PROBE_OUTPUT_EXCERPT_LIMIT = 1500
+_INTERRUPT_POLL_SECS = 0.05
+_TERMINATE_GRACE_SECS = 0.15
+_EXEC_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
+_idle_event = threading.Event()
+
+# Rebuild the shell pipeline from literal argv and verified operators. Shell
+# expansion, command substitution, assignments and free-form shell are excluded.
+_TOKEN_RE = re.compile(
+    r"(?P<redirect>2>&1|&>|[12]?>)|(?P<pipe>\|)|(?P<space>[ \t]+)"
+    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[^\r\n]|[^\s'"\\;&|<>(){}])+)"""
+)
+_SIMPLE_READ_COMMANDS = {
+    'basename', 'cat', 'cksum', 'cmp', 'cut', 'date', 'dirname', 'echo', 'false',
+    'head', 'ls', 'printf', 'pwd', 'readlink', 'realpath', 'sort', 'stat', 'tail',
+    'test', 'tr', 'true', 'wc',
+}
+_CURL_FLAGS = {
+    '--fail', '--fail-with-body', '--silent', '--show-error', '--head',
+    '--location', '--compressed', '--no-progress-meter', '--include',
+}
+_CURL_VALUES = {
+    '-H', '--header', '-m', '--max-time', '--connect-timeout', '--retry',
+    '--retry-delay', '--max-redirs', '--cacert', '-u', '--user', '-w', '--write-out',
+}
+_WGET_FLAGS = {'-q', '-nv', '--quiet', '--no-verbose', '--spider', '--no-cookies'}
+_WGET_VALUES = {'-T', '--timeout', '-t', '--tries', '--header', '--max-redirect'}
+_GIT_METADATA_QUERIES = {
+    'branch', 'cat-file', 'describe', 'ls-files', 'ls-tree', 'merge-base',
+    'rev-list', 'rev-parse',
+}
+_JQ_FLAGS = {
+    '--exit-status', '--raw-output', '--compact-output', '--slurp', '--null-input',
+    '--raw-input', '--sort-keys', '--monochrome-output', '--join-output',
+}
+_PYTHON_NODES = (
+    ast.Module, ast.Expr, ast.Import, ast.alias, ast.Assign, ast.Name, ast.Load,
+    ast.Store, ast.Constant, ast.Attribute, ast.Call, ast.keyword, ast.Subscript,
+    ast.Slice, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.If, ast.IfExp,
+    ast.ListComp, ast.GeneratorExp, ast.DictComp, ast.comprehension, ast.Compare,
+    ast.BoolOp, ast.UnaryOp, ast.BinOp, ast.cmpop, ast.boolop, ast.unaryop, ast.operator,
+)
+_PYTHON_FUNCTIONS = {
+    'print', 'len', 'sum', 'any', 'all', 'sorted', 'min', 'max', 'str', 'int',
+    'float', 'bool', 'list', 'dict', 'set', 'enumerate', 'zip', 'range',
+}
+_PYTHON_FORBIDDEN_NAMES = set(dir(builtins)) - _PYTHON_FUNCTIONS
+_PYTHON_RESERVED_NAMES = _PYTHON_FUNCTIONS | {'json', 'sys'}
+_PYTHON_ATTRS = {
+    'stdin', 'argv', 'load', 'loads', 'dumps', 'exit', 'read', 'readline',
+    'get', 'items', 'keys', 'values', 'count', 'startswith', 'endswith', 'strip',
+}
+
+
+def probe_limits(*, interval=None, timeout=None, cmd_timeout=None):
+    def clamp(value, minimum, maximum, default):
+        try:
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            value = default
+        return max(minimum, min(maximum, value))
+
+    return {
+        'interval': clamp(interval, PROBE_MIN_INTERVAL_SECS, PROBE_MAX_INTERVAL_SECS, PROBE_DEFAULT_INTERVAL_SECS),
+        'timeout': clamp(timeout, PROBE_MIN_TIMEOUT_SECS, PROBE_MAX_TIMEOUT_SECS, PROBE_DEFAULT_TIMEOUT_SECS),
+        'cmd_timeout': clamp(cmd_timeout, PROBE_MIN_CMD_TIMEOUT_SECS, PROBE_MAX_CMD_TIMEOUT_SECS,
+                             PROBE_DEFAULT_CMD_TIMEOUT_SECS),
+    }
+
+
+def _read_only_python(args):
+    if len(args) < 2 or args[0] != '-c':
+        return False
+    try:
+        tree = ast.parse(args[1])
+    except (SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, _PYTHON_NODES):
+            return False
+        if isinstance(node, ast.Import) and any(alias.name not in {'json', 'sys'} for alias in node.names):
+            return False
+        if isinstance(node, ast.Name) and (
+            node.id.startswith('_') or node.id in _PYTHON_FORBIDDEN_NAMES
+            or isinstance(node.ctx, ast.Store) and node.id in _PYTHON_RESERVED_NAMES
+        ):
+            return False
+        if isinstance(node, ast.alias) and node.asname and (
+            node.asname.startswith('_') or node.asname in _PYTHON_FORBIDDEN_NAMES | _PYTHON_RESERVED_NAMES
+        ):
+            return False
+        if isinstance(node, ast.Attribute) and (
+            not isinstance(node.ctx, ast.Load) or node.attr not in _PYTHON_ATTRS
+        ):
+            return False
+        if isinstance(node, ast.Call) and not (
+            isinstance(node.func, ast.Attribute)
+            or isinstance(node.func, ast.Name) and node.func.id in _PYTHON_FUNCTIONS
+        ):
+            return False
+    return True
+
+
+def _read_only_uniq(args):
+    options = iter(args)
+    for arg in options:
+        if arg == '--':
+            return len(list(options)) <= 1
+        if arg == '-' or not arg.startswith('-'):
+            # uniq accepts an optional output file after its input file.
+            return next(options, None) is None
+        if arg in {'--count', '--repeated', '--unique', '--ignore-case'}:
+            continue
+        if arg.startswith('--'):
+            option, separator, count = arg.partition('=')
+            if option not in {'--skip-fields', '--skip-chars'}:
+                return False
+            if not separator:
+                count = next(options, '')
+        else:
+            short = re.fullmatch(r'-(?:[cdui]+|[cdui]*[fs](?P<count>[0-9]*))', arg)
+            if short is None:
+                return False
+            count = short['count']
+            if count is None:
+                continue
+            if not count:
+                count = next(options, '')
+        if re.fullmatch(r'[0-9]+', count) is None:
+            return False
+    return True
+
+
+def _query_http_urls(program, args):
+    urls = []
+    has_output = False
+    i = 0
+    while i < len(args):
+        option = args[i]
+        i += 1
+        if option.startswith(('http://', 'https://')):
+            urls.append(option)
+            continue
+        key, sep, value = option.partition('=')
+        if program == 'curl':
+            if option in _CURL_FLAGS or re.fullmatch(r'-[fsSILi]+', option):
+                continue
+            accepts_value = key in _CURL_VALUES or key in {'-X', '--request', '--url'}
+        else:
+            if option in _WGET_FLAGS:
+                continue
+            accepts_value = key in _WGET_VALUES or key in {'-O', '--output-document', '--method'}
+        if not accepts_value:
+            return False
+        if not sep:
+            if i == len(args):
+                return False
+            value = args[i]
+            i += 1
+        if key in {'-X', '--request', '--method'} and value not in {'GET', 'HEAD'}:
+            return False
+        if key in {'-O', '--output-document'}:
+            if value not in {'-', '/dev/null'}:
+                return False
+            has_output = True
+        if key == '--url':
+            urls.append(value)
+        if key in {'-H', '--header'} and (value.startswith('@') or value.partition(':')[0].strip().lower() in {
+            'x-http-method', 'x-http-method-override', 'x-method-override',
+        }):
+            return False
+        if key in {'-w', '--write-out'} and ('%output{' in value.casefold() or value.startswith('@')):
+            return False
+    try:
+        valid_urls = all(urlsplit(url).scheme in {'http', 'https'} and urlsplit(url).hostname for url in urls)
+    except ValueError:
+        return False
+    return bool(urls and valid_urls and (program == 'curl' or has_output))
+
+
+def _read_only_argv(words):
+    executable, *args = words
+    directory, program = os.path.split(executable)
+    if directory and directory not in _EXEC_PATH.split(':'):
+        return False
+    if program == 'uniq':
+        return _read_only_uniq(args)
+    if program in _SIMPLE_READ_COMMANDS:
+        # sort may write an output file. Reject its output option, including combined short flags.
+        return program != 'sort' or all(
+            not arg.startswith('-') or arg == '--' or re.fullmatch(r'-[bdfghinruV]+', arg)
+            for arg in args
+        )
+    if program == 'git':
+        options = list(args)
+        while options and options[0] in {'-C', '--no-pager', '-P', '--no-optional-locks'}:
+            options = options[2:] if options[0] == '-C' else options[1:]
+        return bool(
+            options and options[0] in _GIT_METADATA_QUERIES and _main_readonly_git(args)
+            and not any(arg.startswith('--') and '--filters'.startswith(arg.split('=', 1)[0])
+                        for arg in options[1:] if arg != '--')
+        )
+    if program in {'curl', 'wget'}:
+        return _query_http_urls(program, args)
+    if re.fullmatch(r'python(?:3(?:\.\d+)?)?', program):
+        return _read_only_python(args)
+    if program == 'jq':
+        return all(not arg.startswith('-') or arg == '--' or arg in _JQ_FLAGS
+                   or re.fullmatch(r'-[ecrsRnSMj]+', arg) for arg in args)
+    if program in {'grep', 'egrep', 'fgrep', 'rg'}:
+        return not any(arg.startswith(('--pre', '--hostname-bin', '--search-zip'))
+                       or arg.startswith('-') and not arg.startswith('--') and 'z' in arg[1:] for arg in args)
+    return False
+
+
+def _probe_shell(command):
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError('探针命令为空')
+    if len(command) > 2000 or re.search(r'[\x00-\x08\x0a-\x1f\x7f]', command):
+        raise ValueError('探针命令超过长度上限或含控制字符')
+    words, redirects, rendered, stages = [], [], [], []
+    pending_redirect = None
+    pos = 0
+    while pos < len(command):
+        token = _TOKEN_RE.match(command, pos)
+        if token is None:
+            raise ValueError('探针仅允许只读查询、管道和受限重定向')
+        pos = token.end()
+        value = token.group()
+        if token.lastgroup == 'space':
+            continue
+        if pending_redirect:
+            if token.lastgroup != 'word' or shlex.split(value) != ['/dev/null']:
+                raise ValueError('探针的文件重定向仅允许 /dev/null')
+            redirects.append(pending_redirect + '/dev/null')
+            pending_redirect = None
+        elif token.lastgroup == 'redirect':
+            if value == '2>&1':
+                redirects.append(value)
+            else:
+                pending_redirect = value
+        elif token.lastgroup == 'word':
+            words.extend(shlex.split(value))
+        else:
+            rendered.append(_render_stage(words, redirects))
+            stages.append(words)
+            words, redirects = [], []
+    if pending_redirect:
+        raise ValueError('探针重定向缺少 /dev/null')
+    rendered.append(_render_stage(words, redirects))
+    stages.append(words)
+    return ' | '.join(rendered), stages
+
+
+def _render_stage(words, redirects):
+    if not words or not _read_only_argv(words):
+        raise ValueError('探针包含不受支持的命令、写操作或参数')
+    executable, *args = words
+    program = os.path.basename(executable)
+    if program == 'curl':
+        args = ['-q', '--globoff', '--proto', '=http,https', '--proto-redir', '=http,https', *args]
+    elif program == 'wget':
+        args = ['--no-config', '--no-cookies', '--no-hsts', *args]
+    elif program == 'git':
+        args = ['--no-pager', '--no-optional-locks', '-c', 'protocol.allow=never', *args]
+    elif program == 'rg':
+        args = ['--no-config', *args]
+    elif program.startswith('python'):
+        executable = sys.executable
+        args = ['-I', '-S', '-B', *args]
+    # POSIX sh does not implement &>. Preserve descriptor order.
+    safe_redirects = ['>/dev/null 2>&1' if item == '&>/dev/null' else item for item in redirects]
+    return ' '.join([shlex.join([executable, *args]), *safe_redirects])
+
+
+def _guard_probe_paths(command, stages, forbidden_root, *, cwd=None):
+    if not forbidden_root:
+        return
+
+    def fold(path):
+        return path.casefold() if sys.platform == 'darwin' else path
+
+    root = fold(os.path.realpath(forbidden_root))
+    roots = {fold(str(forbidden_root)).rstrip('/'), root.rstrip('/')}
+    paths_in_command = tuple(fold(word) for argv in stages for word in argv)
+    if any(re.search(re.escape(path) + r"""(?=$|[/\s'"<>),;:&#?])""", value)
+           for path in roots if path for value in (fold(command), *paths_in_command)):
+        raise ValueError('探针命中 Worktree 主仓路径')
+
+    def in_root(path):
+        path = fold(path)
+        return path == root or path.startswith(root.rstrip('/') + '/')
+
+    if cwd and in_root(os.path.realpath(cwd)):
+        raise ValueError('探针工作目录位于 Worktree 主仓')
+    for executable, *args in stages:
+        directory = cwd
+        if os.path.basename(executable) == 'git':
+            # Git resolves repeated -C arguments relative to the preceding -C.
+            while args and args[0] in {'-C', '--no-pager', '-P', '--no-optional-locks'}:
+                if args[0] == '-C' and args[1]:
+                    if directory or os.path.isabs(args[1]):
+                        directory = os.path.realpath(os.path.join(directory or '', args[1]))
+                        if in_root(directory):
+                            raise ValueError('探针命中 Worktree 主仓路径')
+                args = args[2:] if args[0] == '-C' else args[1:]
+        for word in args:
+            for path in (word, word.partition('=')[2]):
+                if path and (os.path.isabs(path) or directory and not path.startswith('-')):
+                    resolved = os.path.realpath(os.path.join(directory or '', path))
+                    if in_root(resolved):
+                        raise ValueError('探针命中 Worktree 主仓路径')
+
+
+def validate_readonly_probe_command(command, *, forbidden_root='', cwd=None) -> tuple[bool, str]:
+    try:
+        _, stages = _probe_shell(command)
+        _guard_probe_paths(command, stages, forbidden_root, cwd=cwd)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, ''
+
+
+class _ProbeOutput:
+    """Keep a bounded excerpt and compare the full whitespace-normalized output."""
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.excerpt = ''
+        self.digest = hashlib.sha256()
+        self.nonempty = False
+        self.pending_space = False
+
+    def add(self, chunk, *, final=False):
+        value = self.decoder.decode(chunk, final=final)
+        self.excerpt += value[:max(0, PROBE_OUTPUT_EXCERPT_LIMIT - len(self.excerpt))]
+        if not value:
+            return
+        words = value.split()
+        if words:
+            if self.nonempty and (self.pending_space or value[0].isspace()):
+                self.digest.update(b' ')
+            self.digest.update(' '.join(words).encode())
+            self.nonempty = True
+        self.pending_space = value[-1].isspace()
+
+
+def _stop_process_group(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        if sig == signal.SIGTERM:
+            try:
+                process.wait(timeout=_TERMINATE_GRACE_SECS)
+            except subprocess.TimeoutExpired:
+                pass
+    process.wait()
+
+
+def _run_command(command, *, cwd, timeout, should_interrupt):
+    env = dict(os.environ, PATH=_EXEC_PATH, GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1',
+               GIT_TERMINAL_PROMPT='0')
+    env.pop('ENV', None)
+    env.pop('BASH_ENV', None)
+    outputs = {'stdout': _ProbeOutput(), 'stderr': _ProbeOutput()}
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    with subprocess.Popen(['/bin/sh', '-c', command], cwd=cwd or None, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ, outputs['stdout'])
+                selector.register(process.stderr, selectors.EVENT_READ, outputs['stderr'])
+                while selector.get_map() or process.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if should_interrupt() or remaining <= 0:
+                        timed_out = remaining <= 0
+                        break
+                    for key, _ in selector.select(min(remaining, _INTERRUPT_POLL_SECS)):
+                        chunk = os.read(key.fd, 65536)
+                        if chunk:
+                            key.data.add(chunk)
+                        else:
+                            selector.unregister(key.fileobj)
+        finally:
+            # Cancel descendants even if the shell already exited.
+            _stop_process_group(process)
+    for output in outputs.values():
+        output.add(b'', final=True)
+    stdout = outputs['stdout']
+    return {
+        'returncode': process.returncode, 'command_timed_out': timed_out,
+        'stdout': stdout.excerpt, 'stderr': outputs['stderr'].excerpt,
+        'fingerprint': stdout.digest.digest(), 'nonempty': stdout.nonempty,
+    }
+
+
+def run_probe_wait(command, *, cwd, interval=None, timeout=None, cmd_timeout=None, expect='exit0',
+                   label='', baseline=None, forbidden_root='', stop_event=None, wakeup_event=None,
+                   has_interrupt=None, on_tick=None, command_runner=None) -> dict:
+    """Poll until a condition matches, the deadline expires, or the controller wakes."""
+    limits = probe_limits(interval=interval, timeout=timeout, cmd_timeout=cmd_timeout)
+    config = {'label': label, 'expect': expect, **limits, 'started_at': time.time()}
+    started = time.monotonic()
+    deadline = started + limits['timeout']
+    sample = {'returncode': None, 'stdout': '', 'stderr': '', 'command_timed_out': False}
+    first = latest = None
+    baseline_key = (0, hashlib.sha256(' '.join(baseline.split()).encode()).digest()) if baseline is not None else None
+    ticks = 0
+
+    def snapshot():
+        return dict(config, ticks=ticks, elapsed_secs=round(time.monotonic() - started, 3))
+
+    def finish(status, **extra):
+        return dict(snapshot(), **sample, status=status,
+                    observed_change=first is not None and first != latest, **extra)
+
+    def interruption():
+        if stop_event is not None and stop_event.is_set():
+            return 'stopped'
+        if (has_interrupt is not None and has_interrupt()) or (wakeup_event is not None and wakeup_event.is_set()):
+            return 'interrupted'
+        return None
+
+    try:
+        shell, stages = _probe_shell(command)
+        _guard_probe_paths(command, stages, forbidden_root, cwd=cwd)
+    except ValueError as exc:
+        return finish('rejected', reason=str(exc))
+    if expect not in {'exit0', 'nonempty', 'change'}:
+        return finish('rejected', reason='不支持的探针唤醒条件')
+    runner = command_runner or _run_command
+    while True:
+        if status := interruption():
+            return finish(status)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return finish('timeout')
+        try:
+            data = runner(command if command_runner else shell, cwd=cwd,
+                          timeout=min(remaining, limits['cmd_timeout']), should_interrupt=interruption)
+        except subprocess.TimeoutExpired:
+            data = {'returncode': None, 'command_timed_out': True}
+        except OSError as exc:
+            return finish('rejected', reason=str(exc))
+        if status := interruption():
+            return finish(status)
+        if not isinstance(data, dict):
+            data = {'returncode': data.returncode, 'stdout': data.stdout, 'stderr': data.stderr}
+        stdout, stderr = data.get('stdout') or '', data.get('stderr') or ''
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode('utf-8', errors='replace')
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode('utf-8', errors='replace')
+        sample = {
+            'returncode': data.get('returncode'), 'stdout': stdout[:PROBE_OUTPUT_EXCERPT_LIMIT],
+            'stderr': stderr[:PROBE_OUTPUT_EXCERPT_LIMIT], 'command_timed_out': bool(data.get('command_timed_out')),
+        }
+        ticks += 1
+        nonempty = data.get('nonempty', bool(stdout.strip()))
+        if not sample['command_timed_out']:
+            latest = (sample['returncode'], data.get('fingerprint') or
+                      hashlib.sha256(' '.join(stdout.split()).encode()).digest())
+            if first is None:
+                first = latest
+            if baseline_key is None:
+                baseline_key = first
+        if on_tick is not None:
+            on_tick(snapshot())
+        if status := interruption():
+            return finish(status)
+        if not sample['command_timed_out']:
+            if expect == 'change' and latest != baseline_key:
+                return finish('changed')
+            if expect in {'exit0', 'nonempty'} and sample['returncode'] == 0 and (expect == 'exit0' or nonempty):
+                return finish('matched')
+
+        next_tick = min(deadline, time.monotonic() + limits['interval'])
+        while (remaining := next_tick - time.monotonic()) > 0:
+            if status := interruption():
+                return finish(status)
+            event = wakeup_event if wakeup_event is not None else stop_event
+            if event is None:
+                # A callback without an Event is polled with the same cancellation bound.
+                event = _idle_event
+            event.wait(min(remaining, _INTERRUPT_POLL_SECS))

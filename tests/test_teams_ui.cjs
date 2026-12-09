@@ -387,14 +387,16 @@ test('service restart recovery appears only for the current paused checkpoint', 
       fetch: async (url, {body}) => {
         const payload = JSON.parse(body);
         requests.push([url, payload]);
-        if (url.endsWith('/interrupt')) return {ok: true, _json: {ok: true}};
+        assert.equal(url, '/api/sessions/queue-team/followup');
         const text = payload.prompt || '改后追问';
+        const queued = !payload.cancel && !payload.send_now;
         followupState = {
-          queued: !payload.cancel,
-          queued_messages: payload.cancel ? [] : [{request_id: itemId, text}],
-          need_interrupt: !!payload.send_now,
+          queued,
+          queued_messages: queued ? [{request_id: itemId, text}] : [],
+          mid_turn: !!payload.send_now,
+          dispatched: !!payload.send_now,
           followup: {status: 'running'},
-          outbox: payload.cancel ? [] : [{requestId: itemId, state: 'queued', text}],
+          outbox: payload.cancel ? [] : [{requestId: itemId, state: queued ? 'queued' : 'sent', text}],
         };
         return {ok: true, _json: followupState};
       },
@@ -434,22 +436,30 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(requests[0][0], '/api/sessions/queue-team/followup');
     assert.equal(requests[0][1].prompt, '追加排队追问');
     assert.equal(getEl('queued-count').textContent, '1');
-    assert.equal(getEl('queued-sub').textContent, '本轮结束后自动发送');
+    assert.equal(getEl('queued-sub').textContent, '本轮结束后自动发送（如需插队请先停止当前任务）');
     const actions = collectButtons(getEl('queued-list'));
     assert.deepEqual(actions.map((btn) => [btn.dataset.queuedAct, btn.disabled]), [
-      ['send-now', false], ['edit', false], ['delete', false],
+      ['edit', false], ['delete', false],
     ]);
-    actions[1].click();
+    actions[0].click();
     assert.equal(findElement(getEl('queued-list'), (el) => el.tagName === 'TEXTAREA').value, '追加排队追问');
     await scope.saveEditedQueuedMessage(itemId, '改后追问');
     assert.equal(requests[1][1].edit_queued, itemId);
     assert.match(collectText(getEl('queued-list')), /改后追问/);
-    await scope.sendQueuedMessageNow(itemId);
-    assert.equal(requests[2][1].send_now, itemId);
-    assert.equal(requests[3][0], '/api/sessions/queue-team/interrupt');
-    assert.equal(requests.filter(([url]) => url.endsWith('/interrupt')).length, 1);
-    await scope.deleteQueuedMessage(itemId);
-    assert.deepEqual(requests[4][1], {cancel: true, request_id: itemId});
+
+    scope.followup = null;
+    task.team.status = 'paused_checkpoint';
+    scope.renderQueuedPanel(task);
+    assert.deepEqual(collectButtons(getEl('queued-list')).map(btn => btn.dataset.queuedAct), ['edit', 'delete']);
+
+    task.team.status = 'running';
+    task.supports_mid_turn_followup = true;
+    scope.renderQueuedPanel(task);
+    const sendNow = collectButtons(getEl('queued-list')).find(btn => btn.dataset.queuedAct === 'send-now');
+    assert.equal(sendNow.title, '直接追问（不停止当前任务）');
+    await sendNow.click();
+    assert.deepEqual(requests.slice(2), [['/api/sessions/queue-team/followup', {send_now: itemId}]]);
+    assert.equal(scope.queuedMessages.length, 0);
     assert.equal(getEl('queued-panel').hidden, true);
   }
 
@@ -1947,10 +1957,20 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.deepEqual(modalPolicySelects[0].children.map((o) => o.value), ['auto', 'reuse', 'fresh']);
   modalPolicySelects[0].value = 'fresh';
   modalPolicySelects[0].dispatch('change');
+  const modalMinutes = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_minutes');
+  const modalTokens = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  assert.equal(modalMinutes.value, '90');
+  assert.equal(modalTokens.value, '3.5');
+  modalMinutes.value = '0';
+  modalMinutes.dispatch('input');
+  modalTokens.value = '3.5';
+  modalTokens.dispatch('input');
   const modalSaveBtn = collectButtons(policyModal).find((b) => b.textContent === '保存编队变更');
   modalSaveBtn.click();
   const modalSaveReq = fetchCalls.find((e) => e.url === '/api/sessions/policy-team/team');
   assert.equal(modalSaveReq.opts.body.team.entry_role, 'coder');
+  assert.equal(modalSaveReq.opts.body.team.stage_budget_minutes, 0);
+  assert.equal(modalSaveReq.opts.body.team.stage_budget_uncached_tokens, 3500000);
   assert.equal(modalSaveReq.opts.body.team.roles[0].session_policy, 'fresh');
   assert.equal(modalSaveReq.opts.body.team.roles[1].session_policy, 'reuse');
   assert.equal(modalSaveReq.opts.body.team.roles[1].level, '2-1');
@@ -2033,12 +2053,26 @@ test('service restart recovery appears only for the current paused checkpoint', 
   levelSelects[0].dispatch('change');
   assert.deepEqual(roleBadges(tabRoot), ['3-1', '2-2']);
   assert.ok(findElement(tabRoot, (el) => el.tagName === 'OPTION' && /@lead.*【3-1】/.test(collectText(el))));
+  const tabMinutes = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_minutes');
+  const tabTokens = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  assert.equal(tabMinutes.value, '90');
+  assert.equal(tabTokens.value, '3.5');
+  for (const [input, value] of [[tabMinutes, '1441'], [tabTokens, '101']]) {
+    input.value = value;
+    input.dispatch('input');
+  }
+  tabMinutes.value = '0';
+  tabMinutes.dispatch('input');
+  tabTokens.value = '3.5';
+  tabTokens.dispatch('input');
   entrySelect(tabRoot).value = 'reviewer';
   entrySelect(tabRoot).dispatch('change');
   findElement(tabRoot, (el) => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedSettingsBodies.length, 1);
   assert.equal(savedSettingsBodies[0].presets[0].entry_role, 'reviewer');
+  assert.equal(savedSettingsBodies[0].presets[0].stage_budget_minutes, 0);
+  assert.equal(savedSettingsBodies[0].presets[0].stage_budget_uncached_tokens, 3500000);
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].session_policy, 'fresh');
   assert.equal(savedSettingsBodies[0].presets[0].roles[1].session_policy, 'reuse');
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].level, '3-1');
@@ -2051,16 +2085,30 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.equal(reloadedSelects[0].value, 'fresh');
   assert.equal(reloadedSelects[1].value, 'reuse');
   assert.equal(entrySelect(tabRootReload).value, 'reviewer');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '0');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
   const reviewerCard = findAllElements(tabRootReload, (el) => el.className === 'tm-role-card')[1];
   const reviewerEnabled = findElement(reviewerCard, (el) => el.type === 'checkbox');
   reviewerEnabled.checked = false;
   reviewerEnabled.dispatch('change');
   assert.equal(entrySelect(tabRootReload).value, '');
   assert.deepEqual(entryOptions(tabRootReload).map(([value]) => value), ['', 'lead']);
+  const reloadedTokens = findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
+  reloadedTokens.value = '0';
+  reloadedTokens.dispatch('input');
   findElement(tabRootReload, (el) => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedSettingsBodies[1].presets[0].entry_role, '');
+  assert.equal(savedSettingsBodies[1].presets[0].stage_budget_uncached_tokens, 0);
   assert.equal(entrySelect(tabRootReload).value, '', '服务端回传最高总控时仍显示同最高总控');
+
+  findElement(tabRootReload, el => el.dataset?.action === 'new-team-preset').click();
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '90');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
+  findElement(tabRootReload, el => el.dataset?.action === 'save-teams-catalog').click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_minutes, 90);
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 3500000);
 
   // Wave 2 (5): Cold-cache snapshot & usage tooltip `context_source_role`
   const cacheEnv = {setTimeout};
@@ -2090,9 +2138,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
     context_source_role: 'coder',
     team: {enabled: true},
   });
-  assert.match(usageBadge.title, /512,000 Token · 已压缩 1 次 · 当前角色: coder$/);
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 1 次');
+  assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 1 次 · 当前角色: coder');
   usageEnv.renderDetailUsage({context_tokens: 120000, context_limit: 512000});
-  assert.doesNotMatch(usageBadge.title, /当前角色/);
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 0 次');
+  assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 0 次');
 
   // Verify-tier badge (`verify_mode`, with `verify_tier` fallback) on handoff cards & team assistant headers, plus light-gate badge
   for (const [tier, expectedLabel, expectedCls, expectedTip] of [
@@ -2612,8 +2662,8 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const originalDateTime = sandbox.dateTime;
     sandbox.dateTime = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit'});
     const unixMs = 1796435940000;
-    const expected = sandbox.dateTime.format(new Date(unixMs));
-    assert.notEqual(expected, '03:00');
+    const expected = sandbox.formatMessageTime(unixMs);
+    assert.match(expected, /^(今天|昨天|12-05) 09:59$/);
     for (const timestamp of [1796435940, '1796435940.25', unixMs, String(unixMs), new Date(unixMs).toISOString()]) {
       const ms = timestamp === '1796435940.25' ? unixMs + 250 : unixMs;
       assert.equal(sandbox.parseMessageTimeMs(timestamp), ms);
@@ -3128,6 +3178,14 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   const guardConfig = sandbox.defaultFallbackTeamConfig();
   assert.equal(guardConfig.max_role_cycles, 3);
+  assert.equal(guardConfig.stage_budget_minutes, 90);
+  assert.equal(guardConfig.stage_budget_uncached_tokens, 3500000);
+  const mergedBudgetDetail = {team: {enabled: true, slim: true, roles: []}};
+  sandbox.mergeSessionTeamDetail(mergedBudgetDetail, {
+    stamp: {content: null}, team: {enabled: true, roles: [], stage_budget_minutes: 0, stage_budget_uncached_tokens: 3500000},
+  });
+  assert.equal(mergedBudgetDetail.team.stage_budget_minutes, 0);
+  assert.equal(mergedBudgetDetail.team.stage_budget_uncached_tokens, 3500000);
   delete guardConfig.max_role_cycles;
   const guardEditor = sandbox.buildCompactTeamEditor(guardConfig, () => {});
   const [cycleLabel, hopsLabel] = collectByClass(guardEditor, 'draft-team-limit-item');
@@ -3153,6 +3211,21 @@ test('service restart recovery appears only for the current paused checkpoint', 
     hopsInput.dispatch('input');
     assert.equal(guardConfig.max_role_cycles, 3);
     assert.equal(guardConfig.max_hops, 20);
+  }
+
+  for (const [field, max, step, fallback, scale] of [
+    ['stage_budget_minutes', '1440', '1', 90, 1],
+    ['stage_budget_uncached_tokens', '100', '0.5', 3500000, 1000000],
+  ]) {
+    const input = findElement(guardEditor, el => el.dataset?.teamField === field);
+    assert.equal(input.min, '0');
+    assert.equal(input.max, max);
+    assert.equal(input.step, step);
+    for (const [value, expected] of [['0', 0], ['3.5', Math.round(3.5 * scale)], ['9999', Number(max) * scale], ['-1', 0], ['', fallback], ['bad', fallback]]) {
+      input.value = value;
+      input.dispatch('input');
+      assert.equal(guardConfig[field], expected);
+    }
   }
 
   // 8. `hop_limit_guard` and `convergence_guard` checkpoint UI, summaries, and flow-model paused states
@@ -3426,6 +3499,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(collectByClass(card, 'team-checkpoint-title')[0].textContent, scenario.title);
     assert.equal(collectByClass(card, 'team-checkpoint-body')[0].children[1].textContent, scenario.detail);
     assert.equal(collectButtons(card)[0].textContent, '放行继续执行（@coder）');
+    const bypassButtons = collectButtons(card).filter(btn => btn.dataset.action === 'bypass-stage-budget');
+    assert.equal(bypassButtons.length, scenario.fields.hop_limit_kind === 'stage_budget' ? 1 : 0);
+    if (bypassButtons.length) {
+      assert.equal(bypassButtons[0].textContent, '本轮不再拦截');
+      assert.equal(bypassButtons[0].className, 'subtle-button');
+    }
     assert.equal(
       sandbox.teamStateSummaryText(pausedTask),
       `${scenario.summary}，点击上方「放行继续执行」可继续派发 @coder，或在下方输入指令收口。`,
@@ -3569,10 +3648,54 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(flow.headline, '已暂停：「编码工程师」返修未收敛已止损，等待介入或放行');
   }
 
+  const externalWaitCheckpoint = {
+    ...convergenceTask.team.checkpoint,
+    stall_kind: 'external_wait_stall',
+    reason: '',
+    stall_trace: [
+      {round: 4, outcome: 'waiting', summary: '外部任务已推进到 145 步'},
+      {round: 5, outcome: 'wait_stall', summary: '仍为 145 步'},
+    ],
+  };
+  const externalWaitTask = {
+    ...convergenceTask,
+    team: {...convergenceTask.team, checkpoint: externalWaitCheckpoint},
+  };
+  sandbox.tasks = [externalWaitTask];
+  const externalWaitMeta = {
+    ...externalWaitCheckpoint,
+    kind: 'checkpoint',
+    checkpoint_kind: 'convergence_guard',
+  };
+  const externalWaitCard = renderTraceCard(externalWaitMeta);
+  assert.equal(collectByClass(externalWaitCard, 'team-checkpoint-title')[0].textContent,
+    '外部依赖连续 3 轮无变化 · 已暂停（@coder）');
+  assert.equal(collectByClass(externalWaitCard, 'team-checkpoint-body')[0].children[1].textContent,
+    '外部依赖连续多轮无进度变化，已自动暂停。');
+  assert.equal(collectByClass(renderTraceCard({...externalWaitMeta, stall_count: undefined}), 'team-checkpoint-title')[0].textContent,
+    '外部依赖无变化 · 自动止损暂停（@coder）');
+  assert.deepEqual(collectByClass(externalWaitCard, 'team-checkpoint-trace-status').map((node) => [
+    node.textContent, node.className,
+  ]), [
+    ['等待推进', 'team-checkpoint-trace-status is-waiting'],
+    ['外部无变化', 'team-checkpoint-trace-status is-wait_stall'],
+  ]);
+  assert.equal(sandbox.teamStateSummaryText(externalWaitTask),
+    '外部依赖连续 3 轮无进度变化，已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。');
+  const externalWaitFlow = sandbox.buildTeamFlowModel(externalWaitTask, []);
+  assert.equal(externalWaitFlow.nodes.find((node) => node.state === 'paused').subtext, '外部无变化 · 已止损');
+  assert.equal(externalWaitFlow.headline, '已暂停：外部依赖无变化，已止损，等待介入或放行「编码工程师」');
+
   const markup = '<img src="invalid" onerror="alert(1)">';
   const guardFlowBar = makeEl('section');
   const originalDollar = sandbox.$;
   sandbox.$ = (id) => id === 'team-flow-bar' ? guardFlowBar : null;
+  sandbox.renderTeamFlowBar(externalWaitTask);
+  assert.equal(collectByClass(guardFlowBar, 'team-flow-headline')[0].textContent, externalWaitFlow.headline);
+  const externalWaitToggle = collectByClass(guardFlowBar, 'team-flow-toggle')[0];
+  if (externalWaitToggle['aria-expanded'] === 'false') externalWaitToggle.click();
+  const externalWaitPausedNode = collectByClass(guardFlowBar, 'team-flow-node').find((node) => node.className.includes('is-paused'));
+  assert.equal(collectByClass(externalWaitPausedNode, 'team-flow-node-subtext')[0].textContent, '外部无变化 · 已止损');
   for (const pausedTask of [hopLimitTask, convergenceTask]) {
     const cp = {...pausedTask.team.checkpoint, next_role_name: markup, next_role_mention: markup};
     const task = {...pausedTask, team: {...pausedTask.team, checkpoint: cp}};
@@ -3611,6 +3734,75 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, []);
   assert.equal(harnessFlowModel.nodes.find((n) => n.state === 'paused').subtext, '等待桌面端/切换 CLI');
   assert.equal(harnessFlowModel.headline, '已暂停：等待「编码工程师」确认或连接桌面端');
+
+  // Native probes remain visible without an active LLM role and invalidate cached views.
+  const probeTask = {
+    session_id: 'native-probe-ui', status: 'running',
+    team: {
+      enabled: true, mode: 'dynamic', status: 'running', roles: [], active_roles: [],
+      active_probe: {ticks: 2, label: '等待远端回测'},
+    },
+  };
+  const idleSignature = sandbox.sessionTeamStateSignature({...probeTask.team, active_probe: null});
+  const firstProbeSignature = sandbox.sessionTeamStateSignature(probeTask.team);
+  assert.notEqual(firstProbeSignature, idleSignature);
+  assert.equal(sandbox.teamStateSummaryText(probeTask),
+    '轻量探针等待中（第 2 次检查 · 不消耗模型额度）：等待远端回测');
+  const probeFlow = sandbox.buildTeamFlowModel(probeTask, []);
+  assert.equal(probeFlow.tone, 'running');
+  assert.equal(probeFlow.headline, '轻量探针等待中 · 等待远端回测（第 2 次检查 · 零 Token）');
+  assert.equal(probeFlow.nodes.filter((node) => node.state === 'probing').length, 1);
+  assert.equal(probeFlow.nodes.find((node) => node.state === 'probing').subtext,
+    '等待远端回测（第 2 次检查 · 零 Token）');
+  const probeBar = makeEl('section');
+  sandbox.$ = (id) => id === 'team-flow-bar' ? probeBar : null;
+  sandbox.renderTeamFlowBar(probeTask);
+  const probeToggle = collectByClass(probeBar, 'team-flow-toggle')[0];
+  if (probeToggle['aria-expanded'] === 'false') probeToggle.click();
+  assert.equal(collectByClass(probeBar, 'team-flow-node').find((node) => node.className.includes('is-probing')).title,
+    probeFlow.headline);
+  probeTask.team.active_probe.ticks = 3;
+  assert.notEqual(sandbox.sessionTeamStateSignature(probeTask.team), firstProbeSignature);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.match(collectByClass(probeBar, 'team-flow-headline')[0].textContent, /第 3 次检查/);
+  const tickSignature = sandbox.sessionTeamStateSignature(probeTask.team);
+  probeTask.team.active_probe.label = markup;
+  assert.notEqual(sandbox.sessionTeamStateSignature(probeTask.team), tickSignature);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.ok(collectText(probeBar).includes(markup));
+  assert.deepEqual(findAllElements(probeBar, (node) => node.tagName === 'IMG'), []);
+  for (const ticks of [undefined, 0, 'invalid']) {
+    const missingTickTask = {...probeTask, team: {...probeTask.team, active_probe: {ticks}}};
+    assert.equal(sandbox.teamStateSummaryText(missingTickTask),
+      '轻量探针等待中（不消耗模型额度）：等待外部任务状态变化');
+    assert.equal(sandbox.buildTeamFlowModel(missingTickTask, []).headline,
+      '轻量探针等待中 · 等待外部任务状态变化（零 Token）');
+  }
+  // Probe status takes precedence over stale role and rejection metadata.
+  const staleRoleTask = {...probeTask, team: {...probeTask.team,
+    active_role_id: 'coder', active_role_name: '编码工程师', final_gate_state: {status: 'reject'},
+  }};
+  assert.match(sandbox.teamStateSummaryText(staleRoleTask), /轻量探针等待中/);
+  assert.match(sandbox.buildTeamFlowModel(staleRoleTask, []).headline, /轻量探针等待中/);
+  assert.equal(sandbox.buildTeamFlowModel(staleRoleTask, []).nodes.some((node) => node.role_id === 'coder'), false);
+  // System probe ledger entries must not become executed LLM steps or inject diagram markup.
+  const probeEvents = ['probe_wait_start', 'probe_wait_done'].map((kind) => ({
+    role: 'system', text: markup, team_meta: {kind, label: markup},
+  }));
+  assert.equal(JSON.stringify(sandbox.buildTeamFlowModel(probeTask, probeEvents)),
+    JSON.stringify(sandbox.buildTeamFlowModel(probeTask, [])));
+  probeTask.team.active_probe = null;
+  assert.equal(sandbox.sessionTeamStateSignature(probeTask.team), idleSignature);
+  assert.equal(sandbox.teamStateSummaryText(probeTask), '正在协调多模型任务…');
+  assert.equal(sandbox.buildTeamFlowModel(probeTask, []).nodes.some((node) => node.state === 'probing'), false);
+  sandbox.renderTeamFlowBar(probeTask);
+  assert.equal(collectText(probeBar).includes('轻量探针'), false);
+  assert.equal(collectByClass(probeBar, 'team-flow-node').some((node) => node.className.includes('is-probing')), false);
+  probeTask.team.active_role_id = 'coder';
+  probeTask.team.active_role_name = '编码工程师';
+  assert.equal(sandbox.buildTeamFlowModel(probeTask, []).nodes.find((node) => node.state === 'active').role_name,
+    '编码工程师');
+  sandbox.$ = originalDollar;
 
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {

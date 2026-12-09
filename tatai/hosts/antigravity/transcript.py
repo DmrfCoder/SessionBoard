@@ -9,7 +9,7 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.goal_anchor import strip_goal_snapshots
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
+from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt, strip_prompt_prefixes
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -328,6 +328,8 @@ def read_antigravity_transcript(board, session_id):
             if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
+            elif item['role'] == 'user':
+                text = strip_prompt_prefixes(text)
             if item['role'] == 'user' and not text and not images:
                 continue
             actual_idx = len(formatted)

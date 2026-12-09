@@ -775,7 +775,7 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertIs(c_usage.get('installed'), False)
             self.assertIs(c_usage.get('cliMissing'), True)
 
-    def test_multi_message_queue_edit_promote_delete_and_auto_dispatch(self):
+    def test_multi_message_queue_edit_reject_send_now_delete_and_auto_dispatch(self):
         self.hook('PreInvocation', invocationNum=1)
         sid = session_hosts.canonical('antigravity', self.native)
 
@@ -810,15 +810,17 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(st_edit, 200)
         self.assertEqual([q['text'] for q in r_edit['queued_messages']], ['第一条排队任务', '第二条已修改'])
 
-        # Send-now promotes second message to queue head and asks client to interrupt running turn
+        # CLI-mode send-now leaves the running turn and queue order intact.
         st_now, r_now = self.browser('POST', f'/api/sessions/{sid}/followup', {
             'send_now': 'req_queue_two',
         })
-        self.assertEqual(st_now, 200)
-        self.assertTrue(r_now.get('need_interrupt'))
-        self.assertEqual([q['request_id'] for q in r_now['queued_messages']], ['req_queue_two', 'req_queue_one'])
+        self.assertEqual(st_now, 409)
+        self.assertIn('不支持运行中直接追问', r_now['error'])
+        self.assertNotIn('need_interrupt', r_now)
+        _, followup = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual([q['request_id'] for q in followup['queued_messages']], ['req_queue_one', 'req_queue_two'])
 
-        # Delete first message by explicit request_id while keeping promoted item intact
+        # Delete the first message by explicit request_id and keep the edited message.
         st_del, r_del = self.browser('POST', f'/api/sessions/{sid}/followup', {
             'cancel': True,
             'request_id': 'req_queue_one',
@@ -826,7 +828,7 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(st_del, 200)
         self.assertEqual([q['request_id'] for q in r_del['queued_messages']], ['req_queue_two'])
 
-        # Completing the native turn auto-dispatches the promoted, edited message
+        # Completing the native turn auto-dispatches the edited message.
         launched_prompts = []
 
         def fake_build_cmd(*args, **kwargs):

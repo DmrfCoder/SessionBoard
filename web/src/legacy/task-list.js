@@ -849,7 +849,10 @@ function renderIntegratorDock(){
   if(!dock)return;
   const entries=tasks.filter(task=>task?.is_repo_integrator===true).map(task=>{
     const info=worktreeIntegratorInfo(task);
-    return {id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info)}
+    return {
+      id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info),
+      awaitingQuestion:task.awaiting==='question'||Boolean(task.pending_questions?.length),
+    }
   });
   dock.hidden=!entries.length;
   const rows=$('integrator-dock-list');
@@ -883,7 +886,7 @@ function renderIntegratorDock(){
   const existing=new Map(Array.from(rows.children,row=>[row.dataset.sessionId,row]));
   const activeRow=document.activeElement;
   let anchorRow;
-  entries.forEach(({id,name,info,tone},index)=>{
+  entries.forEach(({id,name,info,tone,awaitingQuestion},index)=>{
     const row=existing.get(id)||integratorDockRow(id);
     existing.delete(id);
     const current=id===selected;
@@ -891,7 +894,7 @@ function renderIntegratorDock(){
     row.setAttribute('aria-current',current?'page':'false');
     const [nameEl,subtitleEl]=row.children[1].children;
     if(nameEl.textContent!==name)nameEl.textContent=nameEl.title=name;
-    const subtitle=worktreeIntegratorSubtitle(info);
+    const subtitle=worktreeIntegratorSubtitle(info)+(awaitingQuestion?' · 待回答':'');
     if(subtitleEl.textContent!==subtitle)subtitleEl.textContent=subtitleEl.title=subtitle;
     if(rows.children[index]!==row)rows.insertBefore(row,rows.children[index]||null);
     if(id===integratorDockAnchor)anchorRow=row

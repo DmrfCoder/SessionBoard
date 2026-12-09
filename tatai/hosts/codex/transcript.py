@@ -9,7 +9,7 @@ import cli_continuations
 from inline_images import capture_images
 
 from tatai import paths
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
+from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, editable_prompt, presented_prompt
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -182,16 +182,9 @@ def rollout_time(value):
 
 
 def rollout_title(payload):
-    for part in payload.get('content', []):
-        if isinstance(part, dict) and part.get('type') == 'input_text':
-            value = part.get('text', '').strip()
-            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>')):
-                continue
-            if '## My request:' in value:
-                value = value.split('## My request:', 1)[1]
-            first = next((line.strip() for line in value.splitlines() if line.strip()), '')
-            if first:
-                return first[:120]
+    text = editable_prompt(message_text(payload))
+    if text.strip():
+        return text.strip().splitlines()[0].strip()[:120]
     return None
 
 
@@ -298,6 +291,7 @@ def update_codex_context_stats(stats, record, when=None):
             ctx_in = last_usage.get('input_tokens')
             if isinstance(ctx_in, int) and not isinstance(ctx_in, bool) and ctx_in > 0:
                 stats['context_tokens'] = ctx_in
+                stats.setdefault('compaction_count', 0)
         win = info.get('model_context_window')
         if isinstance(win, int) and not isinstance(win, bool) and win > 0:
             stats['context_limit'] = win
@@ -677,14 +671,15 @@ def _read_codex_transcript(board, session_id):
             with board.lock:
                 live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
                 if live_task is not None:
-                    if ctx_entry is not None and not live_task.get('context_tokens'):
-                        live_task['context_tokens'] = ctx_entry['context_tokens']
-                        if ctx_entry.get('context_limit'):
-                            live_task['context_limit'] = ctx_entry['context_limit']
                     if max_compactions > 0 and not live_task.get('compaction_count'):
                         live_task['compaction_count'] = max_compactions
                         if latest_comp_at is not None:
                             live_task['last_compaction_at'] = latest_comp_at
+                    if ctx_entry is not None and not live_task.get('context_tokens'):
+                        live_task['context_tokens'] = ctx_entry['context_tokens']
+                        if ctx_entry.get('context_limit'):
+                            live_task['context_limit'] = ctx_entry['context_limit']
+                        live_task.setdefault('compaction_count', max_compactions)
         root_sig = (
             str(root_path) if root_path else '',
             root_entry['offset'] if root_entry else 0,
@@ -724,6 +719,8 @@ def _read_codex_transcript(board, session_id):
             message_index = len(formatted)
             if item.get('kind') == 'delegation':
                 (delegation, quote, stage, board_images) = presented_prompt(item['text'])
+                if not delegation and not board_images:
+                    continue
                 formatted.append({
                     'role': 'user',
                     'phase': None,
