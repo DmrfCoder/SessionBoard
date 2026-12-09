@@ -796,8 +796,10 @@ function renderClaudeComposer(task,action){
   const showSendLabel=sendButtonBusy&&(typeof followupSendingLabel==='function'?followupSendingLabel(task?.session_id):(typeof busySlow==='undefined'||busySlow));
   action.textContent=confirming?'正在处理需求确认…':switchingTransport?'正在切换通道…':!typed&&stopAction?.busy?stopAction.label:sendButtonBusy?(showSendLabel?'发送中…':'发送'):showLegacyCancel?(cancelingQueue?'正在取消排队…':'取消排队'):canForceStop?'强制结束':stoppable?(stoppingBusy||stopping?'正在停止…':'停止'):'发送';
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
-  if(task?.team?.enabled){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+  const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
+  const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
+  if(task?.team?.enabled||designConfirmPaused){
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{

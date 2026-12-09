@@ -4,6 +4,7 @@ board_signature reads the Claude and Antigravity wait queues and the
 Antigravity transport state directly; the host adapter interface (M1-4) will
 let each host contribute its part instead.
 """
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -99,6 +100,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     sessions = vars(board).get('sessions', {})
+    lock = vars(board).get('lock') or nullcontext()
     from tatai.core import teams
     if team_flags is not None:
         team_ids, history_ids, single_targets = team_flags
@@ -118,7 +120,12 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
         if task.get('provider') == 'antigravity' and wsid != session_id:
             wpart = ':' + _raw_host_stamp(board, task, continuations=continuations)
         if wsid:
-            wtask = task if wsid == session_id else sessions.get(wsid)
+            if wsid == session_id:
+                wtask = task
+            else:
+                with lock:
+                    raw_wtask = sessions.get(wsid)
+                    wtask = dict(raw_wtask) if isinstance(raw_wtask, dict) else raw_wtask
             if isinstance(wtask, dict):
                 wpart += ':' + _raw_host_stamp(board, wtask, continuations=continuations)
         outbox_part = _outbox_stamp(session_id, outbox_stamps, include_outbox)
@@ -127,12 +134,19 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
                                       config.get('mode'), config.get('coordinator_role'),
                                       teams.coordinator_role_id(config)))
         return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
-    native_task = (sessions.get(target) or {}) if target and target != session_id else task
+    if target and target != session_id:
+        with lock:
+            raw_native = sessions.get(target)
+            native_task = dict(raw_native) if isinstance(raw_native, dict) else {}
+    else:
+        native_task = task
     marker = _raw_host_stamp(board, native_task, continuations=continuations) if native_task else ''
     if has_history:
         marker = f'{teams.ledger_stamp(session_id)}:{marker}'
         if target and target != session_id:
-            root_task = sessions.get(session_id) or task
+            with lock:
+                raw_root = sessions.get(session_id)
+                root_task = dict(raw_root) if isinstance(raw_root, dict) else task
             if root_task.get('provider') == 'antigravity' and not root_task.get('is_team_root'):
                 marker += ':' + _raw_host_stamp(board, root_task, continuations=continuations)
     base = '%s:%s' % (marker, native_task.get('status', ''))

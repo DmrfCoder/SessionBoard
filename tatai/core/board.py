@@ -1,5 +1,7 @@
 """The board itself: the HTTP server object that holds every observed session, follow-up state and
 read/archive marks, restores them at start-up and persists them, plus the observation window."""
+from contextlib import nullcontext
+import copy
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -8,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
@@ -47,6 +50,482 @@ _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
 _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
 _INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
 _INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
+
+_PERSISTABLE_KEYS = (
+    frozenset(observed_sessions.TEXT_FIELDS)
+    | frozenset(observed_sessions.NUMBER_FIELDS)
+    | frozenset(observed_sessions.BOOL_FIELDS)
+    | frozenset({'provider', 'status', 'origin', 'endpoint', 'sub_origin', 'session_id'})
+)
+_OBSERVER_NOTIFY_KEYS = frozenset({
+    'status', 'turn_id', 'last_event', 'last_error', 'completed_at',
+    'last_activity_at', 'updated_at', 'title', 'observed_by_board',
+    'created_by_board', 'provider', 'project_name', 'cwd',
+})
+
+
+class _TrackedSessionRow(dict):
+    """Session row dict that marks its owning `_TrackedSessionsMap` dirty on persistable mutations."""
+
+    __slots__ = ('_sid', '_owner', '_backing')
+
+    def __init__(self, sid, owner, *args, backing=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sid = sid
+        self._owner = owner
+        self._backing = backing
+
+    def _sync_from_backing(self):
+        backing = self._backing
+        if backing is None or backing == self:
+            return
+        removed = [k for k in self if k not in backing]
+        for k in removed:
+            dict.__delitem__(self, k)
+            self._owner._on_row_mutated(self._sid, k, None, deleted=True)
+        for k, v in list(backing.items()):
+            if k not in self:
+                dict.__setitem__(self, k, v)
+                self._owner._on_row_mutated(self._sid, k, v, deleted=False)
+            else:
+                old = dict.__getitem__(self, k)
+                if not (old is v or (type(old) is type(v) and old == v)):
+                    dict.__setitem__(self, k, v)
+                    self._owner._on_row_mutated(self._sid, k, v, deleted=False)
+
+    def __deepcopy__(self, memo):
+        self._sync_from_backing()
+        copied = {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self.items()}
+        memo[id(self)] = copied
+        return copied
+
+    def __setitem__(self, key, value):
+        if self._backing is not None:
+            self._sync_from_backing()
+        if key in self:
+            old = self[key]
+            if old is value or (type(old) is type(value) and old == value):
+                return
+        super().__setitem__(key, value)
+        if self._backing is not None:
+            dict.__setitem__(self._backing, key, value)
+        self._owner._on_row_mutated(self._sid, key, value, deleted=False)
+
+    def __delitem__(self, key):
+        if self._backing is not None:
+            self._sync_from_backing()
+        super().__delitem__(key)
+        if self._backing is not None:
+            self._backing.pop(key, None)
+        self._owner._on_row_mutated(self._sid, key, None, deleted=True)
+
+    def pop(self, key, *args):
+        if self._backing is not None:
+            self._sync_from_backing()
+        if len(args) > 1:
+            raise TypeError(f'pop expected at most 2 arguments, got {1 + len(args)}')
+        if key in self:
+            val = super().pop(key)
+            if self._backing is not None:
+                self._backing.pop(key, None)
+            self._owner._on_row_mutated(self._sid, key, None, deleted=True)
+            return val
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self):
+        if self._backing is not None:
+            self._sync_from_backing()
+        key, val = super().popitem()
+        if self._backing is not None:
+            self._backing.pop(key, None)
+        self._owner._on_row_mutated(self._sid, key, None, deleted=True)
+        return key, val
+
+    def clear(self):
+        if self._backing is not None:
+            self._sync_from_backing()
+        if not self:
+            return
+        keys = list(self.keys())
+        super().clear()
+        if self._backing is not None:
+            self._backing.clear()
+        for key in keys:
+            self._owner._on_row_mutated(self._sid, key, None, deleted=True)
+
+    def update(self, *args, **kwargs):
+        other = dict(*args, **kwargs) if (args or kwargs) else {}
+        for key, value in other.items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if self._backing is not None:
+            self._sync_from_backing()
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+
+class _TrackedSessionsMap(dict):
+    """Session map with automatic O(delta) dirty tracking, O(1) active/unread indices, and observers."""
+
+    def __init__(self, initial=None, *, lock=None):
+        super().__init__()
+        self._owner_lock = lock
+        self._dirty_lock = threading.Lock()
+        self._dirty_observed_sids = set()
+        self._active_sids = {}
+        self._pending_sids = {}
+        self._unread_sids = {}
+        self._observers = []
+        self._aliased_sids = set()
+        if initial:
+            self.update(initial)
+
+    def _wrap_row(self, sid, value):
+        if isinstance(value, _TrackedSessionRow) and value._owner is self and value._sid == sid:
+            return value
+        if isinstance(value, dict):
+            backing = value if type(value) is dict else None
+            return _TrackedSessionRow(sid, self, value, backing=backing)
+        return value
+
+    def _sync_sid(self, sid):
+        with self._dirty_lock:
+            if sid not in self._aliased_sids:
+                return
+        with self._owner_lock if self._owner_lock is not None else nullcontext():
+            with self._dirty_lock:
+                if sid not in self._aliased_sids:
+                    return
+                row = dict.get(self, sid)
+            if isinstance(row, _TrackedSessionRow):
+                row._sync_from_backing()
+            else:
+                with self._dirty_lock:
+                    self._aliased_sids.discard(sid)
+
+    def _sync_aliases(self, *, detach=False):
+        with self._dirty_lock:
+            if not self._aliased_sids:
+                return
+        with self._owner_lock if self._owner_lock is not None else nullcontext():
+            with self._dirty_lock:
+                sids = list(self._aliased_sids)
+            if not sids:
+                return
+            for sid in sids:
+                row = dict.get(self, sid)
+                if isinstance(row, _TrackedSessionRow):
+                    row._sync_from_backing()
+                    if detach:
+                        row._backing = None
+            if detach:
+                with self._dirty_lock:
+                    self._aliased_sids.difference_update(sids)
+
+    def clear_aliases(self):
+        self._sync_aliases(detach=True)
+
+    def _on_row_mutated(self, sid, key, value, *, deleted=False):
+        should_dirty = key in _PERSISTABLE_KEYS
+        notify = key in _OBSERVER_NOTIFY_KEYS
+        update_status = key == 'status'
+        update_pending = key == 'status_pending'
+        update_unread = key in ('app_unread', 'unread')
+        update_provider = key == 'provider'
+        if not (should_dirty or notify or update_status or update_pending or update_unread or update_provider):
+            return
+        observers = None
+        with self._dirty_lock:
+            if should_dirty:
+                self._dirty_observed_sids.add(sid)
+            if update_status or update_pending or update_unread or update_provider:
+                row = dict.get(self, sid)
+                if isinstance(row, dict):
+                    provider = row.get('provider') or 'codex'
+                    if update_status or update_provider:
+                        if row.get('status') == 'running':
+                            self._active_sids[sid] = provider
+                        else:
+                            self._active_sids.pop(sid, None)
+                    if update_pending or update_provider:
+                        if bool(row.get('status_pending')) is True:
+                            self._pending_sids[sid] = provider
+                        else:
+                            self._pending_sids.pop(sid, None)
+                    if update_unread or update_provider:
+                        unread_val = row.get('app_unread')
+                        if unread_val is None:
+                            unread_val = row.get('unread')
+                        if unread_val is True:
+                            self._unread_sids[sid] = provider
+                        else:
+                            self._unread_sids.pop(sid, None)
+            if notify and self._observers:
+                observers = list(self._observers)
+        if observers:
+            for cb in observers:
+                try:
+                    cb(sid, 'updated')
+                except Exception:
+                    pass
+
+    def _on_row_replaced(self, sid, row, *, existed):
+        observers = None
+        is_dict = isinstance(row, dict)
+        provider = (row.get('provider') or 'codex') if is_dict else 'codex'
+        is_running = is_dict and row.get('status') == 'running'
+        is_pending = is_dict and bool(row.get('status_pending')) is True
+        unread_val = (row.get('app_unread') if row.get('app_unread') is not None else row.get('unread')) if is_dict else False
+        is_unread = unread_val is True
+        with self._dirty_lock:
+            self._dirty_observed_sids.add(sid)
+            if is_running:
+                self._active_sids[sid] = provider
+            else:
+                self._active_sids.pop(sid, None)
+            if is_pending:
+                self._pending_sids[sid] = provider
+            else:
+                self._pending_sids.pop(sid, None)
+            if is_unread:
+                self._unread_sids[sid] = provider
+            else:
+                self._unread_sids.pop(sid, None)
+            if self._observers:
+                observers = list(self._observers)
+        if observers:
+            kind = 'updated' if existed else 'added'
+            for cb in observers:
+                try:
+                    cb(sid, kind)
+                except Exception:
+                    pass
+
+    def _on_row_removed(self, sid):
+        observers = None
+        with self._dirty_lock:
+            self._aliased_sids.discard(sid)
+            self._dirty_observed_sids.add(sid)
+            self._active_sids.pop(sid, None)
+            self._pending_sids.pop(sid, None)
+            self._unread_sids.pop(sid, None)
+            if self._observers:
+                observers = list(self._observers)
+        if observers:
+            for cb in observers:
+                try:
+                    cb(sid, 'removed')
+                except Exception:
+                    pass
+
+    def __getitem__(self, sid):
+        self._sync_sid(sid)
+        return super().__getitem__(sid)
+
+    def get(self, sid, default=None):
+        self._sync_sid(sid)
+        return super().get(sid, default)
+
+    def values(self):
+        self._sync_aliases()
+        return super().values()
+
+    def items(self):
+        self._sync_aliases()
+        return super().items()
+
+    def __setitem__(self, sid, value):
+        row = self._wrap_row(sid, value)
+        existed = sid in self
+        super().__setitem__(sid, row)
+        has_alias = isinstance(row, _TrackedSessionRow) and row._backing is not None
+        with self._dirty_lock:
+            if has_alias:
+                self._aliased_sids.add(sid)
+            else:
+                self._aliased_sids.discard(sid)
+        self._on_row_replaced(sid, row, existed=existed)
+
+    def __delitem__(self, sid):
+        super().__delitem__(sid)
+        self._on_row_removed(sid)
+
+    def pop(self, sid, *args):
+        if len(args) > 1:
+            raise TypeError(f'pop expected at most 2 arguments, got {1 + len(args)}')
+        if sid in self:
+            val = super().pop(sid)
+            self._on_row_removed(sid)
+            return val
+        if args:
+            return args[0]
+        raise KeyError(sid)
+
+    def popitem(self):
+        sid, val = super().popitem()
+        self._on_row_removed(sid)
+        return sid, val
+
+    def clear(self):
+        sids = list(self.keys())
+        with self._dirty_lock:
+            self._aliased_sids.clear()
+        super().clear()
+        for sid in sids:
+            self._on_row_removed(sid)
+
+    def update(self, *args, **kwargs):
+        other = dict(*args, **kwargs) if (args or kwargs) else {}
+        for sid, val in other.items():
+            self[sid] = val
+
+    def setdefault(self, sid, default=None):
+        if sid in self:
+            return self[sid]
+        self[sid] = default
+        return self[sid]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def drain_dirty_observed(self):
+        self._sync_aliases(detach=True)
+        with self._dirty_lock:
+            dirty = set(self._dirty_observed_sids)
+            self._dirty_observed_sids.clear()
+            return dirty
+
+    def restore_dirty_observed(self, sids):
+        if not sids:
+            return
+        with self._dirty_lock:
+            self._dirty_observed_sids.update(sids)
+
+    def mark_dirty_observed(self, sid):
+        if not sid:
+            return
+        with self._dirty_lock:
+            self._dirty_observed_sids.add(sid)
+
+    def _collect_active_locked(self, provider=None, *, include_pending=False):
+        if provider is None:
+            if not include_pending or not self._pending_sids:
+                return frozenset(self._active_sids)
+            return frozenset(self._active_sids.keys() | self._pending_sids.keys())
+        result = {sid for sid, prov in self._active_sids.items() if prov == provider}
+        if include_pending:
+            result.update(sid for sid, prov in self._pending_sids.items() if prov == provider)
+        return frozenset(result)
+
+    def active_session_ids(self, provider=None, *, include_pending=False):
+        with self._dirty_lock:
+            if not self._aliased_sids:
+                return self._collect_active_locked(provider, include_pending=include_pending)
+        self._sync_aliases()
+        with self._dirty_lock:
+            return self._collect_active_locked(provider, include_pending=include_pending)
+
+    def pending_session_ids(self, provider=None):
+        with self._dirty_lock:
+            if not self._aliased_sids:
+                if provider is None:
+                    return frozenset(self._pending_sids)
+                return frozenset(sid for sid, prov in self._pending_sids.items() if prov == provider)
+        self._sync_aliases()
+        with self._dirty_lock:
+            if provider is None:
+                return frozenset(self._pending_sids)
+            return frozenset(sid for sid, prov in self._pending_sids.items() if prov == provider)
+
+    def unread_session_ids(self, provider=None):
+        with self._dirty_lock:
+            if not self._aliased_sids:
+                if provider is None:
+                    return frozenset(self._unread_sids)
+                return frozenset(sid for sid, prov in self._unread_sids.items() if prov == provider)
+        self._sync_aliases()
+        with self._dirty_lock:
+            if provider is None:
+                return frozenset(self._unread_sids)
+            return frozenset(sid for sid, prov in self._unread_sids.items() if prov == provider)
+
+    def add_observer(self, cb):
+        with self._dirty_lock:
+            self._observers.append(cb)
+
+        def _unsubscribe():
+            with self._dirty_lock:
+                try:
+                    self._observers.remove(cb)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
+
+
+class _TrackedExcludedSet(set):
+    """Excluded-session set that notifies `_TrackedSessionsMap` whenever an ID is added or removed."""
+
+    def __init__(self, sessions_map, iterable=()):
+        super().__init__(iterable)
+        self._sessions_map = sessions_map
+
+    def _mark(self, sid):
+        if isinstance(sid, str) and sid:
+            self._sessions_map.mark_dirty_observed(sid)
+
+    def add(self, elem):
+        if elem not in self:
+            super().add(elem)
+            self._mark(elem)
+
+    def update(self, *others):
+        for other in others:
+            for elem in other:
+                self.add(elem)
+
+    def discard(self, elem):
+        if elem in self:
+            super().discard(elem)
+            self._mark(elem)
+
+    def remove(self, elem):
+        super().remove(elem)
+        self._mark(elem)
+
+    def pop(self):
+        elem = super().pop()
+        self._mark(elem)
+        return elem
+
+    def clear(self):
+        items = list(self)
+        super().clear()
+        for elem in items:
+            self._mark(elem)
+
+    def difference_update(self, *others):
+        for other in others:
+            for elem in list(other):
+                self.discard(elem)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __isub__(self, other):
+        self.difference_update(other)
+        return self
 
 
 def _state_target(kind, current_path, initial_path):
@@ -92,11 +571,23 @@ class Board(ThreadingHTTPServer):
         self.booted_at = time.time()
         self.events = threading.Condition()
         self.event_seq = 0
+        self.lock = threading.RLock()
         self.observed_since = observation_boundary(self.booted_at)
-        self.sessions = {}
+        self.sessions = _TrackedSessionsMap(lock=self.lock)
         self.observed_sessions_path = paths.DATA_DIR / 'observed-sessions.json'
-        self.excluded_sessions = set()
+        self.excluded_sessions = _TrackedExcludedSet(self.sessions)
         self._pending_observed_deletions = set()
+        self._observed_initialized = False
+        self._observed_async_enabled = False
+        self._coalesce_cond = threading.Condition()
+        self._coalesce_pending = False
+        self._coalesce_first_at = 0.0
+        self._coalesce_last_at = 0.0
+        self._coalesce_debounce_s = 0.25
+        self._coalesce_max_delay_s = 1.0
+        self._coalesce_stop = False
+        self._coalesce_thread = None
+        self._hook_executor = None
         extra_sources = {}
         for kind, cur_path, init_path in (
             ('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE),
@@ -112,7 +603,10 @@ class Board(ThreadingHTTPServer):
             ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
             created = storage.load_created_threads(ct_dir, extra_sources=ct_extra)
             if isinstance(created, dict):
-                self.sessions = {sid: task for (sid, task) in created.items() if isinstance(task, dict) and SESSION_ID_RE.fullmatch(f'{sid}.jsonl')}
+                self.sessions.update({
+                    sid: task for (sid, task) in created.items()
+                    if isinstance(task, dict) and SESSION_ID_RE.fullmatch(f'{sid}.jsonl')
+                })
         except (OSError, ValueError):
             pass
         pruned_restored = False
@@ -168,6 +662,7 @@ class Board(ThreadingHTTPServer):
                 'last_activity_at': row['updated_at'], 'turn_id': row['turn_id'],
                 'status': 'running' if row['open'] else 'completed', 'observed_by_board': True,
                 'status_pending': bool(row['open']), 'origin': 'app', 'endpoint': 'trae'}
+        self.sessions.clear_aliases()
         self.rollout_paths = {}
         self.claude_transcripts = {}
         self.antigravity_transcripts = {}
@@ -181,7 +676,8 @@ class Board(ThreadingHTTPServer):
         self.aiden_usage_limits = None
         self.aiden_usage_updated_at = 0
         self.quota_usage = QuotaUsage()
-        self.lock = threading.RLock()
+        self._observed_save_lock = threading.Lock()
+        self._created_threads_save_lock = threading.Lock()
         self.worktree_dispatch_lock = threading.Lock()
         self.worktree_gc_lock = threading.Lock()
         self._team_native_resume_stop = threading.Event()
@@ -288,49 +784,430 @@ class Board(ThreadingHTTPServer):
                 if isinstance(sid, str) and sid:
                     pending.add(sid)
 
-    def save_observed_sessions(self):
-        from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
+    def add_session_observer(self, cb):
+        """Register an in-process observer callback `(sid, event_kind)` on `self.sessions`."""
+        sessions = getattr(self, 'sessions', None)
+        if isinstance(sessions, _TrackedSessionsMap):
+            return sessions.add_observer(cb)
+        return lambda: None
+
+    def active_session_ids(self, provider=None, *, include_pending=False):
+        """Return currently running (and optionally `status_pending`) session IDs in O(1) when tracked."""
+        sessions = getattr(self, 'sessions', None)
+        if isinstance(sessions, _TrackedSessionsMap):
+            return sessions.active_session_ids(provider=provider, include_pending=include_pending)
         with self.lock:
-            rows = []
-            for row in self.sessions.values():
-                if row.get('_worktree_wait_placeholder'):
-                    continue
-                try:
-                    rows.append(observed_sessions.metadata(row))
-                except ValueError:
-                    continue
+            return frozenset(
+                sid for sid, row in (sessions or {}).items()
+                if isinstance(row, dict)
+                and (row.get('status') == 'running' or (include_pending and bool(row.get('status_pending')) is True))
+                and (provider is None or (row.get('provider') or 'codex') == provider)
+            )
+
+    def pending_session_ids(self, provider=None):
+        """Return sessions with `status_pending=True` in O(1) when tracked."""
+        sessions = getattr(self, 'sessions', None)
+        if isinstance(sessions, _TrackedSessionsMap):
+            return sessions.pending_session_ids(provider=provider)
+        with self.lock:
+            return frozenset(
+                sid for sid, row in (sessions or {}).items()
+                if isinstance(row, dict) and bool(row.get('status_pending')) is True
+                and (provider is None or (row.get('provider') or 'codex') == provider)
+            )
+
+    def unread_session_ids(self, provider=None):
+        """Return currently unread session IDs in O(1) when tracked."""
+        sessions = getattr(self, 'sessions', None)
+        if isinstance(sessions, _TrackedSessionsMap):
+            return sessions.unread_session_ids(provider=provider)
+        with self.lock:
+            return frozenset(
+                sid for sid, row in (sessions or {}).items()
+                if isinstance(row, dict)
+                and (row.get('app_unread') is True or (row.get('app_unread') is None and row.get('unread') is True))
+                and (provider is None or (row.get('provider') or 'codex') == provider)
+            )
+
+    def start_async_persistence(self, debounce_s=0.25, max_delay_s=1.0):
+        """Start the background coalesced writer for observed-session persistence."""
+        with self._coalesce_cond:
+            self._coalesce_debounce_s = max(0.0, float(debounce_s))
+            self._coalesce_max_delay_s = max(self._coalesce_debounce_s, float(max_delay_s))
+            self._coalesce_stop = False
+            self._observed_async_enabled = True
+            if self._coalesce_thread is not None and self._coalesce_thread.is_alive():
+                self._coalesce_cond.notify_all()
+                return
+            thread = threading.Thread(
+                target=self._observed_writer_loop,
+                name='observed-writer',
+                daemon=True,
+            )
+            self._coalesce_thread = thread
+            thread.start()
+
+    def _observed_writer_loop(self):
+        while True:
+            with self._coalesce_cond:
+                while not self._coalesce_pending and not self._coalesce_stop:
+                    self._coalesce_cond.wait()
+                if self._coalesce_stop and not self._coalesce_pending:
+                    return
+                while self._coalesce_pending and not self._coalesce_stop:
+                    now = time.monotonic()
+                    debounce_deadline = self._coalesce_last_at + self._coalesce_debounce_s
+                    max_deadline = self._coalesce_first_at + self._coalesce_max_delay_s
+                    deadline = min(debounce_deadline, max_deadline)
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        break
+                    self._coalesce_cond.wait(timeout=remaining)
+                self._coalesce_pending = False
+                self._coalesce_first_at = 0.0
+                self._coalesce_last_at = 0.0
+                stopping = self._coalesce_stop
+            try:
+                self.save_observed_sessions()
+            except Exception as exc:
+                print('SessionBoard async observed save failed: ' + str(exc)[:200], file=sys.stderr)
+            if stopping:
+                return
+
+    def schedule_observed_save(self):
+        """Schedule a coalesced async save when enabled, or flush synchronously in unit tests."""
+        if not getattr(self, '_observed_async_enabled', False):
+            self.save_observed_sessions()
+            return
+        now = time.monotonic()
+        with self._coalesce_cond:
+            if not self._observed_async_enabled or self._coalesce_stop:
+                run_sync = True
+            else:
+                run_sync = False
+                if not self._coalesce_pending:
+                    self._coalesce_pending = True
+                    self._coalesce_first_at = now
+                self._coalesce_last_at = now
+                self._coalesce_cond.notify_all()
+        if run_sync:
+            self.save_observed_sessions()
+
+    def flush_observed_sessions(self, timeout=5.0):
+        """Synchronously flush all dirty observed-session rows."""
+        cond = getattr(self, '_coalesce_cond', None)
+        if cond is not None:
+            with cond:
+                self._coalesce_pending = False
+                self._coalesce_first_at = 0.0
+                self._coalesce_last_at = 0.0
+        self.save_observed_sessions()
+
+    def stop_async_persistence(self, timeout=5.0):
+        """Stop the background coalesced writer and flush any remaining dirty rows."""
+        cond = getattr(self, '_coalesce_cond', None)
+        thread = None
+        if cond is not None:
+            with cond:
+                self._observed_async_enabled = False
+                self._coalesce_stop = True
+                self._coalesce_pending = False
+                thread = self._coalesce_thread
+                cond.notify_all()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if cond is not None:
+            with cond:
+                if self._coalesce_thread is thread and (thread is None or not thread.is_alive()):
+                    self._coalesce_thread = None
+        self.save_observed_sessions()
+
+    def start_hook_post_executor(self, max_workers=2):
+        """Start the bounded per-session FIFO executor for post-response Hook I/O."""
+        from tatai.core.hook_executor import HookPostResponseExecutor
+        executor = getattr(self, '_hook_executor', None)
+        if executor is None:
+            executor = HookPostResponseExecutor(max_workers=max_workers)
+            self._hook_executor = executor
+        executor.start()
+        return executor
+
+    def drain_hook_post_io(self, timeout=5.0):
+        """Wait for all queued and active post-response Hook I/O tasks to finish."""
+        executor = getattr(self, '_hook_executor', None)
+        if executor is None:
+            return True
+        return executor.drain(timeout=timeout)
+
+    def stop_hook_post_executor(self, timeout=5.0):
+        """Drain and stop the post-response Hook I/O executor."""
+        executor = getattr(self, '_hook_executor', None)
+        if executor is None:
+            return True
+        return executor.stop(timeout=timeout)
+
+    def _save_observed_snapshot_locked(self):
+        raw_rows = [
+            dict(row) for row in self.sessions.values()
+            if not row.get('_worktree_wait_placeholder')
+        ]
+        pending_all = getattr(self, '_pending_observed_deletions', None)
+        if isinstance(pending_all, set):
+            pending_deletions = set(pending_all)
+            pending_all.clear()
+        else:
+            pending_deletions = set()
+        pending_deletions.difference_update(self.sessions.keys())
+        excluded = set(self.excluded_sessions) | pending_deletions
+        dirty_sids = self.sessions.drain_dirty_observed() if isinstance(self.sessions, _TrackedSessionsMap) else set()
+        return raw_rows, pending_deletions, excluded, dirty_sids
+
+    def _restore_observed_dirty(self, dirty_sids, pending_deletions):
+        if not dirty_sids and not pending_deletions:
+            return
+        with self.lock:
+            if dirty_sids and isinstance(self.sessions, _TrackedSessionsMap):
+                self.sessions.restore_dirty_observed(dirty_sids)
+            if pending_deletions:
+                pending = getattr(self, '_pending_observed_deletions', None)
+                if not isinstance(pending, set):
+                    pending = self._pending_observed_deletions = set()
+                pending.update(s for s in pending_deletions if s not in self.sessions)
+
+    def _save_observed_sessions_untracked(self, db_and_wal_signature, file_signature):
+        with self.lock:
+            raw_rows = [
+                dict(row) for row in self.sessions.values()
+                if not row.get('_worktree_wait_placeholder')
+            ]
             pending_deletions = set(getattr(self, '_pending_observed_deletions', ()) or ())
             # Never delete a session that is currently live in memory.
             pending_deletions.difference_update(self.sessions.keys())
             excluded = set(self.excluded_sessions) | pending_deletions
             obs_path = Path(self.observed_sessions_path)
-            if obs_path.name == observed_sessions.STANDARD_FILENAME:
+            save_lock = getattr(self, '_observed_save_lock', None)
+            if save_lock is None:
+                save_lock = self._observed_save_lock = threading.Lock()
+
+        rows_by_sid = {}
+        for row in raw_rows:
+            try:
+                sanitized = observed_sessions.metadata(row)
+            except ValueError:
+                continue
+            rows_by_sid[sanitized['session_id']] = sanitized
+
+        with save_lock:
+            is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
+            if is_sqlite:
                 storage_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
             else:
                 storage_sig = ('json', str(obs_path), file_signature(obs_path))
-            sorted_rows = sorted(rows, key=lambda r: r['session_id'])
-            payload_key = json.dumps(
-                {'rows': sorted_rows, 'excluded': sorted(excluded)},
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
-            if (
-                getattr(self, '_last_observed_save_key', None) == payload_key
-                and getattr(self, '_last_observed_save_sig', None) == storage_sig
-            ):
+
+            prev_map = getattr(self, '_last_saved_observed_map', None)
+            prev_excluded = getattr(self, '_last_saved_observed_excluded', None)
+            prev_sig = getattr(self, '_last_observed_save_sig', None)
+
+            if prev_map is not None and prev_sig == storage_sig:
+                changed_rows = []
+                next_map = dict(prev_map)
+                for sid, item in rows_by_sid.items():
+                    prev_item = prev_map.get(sid)
+                    if prev_item is None:
+                        changed_rows.append(item)
+                        next_map[sid] = item
+                    elif prev_item != item:
+                        # Avoid out-of-order stale snapshots regressing a newer write.
+                        if item.get('updated_at', 0) >= prev_item.get('updated_at', 0):
+                            changed_rows.append(item)
+                            next_map[sid] = item
+                deleted_sids = []
+                for sid in excluded:
+                    if sid not in rows_by_sid and (sid in next_map or sid not in (prev_excluded or ())):
+                        next_map.pop(sid, None)
+                        deleted_sids.append(sid)
+                if not changed_rows and not deleted_sids:
+                    pass
+                elif is_sqlite:
+                    storage.upsert_observed_sessions_delta(
+                        obs_path.parent, changed_rows, deleted=deleted_sids,
+                    )
+                    self._last_saved_observed_map = next_map
+                    self._last_saved_observed_excluded = set(excluded)
+                    self._last_observed_save_sig = (
+                        'sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)),
+                    )
+                else:
+                    observed_sessions.upsert(self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded)
+                    self._last_saved_observed_map = rows_by_sid
+                    self._last_saved_observed_excluded = set(excluded)
+                    self._last_observed_save_sig = ('json', str(obs_path), file_signature(obs_path))
+            else:
+                observed_sessions.upsert(self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded)
+                if is_sqlite:
+                    post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                else:
+                    post_sig = ('json', str(obs_path), file_signature(obs_path))
+                self._last_saved_observed_map = rows_by_sid
+                self._last_saved_observed_excluded = set(excluded)
+                self._last_observed_save_sig = post_sig
+
+        if pending_deletions:
+            with self.lock:
                 if isinstance(getattr(self, '_pending_observed_deletions', None), set):
                     self._pending_observed_deletions.difference_update(pending_deletions)
-                return
-            observed_sessions.upsert(self.observed_sessions_path, rows, excluded=excluded)
-            if isinstance(getattr(self, '_pending_observed_deletions', None), set):
-                self._pending_observed_deletions.difference_update(pending_deletions)
-            if obs_path.name == observed_sessions.STANDARD_FILENAME:
-                post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+
+    def save_observed_sessions(self):
+        from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
+
+        if not isinstance(self.sessions, _TrackedSessionsMap):
+            return Board._save_observed_sessions_untracked(self, db_and_wal_signature, file_signature)
+
+        with self.lock:
+            obs_path = Path(self.observed_sessions_path)
+            save_lock = getattr(self, '_observed_save_lock', None)
+            if save_lock is None:
+                save_lock = self._observed_save_lock = threading.Lock()
+            is_cold = not getattr(self, '_observed_initialized', False)
+            if is_cold:
+                raw_rows, pending_deletions, excluded, dirty_sids = Board._save_observed_snapshot_locked(self)
             else:
-                post_sig = ('json', str(obs_path), file_signature(obs_path))
-            self._last_observed_save_key = payload_key
-            self._last_observed_save_sig = post_sig
+                dirty_sids = self.sessions.drain_dirty_observed()
+                pending_all = getattr(self, '_pending_observed_deletions', None)
+                if isinstance(pending_all, set):
+                    pending_deletions = set(pending_all)
+                    pending_all.clear()
+                else:
+                    pending_deletions = set()
+                pending_deletions.difference_update(self.sessions.keys())
+                if not dirty_sids and not pending_deletions:
+                    return
+                dirty_raw_rows = {}
+                absent_or_excluded = set()
+                for sid in dirty_sids:
+                    row = self.sessions.get(sid)
+                    if (row is not None
+                            and not row.get('_worktree_wait_placeholder')
+                            and sid not in self.excluded_sessions):
+                        dirty_raw_rows[sid] = dict(row)
+                    else:
+                        absent_or_excluded.add(sid)
+
+        if is_cold:
+            rows_by_sid = {}
+            for row in raw_rows:
+                try:
+                    sanitized = observed_sessions.metadata(row)
+                except ValueError:
+                    continue
+                rows_by_sid[sanitized['session_id']] = sanitized
+            restore_sids = set(dirty_sids) | set(rows_by_sid.keys())
+            try:
+                with save_lock:
+                    is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
+                    observed_sessions.upsert(
+                        self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
+                    )
+                    if is_sqlite:
+                        post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                    else:
+                        post_sig = ('json', str(obs_path), file_signature(obs_path))
+                    self._last_saved_observed_map = rows_by_sid
+                    self._last_saved_observed_excluded = set(excluded)
+                    self._last_observed_save_sig = post_sig
+                    self._observed_initialized = True
+            except Exception:
+                Board._restore_observed_dirty(self, restore_sids, pending_deletions)
+                raise
+            return
+
+        dirty_rows = {}
+        for sid, row in dirty_raw_rows.items():
+            try:
+                sanitized = observed_sessions.metadata(row)
+            except ValueError:
+                continue
+            dirty_rows[sanitized['session_id']] = sanitized
+
+        need_full_fallback = False
+        try:
+            with save_lock:
+                is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
+                if is_sqlite:
+                    storage_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                else:
+                    storage_sig = ('json', str(obs_path), file_signature(obs_path))
+
+                prev_map = getattr(self, '_last_saved_observed_map', None)
+                prev_excluded = getattr(self, '_last_saved_observed_excluded', None)
+                prev_sig = getattr(self, '_last_observed_save_sig', None)
+
+                if is_sqlite and prev_map is not None and prev_sig == storage_sig:
+                    changed_rows = []
+                    next_map = dict(prev_map)
+                    for sid, item in dirty_rows.items():
+                        prev_item = prev_map.get(sid)
+                        if prev_item is None:
+                            changed_rows.append(item)
+                            next_map[sid] = item
+                        elif prev_item != item:
+                            # Avoid out-of-order stale snapshots regressing a newer write.
+                            if item.get('updated_at', 0) >= prev_item.get('updated_at', 0):
+                                changed_rows.append(item)
+                                next_map[sid] = item
+                    deleted_ids = sorted(
+                        (pending_deletions | {sid for sid in absent_or_excluded if sid in prev_map})
+                        - dirty_rows.keys()
+                    )
+                    for sid in deleted_ids:
+                        next_map.pop(sid, None)
+                    if changed_rows or deleted_ids:
+                        storage.upsert_observed_sessions_delta(
+                            obs_path.parent, changed_rows, deleted=deleted_ids,
+                        )
+                        self._last_saved_observed_map = next_map
+                        self._last_saved_observed_excluded = (
+                            (set(prev_excluded or ()) | set(deleted_ids)) - dirty_rows.keys()
+                        )
+                        self._last_observed_save_sig = (
+                            'sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)),
+                        )
+                else:
+                    need_full_fallback = True
+        except Exception:
+            Board._restore_observed_dirty(self, dirty_sids, pending_deletions)
+            raise
+
+        if need_full_fallback:
+            with self.lock:
+                raw_rows, fb_pending, excluded, fb_dirty = Board._save_observed_snapshot_locked(self)
+            combined_pending = pending_deletions | fb_pending
+            combined_dirty = dirty_sids | fb_dirty
+            excluded = excluded | combined_pending
+            rows_by_sid = {}
+            for row in raw_rows:
+                try:
+                    sanitized = observed_sessions.metadata(row)
+                except ValueError:
+                    continue
+                rows_by_sid[sanitized['session_id']] = sanitized
+            try:
+                with save_lock:
+                    is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
+                    observed_sessions.upsert(
+                        self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
+                    )
+                    if is_sqlite:
+                        post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                    else:
+                        post_sig = ('json', str(obs_path), file_signature(obs_path))
+                    self._last_saved_observed_map = rows_by_sid
+                    self._last_saved_observed_excluded = set(excluded)
+                    self._last_observed_save_sig = post_sig
+                    self._observed_initialized = True
+            except Exception:
+                Board._restore_observed_dirty(self, combined_dirty, combined_pending)
+                raise
 
     def record_followup_request(self, session_id, request_id):
         """Persist accepted IDs before dispatch so retries cannot deliver twice."""
@@ -345,10 +1222,14 @@ class Board(ThreadingHTTPServer):
     def save_created_threads(self):
         with self.lock:
             created = {
-                sid: task for sid, task in self.sessions.items()
+                sid: dict(task) for sid, task in self.sessions.items()
                 if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
             }
-            ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+            ct_lock = getattr(self, '_created_threads_save_lock', None)
+            if ct_lock is None:
+                ct_lock = self._created_threads_save_lock = threading.Lock()
+        ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+        with ct_lock:
             storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
         persist_observed(self)
 
@@ -405,8 +1286,10 @@ class Board(ThreadingHTTPServer):
         if not isinstance(seen_at, (int, float)) or isinstance(seen_at, bool) or seen_at <= 0:
             return False
         changed = False
+        cleared_unread = False
         with self.lock:
-            if session_id not in self.sessions:
+            task = self.sessions.get(session_id)
+            if task is None:
                 return False
             prev = self.read_markers.get(session_id, 0)
             if seen_at > prev:
@@ -414,6 +1297,14 @@ class Board(ThreadingHTTPServer):
                 rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
                 storage.save_read_marker(rm_dir, session_id, float(seen_at), extra_sources=rm_extra)
                 changed = True
+            if isinstance(task, dict) and task.get('app_unread'):
+                latest = task.get('last_activity_at') or task.get('updated_at') or 0
+                if seen_at >= latest:
+                    task['app_unread'] = False
+                    cleared_unread = True
+                    changed = True
+        if cleared_unread:
+            persist_observed(self)
         if changed:
             self.bump_event_seq()
         return changed
@@ -443,6 +1334,7 @@ class Board(ThreadingHTTPServer):
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
         completed_root = False
+        ignored_removed = False
         with self.lock:
             if session_id in self.excluded_sessions:
                 return
@@ -452,8 +1344,8 @@ class Board(ThreadingHTTPServer):
             current = self.sessions.get(session_id)
             if event == 'task_started':
                 if current is None:
-                    current = {'session_id': session_id, 'title': '未命名任务', 'created_at': when}
-                    self.sessions[session_id] = current
+                    self.sessions[session_id] = {'session_id': session_id, 'title': '未命名任务', 'created_at': when}
+                    current = self.sessions[session_id]
                 if when >= current.get('updated_at', 0):
                     current.pop('completed_at', None)
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
@@ -464,14 +1356,14 @@ class Board(ThreadingHTTPServer):
                     self.excluded_sessions.add(session_id)
                     self.sessions.pop(session_id, None)
                     self.followups.pop(session_id, None)
-                    persist_observed(self)
-                    return
-                if title and current.get('title') in {'未命名任务', 'Untitled task'}:
-                    current['title'] = title
-                if when >= current.get('updated_at', 0):
-                    from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
-                    observe_conflict_guard_user_prompt(self, session_id, title, when)
-                    _clear_settled_followup(self, session_id)
+                    ignored_removed = True
+                else:
+                    if title and current.get('title') in {'未命名任务', 'Untitled task'}:
+                        current['title'] = title
+                    if when >= current.get('updated_at', 0):
+                        from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
+                        observe_conflict_guard_user_prompt(self, session_id, title, when)
+                        _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
                 from tatai.core import team_orchestrator
                 if (not current.get('turn_id') or current['turn_id'] == turn_id) and when >= current.get('updated_at', 0):
@@ -483,6 +1375,8 @@ class Board(ThreadingHTTPServer):
                         completed_root = session_id in pending_cli_followups(self)
 
         persist_observed(self)
+        if ignored_removed:
+            return
         if event in {'task_complete', 'turn_aborted'}:
             wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
@@ -496,6 +1390,7 @@ class Board(ThreadingHTTPServer):
         stats_path = None
         cleaned_model = None
         dispatch_queued_next = False
+        preserve_task_status = bool(values.pop('_preserve_task_status', False))
         if 'model' in values:
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
@@ -529,7 +1424,9 @@ class Board(ThreadingHTTPServer):
                 from tatai.core import team_orchestrator
                 team_root_busy = team_orchestrator.is_team_run_active(session_id)
                 now = time.time()
-                if team_root_busy:
+                if preserve_task_status:
+                    pass
+                elif team_root_busy:
                     task.update(
                         observed_by_board=True,
                         worker_status=values.get('status'),
@@ -552,17 +1449,18 @@ class Board(ThreadingHTTPServer):
                         task['last_error'] = values['error'][:300]
                     elif values.get('status') == 'completed':
                         task.pop('last_error', None)
-                stats_provider = task.get('provider')
-                try:
-                    active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
-                except (sqlite3.Error, OSError):
-                    active_native = task.get('native_session_id')
-                if stats_provider == 'claude' and active_native:
-                    stats_path = claude_sessions.find_transcript(active_native)
-                elif stats_provider == 'antigravity' and active_native:
-                    stats_path = antigravity_sessions.find_transcript(active_native)
-                if not team_root_busy and (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
-                    dispatch_queued_next = True
+                if not preserve_task_status:
+                    stats_provider = task.get('provider')
+                    try:
+                        active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
+                    except (sqlite3.Error, OSError):
+                        active_native = task.get('native_session_id')
+                    if stats_provider == 'claude' and active_native:
+                        stats_path = claude_sessions.find_transcript(active_native)
+                    elif stats_provider == 'antigravity' and active_native:
+                        stats_path = antigravity_sessions.find_transcript(active_native)
+                    if not team_root_busy and (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
+                        dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
             outbox_req_id = state.get('client_request_id')
             outbox_status = state.get('status')
@@ -619,7 +1517,7 @@ class Board(ThreadingHTTPServer):
         root_sid = teams.root_for_worker_session(session_id)
         if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
             self.bump_event_seq()
-        if values.get('status') in {'completed', 'failed'}:
+        if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
             wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
             if not team_orchestrator.is_team_run_active(session_id):
@@ -1164,6 +2062,14 @@ class Board(ThreadingHTTPServer):
             pass
         try:
             self.stop_relay()
+        except Exception:
+            pass
+        try:
+            self.stop_hook_post_executor()
+        except Exception:
+            pass
+        try:
+            self.stop_async_persistence()
         except Exception:
             pass
         try:

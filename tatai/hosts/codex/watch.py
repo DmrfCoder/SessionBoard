@@ -1,6 +1,7 @@
 """Background work for Codex sessions: following the rollout files of open App tasks, the App's task
 names and project labels, settling restored running tasks against the App, and resending board
 follow-ups that provably never reached the App's relay."""
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
@@ -17,39 +18,132 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import clean_automatic_title
 from tatai.hosts.codex.app import app_unread_ids, codex_task
-from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
+from tatai.hosts.codex.transcript import _find_codex_rollout, is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
 from tatai.hosts.origins import apply_session_origin
+
+
+_FULL_ROLLOUT_SWEEP_INTERVAL = 30.0
+_RECENT_DATE_DAYS = 7
+
+
+def _is_stale_date_dir(root_dir, dir_path, cutoff_ord):
+    """True when `dir_path` is a `YYYY/MM/DD` (or `YYYY/MM`) folder strictly older than `cutoff_ord`."""
+    try:
+        rel = Path(dir_path).relative_to(root_dir).parts
+    except ValueError:
+        return False
+    if len(rel) == 3 and all(p.isdigit() for p in rel):
+        try:
+            return date(int(rel[0]), int(rel[1]), int(rel[2])).toordinal() < cutoff_ord
+        except ValueError:
+            return False
+    if len(rel) == 2 and all(p.isdigit() for p in rel):
+        try:
+            year, month = int(rel[0]), int(rel[1])
+            next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+            return (next_month.toordinal() - 1) < cutoff_ord
+        except ValueError:
+            return False
+    return False
+
+
+def _collect_rollout_candidates(board, offsets, active_turns, state):
+    """Discover rollout files modified since `board.observed_since` without stat-ing thousands of stale files every 2s."""
+    sessions_dir = paths.SESSIONS_DIR
+    now_mono = time.monotonic()
+    last_full = float(state.get('last_full_scan_at') or 0.0)
+    full_sweep = last_full == 0.0 or (now_mono - last_full) >= _FULL_ROLLOUT_SWEEP_INTERVAL
+    dir_mtimes = state.setdefault('dir_mtimes', {})
+    cutoff_ts = min(time.time(), float(board.observed_since or time.time())) - _RECENT_DATE_DAYS * 86400.0
+    try:
+        cutoff_ord = datetime.fromtimestamp(cutoff_ts).date().toordinal()
+    except (OSError, OverflowError, ValueError):
+        cutoff_ord = 0
+
+    candidates = []
+    seen_paths = set()
+
+    def consider(path_obj, st, sid):
+        pstr = str(path_obj)
+        if pstr in seen_paths:
+            return
+        seen_paths.add(pstr)
+        offset = offsets.get(path_obj, 0)
+        if st.st_mtime < board.observed_since or st.st_size == offset:
+            return
+        candidates.append((st.st_mtime_ns, pstr, path_obj, st, sid))
+
+    # Fast scan via os.scandir: skip unchanged historical YYYY/MM(/DD) folders between full sweeps.
+    stack = [str(sessions_dir)]
+    while stack:
+        cur = stack.pop()
+        try:
+            cur_mtime = os.stat(cur).st_mtime_ns
+        except OSError:
+            dir_mtimes.pop(cur, None)
+            continue
+        dir_changed = dir_mtimes.get(cur) != cur_mtime
+        if not full_sweep and not dir_changed and cutoff_ord > 0 and _is_stale_date_dir(sessions_dir, cur, cutoff_ord):
+            continue
+        dir_mtimes[cur] = cur_mtime
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            sub = entry.path
+                            if not full_sweep and cutoff_ord > 0 and _is_stale_date_dir(sessions_dir, sub, cutoff_ord):
+                                try:
+                                    sub_mtime = entry.stat(follow_symlinks=False).st_mtime_ns
+                                except OSError:
+                                    continue
+                                if dir_mtimes.get(sub) == sub_mtime:
+                                    continue
+                            stack.append(sub)
+                        else:
+                            match = SESSION_ID_RE.search(entry.name)
+                            if not match:
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            consider(Path(entry.path), st, match.group(1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    if full_sweep:
+        state['last_full_scan_at'] = now_mono
+    else:
+        # Always stat known tracked/active rollout paths even if they live in an older date folder.
+        with board.lock:
+            tracked = list(board.rollout_paths.items())
+        for sid, p in tracked:
+            if not p or str(p) in seen_paths:
+                continue
+            path_obj = Path(p)
+            try:
+                st = path_obj.stat()
+            except OSError:
+                continue
+            consider(path_obj, st, sid)
+
+    return candidates
 
 
 def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=None):
     """Run one incremental rollout scan pass across `paths.SESSIONS_DIR`."""
-    if offsets is None or active_turns is None or stats_by_session is None:
-        state = getattr(board, '_codex_watch_state', None)
-        if not isinstance(state, dict):
-            state = {'offsets': {}, 'active_turns': {}, 'stats_by_session': {}}
-            setattr(board, '_codex_watch_state', state)
-        if offsets is None:
-            offsets = state['offsets']
-        if active_turns is None:
-            active_turns = state['active_turns']
-        if stats_by_session is None:
-            stats_by_session = state['stats_by_session']
+    state = getattr(board, '_codex_watch_state', None)
+    if not isinstance(state, dict):
+        state = {'offsets': {}, 'active_turns': {}, 'stats_by_session': {}}
+        setattr(board, '_codex_watch_state', state)
+    if offsets is None:
+        offsets = state['offsets']
+    if active_turns is None:
+        active_turns = state['active_turns']
+    if stats_by_session is None:
+        stats_by_session = state['stats_by_session']
 
-    candidates = []
-    for (root, _, names) in os.walk(paths.SESSIONS_DIR):
-        for name in names:
-            match = SESSION_ID_RE.search(name)
-            if not match:
-                continue
-            path = Path(root) / name
-            try:
-                stat = path.stat()
-                offset = offsets.get(path, 0)
-                if stat.st_mtime < board.observed_since or stat.st_size == offset:
-                    continue
-            except OSError:
-                continue
-            candidates.append((stat.st_mtime_ns, str(path), path, stat, match.group(1)))
+    candidates = _collect_rollout_candidates(board, offsets, active_turns, state)
 
     # Process older rollout files before newer ones so CLI continuations override earlier files.
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -401,7 +495,7 @@ def refresh_display_metadata(board):
                                 task['last_activity_at'] = next_act
                                 changed = True
                 for session_id in stale_ephemeral_candidates:
-                    if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
+                    if _find_codex_rollout(board, session_id) is not None:
                         continue
                     with board.lock:
                         task = board.sessions.get(session_id)
@@ -414,7 +508,7 @@ def refresh_display_metadata(board):
             with board.lock:
                 transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
             for session_id in transient_ids:
-                if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
+                if _find_codex_rollout(board, session_id) is not None:
                     continue
                 with board.lock:
                     task = board.sessions.get(session_id)

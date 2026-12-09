@@ -2168,7 +2168,35 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-trace-summary{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}
 .team-checkpoint-auto-resume{color:var(--text-secondary);font-size:12px}
 .team-checkpoint-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.team-checkpoint-actions:empty{display:none}
 .team-checkpoint-feedback{flex-basis:100%;margin-top:8px;padding:7px 10px;border-radius:8px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.22);color:#991B1B;font-size:12px;line-height:1.5}
+.team-checkpoint-card.is-design-confirm{flex-direction:column;align-items:stretch;gap:10px;background:linear-gradient(180deg,color-mix(in srgb,var(--bg-surface,#FFFFFF) 94%,#4F46E5),color-mix(in srgb,var(--bg-surface,#FFFFFF) 97%,#2563EB));border-color:#C7D2FE;border-inline-start:3px solid #4F46E5;color:var(--text-primary,#111827)}
+.team-checkpoint-card.is-design-confirm.is-resolved{background:var(--bg-canvas,#F7F8FA);border-color:var(--border-default,#E1E5EC);border-inline-start-color:#94A3B8}
+.team-checkpoint-card.is-design-confirm .team-checkpoint-body{flex:none;gap:8px;white-space:normal}
+.team-checkpoint-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.team-checkpoint-card.is-design-confirm .team-checkpoint-title{color:#3730A3;font-size:13.5px}
+.team-checkpoint-card.is-design-confirm.is-resolved .team-checkpoint-title{color:var(--text-primary,#111827)}
+.team-design-reason-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:620;background:#E0E7FF;color:#3730A3;border:1px solid #C7D2FE;white-space:nowrap}
+.team-design-resolved-badge{margin-inline-start:auto;display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--bg-muted,#F1F3F6);color:var(--text-secondary,#4B5563);border:1px solid var(--border-default,#E1E5EC);white-space:nowrap}
+.team-design-summary{font-size:12.5px;color:var(--text-secondary,#4B5563);line-height:1.5;white-space:pre-line}
+.team-design-proposal{padding:10px 12px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid color-mix(in srgb,#6366F1 18%,var(--border-default,#E1E5EC));color:var(--text-primary,#111827);font-size:13px;line-height:1.55;max-height:360px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.team-design-proposal>:first-child{margin-top:0}
+.team-design-proposal>:last-child{margin-bottom:0}
+.team-design-proposal p,.team-design-proposal ul,.team-design-proposal ol,.team-design-proposal pre,.team-design-proposal blockquote{margin:6px 0}
+.team-design-proposal h1,.team-design-proposal h2,.team-design-proposal h3,.team-design-proposal h4{margin:10px 0 4px;font-size:13.5px;line-height:1.4}
+.team-design-proposal ul,.team-design-proposal ol{padding-inline-start:20px}
+.team-design-wave-preview{border-radius:8px;border:1px solid color-mix(in srgb,#4F46E5 20%,var(--border-default,#E1E5EC));background:color-mix(in srgb,var(--bg-surface,#FFFFFF) 82%,transparent);padding:7px 10px}
+.team-design-wave-summary{cursor:pointer;font-size:12px;font-weight:650;color:#3730A3;user-select:none}
+.team-design-wave-list{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:6px}
+.team-design-wave-row{padding:6px 8px;border-radius:6px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);display:flex;flex-direction:column;gap:3px;font-size:12px}
+.team-design-wave-row-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.team-design-wave-role{color:var(--text-primary,#111827);font-weight:650}
+.team-design-wave-scope{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:600;background:#EEF2FF;color:#4338CA;border:1px solid #C7D2FE}
+.team-design-wave-brief{color:var(--text-secondary,#4B5563);line-height:1.45;overflow-wrap:anywhere}
+.team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send{background:#4F46E5;border-color:#4F46E5;color:#FFFFFF}
+.team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send:hover:not(:disabled){background:#4338CA;border-color:#4338CA}
+.team-design-dismiss-btn{color:var(--text-secondary,#4B5563);border-color:var(--border-strong,#CBD2DC)}
+.team-design-hint{font-size:12px;color:var(--text-secondary,#4B5563);line-height:1.45}
 
 /* Composer @Role Mention Menu & Inline `@` Autocomplete Popover */
 #composer-card{position:relative}
@@ -2443,6 +2471,16 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   }
   .team-gate-card.is-accepted{background:#182c24;border-color:#2f5d45;border-inline-start-color:#4ade80;color:#e5f5eb;--text-secondary:#b9d7c5;--text-primary:#e5f5eb}
   .team-flow-gate-chip.gate-accepted{background:#14532d;color:#dcfce7}
+  .team-checkpoint-card.is-design-confirm{
+    --bg-surface:#182032;--bg-canvas:#141B29;--bg-muted:#222C3E;--bg-hover:#273247;
+    --border-subtle:#2C384E;--border-default:#37455E;--border-strong:#4F607D;--text-primary:#EDF2FB;--text-secondary:#BEC9DA;
+    background:linear-gradient(180deg,#192236,#161E2F);border-color:#3D4E7A;border-inline-start-color:#818CF8;color:#EDF2FB;
+  }
+  .team-checkpoint-card.is-design-confirm.is-resolved{background:#181E29;border-color:#2E3748;border-inline-start-color:#64748B}
+  .team-checkpoint-card.is-design-confirm .team-checkpoint-title,.team-design-wave-summary{color:#C7D2FE}
+  .team-design-reason-pill,.team-design-wave-scope{background:#27315A;color:#C7D2FE;border-color:#43538C}
+  .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send{background:#6366F1;border-color:#6366F1;color:#FFFFFF}
+  .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send:hover:not(:disabled){background:#4F46E5;border-color:#4F46E5}
 }
 @media(max-width:640px){
   .team-gate-ruling-bar{gap:6px;padding:8px 10px}
@@ -2472,6 +2510,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .team-step-summary{flex-wrap:wrap;min-height:42px;padding:7px 10px;gap:4px 6px}
   .team-step-summary .msg-team-model-tag,.team-step-preview,.team-handoff-preview{display:none}
   .team-handoff-head{flex-wrap:wrap;gap:4px 6px}
+  .team-design-proposal{max-height:260px;padding:8px 10px}
+  .team-checkpoint-card.is-design-confirm .team-checkpoint-actions button{min-height:40px}
 }
 /* Single-session sharing modal, guest attribution badge, and read-only guest footer. */
 .guest-msg-badge{
@@ -22194,7 +22234,15 @@ function matchesTeamAction(task, attempt) {
     && (!attempt.previous.prompt_at || (Number(task.prompt_at) || 0) <= Number(attempt.previous.prompt_at));
 }
 
-function overlayTeamAction(task) {
+function overlayTeamAction(task, action = '') {
+  if (action === 'dismiss_checkpoint') {
+    return {
+      ...task,
+      status: task.status === 'running' ? 'completed' : task.status,
+      last_error: '',
+      team: {...task.team, status: 'completed', checkpoint: null, last_error: ''},
+    };
+  }
   return {
     ...task,
     status: 'running',
@@ -22213,7 +22261,7 @@ function applyPendingTeamActions(list, epoch) {
     if (!attempt?.previous) return task;
     if (!matchesTeamAction(task, attempt)) return task;
     attempt.previous = task;
-    attempt.displayed = overlayTeamAction(task);
+    attempt.displayed = overlayTeamAction(task, attempt.action);
     originalTeamActionTasks.set(attempt.displayed, task);
     return attempt.displayed;
   });
@@ -22233,7 +22281,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
   const locked = pendingTeamActions.get(key);
   if (locked && (!locked.until || (Date.now() < locked.until &&
     (task === locked.displayed || (task && locked.previous && matchesTeamAction(task, locked)))))) return;
-  const attempt = {previous: task?.team ? task : null, displayed: null, until: 0};
+  const attempt = {previous: task?.team ? task : null, displayed: null, until: 0, action: body?.action || ''};
   pendingTeamActions.set(key, attempt);
 
   const actionButtons = Array.from(card?.querySelectorAll?.('.team-checkpoint-actions button') || []);
@@ -22253,7 +22301,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
   }
   card?.querySelector?.('.team-checkpoint-feedback')?.remove();
   if (attempt.previous) {
-    attempt.displayed = overlayTeamAction(task);
+    attempt.displayed = overlayTeamAction(task, attempt.action);
     originalTeamActionTasks.set(attempt.displayed, task);
     tasks[index] = attempt.displayed;
   }
@@ -22288,6 +22336,8 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
     if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
       tasks[at] = {...attempt.previous, team: data.team};
       pendingTeamActions.delete(key);
+      restoreButtons();
+    } else if (body?.action === 'dismiss_checkpoint' && !data.team) {
       restoreButtons();
     }
     if (sameView()) {
@@ -22329,6 +22379,18 @@ async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = ''
     ...ui,
     label: ui?.bypassStageBudget === true ? '本轮免拦继续中…' : checkingDesktop ? '检测桌面端连接中…' : '继续执行中…',
     fallback: '继续执行失败',
+  });
+}
+
+async function dismissDesignCheckpoint(sessionId, checkpointId = '', opts = null) {
+  const task = Array.isArray(tasks) ? tasks.find(item => item.session_id === sessionId) : null;
+  const cpId = checkpointId || task?.team?.checkpoint?.checkpoint_id || '';
+  const body = {action: 'dismiss_checkpoint'};
+  if (cpId) body.checkpoint_id = cpId;
+  return runTeamAction(sessionId, body, {
+    ...opts,
+    label: '正在结束本轮…',
+    fallback: '结束本轮失败',
   });
 }
 
@@ -22732,6 +22794,116 @@ function formatTeamStageBudgetSummary(cp) {
   return parts.join('，');
 }
 
+const DESIGN_CONFIRM_REASON_LABELS = {
+  premise_flip: '前提变更',
+  cross_boundary_contract: '跨端契约变更',
+  architecture_choice: '架构选型',
+  plan_promised: '先确认方案',
+  plan_only: '方案确认',
+  uncommitted_escalation: '升级前确认',
+  explicit_confirm_design: '方案确认',
+};
+
+function designConfirmReasonLabel(reason) {
+  return Object.hasOwn(DESIGN_CONFIRM_REASON_LABELS, reason)
+    ? DESIGN_CONFIRM_REASON_LABELS[reason]
+    : '方案确认';
+}
+
+function normalizeTeamMention(raw, fallback = '3-1') {
+  const cleaned = String(raw || '').trim().replace(/^@/, '');
+  return cleaned || fallback;
+}
+
+function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId) {
+  const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
+    && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
+  const designReason = tm.design_gate_reason ?? (cpMatched ? activeCp.design_gate_reason : '') ?? '';
+  const designProposal = typeof tm.design_proposal === 'string'
+    ? tm.design_proposal
+    : (cpMatched && typeof activeCp.design_proposal === 'string' ? activeCp.design_proposal : '');
+  const wavePreview = Array.isArray(tm.pending_wave_preview)
+    ? tm.pending_wave_preview
+    : (cpMatched && Array.isArray(activeCp.pending_wave_preview) ? activeCp.pending_wave_preview : []);
+
+  const head = document.createElement('div');
+  head.className = 'team-checkpoint-head';
+  const title = document.createElement('span');
+  title.className = 'team-checkpoint-title';
+  title.textContent = '方案待确认';
+  const reasonPill = document.createElement('span');
+  reasonPill.className = 'team-design-reason-pill';
+  reasonPill.textContent = designConfirmReasonLabel(designReason);
+  head.append(title, reasonPill);
+  if (!isCurrentPause) {
+    const resolved = document.createElement('span');
+    resolved.className = 'team-design-resolved-badge';
+    resolved.textContent = '已处理';
+    head.append(resolved);
+  }
+  textWrap.append(head);
+
+  const summaryText = String(item?.text || tm.reason || '').trim();
+  if (summaryText && summaryText !== designProposal.trim()) {
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'team-design-summary';
+    summaryEl.textContent = summaryText;
+    textWrap.append(summaryEl);
+  }
+
+  if (designProposal.trim()) {
+    const proposal = document.createElement('div');
+    proposal.className = 'team-design-proposal markdown';
+    if (typeof renderMarkdown === 'function') {
+      renderMarkdown(proposal, designProposal, [], {sessionId});
+    } else {
+      proposal.textContent = designProposal;
+    }
+    textWrap.append(proposal);
+  }
+
+  if (Array.isArray(wavePreview) && wavePreview.length > 0) {
+    const details = document.createElement('details');
+    details.className = 'team-design-wave-preview';
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.className = 'team-design-wave-summary';
+    summary.textContent = `待派发编码任务（${wavePreview.length} 项）`;
+    const list = document.createElement('ul');
+    list.className = 'team-design-wave-list';
+    for (const rowItem of wavePreview) {
+      if (!rowItem || typeof rowItem !== 'object') continue;
+      const li = document.createElement('li');
+      li.className = 'team-design-wave-row';
+      const rowHead = document.createElement('div');
+      rowHead.className = 'team-design-wave-row-head';
+      const roleEl = document.createElement('strong');
+      roleEl.className = 'team-design-wave-role';
+      const rawMention = rowItem.mention || rowItem.role_id || '';
+      const mentionText = rawMention ? `@${normalizeTeamMention(rawMention, rawMention)}` : '';
+      roleEl.textContent = [mentionText, rowItem.role_name || ''].filter(Boolean).join(' · ') || '编码成员';
+      rowHead.append(roleEl);
+      const scopeLabel = [rowItem.slice, rowItem.scope].filter(Boolean).join(' · ');
+      if (scopeLabel) {
+        const scopeTag = document.createElement('span');
+        scopeTag.className = 'team-design-wave-scope';
+        scopeTag.textContent = scopeLabel;
+        rowHead.append(scopeTag);
+      }
+      li.append(rowHead);
+      if (rowItem.brief) {
+        const briefEl = document.createElement('div');
+        briefEl.className = 'team-design-wave-brief';
+        briefEl.textContent = String(rowItem.brief);
+        li.append(briefEl);
+      }
+      list.append(li);
+    }
+    details.append(summary, list);
+    textWrap.append(details);
+  }
+}
+
 function renderTeamEventCard(item, sessionId) {
   const tm = item.team_meta || {};
   if (tm.kind === 'mode_divider') {
@@ -22792,8 +22964,11 @@ function renderTeamEventCard(item, sessionId) {
     return card;
   }
 
-  if (tm.kind === 'checkpoint') {
-    const cpKind = tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
+  if (tm.kind === 'checkpoint' || tm.kind === 'design_confirm') {
+    const cpKind = tm.kind === 'design_confirm'
+      ? 'design_confirm'
+      : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
+    const isDesignConfirm = cpKind === 'design_confirm';
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isServiceRestart = cpKind === 'service_restart';
     const isConvergencePause = cpKind === 'convergence_guard';
@@ -22808,10 +22983,14 @@ function renderTeamEventCard(item, sessionId) {
       card.hidden = true;
       return card;
     }
-    card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+    card.className = 'team-checkpoint-card'
+      + (isDesignConfirm ? ' is-design-confirm' + (!isCurrentPause ? ' is-resolved' : '') : '')
+      + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isServiceRestart) {
+    if (isDesignConfirm) {
+      renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId);
+    } else if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
@@ -22914,8 +23093,30 @@ function renderTeamEventCard(item, sessionId) {
     }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
+    let designHint = null;
     if (isCurrentPause) {
-      if (isServiceRestart) {
+      if (isDesignConfirm) {
+        const cpId = tm.checkpoint_id || activeCp?.checkpoint_id || '';
+        const mention = normalizeTeamMention(
+          tm.design_coordinator_mention || activeCp?.design_coordinator_mention || tm.next_role_mention || '3-1',
+        );
+        const confirmBtn = document.createElement('button');
+        confirmBtn.type = 'button';
+        confirmBtn.className = 'send';
+        confirmBtn.dataset.action = 'confirm-design';
+        confirmBtn.textContent = '确认方案并开始编码';
+        confirmBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: confirmBtn, card}));
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'subtle-button team-design-dismiss-btn';
+        dismissBtn.dataset.action = 'dismiss-design';
+        dismissBtn.textContent = '暂不编码，结束本轮';
+        dismissBtn.addEventListener('click', () => dismissDesignCheckpoint(sessionId, cpId, {btn: dismissBtn, card}));
+        act.append(confirmBtn, dismissBtn);
+        designHint = document.createElement('div');
+        designHint.className = 'team-design-hint';
+        designHint.textContent = `或直接在下方输入修改意见，将直达 @${mention} 调整方案`;
+      } else if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -22985,7 +23186,8 @@ function renderTeamEventCard(item, sessionId) {
         act.append(btn);
       }
     }
-    card.append(textWrap, act);
+    if (designHint) card.append(textWrap, act, designHint);
+    else card.append(textWrap, act);
     return card;
   }
 
@@ -23552,6 +23754,10 @@ function teamStateSummaryText(task) {
   const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
   if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    if (cp.kind === 'design_confirm') {
+      const mention = normalizeTeamMention(cp.design_coordinator_mention || cp.next_role_mention || '3-1');
+      return `方案待确认：请确认上方方案后开始编码，或输入修改意见直达 @${mention} 调整。`;
+    }
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
       const nextTarget = cp.next_role_mention
@@ -24411,10 +24617,11 @@ function buildTeamFlowModel(task, msgs) {
     }
   } else if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    const isDesignConfirm = cp.kind === 'design_confirm';
     const isHopLimitPause = cp.kind === 'hop_limit_guard';
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
-    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
+    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -24422,25 +24629,26 @@ function buildTeamFlowModel(task, msgs) {
       ? '安全上限触顶 · 待追加'
       : (cp.hop_limit_kind === 'stage_budget' ? '阶段闸门触发 · 待确认' : '预算触顶 · 待追加');
     const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
-    const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === (cp.blocked_role_mention || cp.next_role_mention));
+    const pausedMention = cp.blocked_role_mention || cp.next_role_mention || (isDesignConfirm ? normalizeTeamMention(cp.design_coordinator_mention || '3-1') : '');
+    const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === pausedMention);
     const pausedLevel = teamRoleLevel(cp.routing_meta) || teamRoleLevel(cp) || teamRoleLevel(pausedRole);
     if (pausedRole?.id) visitedIds.add(pausedRole.id);
     if (nodes.length > 0) {
-      nodes.push(teamFlowHandoffArrow(pendingHandoff?.escalate ? pendingHandoff : null, '暂停等待处理'));
+      nodes.push(teamFlowHandoffArrow(pendingHandoff?.escalate ? pendingHandoff : null, isDesignConfirm ? '方案待确认' : '暂停等待处理'));
     }
     nodes.push({
       type: 'node',
       state: 'paused',
       role_id: pausedRole?.id || pausedRoleId,
-      role_name: cp.blocked_role_name || cp.next_role_name || pausedRole?.name || '下一角色',
-      mention: cp.blocked_role_mention || cp.next_role_mention || pausedRole?.mention || '',
+      role_name: cp.blocked_role_name || cp.next_role_name || pausedRole?.name || (isDesignConfirm ? '方案设计' : '下一角色'),
+      mention: pausedMention || pausedRole?.mention || '',
       host: cp.blocked_host || pausedRole?.host || 'codex',
       color: pausedRole?.color || '',
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
-      title: cp.reason || '当前阶段已暂停等待确认',
+      subtext: isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      title: cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
     });
   }
 
@@ -24558,7 +24766,10 @@ function buildTeamFlowModel(task, msgs) {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
-    if (cpKind === 'service_restart') {
+    if (cpKind === 'design_confirm') {
+      const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
+      headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
+    } else if (cpKind === 'service_restart') {
       headline = `重启恢复中：等待宿主就绪后自动从「${who}」续跑`;
     } else if (cpKind === 'hop_limit_guard') {
       headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
@@ -28970,8 +29181,10 @@ function renderClaudeComposer(task,action){
   const showSendLabel=sendButtonBusy&&(typeof followupSendingLabel==='function'?followupSendingLabel(task?.session_id):(typeof busySlow==='undefined'||busySlow));
   action.textContent=confirming?'正在处理需求确认…':switchingTransport?'正在切换通道…':!typed&&stopAction?.busy?stopAction.label:sendButtonBusy?(showSendLabel?'发送中…':'发送'):showLegacyCancel?(cancelingQueue?'正在取消排队…':'取消排队'):canForceStop?'强制结束':stoppable?(stoppingBusy||stopping?'正在停止…':'停止'):'发送';
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
-  if(task?.team?.enabled){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+  const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
+  const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
+  if(task?.team?.enabled||designConfirmPaused){
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{

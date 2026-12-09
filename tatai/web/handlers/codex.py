@@ -229,10 +229,10 @@ class CodexHandlers:
                 session_row['effort'] = effort
             with self.server.lock:
                 self.server.sessions[session_id] = session_row
-                try:
-                    self.server.save_created_threads()
-                except OSError:
-                    pass
+            try:
+                self.server.save_created_threads()
+            except OSError:
+                pass
             if bridge is not None:
                 bridge.prompt = question
                 followup_row = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'bridge': bridge}

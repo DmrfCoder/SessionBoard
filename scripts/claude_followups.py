@@ -360,6 +360,20 @@ class Waits:
             return [dict(t) for t in self.tickets.values() if t['session_id'] == session_id
                     and (kind is None or t['kind'] == kind) and t['result'] is None and now <= t['deadline']]
 
+    def pending_session_ids(self, kind=None):
+        """Return session IDs that currently have an undecided, unexpired wait ticket."""
+        now = time.time()
+        with self.lock:
+            self._expire(now)
+            return {
+                t['session_id']
+                for t in self.tickets.values()
+                if t.get('session_id')
+                and (kind is None or t.get('kind') == kind)
+                and t.get('result') is None
+                and now <= t['deadline']
+            }
+
 
 # ---------------------------------------------------------------- Hook outputs
 

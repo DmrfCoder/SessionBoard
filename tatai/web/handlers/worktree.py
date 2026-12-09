@@ -624,14 +624,18 @@ def restore_cleaned_worktree_cwd(board, sid, *, record=None):
     if (not record or not record['managed_by_tower'] or record['status'] != 'cleaned'
             or Path(record['worktree_path']).exists() or not Path(record['repo_root']).is_dir()):
         return False
+    updated = False
     with board.lock:
         task = board.sessions.get(sid)
         if not task:
             return False
         if task.get('cwd') == record['worktree_path']:
             task['cwd'] = record['repo_root']
-            board.save_created_threads()
-        return task.get('cwd') == record['repo_root']
+            updated = True
+        restored = task.get('cwd') == record['repo_root']
+    if updated:
+        board.save_created_threads()
+    return restored
 
 
 def _active_sessions(board):

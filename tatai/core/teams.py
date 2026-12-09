@@ -75,6 +75,11 @@ _STEP_STATUS_SCAN_RE = re.compile(
     r'|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
 )
+_DESIGN_CONFIRM_SCAN_RE = re.compile(
+    r'''(?P<tag><tower-design-confirm\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*?)(?:/>|>(?P<body>.*?)</tower-design-confirm\s*>))'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.IGNORECASE,
+)
 _PROBE_SCAN_RE = re.compile(
     r'''<tower-(?P<kind>probe|delegate|verdict)(?P<attrs>(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?)>'''
     r'(?P<body>.*?)</tower-(?P=kind)\s*>|' + _INLINE_CODE_PATTERN,
@@ -2779,6 +2784,176 @@ def is_acceptance_query(text):
     return False
 
 
+TURN_COMMITMENT_AUTHORIZED = 'authorized'
+TURN_COMMITMENT_PLAN_ONLY = 'plan_only'
+TURN_COMMITMENT_UNCOMMITTED = 'uncommitted'
+
+_COLLOQUIAL_REPAIR_EDIT_RE = re.compile(
+    r'(?:修(?:复|掉|好|一下|下)|改(?:代码|掉|好|一下|下|完)|写(?:代码|单测|脚本|接口|功能)|'
+    r'加(?:个|一个|一下|下)?(?:功能|字段|接口|支持|校验|单测))'
+)
+_PLAN_CHOICE_EXEC_RE = re.compile(
+    r'按(?:方案|选项|计划|上述|这个|这套|[A-Za-z0-9一二三四五1-9]+)?[^\n，,。；;]{0,12}'
+    r'(?:开始|直接)?(?:实施|执行|实现|落地|改|做|推进|编码)'
+)
+_EN_EXEC_IMPERATIVE_RE = re.compile(
+    r'^(?:please\s+)?(?:go\s+ahead\s+and\s+)?'
+    r'(?:fix|implement|refactor|update|modify|change|edit|patch|add|write|create|build|deploy|ship|apply|migrate|execute|run)\b',
+    re.IGNORECASE,
+)
+_DIRECT_IMPL_MANDATE_RE = re.compile(
+    r'(?:设计并)?实现(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,16}的?(?:方案|思路|可行性|复杂度|评估|对比|讨论|探讨))'
+    r'|(?:核验|验收|测试|验证)[^\n，,。；;]{0,16}结单'
+)
+_DECLARATIVE_NEED_RE = re.compile(r'^(?:(?:我|我们|这(?:个|项)?需求|该需求|本需求|系统|方案|这里|目前|现在)(?:还|也)?需要)')
+_DIAGNOSTIC_LOOK_CLAUSE_RE = re.compile(
+    r'^(?:(?:你|我|麻烦|请|帮我)(?:再|先)?|再|先)?(?:看看|看下|看一眼|查(?:一下|下|看)|了解(?:一下|下))'
+)
+_DIAGNOSTIC_LOOK_INLINE_EXEC_RE = re.compile(
+    r'(?:并|然后|之后|完了?)\s*(?:直接|马上|立刻)?(?:修|改|写|加|实施|执行|落地|实现)'
+)
+_EN_DIAGNOSTIC_LOOK_RE = re.compile(
+    r'^(?:please\s+)?(?:check|inspect|look\s+at|review)\s+(?:how|the\s+existing|current)\b',
+    re.IGNORECASE,
+)
+_PLAN_RECHECK_RE = re.compile(
+    r'(?:再|然后)?(?:给|发)?我?(?:看看|看下|看一眼|过一下|review|确认一下)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
+    r'|(?:看下|看看|确认)(?:修改后的)?(?:方案|设计)'
+    r'|修改后的方案',
+    re.IGNORECASE,
+)
+_EXPLICIT_DESIGN_DEFER_RE = re.compile(
+    _DEFER_CODING_RE.pattern
+    + r'|先出(?:一版|个)?方案(?:再|确认|看|，|,|。|$)'
+    + r'|先给(?:我)?(?:出|看)(?:一版|个)?方案'
+    + r'|\bplan\s+only\b'
+    + r'|\bdon[\'’]?t\s+(?:edit|modify|change|code|implement|write)\b'
+    + r'|\bdo\s+not\s+(?:edit|modify|change|code|implement|write)\b',
+    re.IGNORECASE,
+)
+_DESIGN_CANCEL_RE = re.compile(
+    r'(?:不用改了|暂不编码|先不改代码|取消实施|暂缓编码|不改了|先不做了|取消这次|^cancel$|\bcancel\b(?:\s+(?:implementation|coding))?)',
+    re.IGNORECASE,
+)
+_DESIGN_OPTION_SELECTOR_RE = re.compile(
+    r'(?:(?:选|用|改用|换|走|采用|采纳|按|照)\s*(?:第\s*)?(?:方案|选项|备选|计划|路线|option|plan)\s*[A-Za-z0-9一二三四五六七八九十]+'
+    r'|(?:方案|选项|option|plan)\s*[A-Za-z0-9一二三四五六七八九十]+)',
+    re.IGNORECASE,
+)
+_PURE_DESIGN_APPROVAL_RE = re.compile(
+    r'^(?:(?:好的?|可以|行|没问题|同意|认可|确认|批准|放行|收到|ok|okay|lgtm|approved?|confirmed?)[，,\s]*)*'
+    r'(?:(?:按(?:(?:这个|这套|此|原|上述)?方案|这个|这套|此|上述)(?:设计|思路)?|照(?:这个|此)|就这么|就这样)(?:开始)?(?:改|做|实施|执行|推进|落地|办)?'
+    r'|(?:确认|同意|可以)?(?:开始)?(?:改|编码|实施|执行|推进|落地)|同意|确认|批准|放行)(?:吧|了)?$',
+    re.IGNORECASE,
+)
+
+
+def has_execution_mandate(text):
+    """Return True when text contains a clear non-question, non-deferred execution/edit mandate."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return False
+    if _PLAN_RECHECK_RE.search(cleaned):
+        return False
+    if _has_imperative_execution_clause(cleaned):
+        return True
+    for sentence in _split_query_sentences(cleaned):
+        sentence_is_feasibility = bool(
+            _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
+        )
+        for clause in _split_query_clauses(sentence):
+            if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
+                if not (re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause)):
+                    continue
+            if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+                continue
+            if re.search(r'(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再)', clause):
+                continue
+            if re.match(r'^(?:我|我们)(?:要|得|需要)?先', clause) and (
+                _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
+            ):
+                continue
+            if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+                continue
+            if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) and not _DIAGNOSTIC_LOOK_INLINE_EXEC_RE.search(clause):
+                continue
+            if (
+                _COLLOQUIAL_REPAIR_EDIT_RE.search(clause)
+                or _PLAN_CHOICE_EXEC_RE.search(clause)
+                or _EN_EXEC_IMPERATIVE_RE.match(clause)
+                or (_DIRECT_IMPL_MANDATE_RE.search(clause) and not _DECLARATIVE_NEED_RE.match(clause))
+            ):
+                return True
+    return False
+
+
+def has_diagnostic_look_clause(text):
+    """Return True for clause-leading inspection/read-first prompts without an execution mandate."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned or has_execution_mandate(cleaned):
+        return False
+    for sentence in _split_query_sentences(cleaned):
+        for clause in _split_query_clauses(sentence):
+            if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) or _EN_DIAGNOSTIC_LOOK_RE.match(clause):
+                return True
+    return False
+
+
+def classify_turn_commitment(
+    text,
+    *,
+    prior_turn_was_proposal=False,
+    pending_design_confirm=False,
+    is_internal_execution=False,
+):
+    """Classify user speech-act commitment into `authorized`, `plan_only`, or `uncommitted`."""
+    if is_internal_execution:
+        return TURN_COMMITMENT_AUTHORIZED
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return TURN_COMMITMENT_UNCOMMITTED
+    if _PLAN_RECHECK_RE.search(cleaned):
+        return TURN_COMMITMENT_PLAN_ONLY
+    defer_match = None
+    for match in _EXPLICIT_DESIGN_DEFER_RE.finditer(cleaned):
+        defer_match = match
+    if defer_match is not None:
+        tail = cleaned[defer_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            return TURN_COMMITMENT_PLAN_ONLY
+    from tatai.core import goal_anchor
+    if pending_design_confirm or prior_turn_was_proposal:
+        if not goal_anchor.is_substantive_goal(cleaned) or goal_anchor.is_short_choice_approval(cleaned):
+            return TURN_COMMITMENT_AUTHORIZED
+    if has_execution_mandate(cleaned):
+        return TURN_COMMITMENT_AUTHORIZED
+    if (
+        is_planning_or_discussion_prompt(cleaned)
+        or is_acceptance_query(cleaned)
+        or has_diagnostic_look_clause(cleaned)
+    ):
+        return TURN_COMMITMENT_PLAN_ONLY
+    return TURN_COMMITMENT_UNCOMMITTED
+
+
+def classify_design_confirm_reply(text, *, has_pending_wave=False):
+    """Classify a user composer reply while paused at a `design_confirm` checkpoint."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return 'approve'
+    if _DESIGN_CANCEL_RE.search(cleaned) and not has_execution_mandate(cleaned):
+        return 'cancel'
+    from tatai.core import goal_anchor
+    normalized_bare = re.sub(r'[\s。！!~～]+$', '', cleaned)
+    has_alt_choice = bool(has_pending_wave and _DESIGN_OPTION_SELECTOR_RE.search(cleaned))
+    if not has_alt_choice and not _PLAN_RECHECK_RE.search(cleaned):
+        if not goal_anchor.is_substantive_goal(cleaned) or _PURE_DESIGN_APPROVAL_RE.match(normalized_bare):
+            return 'approve'
+    if classify_turn_commitment(cleaned, pending_design_confirm=True) == TURN_COMMITMENT_AUTHORIZED:
+        return 'approve_with_revision'
+    return 'revise'
+
+
 def extract_user_acceptance_items(text):
     """Pick explicit acceptance criteria from a user turn without making model calls."""
     text = strip_team_envelopes(text)
@@ -4214,6 +4389,33 @@ def extract_and_strip_step_status(text) -> tuple[str | None, str]:
     return (status, cleaned)
 
 
+def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
+    """Extract `<tower-design-confirm/>` or `<tower-design-confirm>...</tower-design-confirm>` outside code."""
+    raw = text if isinstance(text, str) else ''
+    if '<tower-design-confirm' not in raw.lower():
+        return (False, '', raw)
+    matches = list(_iter_control_matches(raw, _DESIGN_CONFIRM_SCAN_RE, 'tag'))
+    if not matches:
+        return (False, '', raw)
+    summary = ''
+    parts = []
+    pos = 0
+    for match in matches:
+        body = (match.group('body') or '').strip()
+        if body:
+            summary = body[:1200].strip()
+        elif not summary:
+            attrs = _parse_tag_attrs(match.group('attrs'))
+            attr_sum = ' '.join((attrs.get('summary') or '').split())[:1200].strip()
+            if attr_sum:
+                summary = attr_sum
+        parts.append(raw[pos:match.start()])
+        pos = match.end()
+    parts.append(raw[pos:])
+    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', ''.join(parts)).strip()
+    return (True, summary, cleaned)
+
+
 def strip_acceptance_tags(text):
     text = SPEC_TAG_RE.sub('', text)
     text = ACCEPTANCE_TAG_RE.sub('', text)
@@ -4334,6 +4536,7 @@ def clean_display_reply(text):
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
     _, s = extract_and_strip_step_status(s)
+    _, _, s = extract_and_strip_design_confirm(s)
     s = DELEGATE_TAG_RE.sub('', s)
     s = WAIT_TAG_RE.sub('', s)
     s = VERDICT_TAG_RE.sub(lambda m: f"\n\n> **评审结论（{m.group(1).upper()}）**：{m.group(2).strip()}", s)
@@ -4525,11 +4728,20 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
             if include_parallel:
                 row.append(parallel_meta)
             if include_routing:
-                row.append({
+                routing_info = {
                     'level': normalize_role_level(attrs.get('level')),
                     'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
                     **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
-                })
+                }
+                raw_confirm = attrs.get('confirm_design', '').strip().lower()
+                if raw_confirm in {'1', 'true', 'yes'}:
+                    routing_info['confirm_design'] = True
+                elif raw_confirm in {'0', 'false', 'no'}:
+                    routing_info['confirm_design'] = False
+                esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
+                if esc_reason:
+                    routing_info['escalation_reason'] = esc_reason
+                row.append(routing_info)
             delegations.append(tuple(row))
     return delegations
 
@@ -5116,6 +5328,7 @@ def build_worker_prompt_with_delta(
     prior_review_findings=None,
     review_diff_truncated=False,
     review_snapshot_incremental=False,
+    design_confirm_mode=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -5222,6 +5435,12 @@ def build_worker_prompt_with_delta(
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
+    if is_coordinator and design_confirm_mode:
+        parts.append(
+            "【方案确认门禁 · 本步只读规划】本步允许自由委派只读调研或规划（mode=\"research\" / mode=\"plan\"），严禁修改源码或直接启动编码波次。\n"
+            "请先面向用户呈现精简方案（已核实事实、协议/Schema 契约变更、关键取舍与影响文件边界）：\n"
+            "• 纯方案探讨可附 <tower-design-confirm/> 暂停等待用户拍板；或直接输出 <tower-spec> 与首波编码 <tower-delegate>（编排器会在执行首个写入工单前自动暂停并呈报方案，待确认后再放行编码）。"
+        )
     is_review_step = (
         action == 'review'
         or (not action and bool(role_spec.get('review_gate')))
@@ -5373,6 +5592,9 @@ def build_worker_prompt_with_delta(
                 f'一次性交棒 @{coord["mention"]} 压平 2–3 波并行闭环，让 @{coord["mention"]} 无需重复摸底。'
                 f'本轮仅可升级一次，交棒后由 @{coord["mention"]} 接管到交付。'
                 f'升级任务编码完成后，由 @{coord["mention"]} 以 mode="review" 委派你独立只读审查并回报。'
+                '若用户未直接授权改码、摸底发现前提翻转或跨端协议/Schema 契约变更、或你曾承诺先给方案再改，'
+                '请在升级标签附 confirm_design="true" 与 escalation_reason="premise_flip|cross_boundary_contract|architecture_choice|plan_promised"。'
+                '决定升级交棒的同一回复严禁承诺“马上/立即再回复”。'
             )
         parts.append(first_line_protocol)
     elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id:

@@ -1039,7 +1039,7 @@ class TeamLevelTests(unittest.TestCase):
             self.assertIn('交棒草稿已拦截', instruction)
             return '架构交付完成', None
 
-        self._start_turn(board, worker, prompt='统一双端契约')
+        self._start_turn(board, worker, prompt='请实现统一双端契约')
         self.assertEqual(roles_called, ['2-2', '3-1', '2-2', '3-1', '3-1'])
         entries = teams.list_ledger_entries(self.sid)
         upgrade, = [e for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('escalated')]
@@ -1086,7 +1086,7 @@ class TeamLevelTests(unittest.TestCase):
                 )
             return '已核对并回报', None
 
-        self._start_turn(board, worker, prompt='统一双端契约')
+        self._start_turn(board, worker, prompt='请实现统一双端契约')
         self.assertEqual(calls, [
             ('2-2', None), ('operator', None), ('2-2', None), ('qa', None), ('2-2', None),
             ('3-1', 'escalate'), ('2-2', 'plan'), ('2-2', 'review'), ('3-1', None),
@@ -1111,7 +1111,7 @@ class TeamLevelTests(unittest.TestCase):
             self.assertIn('契约修改完成', instruction)
             return '架构交付完成', None
 
-        self._start_turn(board, worker, prompt='统一双端契约')
+        self._start_turn(board, worker, prompt='请实现统一双端契约')
         if pause_child:
             checkpoint = teams.public_session_info(self.sid)['checkpoint']
             self.assertEqual(checkpoint['dynamic_coordinator_role_id'], '3-1')
@@ -1219,7 +1219,7 @@ class TeamLevelTests(unittest.TestCase):
                 return '<tower-delegate to="2-1" mode="code">实现架构方案</tower-delegate>', None
             raise InterruptedError('子任务停止')
 
-        self._start_turn(board, interrupted_worker, prompt='复杂需求', expected_error='子任务停止')
+        self._start_turn(board, interrupted_worker, prompt='请实施这个复杂需求', expected_error='子任务停止')
 
         def retry_worker(role, prompt, instruction):
             self.assertEqual(role['id'], '3-1')
@@ -1228,7 +1228,7 @@ class TeamLevelTests(unittest.TestCase):
             self.assertNotIn('phase_label', role)
             return '恢复并交付', None
 
-        self._start_turn(board, retry_worker, prompt='复杂需求', record_user_entry=False)
+        self._start_turn(board, retry_worker, prompt='请实施这个复杂需求', record_user_entry=False)
         replies = [entry['meta'] for entry in teams.list_ledger_entries(self.sid)
                    if entry['entry_kind'] == 'role_reply' and entry['role_id'] == '3-1']
         self.assertEqual([meta.get('action_mode') for meta in replies], ['escalate', None])

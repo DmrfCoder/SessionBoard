@@ -1,14 +1,18 @@
 """Codex rollouts: reading the JSONL session files and turning them into the board's transcript."""
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
+import threading
+import time
 
 from app_native_bridge import delegated_prompt
 import cli_continuations
 from inline_images import capture_images
 
 from tatai import paths
+from tatai.core.ids import SESSION_ID_RE
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, editable_prompt, presented_prompt
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
@@ -540,11 +544,150 @@ def _read_codex_file_items(board, cache_key, path):
     return _copy_codex_items(entry)
 
 
+_ROLLOUT_INDEX_LOCK = threading.Lock()
+_ROLLOUT_INDEX = {}  # str(sessions_dir) -> {'dir_mtimes': dict, 'by_dir': dict, 'by_id': dict, 'checked_at': float}
+_ROLLOUT_INDEX_RECHECK_SECONDS = 0.5
+
+
+def _scan_single_rollout_dir(dir_path):
+    """Return `(subdirs, files)` from one directory via `os.scandir`."""
+    subdirs = []
+    files = {}
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(entry.path)
+                    elif entry.name.endswith('.jsonl') and entry.is_file(follow_symlinks=False):
+                        files[entry.name] = Path(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return [], {}
+    return subdirs, files
+
+
+def _refresh_rollout_index(sessions_dir, *, force=False):
+    """Incrementally maintain a directory-mtime-indexed rollout map under `sessions_dir`."""
+    root_str = str(sessions_dir)
+    now = time.monotonic()
+    with _ROLLOUT_INDEX_LOCK:
+        state = _ROLLOUT_INDEX.get(root_str)
+        if state is not None and not force and (now - state['checked_at']) < _ROLLOUT_INDEX_RECHECK_SECONDS:
+            return state
+        dir_mtimes = dict(state['dir_mtimes']) if state else {}
+        by_dir = {k: dict(v) for k, v in state['by_dir'].items()} if state else {}
+        by_id = dict(state['by_id']) if state else {}
+
+    try:
+        root_mtime = os.stat(root_str).st_mtime_ns
+    except OSError:
+        empty = {'dir_mtimes': {}, 'by_dir': {}, 'by_id': {}, 'checked_at': now}
+        with _ROLLOUT_INDEX_LOCK:
+            _ROLLOUT_INDEX[root_str] = empty
+        return empty
+
+    if not dir_mtimes:
+        # Initial full build via fast os.scandir DFS.
+        stack = [root_str]
+        while stack:
+            cur = stack.pop()
+            try:
+                cur_mtime = os.stat(cur).st_mtime_ns
+            except OSError:
+                continue
+            dir_mtimes[cur] = cur_mtime
+            subdirs, files = _scan_single_rollout_dir(cur)
+            by_dir[cur] = files
+            for fname, fpath in files.items():
+                match = SESSION_ID_RE.search(fname)
+                if match:
+                    by_id[match.group(1)] = fpath
+            stack.extend(subdirs)
+    else:
+        # Check known directories for mtime changes; only rescan mutated or newly added subdirs.
+        to_scan = []
+        removed = []
+        for dpath, prev_mtime in list(dir_mtimes.items()):
+            try:
+                cur_mtime = os.stat(dpath).st_mtime_ns
+            except OSError:
+                removed.append(dpath)
+                continue
+            if cur_mtime != prev_mtime:
+                to_scan.append((dpath, cur_mtime))
+        if root_str not in dir_mtimes:
+            to_scan.append((root_str, root_mtime))
+        if removed or to_scan:
+            for dpath in removed:
+                dir_mtimes.pop(dpath, None)
+                old_files = by_dir.pop(dpath, None) or {}
+                for fname in old_files:
+                    match = SESSION_ID_RE.search(fname)
+                    if match and by_id.get(match.group(1)) == old_files[fname]:
+                        by_id.pop(match.group(1), None)
+            visited = set()
+            while to_scan:
+                cur, cur_mtime = to_scan.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                dir_mtimes[cur] = cur_mtime
+                old_files = by_dir.get(cur) or {}
+                subdirs, files = _scan_single_rollout_dir(cur)
+                by_dir[cur] = files
+                for fname, old_path in old_files.items():
+                    if fname not in files:
+                        match = SESSION_ID_RE.search(fname)
+                        if match and by_id.get(match.group(1)) == old_path:
+                            by_id.pop(match.group(1), None)
+                for fname, fpath in files.items():
+                    match = SESSION_ID_RE.search(fname)
+                    if match:
+                        by_id[match.group(1)] = fpath
+                for sub in subdirs:
+                    if sub not in dir_mtimes:
+                        try:
+                            to_scan.append((sub, os.stat(sub).st_mtime_ns))
+                        except OSError:
+                            continue
+
+    new_state = {'dir_mtimes': dir_mtimes, 'by_dir': by_dir, 'by_id': by_id, 'checked_at': now}
+    with _ROLLOUT_INDEX_LOCK:
+        _ROLLOUT_INDEX[root_str] = new_state
+        if len(_ROLLOUT_INDEX) > 16:
+            oldest = min(_ROLLOUT_INDEX, key=lambda k: _ROLLOUT_INDEX[k]['checked_at'])
+            if oldest != root_str:
+                _ROLLOUT_INDEX.pop(oldest, None)
+    return new_state
+
+
+def _lookup_indexed_rollout(state, thread_id):
+    hit = state['by_id'].get(thread_id)
+    if hit is not None:
+        return hit
+    suffix = f'{thread_id}.jsonl'
+    if not SESSION_ID_RE.fullmatch(str(thread_id or '')):
+        for files in state['by_dir'].values():
+            for fname, fpath in files.items():
+                if fname.endswith(suffix):
+                    return fpath
+    return None
+
+
 def _find_codex_rollout(board, thread_id):
     with board.lock:
         path = board.rollout_paths.get(thread_id)
-    if path is None:
-        path = next(paths.SESSIONS_DIR.rglob(f'*{thread_id}.jsonl'), None)
+    if path is None and thread_id:
+        sessions_dir = paths.SESSIONS_DIR
+        state = _refresh_rollout_index(sessions_dir, force=False)
+        path = _lookup_indexed_rollout(state, thread_id)
+        if path is None:
+            # Force a cheap dir-mtime check if the cached snapshot is older than 0s
+            # so newly created files (e.g. in fast tests) are never missed.
+            state = _refresh_rollout_index(sessions_dir, force=True)
+            path = _lookup_indexed_rollout(state, thread_id)
         if path is not None:
             with board.lock:
                 board.rollout_paths[thread_id] = path

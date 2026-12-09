@@ -1,0 +1,861 @@
+"""Comprehensive unit and E2E tests for Pre-Coding Design Confirmation Gate (Slice 4)."""
+from contextlib import ExitStack
+from pathlib import Path
+import sys
+import tempfile
+from threading import enumerate as enumerate_threads
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import confirmation_gate
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import final_gate, team_orchestrator, teams
+from tatai.web import handler as web_handler
+from tatai.web.handlers.teams import TeamHandlers
+
+
+def _wait_until(predicate, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+class DesignConfirmClassifierTests(unittest.TestCase):
+    def test_has_execution_mandate_positive_and_negative_invariants(self):
+        positives = [
+            '直接趁热把这 4 项彻底按第一性原理重构到位并落地',
+            '修一下登录页按钮错位的 bug',
+            '改一下设置弹窗的文案',
+            '写单测覆盖这个分支',
+            '加个接口校验入参',
+            '按方案2开始实施',
+            '按方案A直接落地',
+            'fix the login button alignment bug',
+            'Please go ahead and implement the cache layer',
+        ]
+        for text in positives:
+            with self.subTest(positive=text):
+                self.assertTrue(teams.has_execution_mandate(text), text)
+
+        negatives = [
+            '我们需要支持 X 和 Y',
+            '这个需求需要支持多端实时同步',
+            '这个需求需要更好的错误提示',
+            '你看下 tatai/core/teams.py',
+            '先看下现有代码怎么设计的',
+            '先别改代码，把方案对齐再说',
+            'plan only, do not edit any files',
+            '请帮我评估一下方案并给建议',
+            '能不能修一下登录页按钮？',
+            '把第2点改一下再给我看下',
+        ]
+        for text in negatives:
+            with self.subTest(negative=text):
+                self.assertFalse(teams.has_execution_mandate(text), text)
+
+    def test_has_diagnostic_look_clause(self):
+        for text in (
+            '你看下 tatai/core/teams.py',
+            '先看下现有代码怎么设计的',
+            '我们需要支持 X 和 Y，先看下现有代码怎么设计的',
+            'Please check how the existing gate works',
+        ):
+            with self.subTest(diagnostic=text):
+                self.assertTrue(teams.has_diagnostic_look_clause(text), text)
+
+        for text in ('修一下登录页按钮错位的 bug', '先看下日志，然后修一下登录页'):
+            with self.subTest(non_diagnostic=text):
+                self.assertFalse(teams.has_diagnostic_look_clause(text), text)
+
+    def test_classify_turn_commitment_scenarios(self):
+        self.assertEqual(
+            teams.classify_turn_commitment('我们需要支持 X 和 Y，先看下现有代码怎么设计的'),
+            teams.TURN_COMMITMENT_PLAN_ONLY,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('直接趁热把这 4 项彻底按第一性原理重构到位并落地'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('修一下登录页按钮错位的 bug'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('帮我评估一下方案并给建议'),
+            teams.TURN_COMMITMENT_PLAN_ONLY,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('按方案2开始实施', prior_turn_was_proposal=True),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('选方案2', prior_turn_was_proposal=True),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('同意', prior_turn_was_proposal=True),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('我们需要支持 X 和 Y，以及完整的离线同步能力。'),
+            teams.TURN_COMMITMENT_UNCOMMITTED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('先出方案再确认，不要改代码'),
+            teams.TURN_COMMITMENT_PLAN_ONLY,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('先别出长篇分析，直接修一下登录页 bug'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('内部工作流只读检查', is_internal_execution=True),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+
+    def test_classify_design_confirm_reply(self):
+        for text in ('不用改了', '暂不编码', '先不改代码', '取消实施', 'cancel'):
+            with self.subTest(cancel=text):
+                self.assertEqual(teams.classify_design_confirm_reply(text, has_pending_wave=True), 'cancel')
+
+        for text in ('同意', '确认', '按这个方案改', '按方案执行', '确认开始编码', '可以，开始改', '同意，按这个改'):
+            with self.subTest(approve=text):
+                self.assertEqual(teams.classify_design_confirm_reply(text, has_pending_wave=True), 'approve')
+
+        for text in ('把第2点改成透传后直接开始改', '按方案2开始实施', '选方案2'):
+            with self.subTest(approve_with_revision=text):
+                self.assertEqual(
+                    teams.classify_design_confirm_reply(text, has_pending_wave=True),
+                    'approve_with_revision',
+                )
+
+        for text in ('第2点不对，服务端不能改，再给我看下修改后的方案', '把第2点改一下再给我看下', '第1点为什么这样设计？'):
+            with self.subTest(revise=text):
+                self.assertEqual(teams.classify_design_confirm_reply(text, has_pending_wave=True), 'revise')
+
+
+class DesignConfirmProtocolAndPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.initial_threads = set(enumerate_threads())
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        patcher = patch.object(paths, 'DATA_DIR', self.data)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        teams._invalidate_cache()
+        self.tiered = teams.tiered_dev_preset()
+        self.by_id = {r['id']: r for r in self.tiered['roles']}
+        self.sid = 'dc-proto-0001-4000-8000-000000000001'
+        teams.enable_team_session(self.sid, self.tiered, data_dir=self.data)
+
+    def test_parse_delegations_preserves_arities_and_parses_confirm_design_attrs(self):
+        roles = self.tiered['roles']
+        long_reason = 'cross_boundary_contract_' + ('x' * 80)
+        reply = (
+            '<tower-delegate to="3-1" escalate="true" confirm_design="true" '
+            f'escalation_reason="{long_reason}">需要架构方案确认</tower-delegate>'
+        )
+        self.assertEqual(len(teams.parse_delegations(reply, roles)[0]), 4)
+        self.assertEqual(len(teams.parse_delegations_extended(reply, roles)[0]), 5)
+        self.assertEqual(len(teams.parse_delegations_v2(reply, roles)[0]), 6)
+        self.assertEqual(len(teams.parse_delegations_v3(reply, roles)[0]), 7)
+        v4 = teams.parse_delegations_v4(reply, roles)
+        self.assertEqual(len(v4), 1)
+        self.assertEqual(len(v4[0]), 8)
+        routing = v4[0][7]
+        self.assertTrue(routing['escalate'])
+        self.assertTrue(routing['confirm_design'])
+        self.assertEqual(len(routing['escalation_reason']), 64)
+        self.assertTrue(routing['escalation_reason'].startswith('cross_boundary_contract_'))
+
+        reply_false = '<tower-delegate to="3-1" escalate="true" confirm_design="false">直接改</tower-delegate>'
+        self.assertFalse(teams.parse_delegations_v4(reply_false, roles)[0][7]['confirm_design'])
+
+    def test_extract_and_strip_design_confirm_ignores_code_blocks_and_inline_spans(self):
+        text = (
+            '示例如下：\n'
+            '```xml\n<tower-design-confirm>代码块内不应触发</tower-design-confirm>\n```\n'
+            '行内 `<tower-design-confirm/>` 也不应触发。\n'
+            '请先确认方案。\n'
+            '<tower-design-confirm>这是正式方案摘要</tower-design-confirm>'
+        )
+        requested, summary, stripped = teams.extract_and_strip_design_confirm(text)
+        self.assertTrue(requested)
+        self.assertEqual(summary, '这是正式方案摘要')
+        self.assertIn('```xml\n<tower-design-confirm>代码块内不应触发</tower-design-confirm>\n```', stripped)
+        self.assertIn('`<tower-design-confirm/>`', stripped)
+        self.assertNotIn('这是正式方案摘要', stripped)
+
+        code_only = '```md\n<tower-design-confirm/>\n```\n`<tower-design-confirm/>`'
+        req2, sum2, clean2 = teams.extract_and_strip_design_confirm(code_only)
+        self.assertFalse(req2)
+        self.assertEqual(sum2, '')
+        self.assertEqual(clean2, code_only)
+        self.assertEqual(teams.clean_display_reply(code_only), code_only)
+
+        self.assertEqual(
+            teams.clean_display_reply('方案正文\n<tower-design-confirm/>'),
+            '方案正文',
+        )
+
+    def test_build_worker_prompt_with_delta_design_confirm_injection_is_lean_and_scoped(self):
+        p_first, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['2-2'], '先看下',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn('confirm_design="true"', p_first)
+        self.assertIn('escalation_reason=', p_first)
+
+        p_arch_auth, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['3-1'], '直接重构',
+            allow_delegation=True, is_coordinator=True, design_confirm_mode=False, data_dir=self.data,
+        )
+        self.assertNotIn('方案确认门禁', p_arch_auth)
+
+        p_arch_gate, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['3-1'], '评估方案',
+            allow_delegation=True, is_coordinator=True, design_confirm_mode=True, data_dir=self.data,
+        )
+        self.assertIn('方案确认门禁', p_arch_gate)
+        self.assertIn('<tower-design-confirm/>', p_arch_gate)
+
+
+class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
+    def setUp(self):
+        self.initial_threads = set(enumerate_threads())
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.workspace = self.root / 'workspace'
+        self.data.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+        self.stack = ExitStack()
+        self.stack.enter_context(patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'item_updates': [],
+        }))
+        self.stack.enter_context(patch.object(paths, 'DATA_DIR', self.data))
+        self.stack.enter_context(patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'))
+        self.stack.enter_context(patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'))
+        self.stack.enter_context(patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'))
+        self.stack.enter_context(patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'))
+        self.stack.enter_context(patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'))
+        self.stack.enter_context(patch.object(session_hosts, 'DATA_DIR', self.data))
+        self.stack.enter_context(patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'))
+        self.stack.enter_context(patch.object(confirmation_gate, 'DATA_DIR', self.data))
+        self.stack.enter_context(patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'))
+        self.stack.enter_context(patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'))
+        self.stack.enter_context(patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'))
+        followup_outbox._bump_cache()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        self.board.available_models = Mock(return_value=[])
+
+    def tearDown(self):
+        self.board.server_close()
+        for thread in enumerate_threads():
+            if thread not in self.initial_threads and thread.name.startswith('team-orch-'):
+                thread.join(timeout=3.0)
+        self.stack.close()
+        self.tmp.cleanup()
+
+    def _init_session(self, sid, *, final_gate_enabled=False):
+        now = time.time()
+        self.board.sessions[sid] = {
+            'session_id': sid,
+            'provider': 'antigravity',
+            'is_team_root': True,
+            'title': '方案确认门禁测试',
+            'cwd': str(self.workspace),
+            'project_name': 'workspace',
+            'created_at': now,
+            'updated_at': now,
+            'last_activity_at': now,
+            'status': 'completed',
+            'observed_by_board': True,
+        }
+        cfg = teams.tiered_dev_preset()
+        cfg['final_gate']['enabled'] = final_gate_enabled
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        return cfg
+
+    def _wait_settled(self, sid):
+        ok = _wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') in {'idle', 'paused_checkpoint', 'failed', 'stopped'}
+            and not team_orchestrator.is_team_run_active(sid)
+        )
+        self.assertTrue(ok, f'session {sid} did not settle in time')
+        return teams.public_session_info(sid, data_dir=self.data)
+
+    def test_scenario_a_b7996874_pauses_before_wave1_with_and_without_confirm_attr(self):
+        for idx, use_confirm_attr in enumerate((False, True)):
+            sid = f'dc-scen-a-{idx}-4000-8000-00000000000{idx}'
+            self._init_session(sid)
+            calls = []
+
+            def worker(role, full_prompt, instruction):
+                rid = role['id']
+                calls.append((rid, role.get('permission_mode'), role.get('action_mode'), full_prompt, instruction))
+                if rid == '2-2':
+                    if '已完成执行' not in instruction:
+                        return ('<tower-delegate to="1-2" mode="research">先只读查清现有模块边界</tower-delegate>', 'w-22')
+                    attr = ' confirm_design="true" escalation_reason="cross_boundary_contract"' if use_confirm_attr else ''
+                    return (f'<tower-delegate to="3-1" escalate="true"{attr}>需要跨端契约方案</tower-delegate>', 'w-22')
+                if rid == '1-2' and role.get('action_mode') == 'research':
+                    return ('已完成只读摸底：涉及 A/B 跨端协议。', 'w-12-res')
+                if rid == '3-1':
+                    if '已完成执行' in instruction:
+                        return ('全部编码已完成并交付。', 'w-31')
+                    return (
+                        '方案如下：\n1. 新增协议字段\n2. 前端适配。\n'
+                        '<tower-spec>边界：core/a.py 与 web/b.js\n必测：make test-py</tower-spec>\n'
+                        '<tower-delegate to="2-1" mode="code" scope="core/a.py">实现后端协议改动</tower-delegate>',
+                        'w-31',
+                    )
+                if rid == '2-1':
+                    return ('已完成 core/a.py 改动，单测通过。', 'w-21')
+                return ('完成', 'w-other')
+
+            with self.subTest(use_confirm_attr=use_confirm_attr):
+                team_orchestrator.start_team_turn(
+                    self.board, sid,
+                    prompt='我们需要支持 X 和 Y，先看下现有代码怎么设计的',
+                    worker_executor=worker,
+                )
+                pub = self._wait_settled(sid)
+                self.assertEqual(pub['status'], 'paused_checkpoint')
+                cp = pub['checkpoint']
+                self.assertEqual(cp['kind'], 'design_confirm')
+                self.assertTrue(cp['has_pending_wave'])
+                self.assertFalse(team_orchestrator._is_auto_resumable(
+                    teams.get_team_session(sid, data_dir=self.data)['state'], time.time(),
+                ))
+                self.assertIn('### 方案与施工契约', cp['design_proposal'])
+                self.assertIn('边界：core/a.py 与 web/b.js', cp['design_proposal'])
+                self.assertLessEqual(len(cp['feishu_summary']), 1400)
+                self.assertEqual(len(cp['pending_wave_preview']), 1)
+                self.assertEqual(cp['pending_wave_preview'][0]['role_id'], '2-1')
+                self.assertEqual(cp['pending_wave_preview'][0]['action_mode'], 'code')
+
+                # Research ran freely; @3-1 ran in read_only + design_confirm_mode; @2-1 has NOT run yet!
+                self.assertEqual([(c[0], c[1]) for c in calls], [
+                    ('2-2', 'read_only'),
+                    ('1-2', 'read_only'),
+                    ('2-2', 'read_only'),
+                    ('3-1', 'read_only'),
+                ])
+                self.assertIn('方案确认门禁', calls[3][3])
+
+                # Confirm via continue_checkpoint -> executes @2-1 immediately without re-pausing
+                team_orchestrator.start_team_turn(
+                    self.board, sid,
+                    resume_checkpoint=True,
+                    expected_checkpoint_id=cp['checkpoint_id'],
+                    worker_executor=worker,
+                )
+                done = self._wait_settled(sid)
+                self.assertEqual(done['status'], 'idle')
+                self.assertEqual([c[0] for c in calls], ['2-2', '1-2', '2-2', '3-1', '2-1', '3-1'])
+                entries = teams.list_ledger_entries(sid, data_dir=self.data)
+                conf = [e for e in entries if e['entry_kind'] == 'user_confirmation']
+                self.assertEqual(len(conf), 1)
+                self.assertEqual(conf[0]['meta']['kind'], 'design_confirm_approved')
+
+    def test_scenario_b_and_c_authorized_turns_execute_with_zero_pause(self):
+        for idx, prompt in enumerate((
+            '直接趁热把这 4 项彻底按第一性原理重构到位并落地',
+            '修一下登录页按钮错位的 bug',
+        )):
+            sid = f'dc-scen-bc-{idx}-4000-8000-00000000000{idx}'
+            self._init_session(sid)
+            calls = []
+
+            def worker(role, full_prompt, instruction):
+                rid = role['id']
+                calls.append((rid, role.get('permission_mode'), full_prompt))
+                if rid == '2-2':
+                    if idx == 0:
+                        return ('<tower-delegate to="3-1" escalate="true">大型重构升级</tower-delegate>', 'w-22')
+                    return ('已完成小 bug 修复与单测。', 'w-22')
+                if rid == '3-1':
+                    if '已完成执行' in instruction:
+                        return ('重构全部落地完成。', 'w-31')
+                    return ('<tower-delegate to="2-1" mode="code">执行第一性原理重构</tower-delegate>', 'w-31')
+                if rid == '2-1':
+                    return ('重构编码完成，单测通过。', 'w-21')
+                return ('完成', 'w-other')
+
+            with self.subTest(prompt=prompt):
+                team_orchestrator.start_team_turn(self.board, sid, prompt=prompt, worker_executor=worker)
+                pub = self._wait_settled(sid)
+                self.assertEqual(pub['status'], 'idle')
+                self.assertIsNone(pub['checkpoint'])
+                if idx == 0:
+                    self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-1', '3-1'])
+                    self.assertNotIn('方案确认门禁', calls[1][2])
+                else:
+                    self.assertEqual([c[0] for c in calls], ['2-2'])
+
+    def test_scenario_d_proposal_turn_settles_idle_then_turn2_executes_directly(self):
+        sid = 'dc-scen-d-0001-4000-8000-000000000001'
+        self._init_session(sid, final_gate_enabled=True)
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('permission_mode'), instruction))
+            if rid == '2-2':
+                if '按方案2开始实施' in instruction:
+                    return ('<tower-delegate to="3-1" escalate="true">用户选定方案2实施</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true">评估方案并给建议</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('方案2编码已全部落地。', 'w-31')
+                if '按方案2开始实施' in instruction or '用户选定方案2实施' in instruction:
+                    return ('<tower-delegate to="2-1" mode="code">按方案2实现</tower-delegate>', 'w-31')
+                return ('方案1：保守改；方案2：彻底重构（推荐）。', 'w-31')
+            if rid == '2-1':
+                return ('方案2代码与单测均已完成。', 'w-21')
+            return ('完成', 'w-other')
+
+        # Turn 1: planning prompt -> @3-1 runs read_only, final_gate skipped, settles idle with last_turn_was_proposal=True
+        with patch.object(final_gate, 'evaluate', side_effect=AssertionError('final_gate must be skipped on zero-write proposal')):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='帮我评估一下方案并给建议', worker_executor=worker)
+            pub1 = self._wait_settled(sid)
+        self.assertEqual(pub1['status'], 'idle')
+        st1 = teams.get_team_session(sid, data_dir=self.data)['state']
+        self.assertTrue(st1['last_turn_was_proposal'])
+        self.assertEqual(st1['last_design_coordinator_role_id'], '3-1')
+        self.assertEqual([(c[0], c[1]) for c in calls], [('2-2', 'read_only'), ('3-1', 'read_only')])
+
+        # Turn 2: plan choice execution -> authorized, zero double-confirm pause!
+        calls.clear()
+        team_orchestrator.start_team_turn(self.board, sid, prompt='按方案2开始实施', worker_executor=worker)
+        pub2 = self._wait_settled(sid)
+        self.assertEqual(pub2['status'], 'idle')
+        self.assertIsNone(pub2['checkpoint'])
+        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-1', '3-1'])
+
+    def test_scenario_e_uncommitted_constraint_plus_look_escalates_and_pauses(self):
+        sid = 'dc-scen-e-0001-4000-8000-000000000001'
+        self._init_session(sid)
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('permission_mode'), role.get('action_mode')))
+            if rid == '2-2':
+                if '已完成执行' not in instruction:
+                    return ('<tower-delegate to="1-2" mode="research">看下现有代码</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true">需架构对齐后改动</tower-delegate>', 'w-22')
+            if rid == '1-2':
+                return ('已看清现有代码结构。', 'w-12')
+            if rid == '3-1':
+                return ('建议采用方案A。\n<tower-delegate to="2-1" mode="code">开始写代码</tower-delegate>', 'w-31')
+            return ('不应该直接跑到 2-1', 'w-21')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid,
+            prompt='我们需要支持 X 和 Y，先看下现有代码怎么设计的',
+            worker_executor=worker,
+        )
+        pub = self._wait_settled(sid)
+        self.assertEqual(pub['status'], 'paused_checkpoint')
+        self.assertEqual(pub['checkpoint']['kind'], 'design_confirm')
+        self.assertEqual([c[0] for c in calls], ['2-2', '1-2', '2-2', '3-1'])
+
+    def test_scenario_f_composer_approval_revision_revise_and_execute_and_dismiss(self):
+        # 1) Pure composer approval ("同意，按这个改") preserves turn_start_seq & resumes Wave 1 directly
+        sid = 'dc-scen-f1-0001-4000-8000-000000000001'
+        self._init_session(sid)
+        calls = []
+
+        def worker_f1(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('permission_mode'), instruction))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级架构</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('全部交付完成。', 'w-31')
+                if '修改意见' in instruction or '方案' in instruction and '第2点' in instruction:
+                    return (
+                        '已按意见更新为第2点透传方案。\n'
+                        '<tower-delegate to="2-1" mode="code">新版编码工单</tower-delegate>',
+                        'w-31',
+                    )
+                return (
+                    '初始方案：1. A；2. B。\n'
+                    '<tower-delegate to="2-1" mode="code">旧版编码工单</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '2-1':
+                return (f'2-1 执行了：{instruction}', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='先看下这里怎么设计', worker_executor=worker_f1)
+        pub = self._wait_settled(sid)
+        self.assertEqual(pub['status'], 'paused_checkpoint')
+        orig_turn_start_seq = teams.get_team_session(sid, data_dir=self.data)['state']['turn_start_seq']
+
+        # Composer pure approval -> resumes Wave 1 WITHOUT re-running @3-1
+        calls.clear()
+        team_orchestrator.start_team_turn(self.board, sid, prompt='同意，按这个改', worker_executor=worker_f1)
+        done = self._wait_settled(sid)
+        self.assertEqual(done['status'], 'idle')
+        self.assertEqual([c[0] for c in calls], ['2-1', '3-1'])
+        self.assertEqual(calls[0][2], '旧版编码工单')
+        self.assertEqual(teams.get_team_session(sid, data_dir=self.data)['state']['turn_start_seq'], orig_turn_start_seq)
+
+        # 2) Composer revision ("把第2点改一下再给我看下") clears stale Wave 1, routes to @3-1 read_only & re-pauses
+        sid2 = 'dc-scen-f2-0001-4000-8000-000000000002'
+        self._init_session(sid2)
+        calls2 = []
+
+        def worker_f2(role, full_prompt, instruction):
+            rid = role['id']
+            calls2.append((rid, role.get('permission_mode'), instruction))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级架构</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('交付完成。', 'w-31')
+                if '透传' in instruction:
+                    return ('已把第2点改为透传。\n<tower-delegate to="2-1" mode="code">透传版编码</tower-delegate>', 'w-31')
+                if '把第2点改一下' in instruction:
+                    return ('已修改第2点方案。\n<tower-delegate to="2-1" mode="code">修改版编码</tower-delegate>', 'w-31')
+                return ('初版方案。\n<tower-delegate to="2-1" mode="code">初版编码</tower-delegate>', 'w-31')
+            if rid == '2-1':
+                return (f'2-1 完成：{instruction}', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid2, prompt='帮我评估一下方案并给建议', worker_executor=worker_f2)
+        pub2 = self._wait_settled(sid2)
+        self.assertEqual(pub2['status'], 'paused_checkpoint')
+
+        calls2.clear()
+        team_orchestrator.start_team_turn(self.board, sid2, prompt='把第2点改一下再给我看下', worker_executor=worker_f2)
+        pub2_rev = self._wait_settled(sid2)
+        self.assertEqual(pub2_rev['status'], 'paused_checkpoint')
+        self.assertEqual(pub2_rev['checkpoint']['kind'], 'design_confirm')
+        self.assertEqual(calls2, [('3-1', 'read_only', calls2[0][2])])
+        self.assertEqual(pub2_rev['checkpoint']['pending_wave_preview'][0]['brief'], '修改版编码')
+
+        # 3) Composer approve_with_revision ("把第2点改成透传后直接开始改") clears stale Wave 1, executes immediately!
+        calls2.clear()
+        team_orchestrator.start_team_turn(self.board, sid2, prompt='把第2点改成透传后直接开始改', worker_executor=worker_f2)
+        done2 = self._wait_settled(sid2)
+        self.assertEqual(done2['status'], 'idle')
+        self.assertEqual([c[0] for c in calls2], ['3-1', '2-1', '3-1'])
+        self.assertEqual(calls2[0][1], 'write')
+        self.assertEqual(calls2[1][2], '透传版编码')
+
+        # 4) dismiss_checkpoint HTTP handler CAS & Feishu notify & idle settlement
+        sid3 = 'dc-scen-f3-0001-4000-8000-000000000003'
+        self._init_session(sid3)
+        team_orchestrator.start_team_turn(self.board, sid3, prompt='先看下现有代码怎么设计的', worker_executor=worker_f2)
+        pub3 = self._wait_settled(sid3)
+        cp3_id = pub3['checkpoint']['checkpoint_id']
+        self.board._feishu_service = Mock()
+
+        handler = TeamHandlers()
+        handler.server = self.board
+        handler.send_json = Mock()
+
+        # Stale checkpoint_id -> 409
+        handler.read_browser_json = Mock(return_value={'action': 'dismiss_checkpoint', 'checkpoint_id': 'wrong-id'})
+        handler.handle_session_team_action(sid3)
+        self.assertEqual(handler.send_json.call_args.args[0], 409)
+
+        # Valid checkpoint_id -> 200, idle, ledger user_confirmation, Feishu notified
+        handler.send_json.reset_mock()
+        handler.read_browser_json = Mock(return_value={'action': 'dismiss_checkpoint', 'checkpoint_id': cp3_id})
+        with patch('tatai.core.board._notify_feishu') as mock_feishu:
+            handler.handle_session_team_action(sid3)
+            mock_feishu.assert_called_once_with(self.board)
+        status_code, body = handler.send_json.call_args.args
+        self.assertEqual(status_code, 200)
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['team']['status'], 'idle')
+        self.assertIsNone(body['team']['checkpoint'])
+        entries3 = teams.list_ledger_entries(sid3, data_dir=self.data)
+        self.assertEqual(entries3[-1]['entry_kind'], 'user_confirmation')
+        self.assertEqual(entries3[-1]['text'], '已暂缓编码，结束本轮方案确认')
+        self.assertEqual(entries3[-1]['meta'], {'kind': 'design_confirm_dismissed', 'checkpoint_id': cp3_id})
+        self.assertEqual(self.board.sessions[sid3]['last_event'], 'team_design_dismissed')
+
+    def test_cooperative_design_confirm_tag_and_mixed_batch_and_mid_wave1_restart(self):
+        # 1) Cooperative <tower-design-confirm/> pause (has_pending_wave=False) -> confirm -> runs Wave 1
+        sid = 'dc-coop-0001-4000-8000-000000000001'
+        self._init_session(sid)
+        calls = []
+
+        def worker_coop(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('permission_mode'), instruction))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('交付完成。', 'w-31')
+                if '用户已确认上述方案' in instruction:
+                    return ('<tower-spec>契约</tower-spec>\n<tower-delegate to="2-1" mode="code">开始编码</tower-delegate>', 'w-31')
+                return ('请确认方案：\n- 选项1\n- 选项2\n<tower-design-confirm>请拍板选项</tower-design-confirm>', 'w-31')
+            if rid == '2-1':
+                return ('编码完成。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='我们先梳理下改造方案', worker_executor=worker_coop)
+        pub = self._wait_settled(sid)
+        self.assertEqual(pub['status'], 'paused_checkpoint')
+        cp = pub['checkpoint']
+        self.assertEqual(cp['kind'], 'design_confirm')
+        self.assertFalse(cp['has_pending_wave'])
+        self.assertEqual(cp['summary'], '请拍板选项')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker_coop,
+        )
+        done = self._wait_settled(sid)
+        self.assertEqual(done['status'], 'idle')
+        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '3-1', '2-1', '3-1'])
+
+        # 2) Mixed [research, code] batch in same coordinator reply preserves research feedback across pause
+        sid_mix = 'dc-mix-0001-4000-8000-000000000001'
+        self._init_session(sid_mix)
+        mix_calls = []
+
+        def worker_mix(role, full_prompt, instruction):
+            rid = role['id']
+            mix_calls.append((rid, role.get('action_mode'), instruction))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    self.assertIn('调研回执：已查清接口', instruction)
+                    self.assertIn('编码回执：已写完接口', instruction)
+                    return ('混合批次收口完成。', 'w-31')
+                return (
+                    '混合派单：\n'
+                    '<tower-delegate to="1-2" mode="research">先查清接口</tower-delegate>\n'
+                    '<tower-delegate to="2-1" mode="code">实现新接口</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '1-2':
+                return ('调研回执：已查清接口', 'w-12')
+            if rid == '2-1':
+                return ('编码回执：已写完接口', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid_mix, prompt='帮我规划下怎么支持 X', worker_executor=worker_mix)
+        pub_mix = self._wait_settled(sid_mix)
+        self.assertEqual(pub_mix['status'], 'paused_checkpoint')
+        cp_mix = pub_mix['checkpoint']
+        self.assertEqual([c[0] for c in mix_calls], ['2-2', '3-1', '1-2'])
+        self.assertEqual(len(cp_mix['dynamic_feedback_blocks']), 1)
+        self.assertIn('调研回执：已查清接口', cp_mix['dynamic_feedback_blocks'][0])
+        self.assertEqual(cp_mix['dynamic_resume_role_id'], '2-1')
+
+        mix_calls.clear()
+        team_orchestrator.start_team_turn(
+            self.board, sid_mix, resume_checkpoint=True, expected_checkpoint_id=cp_mix['checkpoint_id'],
+            worker_executor=worker_mix,
+        )
+        done_mix = self._wait_settled(sid_mix)
+        self.assertEqual(done_mix['status'], 'idle')
+        # Research (@1-2) is NOT re-run; only @2-1 then @3-1 run!
+        self.assertEqual([c[0] for c in mix_calls], ['2-1', '3-1'])
+
+        # 3) Mid-Wave-1 service_restart recovery preserves design_confirmed=True so Wave 2 never re-pauses
+        sid_rst = 'dc-rst-0001-4000-8000-000000000001'
+        self._init_session(sid_rst)
+        teams.update_team_state(
+            sid_rst,
+            status='running',
+            turn_id='team_req_rst1',
+            inflight_checkpoint={
+                'dynamic_resume_role_id': '2-1',
+                'dynamic_coordinator_role_id': '3-1',
+                'dynamic_remaining_delegations': [],
+                'dynamic_feedback_blocks': [],
+                'dynamic_hops': 2,
+                'dynamic_budget_hops': 2,
+                'dynamic_hop_budget': 12,
+                'dynamic_handoff_logged': True,
+                'escalated_to_coordinator': True,
+                'pending_instruction': '重启前正在执行 Wave 1 编码',
+                'user_goal': '规划并支持 X',
+                'turn_commitment': 'authorized',
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': True,
+                'design_gate_reason': '',
+                'updated_at': time.time(),
+            },
+        )
+        self.board.sessions[sid_rst]['status'] = 'running'
+        team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        rst_state = teams.get_team_session(sid_rst, data_dir=self.data)['state']
+        self.assertEqual(rst_state['status'], 'paused_checkpoint')
+        rst_cp = rst_state['checkpoint']
+        self.assertEqual(rst_cp['kind'], 'service_restart')
+        self.assertTrue(rst_cp['design_confirmed'])
+        self.assertTrue(rst_cp['design_confirmed_by_checkpoint'])
+
+        rst_calls = []
+
+        def worker_rst(role, full_prompt, instruction):
+            rid = role['id']
+            rst_calls.append(rid)
+            if rid == '2-1':
+                return ('Wave 1 编码完成。', 'w-21')
+            if rid == '3-1':
+                if 'Wave 2' in str(rst_calls) or rst_calls.count('3-1') >= 2:
+                    return ('Wave 2 全部收口。', 'w-31')
+                return ('<tower-delegate to="1-2" mode="ops">执行 Wave 2 部署</tower-delegate>', 'w-31')
+            if rid == '1-2':
+                return ('Wave 2 部署成功。', 'w-12')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid_rst, resume_checkpoint=True, expected_checkpoint_id=rst_cp['checkpoint_id'],
+            worker_executor=worker_rst,
+        )
+        done_rst = self._wait_settled(sid_rst)
+        self.assertEqual(done_rst['status'], 'idle')
+        self.assertEqual(rst_calls, ['2-1', '3-1', '1-2', '3-1'])
+
+    def test_direct_coordinator_uncommitted_vs_authorized_and_coemitted_confirm_and_mid_batch_harness_resume(self):
+        # 1) Direct @3-1 uncommitted prompt ("@3-1 登录态偶尔掉线") runs @3-1 read_only + pauses before Wave 1;
+        #    Direct @3-1 authorized prompt ("@3-1 修复登录态掉线 bug") executes without pause.
+        sid_uncomm = 'dc-dir-uncomm-4000-8000-000000000001'
+        self._init_session(sid_uncomm)
+        calls_u = []
+
+        def worker_dir(role, full_prompt, instruction):
+            rid = role['id']
+            calls_u.append((rid, role.get('permission_mode'), full_prompt))
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('问题已修复并收口。', 'w-31')
+                return (
+                    '根因分析与方案：延长 token 刷新窗口。\n'
+                    '<tower-spec>边界：auth/session.py</tower-spec>\n'
+                    '<tower-delegate to="2-1" mode="code">修复 token 刷新</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '2-1':
+                return ('已修复 auth/session.py。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid_uncomm, prompt='@3-1 登录态偶尔掉线', worker_executor=worker_dir)
+        pub_u = self._wait_settled(sid_uncomm)
+        self.assertEqual(pub_u['status'], 'paused_checkpoint')
+        self.assertEqual(pub_u['checkpoint']['kind'], 'design_confirm')
+        self.assertEqual(pub_u['checkpoint']['design_gate_reason'], 'uncommitted_coordinator_direct')
+        self.assertEqual([(c[0], c[1]) for c in calls_u], [('3-1', 'read_only')])
+        self.assertIn('方案确认门禁', calls_u[0][2])
+
+        sid_auth = 'dc-dir-auth-4000-8000-000000000002'
+        self._init_session(sid_auth)
+        calls_u.clear()
+        team_orchestrator.start_team_turn(self.board, sid_auth, prompt='@3-1 修复登录态掉线 bug', worker_executor=worker_dir)
+        pub_a = self._wait_settled(sid_auth)
+        self.assertEqual(pub_a['status'], 'idle')
+        self.assertIsNone(pub_a['checkpoint'])
+        self.assertEqual([(c[0], c[1]) for c in calls_u], [('3-1', 'write'), ('2-1', 'write'), ('3-1', 'write')])
+
+        # 2) Authorized turn where @3-1 co-emits <tower-design-confirm/> + <tower-delegate to="2-1" mode="code">
+        sid_co = 'dc-coemit-0001-4000-8000-000000000001'
+        self._init_session(sid_co)
+        co_calls = []
+
+        def worker_co(role, full_prompt, instruction):
+            rid = role['id']
+            co_calls.append(rid)
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('交付完成。', 'w-31')
+                return (
+                    '需你拍板的重构方案：\n1. 拆分模块\n'
+                    '<tower-design-confirm>请确认拆分方案</tower-design-confirm>\n'
+                    '<tower-delegate to="2-1" mode="code">按方案拆分模块</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '2-1':
+                return ('拆分完成。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid_co, prompt='请直接重构 auth 模块', worker_executor=worker_co)
+        pub_co = self._wait_settled(sid_co)
+        self.assertEqual(pub_co['status'], 'paused_checkpoint')
+        cp_co = pub_co['checkpoint']
+        self.assertEqual(cp_co['kind'], 'design_confirm')
+        self.assertTrue(cp_co['has_pending_wave'])
+        self.assertEqual(cp_co['pending_wave_preview'][0]['role_id'], '2-1')
+        self.assertEqual(co_calls, ['2-2', '3-1'])
+
+        # 3) Mid-batch _HarnessUnavailablePause on [research, code] -> resume -> still populates non-empty
+        #    design_proposal & feishu_summary from ledger/spec fallback before hitting code wave.
+        sid_hb = 'dc-hb-mid-0001-4000-8000-000000000001'
+        self._init_session(sid_hb)
+        hb_calls = []
+
+        def worker_hb(role, full_prompt, instruction):
+            rid = role['id']
+            hb_calls.append(rid)
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('全部收口。', 'w-31')
+                return (
+                    '架构提案正文：统一走轻量通道。\n'
+                    '<tower-spec>边界：core/light.py</tower-spec>\n'
+                    '<tower-delegate to="1-2" mode="research">先查清现有调用</tower-delegate>\n'
+                    '<tower-delegate to="2-1" mode="code">实现轻量通道</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '1-2':
+                if hb_calls.count('1-2') == 1:
+                    raise team_orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='桌面桥接离线')
+                return ('调研完成：现有 2 处调用。', 'w-12')
+            if rid == '2-1':
+                return ('编码完成。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid_hb, prompt='帮我评估下如何统一通道', worker_executor=worker_hb)
+        pub_hb1 = self._wait_settled(sid_hb)
+        self.assertEqual(pub_hb1['status'], 'paused_checkpoint')
+        self.assertEqual(pub_hb1['checkpoint']['kind'], 'harness_unavailable')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid_hb, resume_checkpoint=True, expected_checkpoint_id=pub_hb1['checkpoint']['checkpoint_id'],
+            worker_executor=worker_hb,
+        )
+        pub_hb2 = self._wait_settled(sid_hb)
+        self.assertEqual(pub_hb2['status'], 'paused_checkpoint')
+        cp_hb2 = pub_hb2['checkpoint']
+        self.assertEqual(cp_hb2['kind'], 'design_confirm')
+        self.assertIn('架构提案正文：统一走轻量通道', cp_hb2['design_proposal'])
+        self.assertIn('### 方案与施工契约', cp_hb2['design_proposal'])
+        self.assertIn('边界：core/light.py', cp_hb2['design_proposal'])
+        self.assertTrue(cp_hb2['feishu_summary'].strip())
+        self.assertIn('调研完成：现有 2 处调用', cp_hb2['dynamic_feedback_blocks'][0])
+
+
+if __name__ == '__main__':
+    unittest.main()

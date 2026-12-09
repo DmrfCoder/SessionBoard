@@ -69,6 +69,16 @@ _HEARTBEAT_HOOK_EVENTS = frozenset({'PreToolUse', 'PostToolUse'})
 _OBSERVED_PERSIST_THROTTLE_SECONDS = 5.0
 
 
+def _extract_antigravity_hook_prompt(event):
+    hook_prompt = (editable_prompt(event.get('prompt')) or '').strip()
+    if event.get('raw_last_user_input'):
+        bfollow, _ = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
+        if bfollow is not None:
+            cleaned_bt = antigravity_sessions._clean_board_title(bfollow)
+            hook_prompt = cleaned_bt or ''
+    return hook_prompt
+
+
 def _observed_persist_snapshot(task):
     return (
         task.get('status'),
@@ -1187,7 +1197,8 @@ class AntigravityHandlers:
             )
             event['root_board_sid'] = root_sid
             event['is_child_continuation'] = is_child
-            if not event.get('cli_runner'):
+            is_post_heartbeat = event['hook_event_name'] in {'PostToolUse', 'PostInvocation'}
+            if not event.get('cli_runner') and not is_post_heartbeat:
                 record = bound_worktree(
                     self.server, sid, root_sid, event.get('root_session_id'),
                     launch_id=launch_id, native_id=native_id, include_inactive=True,
@@ -1198,16 +1209,17 @@ class AntigravityHandlers:
                 if record:
                     event['worktree_cwd'] = record['worktree_path']
             # Worker history can precede the binding during cold start.
-            bound_team_root = _teams.root_for_worker_session(sid) or _teams.root_for_worker_session(root_sid)
             bound_in_team_workers = False
-            if bound_team_root:
-                bound_team = _teams.get_team_session(bound_team_root) or {}
-                worker_sids = {
-                    worker.get('worker_session_id')
-                    for worker in (bound_team.get('workers') or {}).values()
-                    if isinstance(worker, dict)
-                }
-                bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
+            if not is_post_heartbeat:
+                bound_team_root = _teams.root_for_worker_session(sid) or _teams.root_for_worker_session(root_sid)
+                if bound_team_root:
+                    bound_team = _teams.get_team_session(bound_team_root) or {}
+                    worker_sids = {
+                        worker.get('worker_session_id')
+                        for worker in (bound_team.get('workers') or {}).values()
+                        if isinstance(worker, dict)
+                    }
+                    bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
             delegation = None
             with self.server.lock:
                 launches = antigravity_launches(self.server)
@@ -1271,6 +1283,7 @@ class AntigravityHandlers:
                         goal_anchor.observe_goal_snapshot(paths.DATA_DIR, sid, path)
             # Serialize the archive receipt and local claim for a native session. A
             # simultaneous hook must not claim the raw fallback while the archive wins.
+            prefetched_title = self._prefetch_antigravity_title(event)
             recovery_lock = (_GOAL_RECOVERY_LOCKS[hash(sid) % len(_GOAL_RECOVERY_LOCKS)]
                              if event.get('goal_recovery') else nullcontext())
             with recovery_lock:
@@ -1298,7 +1311,10 @@ class AntigravityHandlers:
                         output = hook_bridge.merge_output(event, output, policy)
                     if policy_block and event['hook_event_name'] == 'Stop':
                         continuing = True
-                    self.record_antigravity_activity(event, continuing=continuing, standby_until=standby_until)
+                    post_io = self._record_antigravity_activity_locked(
+                        event, continuing=continuing, standby_until=standby_until,
+                        prefetched_title=prefetched_title,
+                    )
                     dispatch_pending = (
                         not continuing
                         and not is_child
@@ -1307,19 +1323,40 @@ class AntigravityHandlers:
                         and event.get('fully_idle', True)
                         and root_sid in pending_cli_followups(self.server)
                     )
-            observe_main_deploy_hook(self.server, root_sid, event, output, wait=wait)
             guest_approval_req = event.get('_guest_approval_ticket')
             if guest_approval_req is not None:
                 self._open_guest_antigravity_approval(guest_approval_req)
-            if wait is not None and wait.get('kind') == 'question':
-                svc = getattr(self.server, '_feishu_service', None)
-                if svc is not None:
-                    svc.trigger_scan()
-            if event['hook_event_name'] == 'Stop' and event.get('fully_idle') and not continuing:
-                wake_worktree_waiters(self.server)
-            if dispatch_pending:
-                threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
-            self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
+            persist_excluded = bool(event.get('_persist_excluded'))
+            trigger_feishu_question = wait is not None and wait.get('kind') == 'question'
+            wake_waiters = event['hook_event_name'] == 'Stop' and bool(event.get('fully_idle')) and not continuing
+
+            def _run_post_response():
+                if persist_excluded:
+                    persist_observed(self.server)
+                self._finish_antigravity_activity_io(post_io)
+                observe_main_deploy_hook(self.server, root_sid, event, output, wait=wait)
+                if trigger_feishu_question:
+                    svc = getattr(self.server, '_feishu_service', None)
+                    if svc is not None:
+                        try:
+                            svc.trigger_scan(session_id=root_sid)
+                        except TypeError:
+                            svc.trigger_scan()
+                if wake_waiters:
+                    wake_worktree_waiters(self.server)
+                if dispatch_pending:
+                    threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+
+            body = {'output': output, 'wait': wait, 'session_id': root_sid}
+            executor = getattr(self.server, '_hook_executor', None)
+            if executor is not None and executor.running:
+                try:
+                    self.send_json(200, body)
+                finally:
+                    executor.submit(root_sid or '__global__', _run_post_response)
+            else:
+                _run_post_response()
+                self.send_json(200, body)
         except PermissionError:
             self.send_error(403)
         except (ValueError, TypeError, KeyError) as exc:
@@ -1372,7 +1409,7 @@ class AntigravityHandlers:
             existed = self.server.sessions.pop(sid, None) is not None
             self.server.followups.pop(sid, None)
             if existed:
-                persist_observed(self.server)
+                event['_persist_excluded'] = True
             if (
                 matched_ignored_bg
                 and not event.get('isolated_background')
@@ -1634,10 +1671,38 @@ class AntigravityHandlers:
                     task['needs_input'] = False
         self.send_json(200, {'done': done, 'output': output})
 
+    def _prefetch_antigravity_title(self, event):
+        """Read transcript title before acquiring `self.server.lock` when hook prompt is absent."""
+        if event.get('subagent') or event.get('is_child_continuation'):
+            return None
+        transcript_hint = event.get('transcript_path')
+        if not transcript_hint:
+            return None
+        if _extract_antigravity_hook_prompt(event):
+            return None
+        sid = event.get('session_id')
+        if sid:
+            with self.server.lock:
+                existing = self.server.sessions.get(sid)
+                existing_title = existing.get('title') if isinstance(existing, dict) else None
+            if existing is not None and existing_title != 'Antigravity 任务':
+                return None
+        return antigravity_sessions.first_title(transcript_hint)
+
     def record_antigravity_activity(self, event, continuing=False, standby_until=None):
         """Drive Antigravity session observation from official Hook events while keeping child CLI runs merged."""
+        prefetched_title = self._prefetch_antigravity_title(event)
+        with self.server.lock:
+            post_io = self._record_antigravity_activity_locked(
+                event, continuing=continuing, standby_until=standby_until,
+                prefetched_title=prefetched_title,
+            )
+        self._finish_antigravity_activity_io(post_io)
+
+    def _record_antigravity_activity_locked(self, event, continuing=False, standby_until=None, prefetched_title=None):
+        """Update in-memory Antigravity session state under `self.server.lock` and return deferred I/O work."""
         if event.get('subagent'):
-            return
+            return None
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
         is_child = bool(event.get('is_child_continuation'))
@@ -1646,17 +1711,13 @@ class AntigravityHandlers:
         changed = False
         should_persist = False
         stats_path = None
+        need_stats = False
         sidecar_settle = None
         sidecar_promoted_req = None
-        hook_prompt = (editable_prompt(event.get('prompt')) or '').strip()
-        if event.get('raw_last_user_input'):
-            bfollow, _ = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
-            if bfollow is not None:
-                cleaned_bt = antigravity_sessions._clean_board_title(bfollow)
-                hook_prompt = cleaned_bt or ''
+        hook_prompt = _extract_antigravity_hook_prompt(event)
         with self.server.lock:
             if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
-                return
+                return None
             transcript_hint = event.get('transcript_path')
             if transcript_hint:
                 transcripts = getattr(self.server, 'antigravity_transcripts', None)
@@ -1691,18 +1752,18 @@ class AntigravityHandlers:
                 active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
                 if current is None:
                     if name in {'PostToolUse', 'PostInvocation'}:
-                        return
-                    title = (antigravity_sessions.first_title(transcript_hint) if transcript_hint else None)
+                        return None
+                    title = prefetched_title
                     if not title and hook_prompt:
                         title = hook_prompt.splitlines()[0][:120]
                     if not title and name == 'SessionStart' and not event.get('launch_id'):
-                        return
-                    current = {'session_id': sid, 'created_at': now, 'title': title or 'Antigravity 任务'}
-                    self.server.sessions[sid] = current
+                        return None
+                    self.server.sessions[sid] = {'session_id': sid, 'created_at': now, 'title': title or 'Antigravity 任务'}
+                    current = self.server.sessions[sid]
                 else:
                     prev_snap = _observed_persist_snapshot(current)
                     if current.get('title') == 'Antigravity 任务':
-                        title = (antigravity_sessions.first_title(transcript_hint) if transcript_hint else None)
+                        title = prefetched_title
                         if not title and hook_prompt:
                             title = hook_prompt.splitlines()[0][:120]
                         if title:
@@ -1830,8 +1891,8 @@ class AntigravityHandlers:
                                 current.pop('last_error', None)
                             if isinstance(started, (int, float)):
                                 current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                        stats_path = (getattr(self.server, 'antigravity_transcripts', {}).get(sid)
-                                      or antigravity_sessions.find_transcript(event['native_session_id']))
+                        stats_path = getattr(self.server, 'antigravity_transcripts', {}).get(sid)
+                        need_stats = True
                         if (fstate.get('transport') == 'app_sidecar'
                                 and (fstate.get('status') == 'running'
                                      or (fstate.get('status') in {'starting', 'waiting_relay'}
@@ -1843,6 +1904,8 @@ class AntigravityHandlers:
                                 'error': event.get('error'),
                                 'native_id': event.get('native_session_id'),
                                 'transcript_path': stats_path,
+                                'expected_job_id': fstate.get('sidecar_job_id'),
+                                'expected_req_id': fstate.get('client_request_id'),
                             }
                         changed = True
                     if (activity_hook and event.get('board_stopped') and fstate.get('transport') == 'app_sidecar'
@@ -1855,6 +1918,8 @@ class AntigravityHandlers:
                             'error': None,
                             'native_id': event.get('native_session_id'),
                             'transcript_path': None,
+                            'expected_job_id': fstate.get('sidecar_job_id'),
+                            'expected_req_id': fstate.get('client_request_id'),
                         }
                 target_task = current
                 if prev_snap is not None and _observed_persist_snapshot(current) != prev_snap:
@@ -1866,6 +1931,10 @@ class AntigravityHandlers:
                     mark_claude_stopped(root_task, now=now)
                     root_task['completed_at'] = now
                     changed = True
+            activity_gen = 0
+            if target_task is not None:
+                activity_gen = int(target_task.get('_activity_gen') or 0) + 1
+                target_task['_activity_gen'] = activity_gen
             if changed and target_task is not None:
                 new_snap = _observed_persist_snapshot(target_task)
                 heartbeat_only = (
@@ -1890,6 +1959,38 @@ class AntigravityHandlers:
                 ):
                     should_persist = True
                     persist_at[persist_sid] = now
+        return {
+            'sid': sid,
+            'native_id': event.get('native_session_id'),
+            'changed': changed,
+            'should_persist': should_persist,
+            'stats_path': stats_path,
+            'need_stats': need_stats,
+            'activity_gen': activity_gen,
+            'sidecar_settle': sidecar_settle,
+            'sidecar_promoted_req': sidecar_promoted_req,
+        }
+
+    def _finish_antigravity_activity_io(self, post_io):
+        """Run transcript stats, follow-up settlement, and observed-session persistence outside `self.server.lock`."""
+        if not post_io:
+            return
+        sid = post_io['sid']
+        native_id = post_io.get('native_id')
+        changed = post_io['changed']
+        should_persist = post_io['should_persist']
+        stats_path = post_io['stats_path']
+        need_stats = post_io.get('need_stats')
+        gen = int(post_io.get('activity_gen') or 0)
+        sidecar_settle = post_io['sidecar_settle']
+        sidecar_promoted_req = post_io['sidecar_promoted_req']
+        if not stats_path and need_stats and native_id:
+            stats_path = antigravity_sessions.find_transcript(native_id)
+            if stats_path and sidecar_settle and not sidecar_settle.get('transcript_path'):
+                sidecar_settle['transcript_path'] = stats_path
+        mark_dirty = getattr(antigravity_sessions, 'mark_native_dirty', None)
+        if callable(mark_dirty) and native_id:
+            mark_dirty(native_id)
         if sidecar_promoted_req and not sidecar_settle:
             followup_outbox.sync_from_followup(sid, sidecar_promoted_req, status='running')
         if stats_path:
@@ -1908,10 +2009,40 @@ class AntigravityHandlers:
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
-                        current.update(stats)
-                        if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
-                            current['last_turn_duration_ms'] = fallback_dur
+                        cur_gen = int(current.get('_activity_gen') or 0)
+                        if 'model' in stats:
+                            stat_model = stats.pop('model')
+                            if not current.get('model') or cur_gen == gen:
+                                current['model'] = stat_model
+                        if int(current.get('_turn_stats_gen') or 0) <= gen:
+                            if stats:
+                                current.update(stats)
+                            if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
+                                current['last_turn_duration_ms'] = fallback_dur
+                            current['_turn_stats_gen'] = gen
         if sidecar_settle:
+            expected_job_id = sidecar_settle.get('expected_job_id')
+            expected_req_id = sidecar_settle.get('expected_req_id')
+            with self.server.lock:
+                fstate = (self.server.followups.get(sid) or {}) if hasattr(self.server, 'followups') else {}
+                task = self.server.sessions.get(sid)
+                active_fstate = (
+                    fstate.get('transport') == 'app_sidecar'
+                    and fstate.get('sidecar_job_id') == expected_job_id
+                    and fstate.get('client_request_id') == expected_req_id
+                    and fstate.get('status') in {'starting', 'waiting_relay', 'running'}
+                )
+                should_settle = active_fstate
+                preserve_running_task = (
+                    task is not None
+                    and task.get('status') == 'running'
+                    and int(task.get('_activity_gen') or 0) > gen
+                )
+            if not should_settle:
+                if changed and should_persist:
+                    persist_observed(self.server)
+                return
+            extra_kwargs = {'_preserve_task_status': True} if preserve_running_task else {}
             if (sidecar_settle['confirmation_stage'] == 'restating'
                     and (pending_board_request(sid) or {}).get('phase') == 'restating'
                     and not sidecar_settle['board_stopped']
@@ -1924,14 +2055,14 @@ class AntigravityHandlers:
                     transcript_hint=sidecar_settle['transcript_path'],
                 )
                 awaiting = mark_awaiting_confirmation(sid, restatement)
-                self.server.update_followup(sid, status='completed', confirmation_pending=awaiting)
+                self.server.update_followup(sid, status='completed', confirmation_pending=awaiting, **extra_kwargs)
             elif sidecar_settle['board_stopped']:
-                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
+                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完', **extra_kwargs)
             elif sidecar_settle['user_canceled']:
-                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在 Antigravity 中取消')
+                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在 Antigravity 中取消', **extra_kwargs)
             elif sidecar_settle['error']:
-                self.server.update_followup(sid, status='failed', error=sidecar_settle['error'])
+                self.server.update_followup(sid, status='failed', error=sidecar_settle['error'], **extra_kwargs)
             else:
-                self.server.update_followup(sid, status='completed')
+                self.server.update_followup(sid, status='completed', **extra_kwargs)
         elif changed and should_persist:
             persist_observed(self.server)

@@ -5,9 +5,11 @@ as `transcript.jsonl` and `transcript_full.jsonl` (untruncated). The board only
 reads them; it never writes into host brain directories.
 """
 import copy
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 from functools import lru_cache
 import json
 import os
@@ -20,9 +22,18 @@ import time
 from urllib.parse import quote, unquote, urlsplit
 
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
-from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, annotation_info, clean_user_input
+from antigravity_hook_dispatch import (
+    ANNOTATION_ARCHIVED_RE,
+    ANNOTATION_TITLE_RE,
+    APP_DIRS,
+    USER_REQUEST_RE,
+    allowed_brain_roots,
+    annotation_info,
+    clean_user_input,
+)
 from observed_sessions import clean_model_name, is_ignored_background_session
 from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
+from tatai.storage.wal_keeper import db_and_wal_signature
 
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
@@ -117,19 +128,71 @@ _BG_TASK_TAIL_BYTES = 512 * 1024
 _BG_TASK_MAX_AGE_SECONDS = 7200
 
 _paths = {}
-_annotation_cache = {}
+_annotation_cache = OrderedDict()
+_ANNOTATION_CACHE_MAX = 8192
 _unarchived_bg_ids = set()
-_desktop_question_cache = {}
-_DESKTOP_QUESTION_CACHE_MAX = 512
-_background_task_cache = {}
-_BACKGROUND_TASK_CACHE_MAX = 512
-_subagent_step_cache = {}
-_SUBAGENT_STEP_CACHE_MAX = 128
+_desktop_question_cache = OrderedDict()
+_DESKTOP_QUESTION_CACHE_MAX = 4096
+_background_task_cache = OrderedDict()
+_BACKGROUND_TASK_CACHE_MAX = 8192
+_subagent_step_cache = OrderedDict()
+_SUBAGENT_STEP_CACHE_MAX = 1024
 _SUBAGENT_STEP_TAIL_BYTES = 48 * 1024
-_subagent_parent_cache = {}
+_subagent_parent_cache = OrderedDict()
 _SUBAGENT_PARENT_CACHE_TTL = 10.0
-_SUBAGENT_PARENT_CACHE_MAX = 512
+_SUBAGENT_PARENT_CACHE_MAX = 4096
+_first_title_cache = OrderedDict()
+_first_timestamp_cache = OrderedDict()
+_subagent_transcript_cache = OrderedDict()
+_tail_inspect_cache = OrderedDict()
+_turn_metrics_cache = OrderedDict()
+_transcript_meta_by_path = OrderedDict()
+_FILE_META_CACHE_MAX = 8192
+_TRANSCRIPT_META_CACHE_MAX = 8192
+_DISCOVERY_INDICES_MAX = 16
+_discovery_indices = OrderedDict()
+_discovery_indices_lock = threading.Lock()
 _lock = threading.Lock()
+
+
+def _lru_get(cache, key):
+    if key in cache:
+        cache.move_to_end(key)
+        return True, cache[key]
+    return False, None
+
+
+def _lru_set(cache, key, value, max_size):
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _path_stamp(path):
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _preferred_transcript_with_stat(logs_dir):
+    """Return `(chosen_path, os.stat_result)` for `logs_dir` in 1-2 `os.stat()` calls."""
+    if logs_dir is None:
+        return None, None
+    logs = Path(logs_dir)
+    for name in ('transcript_full.jsonl', 'transcript.jsonl'):
+        candidate = logs / name
+        try:
+            st = os.stat(str(candidate))
+        except OSError as exc:
+            if exc.errno == errno.ENOTDIR:
+                return None, None
+            continue
+        if stat.S_ISREG(st.st_mode):
+            return candidate, st
+    return None, None
 
 
 def drain_unarchived_background_ids():
@@ -940,6 +1003,17 @@ def first_title(path):
     chosen = preferred_transcript(path)
     if chosen is None:
         return None
+    key = str(chosen)
+    stamp = _path_stamp(chosen)
+    if stamp is not None:
+        with _lock:
+            hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
+            if hit and meta_entry[0] == stamp:
+                return meta_entry[1]['first_title']
+            hit, cached = _lru_get(_first_title_cache, key)
+            if hit and cached[0] == stamp:
+                return cached[1]
+    found = None
     try:
         with chosen.open('rb') as stream:
             for _ in range(30):
@@ -956,14 +1030,19 @@ def first_title(path):
                 if followup is not None:
                     title = _clean_board_title(followup)
                     if title:
-                        return title
+                        found = title
+                        break
                 elif record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
                     text = clean_automatic_title(clean_user_input(record.get('content')))
                     if text:
-                        return text.splitlines()[0][:120]
+                        found = text.splitlines()[0][:120]
+                        break
     except OSError:
         return None
-    return None
+    if stamp is not None:
+        with _lock:
+            _lru_set(_first_title_cache, key, (stamp, found), _FILE_META_CACHE_MAX)
+    return found
 
 
 def _parse_timestamp(value):
@@ -989,6 +1068,17 @@ def first_timestamp(path):
     chosen = preferred_transcript(path)
     if chosen is None:
         return None
+    key = str(chosen)
+    stamp = _path_stamp(chosen)
+    if stamp is not None:
+        with _lock:
+            hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
+            if hit and meta_entry[0] == stamp:
+                return meta_entry[1]['first_ts']
+            hit, cached = _lru_get(_first_timestamp_cache, key)
+            if hit and cached[0] == stamp:
+                return cached[1]
+    found = None
     try:
         with chosen.open('rb') as stream:
             for _ in range(15):
@@ -1000,12 +1090,16 @@ def first_timestamp(path):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if isinstance(record, dict):
-                    stamp = _parse_timestamp(record.get('created_at'))
-                    if stamp is not None:
-                        return stamp
+                    ts = _parse_timestamp(record.get('created_at'))
+                    if ts is not None:
+                        found = ts
+                        break
     except OSError:
         return None
-    return None
+    if stamp is not None:
+        with _lock:
+            _lru_set(_first_timestamp_cache, key, (stamp, found), _FILE_META_CACHE_MAX)
+    return found
 
 
 def _workspace_cwd(raw_uris):
@@ -1253,9 +1347,8 @@ def _background_task_log_path(resolved, short_id, content=''):
     return resolved.parent.parent / 'tasks' / f'{short_id}.log'
 
 
-def _parse_active_background_tasks(resolved, *, is_subagent=False):
-    """Extract unfinished non-daemon tasks and their log paths from the transcript tail."""
-    records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
+def _active_background_tasks_from_records(records, resolved, *, is_subagent=False):
+    """Extract unfinished non-daemon tasks from already-parsed tail records."""
     active_tasks = {}  # task_id -> (created_ts, record_idx, max_end_ts, summary, log_path)
     daemon_task_ids = set()
     pending_calls = []
@@ -1406,28 +1499,14 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
             for tid, (ts, _idx, max_end_ts, summary, log_path) in active_tasks.items()}
 
 
-def active_background_tasks(path, *, now=None, is_subagent=False):
-    """Return display entries for unfinished non-daemon background tasks in transcript."""
-    chosen = preferred_transcript(path)
-    if chosen is None:
-        return []
-    try:
-        resolved = chosen.resolve()
-        st = resolved.stat()
-    except OSError:
-        return []
-    cache_key = (str(resolved), st.st_size, st.st_mtime_ns, bool(is_subagent))
-    with _lock:
-        cached = _background_task_cache.get(cache_key)
-    if cached is None:
-        parsed = _parse_active_background_tasks(resolved, is_subagent=bool(is_subagent))
-        with _lock:
-            if len(_background_task_cache) >= _BACKGROUND_TASK_CACHE_MAX:
-                _background_task_cache.clear()
-            _background_task_cache[cache_key] = dict(parsed)
-        active = parsed
-    else:
-        active = cached
+def _parse_active_background_tasks(resolved, *, is_subagent=False):
+    """Extract unfinished non-daemon tasks and their log paths from the transcript tail."""
+    records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
+    return _active_background_tasks_from_records(records, resolved, is_subagent=is_subagent)
+
+
+def _format_active_background_tasks(resolved, active, *, now=None):
+    """Format cached background task map with live liveness checks on log files."""
     if not active:
         return []
     effective_now = time.time() if now is None else now
@@ -1471,134 +1550,151 @@ def active_background_tasks(path, *, now=None, is_subagent=False):
     return items[:6]
 
 
+def active_background_tasks(path, *, now=None, is_subagent=False):
+    """Return display entries for unfinished non-daemon background tasks in transcript."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return []
+    try:
+        resolved = chosen.resolve()
+        st = resolved.stat()
+    except OSError:
+        return []
+    cache_key = (str(resolved), bool(is_subagent))
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, cached = _lru_get(_background_task_cache, cache_key)
+    if not hit or cached[0] != stamp:
+        parsed = _parse_active_background_tasks(resolved, is_subagent=bool(is_subagent))
+        with _lock:
+            _lru_set(_background_task_cache, cache_key, (stamp, dict(parsed)), _BACKGROUND_TASK_CACHE_MAX)
+        active = parsed
+    else:
+        active = cached[1]
+    return _format_active_background_tasks(resolved, active, now=now)
+
+
 def has_active_background_task(path, *, now=None, is_subagent=False):
     """Return True if the transcript has an unfinished non-daemon background task."""
     return bool(active_background_tasks(path, now=now, is_subagent=is_subagent))
 
 
-def _scan_desktop_summaries_with_health(gemini_home=None):
-    """Read Antigravity's conversation_summaries.db across app data dirs (read only).
+def _scan_single_app_summary_db(base, app):
+    """Read a single app's `conversation_summaries.db` (read only).
 
-    Returns `(summaries_by_id, subagent_ids, children_map, failed_apps, present_apps)`.
-    Subagents (nested, named agents, child conversations, or killed/non-user
-    cascades) are collected in `subagent_ids` and never included in `summaries_by_id`.
-    Non-killed child rows are indexed in `children_map` by `parent_conversation_id`.
+    Returns `(raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, failed, present)`.
     """
-    base = Path(gemini_home) if gemini_home else GEMINI_HOME
-    summaries, subagents = {}, set()
-    parent_by_child = {}
-    child_rows = {}
-    failed_apps = set()
-    present_apps = set()
-    for app in APP_DIRS:
-        db_path = base / app / 'conversation_summaries.db'
+    raw_summaries = {}
+    raw_subagents = set()
+    raw_parent_by_child = {}
+    raw_child_rows = {}
+    db_path = base / app / 'conversation_summaries.db'
+    try:
+        info = db_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, False
+    except OSError:
+        return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, False
+    conn = _open_readonly_sqlite(db_path, timeout=1.5, allow_immutable_fallback=False)
+    if conn is None:
+        return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, True, True
+    try:
         try:
-            info = db_path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                continue
-        except OSError:
-            continue
-        present_apps.add(app)
-        conn = _open_readonly_sqlite(db_path, timeout=1.5, allow_immutable_fallback=False)
-        if conn is None:
-            failed_apps.add(app)
-            continue
-        try:
-            try:
-                for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
-                    cid, parent_id = row[0], row[1]
-                    if isinstance(cid, str) and UUID_RE.fullmatch(cid):
-                        subagents.add(cid)
-                        summaries.pop(cid, None)
-                        if isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id) and parent_id != cid:
-                            parent_by_child[cid] = parent_id
-            except sqlite3.Error:
-                try:
-                    for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
-                        cid = row[0]
-                        if isinstance(cid, str) and UUID_RE.fullmatch(cid):
-                            subagents.add(cid)
-                            summaries.pop(cid, None)
-                except sqlite3.Error:
-                    pass
-            rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
+            for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
+                cid, parent_id = row[0], row[1]
+                if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                    raw_subagents.add(cid)
+                    if isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id) and parent_id != cid:
+                        raw_parent_by_child[cid] = parent_id
         except sqlite3.Error:
-            failed_apps.add(app)
+            try:
+                for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
+                    cid = row[0]
+                    if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                        raw_subagents.add(cid)
+            except sqlite3.Error:
+                pass
+        rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
+    except sqlite3.Error:
+        return {}, set(), {}, {}, True, True
+    finally:
+        conn.close()
+
+    for row in rows:
+        data = dict(row)
+        cid = data.get('conversation_id')
+        if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
             continue
-        finally:
-            conn.close()
-        for row in rows:
-            data = dict(row)
-            cid = data.get('conversation_id')
-            if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
-                continue
-            status = data.get('status') or ''
-            not_idle = bool(data.get('not_fully_idle'))
-            killed = bool(data.get('killed'))
-            updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
-            raw_parent = data.get('parent_conversation_id')
-            parent_id = (raw_parent if isinstance(raw_parent, str) and UUID_RE.fullmatch(raw_parent) and raw_parent != cid
-                         else parent_by_child.get(cid))
-            is_subagent = (
-                cid in subagents
-                or bool(raw_parent)
-                or (isinstance(data.get('nesting_depth'), int) and data['nesting_depth'] > 0)
-                or bool(data.get('agent_name'))
-            )
-            if is_subagent:
-                if parent_id:
-                    prev_child = child_rows.get(cid)
-                    replace = (
-                        prev_child is None
-                        or updated_at > prev_child['updated_at']
-                        or (
-                            updated_at == prev_child['updated_at']
-                            and not killed
-                            and (
-                                prev_child['killed']
-                                or (status == 'CASCADE_RUN_STATUS_RUNNING' and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
-                                or (not_idle and not prev_child['not_fully_idle'] and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
-                            )
+        status = data.get('status') or ''
+        not_idle = bool(data.get('not_fully_idle'))
+        killed = bool(data.get('killed'))
+        updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
+        raw_parent = data.get('parent_conversation_id')
+        parent_id = (raw_parent if isinstance(raw_parent, str) and UUID_RE.fullmatch(raw_parent) and raw_parent != cid
+                     else raw_parent_by_child.get(cid))
+        is_subagent = (
+            cid in raw_subagents
+            or bool(raw_parent)
+            or (isinstance(data.get('nesting_depth'), int) and data['nesting_depth'] > 0)
+            or bool(data.get('agent_name'))
+        )
+        if is_subagent:
+            if parent_id:
+                prev_child = raw_child_rows.get(cid)
+                replace = (
+                    prev_child is None
+                    or updated_at > prev_child['updated_at']
+                    or (
+                        updated_at == prev_child['updated_at']
+                        and not killed
+                        and (
+                            prev_child['killed']
+                            or (status == 'CASCADE_RUN_STATUS_RUNNING' and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
+                            or (not_idle and not prev_child['not_fully_idle'] and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
                         )
                     )
-                    if replace:
-                        raw_agent = data.get('agent_name')
-                        agent_name = raw_agent.strip()[:80] if isinstance(raw_agent, str) else ''
-                        raw_child_title = data.get('title')
-                        child_title = raw_child_title.strip()[:120] if isinstance(raw_child_title, str) else ''
-                        child_rows[cid] = {
-                            'cid': cid,
-                            'parent_id': parent_id,
-                            'status': status,
-                            'not_fully_idle': not_idle,
-                            'killed': killed,
-                            'app': app,
-                            'agent_name': agent_name,
-                            'title': child_title,
-                            'updated_at': updated_at,
-                        }
-                subagents.add(cid)
-                summaries.pop(cid, None)
-                continue
-            if killed:
-                continue
-            previous = summaries.get(cid)
-            if previous and previous.get('updated_at', 0.0) > updated_at:
-                continue
-            title = clean_automatic_title(data.get('title'))[:500] or None
-            summaries[cid] = {
-                'native_session_id': cid,
-                'summary_title': title,
-                'cwd': _workspace_cwd(data.get('workspace_uris')) or (previous or {}).get('cwd'),
-                'updated_at': updated_at,
-                'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
-                'status': status,
-                'not_fully_idle': not_idle,
-                'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
-                'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
-                'app_dir': app,
-            }
+                )
+                if replace:
+                    raw_agent = data.get('agent_name')
+                    agent_name = raw_agent.strip()[:80] if isinstance(raw_agent, str) else ''
+                    raw_child_title = data.get('title')
+                    child_title = raw_child_title.strip()[:120] if isinstance(raw_child_title, str) else ''
+                    raw_child_rows[cid] = {
+                        'cid': cid,
+                        'parent_id': parent_id,
+                        'status': status,
+                        'not_fully_idle': not_idle,
+                        'killed': killed,
+                        'app': app,
+                        'agent_name': agent_name,
+                        'title': child_title,
+                        'updated_at': updated_at,
+                    }
+            raw_subagents.add(cid)
+            raw_summaries.pop(cid, None)
+            continue
+        if killed:
+            continue
+        previous = raw_summaries.get(cid)
+        if previous and previous.get('updated_at', 0.0) > updated_at:
+            continue
+        title = clean_automatic_title(data.get('title'))[:500] or None
+        raw_summaries[cid] = {
+            'native_session_id': cid,
+            'summary_title': title,
+            'cwd': _workspace_cwd(data.get('workspace_uris')) or (previous or {}).get('cwd'),
+            'updated_at': updated_at,
+            'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
+            'status': status,
+            'not_fully_idle': not_idle,
+            'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
+            'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
+            'app_dir': app,
+        }
+    return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, True
 
+
+def _child_rows_to_map(child_rows):
     children_map = {}
     for info in child_rows.values():
         if info['killed']:
@@ -1612,6 +1708,85 @@ def _scan_desktop_summaries_with_health(gemini_home=None):
             'title': info['title'],
             'updated_at': info['updated_at'],
         })
+    return children_map
+
+
+def _merge_app_summaries(app_summaries, app_subagents, app_pbc, app_child_rows):
+    """Merge per-app summary DB results across `APP_DIRS`."""
+    subagents = set()
+    parent_by_child = {}
+    for app in APP_DIRS:
+        subagents.update(app_subagents.get(app) or ())
+        parent_by_child.update(app_pbc.get(app) or {})
+
+    summaries = {}
+    child_rows = {}
+    for app in APP_DIRS:
+        for cid, info in (app_child_rows.get(app) or {}).items():
+            prev_child = child_rows.get(cid)
+            updated_at = info['updated_at']
+            killed = info['killed']
+            status = info['status']
+            not_idle = info['not_fully_idle']
+            replace = (
+                prev_child is None
+                or updated_at > prev_child['updated_at']
+                or (
+                    updated_at == prev_child['updated_at']
+                    and not killed
+                    and (
+                        prev_child['killed']
+                        or (status == 'CASCADE_RUN_STATUS_RUNNING' and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
+                        or (not_idle and not prev_child['not_fully_idle'] and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
+                    )
+                )
+            )
+            if replace:
+                child_rows[cid] = info
+
+        for cid, item in (app_summaries.get(app) or {}).items():
+            if cid in subagents:
+                continue
+            previous = summaries.get(cid)
+            if previous and previous.get('updated_at', 0.0) > item.get('updated_at', 0.0):
+                continue
+            merged = dict(item)
+            if not merged.get('cwd') and previous and previous.get('cwd'):
+                merged['cwd'] = previous['cwd']
+            summaries[cid] = merged
+
+    children_map = _child_rows_to_map(child_rows)
+    return summaries, subagents, parent_by_child, children_map
+
+
+def _scan_desktop_summaries_with_health(gemini_home=None):
+    """Read Antigravity's conversation_summaries.db across app data dirs (read only).
+
+    Returns `(summaries_by_id, subagent_ids, children_map, failed_apps, present_apps)`.
+    Subagents (nested, named agents, child conversations, or killed/non-user
+    cascades) are collected in `subagent_ids` and never included in `summaries_by_id`.
+    Non-killed child rows are indexed in `children_map` by `parent_conversation_id`.
+    """
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    app_summaries = {}
+    app_subagents = {}
+    app_pbc = {}
+    app_child_rows = {}
+    failed_apps = set()
+    present_apps = set()
+    for app in APP_DIRS:
+        raw_sums, raw_subs, raw_pbc, raw_children, failed, present = _scan_single_app_summary_db(base, app)
+        if present:
+            present_apps.add(app)
+        if failed:
+            failed_apps.add(app)
+        app_summaries[app] = raw_sums
+        app_subagents[app] = raw_subs
+        app_pbc[app] = raw_pbc
+        app_child_rows[app] = raw_children
+    summaries, subagents, _pbc, children_map = _merge_app_summaries(
+        app_summaries, app_subagents, app_pbc, app_child_rows,
+    )
     return summaries, subagents, children_map, failed_apps, present_apps
 
 
@@ -1664,8 +1839,8 @@ def _latest_subagent_step(desc_path):
         return '', 0.0
     cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
     with _lock:
-        cached = _subagent_step_cache.get(cache_key)
-    if cached is not None:
+        hit, cached = _lru_get(_subagent_step_cache, cache_key)
+    if hit:
         return cached
 
     records, _offset, _size = _read_tail_records(resolved, tail_bytes=_SUBAGENT_STEP_TAIL_BYTES)
@@ -1694,9 +1869,7 @@ def _latest_subagent_step(desc_path):
 
     result = (summary, step_ts)
     with _lock:
-        if len(_subagent_step_cache) >= _SUBAGENT_STEP_CACHE_MAX:
-            _subagent_step_cache.clear()
-        _subagent_step_cache[cache_key] = result
+        _lru_set(_subagent_step_cache, cache_key, result, _SUBAGENT_STEP_CACHE_MAX)
     return result
 
 
@@ -1755,8 +1928,8 @@ def subagent_parent_info(native_id, gemini_home=None):
     fingerprint = tuple(fingerprint)
     now = time.monotonic()
     with _lock:
-        cached = _subagent_parent_cache.get(key)
-        if cached is not None and cached[0] == fingerprint and cached[1] > now:
+        hit, cached = _lru_get(_subagent_parent_cache, key)
+        if hit and cached[0] == fingerprint and cached[1] > now:
             return cached[2]
 
     with ExitStack() as stack:
@@ -1778,9 +1951,7 @@ def subagent_parent_info(native_id, gemini_home=None):
             root = cur = nxt
     result = (root, agent_name)
     with _lock:
-        if len(_subagent_parent_cache) >= _SUBAGENT_PARENT_CACHE_MAX:
-            _subagent_parent_cache.clear()
-        _subagent_parent_cache[key] = (fingerprint, now + _SUBAGENT_PARENT_CACHE_TTL, result)
+        _lru_set(_subagent_parent_cache, key, (fingerprint, now + _SUBAGENT_PARENT_CACHE_TTL, result), _SUBAGENT_PARENT_CACHE_MAX)
     return result
 
 
@@ -1825,10 +1996,25 @@ def inspect_transcript_tail(path):
     if chosen is None:
         return result
     try:
-        size = chosen.stat().st_size
-        result['exists'] = True
-        if size <= 0:
-            return result
+        st = chosen.stat()
+    except OSError:
+        return result
+    key = str(chosen)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
+        if hit and meta_entry[0] == stamp:
+            return dict(meta_entry[1]['tail_info'])
+        hit, cached = _lru_get(_tail_inspect_cache, key)
+        if hit and cached[0] == stamp:
+            return dict(cached[1])
+    size = st.st_size
+    result['exists'] = True
+    if size <= 0:
+        with _lock:
+            _lru_set(_tail_inspect_cache, key, (stamp, dict(result)), _FILE_META_CACHE_MAX)
+        return result
+    try:
         read_len = min(size, 65536)
         with chosen.open('rb') as stream:
             if size > read_len:
@@ -1836,6 +2022,13 @@ def inspect_transcript_tail(path):
             chunk = stream.read(read_len)
     except OSError:
         return result
+    _parse_tail_info_from_chunk(chunk, result)
+    with _lock:
+        _lru_set(_tail_inspect_cache, key, (stamp, dict(result)), _FILE_META_CACHE_MAX)
+    return result
+
+
+def _parse_tail_info_from_chunk(chunk, result):
     lines = chunk.decode('utf-8', errors='replace').splitlines()
     for raw_line in reversed(lines):
         line = raw_line.strip()
@@ -1844,9 +2037,9 @@ def inspect_transcript_tail(path):
         try:
             rec = json.loads(line)
         except ValueError:
-            return result
+            break
         if not isinstance(rec, dict):
-            return result
+            break
         step_at = _parse_timestamp(rec.get('created_at')) or 0.0
         result['tail_step_at'] = step_at
         rec_type = rec.get('type')
@@ -1865,8 +2058,7 @@ def inspect_transcript_tail(path):
             rec_type == 'USER_INPUT'
             or (rec_type == 'SYSTEM_MESSAGE' and rec_source in {'SYSTEM', 'USER', 'USER_EXPLICIT', 'SYSTEM_SDK'})
         )
-        return result
-    return result
+        break
 
 
 def _transcript_tail_is_final_answer(path):
@@ -2167,50 +2359,450 @@ def desktop_summaries(gemini_home=None):
     return summaries, subagents
 
 
-def _annotation_view_times(base):
-    """Read `last_user_view_time` from `<base>/<app>/annotations/<uuid>.pbtxt` (cached by mtime/size)."""
-    view_times = {}
-    for app in APP_DIRS:
-        ann_dir = base / app / 'annotations'
+def _read_annotation_cached(ann_path_str, st):
+    """Read `(view_ts, title, archived)` from an annotation `.pbtxt` file using `_annotation_cache`."""
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, cached = _lru_get(_annotation_cache, ann_path_str)
+    if hit and cached[0] == stamp:
+        return cached[1]
+    ts = None
+    file_title = None
+    file_archived = False
+    try:
+        raw = Path(ann_path_str).read_text(encoding='utf-8', errors='replace')
+        match = ANNOTATION_VIEW_TIME_RE.search(raw)
+        if match:
+            secs = int(match.group(1))
+            nanos = int(match.group(2) or 0)
+            if secs > 0:
+                ts = secs + (nanos / 1_000_000_000.0)
+        if ANNOTATION_ARCHIVED_RE.search(raw):
+            file_archived = True
+        m_title = ANNOTATION_TITLE_RE.search(raw)
+        if m_title and m_title.group(1).strip():
+            file_title = m_title.group(1).replace('\\"', '"').replace('\\\\', '\\').strip()[:200]
+    except (OSError, ValueError):
+        ts = None
+    val = (ts, file_title, file_archived)
+    with _lock:
+        _lru_set(_annotation_cache, ann_path_str, (stamp, val), _ANNOTATION_CACHE_MAX)
+    return val
+
+
+def _scan_single_app_annotations(base, app):
+    """Scan `<base>/<app>/annotations/*.pbtxt` and return `{cid: (path_str, ts, title, archived)}`."""
+    result = {}
+    ann_dir = base / app / 'annotations'
+    try:
+        with os.scandir(ann_dir) as it:
+            entries = list(it)
+    except OSError:
+        return result
+    for entry in entries:
+        name = entry.name
+        if not name.endswith('.pbtxt'):
+            continue
+        cid = name[:-6]
+        if not UUID_RE.fullmatch(cid):
+            continue
         try:
-            entries = list(ann_dir.iterdir())
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                continue
         except OSError:
             continue
-        for entry in entries:
-            if entry.suffix != '.pbtxt':
-                continue
-            cid = entry.stem
-            if not UUID_RE.fullmatch(cid):
-                continue
-            try:
-                st = entry.lstat()
-                if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
-                    continue
-                stamp = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                continue
-            key = str(entry)
-            with _lock:
-                cached = _annotation_cache.get(key)
-            if cached is not None and cached[0] == stamp:
-                ts = cached[1]
-            else:
-                ts = None
-                try:
-                    raw = entry.read_text(encoding='utf-8', errors='replace')
-                    match = ANNOTATION_VIEW_TIME_RE.search(raw)
-                    if match:
-                        secs = int(match.group(1))
-                        nanos = int(match.group(2) or 0)
-                        if secs > 0:
-                            ts = secs + (nanos / 1_000_000_000.0)
-                except (OSError, ValueError):
-                    ts = None
-                with _lock:
-                    _annotation_cache[key] = (stamp, ts)
+        ts, file_title, file_archived = _read_annotation_cached(entry.path, st)
+        result[cid] = (entry.path, ts, file_title, file_archived)
+    return result
+
+
+def _scan_annotations(base):
+    """Read `(view_times, meta_by_cid)` from `<base>/<app>/annotations/<uuid>.pbtxt` in one cached pass."""
+    view_times = {}
+    meta_by_cid = {}
+    for app in APP_DIRS:
+        for cid, (_path, ts, file_title, file_archived) in _scan_single_app_annotations(base, app).items():
             if isinstance(ts, (int, float)) and ts > view_times.get(cid, 0.0):
                 view_times[cid] = ts
+            prev_title, prev_archived = meta_by_cid.get(cid, (None, False))
+            meta_by_cid[cid] = (
+                prev_title if prev_title is not None else file_title,
+                bool(prev_archived or file_archived),
+            )
+    return view_times, meta_by_cid
+
+
+def _annotation_view_times(base):
+    """Read `last_user_view_time` from `<base>/<app>/annotations/<uuid>.pbtxt` (cached by mtime/size)."""
+    view_times, _ = _scan_annotations(base)
     return view_times
+
+
+_EMPTY_TAIL_INFO = {
+    'exists': False,
+    'tail_is_final_answer': False,
+    'last_final_answer_at': 0.0,
+    'tail_awaiting_reply': False,
+    'tail_step_at': 0.0,
+}
+
+_EMPTY_CONTEXT_INFO = {
+    'context_tokens': 0,
+    'context_limit': 512000,
+    'compaction_count': 0,
+    'last_compaction_step': None,
+    'last_compaction_at': None,
+    'compactions': (),
+    'checkpoint_at_tail': False,
+    'last_non_checkpoint_at': None,
+}
+
+
+def _empty_transcript_meta(*, exists=False):
+    tail = dict(_EMPTY_TAIL_INFO)
+    tail['exists'] = bool(exists)
+    ctx = dict(_EMPTY_CONTEXT_INFO)
+    ctx['compactions'] = []
+    return {
+        'is_subagent': False,
+        'first_title': None,
+        'first_ts': None,
+        'stats': {},
+        'context': ctx,
+        'tail_info': tail,
+        'bg_tasks': {},
+    }
+
+
+def _parse_tail_records_from_bytes(data, *, skip_first_partial=False):
+    last_nl = data.rfind(b'\n')
+    if last_nl >= 0:
+        chunk = data[:last_nl + 1]
+    elif not skip_first_partial:
+        chunk = data
+    else:
+        return []
+    lines = chunk.splitlines()
+    if skip_first_partial and lines:
+        lines = lines[1:]
+    records = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _finalize_turn_metrics(by_step, turn_start_ts, last_step_ts):
+    result = {}
+    if isinstance(turn_start_ts, float) and turn_start_ts > 0:
+        result['turn_started_at'] = turn_start_ts
+    if by_step:
+        tot_in = sum(u['input_tokens'] for u in by_step.values())
+        tot_cr = sum(u['cache_read_tokens'] for u in by_step.values())
+        tot_out = sum(u['output_tokens'] for u in by_step.values())
+        total = tot_in + tot_cr + tot_out
+        result['last_turn_tokens'] = total
+        result['last_turn_usage'] = {
+            'total_tokens': total,
+            'input_tokens': tot_in,
+            'cache_read_tokens': tot_cr,
+            'cache_write_tokens': 0,
+            'output_tokens': tot_out,
+            'steps': len(by_step),
+        }
+    if (
+        isinstance(turn_start_ts, float)
+        and isinstance(last_step_ts, float)
+        and last_step_ts >= turn_start_ts
+    ):
+        delta_ms = round((last_step_ts - turn_start_ts) * 1000)
+        if 0 <= delta_ms <= 24 * 3600 * 1000:
+            result['last_turn_duration_ms'] = int(delta_ms)
+    return result
+
+
+def _compute_transcript_meta(chosen, st):
+    """Compute all discovery metadata for `chosen` in a single file open."""
+    if st.st_size <= 0:
+        return _empty_transcript_meta(exists=True)
+
+    is_subagent = False
+    found_title = None
+    found_ts = None
+    recent_compactions = deque(maxlen=5)
+    pending_compactions = deque(maxlen=5)
+    context_val = None
+    compaction_count = 0
+    checkpoint_at_tail = False
+    last_non_checkpoint_at = None
+    context_stopped = False
+
+    by_step = {}
+    turn_start_ts = None
+    last_step_ts = None
+
+    tail_info = dict(_EMPTY_TAIL_INFO)
+    tail_info['exists'] = True
+    bg_tasks = {}
+
+    def _process_line(idx, raw, *, track_stats):
+        nonlocal is_subagent, found_title, found_ts
+        nonlocal context_val, compaction_count, checkpoint_at_tail, last_non_checkpoint_at, context_stopped
+        nonlocal by_step, turn_start_ts, last_step_ts
+        ends_nl = raw.endswith(b'\n')
+        if not ends_nl:
+            context_stopped = True
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(record, dict):
+            return
+        if idx == 0 and ends_nl and len(raw) <= 256 * 1024:
+            if (
+                record.get('step_index') == 0
+                and record.get('source') != 'USER_EXPLICIT'
+                and _record_board_followup(record)[0] is None
+            ):
+                is_subagent = True
+        if found_title is None and idx < 30:
+            followup, _ = _record_board_followup(record)
+            if followup is not None:
+                title = _clean_board_title(followup)
+                if title:
+                    found_title = title
+            elif record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+                text = clean_automatic_title(clean_user_input(record.get('content')))
+                if text:
+                    found_title = text.splitlines()[0][:120]
+        if found_ts is None and idx < 15:
+            ts = _parse_timestamp(record.get('created_at'))
+            if ts is not None:
+                found_ts = ts
+        if not context_stopped:
+            context_val, checkpoint = _observe_context(record, context_val, pending_compactions)
+            checkpoint_at_tail = checkpoint is not None
+            if checkpoint is not None:
+                recent_compactions.append(checkpoint)
+                compaction_count += 1
+            else:
+                last_non_checkpoint_at = record.get('created_at') or record.get('timestamp') or last_non_checkpoint_at
+        if track_stats:
+            if _is_auto_nudge_content(record.get('content')):
+                return
+            is_user_boundary = (
+                (record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT')
+                or _record_board_followup(record)[0] is not None
+            )
+            if not is_user_boundary and record.get('type') == 'GENERIC':
+                if _parse_board_question_answer(record.get('content'), record=record) or _parse_desktop_question_answer(record, None):
+                    is_user_boundary = True
+            if is_user_boundary:
+                by_step = {}
+                turn_start_ts = _parse_timestamp(record.get('created_at'))
+                last_step_ts = None
+                return
+            if record.get('type') == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
+                step_ts = _parse_timestamp(record.get('created_at'))
+                if step_ts is not None and (last_step_ts is None or step_ts >= last_step_ts):
+                    last_step_ts = step_ts
+                step_idx = record.get('step_index')
+                usage = _extract_step_usage(record)
+                if isinstance(step_idx, int) and usage is not None:
+                    by_step[step_idx] = usage
+
+    with chosen.open('rb') as stream:
+        if st.st_size <= 4 * 1024 * 1024:
+            data = stream.read()
+            size = len(data)
+            if size == 0:
+                return _empty_transcript_meta(exists=True)
+            pos = 0
+            idx = 0
+            while pos < size:
+                nl = data.find(b'\n', pos)
+                if nl < 0:
+                    _process_line(idx, data[pos:], track_stats=True)
+                    break
+                _process_line(idx, data[pos:nl + 1], track_stats=True)
+                pos = nl + 1
+                idx += 1
+            _parse_tail_info_from_chunk(data[max(0, size - 65536):], tail_info)
+            if not is_subagent:
+                bg_off = max(0, size - _BG_TASK_TAIL_BYTES)
+                bg_chunk = data[bg_off:]
+                if b'background task with task id:' in bg_chunk:
+                    bg_recs = _parse_tail_records_from_bytes(bg_chunk, skip_first_partial=(bg_off > 0))
+                    bg_tasks = _active_background_tasks_from_records(bg_recs, chosen, is_subagent=False)
+        else:
+            pos = 0
+            turn_cutoff = max(0, st.st_size - 4 * 1024 * 1024)
+            for idx, raw in enumerate(stream):
+                _process_line(idx, raw, track_stats=(pos > turn_cutoff))
+                pos += len(raw)
+            actual_size = pos
+            stream.seek(max(0, actual_size - 65536))
+            _parse_tail_info_from_chunk(stream.read(65536), tail_info)
+            if not is_subagent:
+                bg_off = max(0, actual_size - _BG_TASK_TAIL_BYTES)
+                stream.seek(bg_off)
+                bg_chunk = stream.read()
+                if b'background task with task id:' in bg_chunk:
+                    bg_recs = _parse_tail_records_from_bytes(bg_chunk, skip_first_partial=(bg_off > 0))
+                    bg_tasks = _active_background_tasks_from_records(bg_recs, chosen, is_subagent=False)
+
+    latest = recent_compactions[-1] if recent_compactions else {}
+    context_dict = {
+        'context_tokens': context_val or 0,
+        'context_limit': 512000,
+        'compaction_count': compaction_count,
+        'last_compaction_step': latest.get('step_index'),
+        'last_compaction_at': latest.get('timestamp'),
+        'compactions': list(recent_compactions),
+        'checkpoint_at_tail': checkpoint_at_tail,
+        'last_non_checkpoint_at': _parse_timestamp(last_non_checkpoint_at),
+    }
+    stats_dict = _finalize_turn_metrics(by_step, turn_start_ts, last_step_ts)
+    return {
+        'is_subagent': is_subagent,
+        'first_title': found_title,
+        'first_ts': found_ts,
+        'stats': stats_dict,
+        'context': context_dict,
+        'tail_info': tail_info,
+        'bg_tasks': bg_tasks,
+    }
+
+
+def _inspect_transcript_meta(chosen, st=None):
+    """Return cached transcript metadata dict for `chosen` with 0 extra stats/opens/deepcopy on hit."""
+    if chosen is None:
+        return _empty_transcript_meta(exists=False)
+    if st is None:
+        try:
+            st = os.stat(str(chosen))
+        except OSError:
+            return _empty_transcript_meta(exists=False)
+    key = str(chosen)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, cached = _lru_get(_transcript_meta_by_path, key)
+    if hit and cached[0] == stamp:
+        return cached[1]
+    try:
+        meta = _compute_transcript_meta(chosen, st)
+    except OSError:
+        return _empty_transcript_meta(exists=False)
+    with _lock:
+        _lru_set(_transcript_meta_by_path, key, (stamp, meta), _TRANSCRIPT_META_CACHE_MAX)
+    return meta
+
+
+def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, ann_archived, failed_apps, now):
+    """Build a board discovery item dict. Returns `(item_or_None, is_ignored_bg)`."""
+    prompt_title = meta['first_title'] if chosen is not None else None
+    summary_title = summary.get('summary_title')
+    if not summary and not prompt_title:
+        return None, False
+    effective_title = summary_title or prompt_title or 'Antigravity 任务'
+    if is_ignored_background_session(
+        title=effective_title,
+        extra_titles=(ann_title, prompt_title),
+        prompt=prompt_title,
+    ):
+        if not ann_archived:
+            with _lock:
+                _unarchived_bg_ids.add(cid)
+        return None, True
+    created_at = (meta['first_ts'] if chosen is not None else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
+    updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
+    stats = meta['stats'] if chosen is not None else {}
+    context = meta['context'] if chosen is not None else {}
+    activity_at = updated_at
+    if context.get('checkpoint_at_tail'):
+        activity_at = max(created_at, context.get('last_non_checkpoint_at') or 0.0)
+    tail_info = meta['tail_info'] if chosen is not None else _EMPTY_TAIL_INFO
+    app_dir = next((name for name in APP_DIRS if chosen is not None and name in chosen.parts), None) or summary.get('app_dir')
+    status_unknown = bool(not summary and (app_dir in failed_apps or (not app_dir and bool(failed_apps))))
+    if status_unknown:
+        running = False
+        idle = False
+    elif summary:
+        running = bool(summary.get('running'))
+        idle = bool(summary.get('idle'))
+        if (
+            summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+            and summary.get('not_fully_idle')
+            and tail_info['tail_awaiting_reply']
+        ):
+            running = True
+            idle = False
+    else:
+        running = False
+        idle = not tail_info['tail_awaiting_reply']
+    bg_tasks = _format_active_background_tasks(chosen, meta['bg_tasks'], now=now) if chosen is not None else []
+    if (
+        running
+        and summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+        and summary.get('not_fully_idle')
+        and not summary.get('active_subagents')
+        and chosen is not None
+        and not bg_tasks
+        and tail_info['tail_is_final_answer']
+    ):
+        last_activity = max(float(updated_at or 0.0), float(summary.get('subagent_activity_at') or 0.0))
+        if now - last_activity >= 15.0:
+            running = False
+            idle = True
+    item = {
+        'native_session_id': cid,
+        'title': summary_title or prompt_title or 'Antigravity 任务',
+        'summary_title': summary_title,
+        'cwd': summary.get('cwd'),
+        'created_at': created_at,
+        'updated_at': updated_at,
+        'activity_at': activity_at,
+        'prompt_at': summary.get('prompt_at'),
+        'last_view_at': view_ts,
+        'running': running,
+        'idle': idle,
+        'summary_known': bool(summary),
+        'status_unknown': bool(status_unknown),
+        'tail_is_final_answer': bool(tail_info['tail_is_final_answer']),
+        'last_final_answer_at': float(tail_info['last_final_answer_at']),
+        'tail_awaiting_reply': bool(tail_info['tail_awaiting_reply']),
+        'archived': bool(ann_archived),
+        'transcript_path': str(chosen) if chosen is not None else None,
+        'app_dir': app_dir,
+        **stats,
+        **{key: context[key] for key in CONTEXT_SESSION_FIELDS if key in context},
+    }
+    sub_act = summary.get('subagent_activity_at') or 0.0
+    if item['running'] and bg_tasks:
+        for bgt in bg_tasks:
+            bts = float(bgt.get('updated_at') or 0.0)
+            if bts > sub_act:
+                sub_act = bts
+    if sub_act > 0:
+        item['subagent_activity_at'] = sub_act
+    if item['running']:
+        merged_subs = list(summary.get('active_subagents') or [])
+        seen_ids = {s.get('id') for s in merged_subs if isinstance(s, dict) and s.get('id')}
+        for bgt in bg_tasks:
+            if bgt.get('id') not in seen_ids:
+                merged_subs.append(bgt)
+                seen_ids.add(bgt.get('id'))
+        item['active_subagents'] = merged_subs[:6]
+    else:
+        item['active_subagents'] = []
+    return item, False
 
 
 def discover_sessions(gemini_home=None):
@@ -2222,34 +2814,36 @@ def discover_sessions(gemini_home=None):
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
     summaries, subagents, children_map, failed_apps, present_apps = _scan_desktop_summaries_with_health(base)
-    view_times = _annotation_view_times(base)
+    view_times, ann_meta = _scan_annotations(base)
     transcripts = {}
+    meta_by_cid = {}
     for app in APP_DIRS:
         brain = base / app / 'brain'
         try:
-            entries = list(brain.iterdir())
+            with os.scandir(brain) as it:
+                entries = list(it)
         except OSError:
             continue
         for entry in entries:
             cid = entry.name
             if not UUID_RE.fullmatch(cid) or cid in subagents:
                 continue
-            logs = entry / '.system_generated' / 'logs'
-            chosen = preferred_transcript(logs / 'transcript.jsonl') or preferred_transcript(logs / 'transcript_full.jsonl')
+            logs = Path(entry.path) / '.system_generated' / 'logs'
+            chosen, st = _preferred_transcript_with_stat(logs)
             if chosen is None:
                 continue
-            if is_subagent_transcript(chosen):
+            meta = _inspect_transcript_meta(chosen, st)
+            if meta['is_subagent']:
                 subagents.add(cid)
                 summaries.pop(cid, None)
                 transcripts.pop(cid, None)
+                meta_by_cid.pop(cid, None)
                 continue
-            try:
-                mtime = chosen.stat().st_mtime
-            except OSError:
-                continue
+            mtime = st.st_mtime
             prev = transcripts.get(cid)
             if prev is None or mtime > prev[1]:
                 transcripts[cid] = (chosen, mtime)
+                meta_by_cid[cid] = meta
                 with _lock:
                     _paths[cid] = chosen
 
@@ -2263,112 +2857,589 @@ def discover_sessions(gemini_home=None):
             continue
         summary = summaries.get(cid) or {}
         chosen, mtime = transcripts.get(cid, (None, 0.0))
-        prompt_title = first_title(chosen) if chosen else None
-        summary_title = summary.get('summary_title')
-        if not summary and not prompt_title:
-            continue
-        effective_title = summary_title or prompt_title or 'Antigravity 任务'
-        ann_title, ann_archived = annotation_info(cid, base)
-        if is_ignored_background_session(
-            title=effective_title,
-            extra_titles=(ann_title, prompt_title),
-            prompt=prompt_title,
-        ):
+        meta = meta_by_cid.get(cid)
+        if chosen is not None and meta is None:
+            meta = _inspect_transcript_meta(chosen)
+        ann_title, ann_archived = ann_meta.get(cid, (None, False))
+        item, is_bg = _build_session_item(
+            cid, summary, chosen, mtime, meta, view_times.get(cid), ann_title, ann_archived, failed_apps, now,
+        )
+        if is_bg:
             subagents.add(cid)
-            if not ann_archived:
-                with _lock:
-                    _unarchived_bg_ids.add(cid)
             continue
-        created_at = (first_timestamp(chosen) if chosen else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
-        updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
-        stats = turn_metrics_summary(chosen) if chosen else {}
-        context = context_and_compaction_info(chosen) if chosen else {}
-        activity_at = updated_at
-        if context.get('checkpoint_at_tail'):
-            activity_at = max(created_at, context.get('last_non_checkpoint_at') or 0.0)
-        tail_info = inspect_transcript_tail(chosen) if chosen else {
-            'exists': False,
-            'tail_is_final_answer': False,
-            'last_final_answer_at': 0.0,
-            'tail_awaiting_reply': False,
-            'tail_step_at': 0.0,
-        }
-        app_dir = next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir')
-        status_unknown = bool(not summary and (app_dir in failed_apps or (not app_dir and bool(failed_apps))))
-        if status_unknown:
-            running = False
-            idle = False
-        elif summary:
-            running = bool(summary.get('running'))
-            idle = bool(summary.get('idle'))
-            if (
-                summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
-                and summary.get('not_fully_idle')
-                and tail_info['tail_awaiting_reply']
-            ):
-                running = True
-                idle = False
-        else:
-            running = False
-            idle = not tail_info['tail_awaiting_reply']
-        bg_tasks = active_background_tasks(chosen, now=now) if chosen is not None else []
-        if (
-            running
-            and summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
-            and summary.get('not_fully_idle')
-            and not summary.get('active_subagents')
-            and chosen is not None
-            and not bg_tasks
-            and tail_info['tail_is_final_answer']
-        ):
-            last_activity = max(float(updated_at or 0.0), float(summary.get('subagent_activity_at') or 0.0))
-            if time.time() - last_activity >= 15.0:
-                running = False
-                idle = True
-        item = {
-            'native_session_id': cid,
-            'title': summary_title or prompt_title or 'Antigravity 任务',
-            'summary_title': summary_title,
-            'cwd': summary.get('cwd'),
-            'created_at': created_at,
-            'updated_at': updated_at,
-            'activity_at': activity_at,
-            'prompt_at': summary.get('prompt_at'),
-            'last_view_at': view_times.get(cid),
-            'running': running,
-            'idle': idle,
-            'summary_known': bool(summary),
-            'status_unknown': bool(status_unknown),
-            'tail_is_final_answer': bool(tail_info['tail_is_final_answer']),
-            'last_final_answer_at': float(tail_info['last_final_answer_at']),
-            'tail_awaiting_reply': bool(tail_info['tail_awaiting_reply']),
-            'archived': bool(ann_archived),
-            'transcript_path': str(chosen) if chosen else None,
-            'app_dir': app_dir,
-            **stats,
-            **{key: context[key] for key in CONTEXT_SESSION_FIELDS if key in context},
-        }
-        sub_act = summary.get('subagent_activity_at') or 0.0
-        if item['running'] and bg_tasks:
-            for bgt in bg_tasks:
-                bts = float(bgt.get('updated_at') or 0.0)
-                if bts > sub_act:
-                    sub_act = bts
-        if sub_act > 0:
-            item['subagent_activity_at'] = sub_act
-        if item['running']:
-            merged_subs = list(summary.get('active_subagents') or [])
-            seen_ids = {s.get('id') for s in merged_subs if isinstance(s, dict) and s.get('id')}
-            for bgt in bg_tasks:
-                if bgt.get('id') not in seen_ids:
-                    merged_subs.append(bgt)
-                    seen_ids.add(bgt.get('id'))
-            item['active_subagents'] = merged_subs[:6]
-        else:
-            item['active_subagents'] = []
-        sessions.append(item)
+        if item is not None:
+            sessions.append(item)
     sessions.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
     return sessions, subagents
+
+
+@dataclass
+class DeltaResult:
+    full: bool
+    items: list
+    new_subagents: set
+    all_native_ids: frozenset
+
+
+def _dir_mtime_ns(path):
+    try:
+        return os.stat(str(path)).st_mtime_ns
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=64)
+def _cached_realpath(path_str):
+    try:
+        return os.path.realpath(path_str)
+    except OSError:
+        return os.path.abspath(path_str)
+
+
+def _resolve_gemini_home_key(gemini_home=None):
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    return _cached_realpath(str(base)), base
+
+
+class AntigravityDiscoveryIndex:
+    """Per-`gemini_home` O(Δ) discovery index for Antigravity sessions."""
+
+    def __init__(self, base):
+        self.base = Path(base)
+        self._lock = threading.Lock()
+        self.initialized = False
+        self.dirty_cids = set()
+        self.app_db_stamps = {}
+        self.app_summaries = {}
+        self.app_subagents = {}
+        self.app_pbc = {}
+        self.app_child_rows = {}
+        self.app_children = {}
+        self.app_failed = set()
+        self.app_present = set()
+        self.brain_dir_stamps = {}
+        self.ann_dir_stamps = {}
+        self.brain_cids_by_app = {}
+        self.app_transcripts = {}
+        self.app_anns = {}
+        self.transcript_by_cid = {}
+        self.ann_by_cid = {}
+        self.db_subagents = set()
+        self.transcript_subagents = set()
+        self.subagents = set()
+        self.records = {}
+        self.running_cids = set()
+        self.all_native_ids = frozenset()
+        self._merged_summaries = {}
+        self._parent_by_child = {}
+        self._children_map = {}
+        self._shard_cursor = 0
+
+    def _merge_ann_for_cid(self, cid):
+        view_ts = None
+        ann_title = None
+        ann_archived = False
+        for app in APP_DIRS:
+            entry = self.app_anns.get(app, {}).get(cid)
+            if entry is None:
+                continue
+            _, ts, title, archived = entry
+            if isinstance(ts, (int, float)) and (view_ts is None or ts > view_ts):
+                view_ts = ts
+            if ann_title is None and title is not None:
+                ann_title = title
+            if archived:
+                ann_archived = True
+        if view_ts is None and ann_title is None and not ann_archived:
+            self.ann_by_cid.pop(cid, None)
+            return None, None, False
+        self.ann_by_cid[cid] = (view_ts, ann_title, ann_archived)
+        return view_ts, ann_title, ann_archived
+
+    def _add_ancestors(self, cid, out_set):
+        cur = cid
+        seen = {cur}
+        for _ in range(8):
+            parent = self._parent_by_child.get(cur)
+            if not parent:
+                for app in APP_DIRS:
+                    crow = self.app_child_rows.get(app, {}).get(cur)
+                    if crow and crow.get('parent_id'):
+                        parent = crow['parent_id']
+                        break
+            if not parent or parent in seen:
+                break
+            seen.add(parent)
+            out_set.add(parent)
+            cur = parent
+
+    def _cold_scan(self):
+        self.app_db_stamps = {}
+        self.app_summaries = {}
+        self.app_subagents = {}
+        self.app_pbc = {}
+        self.app_child_rows = {}
+        self.app_children = {}
+        self.app_failed = set()
+        self.app_present = set()
+        self.brain_dir_stamps = {}
+        self.ann_dir_stamps = {}
+        self.brain_cids_by_app = {}
+        self.app_transcripts = {}
+        self.app_anns = {}
+        self.transcript_by_cid = {}
+        self.ann_by_cid = {}
+        self.transcript_subagents = set()
+        self.records = {}
+        self.running_cids = set()
+        self.dirty_cids.clear()
+
+        for app in APP_DIRS:
+            db_path = self.base / app / 'conversation_summaries.db'
+            self.app_db_stamps[app] = db_and_wal_signature(db_path)
+            raw_sums, raw_subs, raw_pbc, raw_children, failed, present = _scan_single_app_summary_db(self.base, app)
+            self.app_summaries[app] = raw_sums
+            self.app_subagents[app] = raw_subs
+            self.app_pbc[app] = raw_pbc
+            self.app_child_rows[app] = raw_children
+            self.app_children[app] = _child_rows_to_map(raw_children)
+            if failed:
+                self.app_failed.add(app)
+            if present:
+                self.app_present.add(app)
+
+            ann_dir = self.base / app / 'annotations'
+            self.ann_dir_stamps[app] = _dir_mtime_ns(ann_dir)
+            self.app_anns[app] = _scan_single_app_annotations(self.base, app) if self.ann_dir_stamps[app] is not None else {}
+
+            brain_dir = self.base / app / 'brain'
+            self.brain_dir_stamps[app] = _dir_mtime_ns(brain_dir)
+            brain_cids = set()
+            if self.brain_dir_stamps[app] is not None:
+                try:
+                    with os.scandir(brain_dir) as it:
+                        for entry in it:
+                            if UUID_RE.fullmatch(entry.name):
+                                brain_cids.add(entry.name)
+                except OSError:
+                    pass
+            self.brain_cids_by_app[app] = brain_cids
+            self.app_transcripts[app] = {}
+
+        merged_sums, db_subs, pbc, children_map = _merge_app_summaries(
+            self.app_summaries, self.app_subagents, self.app_pbc, self.app_child_rows,
+        )
+        self._merged_summaries = merged_sums
+        self.db_subagents = db_subs
+        self._parent_by_child = pbc
+        self._children_map = children_map
+        self.subagents = set(db_subs)
+
+        meta_by_cid = {}
+        for app in APP_DIRS:
+            brain_dir = self.base / app / 'brain'
+            for cid in self.brain_cids_by_app[app]:
+                if cid in self.subagents:
+                    continue
+                logs = brain_dir / cid / '.system_generated' / 'logs'
+                chosen, st = _preferred_transcript_with_stat(logs)
+                if chosen is None:
+                    continue
+                meta = _inspect_transcript_meta(chosen, st)
+                if meta['is_subagent']:
+                    self.transcript_subagents.add(cid)
+                    self.subagents.add(cid)
+                    merged_sums.pop(cid, None)
+                    self.transcript_by_cid.pop(cid, None)
+                    meta_by_cid.pop(cid, None)
+                    continue
+                mtime = st.st_mtime
+                self.app_transcripts[app][cid] = (chosen, mtime)
+                prev = self.transcript_by_cid.get(cid)
+                if prev is None or mtime > prev[1]:
+                    self.transcript_by_cid[cid] = (chosen, mtime)
+                    meta_by_cid[cid] = meta
+
+        if self.transcript_by_cid:
+            with _lock:
+                for cid, (chosen, _) in self.transcript_by_cid.items():
+                    _paths[cid] = chosen
+
+        all_ann_cids = set()
+        for app in APP_DIRS:
+            all_ann_cids.update(self.app_anns[app].keys())
+        for cid in all_ann_cids:
+            self._merge_ann_for_cid(cid)
+
+        now = time.time()
+        all_candidates = sorted(set(merged_sums) | set(self.transcript_by_cid))
+        for cid in all_candidates:
+            if cid in self.subagents:
+                continue
+            raw_sum = merged_sums.get(cid)
+            summary = dict(raw_sum) if raw_sum else {}
+            if summary:
+                _resolve_summary_activity(
+                    cid, summary, children_map, transcripts=self.transcript_by_cid, now=now, gemini_home=self.base,
+                )
+            chosen, mtime = self.transcript_by_cid.get(cid, (None, 0.0))
+            meta = meta_by_cid.get(cid)
+            if chosen is not None and meta is None:
+                meta = _inspect_transcript_meta(chosen)
+            view_ts, ann_title, ann_archived = self.ann_by_cid.get(cid, (None, None, False))
+            item, is_bg = _build_session_item(
+                cid, summary, chosen, mtime, meta, view_ts, ann_title, ann_archived, self.app_failed, now,
+            )
+            if is_bg:
+                self.transcript_subagents.add(cid)
+                self.subagents.add(cid)
+                continue
+            if item is not None:
+                self.records[cid] = item
+                if item.get('running'):
+                    self.running_cids.add(cid)
+
+        self.all_native_ids = frozenset(self.records.keys())
+        self.initialized = True
+        self._shard_cursor = 0
+        items = sorted(self.records.values(), key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
+        return DeltaResult(
+            full=True,
+            items=items,
+            new_subagents=set(self.subagents),
+            all_native_ids=self.all_native_ids,
+        )
+
+    def _delta_scan(self, active_native_ids=(), unread_native_ids=(), *, hydrate_all=False):
+        changed_db_cids = set()
+        new_subagents = set()
+        db_changed = False
+        prev_failed = set(self.app_failed)
+
+        # 1. Check DB + WAL signatures (at most 6 stat() calls)
+        for app in APP_DIRS:
+            db_path = self.base / app / 'conversation_summaries.db'
+            cur_sig = db_and_wal_signature(db_path)
+            if cur_sig == self.app_db_stamps.get(app) and app not in self.app_failed:
+                continue
+            db_changed = True
+            self.app_db_stamps[app] = cur_sig
+            prev_sums = self.app_summaries.get(app, {})
+            prev_subs = self.app_subagents.get(app, set())
+            prev_children = self.app_child_rows.get(app, {})
+
+            raw_sums, raw_subs, raw_pbc, raw_children, failed, present = _scan_single_app_summary_db(self.base, app)
+            self.app_summaries[app] = raw_sums
+            self.app_subagents[app] = raw_subs
+            self.app_pbc[app] = raw_pbc
+            self.app_child_rows[app] = raw_children
+            self.app_children[app] = _child_rows_to_map(raw_children)
+            if failed:
+                self.app_failed.add(app)
+            else:
+                self.app_failed.discard(app)
+            if present:
+                self.app_present.add(app)
+            else:
+                self.app_present.discard(app)
+
+            for cid in prev_sums.keys() | raw_sums.keys():
+                if prev_sums.get(cid) != raw_sums.get(cid):
+                    changed_db_cids.add(cid)
+            added_subs = raw_subs - prev_subs
+            if added_subs:
+                new_subagents.update(added_subs)
+                changed_db_cids.update(added_subs)
+            changed_db_cids.update(prev_subs - raw_subs)
+            for ccid in prev_children.keys() | raw_children.keys():
+                p_row = prev_children.get(ccid)
+                n_row = raw_children.get(ccid)
+                if p_row != n_row:
+                    for row in (p_row, n_row):
+                        if row and row.get('parent_id'):
+                            changed_db_cids.add(row['parent_id'])
+                            self._add_ancestors(row['parent_id'], changed_db_cids)
+
+        if db_changed:
+            merged_sums, db_subs, pbc, children_map = _merge_app_summaries(
+                self.app_summaries, self.app_subagents, self.app_pbc, self.app_child_rows,
+            )
+            self._merged_summaries = merged_sums
+            self.db_subagents = db_subs
+            self._parent_by_child = pbc
+            self._children_map = children_map
+            self.subagents = db_subs | self.transcript_subagents
+            for sub_cid in new_subagents:
+                self.records.pop(sub_cid, None)
+                self.running_cids.discard(sub_cid)
+                self.transcript_by_cid.pop(sub_cid, None)
+            flipped_failed = prev_failed ^ self.app_failed
+            if flipped_failed:
+                for cid, rec in self.records.items():
+                    if not merged_sums.get(cid) and (rec.get('app_dir') in flipped_failed or rec.get('status_unknown')):
+                        changed_db_cids.add(cid)
+
+        # 2. Check brain & annotations dir mtimes (6 stat() calls)
+        dir_delta_cids = set()
+        ann_dir_scanned_apps = set()
+        for app in APP_DIRS:
+            ann_dir = self.base / app / 'annotations'
+            cur_ann_mtime = _dir_mtime_ns(ann_dir)
+            if cur_ann_mtime != self.ann_dir_stamps.get(app):
+                self.ann_dir_stamps[app] = cur_ann_mtime
+                ann_dir_scanned_apps.add(app)
+                prev_anns = self.app_anns.get(app, {})
+                new_anns = _scan_single_app_annotations(self.base, app) if cur_ann_mtime is not None else {}
+                for cid in prev_anns.keys() | new_anns.keys():
+                    if prev_anns.get(cid) != new_anns.get(cid):
+                        dir_delta_cids.add(cid)
+                        self._merge_ann_for_cid_app_delta(cid, app, new_anns.get(cid))
+                self.app_anns[app] = new_anns
+
+            brain_dir = self.base / app / 'brain'
+            cur_brain_mtime = _dir_mtime_ns(brain_dir)
+            if cur_brain_mtime != self.brain_dir_stamps.get(app):
+                self.brain_dir_stamps[app] = cur_brain_mtime
+                prev_brain = self.brain_cids_by_app.get(app, set())
+                new_brain = set()
+                if cur_brain_mtime is not None:
+                    try:
+                        with os.scandir(brain_dir) as it:
+                            for entry in it:
+                                if UUID_RE.fullmatch(entry.name):
+                                    new_brain.add(entry.name)
+                    except OSError:
+                        pass
+                added_brain = new_brain - prev_brain
+                removed_brain = prev_brain - new_brain
+                dir_delta_cids.update(added_brain)
+                dir_delta_cids.update(removed_brain)
+                for rcid in removed_brain:
+                    self.app_transcripts.get(app, {}).pop(rcid, None)
+                self.brain_cids_by_app[app] = new_brain
+
+        # 3. Build candidate set C
+        drained_dirty = set(self.dirty_cids)
+        self.dirty_cids.clear()
+        active_set = {x.strip().lower() for x in active_native_ids if isinstance(x, str) and x.strip()}
+        unread_set = {x.strip().lower() for x in unread_native_ids if isinstance(x, str) and x.strip()}
+
+        cold_pool = [cid for cid in self.records if cid not in self.subagents]
+        shard_cids = set()
+        if cold_pool:
+            n = len(cold_pool)
+            start = self._shard_cursor % n
+            count = min(16, n)
+            for i in range(count):
+                shard_cids.add(cold_pool[(start + i) % n])
+            self._shard_cursor = (start + count) % n
+
+        prev_running = set(self.running_cids)
+        candidates = (
+            drained_dirty
+            | changed_db_cids
+            | dir_delta_cids
+            | active_set
+            | unread_set
+            | prev_running
+            | shard_cids
+        ) - self.subagents
+
+        # 4. Re-stat & rebuild ONLY cid in C
+        now = time.time()
+        delta_items = []
+        path_updates = {}
+        for cid in candidates:
+            # Re-stat known annotations in apps whose ann_dir didn't already scan this tick
+            for app in APP_DIRS:
+                if app in ann_dir_scanned_apps:
+                    continue
+                prev_entry = self.app_anns.get(app, {}).get(cid)
+                if prev_entry is None:
+                    continue
+                ann_path_str = prev_entry[0]
+                try:
+                    st_ann = os.lstat(ann_path_str)
+                    if not stat.S_ISREG(st_ann.st_mode) or st_ann.st_size > 256 * 1024:
+                        self.app_anns[app].pop(cid, None)
+                    else:
+                        ts, file_title, file_archived = _read_annotation_cached(ann_path_str, st_ann)
+                        self.app_anns[app][cid] = (ann_path_str, ts, file_title, file_archived)
+                except OSError:
+                    self.app_anns[app].pop(cid, None)
+            view_ts, ann_title, ann_archived = self._merge_ann_for_cid(cid)
+
+            # Re-stat transcripts in apps that hold brain/<cid>
+            best_chosen = None
+            best_mtime = 0.0
+            best_meta = None
+            became_subagent = False
+            for app in APP_DIRS:
+                in_app_brain = cid in self.brain_cids_by_app.get(app, ())
+                if not in_app_brain:
+                    if cid not in drained_dirty:
+                        continue
+                    # dirty_cid fallback: only if brain_dir exists for app
+                    if self.brain_dir_stamps.get(app) is None:
+                        continue
+                logs = self.base / app / 'brain' / cid / '.system_generated' / 'logs'
+                chosen, st_tr = _preferred_transcript_with_stat(logs)
+                if chosen is None:
+                    self.app_transcripts.get(app, {}).pop(cid, None)
+                    continue
+                if not in_app_brain:
+                    self.brain_cids_by_app.setdefault(app, set()).add(cid)
+                meta = _inspect_transcript_meta(chosen, st_tr)
+                if meta['is_subagent']:
+                    became_subagent = True
+                    self.app_transcripts.get(app, {}).pop(cid, None)
+                    break
+                mtime = st_tr.st_mtime
+                self.app_transcripts.setdefault(app, {})[cid] = (chosen, mtime)
+                if best_chosen is None or mtime > best_mtime:
+                    best_chosen = chosen
+                    best_mtime = mtime
+                    best_meta = meta
+
+            if became_subagent:
+                self.transcript_subagents.add(cid)
+                self.subagents.add(cid)
+                new_subagents.add(cid)
+                self.records.pop(cid, None)
+                self.running_cids.discard(cid)
+                self.transcript_by_cid.pop(cid, None)
+                continue
+
+            if best_chosen is not None:
+                prev_tr = self.transcript_by_cid.get(cid)
+                self.transcript_by_cid[cid] = (best_chosen, best_mtime)
+                if prev_tr is None or prev_tr[0] != best_chosen:
+                    path_updates[cid] = best_chosen
+            else:
+                self.transcript_by_cid.pop(cid, None)
+
+            raw_sum = self._merged_summaries.get(cid)
+            summary = dict(raw_sum) if raw_sum else {}
+            if summary:
+                _resolve_summary_activity(
+                    cid, summary, self._children_map, transcripts=self.transcript_by_cid, now=now, gemini_home=self.base,
+                )
+            item, is_bg = _build_session_item(
+                cid, summary, best_chosen, best_mtime, best_meta, view_ts, ann_title, ann_archived, self.app_failed, now,
+            )
+            if is_bg:
+                self.transcript_subagents.add(cid)
+                self.subagents.add(cid)
+                new_subagents.add(cid)
+                self.records.pop(cid, None)
+                self.running_cids.discard(cid)
+                continue
+            if item is None:
+                self.records.pop(cid, None)
+                self.running_cids.discard(cid)
+                continue
+
+            prev_record = self.records.get(cid)
+            self.records[cid] = item
+            if item.get('running'):
+                self.running_cids.add(cid)
+            else:
+                self.running_cids.discard(cid)
+            if item != prev_record or cid in active_set or cid in prev_running:
+                delta_items.append(item)
+
+        if path_updates:
+            with _lock:
+                _paths.update(path_updates)
+
+        self.all_native_ids = frozenset(self.records.keys())
+
+        if hydrate_all:
+            items = sorted(self.records.values(), key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
+            return DeltaResult(
+                full=True,
+                items=items,
+                new_subagents=set(self.subagents),
+                all_native_ids=self.all_native_ids,
+            )
+        delta_items.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
+        return DeltaResult(
+            full=False,
+            items=delta_items,
+            new_subagents=new_subagents,
+            all_native_ids=self.all_native_ids,
+        )
+
+    def _merge_ann_for_cid_app_delta(self, cid, updated_app, new_entry):
+        if new_entry is None:
+            self.app_anns.get(updated_app, {}).pop(cid, None)
+        else:
+            self.app_anns.setdefault(updated_app, {})[cid] = new_entry
+
+    def scan_delta(self, *, active_native_ids=(), unread_native_ids=(), force_full=False, hydrate_all=False):
+        with self._lock:
+            if not self.initialized or force_full:
+                return self._cold_scan()
+            return self._delta_scan(
+                active_native_ids=active_native_ids,
+                unread_native_ids=unread_native_ids,
+                hydrate_all=hydrate_all,
+            )
+
+
+def _get_discovery_index(gemini_home=None, *, create=True):
+    key, base = _resolve_gemini_home_key(gemini_home)
+    with _discovery_indices_lock:
+        idx = _discovery_indices.get(key)
+        if idx is not None:
+            _discovery_indices.move_to_end(key)
+            return idx
+        if not create:
+            return None
+        idx = AntigravityDiscoveryIndex(base)
+        _discovery_indices[key] = idx
+        _discovery_indices.move_to_end(key)
+        while len(_discovery_indices) > _DISCOVERY_INDICES_MAX:
+            _discovery_indices.popitem(last=False)
+        return idx
+
+
+def mark_native_dirty(native_id, gemini_home=None):
+    """Mark a native conversation UUID dirty in O(1) so the next delta tick re-stats it."""
+    if not isinstance(native_id, str):
+        return
+    cid = native_id.strip().lower()
+    if not UUID_RE.fullmatch(cid):
+        return
+    if gemini_home is not None:
+        idx = _get_discovery_index(gemini_home, create=False)
+        if idx is not None:
+            with idx._lock:
+                idx.dirty_cids.add(cid)
+        return
+    with _discovery_indices_lock:
+        indices = list(_discovery_indices.values())
+    for idx in indices:
+        with idx._lock:
+            idx.dirty_cids.add(cid)
+
+
+def discover_sessions_delta(
+    gemini_home=None,
+    *,
+    active_native_ids=(),
+    unread_native_ids=(),
+    force_full=False,
+    hydrate_all=False,
+):
+    """Discover Antigravity conversations incrementally in O(Δ) per steady-state tick."""
+    idx = _get_discovery_index(gemini_home, create=True)
+    return idx.scan_delta(
+        active_native_ids=active_native_ids,
+        unread_native_ids=unread_native_ids,
+        force_full=force_full,
+        hydrate_all=hydrate_all,
+    )
 
 
 def is_subagent_transcript(path):
@@ -2376,23 +3447,35 @@ def is_subagent_transcript(path):
     chosen = preferred_transcript(path)
     if chosen is None:
         return False
+    key = str(chosen)
+    stamp = _path_stamp(chosen)
+    if stamp is not None:
+        with _lock:
+            hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
+            if hit and meta_entry[0] == stamp:
+                return meta_entry[1]['is_subagent']
+            hit, cached = _lru_get(_subagent_transcript_cache, key)
+            if hit and cached[0] == stamp:
+                return cached[1]
+    result = False
     try:
         with chosen.open('rb') as stream:
             raw = stream.readline(256 * 1024)
-        if not raw or not raw.endswith(b'\n'):
-            return False
-        record = json.loads(raw)
-        if not isinstance(record, dict):
-            return False
-        if record.get('step_index') != 0:
-            return False
-        if record.get('source') == 'USER_EXPLICIT':
-            return False
-        if _record_board_followup(record)[0] is not None:
-            return False
-        return True
+        if raw and raw.endswith(b'\n'):
+            record = json.loads(raw)
+            if (
+                isinstance(record, dict)
+                and record.get('step_index') == 0
+                and record.get('source') != 'USER_EXPLICIT'
+                and _record_board_followup(record)[0] is None
+            ):
+                result = True
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
+    if stamp is not None:
+        with _lock:
+            _lru_set(_subagent_transcript_cache, key, (stamp, result), _FILE_META_CACHE_MAX)
+    return result
 
 
 def _extract_step_usage(record):
@@ -2448,7 +3531,7 @@ def _observe_context(record, context, pending):
     return context, None
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=8192)
 def _cached_context_and_compactions(path, stamp):
     recent = deque(maxlen=5)
     pending = deque(maxlen=5)
@@ -2490,6 +3573,11 @@ def context_and_compaction_info(path):
     try:
         if chosen is not None:
             info = chosen.stat()
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+            with _lock:
+                hit, meta_entry = _lru_get(_transcript_meta_by_path, str(chosen))
+                if hit and meta_entry[0] == stamp:
+                    return copy.deepcopy(meta_entry[1]['context'])
             return copy.deepcopy(_cached_context_and_compactions(
                 chosen, (info.st_ino, info.st_size, info.st_mtime_ns),
             ))
@@ -2506,6 +3594,16 @@ def turn_metrics_summary(path):
     chosen = preferred_transcript(path)
     if chosen is None:
         return {}
+    key = str(chosen)
+    stamp = _path_stamp(chosen)
+    if stamp is not None:
+        with _lock:
+            hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
+            if hit and meta_entry[0] == stamp:
+                return copy.deepcopy(meta_entry[1]['stats'])
+            hit, cached = _lru_get(_turn_metrics_cache, key)
+            if hit and cached[0] == stamp:
+                return copy.deepcopy(cached[1])
     try:
         with chosen.open('rb') as stream:
             stream.seek(0, 2)
@@ -2550,31 +3648,10 @@ def turn_metrics_summary(path):
             usage = _extract_step_usage(record)
             if isinstance(idx, int) and usage is not None:
                 by_step[idx] = usage
-    result = {}
-    if isinstance(turn_start_ts, float) and turn_start_ts > 0:
-        result['turn_started_at'] = turn_start_ts
-    if by_step:
-        tot_in = sum(u['input_tokens'] for u in by_step.values())
-        tot_cr = sum(u['cache_read_tokens'] for u in by_step.values())
-        tot_out = sum(u['output_tokens'] for u in by_step.values())
-        total = tot_in + tot_cr + tot_out
-        result['last_turn_tokens'] = total
-        result['last_turn_usage'] = {
-            'total_tokens': total,
-            'input_tokens': tot_in,
-            'cache_read_tokens': tot_cr,
-            'cache_write_tokens': 0,
-            'output_tokens': tot_out,
-            'steps': len(by_step),
-        }
-    if (
-        isinstance(turn_start_ts, float)
-        and isinstance(last_step_ts, float)
-        and last_step_ts >= turn_start_ts
-    ):
-        delta_ms = round((last_step_ts - turn_start_ts) * 1000)
-        if 0 <= delta_ms <= 24 * 3600 * 1000:
-            result['last_turn_duration_ms'] = int(delta_ms)
+    result = _finalize_turn_metrics(by_step, turn_start_ts, last_step_ts)
+    if stamp is not None:
+        with _lock:
+            _lru_set(_turn_metrics_cache, key, (stamp, copy.deepcopy(result)), _FILE_META_CACHE_MAX)
     return result
 
 
@@ -2814,8 +3891,8 @@ def pending_desktop_question(path):
         return None
     cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
     with _lock:
-        if cache_key in _desktop_question_cache:
-            cached = _desktop_question_cache[cache_key]
+        hit, cached = _lru_get(_desktop_question_cache, cache_key)
+        if hit:
             return copy.deepcopy(cached) if cached is not None else None
 
     tail_records = []
@@ -2831,14 +3908,12 @@ def pending_desktop_question(path):
     result = _find_pending_ask_question_record(tail_records)
 
     with _lock:
-        if len(_desktop_question_cache) >= _DESKTOP_QUESTION_CACHE_MAX:
-            _desktop_question_cache.clear()
-        _desktop_question_cache[cache_key] = copy.deepcopy(result) if result is not None else None
+        _lru_set(_desktop_question_cache, cache_key, copy.deepcopy(result) if result is not None else None, _DESKTOP_QUESTION_CACHE_MAX)
     return result
 
 
-_board_turn_cache = {}
-_BOARD_TURN_CACHE_MAX = 256
+_board_turn_cache = OrderedDict()
+_BOARD_TURN_CACHE_MAX = 4096
 
 
 def last_turn_is_board_followup(path):
@@ -2853,8 +3928,9 @@ def last_turn_is_board_followup(path):
         return False
     cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
     with _lock:
-        if cache_key in _board_turn_cache:
-            return _board_turn_cache[cache_key]
+        hit, cached = _lru_get(_board_turn_cache, cache_key)
+        if hit:
+            return cached
     found = False
     for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
         records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
@@ -2884,9 +3960,7 @@ def last_turn_is_board_followup(path):
         if matched_user or offset == 0:
             break
     with _lock:
-        if len(_board_turn_cache) >= _BOARD_TURN_CACHE_MAX:
-            _board_turn_cache.clear()
-        _board_turn_cache[cache_key] = found
+        _lru_set(_board_turn_cache, cache_key, found, _BOARD_TURN_CACHE_MAX)
     return found
 
 
@@ -2937,3 +4011,7 @@ def known_projects(config_dir=None):
                 'isGitRepository': os.path.exists(os.path.join(real, '.git')),
             })
     return sorted(result, key=lambda item: item['name'].lower())
+
+
+_ORIG_DISCOVER_SESSIONS = discover_sessions
+_ORIG_SCAN_SUMMARIES = _scan_desktop_summaries_with_health

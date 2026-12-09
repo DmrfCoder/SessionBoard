@@ -809,6 +809,7 @@ def confirmation_card(data):
     """Interactive confirmation card for requirement restatement or team checkpoint pause."""
     request_id = data.get('request_id')
     mode = data.get('mode') or 'restatement'
+    is_design_confirm = (mode == 'checkpoint' and data.get('checkpoint_kind') == 'design_confirm')
     card_title = build_card_title(data, fallback_title='会话')
     short_title = clip(clean_session_title(data.get('title'), data.get('project')), 40) or '会话'
     state = data.get('state') or 'pending'
@@ -836,14 +837,21 @@ def confirmation_card(data):
             elements.append(_buttons(buttons))
         return _card(_header(card_title, template), elements, done + '：' + short_title)
 
-    status_text = '阶段检查点待确认' if mode == 'checkpoint' else '需求复述待确认'
+    status_text = (
+        '方案待确认' if is_design_confirm
+        else ('阶段检查点待确认' if mode == 'checkpoint' else '需求复述待确认')
+    )
     elements = [_meta(status_text)]
     body_blocks = markdown_elements(data.get('summary'), limit=1400, more_hint=bool(_safe_url(data.get('url'))))
     if body_blocks:
         elements += [{'tag': 'hr'}] + body_blocks
     if mode == 'checkpoint':
         buttons = [
-            _button('确认继续执行', 'primary_filled', value=action_value('confirmation', request_id, 'resume_checkpoint')),
+            _button(
+                '确认方案并开始编码' if is_design_confirm else '确认继续执行',
+                'primary_filled',
+                value=action_value('confirmation', request_id, 'resume_checkpoint'),
+            ),
         ]
     else:
         buttons = [

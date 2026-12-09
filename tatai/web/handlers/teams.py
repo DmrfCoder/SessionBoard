@@ -181,10 +181,9 @@ class TeamHandlers:
         }
         with self.server.lock:
             self.server.sessions[session_id] = session_row
-            try:
-                self.server.save_created_threads()
-            except OSError:
-                pass
+        try:
+            self.server.save_created_threads()
+        except OSError:
             persist_observed(self.server)
 
         try:
@@ -203,10 +202,10 @@ class TeamHandlers:
                 mark_deleted = getattr(self.server, 'mark_observed_deleted', None)
                 if callable(mark_deleted):
                     mark_deleted(session_id)
-                try:
-                    self.server.save_created_threads()
-                except OSError:
-                    persist_observed(self.server)
+            try:
+                self.server.save_created_threads()
+            except OSError:
+                persist_observed(self.server)
             _notify_board_changed(self.server)
             respond(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
             return
@@ -414,6 +413,18 @@ class TeamHandlers:
                     bypass_stage_budget=bypass_stage_budget,
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
+                return
+
+            if action == 'dismiss_checkpoint':
+                checkpoint_id = payload.get('checkpoint_id')
+                if checkpoint_id is not None and not isinstance(checkpoint_id, str):
+                    raise ValueError('无效的检查点标识')
+                team_info = team_orchestrator.dismiss_design_checkpoint(
+                    self.server,
+                    session_id,
+                    checkpoint_id=checkpoint_id,
+                )
+                self.send_json(200, {'ok': True, 'team': team_info})
                 return
 
             if action == 'disable':

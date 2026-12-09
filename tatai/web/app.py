@@ -45,6 +45,8 @@ def serve():
     paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
     _ensure_spotlight_excluded(paths.DATA_DIR)
     with Board((paths.HOST, paths.PORT), Handler) as board:
+        board.start_async_persistence()
+        board.start_hook_post_executor()
         write_private_text(paths.DATA_DIR / 'token', board.token)
         write_private_text(paths.DATA_DIR / 'connector-token', board.connector_token)
         board.start_relay()

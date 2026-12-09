@@ -5565,6 +5565,7 @@ def _execute_role_attempt(
     prior_review_findings=None,
     review_diff_truncated=False,
     review_snapshot_incremental=False,
+    design_confirm_mode=False,
     cancel_event=None,
     on_worker_bound=None,
     preserve_active_roles=False,
@@ -5901,6 +5902,8 @@ def _execute_role_attempt(
         )
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_escalation'):
         review_prompt_kw['allow_escalation'] = effective_allow_escalation
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'design_confirm_mode'):
+        review_prompt_kw['design_confirm_mode'] = bool(design_confirm_mode)
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -6334,7 +6337,10 @@ def _execute_role_attempt(
     raw_reply = _CANCEL_TASK_RE.sub('', raw_reply).strip()
     reply_without_notes = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
     spec_text, reply_without_spec = teams.extract_and_strip_spec(reply_without_notes)
-    step_status, step_progress, reply_without_status = teams.extract_and_strip_step_status_details(reply_without_spec)
+    design_confirm_requested, design_confirm_summary, reply_without_confirm = (
+        teams.extract_and_strip_design_confirm(reply_without_spec)
+    )
+    step_status, step_progress, reply_without_status = teams.extract_and_strip_step_status_details(reply_without_confirm)
     control_reply = teams.strip_acceptance_tags(reply_without_status)
     delegation_reply = teams.strip_probe_tags(control_reply)
     verdict, verdict_reason = (None, '')
@@ -6511,6 +6517,9 @@ def _execute_role_attempt(
         'seq': None,
         'raw_reply': raw_reply,
         'clean_reply': teams.clean_display_reply(raw_without_spec),
+        'spec_text': spec_text,
+        'design_confirm_requested': bool(design_confirm_requested and is_coordinator),
+        'design_confirm_summary': design_confirm_summary,
         'changed_files': changed_files,
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         'verdict': verdict,
@@ -6676,6 +6685,11 @@ def _record_harness_pause_checkpoint(
     stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
+    turn_commitment=None,
+    design_confirmation_required=False,
+    design_confirmed=False,
+    design_confirmed_by_checkpoint=False,
+    design_gate_reason='',
 ):
     """Record a Plan A `harness_unavailable` checkpoint and transition team state to `paused_checkpoint`."""
     paused_at = time.time()
@@ -6729,6 +6743,11 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
         **({'turn_start_head': turn_start_head} if turn_start_head else {}),
+        **({'turn_commitment': turn_commitment} if turn_commitment else {}),
+        **({'design_confirmation_required': True} if design_confirmation_required else {}),
+        **({'design_confirmed': True} if design_confirmed else {}),
+        **({'design_confirmed_by_checkpoint': True} if design_confirmed_by_checkpoint else {}),
+        **({'design_gate_reason': design_gate_reason} if design_gate_reason else {}),
     }
     hint = (
         '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
@@ -6908,6 +6927,59 @@ def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, le
             )
     board.bump_event_seq()
     return 'paused_checkpoint'
+
+
+def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
+    """Dismiss a `design_confirm` pause checkpoint without running coding waves."""
+    if not root_sid or not teams.is_team_session(root_sid):
+        raise ValueError('当前会话未开启多 Agent 协作')
+    with board.lock:
+        if is_team_run_active(root_sid):
+            raise TeamBusyError('当前协同任务正在运行，请先停止后再操作')
+        info = teams.get_team_session(root_sid) or {}
+        state = info.get('state') or {}
+        if state.get('status') != 'paused_checkpoint':
+            raise TeamBusyError('当前会话未处于方案确认暂停状态')
+        cp = state.get('checkpoint') or {}
+        if not isinstance(cp, dict) or cp.get('kind') != 'design_confirm':
+            raise TeamBusyError('当前暂停检查点不是方案确认门禁')
+        if checkpoint_id is not None and checkpoint_id != cp.get('checkpoint_id'):
+            raise TeamBusyError('该方案确认检查点已变化，请刷新会话状态')
+        teams.append_ledger_entry(
+            root_sid,
+            'user_confirmation',
+            '已暂缓编码，结束本轮方案确认',
+            meta={'kind': 'design_confirm_dismissed', 'checkpoint_id': cp.get('checkpoint_id')},
+        )
+        coord_rid = cp.get('design_coordinator_role_id') or cp.get('dynamic_coordinator_role_id')
+        teams.update_team_state(
+            root_sid,
+            status='idle',
+            last_turn_outcome='completed',
+            checkpoint=None,
+            inflight_checkpoint=None,
+            turn_read_only=False,
+            turn_id=None,
+            phase_label=None,
+            active_probe=None,
+            last_error=None,
+            last_turn_was_proposal=True,
+            **({'last_design_coordinator_role_id': coord_rid} if coord_rid else {}),
+        )
+        now = time.time()
+        _settle_team_board_session(board, root_sid, now=now, event='team_design_dismissed', unread=False)
+        fstate = board.followups.get(root_sid)
+        if fstate and fstate.get('team_turn'):
+            fstate.update(status='completed', stopped=False, error=None, updated_at=now)
+    board.bump_event_seq()
+    notify = getattr(board, '_feishu_service', None)
+    if notify is not None:
+        try:
+            from tatai.core.board import _notify_feishu
+            _notify_feishu(board)
+        except Exception:
+            pass
+    return teams.public_session_info(root_sid)
 
 
 def _resolve_stage_plan(roles, stage_plan=None):
@@ -8357,13 +8429,43 @@ def _normalize_routing_meta(raw):
     level = teams.normalize_role_level(raw.get('level'))
     action = teams.normalize_action_mode(raw.get('action_mode'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
+    esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
         **({'escalate': True} if raw.get('escalate') is True else {}),
+        **({'confirm_design': raw['confirm_design']} if isinstance(raw.get('confirm_design'), bool) else {}),
+        **({'escalation_reason': esc_reason} if esc_reason else {}),
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
     }
+
+
+_MUTATING_OPS_RE = re.compile(
+    r'(?:部署|发布|上线|安装|打包|构建|重启|启动服务|停服|下线|回滚|迁移|写入|修改|更新|删除|清理|'
+    r'提交|推送|合入|合并|配置变更|改写|'
+    r'\b(?:deploy|install|release|restart|build|commit|push|merge|write|modify|update|delete|remove|migrate|apply|patch|edit|seed)\b)',
+    re.IGNORECASE,
+)
+
+
+def _is_mutating_delegation(routed_role, routing_meta, brief):
+    """Return True when a delegation is expected to modify files or mutate runtime state."""
+    role = routed_role if isinstance(routed_role, dict) else {}
+    routing = routing_meta if isinstance(routing_meta, dict) else {}
+    action = teams.normalize_action_mode(routing.get('action_mode') or role.get('action_mode'))
+    perm = str(role.get('permission_mode') or '').strip().lower()
+    if action in {'research', 'plan', 'review'}:
+        return False
+    if action == 'code':
+        return True
+    if perm == 'read_only':
+        return False
+    if perm == 'write':
+        return True
+    if action == 'ops':
+        return bool(_MUTATING_OPS_RE.search(brief or ''))
+    return False
 
 
 def _normalize_delegation_tuple(item, *, include_parallel=False, include_routing=False):
@@ -9350,6 +9452,7 @@ def _run_dynamic_flow(
     stop_event=None,
     worker_executor=None,
     direct_mention=False,
+    design_gate_state=None,
 ):
     stop_event = stop_event if stop_event is not None else threading.Event()
     ctx = _active_run(root_sid) or _TeamRunContext(stop_event, 'dynamic')
@@ -9504,6 +9607,24 @@ def _run_dynamic_flow(
     with board.lock:
         gate_cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
     turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
+    raw_dg = frame if (isinstance(frame, dict) and any(
+        k in frame for k in (
+            'turn_commitment', 'design_confirmation_required',
+            'design_confirmed', 'design_confirmed_by_checkpoint', 'design_gate_reason',
+        )
+    )) else (design_gate_state if isinstance(design_gate_state, dict) else None)
+    if raw_dg is not None:
+        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_UNCOMMITTED)
+        design_confirmation_required = bool(raw_dg.get('design_confirmation_required'))
+        design_confirmed = bool(raw_dg.get('design_confirmed'))
+        design_confirmed_by_checkpoint = bool(raw_dg.get('design_confirmed_by_checkpoint'))
+        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+    else:
+        turn_commitment = teams.TURN_COMMITMENT_AUTHORIZED
+        design_confirmation_required = False
+        design_confirmed = True
+        design_confirmed_by_checkpoint = False
+        design_gate_reason = ''
 
     def checkpoint_progress():
         return {
@@ -9517,6 +9638,11 @@ def _run_dynamic_flow(
             'stage_budget_bypassed': stage_budget_bypassed,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
             'turn_start_head': turn_start_head,
+            'turn_commitment': turn_commitment,
+            'design_confirmation_required': design_confirmation_required,
+            'design_confirmed': design_confirmed,
+            'design_confirmed_by_checkpoint': design_confirmed_by_checkpoint,
+            'design_gate_reason': design_gate_reason,
         }
 
     state_lock = threading.RLock()
@@ -9581,6 +9707,7 @@ def _run_dynamic_flow(
     unanswered_followups = []
     probe_followup_images = []
     probe_rejections = 0
+    res = None
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
         guard = _MidTurnInjectionGuard()
@@ -9866,10 +9993,25 @@ def _run_dynamic_flow(
             can_del = bool(current_role.get('can_delegate')) and len(roles_by_id) > 1
             active_override = step_harness_override
             step_harness_override = None
+            design_gate_active = bool(
+                design_confirmation_required
+                and not design_confirmed
+                and not initial_state.get('turn_read_only')
+            )
+            coordinator_design_confirm_mode = bool(
+                design_gate_active
+                and (
+                    escalated_to_coordinator
+                    or current_role['id'] == coord_id
+                    or turn_commitment == teams.TURN_COMMITMENT_PLAN_ONLY
+                )
+            )
             exec_role = (
                 dict(current_role, action_mode='escalate', phase_label='升级总控')
                 if pending_escalation_takeover else current_role
             )
+            if coordinator_design_confirm_mode:
+                exec_role = dict(exec_role, permission_mode='read_only')
             _save_inflight_checkpoint(root_sid, {
                 'dynamic_resume_role_id': current_role['id'],
                 'dynamic_coordinator_role_id': None,
@@ -9904,13 +10046,14 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1),
+                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1 or design_gate_active),
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
                     state_lock=state_lock,
                     resume_attach=coord_attach,
                     inflight_attach_key=_worker_attach_key(current_role['id']),
+                    design_confirm_mode=coordinator_design_confirm_mode,
                 )
             except _HarnessUnavailablePause as pause:
                 return _record_harness_pause_checkpoint(
@@ -10037,7 +10180,7 @@ def _run_dynamic_flow(
                                     stage_exec_secs=stage_exec_secs, stage_uncached_tokens=stage_uncached_tokens,
                                     stage_budget_bypassed=stage_budget_bypassed,
                                     dynamic_review_history=review_history, turn_start_head=turn_start_head,
-                                    extra_fields={'pending_coordinator_summary': True},
+                                    extra_fields={**checkpoint_progress(), 'pending_coordinator_summary': True},
                                 )
                                 return _record_dynamic_pause_checkpoint(
                                     board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=pause_reason,
@@ -10048,6 +10191,79 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
+                if (
+                    res.get('design_confirm_requested')
+                    and not design_confirmed_by_checkpoint
+                    and not initial_state.get('turn_read_only')
+                ):
+                    res['reply_meta']['is_intermediate'] = False
+                    if res['seq'] is None:
+                        _commit_role_reply(
+                            board, root_sid, current_role, res,
+                            clear_active_worker=True, allow_mermaid=allow_mermaid,
+                        )
+                    cp_summary = (res.get('design_confirm_summary') or res.get('clean_reply') or '')[:1200].strip()
+                    feishu_summary = cp_summary[:1399].rstrip() + '…' if len(cp_summary) > 1400 else cp_summary
+                    checkpoint = _build_dynamic_guard_checkpoint(
+                        kind='design_confirm',
+                        target_role=current_role,
+                        reason=cp_summary or '方案已就绪，请确认后开始编码。',
+                        pending_instruction='用户已确认上述方案。请按确认后的方案输出 <tower-spec> 并派发编码、审查与验证工单直至交付。',
+                        coordinator_role_id=None,
+                        remaining_delegations=[],
+                        feedback_blocks=[],
+                        total_hops=total_hops,
+                        budget_hops=budget_hops,
+                        hop_budget=hop_budget,
+                        convergence_state=tracker.checkpoint_state(),
+                        escalated_to_coordinator=escalated_to_coordinator,
+                        user_goal=user_goal,
+                        role_mandates=role_mandates,
+                        stage_exec_secs=stage_exec_secs,
+                        stage_uncached_tokens=stage_uncached_tokens,
+                        stage_budget_bypassed=stage_budget_bypassed,
+                        dynamic_review_history=review_history,
+                        turn_start_head=turn_start_head,
+                        extra_fields={
+                            **checkpoint_progress(),
+                            'summary': cp_summary,
+                            'feishu_summary': feishu_summary,
+                            'design_proposal': '',
+                            'pending_wave_preview': [],
+                            'has_pending_wave': False,
+                            'design_coordinator_role_id': current_role['id'],
+                            'design_coordinator_mention': current_role['mention'],
+                            'design_coordinator_name': current_role['name'],
+                        },
+                    )
+                    return _record_dynamic_pause_checkpoint(
+                        board, root_sid, checkpoint,
+                        role_id=current_role['id'],
+                        ledger_text=cp_summary or '方案已就绪，等待用户确认后再开始编码。',
+                    )
+                if design_gate_active and not turn_written_files:
+                    if (
+                        res['seq'] is None
+                        and not allow_mermaid and mermaid_guard_bounces < 1
+                        and budget_hops < hop_budget and not _stage_budget_reached()
+                        and teams.contains_mermaid_fence(res['clean_reply'])
+                    ):
+                        mermaid_guard_bounces += 1
+                        pending_coordinator_summary = True
+                        current_prompt = _mermaid_rewrite_instruction(board, root_sid, current_role, mermaid_guard_bounces)
+                        continue
+                    res['reply_meta']['is_intermediate'] = False
+                    if res['seq'] is None:
+                        _commit_role_reply(
+                            board, root_sid, current_role, res,
+                            clear_active_worker=True, allow_mermaid=allow_mermaid,
+                        )
+                    teams.update_team_state(
+                        root_sid,
+                        last_turn_was_proposal=True,
+                        last_design_coordinator_role_id=current_role['id'],
+                    )
+                    return 'completed'
                 if res['seq'] is not None:
                     return 'completed'
                 with ctx.lock:
@@ -10177,6 +10393,15 @@ def _run_dynamic_flow(
                 )
                 continue
             probe_rejections = 0
+            if (
+                isinstance(res, dict)
+                and res.get('design_confirm_requested')
+                and not design_confirmed_by_checkpoint
+                and not initial_state.get('turn_read_only')
+            ):
+                design_confirmation_required = True
+                design_confirmed = False
+                design_gate_reason = design_gate_reason or 'explicit_confirm_design'
             delegations = _expand_oversized_review_delegations(
                 delegations,
                 root_sid=root_sid,
@@ -10188,6 +10413,22 @@ def _run_dynamic_flow(
             )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
+                if turn_commitment != teams.TURN_COMMITMENT_AUTHORIZED:
+                    design_confirmation_required = True
+                    design_confirmed = False
+                    design_gate_reason = (
+                        design_gate_reason
+                        or routing.get('escalation_reason')
+                        or 'uncommitted_escalation'
+                    )
+                elif (
+                    routing.get('confirm_design') is True
+                    and not design_confirmed_by_checkpoint
+                    and routing.get('escalation_reason') in {'premise_flip', 'cross_boundary_contract', 'plan_promised'}
+                ):
+                    design_confirmation_required = True
+                    design_confirmed = False
+                    design_gate_reason = routing.get('escalation_reason') or 'explicit_confirm_design'
                 meta = _build_handoff_meta(
                     current_role, target, dict(target, action_mode='escalate', phase_label='升级总控'),
                     changed_files=res['changed_files'], effort_override=None,
@@ -10233,7 +10474,10 @@ def _run_dynamic_flow(
                         stage_budget_bypassed=stage_budget_bypassed,
                         dynamic_review_history=review_history,
                         turn_start_head=turn_start_head,
-                        extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
+                        extra_fields={
+                            **checkpoint_progress(),
+                            **({'hop_limit_kind': 'stage_budget'} if stage_budget_reached else {}),
+                        },
                     )
                     return _record_dynamic_pause_checkpoint(
                         board,
@@ -10344,6 +10588,11 @@ def _run_dynamic_flow(
             )
 
         last_executed_role = None
+        design_gate_active = bool(
+            design_confirmation_required
+            and not design_confirmed
+            and not initial_state.get('turn_read_only')
+        )
         pos = 0
         while pos < len(delegations):
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
@@ -10360,6 +10609,100 @@ def _run_dynamic_flow(
                 prior_calls=prior_calls,
                 is_revision=is_rev,
             )
+            if design_gate_active and _is_mutating_delegation(routed_role, routing_meta, brief):
+                if isinstance(res, dict):
+                    clean_reply_text = (res.get('clean_reply') or '').strip()
+                    spec_text_val = (res.get('spec_text') or '').strip()
+                else:
+                    prior_coord_replies = [
+                        e for e in (teams.list_ledger_entries(root_sid, after_seq=turn_start_seq) or [])
+                        if e.get('entry_kind') == 'role_reply' and e.get('role_id') == current_role['id']
+                    ]
+                    raw_last = (prior_coord_replies[-1].get('text') or '') if prior_coord_replies else ''
+                    _, raw_last_no_spec = teams.extract_and_strip_spec(raw_last)
+                    clean_reply_text = teams.clean_display_reply(raw_last_no_spec).strip()
+                    spec_text_val = (teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or '').strip()
+                if spec_text_val and spec_text_val not in clean_reply_text:
+                    proposal_raw = (
+                        f"{clean_reply_text}\n\n### 方案与施工契约\n{spec_text_val}".strip()
+                        if clean_reply_text else f"### 方案与施工契约\n{spec_text_val}"
+                    )
+                else:
+                    proposal_raw = clean_reply_text
+                if len(proposal_raw) > 8000:
+                    design_proposal = proposal_raw[:7999].rstrip() + '…'
+                else:
+                    design_proposal = proposal_raw
+                pending_wave_preview = []
+                for k in range(pos, len(delegations)):
+                    _, k_brief, _, _, _, _, k_pmeta, k_rmeta = delegations[k]
+                    k_routed = _route_item(k)
+                    k_action = teams.normalize_action_mode((k_rmeta or {}).get('action_mode') or k_routed.get('action_mode'))
+                    pending_wave_preview.append({
+                        'role_id': k_routed['id'],
+                        'mention': k_routed['mention'],
+                        'role_name': k_routed['name'],
+                        'action_mode': k_action,
+                        'slice': (k_pmeta or {}).get('slice') or '',
+                        'scope': list((k_pmeta or {}).get('scope') or ()),
+                        'brief': ' '.join((k_brief or '').split())[:220],
+                    })
+                cp_summary = (clean_reply_text or design_proposal)[:1200].strip()
+                raw_feishu = design_proposal or cp_summary
+                feishu_summary = raw_feishu[:1399].rstrip() + '…' if len(raw_feishu) > 1400 else raw_feishu
+                remaining_ser = [
+                    _serialize_delegation_item(delegations[k], handoff_logged=False)
+                    for k in range(pos + 1, len(delegations))
+                ]
+                pause_reason = (
+                    f"@{current_role['mention']} 已完成只读方案规划，等待你确认后派发编码波次"
+                    f"（待执行 {len(pending_wave_preview)} 项工单，首棒 @{routed_role['mention']}）。"
+                )
+                checkpoint = _build_dynamic_guard_checkpoint(
+                    kind='design_confirm',
+                    target_role=routed_role,
+                    reason=pause_reason,
+                    pending_instruction=brief,
+                    coordinator_role_id=current_role['id'],
+                    remaining_delegations=remaining_ser,
+                    feedback_blocks=feedback_blocks,
+                    total_hops=total_hops,
+                    budget_hops=budget_hops,
+                    hop_budget=hop_budget,
+                    convergence_state=tracker.checkpoint_state(),
+                    escalated_to_coordinator=escalated_to_coordinator,
+                    allow_cli_fallback=allow_cli_fallback,
+                    effort_override=effort_override,
+                    force_fresh=force_fresh,
+                    verify_mode=eff_verify,
+                    parallel_meta=parallel_meta,
+                    routing_meta=routing_meta,
+                    user_goal=user_goal,
+                    role_mandates=role_mandates,
+                    stage_exec_secs=stage_exec_secs,
+                    stage_uncached_tokens=stage_uncached_tokens,
+                    stage_budget_bypassed=stage_budget_bypassed,
+                    dynamic_review_history=review_history,
+                    turn_start_head=turn_start_head,
+                    extra_fields={
+                        **checkpoint_progress(),
+                        'summary': cp_summary,
+                        'feishu_summary': feishu_summary,
+                        'design_proposal': design_proposal,
+                        'pending_wave_preview': pending_wave_preview,
+                        'has_pending_wave': True,
+                        'design_coordinator_role_id': current_role['id'],
+                        'design_coordinator_mention': current_role['mention'],
+                        'design_coordinator_name': current_role['name'],
+                    },
+                )
+                return _record_dynamic_pause_checkpoint(
+                    board,
+                    root_sid,
+                    checkpoint,
+                    role_id=current_role['id'],
+                    ledger_text=pause_reason,
+                )
             if (
                 routed_role.get('review_gate') and routed_role['id'] in write_role_ids
                 and (not closing_step or not budget_exhausted or skip_handoff_log)
@@ -10423,6 +10766,7 @@ def _run_dynamic_flow(
                     stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
+                    extra_fields=checkpoint_progress(),
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -10473,7 +10817,10 @@ def _run_dynamic_flow(
                     stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
-                    extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
+                    extra_fields={
+                        **checkpoint_progress(),
+                        **({'hop_limit_kind': 'stage_budget'} if stage_budget_reached else {}),
+                    },
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -10507,6 +10854,10 @@ def _run_dynamic_flow(
                         if cand_role.get('review_gate') and (cand_rid in write_role_ids or cand_rid in batch_writer_ids):
                             break
                         if cand_role.get('permission_mode') == 'write':
+                            break
+                        if design_gate_active and _is_mutating_delegation(
+                            cand_role, delegations[batch_end][7], delegations[batch_end][1],
+                        ):
                             break
                         if cand_meta.get('parallel') is False:
                             break
@@ -11299,6 +11650,22 @@ def start_team_turn(
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
     now = time.time()
     clean_text = (prompt or '').strip()
+    active_cfg_roles = teams.active_roles(team_cfg) or roles
+    pre_mentioned_role, pre_stripped_text = teams.parse_user_mention(clean_text, active_cfg_roles)
+    cp_coord_id = checkpoint.get('design_coordinator_role_id') or checkpoint.get('dynamic_coordinator_role_id')
+    has_other_mention = bool(pre_mentioned_role is not None and pre_mentioned_role.get('id') != cp_coord_id)
+    design_reply_intent = None
+    if (
+        not resume_checkpoint
+        and paused
+        and checkpoint.get('kind') == 'design_confirm'
+        and not has_other_mention
+        and clean_text
+    ):
+        design_reply_intent = teams.classify_design_confirm_reply(
+            clean_text, has_pending_wave=bool(checkpoint.get('has_pending_wave')),
+        )
+    is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
 
     try:
         enable_stage_bypass = False
@@ -11321,11 +11688,13 @@ def start_team_turn(
                 user_meta['quote'] = quote
             user_entry_seq = teams.append_ledger_entry(root_session_id, 'user', user_text or '（查看图片）', meta=user_meta)
 
-        turn_read_only = bool(turn_read_only or (resume_checkpoint and (
-            checkpoint.get('turn_read_only') or state.get('turn_read_only')
-        )))
+        turn_read_only = bool(
+            turn_read_only
+            or design_reply_intent == 'cancel'
+            or (resume_checkpoint and (checkpoint.get('turn_read_only') or state.get('turn_read_only')))
+        )
         turn_start_seq = None
-        if resume_checkpoint or not record_user_entry:
+        if resume_checkpoint or is_design_cp_reply or not record_user_entry:
             prev_seq = state.get('turn_start_seq')
             if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq >= 0:
                 turn_start_seq = prev_seq
@@ -11340,7 +11709,7 @@ def start_team_turn(
                 turn_start_seq = entries[-1]['seq'] if entries else 0
         if not turn_read_only and not is_worktree_conflict:
             teams.auto_waive_discussion_acceptance_items(root_session_id)
-            if record_user_entry and user_text:
+            if record_user_entry and user_text and design_reply_intent != 'approve':
                 _, criteria_prompt = teams.parse_user_mention(user_text, roles)
                 teams.upsert_acceptance_items(
                     root_session_id,
@@ -11353,9 +11722,98 @@ def start_team_turn(
             if (resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
+        is_internal = bool(
+            is_worktree_conflict
+            or not record_user_entry
+            or (user_meta or {}).get('internal_worktree_task')
+            or req_id.startswith('workflow_')
+            or (record_user_entry and prev_gate_state and prev_gate_state.get('status') == 'reject')
+        )
+        if resume_checkpoint:
+            if checkpoint.get('kind') == 'design_confirm':
+                fresh_design_state = {
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': False,
+                    'design_confirmed': True,
+                    'design_confirmed_by_checkpoint': True,
+                    'design_gate_reason': '',
+                }
+            else:
+                fresh_design_state = {
+                    'turn_commitment': checkpoint.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': bool(checkpoint.get('design_confirmation_required')),
+                    'design_confirmed': bool(checkpoint.get('design_confirmed')),
+                    'design_confirmed_by_checkpoint': bool(checkpoint.get('design_confirmed_by_checkpoint')),
+                    'design_gate_reason': str(checkpoint.get('design_gate_reason') or ''),
+                }
+        elif design_reply_intent in {'approve', 'approve_with_revision'}:
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': True,
+                'design_gate_reason': '',
+            }
+        elif design_reply_intent in {'revise', 'cancel'}:
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
+                'design_confirmation_required': True,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': (
+                    'cancelled' if design_reply_intent == 'cancel'
+                    else (checkpoint.get('design_gate_reason') or 'design_revision')
+                ),
+            }
+        else:
+            tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
+            tc = teams.classify_turn_commitment(
+                tc_text,
+                prior_turn_was_proposal=bool(state.get('last_turn_was_proposal')),
+                is_internal_execution=is_internal,
+            )
+            if tc == teams.TURN_COMMITMENT_AUTHORIZED:
+                fresh_design_state = {
+                    'turn_commitment': tc,
+                    'design_confirmation_required': False,
+                    'design_confirmed': True,
+                    'design_confirmed_by_checkpoint': False,
+                    'design_gate_reason': '',
+                }
+            elif tc == teams.TURN_COMMITMENT_PLAN_ONLY:
+                fresh_design_state = {
+                    'turn_commitment': tc,
+                    'design_confirmation_required': True,
+                    'design_confirmed': False,
+                    'design_confirmed_by_checkpoint': False,
+                    'design_gate_reason': 'plan_only',
+                }
+            else:
+                direct_coord = (
+                    pre_mentioned_role is not None
+                    and pre_mentioned_role.get('id') == teams.coordinator_role_id(team_cfg)
+                    and pre_mentioned_role.get('id') != teams.entry_role_id(team_cfg)
+                )
+                fresh_design_state = {
+                    'turn_commitment': tc,
+                    'design_confirmation_required': direct_coord,
+                    'design_confirmed': False,
+                    'design_confirmed_by_checkpoint': False,
+                    'design_gate_reason': 'uncommitted_coordinator_direct' if direct_coord else '',
+                }
         initial_inflight = None
-        if resume_checkpoint and isinstance(checkpoint, dict):
-            initial_inflight = dict(checkpoint, updated_at=now)
+        if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
+            initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
+        elif is_design_cp_reply and isinstance(checkpoint, dict):
+            initial_inflight = {
+                'dynamic_resume_role_id': cp_coord_id or teams.coordinator_role_id(current['config']),
+                'next_stage_index': 0,
+                'pending_instruction': clean_text,
+                'user_goal': checkpoint.get('user_goal') or state.get('last_user_prompt') or clean_text,
+                'worker_attaches': {},
+                'updated_at': now,
+                **fresh_design_state,
+            }
         elif clean_text or state.get('last_user_prompt'):
             cfg = current['config']
             entry_rid = (
@@ -11370,6 +11828,7 @@ def start_team_turn(
                 'user_goal': clean_text or state.get('last_user_prompt') or '',
                 'worker_attaches': {},
                 'updated_at': now,
+                **fresh_design_state,
             }
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
@@ -11379,19 +11838,29 @@ def start_team_turn(
                          'final_gate_state': preserved_gate_state,
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': 'resolve_conflict' if is_worktree_conflict else None}
-        if record_user_entry and not resume_checkpoint:
+        if record_user_entry and not resume_checkpoint and not is_design_cp_reply:
             state_updates['hop_count'] = 0
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
-        if clean_text and not resume_checkpoint and not is_worktree_conflict:
+        if clean_text and not resume_checkpoint and not is_worktree_conflict and not is_design_cp_reply:
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
+        if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
+            state_updates['last_turn_was_proposal'] = False
+            state_updates['last_design_coordinator_role_id'] = None
         with board.lock:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
-            if checkpoint.get('kind') == 'service_restart':
+            if checkpoint.get('kind') in {'service_restart', 'design_confirm'} and (resume_checkpoint or is_design_cp_reply):
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
+            if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
+                teams.append_ledger_entry(
+                    root_session_id,
+                    'user_confirmation',
+                    '已确认方案，开始执行编码',
+                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id')},
+                )
             if enable_stage_bypass:
                 teams.append_ledger_entry(
                     root_session_id, 'system', '已放行继续执行，本轮不再由阶段预算拦截。',
@@ -11493,7 +11962,69 @@ def start_team_turn(
                 (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)), None,
             ) if retry_upgrade else None
             # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
-            if not resume_checkpoint and not actor_sid and (mentioned_role is not None or retry_architect):
+            if design_reply_intent in {'approve_with_revision', 'revise', 'cancel'}:
+                cp = checkpoint
+                saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or clean_text
+                saved_mandates = cp.get('role_mandates') or {}
+                coord_rid = (
+                    cp.get('design_coordinator_role_id')
+                    or cp.get('dynamic_coordinator_role_id')
+                    or teams.coordinator_role_id(cfg)
+                )
+                target_coord = next(
+                    (r for r in cur_roles if r['id'] == coord_rid),
+                    None,
+                ) or next(
+                    (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)),
+                    cur_roles[0],
+                )
+                base_max_hops = max(1, int(cfg.get('max_hops', 12) or 12))
+                saved_hops = int(cp.get('dynamic_hops') or st.get('hop_count') or 0)
+                saved_budget_hops = int(cp.get('dynamic_budget_hops', saved_hops))
+                resume_budget = max(base_max_hops, int(cp.get('dynamic_hop_budget') or base_max_hops))
+                design_frame = {
+                    'hops': saved_hops,
+                    'budget_hops': saved_budget_hops,
+                    'hop_budget': resume_budget,
+                    'escalated_to_coordinator': True,
+                    'pending_escalation_takeover': False,
+                    'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
+                    'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
+                    'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
+                    'review_history': dict(cp.get('dynamic_review_history') or {}),
+                    'turn_start_head': cp.get('turn_start_head') or '',
+                    **fresh_design_state,
+                }
+                if design_reply_intent == 'approve_with_revision':
+                    design_instruction = (
+                        f"用户已确认方案并附带以下调整要求，请据此调整方案与 <tower-spec>（如有变化）并立即派发编码、审查与验证工单直至交付：\n\n{clean_text}"
+                    )
+                elif design_reply_intent == 'revise':
+                    design_instruction = (
+                        f"用户对当前方案提出以下修改或澄清意见，请保持只读核查并输出更新后的精简方案，等待用户确认后再编码：\n\n{clean_text}"
+                    )
+                else:
+                    design_instruction = (
+                        f"用户已暂缓或取消本轮编码实施（{clean_text}）。请仅做只读回应或收口总结，严禁修改文件或派发任何写入工单。"
+                    )
+                outcome = _run_dynamic_flow(
+                    board,
+                    root_session_id,
+                    cfg,
+                    target_coord,
+                    design_instruction,
+                    user_goal=saved_goal,
+                    turn_start_seq=turn_start_seq,
+                    turn_user_text=st.get('last_user_prompt') or user_text,
+                    role_mandates=saved_mandates,
+                    harness_override=harness_override,
+                    resume_frame=design_frame,
+                    root_req_id=req_id,
+                    image_paths=image_paths,
+                    stop_event=stop_event,
+                    worker_executor=worker_executor,
+                )
+            elif not resume_checkpoint and design_reply_intent != 'approve' and not actor_sid and (mentioned_role is not None or retry_architect):
                 retry_frame = None
                 instruction = stripped_prompt
                 if retry_architect:
@@ -11503,6 +12034,7 @@ def start_team_turn(
                         'hops': retry_hops,
                         'budget_hops': int(st.get('budget_hop_count', retry_hops)),
                         'escalated_to_coordinator': True,
+                        **fresh_design_state,
                     }
                 outcome = _run_dynamic_flow(
                     board,
@@ -11520,10 +12052,11 @@ def start_team_turn(
                     worker_executor=worker_executor,
                     resume_frame=retry_frame,
                     direct_mention=mentioned_role is not None,
+                    design_gate_state=fresh_design_state,
                 )
-            elif resume_checkpoint:
+            elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
-                extra = f"\n\n用户补充说明：{clean_text}" if clean_text else ''
+                extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
@@ -11541,7 +12074,7 @@ def start_team_turn(
                             resume_budget = max(resume_budget, saved_budget_hops) + max(1, min(10, base_max_hops))
                     convergence_state = (
                         cp.get('dynamic_convergence_state')
-                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart'} else None
+                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart', 'design_confirm'} else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None
@@ -11574,6 +12107,7 @@ def start_team_turn(
                         'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
+                        **fresh_design_state,
                     }
                     if coord_id:
                         coord_role = next((r for r in cur_roles if r['id'] == coord_id), None)
@@ -11749,6 +12283,7 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
+                        design_gate_state=fresh_design_state,
                     )
             if outcome == 'completed' and not stop_event.is_set():
                 _notify_completed_turn_archive(
