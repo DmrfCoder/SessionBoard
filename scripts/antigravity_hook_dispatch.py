@@ -4,9 +4,12 @@ The original Antigravity App / IDE / CLI session keeps execution. Decisions
 (follow-up delivery via Stop, standby, remote approval/answers, stop) are made
 by the server from this normalized event; see server.Handler.antigravity_decide.
 """
+from collections import OrderedDict
 import json
 from pathlib import Path
 import re
+import stat
+import threading
 
 import cli_continuations
 from observed_sessions import clean_model_name
@@ -19,6 +22,9 @@ USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.DOT
 STRIP_TAGS_RE = re.compile(r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>', re.DOTALL)
 ANNOTATION_TITLE_RE = re.compile(r'\btitle\s*:\s*"((?:[^"\\]|\\.)*)"')
 ANNOTATION_ARCHIVED_RE = re.compile(r'\barchived\s*:\s*true\b', re.IGNORECASE)
+_ANNOTATION_INFO_CACHE = OrderedDict()
+_ANNOTATION_INFO_CACHE_MAX = 8192
+_ANNOTATION_INFO_LOCK = threading.Lock()
 
 
 def _text(value, limit):
@@ -67,17 +73,39 @@ def annotation_info(native_id, gemini_home=None):
     for name in APP_DIRS:
         pb = base / name / 'annotations' / f'{native_id}.pbtxt'
         try:
-            if not pb.is_file() or pb.stat().st_size > 256 * 1024:
+            st = pb.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
                 continue
-            raw = pb.read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
-        if ANNOTATION_ARCHIVED_RE.search(raw):
-            found_archived = True
-        if found_title is None:
+        cache_key = str(pb)
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        with _ANNOTATION_INFO_LOCK:
+            cached = _ANNOTATION_INFO_CACHE.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                _ANNOTATION_INFO_CACHE.move_to_end(cache_key)
+                file_title, file_archived = cached[1]
+            else:
+                cached = None
+        if cached is None:
+            try:
+                raw = pb.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            file_archived = bool(ANNOTATION_ARCHIVED_RE.search(raw))
+            file_title = None
             m = ANNOTATION_TITLE_RE.search(raw)
             if m and m.group(1).strip():
-                found_title = m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip()[:200]
+                file_title = m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip()[:200]
+            with _ANNOTATION_INFO_LOCK:
+                _ANNOTATION_INFO_CACHE[cache_key] = (stamp, (file_title, file_archived))
+                _ANNOTATION_INFO_CACHE.move_to_end(cache_key)
+                while len(_ANNOTATION_INFO_CACHE) > _ANNOTATION_INFO_CACHE_MAX:
+                    _ANNOTATION_INFO_CACHE.popitem(last=False)
+        if file_archived:
+            found_archived = True
+        if found_title is None and file_title is not None:
+            found_title = file_title
     return found_title, found_archived
 
 

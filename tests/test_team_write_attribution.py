@@ -572,7 +572,7 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         result = {'clean_reply': '已完成跨仓修改。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}}
         with patch.object(final_gate, 'evaluate', return_value={'verdict': 'PASS', 'summary': '已核对'}) as evaluate:
             audit = self._audit(result, prompt='完成跨仓修改并验收。')
-        self.assertEqual(audit['gate_tier'], 'full')
+        self.assertEqual(audit['gate_tier'], 'light')
         self.assertEqual(evaluate.call_args.kwargs['workspace_status'], [f'跨仓变更 {ext}'])
         self.assertEqual(evaluate.call_args.kwargs['receipts'][0]['changed_files'], [ext])
 
@@ -631,13 +631,13 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         # Existing integrations and mocks may still implement the older signature.
         def evaluate(target, cwd, *, user_goal, items, receipts, workspace_status, draft,
                      turn_user_prompt, user_confirmations, stop_event):
-            self.assertEqual(target['gate_tier'], 'full')
+            self.assertEqual(target['gate_tier'], 'light')
             self.assertEqual(workspace_status, [])
             return {'verdict': 'PASS', 'summary': '已核对部署回执'}
 
         with patch.object(final_gate, 'evaluate', new=evaluate):
             audit = self._audit(result, prompt='请直接部署安装。')
-        self.assertEqual(audit['gate_tier'], 'full')
+        self.assertEqual(audit['gate_tier'], 'light')
 
     def test_gate_filters_workspace_and_preserves_prior_passed_items(self):
         initial = team_orchestrator._snapshot_workspace_files(str(self.repo))

@@ -122,7 +122,9 @@ class Handler(BaseHTTPRequestHandler):
         uploading = False
         if self.command in {"POST", "PUT"}:
             uploading = self.command == "POST" and bool(IMAGE_UPLOAD.fullmatch(path))
-            allowed = bool(TASK_WRITE.fullmatch(path) or (self.command == "POST" and path in {"/api/threads", "/api/antigravity-transport"}) or uploading)
+            allowed = bool(TASK_WRITE.fullmatch(path) or uploading or (
+                self.command == "POST" and path in {"/api/threads", "/api/antigravity-transport", "/api/teams/aiden-gemini"}
+            ))
             if not allowed or self.headers.get("Origin") not in PUBLIC_ORIGINS:
                 self.reply(403)
                 return

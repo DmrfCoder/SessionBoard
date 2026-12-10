@@ -1,6 +1,7 @@
 """The Antigravity desktop app as a follow-up channel: direct local hub (`agentapi`) discovery and
 presence-lock routing, background app wake, Sidecar fallback queue, and new-conversation binding."""
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -25,7 +26,8 @@ from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.state import (
-    antigravity_launches, antigravity_sidecar, antigravity_stops, get_antigravity_transport_mode,
+    antigravity_desktop_takeovers, antigravity_launches, antigravity_sidecar, antigravity_stops,
+    get_antigravity_transport_mode,
 )
 
 
@@ -42,6 +44,7 @@ _antigravity_last_wake = 0.0
 _LIBSYSTEM_PIDPATH = []
 _direct_bridge_cache_lock = threading.Lock()
 _direct_bridge_cache = {'ts': None, 'value': False}
+_running_direct_bridge_cache = {'ts': None, 'value': False}
 _DIRECT_BRIDGE_CACHE_TTL = 2.0
 
 
@@ -250,27 +253,29 @@ def resolve_direct_agentapi(*, gemini_home=None, home=None):
     return None
 
 
-def direct_bridge_available(*, gemini_home=None, home=None):
+def direct_bridge_available(*, gemini_home=None, home=None, require_running=False):
     """True when Tower can talk directly to Antigravity / Gemini 2.0 via local hub + `agentapi`."""
     if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
         return False
+    cache = _running_direct_bridge_cache if require_running else _direct_bridge_cache
     use_cache = gemini_home is None and home is None and not os.environ.get('TATAI_TEST_GUARD_LOG')
     if use_cache:
         now = time.monotonic()
         with _direct_bridge_cache_lock:
-            cached_ts = _direct_bridge_cache['ts']
+            cached_ts = cache['ts']
             if cached_ts is not None and (now - cached_ts) < _DIRECT_BRIDGE_CACHE_TTL:
-                return _direct_bridge_cache['value']
+                return cache['value']
     available = False
     if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is not None:
         if discover_local_hubs(gemini_home=gemini_home, home=home):
             available = True
-        elif _allow_system_bundles(gemini_home=gemini_home, home=home) and _desktop_bundle_candidates(home=home):
+        elif (not require_running and _allow_system_bundles(gemini_home=gemini_home, home=home)
+              and _desktop_bundle_candidates(home=home)):
             available = True
     if use_cache:
         with _direct_bridge_cache_lock:
-            _direct_bridge_cache['ts'] = time.monotonic()
-            _direct_bridge_cache['value'] = available
+            cache['ts'] = time.monotonic()
+            cache['value'] = available
     return available
 
 
@@ -278,6 +283,15 @@ def antigravity_mid_turn_bridge_ready(board, *, probe_direct=True):
     """Check bridge availability before acquiring the board lock."""
     sidecar = getattr(board, 'antigravity_sidecar', None)
     return bool((sidecar and sidecar.is_connected()) or (probe_direct and direct_bridge_available()))
+
+
+def antigravity_desktop_bridge_ready(board, native_id=None):
+    """Check whether a native conversation can be continued through the running App."""
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+        return False
+    if os.environ.get('TATAI_TEST_GUARD_LOG'):
+        return False
+    return direct_bridge_available(require_running=True) or antigravity_sidecar(board).is_connected()
 
 
 def _presence_lock_is_held(lock_file):
@@ -746,6 +760,19 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
     return sid
 
 
+def _restore_desktop_question_locked(board, sid, state, task, *, stopped):
+    takeovers = antigravity_desktop_takeovers(board)
+    takeover = takeovers.get(sid)
+    if not takeover or takeover['request_id'] != state.get('client_request_id'):
+        return False
+    takeovers.pop(sid)
+    if task is None or stopped or task.get('answered_desktop_question_step') != takeover['step_index']:
+        return False
+    task.pop('answered_desktop_question_step')
+    task.update(desktop_awaiting_question=True, needs_input=True)
+    return True
+
+
 def apply_antigravity_job_result(board, job, result):
     """Apply completion of an Antigravity `send_message` or `new_conversation` job to `board`."""
     job_id = job.get('job_id')
@@ -839,6 +866,7 @@ def apply_antigravity_job_result(board, job, result):
             err_detail = (stderr or stdout or 'agentapi error').strip()[:240]
             stopped_already = False
             matches = False
+            restore_question = False
             with board.lock:
                 state = board.followups.get(sid)
                 task = board.sessions.get(sid)
@@ -850,11 +878,15 @@ def apply_antigravity_job_result(board, job, result):
                         sid in antigravity_stops(board)
                         or bool(task and task.get('last_event') == 'board_stopped')
                     )
+                    restore_question = _restore_desktop_question_locked(
+                        board, sid, state, task, stopped=stopped_already,
+                    )
             if matches:
                 if stopped_already:
                     board.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
                 else:
-                    board.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}')
+                    board.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}',
+                                          _preserve_task_status=restore_question)
     elif kind == 'new_conversation':
         if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
             _bind_antigravity_app_launch(board, job.get('launch_id'), conv_id.lower(), authoritative=False)
@@ -1046,6 +1078,12 @@ def expire_stale_sidecar_jobs(board, now=None):
             state = board.followups.get(sid)
             if not state or state.get('sidecar_job_id') != job_id or state.get('status') not in {'starting', 'waiting_relay'}:
                 continue
+            task = board.sessions.get(sid)
+            stopped = bool(
+                state.get('stopped') or sid in antigravity_stops(board)
+                or (task and task.get('last_event') == 'board_stopped')
+            )
+            restore_question = _restore_desktop_question_locked(board, sid, state, task, stopped=stopped)
         board.update_followup(
             sid,
             status='failed',
@@ -1053,6 +1091,7 @@ def expire_stale_sidecar_jobs(board, now=None):
                 'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'
                 + identity.ANTIGRAVITY_SIDECAR_TITLE + '」后点击重试。'
             ),
+            _preserve_task_status=restore_question,
         )
         failed += 1
     return failed
@@ -1061,11 +1100,26 @@ def expire_stale_sidecar_jobs(board, now=None):
 _bg_archive_lock = threading.Lock()
 _ARCHIVED_BG_CONVERSATIONS = {}
 _ARCHIVING_BG_INFLIGHT = {}
+_UNARCHIVING_BG_INFLIGHT = set()
+_UNARCHIVE_BG_ATTEMPTED_AT = {}
 _MAX_ARCHIVED_BG_CACHE = 512
+_ARCHIVE_RPC_ANNOTATIONS_PATH = '/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations'
+_ARCHIVE_RPC_PATHS = (
+    _ARCHIVE_RPC_ANNOTATIONS_PATH,
+    '/product.v1.ConversationService/UpdateConversation',
+    '/jetski.product.v1.ConversationService/UpdateConversation',
+)
+_ARCHIVE_RPC_PATH_BY_PORT = {}
+_ARCHIVE_AUTH_BLOCKED_UNTIL = {}
+_ARCHIVE_AUTH_COOLDOWN = 300.0
+_ARCHIVE_WARN_LAST_AT = {}
+_ARCHIVE_WARN_INTERVAL = 60.0
 
 
 def _discover_all_daemon_hubs(*, gemini_home=None, home=None, preferred_port=None):
     """Discover live Antigravity Language Server HTTP hubs across desktop/IDE/CLI daemon dirs."""
+    if gemini_home is None and home is None and os.environ.get('TATAI_TEST_GUARD_LOG'):
+        return []
     if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
         return []
     g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
@@ -1153,6 +1207,7 @@ def cancel_antigravity_invocation(
             headers={
                 'Content-Type': 'application/json',
                 'Connect-Protocol-Version': '1',
+                'x-codeium-csrf-token': csrf_token,
                 'x-antigravity-csrf-token': csrf_token,
             },
             method='POST',
@@ -1161,8 +1216,186 @@ def cancel_antigravity_invocation(
             with urlopen(req, timeout=timeout) as resp:
                 if 200 <= getattr(resp, 'status', 200) < 300:
                     return True
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                'CancelCascadeInvocation failed for %s on hub port %s: %s',
+                conv_id,
+                http_port,
+                exc,
+            )
             continue
+    return False
+
+
+def _ordered_archive_paths(http_port):
+    with _bg_archive_lock:
+        cached = _ARCHIVE_RPC_PATH_BY_PORT.get(http_port)
+    if cached in _ARCHIVE_RPC_PATHS:
+        return (cached, *(p for p in _ARCHIVE_RPC_PATHS if p != cached))
+    return _ARCHIVE_RPC_PATHS
+
+
+def _remember_archive_path(http_port, rpc_path):
+    with _bg_archive_lock:
+        if http_port not in _ARCHIVE_RPC_PATH_BY_PORT and len(_ARCHIVE_RPC_PATH_BY_PORT) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_RPC_PATH_BY_PORT.pop(next(iter(_ARCHIVE_RPC_PATH_BY_PORT)), None)
+        _ARCHIVE_RPC_PATH_BY_PORT[http_port] = rpc_path
+
+
+def _warn_archive_failure(native_id, archived, hub_count, detail):
+    now = time.monotonic()
+    key = (native_id, bool(archived))
+    with _bg_archive_lock:
+        last_at = _ARCHIVE_WARN_LAST_AT.get(key)
+        if last_at is not None and now - last_at < _ARCHIVE_WARN_INTERVAL:
+            return
+        if key not in _ARCHIVE_WARN_LAST_AT and len(_ARCHIVE_WARN_LAST_AT) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_WARN_LAST_AT.pop(next(iter(_ARCHIVE_WARN_LAST_AT)), None)
+        _ARCHIVE_WARN_LAST_AT[key] = now
+    logging.getLogger(__name__).warning(
+        'UpdateConversation(archived=%s) failed for %s across %d hub(s): %s',
+        bool(archived),
+        native_id,
+        hub_count,
+        detail,
+    )
+
+
+def _archive_request_body(rpc_path, native_id, archived):
+    if rpc_path == _ARCHIVE_RPC_ANNOTATIONS_PATH:
+        return json.dumps({
+            'cascadeId': native_id,
+            'annotations': {'archived': bool(archived)},
+            'mergeAnnotations': True,
+        }).encode('utf-8')
+    return json.dumps({
+        'conversationId': native_id,
+        'annotations': {'archived': bool(archived)},
+    }).encode('utf-8')
+
+
+def _is_hub_auth_blocked(http_port, csrf_token, *, now=None):
+    ts = time.monotonic() if now is None else float(now)
+    key = (http_port, csrf_token)
+    with _bg_archive_lock:
+        until = _ARCHIVE_AUTH_BLOCKED_UNTIL.get(key)
+        if until is None:
+            return False
+        if ts < until:
+            return True
+        _ARCHIVE_AUTH_BLOCKED_UNTIL.pop(key, None)
+        return False
+
+
+def _trip_hub_auth_block(http_port, csrf_token, detail, *, now=None):
+    ts = time.monotonic() if now is None else float(now)
+    key = (http_port, csrf_token)
+    with _bg_archive_lock:
+        prev_until = _ARCHIVE_AUTH_BLOCKED_UNTIL.get(key, 0.0)
+        already_blocked = ts < prev_until
+        if key not in _ARCHIVE_AUTH_BLOCKED_UNTIL and len(_ARCHIVE_AUTH_BLOCKED_UNTIL) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_AUTH_BLOCKED_UNTIL.pop(next(iter(_ARCHIVE_AUTH_BLOCKED_UNTIL)), None)
+        _ARCHIVE_AUTH_BLOCKED_UNTIL[key] = ts + _ARCHIVE_AUTH_COOLDOWN
+    if not already_blocked:
+        logging.getLogger(__name__).warning(
+            'Antigravity archive RPC auth rejected on hub port %s; pausing archive retries for %.0fs (%s)',
+            http_port,
+            _ARCHIVE_AUTH_COOLDOWN,
+            detail,
+        )
+
+
+def _clear_hub_auth_block(http_port, csrf_token):
+    with _bg_archive_lock:
+        _ARCHIVE_AUTH_BLOCKED_UNTIL.pop((http_port, csrf_token), None)
+
+
+def is_archive_auth_blocked(*, gemini_home=None, preferred_port=None):
+    """True when live daemon hub(s) exist and every one is currently in 401/403 archive cooldown."""
+    hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
+    valid = [
+        (h.get('http_port'), (h.get('csrf_token') or '').strip())
+        for h in hubs
+        if h.get('http_port') and (h.get('csrf_token') or '').strip()
+    ]
+    if not valid:
+        return False
+    now = time.monotonic()
+    return all(_is_hub_auth_blocked(port, tok, now=now) for port, tok in valid)
+
+
+def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_home, timeout):
+    import socket
+    from urllib import error as urllib_error
+    from urllib import request as urllib_request
+
+    hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
+    if not hubs:
+        return False
+    attempted_hubs = 0
+    non_auth_failed_hubs = 0
+    last_error = None
+    for hub in hubs:
+        http_port = hub.get('http_port')
+        csrf_token = (hub.get('csrf_token') or '').strip()
+        if not http_port or not csrf_token:
+            continue
+        if _is_hub_auth_blocked(http_port, csrf_token):
+            continue
+        attempted_hubs += 1
+        headers = {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-codeium-csrf-token': csrf_token,
+            'x-antigravity-csrf-token': csrf_token,
+        }
+        hub_statuses = []
+        hub_last_error = None
+        for rpc_path in _ordered_archive_paths(http_port):
+            body = _archive_request_body(rpc_path, native_id, archived)
+            req = urllib_request.Request(
+                f'http://127.0.0.1:{http_port}{rpc_path}',
+                data=body,
+                headers=headers,
+                method='POST',
+            )
+            try:
+                with urllib_request.urlopen(req, timeout=timeout) as resp:
+                    status = getattr(resp, 'status', 200)
+                    if 200 <= status < 300:
+                        _clear_hub_auth_block(http_port, csrf_token)
+                        _remember_archive_path(http_port, rpc_path)
+                        return True
+                    hub_statuses.append(status)
+                    hub_last_error = f'port={http_port} path={rpc_path} status={status}'
+                    last_error = hub_last_error
+            except Exception as exc:
+                if isinstance(exc, urllib_error.HTTPError):
+                    hub_statuses.append(exc.code)
+                    hub_last_error = f'port={http_port} path={rpc_path} status={exc.code} error={exc}'
+                    last_error = hub_last_error
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                else:
+                    hub_statuses.append(None)
+                    hub_last_error = f'port={http_port} path={rpc_path} error={exc}'
+                    last_error = hub_last_error
+                reason = getattr(exc, 'reason', None)
+                if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)):
+                    break
+                continue
+        if (
+            hub_statuses
+            and any(code in {401, 403} for code in hub_statuses)
+            and all(code in {401, 403, 404} for code in hub_statuses)
+        ):
+            _trip_hub_auth_block(http_port, csrf_token, hub_last_error or 'HTTP 401/403')
+        else:
+            non_auth_failed_hubs += 1
+    if non_auth_failed_hubs > 0:
+        _warn_archive_failure(native_id, archived, attempted_hubs, last_error or 'unknown error')
     return False
 
 
@@ -1170,9 +1403,10 @@ def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=
     """Archive a headless background extractor/probe or team-worker conversation in Antigravity so it stays out of the sidebar."""
     if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
         return False
-    from urllib import request as urllib_request
     now = time.monotonic()
     with _bg_archive_lock:
+        if native_id in _UNARCHIVING_BG_INFLIGHT:
+            return False
         if not force and native_id in _ARCHIVED_BG_CONVERSATIONS:
             return True
         inflight_at = _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0)
@@ -1181,35 +1415,15 @@ def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=
         _ARCHIVING_BG_INFLIGHT[native_id] = now
 
     try:
-        hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
-        if not hubs:
+        if not _update_conversation_archive(
+            native_id, True, preferred_port=preferred_port, gemini_home=gemini_home, timeout=timeout,
+        ):
             return False
-        body = json.dumps({
-            'conversationId': native_id,
-            'annotations': {'archived': True},
-        }).encode('utf-8')
-        for hub in hubs:
-            req = urllib_request.Request(
-                f"http://127.0.0.1:{hub['http_port']}/product.v1.ConversationService/UpdateConversation",
-                data=body,
-                headers={
-                    'Content-Type': 'application/json',
-                    'Connect-Protocol-Version': '1',
-                    'x-antigravity-csrf-token': hub['csrf_token'],
-                },
-                method='POST',
-            )
-            try:
-                with urllib_request.urlopen(req, timeout=timeout) as resp:
-                    if 200 <= resp.status < 300:
-                        with _bg_archive_lock:
-                            if len(_ARCHIVED_BG_CONVERSATIONS) >= _MAX_ARCHIVED_BG_CACHE:
-                                _ARCHIVED_BG_CONVERSATIONS.pop(next(iter(_ARCHIVED_BG_CONVERSATIONS)), None)
-                            _ARCHIVED_BG_CONVERSATIONS[native_id] = True
-                        return True
-            except Exception:
-                continue
-        return False
+        with _bg_archive_lock:
+            if len(_ARCHIVED_BG_CONVERSATIONS) >= _MAX_ARCHIVED_BG_CACHE:
+                _ARCHIVED_BG_CONVERSATIONS.pop(next(iter(_ARCHIVED_BG_CONVERSATIONS)), None)
+            _ARCHIVED_BG_CONVERSATIONS[native_id] = True
+        return True
     finally:
         with _bg_archive_lock:
             _ARCHIVING_BG_INFLIGHT.pop(native_id, None)
@@ -1220,6 +1434,8 @@ def schedule_hide_background_conversation(native_id, *, preferred_port=None, gem
     if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
         return
     with _bg_archive_lock:
+        if native_id in _UNARCHIVING_BG_INFLIGHT:
+            return
         if not force and native_id in _ARCHIVED_BG_CONVERSATIONS:
             return
         if time.monotonic() - _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0) < 0.3:
@@ -1230,3 +1446,49 @@ def schedule_hide_background_conversation(native_id, *, preferred_port=None, gem
         kwargs={'preferred_port': preferred_port, 'gemini_home': gemini_home, 'force': force},
         daemon=True,
     ).start()
+
+
+def unhide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, timeout=1.5):
+    """Make a conversation with a pending native question visible in the App."""
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+        return False
+    if not _update_conversation_archive(
+        native_id, False, preferred_port=preferred_port, gemini_home=gemini_home, timeout=timeout,
+    ):
+        return False
+    with _bg_archive_lock:
+        _ARCHIVED_BG_CONVERSATIONS.pop(native_id, None)
+    return True
+
+
+def schedule_unhide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, timeout=1.5):
+    if gemini_home is None and os.environ.get('TATAI_TEST_GUARD_LOG'):
+        return
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+        return
+    now = time.monotonic()
+    with _bg_archive_lock:
+        if native_id in _UNARCHIVING_BG_INFLIGHT or native_id in _ARCHIVING_BG_INFLIGHT:
+            return
+        last_attempt = _UNARCHIVE_BG_ATTEMPTED_AT.get(native_id)
+        if last_attempt is not None and now - last_attempt < 2.0:
+            return
+        if len(_UNARCHIVE_BG_ATTEMPTED_AT) >= _MAX_ARCHIVED_BG_CACHE:
+            _UNARCHIVE_BG_ATTEMPTED_AT.pop(next(iter(_UNARCHIVE_BG_ATTEMPTED_AT)))
+        _UNARCHIVE_BG_ATTEMPTED_AT[native_id] = now
+        _UNARCHIVING_BG_INFLIGHT.add(native_id)
+
+    def unhide():
+        try:
+            unhide_background_conversation(
+                native_id, preferred_port=preferred_port, gemini_home=gemini_home, timeout=timeout,
+            )
+        finally:
+            with _bg_archive_lock:
+                _UNARCHIVING_BG_INFLIGHT.discard(native_id)
+
+    try:
+        threading.Thread(target=unhide, daemon=True).start()
+    except RuntimeError:
+        with _bg_archive_lock:
+            _UNARCHIVING_BG_INFLIGHT.discard(native_id)

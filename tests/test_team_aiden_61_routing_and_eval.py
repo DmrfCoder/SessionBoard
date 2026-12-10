@@ -467,5 +467,381 @@ class EvalTeamHealthModelComparisonTests(unittest.TestCase):
         self.assertIn('网关模型降级 (`aiden_fallback`) 2 次', md)
 
 
+class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, 'teams.sqlite3')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_classify_quota_pool_and_model_family(self) -> None:
+        self.assertEqual(eval_team_health.classify_quota_pool('aiden_gw/gpt-6.1-sol', 'codex'), 'aiden_abundant')
+        self.assertEqual(eval_team_health.classify_quota_pool('AIDEN_GW/gemini-4-neon', 'codex'), 'aiden_abundant')
+        self.assertEqual(eval_team_health.classify_quota_pool('gemini-4-neon-high', 'antigravity'), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool('neon-medium', None), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, 'antigravity'), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool('gpt-6.2-sol', 'codex'), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('o3-mini', None), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('codex-mini', None), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, 'codex'), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('claude-opus-4', 'claude'), 'claude_other')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, None), 'claude_other')
+
+        self.assertEqual(eval_team_health._model_family('aiden_gw/gemini-4-neon', 'codex'), 'gemini')
+        self.assertEqual(eval_team_health._model_family('aiden_gw/gpt-6.1-sol', 'codex'), 'gpt')
+        self.assertEqual(eval_team_health._model_family('aiden_gw/team-gpt-6.1', None), 'gpt')
+        self.assertEqual(eval_team_health._model_family('neon-medium', None), 'gemini')
+        self.assertEqual(eval_team_health._model_family('claude-sonnet-4', 'claude'), 'claude')
+        self.assertEqual(eval_team_health._model_family('', 'antigravity'), 'gemini')
+        self.assertEqual(eval_team_health._model_family('', 'codex'), 'gpt')
+        self.assertEqual(eval_team_health._model_family('llama-3', 'local'), 'other')
+
+    def test_three_pool_quota_choreography_and_markdown_comparison(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-08 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-09 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            'CREATE TABLE team_sessions (root_session_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, '
+            'state_json TEXT NOT NULL, updated_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'CREATE TABLE team_ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+            'entry_kind TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, meta_json TEXT, created_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('s_pool', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), cur_ts),
+        )
+
+        def add(kind: str, *, role_id: str | None = None, text: str = '', meta: dict | None = None, ts: float = 0.0) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('s_pool', kind, role_id, text, json.dumps(meta) if meta is not None else None, ts),
+            )
+
+        # Baseline turn (Tier B): Gemini research + 2-1 code + same-family GPT review (not heterogeneous)
+        add('user', text='修复路由问题', ts=base_ts)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'antigravity', 'action_mode': 'research', 'model': 'gemini-4-neon-high',
+            'turn_metrics': {'duration_ms': 120_000, 'input_tokens': 80_000, 'output_tokens': 2_000},
+        }, ts=base_ts + 120)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['app.py'],
+            'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 40_000, 'output_tokens': 5_000},
+        }, ts=base_ts + 180)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'standard', 'verdict': 'PASS',
+            'model': 'gpt-6.2-sol', 'changed_files': ['app.py'],
+            'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 90_000, 'output_tokens': 2_000},
+        }, ts=base_ts + 240)
+
+        # Current Turn 1 (Tier A - low-risk docs + light review on Aiden + aiden_unavailable entry)
+        add('user', text='更新文档与测试', ts=cur_ts)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'is_coordinator': True, 'delegated_to': ['1-2'],
+            'model': 'gemini-4-neon-medium',
+            'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 4_000, 'output_tokens': 500},
+        }, ts=cur_ts + 10)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'aiden_gw/gpt-6.1-sol',
+            'changed_files': ['README.md', 'tests/test_doc.py'],
+            'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 10_000, 'output_tokens': 1_000},
+        }, ts=cur_ts + 30)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'light', 'verdict': 'PASS',
+            'model': 'aiden_gw/gpt-6.1-sol', 'changed_files': ['README.md', 'tests/test_doc.py'],
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 8_000, 'output_tokens': 500},
+        }, ts=cur_ts + 45)
+        add('gate', meta={
+            'gate_tier': 'light', 'gate_verdict': 'PASS',
+            'model': 'aiden_gw/gpt-6.1-sol', 'host': 'codex',
+            'duration_ms': 12_000,
+        }, ts=cur_ts + 60)
+
+        # Current Turn 2 (Tier B - Aiden research + 2-1 code + heterogeneous neon-medium review + qa)
+        t2 = cur_ts + 300
+        add('user', text='实现过滤逻辑', ts=t2)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'research', 'model': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 40_000, 'input_tokens': 20_000, 'output_tokens': 2_000},
+        }, ts=t2 + 40)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['core/filter.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 45_000, 'output_tokens': 5_000},
+        }, ts=t2 + 130)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'standard', 'verdict': 'PASS',
+            'model': 'aiden_gw/gemini-4-neon', 'changed_files': ['core/filter.py'],
+            'turn_metrics': {'duration_ms': 35_000, 'input_tokens': 30_000, 'output_tokens': 2_000},
+        }, ts=t2 + 165)
+        add('role_reply', role_id='qa', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/gpt-6.1-sol',
+            'aiden_unavailable_reason': 'degraded_recovered',
+            'turn_metrics': {'duration_ms': 25_000, 'input_tokens': 12_000, 'output_tokens': 1_000},
+        }, ts=t2 + 190)
+
+        # Current Turn 3 (Tier C - escalated to 3-1 + deep neon-high heterogeneous review)
+        t3 = cur_ts + 900
+        add('user', text='重构核心门禁', ts=t3)
+        add('handoff', role_id='3-1', meta={'escalated': True, 'action_mode': 'code'}, ts=t3 + 5)
+        add('role_reply', role_id='3-1', meta={
+            'host': 'claude', 'is_coordinator': True, 'model': 'claude-opus-4',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 15_000, 'output_tokens': 1_500},
+        }, ts=t3 + 35)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['tatai/core/final_gate.py'],
+            'turn_metrics': {'duration_ms': 120_000, 'input_tokens': 80_000, 'output_tokens': 10_000},
+        }, ts=t3 + 155)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'action_mode': 'review', 'review_tier': 'deep', 'verdict': 'PASS',
+            'model': 'gemini-4-neon-high', 'changed_files': ['tatai/core/final_gate.py'],
+            'turn_metrics': {'duration_ms': 180_000, 'input_tokens': 95_000, 'output_tokens': 5_000},
+        }, ts=t3 + 335)
+        add('gate', meta={
+            'gate_tier': 'full', 'gate_verdict': 'PASS', 'model': 'gpt-6.2-sol', 'host': 'codex',
+            'duration_ms': 50_000,
+        }, ts=t3 + 385)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-09 09:50:00',
+            current_end_str='2026-12-09 10:30:00',
+            baseline_start_str='2026-12-08 09:50:00',
+            baseline_end_str='2026-12-08 10:30:00',
+        )
+        cur = report['current']
+        tpq = cur['three_pool_quota']
+        ch = cur['choreography_health']
+
+        # Pools & sub-pools
+        self.assertGreater(tpq['pools']['aiden_abundant']['steps'], 0)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gemini']['steps'], 1)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gemini']['uncached_tokens'], 32_000.0)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gpt']['steps'], 5)
+        self.assertEqual(tpq['aiden_unavailable_count'], 1)
+        # Eligible: Turn1 (light review + light gate) + Turn2 (research + qa) + Turn3 (full gate) = 5
+        self.assertEqual(tpq['aiden_offload_eligible_steps'], 5)
+        self.assertEqual(tpq['aiden_offload_steps'], 4)
+        self.assertAlmostEqual(tpq['aiden_offload_rate'], 0.8)
+
+        # Choreography health
+        self.assertEqual(ch['coordinator_calls'], 2)
+        self.assertAlmostEqual(ch['coordinator_calls_per_turn'], 2 / 3)
+        # Prod reviews in current: Turn 2 (standard, aiden_gw/gemini-4-neon vs gpt) + Turn 3 (deep, gemini vs gpt)
+        self.assertEqual(ch['prod_review_total'], 2)
+        self.assertEqual(ch['prod_review_heterogeneous'], 2)
+        self.assertAlmostEqual(ch['prod_review_heterogeneous_rate'], 1.0)
+        # Baseline had same-family review -> 0% heterogeneous
+        self.assertEqual(report['baseline']['choreography_health']['prod_review_total'], 1)
+        self.assertEqual(report['baseline']['choreography_health']['prod_review_heterogeneous'], 0)
+        self.assertAlmostEqual(report['baseline']['choreography_health']['prod_review_heterogeneous_rate'], 0.0)
+
+        # Review tier distribution & research pool split
+        self.assertEqual(ch['review_tier_distribution']['light']['steps'], 1)
+        self.assertEqual(ch['review_tier_distribution']['standard']['steps'], 1)
+        self.assertEqual(ch['review_tier_distribution']['deep']['steps'], 1)
+        self.assertEqual(ch['research_pool_distribution']['aiden_abundant']['steps'], 1)
+        self.assertEqual(ch['research_pool_distribution']['gemini_scarce']['steps'], 0)
+
+        # Tier A / B / C breakdown
+        self.assertEqual(ch['tier_breakdown']['A']['turns'], 1)
+        self.assertEqual(ch['tier_breakdown']['B']['turns'], 1)
+        self.assertEqual(ch['tier_breakdown']['C']['turns'], 1)
+        self.assertGreater(ch['tier_breakdown']['C']['gemini_scarce_uncached_tokens'], 0.0)
+
+        # Markdown rendering contains 3-pool & choreography section with baseline comparison
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('## 三池额度与编排健康度 (3-Pool Quota & Choreography)', md)
+        self.assertIn('Gemini 稀缺池 (`gemini_scarce`)', md)
+        self.assertIn('Codex 官方池 (`codex_official`)', md)
+        self.assertIn('Aiden 充裕池 (`aiden_abundant`)', md)
+        self.assertIn('`review/code` 非缓存Token比', md)
+        self.assertIn('生产 Review 异构率 **100.0%** (基线 0.0%)', md)
+        self.assertIn('Research 池分布:', md)
+        self.assertIn('| Tier A |', md)
+        self.assertIn('| Tier B |', md)
+        self.assertIn('| Tier C |', md)
+
+    def test_speed_health_critical_path_metrics_and_markdown(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-08 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-09 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            'CREATE TABLE team_sessions (root_session_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, '
+            'state_json TEXT NOT NULL, updated_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'CREATE TABLE team_ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+            'entry_kind TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, meta_json TEXT, created_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('s_speed', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), cur_ts),
+        )
+
+        def add(kind: str, *, role_id: str | None = None, text: str = '', meta: dict | None = None, ts: float = 0.0) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('s_speed', kind, role_id, text, json.dumps(meta) if meta is not None else None, ts),
+            )
+
+        # Baseline turn: 2-2 coordinator (30s) -> escalate handoff -> 3-1 escalate (90s)
+        # + sequential code (90s) -> 2 consecutive unchanged ops retries -> 1 review (30s)
+        # Total active = 240s (4.0m), coord = 120s (2.0m, 50%), wall = 240s (4.0m), overhead = 120s (2.0m, 50%)
+        add('user', text='基线关键路径', ts=base_ts)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=base_ts + 30)
+        add('handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, ts=base_ts + 31)
+        add('role_reply', role_id='3-1', meta={
+            'action_mode': 'escalate', 'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 2000},
+        }, ts=base_ts + 120)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['a.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 3000},
+        }, ts=base_ts + 210)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+        }, ts=base_ts + 220)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+        }, ts=base_ts + 230)
+        add('role_reply', role_id='2-2', meta={
+            'action_mode': 'review', 'verdict': 'PASS',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=base_ts + 240)
+
+        # Current Turn 1 (escalated):
+        # - Earlier 2-2 triage reply (15s) before 1-2:research, then last 2-2 reply (30s) right before escalate handoff
+        # - 3-1 first plan/escalate reply (60s), later 3-1 wrap-up reply (15s) -> overhead = 30s + 60s = 90s (1.5m)
+        # - Parallel wave #1 via parallel_batch_id='pb-1': 30s and 90s (>2s apart, same batch) -> straggler 3.0
+        # - Parallel wave #2 via <=2s finish gap (no batch_id): 0.5s (clamped to 1.0s) and 2.0s -> straggler 2.0
+        # - Sequential code reply (40s) + ops (no files) -> code (changed_files=['x.py']) -> ops (no files) -> 0 retries!
+        # - 2 ops replies with no files separated by coordinator & handoff -> 1 consecutive_unchanged_ops_retries
+        # - 1 redundant_ops_retry_blocked handoff (and 1 False distractor)
+        add('user', text='当前关键路径任务', ts=cur_ts)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 500},
+        }, ts=cur_ts + 15)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'research', 'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 500},
+        }, ts=cur_ts + 35)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 800},
+        }, ts=cur_ts + 65)
+        add('handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, ts=cur_ts + 66)
+        add('role_reply', role_id='3-1', meta={
+            'action_mode': 'escalate', 'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 1500},
+        }, ts=cur_ts + 126)
+        # Parallel wave 1 (same parallel_batch_id, 60s apart)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'parallel_batch_id': 'pb-1', 'changed_files': ['w1_a.py'],
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 156)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'code', 'parallel_batch_id': 'pb-1', 'changed_files': ['w1_b.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 216)
+        # Review breaks consecutive code wave (auto-chained from code_wave)
+        add('handoff', role_id='3-1', meta={'auto_chained_from': 'code_wave', 'to_mention': '2-2'}, ts=cur_ts + 216.5)
+        add('role_reply', role_id='2-2', meta={
+            'action_mode': 'review', 'verdict': 'PASS', 'auto_chained_from': 'code_wave',
+            'turn_metrics': {'duration_ms': 25_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 241)
+        # Parallel wave 2 (no batch_id, finishing within 2s, sub-second min clamped to 1.0s)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'code', 'changed_files': ['w2_a.py'],
+            'turn_metrics': {'duration_ms': 500, 'input_tokens': 200},
+        }, ts=cur_ts + 250.0)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['w2_b.py'],
+            'turn_metrics': {'duration_ms': 2_000, 'input_tokens': 300},
+        }, ts=cur_ts + 251.5)
+        # Sequential code reply 20s later (>2s gap, no batch_id -> not a parallel wave)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['seq.py'],
+            'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 500},
+        }, ts=cur_ts + 271.5)
+        # Ops -> code with files -> ops (must NOT count as unchanged retry)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 281.5)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['fix.py'],
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 200},
+        }, ts=cur_ts + 296.5)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 306.5)
+        # Coordinator wrap-up + blocked handoff + blind retry ops -> 1 consecutive_unchanged_ops_retries
+        add('role_reply', role_id='3-1', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 400},
+        }, ts=cur_ts + 321.5)
+        add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': True, 'to_mention': '1-2'}, ts=cur_ts + 322.0)
+        add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': False, 'to_mention': '1-2'}, ts=cur_ts + 322.5)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 360.0)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-09 09:50:00',
+            current_end_str='2026-12-09 10:30:00',
+            baseline_start_str='2026-12-08 09:50:00',
+            baseline_end_str='2026-12-08 10:30:00',
+        )
+        sh = report['current']['speed_health']
+        bsh = report['baseline']['speed_health']
+
+        # Coordinator: 2-2(15s) + 2-2(30s) + 3-1(60s) + 3-1(15s) = 120s = 2.0m (2-2 review 25s excluded)
+        # Total active: 15+20+30+60+30+90+25+0.5+2+20+10+15+10+15+10 = 352.5s = 5.875m
+        self.assertAlmostEqual(sh['coordinator_active_min'], 2.0, places=5)
+        self.assertAlmostEqual(sh['total_active_min'], 352.5 / 60.0, places=5)
+        self.assertAlmostEqual(sh['coordinator_time_share'], 120.0 / 352.5, places=6)
+
+        # Escalation overhead: last 2-2 (30s) + first 3-1 (60s) = 90s = 1.5m; turn wall = 360s = 6.0m -> share = 0.25
+        self.assertEqual(sh['escalated_turns_with_overhead'], 1)
+        self.assertAlmostEqual(sh['escalation_overhead_min_median'], 1.5, places=5)
+        self.assertAlmostEqual(sh['escalation_overhead_share'], 1.5 / 6.0, places=6)
+
+        # Parallel coding waves: wave 1 ratio = 90/30 = 3.0, wave 2 ratio = 2.0/1.0 = 2.0 -> median = 2.5
+        self.assertEqual(sh['parallel_coding_waves'], 2)
+        self.assertAlmostEqual(sh['straggler_ratio_median'], 2.5, places=5)
+
+        self.assertEqual(sh['redundant_ops_retry_blocked_count'], 1)
+        self.assertEqual(sh['consecutive_unchanged_ops_retries'], 1)
+        self.assertEqual(bsh['consecutive_unchanged_ops_retries'], 1)
+        self.assertEqual(sh['auto_chained_steps'], 1)
+        self.assertEqual(bsh['auto_chained_steps'], 0)
+
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('## 关键路径耗时健康度 (Critical-Path Speed Health)', md)
+        self.assertIn('主控耗时占比 (`3-1`/`2-2`非审)', md)
+        self.assertIn('升级交接中位开销 (`2-2`+`3-1`)', md)
+        self.assertIn('并行编码拖尾比中位数', md)
+        self.assertIn('连续无变更空转运维重试', md)
+        self.assertIn('冗余运维重试拦截', md)
+        self.assertIn('自动串联步数 / 省去主控唤醒 (`auto_chained`)', md)
+        self.assertIn('自动串联省去唤醒 1 次', md)
+        self.assertIn('<= 25.0%', md)
+        self.assertIn('<= 3.0m', md)
+        self.assertIn('<= 2.00x', md)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -51,7 +51,7 @@ class HookClientTest(unittest.TestCase):
 
     def test_child_timeout_failure_or_invalid_output_is_fail_open(self):
         self.locate()
-        results=[subprocess.TimeoutExpired('hook',8),
+        results=[subprocess.TimeoutExpired('hook',client.SHORT_TIMEOUT),
                  SimpleNamespace(returncode=1,stdout=b'{"decision":"block"}',stderr=b'child diagnostic\n'),
                  SimpleNamespace(returncode=0,stdout=b'not-json',stderr=b'')]
         for result in results:
@@ -76,11 +76,12 @@ class HookClientTest(unittest.TestCase):
         self.assertEqual(kwargs['env']['BOARD_DATA_DIR'],str(self.data))
         self.assertEqual(kwargs['env']['PLUGIN_DATA'],str(self.data))
         self.assertNotIn('CONTEXT_DATA_DIR',kwargs['env'])
+        self.assertEqual(kwargs['timeout'], client.SHORT_TIMEOUT)
 
 
 class CodexHookPostTests(unittest.TestCase):
     def test_main_uses_event_post_timeout(self):
-        cases = (('UserPromptSubmit', 6.5), ('PreInvocation', 6.5), ('SessionStart', 3), ('Stop', 3))
+        cases = (('UserPromptSubmit', 8.0), ('PreInvocation', 8.0), ('SessionStart', 4.0), ('PreToolUse', 5.0), ('Stop', 5.0), ('Interrupt', 4.0))
         service = SimpleNamespace(ensure_server=lambda **kwargs: True)
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(codex_hook, 'DATA_DIR', Path(directory)), \
@@ -98,6 +99,84 @@ class CodexHookPostTests(unittest.TestCase):
                     self.assertEqual(request.get_method(), 'POST')
                     self.assertTrue(request.full_url.endswith('/internal/board-hooks'))
                     self.assertEqual(urlopen.call_args.kwargs['timeout'], timeout)
+
+
+class HookBudgetInvariantTests(unittest.TestCase):
+    def load_client(self, relative):
+        path = PATH.parents[3] / relative
+        spec = importlib.util.spec_from_file_location('budget_' + path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_host_entry_and_blocking_budgets_are_strictly_nested(self):
+        from scripts import antigravity_hook, claude_hook, trae_hook
+        from tatai.core import hook_bridge
+        root = PATH.parents[3]
+        hosts = (
+            ('Codex', client, codex_hook, 'plugins/session-board/hooks/hooks.json', 'hooks'),
+            ('Claude', self.load_client('plugins/session-board-claude/scripts/claude_hook_client.py'),
+             claude_hook, 'plugins/session-board-claude/hooks/hooks.json', 'hooks'),
+            ('Antigravity', self.load_client('plugins/session-board-antigravity/scripts/antigravity_hook_client.py'),
+             antigravity_hook, 'plugins/session-board-antigravity/hooks.json', 'session-board'),
+        )
+        for host, wrapper, script, config, key in hosts:
+            with self.subTest(host=host):
+                self.assertEqual(wrapper.SHORT_TIMEOUT, 10)
+                self.assertEqual(script.ENTRY_POST_TIMEOUT, 8.0)
+                self.assertEqual(script.BLOCKING_POST_TIMEOUT, 5.0)
+                self.assertGreater(wrapper.SHORT_TIMEOUT, script.ENTRY_POST_TIMEOUT)
+                self.assertGreater(script.ENTRY_POST_TIMEOUT, hook_bridge.INITIAL_ENTRY_TIMEOUT)
+                self.assertGreater(script.BLOCKING_POST_TIMEOUT,
+                                   getattr(hook_bridge, 'JIT_ENTRY_TIMEOUT', 1.0) + hook_bridge.BLOCKING_TIMEOUT)
+                events = json.loads((root / config).read_text())[key]
+                self.assertTrue(events)
+                for event, entries in events.items():
+                    for entry in entries:
+                        for handler in entry.get('hooks', [entry]):
+                            expected = 3780 if host != 'Codex' and event == 'PreToolUse' else 12
+                            self.assertEqual(handler['timeout'], expected, (host, event))
+                            self.assertGreater(handler['timeout'], wrapper.SHORT_TIMEOUT)
+                            self.assertEqual(handler['type'], 'command')
+                            self.assertTrue(handler['command'].startswith('/bin/sh '))
+                if host != 'Claude':
+                    self.assertEqual(script.DEFAULT_POST_TIMEOUT, 4.0)
+                if host == 'Antigravity':
+                    for name in ('ENTRY_POST_TIMEOUT', 'BLOCKING_POST_TIMEOUT', 'DEFAULT_POST_TIMEOUT'):
+                        self.assertEqual(getattr(wrapper, name), getattr(script, name))
+        self.assertEqual(trae_hook.ENTRY_POST_TIMEOUT, 8.0)
+        self.assertGreater(trae_hook.ENTRY_POST_TIMEOUT, hook_bridge.INITIAL_ENTRY_TIMEOUT)
+
+    def test_claude_post_uses_event_entry_and_blocking_budgets(self):
+        from scripts import claude_hook
+        service = SimpleNamespace(ensure_server=lambda **kwargs: True)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(claude_hook, 'DATA_DIR', Path(directory)), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.dict(sys.modules, {'service_control': service}), \
+                patch.object(sys, 'argv', ['claude_hook.py']):
+            (Path(directory) / 'token').write_text('test-token')
+            for event, timeout in (('UserPromptSubmit', 8.0), ('PreInvocation', 8.0),
+                                   ('SessionStart', 5.0), ('PreToolUse', 5.0), ('Stop', 5.0)):
+                with self.subTest(event=event), \
+                        patch.object(sys, 'stdin', Stream(json.dumps({'hook_event_name': event}).encode())), \
+                        patch.object(claude_hook, 'post', return_value={}) as post:
+                    self.assertEqual(claude_hook.main(), 0)
+                    self.assertEqual(post.call_args.kwargs['timeout'], timeout)
+
+    def test_trae_http_connection_uses_explicit_entry_budget(self):
+        from scripts import trae_hook
+        response = SimpleNamespace(status=200, read=lambda _limit: b'{}')
+        connection = SimpleNamespace(request=lambda *args, **kwargs: None,
+                                     getresponse=lambda: response, close=lambda: None)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(trae_hook, 'DATA_DIR', Path(directory)), \
+                patch.object(sys, 'argv', ['trae_hook.py']), \
+                patch.object(sys, 'stdin', Stream(b'{}')), \
+                patch.object(trae_hook.http.client, 'HTTPConnection', return_value=connection) as connect:
+            (Path(directory) / 'token').write_text('test-token')
+            trae_hook.main()
+        self.assertEqual(connect.call_args.kwargs['timeout'], trae_hook.ENTRY_POST_TIMEOUT)
 
 
 if __name__=='__main__':unittest.main()

@@ -207,6 +207,49 @@ class ReceiptSignalsTests(unittest.TestCase):
         self.assertTrue(failing['has_skip_or_warning_signal'])
         self.assertTrue(failing['has_failure_signal'])
 
+    def test_benign_runtime_and_runner_warnings_and_safety_boundaries(self):
+        for reply in (
+            '30 passed\nPendingDeprecationWarning: old hook',
+            '30 passed\nResourceWarning: unclosed file',
+            '30 passed\nSyntaxWarning: invalid escape sequence',
+            'npm WARN deprecated inflight@1.0.6: This module is not supported\n25 passed',
+            'yarn warning "pkg > dep@1.0.0" has unmet peer dependency\n25 passed',
+            '10 passed, 1 warning in 0.42s',
+            '== 42 passed, 3 warnings in 2.1s ==',
+            'pytest tests/test_a.py\n退出码 0\n3 warnings in 2.1s',
+            '286 passed, 2 skipped, 1 warning in 0.42s',
+        ):
+            with self.subTest(benign_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertFalse(signals['has_skip_or_warning_signal'], reply)
+                self.assertFalse(signals['has_failure_signal'], reply)
+                self.assertTrue(signals['has_passing_verification'], reply)
+                self.assertEqual(signals['negative_excerpts'], [], reply)
+
+        for reply in (
+            'ResourceWarning: unclosed file',
+            'npm WARN deprecated inflight@1.0.6',
+            '1 warning in 0.42s',
+            '10 passed, 1 warning in 0.42s，移动端场景未覆盖',
+            '10 passed, 1 warning in 0.42s\n警告: 缺少环境变量',
+            '10 passed\nnpm WARN deprecated foo\n未验证回调路径',
+            '10 passed\nResourceWarning: unclosed socket，存在风险',
+            '5 passed, 2 skipped, 1 warning in 0.42s',
+        ):
+            with self.subTest(blocking_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertTrue(signals['has_skip_or_warning_signal'], reply)
+                self.assertTrue(signals['negative_excerpts'], reply)
+
+        for reply in (
+            '2 failed, 10 passed, 1 warning in 0.42s',
+            '1 failed, 10 passed\nResourceWarning: unclosed socket',
+        ):
+            with self.subTest(failing_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertTrue(signals['has_failure_signal'], reply)
+                self.assertTrue(signals['has_skip_or_warning_signal'], reply)
+
     def test_pre_write_narrow_verify_superseded_by_clean_post_write_verification(self):
         wave1 = {'seq': 1, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '仅跑了单测'}
         wave2 = {'seq': 3, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '已修复边界问题'}
@@ -223,6 +266,58 @@ class ReceiptSignalsTests(unittest.TestCase):
         explicit_skip = {'seq': 1, 'role': 'qa', 'reply': '2 skipped'}
         not_superseded = evidence.extract_receipt_signals([explicit_skip, wave2, wave3])
         self.assertTrue(not_superseded['has_skip_or_warning_signal'])
+
+    def test_pre_fix_non_narrow_warnings_superseded_by_post_fix_full_pass(self):
+        # Pre-fix test failure with warning on full command, then test fix, then clean full pass
+        pre_warn = {
+            'seq': 1, 'role': '1-2',
+            'reply': '`pytest tests/test_suite.py`\n2 failed, 1 warning in 0.42s',
+        }
+        fix_write = {
+            'seq': 2, 'role': '1-2', 'changed_files': ['tests/test_suite.py'],
+            'reply': '修复测试用例',
+        }
+        post_pass = {
+            'seq': 3, 'role': '1-2',
+            'reply': '`pytest tests/test_suite.py`\n120 passed',
+        }
+        clean = evidence.extract_receipt_signals([pre_warn, fix_write, post_pass])
+        self.assertFalse(clean['has_failure_signal'])
+        self.assertFalse(clean['has_skip_or_warning_signal'])
+        self.assertTrue(clean['has_passing_verification'])
+        self.assertTrue(clean['negative_excerpts'])
+
+        # Different role with matching command also recovers pre-fix non-narrow warning
+        pre_warn_only = {
+            'seq': 1, 'role': 'qa',
+            'reply': '`pytest tests/test_suite.py`\n1 warning in 0.42s',
+        }
+        post_ops_pass = {'seq': 3, 'role': 'ops', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        self.assertFalse(
+            evidence.extract_receipt_signals([pre_warn_only, fix_write, post_ops_pass])['has_skip_or_warning_signal'],
+        )
+
+        # Unrecovered narrower check or check that still warns MUST keep has_skip_or_warning_signal=True
+        narrower_pass = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py::test_one`\n1 passed'}
+        still_warns = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n5 passed, 2 skipped'}
+        self.assertTrue(
+            evidence.extract_receipt_signals([pre_warn, fix_write, narrower_pass])['has_skip_or_warning_signal'],
+        )
+        self.assertTrue(
+            evidence.extract_receipt_signals([pre_warn, fix_write, still_warns])['has_skip_or_warning_signal'],
+        )
+
+        # Post-write same-role clean retry also recovers an earlier post-write warning receipt
+        post_write_warn = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n2 failed, 1 warning in 0.42s'}
+        post_write_retry = {'seq': 4, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        recovered_recent = evidence.extract_receipt_signals([fix_write, post_write_warn, post_write_retry])
+        self.assertFalse(recovered_recent['has_failure_signal'])
+        self.assertFalse(recovered_recent['has_skip_or_warning_signal'])
+        # Different role without intervening write does NOT silence post-write warning
+        diff_role_retry = {'seq': 4, 'role': 'ops', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        self.assertTrue(
+            evidence.extract_receipt_signals([fix_write, post_write_warn, diff_role_retry])['has_skip_or_warning_signal'],
+        )
 
 
 class HeavyOperationsTests(unittest.TestCase):
@@ -275,11 +370,16 @@ class HeavyOperationsTests(unittest.TestCase):
             'will deploy tomorrow; tests were not run; deployed script documentation',
             '部署完成后会运行测试',
             '正在执行部署，结果稍后',
+            '上线后能直接在客户端监控里看到热启单独的请求量与成功率',
+            '发布后即可看到测试通过，完成率 100%，通过率 99%',
+            '已收到你的确认（直接发布上线并开展同题对照评测）',
+            '已经了解你要部署上线',
         ):
             with self.subTest(text=text):
                 self.assertEqual(evidence.detect_heavy_ops(text), [])
         self.assertEqual(evidence.detect_heavy_ops('已覆盖安装且未完成重启，浏览器实测尚未通过。'), ['install'])
         self.assertEqual(evidence.detect_heavy_ops('部署成功，发布失败，未完成重启。'), ['deploy'])
+        self.assertEqual(evidence.detect_heavy_ops('已确认完成本机覆盖安装，服务重启成功。'), ['install', 'restart'])
 
 
 class EvidenceLedgerTests(unittest.TestCase):

@@ -1022,7 +1022,6 @@ class AntigravityHttpTests(unittest.TestCase):
     def test_desktop_ask_question_surfaces_card_answers_and_survives_restart(self):
         import json as _json
         import antigravity_sessions
-        from tatai.hosts.antigravity import app as agy_app
 
         gemini_home = self.root / 'gemini'
         tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
@@ -1072,9 +1071,8 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertTrue(row.get('desktop_awaiting_question'))
 
             # 3) GET /api/sessions/<id>/questions surfaces the interactive desktop question card
-            #    and ties `can_continue_from_board` to `agy` CLI/ACP availability (not agentapi send-message).
-            with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
-                    patch('tatai.web.routes.direct_bridge_available', return_value=True), \
+            #    and offers CLI/ACP when the App bridge is unavailable.
+            with patch('tatai.web.routes.antigravity_desktop_bridge_ready', return_value=False), \
                     patch('tatai.web.routes.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'):
                 st_q, q_body = self.browser('GET', f'/api/sessions/{sid}/questions')
             self.assertEqual(st_q, 200)
@@ -1086,16 +1084,16 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertTrue(card['can_continue_from_board'])
             self.assertEqual(len(card['questions'][0]['options']), 2)
 
-            with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
-                    patch('tatai.web.routes.direct_bridge_available', return_value=True), \
+            with patch('tatai.web.routes.antigravity_desktop_bridge_ready', return_value=False), \
                     patch('tatai.web.routes.antigravity_launch.resolve_agy', return_value=None):
                 st_q_no_agy, q_body_no_agy = self.browser('GET', f'/api/sessions/{sid}/questions')
             self.assertEqual(st_q_no_agy, 200)
             self.assertFalse(q_body_no_agy['pending'][0]['can_continue_from_board'])
 
-            # 4) Submitting answer on desktop-1 dispatches CLI/ACP handoff (never agentapi send-message),
+            # 4) With the App bridge offline, the answer dispatches CLI/ACP handoff,
             #    records answered_desktop_question_step, and clears desktop_awaiting_question.
-            with patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value=None):
+            with patch.object(antigravity_handler, 'antigravity_desktop_bridge_ready', return_value=False), \
+                    patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value=None):
                 st_no_agy, no_agy_body = self.browser('POST', f'/api/sessions/{sid}/questions', {
                     'question_id': 'desktop-1',
                     'turn_id': 'desktop-1',
@@ -1106,7 +1104,8 @@ class AntigravityHttpTests(unittest.TestCase):
 
             dispatched_cli = []
             dispatched_sidecar = []
-            with patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'), \
+            with patch.object(antigravity_handler, 'antigravity_desktop_bridge_ready', return_value=False), \
+                    patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'), \
                     patch('tatai.web.handlers.antigravity.dispatch_antigravity_sidecar_followup',
                           side_effect=lambda *a, **kw: dispatched_sidecar.append((a, kw))), \
                     patch('tatai.web.handlers.antigravity.launch_antigravity_followup',
@@ -1119,7 +1118,7 @@ class AntigravityHttpTests(unittest.TestCase):
                 })
             self.assertEqual(st_a, 200, a_body)
             self.assertTrue(a_body.get('resolved'))
-            self.assertEqual(dispatched_sidecar, [], 'desktop ask_question must not dispatch over agentapi send-message')
+            self.assertEqual(dispatched_sidecar, [])
             self.assertEqual(len(dispatched_cli), 1)
             self.assertIn('立即部署', dispatched_cli[0][1]['clean_prompt'])
             with self.board.lock:

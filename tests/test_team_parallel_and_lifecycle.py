@@ -1085,9 +1085,11 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             ],
         )
         with patch.object(team_orchestrator, 'mark_claude_stopped') as claude_stop, \
-             patch.object(team_orchestrator, 'interrupt_app_turn') as codex_stop:
+             patch.object(team_orchestrator, 'interrupt_app_turn') as codex_stop, \
+             patch('tatai.core.dispatch.wake_worktree_waiters') as wake_waiters:
             res = team_orchestrator.interrupt_team_session(self.board, sid)
         self.assertTrue(res['ok'])
+        wake_waiters.assert_called_once_with(self.board)
         b1.interrupt.assert_called_once_with()
         b2.interrupt.assert_called_once_with()
         b3.interrupt.assert_called_once_with()
@@ -1189,9 +1191,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             teams.resolve_role_session_policy(cfg, dict(by_id['reviewer'], session_policy='fresh'), is_root_worker=True),
             'reuse',
         )
-        self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['reviewer']), 'fresh')
-        self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['researcher']), 'fresh')
-        self.assertEqual(teams.resolve_role_session_policy(cfg, {'id': 'r1', 'mention': 'r1', 'review_gate': True}), 'fresh')
+        self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['reviewer']), 'reuse_within_turn')
+        self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['researcher']), 'reuse_within_turn')
+        self.assertEqual(teams.resolve_role_session_policy(cfg, {'id': 'r1', 'mention': 'r1', 'review_gate': True}), 'reuse_within_turn')
         self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['coder']), 'reuse_within_turn')
         self.assertEqual(teams.resolve_role_session_policy(cfg, by_id['ops']), 'reuse_within_turn')
         self.assertEqual(teams.resolve_role_session_policy(cfg, dict(by_id['coder'], session_policy='fresh')), 'fresh')
@@ -1213,6 +1215,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         sid = '1b000007-0000-4000-8000-000000000007'
         cfg = teams.daily_dev_preset()
         cfg['final_gate']['enabled'] = False
+        # Explicitly configure reviewer as `fresh` to test `role_fresh_policy`.
+        next(r for r in cfg['roles'] if r['id'] == 'reviewer')['session_policy'] = 'fresh'
         self._init_session(sid, cfg)
 
         # Bind lead to root_sid (must NEVER rotate even under high context)
@@ -1271,12 +1275,17 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('第一轮任务', seen_prompts['reviewer'][1])
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
-            # Mark coder session as heavy context before Turn 2 -> new turn rotates coder!
+            # Mark coder session as cold + heavy context before Turn 2 -> rotates coder!
             coder_wsid_1 = worker_sessions_used['coder'][0]
-            self.board.sessions[coder_wsid_1].update(context_tokens=150_000)
+            stale_ts = time.time() - 660.0
+            self.board.sessions[coder_wsid_1].update(
+                context_tokens=190_000,
+                last_activity_at=stale_ts,
+                updated_at=stale_ts,
+            )
 
             lead_script = [
-                '<tower-delegate to="coder">跨轮高上下文任务</tower-delegate>',
+                '<tower-delegate to="coder">跨轮冷缓存高上下文任务</tower-delegate>',
                 '<tower-delegate to="coder" fresh="true">同轮强制新开阶段</tower-delegate>',
                 'Turn 2 结束',
             ]
@@ -1296,7 +1305,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         reviewer_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'reviewer']
         self.assertFalse(coder_replies[1].get('session_rotated'))
         self.assertTrue(coder_replies[2].get('session_rotated'))
-        self.assertEqual(coder_replies[2].get('rotation_reason'), 'new_turn_high_context')
+        self.assertEqual(coder_replies[2].get('rotation_reason'), 'worker_cold_cache_expired')
         self.assertTrue(coder_replies[3].get('session_rotated'))
         self.assertEqual(coder_replies[3].get('rotation_reason'), 'delegate_fresh')
         self.assertTrue(reviewer_replies[1].get('session_rotated'))
@@ -1381,17 +1390,21 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertIn('[需人工前置]', block)
         self.assertIn('切勿拖到最终结单', block)
 
-        # 5) final_gate._build_prompt serializes requires_human on every item & instructs needs_user_waiver
+        # 5) final_gate._build_prompt carries input-vs-output evidence & instructs needs_user_waiver
         prompt = final_gate._build_prompt(
             '测试目标',
             [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '人工确认'}],
             [],
             [],
             '草稿',
+            turn_user_prompt='本轮测试请求',
         )
         self.assertIn('needs_user_waiver', prompt)
         payload = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(payload['acceptance_items'][0]['requires_human'], False)
+        self.assertEqual(payload['current_turn_user_request'], '本轮测试请求')
+        self.assertEqual(payload['user_goal'], '测试目标')
+        self.assertEqual(payload['model_final_reply'], '草稿')
+        self.assertNotIn('acceptance_items', payload)
 
     def test_daily_dev_v4_upgrades_only_factory_v3_prompt_and_docs_fresh(self):
         # The legacy factory preset contains the v4 lead prompt and documents fresh="true"
@@ -1399,7 +1412,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         daily = teams.validate_team_config(teams.daily_dev_preset())
         lead = next(r for r in daily['roles'] if r['id'] == 'lead')
         self.assertIn('compaction', lead['prompt'])
-        self.assertIn('fresh="true"', lead['prompt'])
+        self.assertNotIn('fresh="true"', lead['prompt'])
+        self.assertIn('默认持续复用原会话', lead['prompt'])
         self.assertIn('[需人工前置]', lead['prompt'])
 
         # Simulate existing v3 DB with unmodified v3 factory lead prompt -> v4 upgrades it
@@ -1430,7 +1444,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             sid, daily_rev_off, lead, '开始任务', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
         proto = prompt.split('委派协议')[1]
-        self.assertIn('fresh="true"', proto)
+        self.assertNotIn('fresh="true"', proto)
+        self.assertIn('同角色默认持续复用原会话', proto)
         self.assertNotIn('@reviewer', proto)
 
     def test_final_gate_reject_does_not_charge_exhausted_budget(self):

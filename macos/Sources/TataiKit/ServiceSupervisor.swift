@@ -326,15 +326,9 @@ public final class ServiceSupervisor {
         guard phase == .probing else { return }
         switch verdict {
         case .ours(let pid):
-            if let existing = launcher.attach(pid: pid) {
-                process = existing
-                log("adopting running service pid \(pid)")
-                healthySince = clock.now
-                failedProbes = 0
-                phase = .running(pid: pid, adopted: true)
-            } else {
-                launch()
-            }
+            if !adopt(pid: pid) { launch() }
+        case .unhealthy(let pid, let detail):
+            if !adopt(pid: pid, unhealthyDetail: detail) { launch() }
         case .foreign(let detail):
             log("port \(configuration.port) answered by something else: " + detail)
             phase = .failed(.portOccupied(port: configuration.port, detail: detail))
@@ -361,16 +355,19 @@ public final class ServiceSupervisor {
                 log("upgraded service verified healthy")
             }
             phase = .running(pid: pid, adopted: false)
-        case .ours(let other):
+        case .unreachable, .unhealthy(pid, _):
+            if clock.now - launchedAt >= policy.startupTimeout && !killSent {
+                log("service pid \(pid) not healthy after \(Int(policy.startupTimeout))s; killing it")
+                current.send(signal: SIGKILL)
+                killSent = true
+            }
+        case .ours(let other), .unhealthy(let other, _):
             // Another copy (started outside the app) won the port; ours cannot bind.
-            log("service pid \(other) answered instead of launched pid \(pid); adopting it")
+            log("service pid \(other) answered instead of launched pid \(pid); stopping duplicate")
             current.send(signal: SIGTERM)
-            if let existing = launcher.attach(pid: other) {
-                process = existing
-                healthySince = clock.now
-                failedProbes = 0
-                phase = .running(pid: other, adopted: true)
-            } else {
+            var unhealthyDetail: String?
+            if case .unhealthy(_, let detail) = verdict { unhealthyDetail = detail }
+            if !adopt(pid: other, unhealthyDetail: unhealthyDetail) {
                 process = nil
                 phase = .probing
             }
@@ -379,12 +376,6 @@ public final class ServiceSupervisor {
             current.send(signal: SIGTERM)
             process = nil
             phase = .failed(.portOccupied(port: configuration.port, detail: detail))
-        case .unreachable:
-            if clock.now - launchedAt >= policy.startupTimeout && !killSent {
-                log("service pid \(pid) not healthy after \(Int(policy.startupTimeout))s; killing it")
-                current.send(signal: SIGKILL)
-                killSent = true
-            }
         }
     }
 
@@ -396,10 +387,17 @@ public final class ServiceSupervisor {
         if let status = current.exitStatus { handleExit(status: status); return }
         if case .ours(let healthPID) = verdict, healthPID == pid {
             failedProbes = 0
+            if healthySince == nil { healthySince = clock.now }
             return
         }
         failedProbes += 1
-        log("health probe \(failedProbes)/\(policy.unhealthyThreshold) failed for pid \(pid): \(verdict)")
+        let failure: String
+        if case .unhealthy(let healthPID, let detail) = verdict {
+            failure = "service pid \(healthPID) returned HTTP 503 (\(detail))"
+        } else {
+            failure = String(describing: verdict)
+        }
+        log("health probe \(failedProbes)/\(policy.unhealthyThreshold) failed for pid \(pid): \(failure)")
         if failedProbes >= policy.unhealthyThreshold {
             beginStop(then: .restart)
         }
@@ -418,6 +416,22 @@ public final class ServiceSupervisor {
     }
 
     // MARK: Transitions
+
+    private func adopt(pid: Int32, unhealthyDetail: String? = nil) -> Bool {
+        guard let existing = launcher.attach(pid: pid) else { return false }
+        process = existing
+        if let unhealthyDetail {
+            log("adopting service pid \(pid) after HTTP 503 (\(unhealthyDetail))")
+            healthySince = nil
+            failedProbes = 1
+        } else {
+            log("adopting running service pid \(pid)")
+            healthySince = clock.now
+            failedProbes = 0
+        }
+        phase = .running(pid: pid, adopted: true)
+        return true
+    }
 
     private func launch() {
         let command = makeCommand(configuration)

@@ -19,6 +19,8 @@ const IDLE = Object.freeze({
 });
 const CONNECTING_STATUS = {...IDLE, state: 'connecting'};
 
+class SharedRelayTimeout extends Error {}
+
 async function bodyBytes(body) {
   if (body === null) return null;
   if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
@@ -74,6 +76,7 @@ export function createTabRelay({
   endpoint, keys, doc = globalThis.document, win = globalThis,
   createConnection = (options) => new RelayConnection(options),
   createTransport = createRelayTransport, timers = win, rpcTimeoutMs = 30000,
+  leaderWaitMs = 2500, leaderTimeoutMs = 45000,
 } = {}) {
   let locks;
   let channel;
@@ -99,8 +102,11 @@ export function createTabRelay({
   let tabId;
   let leader = null;
   let leaderSeen = 0;
+  let leaderMessages = 0;
   let lease = null;
   let heartbeat = null;
+  let leaderWait = null;
+  let leaderPing = null;
   let direct = false;
   let disposed = false;
 
@@ -328,7 +334,7 @@ export function createTabRelay({
     }
   }
 
-  function rpc(item, call, signal) {
+  function rpc(item, call, signal, timeoutMs = rpcTimeoutMs) {
     if (signal?.aborted) return Promise.reject(abortError(signal));
     if ((!lease && !direct) || !item.active) return Promise.reject(networkError());
     return new Promise((resolve, reject) => {
@@ -339,7 +345,9 @@ export function createTabRelay({
         settle(request, error);
       }
       request.abort = () => cancel(abortError(signal));
-      request.timer = timers.setTimeout(() => cancel(networkError(new Error('Shared relay request timed out'))), rpcTimeoutMs);
+      request.timer = timers.setTimeout(() => {
+        cancel(networkError(new SharedRelayTimeout('Shared relay request timed out')));
+      }, timeoutMs);
       pending.set(request.id, request);
       signal?.addEventListener('abort', request.abort, {once: true});
       dispatchRpc(request);
@@ -353,6 +361,8 @@ export function createTabRelay({
       send('rpc-result', {id, error: 'Relay connection unavailable'}, peer.id);
       return;
     }
+    // A live leader can take longer than the liveness deadline to probe its socket.
+    if (call.operation === 'resume') send('leader-pong', {}, peer.id);
     const controller = typeof win.AbortController === 'function' ? new win.AbortController() : null;
     const rpc = {entry, controller};
     peer.rpcs.set(id, rpc);
@@ -423,6 +433,7 @@ export function createTabRelay({
       for (const stream of message.streams) addRemoteStream(peer, stream);
       return;
     }
+    if (type === 'leader-ping') send('leader-pong', {}, from);
     if (!peer) {
       if (type === 'heartbeat') send('resync', {}, from);
       return;
@@ -455,6 +466,7 @@ export function createTabRelay({
 
   function changeLeader(next) {
     if (leader === next) return;
+    clearLeaderPing();
     const previous = leader;
     leader = next;
     if (!previous) return;
@@ -472,6 +484,46 @@ export function createTabRelay({
   function retireLeader(id) {
     retiredLeaders.add(id);
     if (retiredLeaders.size > 64) retiredLeaders.delete(retiredLeaders.values().next().value);
+  }
+
+  function clearLeaderWait() {
+    if (leaderWait !== null) timers.clearTimeout(leaderWait);
+    leaderWait = null;
+  }
+
+  function waitForLeader(current) {
+    clearLeaderWait();
+    leaderWait = timers.setTimeout(() => useDirect(current), leaderWaitMs);
+  }
+
+  function findNewLeader() {
+    const current = lease;
+    changeLeader(null);
+    if (lease !== current) return;
+    waitForLeader(current);
+    followerHello(null);
+  }
+
+  function clearLeaderPing() {
+    if (leaderPing !== null) timers.clearTimeout(leaderPing);
+    leaderPing = null;
+  }
+
+  function markLeaderSeen() {
+    leaderSeen = now();
+    leaderMessages++;
+    clearLeaderPing();
+  }
+
+  function pingLeader() {
+    if (leaderPing !== null) return;
+    const current = lease;
+    const target = leader;
+    leaderPing = timers.setTimeout(() => {
+      retireLeader(target);
+      useDirect(current);
+    }, leaderWaitMs);
+    send('leader-ping', {}, target);
   }
 
   function flushStops() {
@@ -494,7 +546,7 @@ export function createTabRelay({
     if (!lease?.waiting) return;
     if (type === 'leader-bye') {
       retireLeader(from);
-      if (leader === from) changeLeader(null);
+      if (leader === from) findNewLeader();
       return;
     }
     if (type === 'leader-hello') {
@@ -502,7 +554,8 @@ export function createTabRelay({
       const changed = leader !== from;
       if (changed && leader) retireLeader(leader);
       changeLeader(from);
-      leaderSeen = now();
+      clearLeaderWait();
+      markLeaderSeen();
       if (changed) {
         followerHello(from);
         flushStops();
@@ -512,7 +565,7 @@ export function createTabRelay({
       return;
     }
     if (leader !== from) return;
-    leaderSeen = now();
+    markLeaderSeen();
     switch (type) {
       case 'resync':
         rejectPending('The shared relay registration expired', (rpc) => rpc.leader === from);
@@ -542,8 +595,8 @@ export function createTabRelay({
       for (const peer of followers.values()) if (now() - peer.seen >= PEER_TIMEOUT_MS) dropFollower(peer);
       send('heartbeat');
     } else {
-      if (leader && now() - leaderSeen >= PEER_TIMEOUT_MS) changeLeader(null);
-      if (leader) send('heartbeat', {}, leader);
+      if (leader && now() - leaderSeen >= leaderTimeoutMs) findNewLeader();
+      else if (leader) send('heartbeat', {}, leader);
       else followerHello(null);
     }
   }
@@ -567,14 +620,22 @@ export function createTabRelay({
     }, delay);
   }
 
-  function useDirect(current) {
-    if (lease !== current) return;
+  function releaseLease(current) {
     clearHeartbeat();
-    changeLeader(null);
-    channel.close();
+    clearLeaderWait();
+    clearLeaderPing();
+    channel?.close();
     channel = null;
-    current.queue?.abort();
+    current?.queue?.abort();
+    current?.release?.();
+  }
+
+  function useDirect(current) {
+    if (!current || lease !== current) return;
+    if (leader && !ownsRelay()) send('follower-bye', {}, leader);
     lease = null;
+    releaseLease(current);
+    changeLeader(null);
     direct = true;
     flushStops();
     activateLocal();
@@ -586,14 +647,9 @@ export function createTabRelay({
       queue: typeof win.AbortController === 'function' ? new win.AbortController() : null};
     lease = current;
     channel.onmessage = receive;
+    waitForLeader(current);
     async function holdUntilRelease(lock) {
       if (lease !== current) return;
-      // A memory-only pairing record is local to this page.
-      if (typeof keys?.ready === 'function') {
-        await keys.ready();
-        if (lease !== current) return;
-        if (keys.persistent === false) return useDirect(current);
-      }
       if (!lock) {
         current.waiting = true;
         followerHello(null);
@@ -607,6 +663,7 @@ export function createTabRelay({
       await new Promise((release) => {
         current.release = release;
         current.waiting = false;
+        clearLeaderWait();
         changeLeader(tabId);
         activateLocal();
         leaderHello();
@@ -614,7 +671,13 @@ export function createTabRelay({
         scheduleHeartbeat(HEARTBEAT_MS);
       });
     }
-    const initial = locks.request(lockName, {ifAvailable: true}, holdUntilRelease);
+    function requestLock() {
+      if (lease !== current) return;
+      if (keys?.persistent === false) return useDirect(current);
+      return locks.request(lockName, {ifAvailable: true}, holdUntilRelease);
+    }
+    // Check storage before requesting a lock: memory-only records are local to this page.
+    const initial = typeof keys?.ready === 'function' ? Promise.resolve(keys.ready()).then(requestLock) : requestLock();
     Promise.resolve(initial).catch(() => useDirect(current));
   }
 
@@ -626,14 +689,10 @@ export function createTabRelay({
     lease = null;
     changeLeader(null);
     rejectPending('The tab left the shared relay');
-    clearHeartbeat();
     for (const stream of streams.values()) { stream.detach?.(); stream.detach = null; }
     for (const peer of followers.values()) dropFollower(peer);
     for (const entry of agents.values()) dropEntry(entry, 'disposed');
-    channel.close();
-    channel = null;
-    current.queue?.abort();
-    current.release?.();
+    releaseLease(current);
   }
 
   function createManagedRelay() {
@@ -681,12 +740,33 @@ export function createTabRelay({
       nudge() {
         if (!item.active) return;
         if (ownsRelay()) agents.get(item.agentId)?.connection.nudge();
-        else if (leader) send('agent-nudge', {agentId: item.agentId}, leader);
+        else if (leader) {
+          send('agent-nudge', {agentId: item.agentId}, leader);
+          pingLeader();
+        } else if (lease) useDirect(lease);
       },
-      resume(options) {
-        if (!item.active) return Promise.resolve(false);
-        if (ownsRelay()) return agents.get(item.agentId)?.connection.resume(options) ?? Promise.resolve(false);
-        return rpc(item, {operation: 'resume', options}).catch(() => false);
+      async resume(options) {
+        if (!item.active) return false;
+        if (!ownsRelay() && !leader && lease) useDirect(lease);
+        if (ownsRelay()) return agents.get(item.agentId)?.connection.resume(options) ?? false;
+        if (!leader) return false;
+
+        const current = lease;
+        const target = leader;
+        const messagesBefore = leaderMessages;
+        const binding = item.binding;
+        const timeoutMs = Math.min(rpcTimeoutMs, Math.max(leaderWaitMs, 4000));
+        try {
+          return await rpc(item, {operation: 'resume', options}, null, timeoutMs);
+        } catch (error) {
+          if (item.binding !== binding) return false;
+          if (error.cause instanceof SharedRelayTimeout && lease === current
+              && leader === target && leaderMessages === messagesBefore) {
+            retireLeader(target);
+            useDirect(current);
+          }
+          return direct ? agents.get(item.agentId)?.connection.resume(options) ?? false : false;
+        }
       },
       // A follower can await readiness, but only the owner can expose its RelayClient.
       whenConnected({signal, timeoutMs = 15000, wait = false} = {}) {
@@ -789,6 +869,8 @@ export function createTabRelay({
     win.removeEventListener?.('pagehide', hide);
     win.removeEventListener?.('pageshow', show);
     win.removeEventListener?.('beforeunload', dispose);
+    doc?.removeEventListener?.('freeze', leave);
+    doc?.removeEventListener?.('resume', rejoin);
   }
 
   function hide(event) {
@@ -797,7 +879,11 @@ export function createTabRelay({
   }
 
   function show(event) {
-    if (!event.persisted || disposed || direct || lease) return;
+    if (event.persisted) rejoin();
+  }
+
+  function rejoin() {
+    if (disposed || direct || lease) return;
     try {
       channel = new win.BroadcastChannel(busName);
       join();
@@ -813,11 +899,15 @@ export function createTabRelay({
   try {
     join();
   } catch {
-    channel.close();
+    const current = lease;
+    lease = null;
+    releaseLease(current);
     return null;
   }
   win.addEventListener?.('pagehide', hide);
   win.addEventListener?.('pageshow', show);
   win.addEventListener?.('beforeunload', dispose);
+  doc?.addEventListener?.('freeze', leave);
+  doc?.addEventListener?.('resume', rejoin);
   return {createManagedRelay, dispose};
 }

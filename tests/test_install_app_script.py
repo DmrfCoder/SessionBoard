@@ -655,6 +655,41 @@ class InstallAppScriptTests(unittest.TestCase):
         with urlopen(f'http://127.0.0.1:{self.port}/health?scope=runtime', timeout=1) as response:
             self.assertEqual(json.load(response)['runtime']['version'], 'code-old')
 
+    def test_detached_wait_idle_writes_pending_install_receipt_and_transitions_to_ok(self):
+        info = {'CFBundleIdentifier': 'net.jofun.tower', 'CFBundleExecutable': 'Tower',
+                'CFBundleShortVersionString': '9.9.1'}
+        (self.source / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        self.set_status(self.data, 'running')
+        log = self.root / 'receipt-ok.log'
+        result = self.run_install('--detach', '--log', str(log), '--wait-idle', '10', '--skip-relaunch')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt_path = self.data / 'pending-local-install.json'
+        self.assertTrue(receipt_path.is_file())
+        initial = json.loads(receipt_path.read_text(encoding='utf-8'))
+        self.assertEqual(initial['status'], 'waiting')
+        self.assertEqual(initial['repo_root'], str(ROOT))
+        self.assertEqual(initial['version'], '9.9.1')
+        self.assertIsNone(initial['completed_at'])
+        self.wait_for(lambda: 'TEAM_RUNNING' in log.read_text())
+        self.set_status(self.data, 'idle')
+        self.wait_for(lambda: 'INSTALL_STATUS=OK' in log.read_text())
+        self.wait_for(lambda: json.loads(receipt_path.read_text(encoding='utf-8')).get('status') == 'ok')
+        final = json.loads(receipt_path.read_text(encoding='utf-8'))
+        self.assertIsNotNone(final['completed_at'])
+        self.assertIsNone(final['error'])
+
+    def test_detached_wait_idle_timeout_transitions_receipt_to_blocked(self):
+        self.set_status(self.data, 'running')
+        log = self.root / 'receipt-timeout.log'
+        result = self.run_install('--detach', '--log', str(log), '--wait-idle', '0', '--skip-relaunch')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt_path = self.data / 'pending-local-install.json'
+        self.wait_for(lambda: 'INSTALL_STATUS=BLOCKED' in log.read_text())
+        self.wait_for(lambda: json.loads(receipt_path.read_text(encoding='utf-8')).get('status') == 'blocked')
+        final = json.loads(receipt_path.read_text(encoding='utf-8'))
+        self.assertIsNotNone(final['completed_at'])
+        self.assertIn('超时', final['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

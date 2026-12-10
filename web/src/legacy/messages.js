@@ -3,7 +3,7 @@
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
-const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
 const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
@@ -932,7 +932,7 @@ function worktreeConflictTriggerNode(item){
   return note
 }
 
-function messageNode(item,msgKey=''){
+function messageNode(item,msgKey='',renderContext=null){
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
@@ -941,7 +941,7 @@ function messageNode(item,msgKey=''){
   if(item.worktree_conflict_child===true&&item.role==='user')return worktreeConflictTriggerNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
-    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
+    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid,renderContext)
   }
   const questionPrompt=isQuestionPromptBubble(item);
   const questionCommentary=questionPrompt&&item.phase!=='final_answer';

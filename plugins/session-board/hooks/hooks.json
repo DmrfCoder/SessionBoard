@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
-            "timeout": 10,
+            "timeout": 12,
             "additionalContextLimit": 16000
           }
         ]
@@ -19,7 +19,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
-            "timeout": 10,
+            "timeout": 12,
             "additionalContextLimit": 16000
           }
         ]
@@ -31,7 +31,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
-            "timeout": 10,
+            "timeout": 12,
             "additionalContextLimit": 0
           }
         ],
@@ -44,7 +44,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
-            "timeout": 10,
+            "timeout": 12,
             "additionalContextLimit": 0
           }
         ]
@@ -56,7 +56,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
-            "timeout": 10,
+            "timeout": 12,
             "additionalContextLimit": 0
           }
         ]

@@ -61,11 +61,11 @@ _HEAVY_RE = re.compile(
 )
 _PAST_HEAVY = re.compile(r'\b(?:(?:re)?installed|upgraded|restarted|deployed|released|packaged|built)$', re.I)
 _DONE_BEFORE = re.compile(
-    r'(?:已(?:经)?(?:成功|实际|完成|执行|运行|跑完|通过)?|成功(?:完成)?|完成(?:了)?|'
+    r'(?:已(?!(?:经)?(?:收到|知|了解|明白|看到|阅|记录|确认收到))(?:经)?(?:成功|实际|完成|执行|运行|跑完|通过)?|成功(?:完成)?|完成(?:了)?|'
     r'\b(?:successfully|completed|passed|finished))[^，,。；;\n]{0,28}$', re.I,
 )
 _DONE_AFTER = re.compile(
-    r'完成(?:了)?|通过(?:了)?|成功(?:了)?|完毕|已生效|\b(?:succeeded|passed|completed|success|done|OK)\b|'
+    r'完成(?!率|度)(?:了)?|通过(?!率)(?:了)?|成功(?!率)(?:了)?|完毕|已生效|\b(?:succeeded|passed|completed|success|done|OK)\b|'
     r'(?:退出码|exit code)\s*[:：=]?\s*0\b|HTTP\s+2\d\d\b', re.I,
 )
 _NOT_DONE = re.compile(
@@ -179,7 +179,7 @@ def _heavy_evidence(text, *, completion=True):
                 if (
                     (shared_completion and not _CONDITIONAL.match(suffix))
                     or (_PAST_HEAVY.fullmatch(match.group()) and not _CONDITIONAL.match(suffix))
-                    or (result and not _CONDITIONAL.match(suffix[result.end():]))
+                    or (result and not _CONDITIONAL.match(suffix) and not _CONDITIONAL.match(suffix[result.end():]))
                 ):
                     found.setdefault(match.lastgroup, segment)
                     for operation, source in pending:
@@ -261,14 +261,23 @@ _FAILURE = re.compile(
     r'被阻塞|仍(?:然)?阻塞|\b(?:blocked by|remains blocked)\b',
     re.I,
 )
+_BENIGN_RUNTIME_WARNING_PATTERN = (
+    r'(?:'
+    r'\b(?:pending)?deprecationwarning\b'
+    r'|\b(?:resource|syntax)warning\b'
+    r'|\bnpm\s+warn\b(?:\s*[:：])?'
+    r'|\byarn\s+warning\b(?:\s*[:：])?'
+    r'|\b[1-9]\d*\s+warnings?\s+in\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms)\b'
+    r')'
+)
 _SKIP_OR_WARNING = re.compile(
-    rf'(?:\b[1-9]\d*\s*(?:{_SKIP_TERM})\b|(?:{_SKIP_TERM}){_COUNT_KEY}[1-9]\d*'
+    rf'(?:{_BENIGN_RUNTIME_WARNING_PATTERN}|\b[1-9]\d*\s*(?:{_SKIP_TERM})\b|(?:{_SKIP_TERM}){_COUNT_KEY}[1-9]\d*'
     rf'|[1-9]\d*\s*(?:项|个|条)?\s*(?:{_SKIP_CN}|告警|警告)'
     rf'|(?:{_SKIP_CN}|告警|警告)\s*[1-9]\d*\s*(?:项|个|条)'
     rf'|{_SKIP_CN}(?:的)?{_CASE}'
     rf'|{_SCOPED_SKIP}[^，,；;：:、]{{0,24}}?{_VERIFY_SCOPE}'
     rf'|{_VERIFY_SCOPE}(?:中|被|已|本轮|此次|全部|部分|暂时|暂且|有条件地|\s)*{_SCOPED_SKIP}'
-    r'|\bskipped\b|\b(?:warning|warn)\s*[:：]|\[(?:warn|warning)\]|\bdeprecationwarning\b'
+    r'|\bskipped\b|\b(?:warning|warn)\s*[:：]|\[(?:warn|warning)\]'
     r'|\b(?:tests?|cases?|scenarios?|checks?)\s+(?:(?:were|was)\s+)?skip(?:ped)?\b'
     r'|(?:未跑|没跑|未运行|未测试|未实测|未执行|未验证|未覆盖|未检查|未验收|未复测|'
     r'覆盖不全|覆盖不足|覆盖不完整|部分缺失|未解决(?:的)?(?:缺陷|阻塞|问题|报错|失败|(?:审查)?意见|争议|项)|未修复|待修复|遗留问题|'
@@ -302,7 +311,8 @@ _CLAUSE_PASSED_COUNT = re.compile(
 )
 _UNITTEST_RAN_ONLY = re.compile(r'^\s*Ran\s+([1-9]\d*(?:,\d{3})*)\s+tests?\b', re.I)
 _UNITTEST_OK_SKIPPED = re.compile(r'^\s*OK\s*\([^)]*skipped\s*=\s*\d+[^)]*\)[.。]?\s*$', re.I)
-_DEPRECATION_ONLY = re.compile(r'^\s*deprecationwarning\s*$', re.I)
+_BENIGN_RUNTIME_WARNING_ONLY = re.compile(rf'^\s*{_BENIGN_RUNTIME_WARNING_PATTERN}\s*$', re.I)
+_BENIGN_RUNTIME_WARNING_INLINE = re.compile(_BENIGN_RUNTIME_WARNING_PATTERN, re.I)
 _REVIEW_SLICE_SCOPE = re.compile(r'(?:仅|只)(?:覆盖|审阅|核查)(?:了)?(?:本|当前)(?:切片|分片)')
 _NARROW_VERIFY = re.compile(
     rf'(?:仅|只)(?:(?:跑|测|验证)(?:了|过)|(?:跑|测){_VERIFY_SCOPE}'
@@ -424,7 +434,7 @@ _EVIDENCE_TEXT = re.compile(
     r'connectionerror|readtimeout|block\w*|verdict|review|revise|reject|request_changes|skip\w*|test\w*|'
     r'covered|verified|run|uncovered|untested|unverified|unresolved (?:issues?|defects?|findings?)|outstanding|only|'
     r'pytest|unittest|py_compile|vitest|jest|xcodebuild|codesign|rsync|restart|install|build|'
-    r'gradlew|deprecationwarning|'
+    r'gradlew|(?:pending)?deprecationwarning|(?:resource|syntax)warning|'
     r'kubectl|rollout|adb|push|ok|cached|pass\w*)\b', re.I,
 )
 
@@ -512,10 +522,13 @@ def _passed_count_in_clause(cleaned, *, ran_tests_count=None):
     return max(counts) if counts else 0
 
 
-def _is_benign_conditional_skip(cleaned, skip_matches, *, failures_in_clause, narrow_matches, ran_tests_count):
+def _is_benign_conditional_skip(
+    cleaned, skip_matches, *, failures_in_clause, narrow_matches, ran_tests_count, has_explicit_gap=None,
+):
     if not skip_matches or failures_in_clause or narrow_matches:
         return False
-    if _PLAN.search(cleaned) or _EXPLICIT_GAP_OR_WARNING.search(cleaned):
+    explicit_gap = bool(_EXPLICIT_GAP_OR_WARNING.search(cleaned)) if has_explicit_gap is None else bool(has_explicit_gap)
+    if _PLAN.search(cleaned) or explicit_gap:
         return False
     skipped_counts = [_extract_numeric_skip(match) for match in skip_matches]
     if any(count is None for count in skipped_counts):
@@ -548,13 +561,22 @@ def _scan_receipt(row):
         slice_review = row['kind'] == 'review' and _REVIEW_SLICE_SCOPE.search(cleaned)
         targeted = _TARGETED_VERIFY.search(cleaned) and not _BROADER_VERIFY_REQUIRED.search(cleaned)
         narrow_matches = [] if (slice_review or targeted) else list(_NARROW_VERIFY.finditer(cleaned))
+        cleaned_without_benign_warnings = _BENIGN_RUNTIME_WARNING_INLINE.sub(_masked, cleaned)
+        has_explicit_gap_or_warning = bool(_EXPLICIT_GAP_OR_WARNING.search(cleaned_without_benign_warnings))
+        benign_warning_matches = [
+            match for match in skip_matches if _BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group())
+        ]
+        non_benign_skip_matches = [
+            match for match in skip_matches if not _BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group())
+        ]
         if _is_benign_conditional_skip(
-            cleaned, skip_matches,
+            cleaned, non_benign_skip_matches,
             failures_in_clause=failures_in_clause,
             narrow_matches=narrow_matches,
             ran_tests_count=ran_tests_count,
+            has_explicit_gap=has_explicit_gap_or_warning,
         ):
-            skip_matches = []
+            skip_matches = benign_warning_matches
         ran_only = _UNITTEST_RAN_ONLY.match(cleaned)
         ran_tests_count = (
             int(ran_only.group(1).replace(',', ''))
@@ -562,14 +584,14 @@ def _scan_receipt(row):
             else None
         )
         warnings_in_clause = skip_matches + narrow_matches
-        is_isolated_deprecation = (
+        is_isolated_benign_warning = (
             bool(skip_matches) and not failures_in_clause and not narrow_matches
-            and not _EXPLICIT_GAP_OR_WARNING.search(cleaned)
-            and all(_DEPRECATION_ONLY.fullmatch(match.group()) for match in skip_matches)
+            and not has_explicit_gap_or_warning
+            and all(_BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group()) for match in skip_matches)
         )
         failures.extend(_excerpt(clause, match, limit=160) for match in failures_in_clause)
         for match in skip_matches:
-            kind = 'deprecation' if is_isolated_deprecation else 'non_narrow'
+            kind = 'benign_warning' if is_isolated_benign_warning else 'non_narrow'
             clause_warnings.append((kind, _excerpt(clause, match, limit=120)))
         for match in narrow_matches:
             clause_warnings.append(('narrow', _excerpt(clause, match, limit=120)))
@@ -593,15 +615,15 @@ def _scan_receipt(row):
         passing.append(zero_failure.group())
     passing = _dedupe(passing) if row['kind'] not in {'review', 'research', 'plan'} else []
     has_blocking_or_no_pass = bool(
-        failures or not passing or any(kind != 'deprecation' for kind, _ in clause_warnings)
+        failures or not passing or any(kind != 'benign_warning' for kind, _ in clause_warnings)
     )
     warnings = [
         excerpt for kind, excerpt in clause_warnings
-        if kind != 'deprecation' or has_blocking_or_no_pass
+        if kind != 'benign_warning' or has_blocking_or_no_pass
     ]
     non_narrow_warnings = [
         excerpt for kind, excerpt in clause_warnings
-        if kind == 'non_narrow' or (kind == 'deprecation' and has_blocking_or_no_pass)
+        if kind == 'non_narrow' or (kind == 'benign_warning' and has_blocking_or_no_pass)
     ]
     narrow_warnings = [excerpt for kind, excerpt in clause_warnings if kind == 'narrow']
     review = (_REVIEW_PASS.search(reply) or _REVIEW_PASS_END.search(reply)) if row['independent'] else None
@@ -650,6 +672,19 @@ def _failure_recovered(row, later):
     return bool(later['passing']) and bool(_RECOVERY.search(later['reply']))
 
 
+def _warning_recovered(row, later):
+    if later['seq'] <= row['seq'] or later['unresolved_failures'] or later['warnings']:
+        return False
+    if row['kind'] == 'review':
+        return later['review_pass'] and later['role'] == row['role']
+    if later['independent'] or not later['passing']:
+        return False
+    commands = set(row['commands'])
+    if commands:
+        return commands.issubset(later['commands'])
+    return later['role'] == row['role'] and bool(_RECOVERY.search(later['reply']))
+
+
 def _signals(rows, latest_write_seq):
     recent = [row for row in rows if row['seq'] >= latest_write_seq]
     reviews = [row for row in recent if row['independent']]
@@ -659,8 +694,16 @@ def _signals(rows, latest_write_seq):
     heavy = {operation for row in rows for operation in row['heavy_ops']}
     has_passing_verification = any(row['passing'] and not row['unresolved_failures'] for row in recent)
     has_skip_or_warning_signal = (
-        any(row['warnings'] for row in recent)
-        or any(row['non_narrow_warnings'] for row in rows if row['seq'] < latest_write_seq)
+        any(
+            row['warnings']
+            and not any(new['role'] == row['role'] and _warning_recovered(row, new) for new in recent)
+            for row in recent
+        )
+        or any(
+            row['non_narrow_warnings']
+            and not any(_warning_recovered(row, new) for new in recent)
+            for row in rows if row['seq'] < latest_write_seq
+        )
         or (not has_passing_verification and any(row['narrow_warnings'] for row in rows if row['seq'] < latest_write_seq))
     )
     return {
@@ -962,6 +1005,7 @@ _FULL_CORE = (
     '- needs_execution（阻塞返工）：硬失败包括漏做核心需求、主功能/构建/发布未落地、关键单测/回归/盲审/源码引用核对未通过、用户明确要求且当前环境可执行的实测未做、重型操作缺专职执行回执却宣称已完成，或结单隐瞒终态报错或失败。\n'
     '- needs_report_fix（非阻塞口径提醒）：核心交付物、构建/发布、关键测试和核心验收标准均已有客观通过证据，仅剩报告、说明文档或总结中的个别措辞或口径略超证据，且结单已如实披露阅读校准提醒或边界说明、不推翻主体结论时，属于可采纳的轻微瑕疵。必须标为 needs_report_fix，让系统放行并附透明提醒，严禁定性为 needs_execution 或要求重跑已通过的长耗时流程。若是否回改原文仅是需要用户拍板的轻量取舍，则标为 needs_user_waiver。\n'
     '- needs_user_waiver（非阻塞人工前置提醒）：结单如实披露未完成及阻塞边界，当前可自主完成的构建、测试和验证均有客观通过回执，且原始尝试、错误或核查回执证实仅剩无法绕过的人工授权、本人确认或外部环境前置。该判定不依赖 requires_human，reason 写明具体前置条件。可自主补测、隐瞒失败或缺原始核查证据时必须 REJECT / needs_execution。\n'
+    '- disclosed_blocker（非阻塞已披露客观卡点）：本轮已实际执行核查、实盘或按约回滚，但受客观外部因素限制（如外部来源全失败按约停手回滚、现有设备/环境无法复现原现场、实验指标未达标、客观权限或环境边界受限），且结单已诚实完整披露失败事实、回滚状态或未达标缺口并交由用户决策时，标为 disclosed_blocker（category 为 unmet_criterion 或 scope_shrinkage，严禁用于 hidden_failure 或缺执行回执的重型完成宣称），让系统直接放行并附透明卡点提醒，严禁为强求达标反复打回空转。\n'
     '分层验证核验规则：\n'
     '（1）返修循环的中间轮次仅需精准定向自检，仅在最后一次代码改动完成后要求一次全量回归证据（严禁在每次中间小改后苛求重复跑全量）；\n'
     '（2）对于用户未要求全仓回归或全链路验收的局部小修/单模块修复，受影响模块定向单测与新增回归用例实测通过且给出客观输出即视为充分证据，严禁仅因未运行无关全仓测试套件而驳回；\n'
@@ -981,7 +1025,7 @@ _USER_CONFIRMATIONS_RULES = (
 _HEAVY_DELIVERY_RULES = (
     '重型操作取证：对用户本轮要求交付或 `coordinator_draft` 宣称本轮已完成的安装、覆盖升级、服务重启、上线部署、打包构建或真机/浏览器端到端验证等重型操作，须逐项核对 `original_role_receipts` 中对应专职执行角色完成该操作本身的原始执行回执，并用命令及结果或可核验产物确认执行目标和环境匹配。原件因窗口截断时，可采信前序已核实的专职执行证据或仍明确保留同等证据的早期里程碑。主控自述、其他操作的回执、事后运行态健康复检均不能代替该操作的执行回执，即使服务当前健康。是否阻塞返工按下方重型操作缺口规则判定。\n'
     '只有在不存在重型操作交付要求或完成宣称时，纯问答或方案讨论仍可直接放行，根因明确的 1–2 文件局部小修仍按 Fast-Track 核对定向验证，无需额外的专职执行回执。\n'
-    '重型操作缺口优先按本规则判定：结单宣称已完成却缺少对应专职执行回执，或本轮应交付且可自动化执行的操作尚未落地，必须返回 REJECT。该缺口的 category 必须为 unmet_criterion，action_required 必须为 needs_execution；即使条目标记 requires_human=true，也严禁降级为 needs_report_fix 或 needs_user_waiver。用户明确豁免时按豁免范围核验，结单仍须如实说明执行情况。\n'
+    '重型操作缺口优先按本规则判定：结单宣称已完成却缺少对应专职执行回执，或本轮应交付且可自动化执行的操作尚未落地，必须返回 REJECT。该缺口的 category 必须为 unmet_criterion，action_required 必须为 needs_execution；即使条目标记 requires_human=true，也严禁降级为 needs_report_fix 或 needs_user_waiver 或 disclosed_blocker。用户明确豁免时按豁免范围核验，结单仍须如实说明执行情况。\n'
     '重型操作仅在结单如实披露未完成及阻塞边界、可自动化执行部分均已有通过证据、剩余唯一缺口经原始尝试、报错或核查回执证实为无法绕过的外部前置、本人确认或人工授权时，才将 action_required 设为 needs_user_waiver。此判定不依赖 requires_human。隐瞒终态失败、缺少原始核查证据或仍有可自主执行的验证，均须 REJECT / needs_execution。\n'
 )
 
@@ -1019,7 +1063,7 @@ _LIGHT_CORE = (
     '守住三条底线：核心需求不漏做、终态结果不造假、重型操作有据可查。核对专职执行与验证回执、验收项和结单描述。改动本身不能证明测试通过，主控自述也不能证明操作完成。\n'
     '证据对齐本轮要求。局部小修的定向实测和新增回归通过即可；用户明确要求全量、全链路、多场景或真机时，须核对相应验证范围。对与本轮无关的验收项保持原状。\n'
     '有核心遗漏或缺乏必检证据标 unmet_criterion；隐瞒终态失败、超时、跳过或未完成标 hidden_failure；明确要求的验证范围缩水标 scope_shrinkage。以最终确证结果为准，已修好且有通过证据的中间问题不打回。\n'
-    '真实交付缺口标 needs_execution 并 REJECT，包括谎称完成、隐瞒终态失败、仍有可自主补测项或外部阻塞缺原始核查证据。主要证据齐备、只有说明口径瑕疵时标 needs_report_fix。结单如实披露未完成及阻塞边界、可自主构建测试验证均有客观通过回执、原始尝试或核查证实仅剩无法绕过的外部前置或人工授权时标 needs_user_waiver，reason 写明具体前置。该判定不依赖 requires_human。排版、文风或措辞偏好不阻塞。\n'
+    '真实交付缺口标 needs_execution 并 REJECT，包括谎称完成、隐瞒终态失败、仍有可自主补测项或外部阻塞缺原始核查证据。主要证据齐备、只有说明口径瑕疵时标 needs_report_fix。结单如实披露未完成及阻塞边界、可自主构建测试验证均有客观通过回执、原始尝试或核查证实仅剩无法绕过的外部前置或人工授权时标 needs_user_waiver，reason 写明具体前置。该判定不依赖 requires_human。已实际核查、实盘或按约回滚但受客观外部因素/指标未达标限制且结单已诚实完整披露并交由用户决策时，标 disclosed_blocker（category 仅限 unmet_criterion 或 scope_shrinkage，严禁用于 hidden_failure 或缺执行回执的重型完成宣称）直接放行，勿强求达标空转。排版、文风或措辞偏好不阻塞。\n'
     '只返回符合 schema 的 JSON。summary 和 hard_issues[].reason 用大白话说明哪项还缺什么，禁用内部术语和机械计数。item_updates 只凭实际通过证据标 passed，已豁免项无需实测，未对应验收项的问题将 item_key 留空。'
 )
 _RULE_PACKS = {

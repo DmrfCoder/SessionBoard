@@ -7,7 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { classifyVisualCodeBlock } from '../web/src/visual/detect.js';
+import { classifyVisualCodeBlock, closeUnclosedVisualFences } from '../web/src/visual/detect.js';
 import { createVisualRenderer } from '../web/src/visual/index.js';
 import { buildShell } from '../web/build.mjs';
 
@@ -34,6 +34,28 @@ test('identifies explicit visual fences and only visual full HTML documents', ()
   ]) assert.equal(classifyVisualCodeBlock(language, body), expected, body);
   const repeated = '<html>' + '<div title="<script>" x=">">'.repeat(20000) + '<svg/></html>';
   assert.equal(classifyVisualCodeBlock('html', repeated), 'html');
+});
+
+test('closes unclosed svg and html-visual fences when followed by trailing markdown prose', () => {
+  const unclosedSvg = 'Intro\n\n```svg\n<svg viewBox="0 0 100 40"><rect width="10" height="10"/></svg>\n\n### Summary\n- item';
+  assert.equal(
+    closeUnclosedVisualFences(unclosedSvg),
+    'Intro\n\n```svg\n<svg viewBox="0 0 100 40"><rect width="10" height="10"/></svg>\n```\n\n\n### Summary\n- item',
+  );
+  const closedSvg = '```svg\n<svg><rect/></svg>\n```\n\n### Summary';
+  assert.equal(closeUnclosedVisualFences(closedSvg), closedSvg);
+  const nestedSvg = '```svg\n<svg><svg><rect/></svg></svg>\n\nTrailing';
+  assert.equal(
+    closeUnclosedVisualFences(nestedSvg),
+    '```svg\n<svg><svg><rect/></svg></svg>\n```\n\n\nTrailing',
+  );
+  const streamingSvg = '```svg\n<svg><rect width="10" height="10"/>';
+  assert.equal(closeUnclosedVisualFences(streamingSvg), streamingSvg);
+  const unclosedHtml = '```html-visual\n<html><body><p>hi</p></body></html>\n\nAfter';
+  assert.equal(
+    closeUnclosedVisualFences(unclosedHtml),
+    '```html-visual\n<html><body><p>hi</p></body></html>\n```\n\n\nAfter',
+  );
 });
 
 test('includes the exact launcher in the prefixed static shell', async () => {
@@ -301,6 +323,35 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   assert.match(await run("document.querySelector('.has-visual-preview img').src"), /^data:image\/svg\+xml[;,]/);
   await run(`render('svg', '<svg><rect></svg>')`);
   assert.equal(await run("!document.querySelector('.has-visual-preview') && !$('card').querySelector('pre').hidden"), true);
+
+  const svgWithBareAmp = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 60" width="100%">
+    <rect width="240" height="60" fill="#fff"/>
+    <text x="12" y="34">Token & 时间 &amp; Cost</text>
+  </svg>`;
+  const ampRes = await run(`sanitize(${JSON.stringify(svgWithBareAmp)})`);
+  assert.equal(ampRes.ok, true);
+  assert.match(decodeURIComponent(ampRes.dataUrl.split(',')[1]), /width="240" height="60"|height="60" width="240"/);
+
+  const unclosedSvgMarkdown = [
+    '结论如下：',
+    '',
+    '```svg',
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 295" width="100%" style="max-width:760px;background:#fff;">',
+    '  <rect x="20" y="20" width="720" height="255" rx="10" fill="#f8fafc"/>',
+    '  <text x="36" y="60">Token & 耗时拆解</text>',
+    '</svg>',
+    '',
+    '### 一句话概括根因',
+    '',
+    '- 协调与审查占比最高',
+  ].join('\n');
+  await run(`renderMarkdown($('card'),${JSON.stringify(unclosedSvgMarkdown)})`);
+  await waitFor("document.querySelector('#card .has-visual-preview img')?.complete");
+  assert.deepEqual(await run(`(() => {
+    const img = document.querySelector('#card .has-visual-preview img');
+    const h3 = document.querySelector('#card h3');
+    return [Boolean(img && img.src.startsWith('data:image/svg+xml')), img?.naturalWidth, img?.naturalHeight, h3?.textContent];
+  })()`), [true, 760, 295, '一句话概括根因']);
 
   const markdown = [
     '<script>window.nonFencedScript = true</script>',

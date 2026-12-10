@@ -201,14 +201,14 @@
         "host": "auto",
         "harness": "cli",
         "model": "",
-        "effort": "medium",
-        "max_rejections": 2
+        "effort": "low",
+        "max_rejections": 1
       },
       "research_route": {
-        "mode": "custom",
+        "mode": "role",
         "host": "antigravity",
         "harness": "auto",
-        "model": "gemini-4-neon-medium",
+        "model": "",
         "effort": "medium"
       },
       "roles": [

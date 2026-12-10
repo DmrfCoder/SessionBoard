@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -18,7 +18,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -29,7 +29,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -51,7 +51,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -62,7 +62,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -73,7 +73,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -85,7 +85,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }
@@ -109,7 +109,7 @@
           {
             "type": "command",
             "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 12
           }
         ]
       }

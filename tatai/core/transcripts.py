@@ -251,11 +251,15 @@ def _read_host_transcript(board, session_id, provider):
 def _session_task(board, session_id, *, single_model=False):
     if not isinstance(vars(board).get('sessions'), dict):
         return {}
+    if single_model:
+        from tatai.core import teams
+        from tatai.core.followup_state import single_model_task_view
+
+        targets = {session_id: teams.resolve_single_model_target(session_id)}
     with board.lock:
         task = board.sessions.get(session_id) or {}
         if single_model and task:
-            from tatai.core.followup_state import single_model_task_view
-            return single_model_task_view(board, task)[1]
+            return single_model_task_view(board, task, single_targets=targets)[1]
         return dict(task)
 
 
@@ -466,16 +470,16 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     record = worktree.deployment_records(board).get(session_id)
     if not record:
         return result
+    handoff = record['meta'].get('deploy_handoff') or {}
+    if handoff.get('integrator_session_id'):
+        handoff = {}
+    children = worktree._record_children(board, record)
+    if not handoff and not children:
+        return result
     with board.lock:
-        handoff = record['meta'].get('deploy_handoff') or {}
-        if handoff.get('integrator_session_id'):
-            handoff = {}
-        children = worktree._record_children(board, record)
-        if not handoff and not children:
-            return result
         child_tasks = {entry['session_id']: dict(board.sessions.get(entry['session_id']) or {}) for entry in children}
-        active_sid = worktree._active_deploy_child(board, children)
-        state = worktree._deploy_status(board, handoff, active_sid)
+    active_sid = worktree._active_deploy_child(board, children)
+    state = worktree._deploy_status(board, handoff, active_sid)
 
     rows = list(_timestamped_messages(result.get('messages') or [], session_id))
     revisions = [result.get('revision')]

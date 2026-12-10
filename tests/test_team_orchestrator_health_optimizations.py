@@ -1,4 +1,5 @@
 """Unit tests for intra-turn coordinator rotation, diff-budget review sharding, and terminal verification guard."""
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
+import app_server_bridge
 import confirmation_gate
 import followup_outbox
 import session_hosts
@@ -100,8 +102,8 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         return cfg, coord_role
 
     def test_ttl_constant_calibrated_to_540_seconds(self):
-        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 540.0)
-        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 600.0)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 200_000)
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_HARD_TOKENS, 280_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_UNCACHED, 180_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
@@ -111,8 +113,8 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         cfg, coord_role = self._setup_coord(
             root_sid,
             cursor_seq=0,
-            ctx_tokens=190_000,
-            idle_age=600.0,
+            ctx_tokens=210_000,
+            idle_age=660.0,
         )
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '大工程需求')
         spec_seq = teams.append_ledger_entry(
@@ -297,8 +299,10 @@ class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
             base_ref='deadbeef',
             max_files=team_orchestrator.AUTO_REVIEW_SHARD_MAX_FILES,
             max_lines=team_orchestrator.AUTO_REVIEW_SHARD_MAX_LINES,
-            max_packet_chars=24000,
+            max_packet_chars=40000,
             max_shards=min(team_orchestrator.AUTO_REVIEW_SHARD_CAP, team_orchestrator.MAX_PARALLEL_NONWRITE_BATCH),
+            separate_low_risk=True,
+            is_low_risk_path_fn=team_orchestrator._is_low_risk_asset_path,
         )
         self.assertEqual(len(expanded), 2)
         self.assertEqual(expanded[0][6]['slice'], 'core-p1')
@@ -314,23 +318,48 @@ class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
         teams.enable_team_session(root_sid, cfg, virtual_root=True)
         roles = {r['id']: r for r in teams.active_roles(cfg)}
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查变更')
-        changed = [f'f{i}.py' for i in range(10)]
+        changed_10 = [f'f{i}.py' for i in range(10)]
         teams.append_ledger_entry(
             root_sid, 'role_reply', '完成编码', role_id='2-1',
-            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed},
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed_10},
         )
         item = (
             roles['2-2'], '请审查改动', False, None, False, None,
             {'slice': 'core'},
             {'action_mode': 'review'},
         )
+        # 10 files / 120 lines fits inside 12-file / 800-line single-shard budget -> stays 1 merged shard!
         with patch.object(
             review_guard, 'plan_review_shards_by_diff_budget',
-            return_value=[changed],
+            return_value=[changed_10],
             create=True,
         ), patch.object(
             team_orchestrator, '_measure_paths_change_scope',
             return_value=(10, 120),
+        ):
+            not_expanded = team_orchestrator._expand_oversized_review_delegations(
+                [item],
+                root_sid=root_sid,
+                turn_start_seq=turn_start_seq,
+                cwd=str(self.workspace),
+                turn_start_head='deadbeef',
+                review_history={},
+            )
+        self.assertEqual(len(not_expanded), 1)
+
+        # 13 files exceeds AUTO_REVIEW_SHARD_MAX_FILES (12) -> falls back to 2 shards (capped at AUTO_REVIEW_SHARD_CAP=2)
+        changed_13 = [f'g{i}.py' for i in range(13)]
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '完成大改动', role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed_13},
+        )
+        with patch.object(
+            review_guard, 'plan_review_shards_by_diff_budget',
+            return_value=[changed_13],
+            create=True,
+        ), patch.object(
+            team_orchestrator, '_measure_paths_change_scope',
+            return_value=(13, 120),
         ):
             expanded = team_orchestrator._expand_oversized_review_delegations(
                 [item],
@@ -484,7 +513,7 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
             sid_waive, cfg_w, roles_w['3-1'], turn_start_seq=start_w,
         ))
 
-    def test_run_dynamic_flow_bounces_for_verification_and_caps_at_once_per_write(self):
+    def test_run_dynamic_flow_proceeds_directly_to_gate_without_verification_bounce(self):
         sid = 'verify-guard-e2e'
         cfg, roles = self._init_session(sid)
         turn_seq = teams.append_ledger_entry(sid, 'user', '修改 core.py 并收口')
@@ -498,22 +527,15 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
                 if len(coord_calls) == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="core.py,api.py,util.py">改代码</tower-delegate>', 'coord-1'
                 if len(coord_calls) == 2:
-                    return '<tower-delegate to="2-2" mode="review" scope="core.py,api.py,util.py">审查</tower-delegate>', 'coord-1'
-                if len(coord_calls) == 3:
-                    return '准备直接结单。', 'coord-1'
-                if len(coord_calls) == 4:
-                    self.assertIn('结单前终端验证拦截', instr)
-                    return '<tower-delegate to="1-2" mode="ops">执行单测</tower-delegate>', 'coord-1'
-                return '单测已通过，全部完成。', 'coord-1'
+                    self.assertNotIn('结单前终端验证拦截', instr)
+                    self.assertNotIn('结单前审查拦截', instr)
+                    return '修改与单测已通过，全部完成。', 'coord-1'
+                raise AssertionError(f'unexpected coordinator bounce turn {len(coord_calls)}: {instr}')
             if rid == '2-1':
                 (self.workspace / 'core.py').write_text('OK = True\n', encoding='utf-8')
                 (self.workspace / 'api.py').write_text('API = True\n', encoding='utf-8')
                 (self.workspace / 'util.py').write_text('UTIL = True\n', encoding='utf-8')
-                return '已更新 core.py, api.py, util.py。', 'coder-1'
-            if rid == '2-2' and mode == 'review':
-                return '<tower-verdict status="PASS">PASS</tower-verdict>', 'rev-1'
-            if rid == '1-2' and mode == 'ops':
-                return 'Ran 4 tests in 0.1s\nOK', 'ops-1'
+                return '已更新 core.py, api.py, util.py，Ran 4 tests in 0.1s\nOK', 'coder-1'
             raise AssertionError(f'unexpected call: {rid} {mode}')
 
         with patch.object(final_gate, 'evaluate', return_value={
@@ -527,13 +549,19 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
 
         self.assertEqual(outcome, 'completed')
         mock_gate.assert_called_once()
-        self.assertEqual(len(coord_calls), 5)
+        self.assertEqual(len(coord_calls), 2)
+        entries = teams.list_ledger_entries(sid)
         sys_guards = [
-            e for e in teams.list_ledger_entries(sid)
-            if e['entry_kind'] == 'system' and (e.get('meta') or {}).get('missing_terminal_verification_guard')
+            e for e in entries
+            if e['entry_kind'] == 'system' and (
+                (e.get('meta') or {}).get('missing_terminal_verification_guard')
+                or (e.get('meta') or {}).get('missing_independent_review_guard')
+            )
         ]
-        self.assertEqual(len(sys_guards), 1)
-        self.assertEqual(sys_guards[0]['meta']['reason'], 'missing_terminal_verification')
+        self.assertEqual(sys_guards, [])
+        gate_entries = [e for e in entries if e['entry_kind'] == 'gate']
+        self.assertEqual(len(gate_entries), 1)
+        self.assertEqual(gate_entries[0]['meta'].get('gate_tier'), 'light')
 
 
 class MermaidClosingGuardTests(_IsolatedHealthTestCase):
@@ -632,6 +660,490 @@ class MermaidClosingGuardTests(_IsolatedHealthTestCase):
         self.assertIn('已核对事实。', published[0])
         self.assertNotIn('graph TD', published[0])
         self.assertFalse(teams.contains_mermaid_fence(published[0]))
+
+
+class ReworkEscalationScopeTests(_IsolatedHealthTestCase):
+    def test_revision_brief_re_avoids_prefix_and_bare_revision_false_positives(self):
+        for non_rework in (
+            'Add prefix handling for routes',
+            'Support prefixed keys and prefixes',
+            'Check git revision and file revision metadata',
+        ):
+            with self.subTest(non_rework=non_rework):
+                self.assertIsNone(team_orchestrator._REVISION_BRIEF_RE.search(non_rework))
+
+        for rework in (
+            '按审查意见返修',
+            '根据审查意见修复边界',
+            're-fix timeout check',
+            'refix edge case',
+            'revision fix for parser',
+            'revision pass required',
+        ):
+            with self.subTest(rework=rework):
+                self.assertIsNotNone(team_orchestrator._REVISION_BRIEF_RE.search(rework))
+
+    def test_record_review_history_supersedes_and_shrinks_unresolved_files(self):
+        rev_role = {'id': '2-2', 'worker_binding_role_id': '2-2'}
+        history = {}
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-p1',
+            {'seq': 10, 'verdict': 'REVISE', 'clean_reply': 'fix bug in a.py and b.py'},
+            rev_role,
+            scope_paths=['a.py', 'b.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'REVISE')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], ['a.py', 'b.py'])
+
+        # Partial PASS under a different slice key shrinks unresolved_files
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-fix-a',
+            {'seq': 11, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=['a.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'REVISE')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], ['b.py'])
+        self.assertEqual(history['slice:m1-scripts-fix-a']['unresolved_files'], [])
+
+        # Full coverage across remaining file supersedes the older REVISE entry
+        team_orchestrator._record_review_history_entry(
+            history,
+            'slice:m1-scripts-fix-b',
+            {'seq': 12, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=['b.py'],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history['slice:m1-scripts-p1']['verdict'], 'SUPERSEDED')
+        self.assertEqual(history['slice:m1-scripts-p1']['unresolved_files'], [])
+        self.assertEqual(history['slice:m1-scripts-p1']['superseded_by'], 'slice:m1-scripts-fix-b')
+        self.assertFalse(team_orchestrator._has_active_review_revise(history))
+
+        # Unscoped whole-repo PASS also supersedes covered REVISE entries
+        history2 = {}
+        team_orchestrator._record_review_history_entry(
+            history2,
+            'slice:m1-p1',
+            {'seq': 20, 'verdict': 'REVISE', 'clean_reply': 'fix x.py'},
+            rev_role,
+            scope_paths=['x.py'],
+            cwd=str(self.workspace),
+        )
+        team_orchestrator._record_review_history_entry(
+            history2,
+            'slice:m1-full-recheck',
+            {'seq': 21, 'verdict': 'PASS', 'clean_reply': 'PASS'},
+            rev_role,
+            scope_paths=[],
+            cwd=str(self.workspace),
+        )
+        self.assertEqual(history2['slice:m1-p1']['verdict'], 'SUPERSEDED')
+        self.assertEqual(history2['slice:m1-p1']['superseded_by'], 'slice:m1-full-recheck')
+
+    def test_is_aiden_code_rework_scopes_review_revise_and_gate_rejects(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        review_history = {
+            'slice:app-ui': {
+                'verdict': 'REVISE',
+                'reviewed_files': ['App.tsx'],
+                'unresolved_files': ['App.tsx'],
+            },
+        }
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0):
+            # 1. Disjoint new slice does NOT escalate on another slice's REVISE
+            disjoint_rework = team_orchestrator._is_aiden_code_rework(
+                review_history,
+                scope_paths=['.env.example', 'configcheck.go'],
+                slice_label='m2-configcheck-env',
+                brief='Implement env config check',
+                cwd=str(self.workspace),
+            )
+            self.assertFalse(disjoint_rework)
+            routed_disjoint = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Implement env config check', False, None, False, None,
+                 {'slice': 'm2-configcheck-env', 'scope': ['.env.example', 'configcheck.go']},
+                 {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=disjoint_rework,
+            )
+            self.assertEqual(routed_disjoint['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertFalse(routed_disjoint.get('aiden_61_rework_escalated'))
+
+            # 2. Overlapping slice DOES escalate
+            overlap_rework = team_orchestrator._is_aiden_code_rework(
+                review_history,
+                scope_paths=['App.tsx', 'App.test.tsx'],
+                slice_label='app-ui-fix',
+                brief='Fix App rendering',
+                cwd=str(self.workspace),
+            )
+            self.assertTrue(overlap_rework)
+            routed_overlap = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Fix App rendering', False, None, False, None,
+                 {'slice': 'app-ui-fix', 'scope': ['App.tsx', 'App.test.tsx']},
+                 {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=overlap_rework,
+            )
+            self.assertEqual(routed_overlap['model'], 'gpt-6.2-sol')
+            self.assertTrue(routed_overlap.get('aiden_61_rework_escalated'))
+
+            # 3. After gate_rejects > 0: untouched files stay 6.1, already-written files escalate to 6.2
+            fresh_after_reject = team_orchestrator._is_aiden_code_rework(
+                {},
+                scope_paths=['wave2/new.go'],
+                slice_label='wave2-new',
+                brief='Add wave2 handler',
+                gate_rejects=1,
+                turn_written_files=['wave1/app.go'],
+                cwd=str(self.workspace),
+            )
+            self.assertFalse(fresh_after_reject)
+            routed_fresh = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Add wave2 handler', False, None, False, None,
+                 {'slice': 'wave2-new', 'scope': ['wave2/new.go']}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=fresh_after_reject,
+            )
+            self.assertEqual(routed_fresh['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertFalse(routed_fresh.get('aiden_61_rework_escalated'))
+
+            touched_after_reject = team_orchestrator._is_aiden_code_rework(
+                {},
+                scope_paths=['wave1/app.go'],
+                slice_label='wave1-fix',
+                brief='Update wave1 app',
+                gate_rejects=1,
+                turn_written_files=['wave1/app.go'],
+                cwd=str(self.workspace),
+            )
+            self.assertTrue(touched_after_reject)
+            routed_touched = team_orchestrator._route_dynamic_delegation(
+                (roles['1-2'], 'Update wave1 app', False, None, False, None,
+                 {'slice': 'wave1-fix', 'scope': ['wave1/app.go']}, {'action_mode': 'code'}),
+                '3-1', '2-2', team_cfg=cfg, is_revision=True, is_rework=touched_after_reject,
+            )
+            self.assertEqual(routed_touched['model'], 'gpt-6.2-sol')
+            self.assertTrue(routed_touched.get('aiden_61_rework_escalated'))
+
+
+class AbundantPoolResearchOffloadAndTelemetryTests(_IsolatedHealthTestCase):
+    def test_abundant_pool_constants_queue_error_regex_and_unavailable_reason(self):
+        self.assertEqual(app_server_bridge.ABUNDANT_POOL_PROVIDERS, (app_server_bridge.AIDEN_GW_PROVIDER,))
+        for signal in (
+            '503', '504', 'gateway timeout', 'overloaded', 'queue',
+            'too many requests', 'rate limit', 'quota', 'capacity',
+            'connection refused', 'bad gateway',
+        ):
+            with self.subTest(signal=signal):
+                self.assertTrue(app_server_bridge.is_aiden_queue_or_quota_error(f'upstream error: {signal}'))
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None):
+            no_gw = app_server_bridge.resolve_aiden_61_route()
+            self.assertEqual(no_gw['reason'], 'no_aiden_gw')
+            self.assertIsNone(no_gw.get('aiden_unavailable_reason'))
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://127.0.0.1:4100/v1'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset()):
+            offline = app_server_bridge.resolve_aiden_61_route()
+            self.assertEqual(offline['reason'], 'aiden_gw_unavailable')
+            self.assertIsNone(offline['fallback_from'])
+            self.assertEqual(offline.get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
+
+    def test_1_2_research_offloads_legacy_default_and_role_mode_while_respecting_custom_routes(self):
+        cfg_legacy = teams.tiered_dev_preset()
+        cfg_legacy['research_route'] = {
+            'mode': 'custom',
+            'host': 'antigravity',
+            'harness': 'auto',
+            'model': 'gemini-4-neon-medium',
+            'effort': 'medium',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg_legacy)}
+        item = (roles['1-2'], '核对配置与历史单测', False, None, False, None, {}, {'action_mode': 'research'})
+
+        # 1. Healthy Aiden GW offloads legacy default 1-2:research to Aiden 6.1
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True):
+            routed_legacy = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_legacy['host'], 'codex')
+            self.assertEqual(routed_legacy['harness'], 'cli')
+            self.assertEqual(routed_legacy['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_legacy['effort'], 'medium')
+            self.assertEqual(routed_legacy['worker_binding_role_id'], '1-2#research')
+            self.assertTrue(routed_legacy.get('research_aiden_offloaded'))
+            self.assertEqual(routed_legacy.get('aiden_route_tier'), 'aiden_primary')
+            meta_legacy = team_orchestrator._role_routing_metadata(routed_legacy)
+            self.assertTrue(meta_legacy.get('research_aiden_offloaded'))
+
+            # 2. mode='role' also routes 1-2:research to Aiden 6.1
+            cfg_role_mode = dict(cfg_legacy, research_route={'mode': 'role'})
+            routed_role_mode = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_role_mode,
+            )
+            self.assertEqual(routed_role_mode['host'], 'codex')
+            self.assertEqual(routed_role_mode['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertTrue(routed_role_mode.get('research_aiden_offloaded'))
+
+            # 3. Custom user research_route (non-legacy) is NEVER overridden!
+            custom_route = {
+                'mode': 'custom',
+                'host': 'antigravity',
+                'harness': 'app',
+                'model': 'gemini-4-neon-high',
+                'effort': 'high',
+            }
+            cfg_custom = dict(cfg_legacy, research_route=custom_route)
+            routed_custom = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_custom,
+            )
+            self.assertEqual(routed_custom['host'], 'antigravity')
+            self.assertEqual(routed_custom['model'], 'gemini-4-neon-high')
+            self.assertFalse(routed_custom.get('research_aiden_offloaded'))
+
+        # 4. Aiden GW offline on legacy default keeps Gemini cleanly and records aiden_unavailable_reason
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset()), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True):
+            routed_offline = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_offline['host'], 'antigravity')
+            self.assertEqual(routed_offline['model'], 'gemini-4-neon-medium')
+            self.assertFalse(routed_offline.get('research_aiden_offloaded'))
+            self.assertEqual(routed_offline.get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
+            self.assertEqual(
+                team_orchestrator._role_routing_metadata(routed_offline).get('aiden_unavailable_reason'),
+                'aiden_gw_unavailable',
+            )
+
+        # 5. No Aiden GW configured -> keeps Gemini cleanly with zero side effects and no unavailable reason
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None):
+            routed_no_gw = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_no_gw['host'], 'antigravity')
+            self.assertEqual(routed_no_gw['model'], 'gemini-4-neon-medium')
+            self.assertIsNone(routed_no_gw.get('aiden_unavailable_reason'))
+            self.assertFalse(routed_no_gw.get('research_aiden_offloaded'))
+
+    def test_low_risk_asset_path_never_strips_dot_directories_like_github_workflows(self):
+        self.assertFalse(team_orchestrator._is_low_risk_asset_path('.github/workflows/ci.md'))
+        self.assertFalse(team_orchestrator._is_low_risk_asset_path('./.github/workflows/README.md'))
+        self.assertTrue(team_orchestrator._is_low_risk_asset_path('./docs/guide.mdx'))
+        self.assertTrue(team_orchestrator._is_low_risk_asset_path('README'))
+
+
+class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
+    def _init_tiered_session(self, root_sid):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['max_role_cycles'] = 2
+        cfg['max_hops'] = 10
+        cfg['final_gate'] = {
+            'enabled': True, 'host': 'codex', 'harness': 'cli', 'model': '', 'effort': 'high', 'max_rejections': 2,
+        }
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        return cfg, roles
+
+    def test_convergence_tracker_redundant_ops_retry_lifecycle_and_checkpoint(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        ops_role = {'id': '1-2', 'name': '基层执行', 'mention': '1-2', 'action_mode': 'ops', 'permission_mode': 'standard'}
+        coder_role = {'id': '2-1', 'name': '核心开发', 'mention': '2-1', 'action_mode': 'code', 'permission_mode': 'write'}
+
+        # Not triggered before 2 failing ops runs
+        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        tracker.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '1 failed', 'changed_files': []})], 0)
+        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        tracker.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '1 failed', 'changed_files': []})], 0)
+
+        # After 2 unchanged failing ops runs: triggers for ops only
+        self.assertTrue(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='code'))
+        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode=None))
+
+        # Mark nudged -> serializes in checkpoint, blocks only once per stall cycle
+        tracker.mark_redundant_ops_nudged('1-2')
+        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        saved = json.loads(json.dumps(tracker.checkpoint_state()))
+        self.assertEqual(saved['redundant_ops_nudge_roles'], ['1-2'])
+        restored = team_orchestrator._ConvergenceTracker(2, resume_state=saved)
+        self.assertFalse(restored.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+
+        # Another role changing files clears redundant_ops_nudge_roles + stall counts
+        restored.observe_wave([(coder_role, '修复源码', {}, {'clean_reply': '已修复', 'changed_files': ['src/app.py']})], 0)
+        self.assertEqual(restored.redundant_ops_nudge_roles, set())
+        self.assertNotIn('redundant_ops_nudge_roles', restored.checkpoint_state())
+
+        # Same role succeeding on ops also clears redundant_ops_nudge_roles
+        tracker2 = team_orchestrator._ConvergenceTracker(3)
+        tracker2.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '1 failed', 'changed_files': []})], 0)
+        tracker2.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '1 failed', 'changed_files': []})], 0)
+        self.assertTrue(tracker2.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        tracker2.mark_redundant_ops_nudged('1-2')
+        tracker2.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '10 passed', 'changed_files': []})], 0)
+        self.assertEqual(tracker2.redundant_ops_nudge_roles, set())
+
+    def test_dynamic_flow_intercepts_3rd_redundant_ops_retry_and_falls_back_to_pause_if_ignored(self):
+        # 1. Intercepted on 3rd attempt -> coordinator fixes code -> 4th ops passes cleanly
+        sid = 'redundant-ops-intercept-fix'
+        cfg, roles = self._init_tiered_session(sid)
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        start = teams.append_ledger_entry(sid, 'user', '修复并回归')
+        events = []
+
+        def worker(role, _prompt, instruction):
+            events.append((role['id'], role.get('action_mode'), instruction))
+            if role['id'] == '3-1':
+                ops_count = sum(1 for rid, mode, _ in events if rid == '1-2' and mode == 'ops')
+                if '已拦截无源码改动的重复只读回归' in instruction:
+                    return '<tower-delegate to="2-1" mode="code" scope="src/app.py">按日志修复源码</tower-delegate>', 'coord'
+                if '10 passed' in instruction:
+                    return '修复并回归通过。', 'coord'
+                if ops_count < 2:
+                    return '<tower-delegate to="1-2" mode="ops">执行回归</tower-delegate>', 'coord'
+                if ops_count == 2 and '按日志修复源码' not in instruction and '已修复' not in instruction:
+                    return '<tower-delegate to="1-2" mode="ops">执行回归</tower-delegate>', 'coord'
+                return '<tower-delegate to="1-2" mode="ops">修复后回归</tower-delegate>', 'coord'
+            if role.get('action_mode') == 'code':
+                (self.workspace / 'src').mkdir(exist_ok=True)
+                (self.workspace / 'src' / 'app.py').write_text('fixed = True\n', encoding='utf-8')
+                return '已修复', 'coder'
+            # ops role: fails until src/app.py exists
+            if (self.workspace / 'src' / 'app.py').exists():
+                return '10 passed', 'ops'
+            return '1 failed', 'ops'
+
+        status = team_orchestrator._run_dynamic_flow(
+            self.board, sid, cfg, roles['3-1'], '修复并回归',
+            turn_start_seq=start, worker_executor=worker, resume_frame={},
+        )
+        self.assertEqual(status, 'completed')
+        ops_runs = [e for e in events if e[0] == '1-2' and e[1] == 'ops']
+        self.assertEqual(len(ops_runs), 3)  # 2 failed pre-fix + 1 passing post-fix (NO wasted 3rd failing ops!)
+        handoffs = [e for e in teams.list_ledger_entries(sid, after_seq=start) if e['entry_kind'] == 'handoff']
+        blocked_handoffs = [e for e in handoffs if (e.get('meta') or {}).get('redundant_ops_retry_blocked')]
+        self.assertEqual(len(blocked_handoffs), 1)
+        self.assertIn('已拦截无源码改动的重复只读回归', blocked_handoffs[0]['text'])
+
+        # 2. If coordinator ignores the nudge and delegates ops again, normal convergence_guard pause kicks in
+        sid2 = 'redundant-ops-ignore-nudge'
+        cfg2, roles2 = self._init_tiered_session(sid2)
+        cfg2['final_gate']['enabled'] = False
+        teams.enable_team_session(sid2, cfg2, virtual_root=True)
+        start2 = teams.append_ledger_entry(sid2, 'user', '死循环重测')
+        ops_calls2 = []
+
+        def stub_worker(role, _prompt, _instruction):
+            if role['id'] == '3-1':
+                return '<tower-delegate to="1-2" mode="ops">执行回归</tower-delegate>', 'coord'
+            ops_calls2.append(role['id'])
+            return '1 failed', 'ops'
+
+        status2 = team_orchestrator._run_dynamic_flow(
+            self.board, sid2, cfg2, roles2['3-1'], '死循环重测',
+            turn_start_seq=start2, worker_executor=stub_worker, resume_frame={},
+        )
+        self.assertEqual(status2, 'paused_checkpoint')
+        self.assertEqual(len(ops_calls2), 2)
+        cp = teams.public_session_info(sid2, data_dir=self.data)['checkpoint']
+        self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count']), ('convergence_guard', 'role_stall', 2))
+
+    def test_post_pass_pure_low_risk_tweak_skips_missing_review_bounce_while_prod_edit_still_enforces(self):
+        sid = 'post-pass-test-tweak'
+        cfg, roles = self._init_tiered_session(sid)
+        start = teams.append_ledger_entry(sid, 'user', '开发并审查')
+        teams.append_ledger_entry(sid, 'role_reply', '实现核心功能', role_id='2-1', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['src/core.py'],
+        })
+        teams.append_ledger_entry(sid, 'role_reply', '独立审查通过', role_id='2-2', meta={
+            'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+        })
+        # Pure test tweak after PASS WITHOUT verification -> still blocked
+        test_tweak_seq = teams.append_ledger_entry(sid, 'role_reply', '微调单测断言', role_id='1-2', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['tests/test_core.py'],
+        })
+        entries_no_verify = teams.list_ledger_entries(sid, after_seq=start)
+        self.assertEqual(team_orchestrator._latest_prod_write_receipt_seq(entries_no_verify, roles), start + 1)
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_no_verify, roles))
+        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid, cfg, roles['2-2'], entry_id='2-2', coord_id='3-1', turn_start_seq=start, write_role_ids={'2-1', '1-2'},
+        ))
+
+        # Now add passing verification after test tweak -> review bounce is skipped!
+        teams.append_ledger_entry(sid, 'role_reply', 'Ran 45 tests in 0.2s\nOK', role_id='1-2', meta={
+            'permission_mode': 'standard', 'action_mode': 'ops', 'changed_files': [],
+        })
+        entries_verified = teams.list_ledger_entries(sid, after_seq=start)
+        self.assertEqual(team_orchestrator._latest_prod_write_receipt_seq(entries_verified, roles), start + 1)
+        self.assertEqual(team_orchestrator._latest_write_receipt_seq(entries_verified, roles), test_tweak_seq)
+        self.assertTrue(team_orchestrator._receipts_have_clean_independent_review(entries_verified, roles))
+        self.assertIsNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid, cfg, roles['2-2'], entry_id='2-2', coord_id='3-1', turn_start_seq=start, write_role_ids={'2-1', '1-2'},
+        ))
+
+        # Safety guardrail: any subsequent production or high-risk file edit MUST re-arm missing-review bounce!
+        for unsafe_file in ('src/core.py', 'tatai/core/auth.py', '.github/workflows/ci.yml', 'scripts/deploy.sh'):
+            with self.subTest(unsafe_file=unsafe_file):
+                sid_u = f'post-pass-unsafe-{unsafe_file.replace("/", "_")}'
+                cfg_u, roles_u = self._init_tiered_session(sid_u)
+                start_u = teams.append_ledger_entry(sid_u, 'user', '开发并审查')
+                teams.append_ledger_entry(sid_u, 'role_reply', '实现核心功能', role_id='2-1', meta={
+                    'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['src/core.py'],
+                })
+                teams.append_ledger_entry(sid_u, 'role_reply', '独立审查通过', role_id='2-2', meta={
+                    'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+                })
+                teams.append_ledger_entry(sid_u, 'role_reply', '补充修改并全绿 10 passed', role_id='2-1', meta={
+                    'permission_mode': 'write', 'action_mode': 'code', 'changed_files': [unsafe_file],
+                })
+                entries_u = teams.list_ledger_entries(sid_u, after_seq=start_u)
+                self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_u, roles_u))
+                self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+                    sid_u, cfg_u, roles_u['2-2'], entry_id='2-2', coord_id='3-1',
+                    turn_start_seq=start_u, write_role_ids={'2-1'},
+                ))
+
+        # A-tier pure low-risk exemption: verified test-only write with zero failures skips AI review bounce,
+        # while an unverified test-only write still requires independent review.
+        sid_no_rev = 'test-only-no-review'
+        cfg_nr, roles_nr = self._init_tiered_session(sid_no_rev)
+        start_nr = teams.append_ledger_entry(sid_no_rev, 'user', '补单测')
+        teams.append_ledger_entry(sid_no_rev, 'role_reply', '新增单测 10 passed', role_id='1-2', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['tests/test_core.py'],
+        })
+        entries_nr = teams.list_ledger_entries(sid_no_rev, after_seq=start_nr)
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_nr, roles_nr))
+        self.assertIsNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid_no_rev, cfg_nr, roles_nr['2-2'], entry_id='2-2', coord_id='3-1',
+            turn_start_seq=start_nr, write_role_ids={'1-2'},
+        ))
+
+        sid_unverified = 'test-only-unverified-no-review'
+        cfg_uv, roles_uv = self._init_tiered_session(sid_unverified)
+        start_uv = teams.append_ledger_entry(sid_unverified, 'user', '补单测')
+        teams.append_ledger_entry(sid_unverified, 'role_reply', '已新增单测文件，尚未运行验证', role_id='1-2', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['tests/test_core.py'],
+        })
+        entries_uv = teams.list_ledger_entries(sid_unverified, after_seq=start_uv)
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_uv, roles_uv))
+        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid_unverified, cfg_uv, roles_uv['2-2'], entry_id='2-2', coord_id='3-1',
+            turn_start_seq=start_uv, write_role_ids={'1-2'},
+        ))
 
 
 if __name__ == '__main__':

@@ -1,4 +1,6 @@
 from contextlib import closing, suppress
+from dataclasses import FrozenInstanceError, replace
+import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -8,9 +10,11 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -67,8 +71,136 @@ class BindingTestCase(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(raw)
 
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                self.do_GET()
+
         server = self.serve(ExtensionHandler)
         return f'http://127.0.0.1:{server.server_port}', requests
+
+
+class ArchivePolicyTransportTest(BindingTestCase):
+    def extension(self, backend='http://127.0.0.1:1'):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        token = Path(tmp.name) / 'token'
+        token.write_text(TOKEN, encoding='utf-8')
+        return archive_bridge.HookExtension('policy', 'Policy', backend, token, frozenset({'hook_policy'}))
+
+    def test_http_outcomes_keep_status_and_validate_response(self):
+        responses = {
+            '/success': (201, {}, {'ok': True, 'output': {}}),
+            '/redirect': (302, {'Location': '/success'}, b''),
+            '/invalid_json': (200, {}, b'\xff'),
+            '/broken_json': (200, {}, b'{'),
+            '/scalar': (200, {}, []),
+            '/empty': (204, {}, b''),
+            '/oversized': (200, {}, b'x' * (archive_bridge._MAX_RESPONSE_BYTES + 1)),
+        }
+        statuses = (400, 401, 404, 408, 429, 500, 503)
+        responses.update({f'/{status}': (status, {}, {}) for status in statuses})
+        backend, requests = self.extension_server(responses.__getitem__)
+        extension = self.extension(backend)
+
+        def post(route):
+            return archive_bridge._post_json_result(route, {}, disabled=False, extension=extension)
+
+        success = post('/success')
+        self.assertEqual((success.data, success.http_status), ({'ok': True, 'output': {}}, 201))
+        with self.assertRaises(FrozenInstanceError):
+            success.retryable = True
+        for route, kind in (
+            ('/redirect', 'redirect_blocked'), ('/invalid_json', 'invalid_json'), ('/broken_json', 'invalid_json'),
+            ('/scalar', 'invalid_response'), ('/empty', 'invalid_response'), ('/oversized', 'invalid_response'),
+        ):
+            with self.subTest(route=route):
+                result = post(route)
+                self.assertEqual((result.error_kind, result.http_status), (kind, responses[route][0]))
+                self.assertFalse(result.retryable)
+                self.assertIsNone(result.data)
+                self.assertTrue(result.detail)
+        for status in statuses:
+            with self.subTest(status=status):
+                result = post(f'/{status}')
+                self.assertEqual((result.error_kind, result.http_status), ('http_status', status))
+                self.assertEqual(result.retryable, status in {408, 429, 500, 503})
+                self.assertGreaterEqual(result.elapsed_ms, 0)
+        self.assertEqual([path for path, _ in requests].count('/success'), 1)
+        self.assertTrue(all(headers['X-Board-Token'] == TOKEN for _, headers in requests))
+
+    def test_configuration_failures_skip_network(self):
+        extension = self.extension()
+        missing = replace(extension, token_file=extension.token_file.with_name('missing'))
+        with patch.object(archive_bridge, '_open_response') as open_response:
+            for route, payload, endpoint, disabled, kind in (
+                ('/policy', {}, extension, True, 'disabled'),
+                ('/policy', {}, replace(extension, enabled=False), False, 'disabled'),
+                ('/policy', {}, replace(extension, backend_url='http://example.test'), False, 'invalid_config'),
+                ('//other', {}, extension, False, 'invalid_config'),
+                ('/policy', [], extension, False, 'invalid_config'),
+                ('/policy', {'x': object()}, extension, False, 'invalid_config'),
+                ('/policy', {}, missing, False, 'missing_token'),
+            ):
+                with self.subTest(kind=kind, route=route):
+                    result = archive_bridge._post_json_result(route, payload, extension=endpoint, disabled=disabled)
+                    self.assertEqual(result.error_kind, kind)
+                    self.assertFalse(result.retryable)
+            open_response.assert_not_called()
+
+    def test_socket_failures_distinguish_wrapped_and_direct_errors(self):
+        extension = self.extension()
+        for exception, kind, retryable in (
+            (ConnectionRefusedError(), 'connection_refused', False),
+            (URLError(OSError(errno.ECONNREFUSED, 'refused')), 'connection_refused', False),
+            (socket.timeout(), 'timeout', True),
+            (URLError('operation timed out'), 'timeout', True),
+            (URLError(TimeoutError()), 'timeout', True),
+            (ConnectionResetError(), 'connection_reset', True),
+            (URLError(BrokenPipeError()), 'connection_reset', True),
+            (ConnectionAbortedError(), 'connection_reset', True),
+            (http.client.RemoteDisconnected(), 'connection_reset', True),
+            (URLError('name resolution failed'), 'connection_error', True),
+            (OSError(errno.ENETUNREACH, 'unreachable'), 'connection_error', True),
+            (http.client.HTTPException(), 'connection_error', True),
+            (RuntimeError('secret detail'), 'unexpected_error', False),
+        ):
+            with self.subTest(error=exception), patch.object(archive_bridge, '_open_response', side_effect=exception):
+                result = archive_bridge._post_json_result('/policy', {}, extension=extension, disabled=False)
+                self.assertEqual((result.error_kind, result.retryable), (kind, retryable))
+                self.assertIsNone(result.http_status)
+                self.assertNotIn('secret detail', result.detail)
+
+    def test_streamed_response_cannot_extend_the_request_deadline(self):
+        class SlowResponse(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(200)
+                    self.send_header('Content-Length', '40')
+                    self.end_headers()
+                    for _ in range(20):
+                        self.wfile.write(b'  ')
+                        time.sleep(0.04)
+
+        server = self.serve(SlowResponse)
+        extension = self.extension(f'http://127.0.0.1:{server.server_port}')
+        result = archive_bridge._post_json_result('/policy', {}, timeout=0.2, extension=extension, disabled=False)
+        self.assertEqual((result.error_kind, result.http_status, result.retryable), ('timeout', 200, True))
+        self.assertLess(result.elapsed_ms, 400)
+
+    def test_post_json_result_preserves_patched_legacy_transport(self):
+        extension = self.extension()
+        with patch.object(archive_bridge, '_post_json', side_effect=[None, {}]) as post:
+            missing = archive_bridge.post_json_result('policy', {}, timeout=0.7, extension=extension)
+            self.assertEqual(missing.error_kind, 'unavailable')
+            self.assertFalse(missing.retryable)
+            success = archive_bridge.post_json_result('policy', {}, timeout=0.7, extension=extension)
+            self.assertEqual(success.data, {})
+            self.assertIsNone(success.error_kind)
+            self.assertEqual(post.call_count, 2)
+            post.assert_called_with('policy', {}, timeout=0.7, disabled=None, extension=extension)
 
 
 class ArchiveBridgeBindingTest(BindingTestCase):

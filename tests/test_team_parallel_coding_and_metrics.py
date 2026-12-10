@@ -410,16 +410,13 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
             self.assertEqual(slots[1]['slice_label'], '模块B')
             self.assertNotIn('slot_id', slots[2])
 
-        # Isolated worker bindings did NOT clobber main `researcher` worker, and reverse lookup resolves to `sid`
+        # Fixed concurrency slot pool: ordinal 1 reuses `researcher`, ordinal 2 binds `researcher#slot2`
         info = teams.get_team_session(sid)
-        self.assertEqual(info['workers']['researcher']['worker_session_id'], 'main-researcher-sid')
-        clone_workers = [
-            w for k, w in info['workers'].items()
-            if k.startswith('researcher#')
-        ]
-        self.assertEqual(len(clone_workers), 2)
-        self.assertEqual(len({w['worker_session_id'] for w in clone_workers}), 2)
-        for w in clone_workers:
+        self.assertIn('researcher', info['workers'])
+        self.assertIn('researcher#slot2', info['workers'])
+        pool_workers = [info['workers']['researcher'], info['workers']['researcher#slot2']]
+        self.assertEqual(len({w['worker_session_id'] for w in pool_workers}), 2)
+        for w in pool_workers:
             self.assertEqual(teams.root_for_worker_session(w['worker_session_id'], data_dir=self.data), sid)
 
         # Feedback & ledger committed strictly in original delegation order with slice titles
@@ -510,12 +507,13 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         self.assertIn('同目录并行文件边界纪律', seen_prompts['b'])
         self.assertIn('本单验证档位【精准局部快测 L1】', seen_prompts['b'])
 
-        # Isolated worker bindings preserved main coder & resolved root_for_worker_session
+        # Fixed concurrency slot pool: ordinal 1 reuses `coder`, ordinal 2 binds `coder#slot2`
         info = teams.get_team_session(sid)
-        self.assertEqual(info['workers']['coder']['worker_session_id'], 'main-coder-sid')
-        coder_clones = {k: w for k, w in info['workers'].items() if k.startswith('coder#')}
-        self.assertEqual(len(coder_clones), 2)
-        for w in coder_clones.values():
+        self.assertIn('coder', info['workers'])
+        self.assertIn('coder#slot2', info['workers'])
+        pool_coders = [info['workers']['coder'], info['workers']['coder#slot2']]
+        self.assertEqual(len({w['worker_session_id'] for w in pool_coders}), 2)
+        for w in pool_coders:
             self.assertEqual(teams.root_for_worker_session(w['worker_session_id'], data_dir=self.data), sid)
 
         # Handoffs, replies, changed_files attribution, and feedback titles
@@ -1232,10 +1230,10 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         # Pre-planned metrics applied to the active coder session AFTER each coder step completes
         post_step_metrics = [
             {'context_tokens': 200_000, 'context_window': 475_000, 'compaction_count': 0},   # 42.1% -> reuse
-            {'context_tokens': 310_000, 'context_window': 475_000, 'compaction_count': 0},   # 65.3% -> rotate
+            {'context_tokens': 371_000, 'context_window': 475_000, 'compaction_count': 0},   # 78.1% -> rotate
             {'context_tokens': 250_000, 'context_window': 0, 'compaction_count': 0},         # fallback <260K -> reuse
             {'context_tokens': 260_000, 'context_window': 0, 'compaction_count': 0},         # fallback >=260K -> rotate
-            {'context_tokens': 40_000, 'context_window': 475_000, 'compaction_count': 1},    # compaction>=1 -> rotate
+            {'context_tokens': 40_000, 'context_window': 475_000, 'compaction_count': 2},    # compaction>=2 -> rotate
             None,
         ]
         lead_script = [

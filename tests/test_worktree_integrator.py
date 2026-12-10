@@ -1282,3 +1282,168 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         post_status, _ = handler.send_json.call_args.args
         self.assertEqual(post_status, 409)
         handler.handle_question_answer.assert_not_called()
+
+    def test_deploy_prompt_requires_ask_question_on_guard_and_deferred_marker(self):
+        self.add_merge('prompt-contract')
+        self.dispatch()
+        _, prompt = self.launched[0]
+        self.assertIn('ask_question', prompt)
+        self.assertIn(integration._DEFERRED, prompt)
+        self.assertIn(integration._FAILED, prompt)
+
+    def test_settle_blocks_false_green_when_install_receipt_is_waiting_even_with_verified_marker(self):
+        import os
+
+        source = self.add_merge('receipt-waiting')
+        self.dispatch()
+        child, _ = self.launched[0]
+        head = self.main_head()
+        receipt_path = Path(self.data) / integration._PENDING_INSTALL_FILE
+        receipt_path.write_text(json.dumps({
+            'status': 'waiting',
+            'pid': os.getpid(),
+            'log': '/tmp/tower-install.log',
+            'repo_root': str(self.repo),
+            'version': '2.0.1',
+            'started_at': time.time(),
+            'completed_at': None,
+            'error': None,
+        }), encoding='utf-8')
+        self.board.sessions[child]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer',
+                          'text': f'已挂后台等待空闲安装\nTOWER_DEPLOY_VERIFIED {head}'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual(batch['state'], 'blocked')
+        self.assertEqual(batch['deferred_install']['status'], 'waiting')
+        self.assertEqual(batch['deferred_install']['source'], 'installer_receipt')
+        self.assertEqual(batch['deferred_install']['pid'], os.getpid())
+        self.assertIsNone(self.row()['last_deployed_commit'])
+        self.assertEqual(self.row()['status'], 'blocked')
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+        view = self.integrator_view()
+        self.assertEqual(view['latest_batch']['deferred_install']['status'], 'waiting')
+
+    def test_settle_blocks_false_green_on_deferred_marker_and_reply_signal(self):
+        for name, final_text, expected_source in (
+            ('marker-only', f'已启动后台等待空闲安装\n{integration._DEFERRED}', 'marker'),
+            ('reply-signal-only', '已执行 install-app.sh --wait-idle --detach --log /tmp/install.log 等待活跃会话收尾。', 'reply_signal'),
+        ):
+            with self.subTest(name=name):
+                source = self.add_merge(name)
+                self.dispatch()
+                child, _ = self.launched[-1]
+                self.board.sessions[child]['status'] = 'completed'
+                with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+                    'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': final_text}],
+                    'revision': 1,
+                }):
+                    self.dispatch()
+                batch = self.latest_batch()
+                self.assertEqual(batch['state'], 'blocked')
+                self.assertEqual(batch['deferred_install']['status'], 'waiting')
+                self.assertEqual(batch['deferred_install']['source'], expected_source)
+                self.assertIsNone(self.row()['last_deployed_commit'])
+                self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
+                integration.dismiss_blocker(self.board, self.row()['session_id'], {'batch_id': batch['batch_id']})
+
+    def test_reconcile_auto_settles_deferred_install_when_receipt_becomes_ok(self):
+        source = self.add_merge('auto-reconcile-ok')
+        self.dispatch()
+        child, _ = self.launched[0]
+        receipt_path = Path(self.data) / integration._PENDING_INSTALL_FILE
+        started = time.time()
+        receipt_path.write_text(json.dumps({
+            'status': 'waiting',
+            'pid': 999999,
+            'log': '/tmp/tower-install.log',
+            'repo_root': str(self.repo),
+            'version': '2.0.2',
+            'started_at': started,
+            'completed_at': None,
+            'error': None,
+        }), encoding='utf-8')
+        self.board.sessions[child]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer',
+                          'text': f'已挂后台等待安装\n{integration._DEFERRED}'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+        blocked = self.latest_batch()
+        self.assertEqual(blocked['state'], 'blocked')
+        self.assertIsNone(self.row()['last_deployed_commit'])
+
+        done_at = time.time()
+        receipt_path.write_text(json.dumps({
+            'status': 'ok',
+            'pid': 999999,
+            'log': '/tmp/tower-install.log',
+            'repo_root': str(self.repo),
+            'version': '2.0.2',
+            'started_at': started,
+            'completed_at': done_at,
+            'error': None,
+        }), encoding='utf-8')
+        integration.reconcile_deployments(self.board)
+
+        settled = self.latest_batch()
+        self.assertEqual(settled['state'], 'settled')
+        self.assertEqual(settled['message'], '本机后台空闲安装已完成并重启生效')
+        self.assertIsNone(settled['error_detail'])
+        self.assertEqual(settled['deferred_install']['status'], 'ok')
+        self.assertEqual(self.row()['status'], 'idle')
+        self.assertEqual(self.row()['last_deployed_commit'], settled['target_commit'])
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'deployed')
+        self.assertEqual(self.handoff(source)['state'], 'settled')
+
+    def test_reconcile_updates_deferred_install_on_timeout_or_dead_pid(self):
+        self.add_merge('reconcile-timeout')
+        self.dispatch()
+        child, _ = self.launched[0]
+        receipt_path = Path(self.data) / integration._PENDING_INSTALL_FILE
+        started = time.time()
+        receipt_path.write_text(json.dumps({
+            'status': 'waiting',
+            'pid': 123456,
+            'log': '/tmp/tower-install.log',
+            'repo_root': str(self.repo),
+            'started_at': started,
+            'completed_at': None,
+            'error': None,
+        }), encoding='utf-8')
+        self.board.sessions[child]['status'] = 'completed'
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer',
+                          'text': f'已挂后台等待安装\n{integration._DEFERRED}'}],
+            'revision': 1,
+        }):
+            self.dispatch()
+
+        with patch.object(integration, '_pid_alive', return_value=False):
+            integration.reconcile_deployments(self.board)
+        dead_batch = self.latest_batch()
+        self.assertEqual(dead_batch['state'], 'blocked')
+        self.assertEqual(dead_batch['deferred_install']['status'], 'failed')
+        self.assertIn('进程已退出', dead_batch['message'])
+        self.assertIsNone(self.row()['last_deployed_commit'])
+
+        receipt_path.write_text(json.dumps({
+            'status': 'blocked',
+            'pid': 123456,
+            'log': '/tmp/tower-install.log',
+            'repo_root': str(self.repo),
+            'started_at': started,
+            'completed_at': time.time(),
+            'error': '等待协同会话空闲超时',
+        }), encoding='utf-8')
+        integration.reconcile_deployments(self.board)
+        timeout_batch = self.latest_batch()
+        self.assertEqual(timeout_batch['state'], 'blocked')
+        self.assertEqual(timeout_batch['deferred_install']['status'], 'blocked')
+        self.assertIn('等待协同会话空闲超时', timeout_batch['message'])
+        self.assertIsNone(self.row()['last_deployed_commit'])

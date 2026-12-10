@@ -40,7 +40,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, team_policy, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -78,16 +78,21 @@ from tatai.hosts.antigravity.app import (
     wake_antigravity_app,
 )
 from tatai.hosts.antigravity.state import (
+    active_antigravity_desktop_takeover,
+    antigravity_desktop_dispatch_lock,
+    antigravity_desktop_takeovers,
     antigravity_launches,
     antigravity_sidecar,
     antigravity_stops,
     antigravity_waits,
     get_antigravity_transport_mode,
+    get_team_aiden_gemini_enabled,
 )
 from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravity_followup
 from tatai.hosts.claude.hooks import mark_claude_stopped
 from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.turns import launch_claude_followup
+from tatai.hosts.codex.app import schedule_archive_codex_background_thread
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.codex.turns import launch_codex_followup
 
@@ -169,14 +174,17 @@ MAX_WORKER_WAITS = 12
 CONVERGENCE_ROLE_CYCLE_LIMIT = 3  # Consecutive stalled waves before pausing a delegation.
 MAX_PARALLEL_NONWRITE_BATCH = 4
 MAX_PARALLEL_WRITE_BATCH = 3
-AUTO_REVIEW_SHARD_MAX_FILES = 8
-AUTO_REVIEW_SHARD_MAX_LINES = 500
-AUTO_REVIEW_SHARD_CAP = 3  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
-INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
+AUTO_REVIEW_SHARD_MAX_FILES = 12
+AUTO_REVIEW_SHARD_MAX_LINES = 800
+AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
+INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
-COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
-COORDINATOR_COLD_CACHE_TTL_SECS = 540.0  # 9m KV cache expiry threshold
-COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 180_000
+WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
+WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
+WORKER_MAX_COMPACTIONS = 2
+COORDINATOR_COLD_ROTATE_MIN_TOKENS = 200_000
+COORDINATOR_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold
+COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 200_000
 COORDINATOR_INTRA_TURN_HARD_TOKENS = 280_000
 COORDINATOR_COLD_MISS_MIN_UNCACHED = 180_000
 COORDINATOR_COLD_MISS_MAX_CACHE_RATIO = 0.25
@@ -189,7 +197,7 @@ PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
 STAGE_SOFT_GATE_DURATION_SECS = teams.DEFAULT_STAGE_BUDGET_MINUTES * 60
 STAGE_SOFT_GATE_UNCACHED_TOKENS = teams.DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS
-OPS_QA_ROTATE_CONTEXT_TOKENS = 90_000
+OPS_QA_ROTATE_CONTEXT_TOKENS = 180_000
 OPS_QA_ROTATE_TOTAL_TOKENS = 3_000_000
 DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
 
@@ -545,7 +553,7 @@ def _is_auto_resumable(state, now):
     return False
 
 
-def _required_native_hosts_for_checkpoint(cfg, cp):
+def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
     """Return native desktop hosts that must be connected before auto-resuming `cp`."""
     if not isinstance(cfg, dict) or not isinstance(cp, dict):
         return []
@@ -574,6 +582,13 @@ def _required_native_hosts_for_checkpoint(cfg, cp):
             if host not in required:
                 required.append(host)
         elif host == 'antigravity' and (harness == 'app' or (harness == 'auto' and agy_mode == 'app')):
+            workflow_actor = bool(
+                str(root_req_id or cp.get('workflow_turn_id') or '').startswith('workflow_')
+                and cfg.get('mode') == 'dynamic'
+                and rid in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
+            )
+            if _apply_aiden_gemini_override(role, workflow_actor=workflow_actor).get('host') == 'codex':
+                continue
             if host not in required:
                 required.append(host)
     return required
@@ -1007,7 +1022,7 @@ def reconcile_interrupted_team_sessions(board):
 
         if can_auto_resume:
             attempt_no = len(recent_attempts) + 1
-            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight)
+            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id)
             roles_by_id = {r['id']: r for r in teams.active_roles(cfg)}
             resume_rid = inflight.get('dynamic_resume_role_id')
             if not resume_rid and isinstance(inflight.get('pending_stage_plan'), list):
@@ -1365,7 +1380,10 @@ _FULL_VERIFY_DEMAND_RE = re.compile(
     r'全量测试|全量回归|完整单测|完整回归|全部单测|跑完所有测试|打包|签名|发布|部署|make\s+test\b(?!-)',
     re.IGNORECASE,
 )
-_REVISION_BRIEF_RE = re.compile(r'返修|审查意见|复核修复|打回|re-?fix|revision', re.IGNORECASE)
+_REVISION_BRIEF_RE = re.compile(
+    r'返修|审查意见|复核修复|打回|\bre-?fix\b|\brevision\s+(?:fix|pass|round|required)\b',
+    re.IGNORECASE,
+)
 _BENIGN_FAILURE_PHRASE_RE = re.compile(
     r'(?:'
     r'\b0\s*(?:failed|failures?|errors?|skipped|timed?\s*out|timeouts?)\b'
@@ -2085,14 +2103,21 @@ def _expand_oversized_review_delegations(
         chunks = None
         planner = getattr(review_guard, 'plan_review_shards_by_diff_budget', None)
         if callable(planner):
+            planner_kwargs = {
+                'base_ref': turn_start_head,
+                'max_files': AUTO_REVIEW_SHARD_MAX_FILES,
+                'max_lines': AUTO_REVIEW_SHARD_MAX_LINES,
+                'max_packet_chars': 40000,
+                'max_shards': min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
+            }
+            if _accepts_kwarg(planner, 'separate_low_risk'):
+                planner_kwargs['separate_low_risk'] = True
+            if _accepts_kwarg(planner, 'is_low_risk_path_fn'):
+                planner_kwargs['is_low_risk_path_fn'] = _is_low_risk_asset_path
             planned = planner(
                 cwd,
                 actual_files,
-                base_ref=turn_start_head,
-                max_files=AUTO_REVIEW_SHARD_MAX_FILES,
-                max_lines=AUTO_REVIEW_SHARD_MAX_LINES,
-                max_packet_chars=24000,
-                max_shards=min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
+                **planner_kwargs,
             )
             if isinstance(planned, (list, tuple)) and len(planned) > 1:
                 chunks = [list(c) for c in planned if c]
@@ -2149,8 +2174,12 @@ def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]
     rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
     if external_paths or not rel_paths:
         return (len(clean_paths), 999)
-    current_head = _git_head_sha(cwd) if base_ref else ''
-    diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
+    resolve_fn = getattr(review_guard, '_resolve_effective_diff_base', None)
+    if base_ref and callable(resolve_fn):
+        diff_base = resolve_fn(cwd, rel_paths, base_ref)
+    else:
+        current_head = _git_head_sha(cwd) if base_ref else ''
+        diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
     env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
     try:
         proc = subprocess.run(
@@ -2190,6 +2219,18 @@ def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]
                     if raw_line.startswith('?? '):
                         upath = raw_line[3:].strip().strip('"')
                         untracked_set.add(os.path.normpath(upath))
+            if untracked_set and base_ref and diff_base:
+                paths_in_tree_fn = getattr(review_guard, '_paths_in_git_tree', None)
+                is_tree_fn = getattr(review_guard, '_is_git_tree_object', None)
+                if callable(paths_in_tree_fn) and (
+                    len(diff_base) >= 2 or (callable(is_tree_fn) and is_tree_fn(cwd, base_ref))
+                ):
+                    already_in_base = paths_in_tree_fn(cwd, base_ref, sorted(untracked_set))
+                    if already_in_base:
+                        untracked_set = {
+                            p for p in untracked_set
+                            if os.path.normpath(p).replace('\\', '/') not in already_in_base
+                        }
             for rel in missing:
                 if os.path.normpath(rel) not in untracked_set:
                     continue
@@ -2265,23 +2306,46 @@ def _receipt_role_flags(entry, role_map):
     return role_id, meta, perm, action_mode, is_reviewer
 
 
+def _write_receipt_files(entry, role_map):
+    """Return (is_write, is_prod_write, changed_files) for a ledger receipt."""
+    _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
+    if is_reviewer and perm == 'read_only':
+        return False, False, []
+    raw_files = [
+        path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
+        for path in (meta.get(key) or ())
+    ]
+    filtered_files = _step_changed_files(meta)
+    only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
+    if filtered_files:
+        is_prod = not all(_is_low_risk_asset_path(path) for path in filtered_files)
+        return True, is_prod, filtered_files
+    if not only_ephemeral_doc_fetch and (perm == 'write' or action_mode == 'code'):
+        return True, True, []
+    return False, False, []
+
+
 def _latest_write_receipt_seq(receipt_entries, roles=None):
     role_map = roles or {}
     latest_write_seq = 0
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
-        _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
-        if is_reviewer and perm == 'read_only':
-            continue
-        raw_files = [
-            path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
-            for path in (meta.get(key) or ())
-        ]
-        filtered_files = _step_changed_files(meta)
-        only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
-        if filtered_files or (not only_ephemeral_doc_fetch and (perm == 'write' or action_mode == 'code')):
+        is_write, _, _ = _write_receipt_files(entry, role_map)
+        if is_write:
             latest_write_seq = max(latest_write_seq, seq)
     return latest_write_seq
+
+
+def _latest_prod_write_receipt_seq(receipt_entries, roles=None):
+    """Return the latest receipt seq that modified non-low-risk (or unknown-scope) files."""
+    role_map = roles or {}
+    latest_prod_seq = 0
+    for idx, entry in enumerate(receipt_entries or (), start=1):
+        seq = _receipt_seq(entry, idx)
+        _, is_prod, _ = _write_receipt_files(entry, role_map)
+        if is_prod:
+            latest_prod_seq = max(latest_prod_seq, seq)
+    return latest_prod_seq
 
 
 def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
@@ -2545,6 +2609,9 @@ class _ConvergenceTracker:
         self.role_stall_counts: dict[str, int] = dict(state.get('role_stall_counts') or {})
         self.role_wait_stall_counts: dict[str, int] = dict(state.get('role_wait_stall_counts') or {})
         self.role_last_step: dict[str, dict] = dict(state.get('role_last_step') or {})
+        self.redundant_ops_nudge_roles: set[str] = {
+            str(rid) for rid in (state.get('redundant_ops_nudge_roles') or ()) if str(rid)
+        }
         self.passed_acceptance_count = state.get('passed_acceptance_count', passed_acceptance_count)
         self.role_traces: dict[str, list[dict]] = {
             rid: list(trace[-_STALL_TRACE_LIMIT:]) for rid, trace in (state.get('role_traces') or {}).items()
@@ -2613,6 +2680,8 @@ class _ConvergenceTracker:
             'passed_acceptance_count': self.passed_acceptance_count,
             'role_traces': {rid: list(trace) for rid, trace in self.role_traces.items()},
             'rework_trace': list(bucket.get('trace', ())),
+            **({'redundant_ops_nudge_roles': sorted(self.redundant_ops_nudge_roles)}
+               if self.redundant_ops_nudge_roles else {}),
         }
 
     def observe_coordinator_progress(self, role, result, passed_acceptance_count):
@@ -2625,6 +2694,7 @@ class _ConvergenceTracker:
             if files:
                 self._mark_reworked(files)
                 self._clear_other_role_stalls({role['id']}, preserve=self._unreworked_reviewers())
+                self.redundant_ops_nudge_roles.discard(role['id'])
 
     def observe_probe(self, role, probe_res):
         """Account for a probe completion without recording a delegation wave."""
@@ -2653,6 +2723,7 @@ class _ConvergenceTracker:
         for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
             for rid in mapping.keys() - preserve:
                 del mapping[rid]
+        self.redundant_ops_nudge_roles.intersection_update(preserve)
         if clear_rework:
             self.rework_buckets.clear()
 
@@ -2753,6 +2824,9 @@ class _ConvergenceTracker:
             for rid in mapping.keys() - preserve:
                 if changed_by - {rid}:
                     del mapping[rid]
+        for rid in list(self.redundant_ops_nudge_roles - set(preserve)):
+            if changed_by - {rid}:
+                self.redundant_ops_nudge_roles.discard(rid)
 
     def observe_wave(self, steps, passed_acceptance_count) -> bool:
         """Record completed steps and report whether this wave made progress."""
@@ -2945,6 +3019,8 @@ class _ConvergenceTracker:
                 continue
             tokens, length = _phase_brief_tokens(brief)
             self.role_stall_counts[rid] = self.role_stall_counts.get(rid, 0) + 1 if stalled else 0
+            if not stalled or changed_files:
+                self.redundant_ops_nudge_roles.discard(rid)
             if waiting_steps or rid in self.role_wait_stall_counts:
                 self.role_wait_stall_counts[rid] = (
                     self.role_wait_stall_counts.get(rid, 0) + 1 if wait_stalled and not stall_signal else 0
@@ -2975,6 +3051,26 @@ class _ConvergenceTracker:
         if acceptance_advanced:
             self.rework_buckets.clear()
         return not revise_steps and any_progressed
+
+    def should_block_redundant_ops_retry(self, role, *, action_mode=None):
+        """Block a 3rd unchanged-workspace failing ops retry once so the coordinator fixes or explains."""
+        if teams.normalize_action_mode(action_mode) != 'ops':
+            return False
+        rid = role['id']
+        if rid in self.redundant_ops_nudge_roles:
+            return False
+        last = self.role_last_step.get(rid) or {}
+        return (
+            last.get('action_mode') == 'ops'
+            and last.get('had_failure') is True
+            and not last.get('changed_files')
+            and self.role_stall_counts.get(rid, 0) >= 2
+        )
+
+    def mark_redundant_ops_nudged(self, role_id):
+        """Record that this role already received a redundant-ops nudge in the current stall cycle."""
+        if role_id:
+            self.redundant_ops_nudge_roles.add(str(role_id))
 
     def should_pause(self, role, *, slice_label=None, scope_paths=None):
         if self.limit <= 0:
@@ -3206,6 +3302,48 @@ def compose_agy_model_effort(model, effort, orig_effort=None):
     if candidate in model_ids and sum(item.rsplit('-', 1)[0] == family for item in model_ids) > 1:
         return candidate, effort
     return model, orig_effort if orig_effort is not None else original_level
+
+
+def _is_antigravity_gemini_role(role):
+    model = str(role.get('model') or '').strip().lower()
+    return role.get('host') == 'antigravity' and model.startswith('gemini-')
+
+
+def _extract_antigravity_effort(model, effort):
+    suffix = str(model or '').rsplit('-', 1)[-1]
+    effort = teams.normalize_delegate_effort(effort) or teams.normalize_delegate_effort(suffix)
+    return {'minimal': 'low', 'max': 'xhigh'}.get(effort, effort or 'medium')
+
+
+def _apply_aiden_gemini_override(role, *, effort_override=None, workflow_actor=False, ensure_running=True):
+    if (
+        workflow_actor or not _is_antigravity_gemini_role(role)
+        or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
+        or not get_team_aiden_gemini_enabled()
+    ):
+        return role
+
+    if not _is_codex_cli_available():
+        if app_server_bridge._read_aiden_gw_config() and not app_server_bridge.is_aiden_model_in_cooldown(
+            app_server_bridge.AIDEN_GEMINI_MODEL,
+        ):
+            return dict(role, aiden_gemini_unavailable_reason='codex_cli_unavailable')
+        return role
+    route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
+    if not route['available']:
+        reason = route['reason']
+        if reason in {'no_aiden_gw', 'cooldown', 'excluded'}:
+            return role
+        return dict(role, aiden_gemini_unavailable_reason=reason)
+
+    effort = teams.normalize_delegate_effort(effort_override) or role.get('aiden_gemini_review_effort') or role.get('effort')
+    return dict(
+        role, host='codex', harness='cli', model=route['model'],
+        effort=_extract_antigravity_effort(role.get('model'), effort),
+        aiden_gemini_origin_host=role['host'], aiden_gemini_origin_harness=role.get('harness'),
+        aiden_gemini_origin_model=role['model'], aiden_gemini_origin_effort=role.get('effort'),
+        aiden_route_tier=route['tier'],
+    )
 
 
 def apply_step_effort_override(role, effort_override):
@@ -4094,6 +4232,7 @@ def _await_worker_completion(
                 f_stopped = fstate.get('stopped')
                 w_provider = wtask.get('provider')
                 desktop_question = bool(wtask.get('desktop_awaiting_question'))
+                desktop_takeover = active_antigravity_desktop_takeover(board, worker_sid)
                 w_native_id = str(wtask.get('native_session_id') or '').strip()
                 activity_marker = (
                     wtask.get('last_activity_at'),
@@ -4104,7 +4243,8 @@ def _await_worker_completion(
             if activity_marker != last_activity_marker:
                 last_activity_marker = activity_marker
                 idle_elapsed = 0.0
-            if waiting_human and desktop_question and not _has_active_human_wait(board, worker_sid):
+            if (waiting_human and desktop_question and not desktop_takeover
+                    and not _has_active_human_wait(board, worker_sid)):
                 passive_human_wait_secs += dt
                 if w_provider == 'antigravity' and passive_human_wait_secs >= next_passive_probe_secs:
                     next_passive_probe_secs = passive_human_wait_secs + PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
@@ -4139,7 +4279,13 @@ def _await_worker_completion(
                 raise RuntimeError('当前角色长时间无响应（已超时）')
             if active_elapsed > WORKER_STEP_TIMEOUT or (deadline is not None and now_m >= deadline):
                 raise RuntimeError('当前角色执行超时')
-            if f_status == 'failed':
+            if desktop_takeover:
+                (cancel_event or stop_event).wait(0.35)
+                continue
+            restored_ag_desktop_q = (
+                w_provider == 'antigravity' and waiting_human and desktop_question and not f_stopped
+            )
+            if f_status == 'failed' and not restored_ag_desktop_q:
                 if f_stopped or stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
                 raise RuntimeError(f_err or '子角色执行失败')
@@ -4154,9 +4300,11 @@ def _await_worker_completion(
                 waiting_relay_since = None
             f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
             if is_root_worker:
-                still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
+                still_busy = f_busy or restored_ag_desktop_q or (
+                    w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'}
+                )
             else:
-                still_busy = (t_status == 'running') or f_busy
+                still_busy = (t_status == 'running') or f_busy or restored_ag_desktop_q
             if not still_busy:
                 if after_settle is None:
                     return
@@ -4193,10 +4341,17 @@ def _role_routing_metadata(role, phase_label=''):
         **({'code_demote_reason': role['code_demote_reason']} if role.get('code_demote_reason') else {}),
         **({'auto_sharded_review': True} if role.get('auto_sharded_review') else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
+        **({'review_snapshot_incremental': True} if role.get('review_snapshot_incremental') else {}),
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'aiden_route_tier': role['aiden_route_tier']} if role.get('aiden_route_tier') else {}),
         **({'aiden_fallback_from': role['aiden_fallback_from']} if role.get('aiden_fallback_from') else {}),
+        **({'aiden_unavailable_reason': role['aiden_unavailable_reason']} if role.get('aiden_unavailable_reason') else {}),
+        **({'research_aiden_offloaded': True} if role.get('research_aiden_offloaded') else {}),
+        **({'review_aiden_offloaded': True} if role.get('review_aiden_offloaded') else {}),
+        **({'aiden_gemini_origin_host': role['aiden_gemini_origin_host']} if role.get('aiden_gemini_origin_host') else {}),
+        **({'aiden_gemini_fallback_from': role['aiden_gemini_fallback_from']} if role.get('aiden_gemini_fallback_from') else {}),
         **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
+        **({'auto_chained_from': role['auto_chained_from']} if role.get('auto_chained_from') else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
         }} if failover_from else {}),
@@ -4647,6 +4802,9 @@ def _notify_role_delegation(
     if not worker_sid or not _should_call_archive_bridge(worker_executor):
         return None
     eff_harness = actual_harness or role.get('harness') or 'auto'
+    policy_harness = teams.archive_policy_harness(
+        role.get('host'), eff_harness, archive_mode=archive_mode,
+    )
     try:
         resp = archive_bridge.notify_worker_delegation(
             worker_sid,
@@ -4655,7 +4813,7 @@ def _notify_role_delegation(
             archive_mode=archive_mode,
             host=role.get('host') or '',
             model=role.get('model') or '',
-            harness=eff_harness,
+            harness=policy_harness,
             team_mode=(team_cfg or {}).get('mode') or 'dynamic',
             workspace=cwd or '',
         )
@@ -4670,16 +4828,26 @@ def _record_worker_hook_diagnostics(board, root_sid, role, worker_sid):
         records = hook_bridge.get_policy_diagnostics(board, session_id=worker_sid, root_session_id=root_sid, clear=True)
         latest = {}
         for record in records:
-            key = (record['extension_id'], record['hook_event_name'])
-            if key not in latest or record['fused'] or not latest[key]['fused']:
+            kind = record.get('kind', 'consecutive_block')
+            key = (kind, record['extension_id'], record['hook_event_name'])
+            if key not in latest or record.get('fused') or not latest[key].get('fused'):
                 latest[key] = record
-        for (extension_id, event_name), record in latest.items():
-            state = '已熔断' if record['fused'] else '未熔断'
+        for (kind, extension_id, event_name), record in latest.items():
             extension = extension_id or '旧版 Hook 扩展'
+            if kind in {'entry_failure', 'jit_entry_failure'}:
+                action = '同轮入口补查失败' if kind == 'jit_entry_failure' else '入口策略请求失败'
+                details = ' '.join(f'{key}={record[key]}' for key in (
+                    'error_kind', 'http_status', 'elapsed_ms', 'retryable', 'detail',
+                ))
+                message = f"@{role['mention']} 的 {event_name} 扩展 {extension} {action}（{details}）"
+            else:
+                state = '已熔断' if record['fused'] else '未熔断'
+                message = (
+                    f"@{role['mention']} 的 {event_name} 被扩展 {extension} 连续拦截"
+                    f"（{record['consecutive_denials']} 次，{state}）。原因：{record['reason']}"
+                )
             teams.append_ledger_entry(
-                root_sid, 'system',
-                f"@{role['mention']} 的 {event_name} 被扩展 {extension} 连续拦截"
-                f"（{record['consecutive_denials']} 次，{state}）。原因：{record['reason']}",
+                root_sid, 'system', message,
                 role_id=role['id'],
                 meta={'event': 'hook_policy_diagnostic', 'worker_session_id': worker_sid, **record},
             )
@@ -4958,13 +5126,21 @@ def _try_attach_inflight_worker(
     dispatched_at = _timestamp_epoch(attach_info.get('dispatched_at'))
     if attach_host and role.get('host') and attach_host != role.get('host'):
         return None, None, 0, None, False
+    if attach_host == 'codex' and 'app_model' in attach_info and _codex_model_provider_switched(
+        attach_info['app_model'], effective_model or role.get('model'),
+    ):
+        return None, None, 0, None, False
     if dispatched_at > 0 and (time.time() - dispatched_at) > WORKER_STEP_TIMEOUT:
         return None, None, 0, None, False
     with board.lock:
         wtask = dict(board.sessions.get(worker_sid) or {})
+        wfstate = dict(board.followups.get(worker_sid) or {})
+        in_takeover = bool(active_antigravity_desktop_takeover(board, worker_sid))
+    live_in_process = bool(attach_info.get('live_in_process'))
+    f_busy = wfstate.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}
     t_status = wtask.get('status')
     # 1. If the worker turn already finished and wrote a final assistant reply on disk, harvest it directly.
-    if t_status != 'running':
+    if t_status != 'running' and not (live_in_process and (in_takeover or f_busy)):
         try:
             finished_reply = _extract_latest_assistant_reply(
                 board, worker_sid, baseline, flush_wait=0.0, final_only=True,
@@ -4975,7 +5151,7 @@ def _try_attach_inflight_worker(
             return finished_reply, worker_sid, baseline, attach_harness, True
         return None, None, 0, None, False
     # 1b. Pre-restart `running` status on an Antigravity App worker may be stale if the desktop conversation is already idle.
-    if attach_host == 'antigravity' and attach_harness == 'app':
+    if attach_host == 'antigravity' and attach_harness == 'app' and not (live_in_process and (in_takeover or f_busy)):
         native_id = str(wtask.get('native_session_id') or '').strip()
         transcripts = getattr(board, 'antigravity_transcripts', None) or {}
         transcript_hint = transcripts.get(worker_sid) or (transcripts.get(native_id) if native_id else None)
@@ -5002,7 +5178,7 @@ def _try_attach_inflight_worker(
                     sess['last_event'] = 'restart_stale_cleared'
             return None, None, 0, None, False
     # 2. If a desktop-native worker is still running in its host app, attach and wait instead of re-sending.
-    if attach_harness != 'app' and attach_host != 'trae':
+    if attach_harness != 'app' and attach_host != 'trae' and not live_in_process:
         return None, None, 0, None, False
     if parallel_group:
         _update_parallel_role_slot(
@@ -5192,6 +5368,36 @@ def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
     return None
 
 
+def _fallback_aiden_gemini_role(board, root_sid, role, reason):
+    model = app_server_bridge.AIDEN_GEMINI_MODEL
+    detail = {
+        'aiden_gw_unavailable': 'Aiden 网关离线或启动失败',
+        'model_missing': '网关未提供 Gemini 4 Neon',
+        'low_quota': 'Aiden Gemini 的 24 小时剩余额度不足',
+        'codex_cli_unavailable': '本机找不到 Codex CLI',
+    }.get(reason, ' '.join(reason.split())[:160])
+    app_server_bridge.mark_aiden_model_cooldown(model, reason=detail)
+    local_role = dict(role, aiden_gemini_fallback_from=model)
+    local_role.pop('aiden_gemini_unavailable_reason', None)
+    if role.get('aiden_gemini_origin_host'):
+        for field in ('host', 'harness', 'model', 'effort'):
+            local_role[field] = local_role.pop(f'aiden_gemini_origin_{field}')
+        local_role.pop('aiden_route_tier', None)
+    note = f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），本步改用本地 Antigravity 继续执行。"
+    try:
+        teams.append_ledger_entry(
+            root_sid, 'system', note, role_id=role.get('id'),
+            meta={
+                'kind': 'aiden_gemini_fallback', 'from_model': model,
+                'to_host': local_role['host'], 'to_model': local_role['model'], 'reason': detail,
+            },
+        )
+        board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Unable to record the Aiden Gemini fallback note')
+    return local_role
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     workflow_actor = bool(
@@ -5199,7 +5405,25 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
     )
     attach = kwargs.get('resume_attach')
-    if not workflow_actor and not attach and host_quota_exhausted(role.get('host')):
+    bound_workflow_actor = (
+        workflow_actor and team_cfg.get('mode') == 'dynamic'
+        and (kwargs.get('dynamic_controller') or kwargs.get('allow_delegation'))
+    )
+    _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+    if not (isinstance(attach, dict) and (attach.get('failover') or attach.get('live_in_process'))):
+        role = _apply_aiden_gemini_override(
+            role, effort_override=kwargs.get('effort_override'), workflow_actor=bound_workflow_actor,
+        )
+    native_harness_override = kwargs.get('harness_override')
+    if role.get('aiden_gemini_origin_host'):
+        kwargs.update(harness_override=None, codex_options=None)
+    elif reason := role.get('aiden_gemini_unavailable_reason'):
+        _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+        role = _fallback_aiden_gemini_role(board, root_sid, role, reason)
+    if (
+        not workflow_actor and not attach and not role.get('aiden_gemini_origin_host')
+        and host_quota_exhausted(role.get('host'))
+    ):
         role = _quota_fallback_role(team_cfg, role)
         if role is None:
             raise RuntimeError('编队备用宿主的订阅额度均已耗尽')
@@ -5212,9 +5436,17 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
             return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
-        except RuntimeError as exc:
+        except (RuntimeError, BridgeError, OSError) as exc:
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
+            if isinstance(exc, InterruptedError):
+                raise
+            if role.get('aiden_gemini_origin_host'):
+                role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
+                kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
+                continue
+            if not isinstance(exc, RuntimeError):
+                raise
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
@@ -5477,6 +5709,40 @@ def _codex_model_provider_switched(prev_app_model, next_app_model):
     return prev_prov != next_prov or (next_prov == app_server_bridge.AIDEN_GW_PROVIDER and prev_model != next_model)
 
 
+def _retire_replaced_codex_worker(
+    board,
+    root_sid,
+    previous_worker,
+    *,
+    new_worker_sid=None,
+    workflow_actor_sid=None,
+):
+    """Archive a rotated/replaced Codex background worker thread once a new worker owns its slot.
+
+    Never archives active reused threads, the team root session, or a workflow actor session,
+    because `thread/archive` makes a Codex thread non-resumable.
+    """
+    if not isinstance(previous_worker, dict):
+        return False
+    if (previous_worker.get('provider') or '').strip().lower() != 'codex':
+        return False
+    old_wsid = str(previous_worker.get('worker_session_id') or '').strip()
+    if not old_wsid or old_wsid == new_worker_sid:
+        return False
+    if old_wsid == root_sid or (workflow_actor_sid and old_wsid == workflow_actor_sid):
+        return False
+    native_id = str(previous_worker.get('native_session_id') or '').strip()
+    if not native_id and board is not None:
+        with board.lock:
+            native_id = str((board.sessions.get(old_wsid) or {}).get('native_session_id') or '').strip()
+    native_id = native_id or old_wsid
+    try:
+        return bool(schedule_archive_codex_background_thread(native_id))
+    except Exception:
+        _LOG.debug('Failed to schedule archive for retired Codex worker %s', native_id, exc_info=True)
+        return False
+
+
 def _execute_role_attempt(
     board,
     root_sid,
@@ -5526,6 +5792,9 @@ def _execute_role_attempt(
     review_warm_reuse=False,
     review_round=1,
     prior_review_findings=None,
+    review_diff_truncated=False,
+    review_snapshot_incremental=False,
+    design_confirm_mode=False,
     cancel_event=None,
     on_worker_bound=None,
     preserve_active_roles=False,
@@ -5545,6 +5814,7 @@ def _execute_role_attempt(
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
         and role['id'] in {coord_id, entry_id}
     )
+    is_workflow_actor = coordinated_workflow and is_coordinator
     defer_terminal_commit = bool(
         defer_terminal_commit and is_coordinator and (not turn_read_only or not allow_terminal_mermaid)
     )
@@ -5561,8 +5831,9 @@ def _execute_role_attempt(
         # Keep the coordinator's persistent conversation when its role is delegated a fresh research step.
         worker_binding_role_id = f"{role['id']}#research"
     binding_role_id = worker_binding_role_id or role['id']
-    existing_worker = (info['workers'] if info else {}).get(binding_role_id if review_warm_reuse else role['id'])
-    if coordinated_workflow and is_coordinator:
+    existing_worker = (info['workers'] if info else {}).get(binding_role_id)
+    initial_existing_worker = dict(existing_worker) if isinstance(existing_worker, dict) else None
+    if is_workflow_actor:
         actor_sid = state.get('workflow_actor_sid') or root_sid
         with board.lock:
             actor = dict(board.sessions.get(actor_sid) or {})
@@ -5595,8 +5866,6 @@ def _execute_role_attempt(
             if restore_cleaned_worktree_cwd(board, root_sid, record=checkout):
                 cwd = checkout['repo_root']
             checkout = None
-    if worker_binding_role_id and not review_warm_reuse:
-        existing_worker = None
     if turn_read_only:
         role = dict(role, permission_mode='read_only')
         if root_req_id and root_req_id.startswith('workflow_'):
@@ -5614,8 +5883,16 @@ def _execute_role_attempt(
     if role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
         codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
     effective_model, effective_effort = codex_options or (role['model'], role['effort'])
-    if existing_worker and (existing_worker.get('provider') or '').strip().lower() != role.get('host'):
-        existing_worker = None
+    session_rotated = False
+    rotation_reason = None
+    if existing_worker and not is_workflow_actor:
+        previous_host = (existing_worker.get('provider') or '').strip().lower()
+        if previous_host != role.get('host'):
+            previous_model = existing_worker.get('app_model')
+            existing_worker = None
+            if role.get('aiden_gemini_origin_host') or previous_model == app_server_bridge.AIDEN_GEMINI_MODEL:
+                session_rotated = True
+                rotation_reason = 'model_provider_switch'
     if cancel_event is not None and existing_worker:
         run = _active_run(root_sid)
         if run is not None:
@@ -5631,20 +5908,23 @@ def _execute_role_attempt(
             is_coordinator=is_coordinator,
             is_root_worker=is_root_worker,
         )
-    session_rotated = False
-    rotation_reason = None
-    can_rotate = not (is_coordinator or is_root_worker or (coordinated_workflow and is_coordinator))
+    can_rotate = not (is_coordinator or is_root_worker)
+    if (
+        existing_worker is not None and not is_workflow_actor
+        and (not force_fresh or not can_rotate)
+        and role.get('host') == 'codex' and _codex_model_provider_switched(
+            existing_worker.get('app_model'), effective_model or role.get('model'),
+        )
+    ):
+        existing_worker = None
+        is_root_worker = False
+        session_rotated = True
+        rotation_reason = 'model_provider_switch'
     if can_rotate and existing_worker is not None:
         if force_fresh:
             existing_worker = None
             session_rotated = True
             rotation_reason = 'delegate_fresh'
-        elif role.get('host') == 'codex' and _codex_model_provider_switched(
-            existing_worker.get('app_model'), effective_model or role.get('model'),
-        ):
-            existing_worker = None
-            session_rotated = True
-            rotation_reason = 'model_provider_switch'
         elif session_policy == 'fresh' and not (
             direct_user_target and str(role.get('session_policy') or 'auto').strip().lower() != 'fresh'
         ):
@@ -5652,55 +5932,35 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'role_fresh_policy'
         elif session_policy == 'reuse_within_turn':
-            prev_cursor = _safe_nonneg_int(existing_worker.get('cursor_seq'))
             with board.lock:
                 wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
             ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
             ctx_window = _safe_nonneg_int(wsession.get('context_window'))
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
-            total_tokens = _safe_nonneg_int(wsession.get('total_tokens'))
+            last_active = max(
+                _timestamp_epoch(wsession.get('last_activity_at')),
+                _timestamp_epoch(wsession.get('updated_at')),
+                _timestamp_epoch(existing_worker.get('updated_at')),
+            )
+            idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
             is_log_heavy_worker = (
                 teams.base_role_id(role.get('id') or '') in {'qa', 'ops', 'operator'}
                 or teams.normalize_action_mode(role.get('action_mode')) == 'ops'
             )
-            if is_log_heavy_worker and (
-                ctx_tokens >= OPS_QA_ROTATE_CONTEXT_TOKENS
-                or total_tokens >= OPS_QA_ROTATE_TOTAL_TOKENS
-                or compaction_cnt >= 1
+            if idle_age >= WORKER_COLD_CACHE_TTL_SECS and (
+                ctx_tokens >= WORKER_COLD_ROTATE_MIN_TOKENS or compaction_cnt >= 1
             ):
                 existing_worker = None
                 session_rotated = True
-                rotation_reason = 'ops_qa_lean_context_rotate'
-            elif (
-                isinstance(turn_start_seq, int)
-                and not isinstance(turn_start_seq, bool)
-                and turn_start_seq > 0
-                and prev_cursor < turn_start_seq
-            ):
-                if ctx_tokens >= 120_000 or compaction_cnt >= 1 or total_tokens >= 2_000_000:
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'new_turn_high_context'
+                rotation_reason = 'ops_qa_cold_cache_rotate' if is_log_heavy_worker else 'worker_cold_cache_expired'
             elif (
                 (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
                 or (ctx_window == 0 and ctx_tokens >= INTRA_TURN_ROTATE_FALLBACK_TOKENS)
-                or compaction_cnt >= 1
+                or compaction_cnt >= WORKER_MAX_COMPACTIONS
             ):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'intra_turn_high_context'
-            if (
-                not session_rotated
-                and not is_log_heavy_worker
-                and teams.normalize_action_mode(role.get('action_mode')) == 'code'
-                and ctx_tokens >= DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS
-            ):
-                incoming_scope = set(teams.normalize_delegate_scope(scope_paths))
-                prev_scope = _previous_worker_code_scope_files(root_sid, role['id'], turn_start_seq)
-                if _scopes_disjoint(incoming_scope, prev_scope):
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'disjoint_code_slice_fresh'
     elif (
         is_coordinator
         and not is_root_worker
@@ -5851,6 +6111,10 @@ def _execute_role_attempt(
         review_prompt_kw['review_round'] = review_round
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'prior_review_findings'):
         review_prompt_kw['prior_review_findings'] = prior_review_findings or None
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_truncated'):
+        review_prompt_kw['review_diff_truncated'] = bool(review_diff_truncated)
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_snapshot_incremental'):
+        review_prompt_kw['review_snapshot_incremental'] = bool(review_snapshot_incremental)
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_probe'):
         review_prompt_kw['allow_probe'] = (
             dynamic_controller and not preserve_active_roles
@@ -5858,6 +6122,8 @@ def _execute_role_attempt(
         )
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_escalation'):
         review_prompt_kw['allow_escalation'] = effective_allow_escalation
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'design_confirm_mode'):
+        review_prompt_kw['design_confirm_mode'] = bool(design_confirm_mode)
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -6015,7 +6281,16 @@ def _execute_role_attempt(
                 baseline_count = att_base
                 actual_harness = att_harness or actual_harness
                 if worker_sid:
-                    teams.bind_worker_session(root_sid, binding_role_id, worker_sid, role['host'], worker_sid)
+                    with board.lock:
+                        att_native_id = (board.sessions.get(worker_sid) or {}).get('native_session_id')
+                    teams.bind_worker_session(
+                        root_sid,
+                        binding_role_id,
+                        worker_sid,
+                        role['host'],
+                        att_native_id or (existing_worker or {}).get('native_session_id') or worker_sid,
+                        app_model=resume_attach.get('app_model'),
+                    )
         if attached:
             pass
         elif callable(worker_executor):
@@ -6052,6 +6327,7 @@ def _execute_role_attempt(
                         'host': role['host'],
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
+                        **({'app_model': effective_model} if role['host'] == 'codex' else {}),
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -6117,6 +6393,7 @@ def _execute_role_attempt(
                         'host': host,
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
+                        **({'app_model': effective_model} if host == 'codex' else {}),
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -6156,6 +6433,14 @@ def _execute_role_attempt(
                 )
             board.bump_event_seq()
 
+        if initial_existing_worker and worker_sid:
+            _retire_replaced_codex_worker(
+                board,
+                root_sid,
+                initial_existing_worker,
+                new_worker_sid=worker_sid,
+                workflow_actor_sid=state.get('workflow_actor_sid'),
+            )
         eff_archive_mode = archive_mode
         if worker_sid == root_sid and not is_root_worker:
             eff_archive_mode = teams.resolve_role_archive_mode(
@@ -6291,7 +6576,10 @@ def _execute_role_attempt(
     raw_reply = _CANCEL_TASK_RE.sub('', raw_reply).strip()
     reply_without_notes = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
     spec_text, reply_without_spec = teams.extract_and_strip_spec(reply_without_notes)
-    step_status, step_progress, reply_without_status = teams.extract_and_strip_step_status_details(reply_without_spec)
+    design_confirm_requested, design_confirm_summary, reply_without_confirm = (
+        teams.extract_and_strip_design_confirm(reply_without_spec)
+    )
+    step_status, step_progress, reply_without_status = teams.extract_and_strip_step_status_details(reply_without_confirm)
     control_reply = teams.strip_acceptance_tags(reply_without_status)
     delegation_reply = teams.strip_probe_tags(control_reply)
     verdict, verdict_reason = (None, '')
@@ -6468,6 +6756,9 @@ def _execute_role_attempt(
         'seq': None,
         'raw_reply': raw_reply,
         'clean_reply': teams.clean_display_reply(raw_without_spec),
+        'spec_text': spec_text,
+        'design_confirm_requested': bool(design_confirm_requested and is_coordinator),
+        'design_confirm_summary': design_confirm_summary,
         'changed_files': changed_files,
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
         'verdict': verdict,
@@ -6633,6 +6924,11 @@ def _record_harness_pause_checkpoint(
     stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
+    turn_commitment=None,
+    design_confirmation_required=False,
+    design_confirmed=False,
+    design_confirmed_by_checkpoint=False,
+    design_gate_reason='',
 ):
     """Record a Plan A `harness_unavailable` checkpoint and transition team state to `paused_checkpoint`."""
     paused_at = time.time()
@@ -6686,6 +6982,11 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
         **({'turn_start_head': turn_start_head} if turn_start_head else {}),
+        **({'turn_commitment': turn_commitment} if turn_commitment else {}),
+        **({'design_confirmation_required': True} if design_confirmation_required else {}),
+        **({'design_confirmed': True} if design_confirmed else {}),
+        **({'design_confirmed_by_checkpoint': True} if design_confirmed_by_checkpoint else {}),
+        **({'design_gate_reason': design_gate_reason} if design_gate_reason else {}),
     }
     hint = (
         '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
@@ -6865,6 +7166,59 @@ def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, le
             )
     board.bump_event_seq()
     return 'paused_checkpoint'
+
+
+def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
+    """Dismiss a `design_confirm` pause checkpoint without running coding waves."""
+    if not root_sid or not teams.is_team_session(root_sid):
+        raise ValueError('当前会话未开启多 Agent 协作')
+    with board.lock:
+        if is_team_run_active(root_sid):
+            raise TeamBusyError('当前协同任务正在运行，请先停止后再操作')
+        info = teams.get_team_session(root_sid) or {}
+        state = info.get('state') or {}
+        if state.get('status') != 'paused_checkpoint':
+            raise TeamBusyError('当前会话未处于方案确认暂停状态')
+        cp = state.get('checkpoint') or {}
+        if not isinstance(cp, dict) or cp.get('kind') != 'design_confirm':
+            raise TeamBusyError('当前暂停检查点不是方案确认门禁')
+        if checkpoint_id is not None and checkpoint_id != cp.get('checkpoint_id'):
+            raise TeamBusyError('该方案确认检查点已变化，请刷新会话状态')
+        teams.append_ledger_entry(
+            root_sid,
+            'user_confirmation',
+            '已暂缓编码，结束本轮方案确认',
+            meta={'kind': 'design_confirm_dismissed', 'checkpoint_id': cp.get('checkpoint_id')},
+        )
+        coord_rid = cp.get('design_coordinator_role_id') or cp.get('dynamic_coordinator_role_id')
+        teams.update_team_state(
+            root_sid,
+            status='idle',
+            last_turn_outcome='completed',
+            checkpoint=None,
+            inflight_checkpoint=None,
+            turn_read_only=False,
+            turn_id=None,
+            phase_label=None,
+            active_probe=None,
+            last_error=None,
+            last_turn_was_proposal=True,
+            **({'last_design_coordinator_role_id': coord_rid} if coord_rid else {}),
+        )
+        now = time.time()
+        _settle_team_board_session(board, root_sid, now=now, event='team_design_dismissed', unread=False)
+        fstate = board.followups.get(root_sid)
+        if fstate and fstate.get('team_turn'):
+            fstate.update(status='completed', stopped=False, error=None, updated_at=now)
+    board.bump_event_seq()
+    notify = getattr(board, '_feishu_service', None)
+    if notify is not None:
+        try:
+            from tatai.core.board import _notify_feishu
+            _notify_feishu(board)
+        except Exception:
+            pass
+    return teams.public_session_info(root_sid)
 
 
 def _resolve_stage_plan(roles, stage_plan=None):
@@ -7224,16 +7578,196 @@ def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq):
     }
 
 
-def _receipts_have_clean_independent_review(receipt_entries, roles):
-    """Require at least one clean review and full coverage of findings since the latest write."""
-    role_map = roles or {}
-    recent_reviews = _recent_independent_reviews(
-        receipt_entries, role_map, _latest_write_receipt_seq(receipt_entries, role_map),
-    )
+def _reviews_clean(recent_reviews):
     return any(_review_entry_is_clean(entry) for _, entry in recent_reviews) and all(
         _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews)
         for seq, entry in recent_reviews
     )
+
+
+def _receipts_have_clean_independent_review(receipt_entries, roles):
+    """Require a clean review covering findings since the latest write (or post-PASS low-risk tweaks)."""
+    role_map = roles or {}
+    entries_list = list(receipt_entries or ())
+    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
+    recent_reviews = _recent_independent_reviews(entries_list, role_map, latest_write_seq)
+    if _reviews_clean(recent_reviews):
+        return True
+    if latest_write_seq <= 0:
+        return False
+    latest_prod_write_seq = _latest_prod_write_receipt_seq(entries_list, role_map)
+    if latest_prod_write_seq >= latest_write_seq:
+        return False
+    first_write_seq = 0
+    post_prod_files = []
+    for idx, entry in enumerate(entries_list, start=1):
+        seq = _receipt_seq(entry, idx)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        if not is_write:
+            continue
+        if first_write_seq == 0:
+            first_write_seq = seq
+        if seq > latest_prod_write_seq:
+            if is_prod or not files or not all(_is_low_risk_asset_path(f) for f in files):
+                return False
+            post_prod_files.extend(files)
+    if not post_prod_files:
+        return False
+    min_review_seq = latest_prod_write_seq if latest_prod_write_seq > 0 else first_write_seq
+    prod_reviews = _recent_independent_reviews(entries_list, role_map, min_review_seq)
+    if not _reviews_clean(prod_reviews):
+        return False
+    if _receipts_have_unresolved_failure_signal(entries_list, role_map):
+        return False
+    return _receipts_have_passing_verification(
+        entries_list, changed_files=post_prod_files, after_seq=latest_write_seq,
+    )
+
+
+def _entry_model_and_host(entry, roles) -> tuple[str, str]:
+    """Resolve effective `(model, host)` for a ledger receipt, keeping Aiden offloaded GPT distinct from Gemini."""
+    role_map = roles or {}
+    rid = str((entry or {}).get('role_id') or '').strip()
+    meta = (entry or {}).get('meta') or {}
+    role_cfg = role_map.get(rid) or role_map.get(teams.base_role_id(rid)) or {}
+    model = str(meta.get('effective_model') or meta.get('model') or role_cfg.get('model') or '').strip()
+    host = str(meta.get('to_host') or meta.get('host') or role_cfg.get('host') or '').strip()
+    origin_host = str(meta.get('aiden_gemini_origin_host') or '').strip()
+    model_lower = model.lower()
+    if (
+        origin_host
+        and not meta.get('review_aiden_offloaded')
+        and (model_lower.startswith('aiden_gw/gemini') or model_lower.startswith('gemini'))
+    ):
+        host = origin_host
+    return model, host
+
+
+def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
+    """Return True when every production write file is covered by a cross-family clean independent review."""
+    role_map = roles or {}
+    entries_list = list(receipt_entries or ())
+    if not _receipts_have_clean_independent_review(entries_list, role_map):
+        return False
+    hetero_fn = getattr(team_policy, 'is_heterogeneous_pair', None)
+    if not callable(hetero_fn):
+        return False
+    prod_writes = []
+    latest_prod_write_seq = 0
+    for idx, entry in enumerate(entries_list, start=1):
+        seq = _receipt_seq(entry, idx)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        if is_write and is_prod:
+            latest_prod_write_seq = max(latest_prod_write_seq, seq)
+            w_rid = str(entry.get('role_id') or '').strip()
+            w_base = teams.base_role_id(w_rid)
+            w_model, w_host = _entry_model_and_host(entry, role_map)
+            prod_files = [
+                team_policy.normalize_changed_path(f)
+                for f in (files or ())
+                if team_policy.normalize_changed_path(f)
+                and not team_policy.is_low_risk_asset_path(f, allow_svg_and_readme=False)
+            ]
+            prod_writes.append((w_rid, w_base, w_model, w_host, prod_files))
+    if latest_prod_write_seq <= 0 or not prod_writes:
+        return False
+    clean_reviews = []
+    for _, r_entry in _recent_independent_reviews(entries_list, role_map, latest_prod_write_seq):
+        if not _review_entry_is_clean(r_entry):
+            continue
+        r_rid = str(r_entry.get('role_id') or '').strip()
+        r_base = teams.base_role_id(r_rid)
+        r_model, r_host = _entry_model_and_host(r_entry, role_map)
+        r_scopes, _ = _review_entry_scope(r_entry)
+        clean_reviews.append((r_rid, r_base, r_model, r_host, r_scopes))
+    if not clean_reviews:
+        return False
+
+    def _scope_covers(scopes, target_path):
+        if not scopes:
+            return True
+        return any(
+            path == '.' or target_path == path or target_path.startswith(path + '/')
+            for path in scopes
+        )
+
+    for w_rid, w_base, w_model, w_host, prod_files in prod_writes:
+        matching_reviews = [
+            r_scopes
+            for r_rid, r_base, r_model, r_host, r_scopes in clean_reviews
+            if r_rid != w_rid and r_base != w_base and hetero_fn(w_model, w_host, r_model, r_host)
+        ]
+        if not matching_reviews:
+            return False
+        if prod_files:
+            for prod_path in prod_files:
+                if not any(_scope_covers(r_scopes, prod_path) for r_scopes in matching_reviews):
+                    return False
+    return True
+
+
+_COMMIT_REQUEST_RE = re.compile(
+    r'(?:'
+    r'\bgit\s+commit\b'
+    r'|提交(?:代码|改动|变更|收口|当前改动|本轮改动|到[^\n，,。；;？?]{1,16}分支)'
+    r'|(?:做(?:个|一次)|完成|执行|进行|帮我|顺手|顺便|并|改完|修完)\s*提交(?=(?:一下|下)?(?:$|[\s，,。；;！!]))'
+    r'|(?:please\s+|go\s+ahead\s+and\s+)?commit\s+(?:the\s+|these\s+|all\s+|your\s+)?(?:changes|code|files|edits)\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_NEGATION_RE = re.compile(
+    r'(?:'
+    r'(?:不要|别|勿|切勿|严禁|禁止|不得|不可|先不|先别|暂不|未|尚未|还没|没有|无需|不用|不必|不能|不需|不)\s*(?:执行|进行|做)?\s*(?:git\s+)?(?:提交|commit)'
+    r'|\b(?:do\s+not|don\'t|never|without|no)\s+(?:git\s+)?commit\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_QUESTION_RE = re.compile(
+    r'(?:是否|要不要|需不需要|能不能|可不可以|吗\s*[？?]?$|呢\s*[？?]?$|[？?]$)',
+    re.IGNORECASE,
+)
+
+
+def _turn_requests_uncommitted_commit(
+    stripped_turn_text: str, turn_committed: bool, *, effective_turn_goal: str = '',
+) -> bool:
+    """Detect explicit affirmative commit requests when no commit has landed yet."""
+    if turn_committed:
+        return False
+    turn_text = str(stripped_turn_text or '').strip()
+    if turn_text and _COMMIT_NEGATION_RE.search(turn_text):
+        # Respect explicit user override declining commit in this turn.
+        has_affirmative_turn = any(
+            not (_COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece) or _COMMIT_NEGATION_RE.search(piece))
+            and _COMMIT_REQUEST_RE.search(piece)
+            for piece in (c.strip() for c in re.split(r'[\n。；;，,]+', turn_text))
+            if piece
+        )
+        if not has_affirmative_turn:
+            return False
+    candidate = turn_text
+    if (
+        effective_turn_goal
+        and (
+            not candidate
+            or not goal_anchor.is_substantive_goal(candidate)
+            or goal_anchor.is_short_choice_approval(candidate)
+        )
+    ):
+        candidate = str(effective_turn_goal).strip()
+    if not candidate or teams.is_acceptance_query(candidate):
+        return False
+    for clause in re.split(r'[\n。；;，,]+', candidate):
+        piece = clause.strip()
+        if not piece:
+            continue
+        if _COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece):
+            continue
+        if _COMMIT_NEGATION_RE.search(piece):
+            continue
+        if _COMMIT_REQUEST_RE.search(piece):
+            return True
+    return False
 
 
 def _resolve_turn_started_at(root_sid, turn_start_seq, entries):
@@ -7423,9 +7957,6 @@ def _audit_closing_reply(
             )['has_failure_signal']
         else:
             has_failure_signal = True
-    explicit_full_verification = bool(
-        _FULL_VERIFY_DEMAND_RE.search(turn_user_text or '') or _FULL_VERIFY_DEMAND_RE.search(user_goal or '')
-    )
     has_passing_verification = (not has_failure_signal) and _receipts_have_passing_verification(
         receipt_entries,
         changed_files=attributed_changed_files,
@@ -7526,8 +8057,41 @@ def _audit_closing_reply(
     )
     last_snap = team_state.get('last_verified_snapshot')
     prior_snap_matches = isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap)
+    zero_side_effect = (
+        not executed_roles
+        and not attributed_changed_files
+        and not turn_committed
+        and not signals['heavy_ops_evidenced']
+    )
+    has_unmet_required = any(
+        item.get('required') and item.get('status') in ('pending', 'failed')
+        for item in active_items
+    )
+    is_short_or_continuation = (
+        not goal_anchor.is_substantive_goal(stripped_turn_text)
+        or goal_anchor.is_short_choice_approval(stripped_turn_text)
+        or len((stripped_turn_text or '').strip()) <= 8
+    )
+    has_turn_imperative = teams._has_imperative_execution_clause(stripped_turn_text or '')
+    has_turn_acceptance_mandate = bool(teams.extract_user_acceptance_items(stripped_turn_text or ''))
+    has_turn_delivery_obligation = bool(
+        heavy_delivery_request
+        or explicit_closing_request
+        or has_unmet_required
+        or has_turn_imperative
+        or has_turn_acceptance_mandate
+        or (is_short_or_continuation and not pure_query and not discussion_or_planning)
+    )
+    is_zero_obligation_turn = bool(zero_side_effect and not has_turn_delivery_obligation)
+    turn_full_verify = (not pure_query) and bool(_FULL_VERIFY_DEMAND_RE.search(stripped_turn_text or ''))
+    inherit_goal_full_verify = (not is_zero_obligation_turn) and bool(_FULL_VERIFY_DEMAND_RE.search(user_goal or ''))
+    explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
+        'turn_user_prompt': stripped_turn_text,
+        'user_goal': user_goal,
+        'has_task_imperative': has_turn_imperative,
+        'has_delivery_activity': bool(executed_roles or attributed_changed_files or turn_committed),
         'executed_roles': executed_roles,
         'changed_files': attributed_changed_files,
         'workspace_changed': workspace_changed,
@@ -7537,11 +8101,11 @@ def _audit_closing_reply(
         'discussion_or_planning': discussion_or_planning,
         'heavy_delivery_request': heavy_delivery_request,
         'has_evidenced_heavy_delivery': bool(signals['heavy_ops_evidenced']),
-        'heavy_delivery': final_gate.has_heavy_delivery_signal(
+        'heavy_delivery': False if is_zero_obligation_turn else final_gate.has_heavy_delivery_signal(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
         'has_skip_or_warning_signal': signals['has_skip_or_warning_signal'],
-        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims),
+        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and not is_zero_obligation_turn,
         'explicit_closing_request': explicit_closing_request,
         'claims_completion': bool(_COMPLETION_CLAIM_RE.search(_UNFINISHED_CLAIM_RE.sub('', draft))),
         'changed_file_count': changed_file_count,
@@ -7550,19 +8114,24 @@ def _audit_closing_reply(
         'explicit_full_verification': explicit_full_verification,
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
+        'has_heterogeneous_review': _receipts_have_clean_heterogeneous_review(receipt_entries, roles),
+        'commit_requested_uncommitted': _turn_requests_uncommitted_commit(
+            stripped_turn_text, turn_committed, effective_turn_goal=effective_turn_goal,
+        ),
         'turn_committed': turn_committed,
         'read_only_investigation_only': read_only_investigation_only,
         'prior_tree_verified': prior_snap_matches,
     }
     gate_mode = final_gate.classify_gate_mode(team_cfg, turn_ctx)
-    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
-        return None
-
     tier_reason = gate_mode
     if hasattr(final_gate, 'explain_gate_mode'):
         explained_mode, reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
-        if explained_mode == gate_mode:
+        if explained_mode == gate_mode and reason:
             tier_reason = reason
+    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
+        if isinstance(result, dict) and isinstance(result.get('reply_meta'), dict) and tier_reason:
+            result['reply_meta']['final_gate_skip_reason'] = tier_reason
+        return None
 
     # A direct @role turn may have produced the evidence before the closing turn.
     # Recover it only after the current-turn trigger decision.
@@ -7583,19 +8152,36 @@ def _audit_closing_reply(
                 stripped_turn_text, user_goal, executed_delivery=True,
             )
 
-    coordinator_host = result['reply_meta'].get('host')
-    target = final_gate.resolve_gate_target(team_cfg, cwd, coordinator_host=coordinator_host, gate_mode=gate_mode)
+    reply_meta = result['reply_meta']
+    coordinator_host = reply_meta.get('aiden_gemini_origin_host') or reply_meta.get('host')
+    allow_aiden_full = not (
+        turn_ctx.get('previous_rejection')
+        or turn_ctx.get('has_failure_signal')
+        or turn_ctx.get('has_unbacked_heavy_claim')
+        or turn_ctx.get('has_skip_or_warning_signal')
+    )
+    gate_target_kwargs = {
+        'coordinator_host': coordinator_host,
+        'gate_mode': gate_mode,
+    }
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'allow_aiden_full'):
+        gate_target_kwargs['allow_aiden_full'] = allow_aiden_full
+    target = final_gate.resolve_gate_target(team_cfg, cwd, **gate_target_kwargs)
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
         'gate_tier': target.get('gate_tier', gate_mode), 'tier_reason': tier_reason,
         'same_family_fallback': target['same_family_fallback'],
-        **({k: target[k] for k in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from') if target.get(k)}),
+        **({
+            k: target[k]
+            for k in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from', 'aiden_unavailable_reason')
+            if target.get(k)
+        }),
     }
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
         active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
-        phase_label='终验门禁核对中', active_task_brief='正在以独立冷上下文核对验收清单与原始实测回执…',
+        phase_label='任务交付核对中', active_task_brief='正在对照任务目标与最终回复做轻量核对…',
         final_gate_state={'status': 'running', **audit_meta},
     )
     board.bump_event_seq()
@@ -7657,7 +8243,7 @@ def _audit_closing_reply(
     })
     if gate_diagnostics.get('model'):
         audit_meta['model'] = gate_diagnostics['model']
-    for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from'):
+    for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from', 'aiden_unavailable_reason'):
         if key in gate_diagnostics:
             if gate_diagnostics[key] is not None:
                 audit_meta[key] = gate_diagnostics[key]
@@ -7691,21 +8277,7 @@ def _audit_closing_reply(
             if item['required'] and item['status'] in ('pending', 'failed')
             and reviewed.get(item['item_key']) != (item['id'], item['updated_at'])
         ]
-        outstanding = []
-        if no_rework_progress:
-            for issue in last_rejection['meta'].get('hard_issues') or []:
-                key = issue.get('item_key') or ''
-                if issue['action_required'] == 'needs_execution' and (
-                    not key or (key in current_items and current_items[key]['status'] != 'waived')
-                ):
-                    outstanding.append(issue)
-        if outstanding:
-            audit = {
-                'verdict': 'REJECT',
-                'summary': '上一轮要求返修或补测，仍缺少新的执行回执。',
-                'hard_issues': outstanding,
-            }
-        elif changed_items:
+        if changed_items:
             audit = {
                 'verdict': 'REJECT',
                 'summary': '审查期间验收清单已更新，请按最新要求核对。',
@@ -7788,7 +8360,15 @@ def _audit_closing_reply(
             if stagnation_stop_loss else
             '已达到自动复核打回上限，上方已展示当前回复；你可直接采纳、继续追问，或在顶部验收清单中豁免/删除不适用项。'
         )
-    pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
+    has_disclosed_blocker = any(
+        isinstance(note, dict) and note.get('action_required') == 'disclosed_blocker'
+        for note in (audit_meta.get('advisory_notes') or ())
+    )
+    if verdict == 'PASS' and has_disclosed_blocker:
+        audit_meta['disclosed_blocker_pass'] = True
+        pass_title = '终验放行 · 附已披露卡点'
+    else:
+        pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
     title = {
         'PASS': pass_title,
         'REJECT': '终验门禁拦截打回',
@@ -7808,7 +8388,7 @@ def _audit_closing_reply(
     }
     if verdict == 'PASS':
         state_updates['recent_review_history'] = {}
-    if verdict == 'PASS' and (receipts or audit_meta.get('passed_items')):
+    if verdict == 'PASS' and not has_disclosed_blocker and (receipts or audit_meta.get('passed_items')):
         snap = _capture_verified_repo_snapshot(cwd)
         if snap is not None:
             current_receipts = [
@@ -7938,6 +8518,17 @@ def _entry_coordinator_missing_review_bounce(
     if last_user_confirm_seq > delegated_write_seq:
         return None
     if _receipts_have_clean_independent_review(receipt_entries, roles):
+        return None
+    if (
+        team_policy.is_pure_low_risk_asset_changes(delegated_changed_files, allow_svg_and_readme=False)
+        and not _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+        and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=delegated_changed_files,
+            changed_file_count=len(delegated_changed_files),
+            after_seq=delegated_write_seq,
+        )
+    ):
         return None
 
     writers = set(write_role_ids or ())
@@ -8134,44 +8725,81 @@ def _coordinator_question_tool_name(role):
 
 
 _WORKFLOW_REQUEST_EVENT = re.compile(
-    r'^<larkai-workflow-request>([A-Za-z0-9_-]{24})(?:_resume_\d+)?</larkai-workflow-request>(?:\s|$)'
+    r'^<larkai-workflow-request>([A-Za-z0-9_-]{8,200})</larkai-workflow-request>(?:\s|$)'
 )
-_WORKFLOW_RESULT_EVENT = re.compile(r"""\bworkflow_result\.py['"`]?\s+['"`]?([A-Za-z0-9_-]{24})(?![\w-])""")
+_WORKFLOW_RESULT_EVENT = re.compile(
+    r"""\bworkflow_result\.py['"`]?[ \t]+['"`]?([A-Za-z0-9_-]{8,200})(?![A-Za-z0-9_-])"""
+)
 _WORKFLOW_SUBMISSION_RECEIPT = re.compile(
-    r'(?m)^[ \t]*(?:[-*] +)?(?:'
-    r'(?:正式|本轮)?(?:材料|产物)已(?:正式|成功)?提交'
-    r'|已(?:按流程|正式|成功)?提交(?:(?:本轮|正式)[^。\n]{0,28}?)?(?:材料|产物))'
-    r'[。.!！,，、(（]?\s*(?:本轮结束后系统将更新|(?:需求推进)?文档(?:正在|仍在)?更新)'
+    r'(?:(?:材料|产物)\s*已(?:正式|成功)?提交'
+    r'|已(?:通过[^。！？\n]{0,30}?)?(?:按流程|正式|成功)?提交[^。！？\n]{0,40}?(?:材料|产物))'
+    r'[^。！？\n]{0,48}[。.!！,，、(（]?\s*'
+    r'(?:本轮结束后系统将更新|(?:需求推进)?文档(?:正在|仍在|已)?更新)'
+    r'|\brevision_id\s*=\s*\d+\s*正式提交后[^。！？\n]{0,48}本轮提交窗口已关闭'
 )
-_WORKFLOW_SUBMISSION_SUCCESS = re.compile(r'提交成功|已(?:成功|正式)?提交|已接收|材料已提交|退出码\s*[:：=]?\s*0\b')
+_WORKFLOW_EXIT_CODE = r'(?:退出码|exit(?:ed\s+with)?\s+code)\s*[:：=]?\s*'
+_WORKFLOW_SUBMISSION_SUCCESS = re.compile(
+    r'提交成功|已(?:成功|正式|按流程)?提交|(?:材料|产物)已接收|'
+    + _WORKFLOW_EXIT_CODE + r'0(?![A-Za-z0-9_.+-])',
+    re.IGNORECASE,
+)
+_WORKFLOW_SUBMISSION_PENDING_OR_FAILED = re.compile(
+    r'(?:未(?:能|完成)?|没有)(?:正式|成功|按流程)?(?:提交|更新|接收)'
+    r'|(?:未见|未找到|缺少)提交(?:成功)?回执'
+    r'|提交(?:失败|未成功|(?:状态)?待(?:核验|确认))|待确认是否提交'
+    r'|(?:请|准备|计划|待|需要|仍需|等待|正在)(?:先|再)?(?:正式|重新)?(?:提交|执行|运行|核验)'
+    r'|' + _WORKFLOW_EXIT_CODE + r'[+-]?0*[1-9][0-9]*',
+    re.IGNORECASE,
+)
 
 
 def _workflow_result_already_submitted(turn_prompt, draft, entries):
-    """Use this dispatch's coordinator receipts or closing draft without querying the workflow service."""
+    """Read current-dispatch submission receipts without querying the workflow service."""
     match = _WORKFLOW_REQUEST_EVENT.match(turn_prompt)
     if not match:
         return False
-    event_id = match[1]
-    replies = [
-        entry['text'] for entry in entries
-        if entry['entry_kind'] == 'role_reply' and entry['meta'].get('is_coordinator') is True
-    ]
-    for reply in (draft, *replies):
-        mentioned_events = set(_WORKFLOW_RESULT_EVENT.findall(reply))
-        if (not mentioned_events or mentioned_events == {event_id}) and _WORKFLOW_SUBMISSION_RECEIPT.search(reply):
-            return True
-        for line in reply.splitlines():
-            if event_id in _WORKFLOW_RESULT_EVENT.findall(line) and _WORKFLOW_SUBMISSION_SUCCESS.search(line):
+    # Continuation dispatches carry the attempt suffix. Submissions use the base event ID.
+    event_id = re.sub(r'(?<=[A-Za-z0-9_-]{8})_resume_[0-9]+$', '', match[1])
+    event_mention = re.compile(rf'(?<![A-Za-z0-9_-]){re.escape(event_id)}(?![A-Za-z0-9_-])')
+    replies = [(draft, True)]
+    replies.extend(
+        (entry['text'], entry['meta'].get('is_coordinator') is True)
+        for entry in entries
+        if entry['entry_kind'] == 'role_reply' and not entry['meta'].get('delegated_to')
+    )
+    for reply, is_coordinator in replies:
+        allow_closing_receipt = is_coordinator and set(_WORKFLOW_RESULT_EVENT.findall(reply)) <= {event_id}
+        previous_line = ''
+        for raw_line in reply.splitlines():
+            line = raw_line.replace('**', '').replace('`', '')
+            if _WORKFLOW_SUBMISSION_PENDING_OR_FAILED.search(line):
+                previous_line = ''
+                continue
+            if allow_closing_receipt and _WORKFLOW_SUBMISSION_RECEIPT.search(previous_line + '\n' + line):
+                return True
+            if line.strip():
+                previous_line = line
+            if not event_mention.search(line):
+                continue
+            command_events = set(_WORKFLOW_RESULT_EVENT.findall(raw_line))
+            if command_events <= {event_id} and (
+                _WORKFLOW_SUBMISSION_SUCCESS.search(line) or (command_events and '已接收' in line)
+            ):
                 return True
     return False
 
 
-def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt):
+def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt, role=None):
+    reply_meta = result['reply_meta']
+    host = reply_meta.get('host') or (role or {}).get('host')
+    # Claude's CLI routes AskUserQuestion through the host hook; Codex CLI runs app-server with request_user_input.
+    harness = result.get('actual_harness')
+    interactive = bool(harness) and (harness != 'cli' or host in {'claude', 'codex'})
     if (
         not has_budget or not audit or audit['gate_verdict'] != 'PASS' or not audit.get('advisory_only')
         or (audit.get('eval_snapshot') or {}).get('worktree_deploy_deferred')
         or 'queued_local_install' in (audit.get('active_rule_packs') or ())
-        or result.get('actual_harness') in (None, '', 'cli') or not result['reply_meta'].get('is_coordinator')
+        or not interactive or not reply_meta.get('is_coordinator')
     ):
         return False
     if not final_gate.actionable_user_waiver_issues(audit.get('advisory_notes')):
@@ -8218,6 +8846,7 @@ def _gate_rework_instruction(audit, role):
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
         'needs_user_waiver': f'确需豁免时通过 {_coordinator_question_tool_name(role)} 解释原因并请用户明确裁决',
+        'disclosed_blocker': '若属客观无法继续的外部卡点或未达标实验，请在回复中完整如实披露并交由用户决策',
     }
     lines = [
         '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。',
@@ -8251,13 +8880,107 @@ def _normalize_routing_meta(raw):
     level = teams.normalize_role_level(raw.get('level'))
     action = teams.normalize_action_mode(raw.get('action_mode'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
+    esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
+    auto_chained_from = ' '.join(str(raw.get('auto_chained_from') or '').split())[:64].strip()
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
         **({'escalate': True} if raw.get('escalate') is True else {}),
+        **({'confirm_design': raw['confirm_design']} if isinstance(raw.get('confirm_design'), bool) else {}),
+        **({'escalation_reason': esc_reason} if esc_reason else {}),
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
+        **({'auto_chained_from': auto_chained_from} if auto_chained_from else {}),
     }
+
+
+_MUTATING_OPS_RE = re.compile(
+    r'(?:部署|发布|上线|安装|打包|构建|重启|启动服务|停服|下线|回滚|迁移|写入|修改|更新|删除|清理|'
+    r'提交|推送|合入|合并|配置变更|改写|'
+    r'\b(?:deploy|install|release|restart|build|commit|push|merge|write|modify|update|delete|remove|migrate|apply|patch|edit|seed)\b)',
+    re.IGNORECASE,
+)
+
+
+_OPS_CLAUSE_SPLIT_RE = re.compile(r'[\n。；;，,（）()]')
+_OPS_LEADING_PROHIBITION_RE = re.compile(
+    r'^(?:(?:请|务必|严格|切记|并且|并|且)?'
+    r'(?:严禁|禁止|不得|不可(?:执行)?|不要|勿|切勿|不能|无需|不必|不用|不触发|不执行|不进行|'
+    r'不改|不写|不删|不做|不重启|不部署|不修改|无(?:任何)?写))'
+    r'|^(?:(?:please\s+)?(?:do\s+not|don[\'’]?t|must\s+not|never|avoid|without|no)\b)',
+    re.IGNORECASE,
+)
+_OPS_INLINE_PROHIBITION_TAIL_RE = re.compile(
+    r'(?:严禁|禁止|不得|不要|勿|切勿|不触发|不执行|不修改|不改|不写|不删|不重启|不部署|'
+    r'\b(?:do\s+not|don[\'’]?t|must\s+not|never|without\s+(?:modifying|editing|writing|restarting|deploying|changing))\b).*$',
+    re.IGNORECASE,
+)
+_OPS_PASSIVE_OBJECT_RE = re.compile(
+    r'(?:查看|核查|检查|读取|查询|排查|统计|确认|比对|对照|审计|观测|获取|拉取|列出)'
+    r'[^\n。；;，,]{0,18}'
+    r'(?:修改|更新|变更|部署|发布|重启|构建|提交|推送|合并|删除|写入)'
+    r'(?:记录|日志|历史|状态|时间|版本|配置|开关|结果|情况|差异|列表|信息|脚本|问题|原因|报错|异常|流程|步骤|命令|输出)'
+)
+_OPS_READONLY_GIT_RE = re.compile(
+    r'\bgit\s+(?:status|diff|log|show|rev-parse|ls-files|branch\s+-[a-z]*l)\b',
+    re.IGNORECASE,
+)
+
+
+def _ops_brief_requests_mutation(brief: str) -> bool:
+    """Return True only when an `ops` brief has an affirmative mutation directive outside prohibitions."""
+    if not isinstance(brief, str) or not brief.strip():
+        return False
+    for raw_clause in _OPS_CLAUSE_SPLIT_RE.split(brief):
+        clause = raw_clause.strip()
+        if not clause or _OPS_LEADING_PROHIBITION_RE.match(clause):
+            continue
+        clause = _OPS_INLINE_PROHIBITION_TAIL_RE.sub('', clause).strip()
+        if not clause:
+            continue
+        clause = _OPS_PASSIVE_OBJECT_RE.sub(' ', clause)
+        clause = _OPS_READONLY_GIT_RE.sub(' ', clause)
+        if _MUTATING_OPS_RE.search(clause):
+            return True
+    return False
+
+
+_QA_OBSERVATION_ROLE_IDS = frozenset({'qa', 'browser-qa', 'device-qa'})
+_QA_OBSERVATION_OPS_RE = re.compile(
+    r'(?:真机|云真机|验机|测试机|设备|推送|通知栏|logcat|adb|hdc|截图|观测|观察|复现|强杀|杀掉|冷启|实机)',
+    re.IGNORECASE,
+)
+_REPO_OR_PROD_MUTATION_RE = re.compile(
+    r'(?:部署|发布|上线|覆盖安装|本机安装|修改源码|改代码|修改配置|重启服务|停服|下线|回滚|迁移|'
+    r'git\s+(?:commit|push|merge|reset|checkout)|'
+    r'\b(?:deploy|release|rollback|migrate|commit|push|merge)\b)',
+    re.IGNORECASE,
+)
+
+
+def _is_mutating_delegation(routed_role, routing_meta, brief):
+    """Return True when a delegation is expected to modify repo code or mutate production/service state."""
+    role = routed_role if isinstance(routed_role, dict) else {}
+    routing = routing_meta if isinstance(routing_meta, dict) else {}
+    action = teams.normalize_action_mode(routing.get('action_mode') or role.get('action_mode'))
+    perm = str(role.get('permission_mode') or '').strip().lower()
+    role_id = teams.base_role_id(str(role.get('id') or '').strip())
+    if action in {'research', 'plan', 'review'}:
+        return False
+    if action == 'code':
+        return True
+    if perm == 'read_only':
+        return False
+    if role_id in _QA_OBSERVATION_ROLE_IDS and not _REPO_OR_PROD_MUTATION_RE.search(brief or ''):
+        return False
+    if action == 'ops':
+        brief_text = brief or ''
+        if _QA_OBSERVATION_OPS_RE.search(brief_text) and not _REPO_OR_PROD_MUTATION_RE.search(brief_text):
+            return False
+        return _ops_brief_requests_mutation(brief_text)
+    if perm == 'write':
+        return True
+    return False
 
 
 def _normalize_delegation_tuple(item, *, include_parallel=False, include_routing=False):
@@ -8342,12 +9065,11 @@ def _apply_level_and_mode_routing(
 
     if action == 'research':
         # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
-        # only the mode-specific constraints apply. A writable role gets a separate binding so the read-only
-        # research session never replaces its normal worker session.
-        if role.get('permission_mode') != 'read_only':
-            role['worker_binding_role_id'] = f"{role['id']}#research"
+        # per-turn read-only sandbox/hooks isolate the research turn without polluting subsequent write turns,
+        # so non-coordinator roles reuse their persistent slot (and KV cache) unless custom routing changes
+        # host or model. Coordinator self-research is still isolated to `<id>#research` in `_run_team_role_step`.
         role.update(permission_mode='read_only', archive_mode='read_only',
-                    session_policy='fresh', phase_label='只读调研')
+                    session_policy='reuse_within_turn', phase_label='只读调研')
         route = _normalize_research_route((team_cfg or {}).get('research_route'))
         if route['mode'] == 'custom':
             if route['host'] != role['host'] or route['model'] != (role.get('model') or ''):
@@ -8357,7 +9079,8 @@ def _apply_level_and_mode_routing(
     elif action == 'plan':
         role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
     elif action == 'review':
-        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+        role.setdefault('worker_binding_role_id', f"{role['id']}#review")
+        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='reuse_within_turn',
                     review_gate=True, phase_label='代码审查')
     elif action == 'ops':
         if role.get('permission_mode') == 'write':
@@ -8376,8 +9099,8 @@ def _apply_level_and_mode_routing(
     return role
 
 
-_LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
-_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less')
+_LOW_RISK_DOC_EXTS = ('.md', '.mdx', '.markdown', '.txt', '.rst', '.adoc')
+_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less', '.svg')
 _LOW_RISK_TEST_SUFFIXES = ('_test.py', '_test.go', '_test.rs')
 _LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 _MICRO_CODE_PATH_RE = re.compile(
@@ -8390,35 +9113,7 @@ _MICRO_CODE_PATH_RE = re.compile(
 
 def _is_low_risk_asset_path(path):
     """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
-    clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
-    if not clean or clean.endswith('/'):
-        return False
-    lower = clean.lower()
-    basename = clean.rsplit('/', 1)[-1]
-    lower_base = basename.lower()
-    in_test_dir = (
-        lower.startswith('tests/')
-        or '/tests/' in lower
-        or lower.startswith('__tests__/')
-        or '/__tests__/' in lower
-    )
-    if '.' not in basename and not in_test_dir:
-        return False
-    if final_gate.is_high_risk_path(clean) or final_gate.has_sensitive_changes([clean]):
-        return False
-    if in_test_dir:
-        return True
-    if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
-        return True
-    if '.test.' in lower_base or '.spec.' in lower_base:
-        return True
-    if basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
-        return True
-    if lower_base.endswith(_LOW_RISK_DOC_EXTS) or lower_base.endswith(_LOW_RISK_STYLE_EXTS):
-        return True
-    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
-        return True
-    return False
+    return team_policy.is_low_risk_asset_path(path, allow_svg_and_readme=True)
 
 
 def _is_low_risk_micro_code_path(path):
@@ -8469,41 +9164,70 @@ def _is_deterministic_routine_ops(brief: str, *, is_revision: bool = False) -> b
     return bool(_OPS_DETERMINISTIC_ROUTINE_RE.search(text))
 
 
-def _has_active_review_revise(review_history) -> bool:
-    """Return True when any tracked review slice still has an unresolved REVISE verdict."""
+def _has_active_review_revise(review_history, *, scope_paths=None, slice_label=None, cwd=None) -> bool:
+    """Return True when tracked review history still has an unresolved REVISE verdict matching target scope."""
     if not isinstance(review_history, dict):
         return False
-    return any(
-        isinstance(v, dict) and str(v.get('verdict') or '').strip().upper() == 'REVISE'
-        for v in review_history.values()
-    )
+    target_files = set(_normalize_review_rel_paths(scope_paths, cwd=cwd))
+    clean_slice = str(slice_label).strip() if slice_label else ''
+    for key, entry in review_history.items():
+        if not isinstance(entry, dict) or str(entry.get('verdict') or '').strip().upper() != 'REVISE':
+            continue
+        if not target_files:
+            return True
+        rev_files = set(_normalize_review_rel_paths(
+            entry.get('unresolved_files') or entry.get('reviewed_files'),
+            cwd=cwd,
+        ))
+        key_slice = str(key).split(':', 1)[-1].strip()
+        if not rev_files or (target_files & rev_files) or (clean_slice and clean_slice == key_slice):
+            return True
+    return False
+
+
+def _is_aiden_code_rework(
+    review_history,
+    *,
+    scope_paths=None,
+    slice_label=None,
+    brief='',
+    gate_rejects=0,
+    turn_written_files=None,
+    cwd=None,
+) -> bool:
+    """Return True when a 1-2:code dispatch is reworking prior code rather than starting a fresh slice."""
+    if _has_active_review_revise(
+        review_history, scope_paths=scope_paths, slice_label=slice_label, cwd=cwd,
+    ):
+        return True
+    if _REVISION_BRIEF_RE.search(brief or ''):
+        return True
+    if int(gate_rejects or 0) > 0:
+        target_files = set(_normalize_review_rel_paths(scope_paths, cwd=cwd))
+        if not target_files:
+            return True
+        written = set(_normalize_review_rel_paths(turn_written_files, cwd=cwd))
+        if target_files & written:
+            return True
+    return False
+
+
+_LEGACY_TIERED_RESEARCH_ROUTE = team_policy.LEGACY_TIERED_RESEARCH_ROUTE
 
 
 def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
-    """Route Codex @1-2 (ops / first-round code) and @qa through Aiden 6.1 when configured."""
-    if routed.get('host') != 'codex':
+    """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
+    resolved = team_policy.resolve_step_route(
+        routed,
+        action_mode=action,
+        is_rework=is_rework,
+        codex_cli_available=_is_codex_cli_available(),
+    )
+    if isinstance(routed, dict):
+        routed.clear()
+        routed.update(resolved)
         return routed
-    base_id = teams.base_role_id(routed.get('id') or '')
-    if base_id not in {'1-2', 'qa'}:
-        return routed
-    current_model = (routed.get('model') or '').strip()
-    if current_model not in {'', 'gpt-6.2-sol'}:
-        return routed
-    if base_id == '1-2' and action == 'code' and bool(is_rework):
-        if app_server_bridge._read_aiden_gw_config():
-            routed['model'] = current_model or 'gpt-6.2-sol'
-            routed['aiden_61_rework_escalated'] = True
-        return routed
-    route = app_server_bridge.resolve_aiden_61_route(official_model=current_model or 'gpt-6.2-sol')
-    if isinstance(route, dict) and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER and route.get('model'):
-        routed['model'] = route['model']
-        routed['aiden_route_tier'] = route.get('tier')
-        if route.get('fallback_from'):
-            routed['aiden_fallback_from'] = route['fallback_from']
-    elif isinstance(route, dict) and route.get('fallback_from'):
-        routed['aiden_route_tier'] = 'official'
-        routed['aiden_fallback_from'] = route['fallback_from']
-    return routed
+    return resolved
 
 
 def _route_dynamic_delegation(
@@ -8565,6 +9289,7 @@ def _route_dynamic_delegation(
         and role['id'] == '2-1'
         and explicit_effort not in {'high', 'xhigh', 'max'}
         and explicit_level != '2-1'
+        and routing.get('auto_chained_from') != 'review_revise'
         and team_cfg
     ):
         scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
@@ -8625,6 +9350,8 @@ def _route_dynamic_delegation(
     auto_shards = _safe_nonneg_int(routing.get('auto_review_shards'))
     if auto_shards > 0:
         routed['auto_review_shards'] = auto_shards
+    if routing.get('auto_chained_from'):
+        routed['auto_chained_from'] = routing['auto_chained_from']
     if review_routed_from:
         routed['worker_binding_role_id'] = '2-2#review'
         routed['review_routed_from'] = review_routed_from
@@ -8774,6 +9501,7 @@ def _prepare_review_step_context(
             'review_tier': None,
             'review_diff_mode': None,
             'review_diff_truncated': False,
+            'review_snapshot_incremental': False,
             'review_warm_skipped_reason': None,
         }
     rkey = _review_slice_key(slice_label, scope_paths)
@@ -8880,15 +9608,20 @@ def _prepare_review_step_context(
             elif used_warm_bindings is not None:
                 used_warm_bindings.add(candidate_binding)
 
-    is_incremental_rereview = bool(warm_eligible or warm_skipped_reason == 'cache_expired')
+    prev_snapshot_sha = str(prev_rev.get('snapshot_tree_sha') or '').strip() if isinstance(prev_rev, dict) else ''
+    is_incremental_rereview = bool(
+        warm_eligible or warm_skipped_reason == 'cache_expired' or (review_round >= 2 and prev_snapshot_sha)
+    )
+    use_snapshot_incremental = bool(is_incremental_rereview and prev_snapshot_sha)
     if is_incremental_rereview:
-        diff_base_ref = prev_rev.get('head_sha') or turn_start_head
+        prev_head_sha = prev_rev.get('head_sha') if isinstance(prev_rev, dict) else ''
+        diff_base_ref = prev_snapshot_sha or prev_head_sha or turn_start_head
         target_files = _turn_changed_files_since(
             root_sid,
             prev_rev.get('last_review_seq') or 0,
             scope_paths=scope_paths,
             cwd=gate_cwd,
-            base_ref=diff_base_ref,
+            base_ref=prev_head_sha or turn_start_head,
             fallback=not bool(scope_paths),
         )
         evidence_since_seq = prev_rev.get('last_review_seq') or turn_start_seq
@@ -8910,13 +9643,20 @@ def _prepare_review_step_context(
         target_files = _normalize_review_rel_paths(scope_paths, cwd=gate_cwd)
 
     objective_evidence = _collect_review_objective_evidence(root_sid, evidence_since_seq)
+    diff_packet_kwargs = {
+        'base_ref': diff_base_ref,
+        'objective_evidence': objective_evidence or None,
+    }
+    if _accepts_kwarg(review_guard.build_function_context_diff_packet, 'is_incremental_snapshot'):
+        diff_packet_kwargs['is_incremental_snapshot'] = use_snapshot_incremental
     diff_context, diff_meta = review_guard.build_function_context_diff_packet(
         gate_cwd,
         target_files,
-        base_ref=diff_base_ref,
-        objective_evidence=objective_evidence or None,
+        **diff_packet_kwargs,
     )
-    if target_files:
+    if use_snapshot_incremental and diff_meta.get('mode') == 'incremental_empty':
+        eff_file_count, eff_lines = (0, 0)
+    elif target_files:
         eff_file_count, eff_lines = _measure_paths_change_scope(
             gate_cwd, target_files, base_ref=diff_base_ref,
         )
@@ -8946,7 +9686,30 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
-    if recommended_effort == 'medium' and not effort_override:
+    effective_role = team_policy.resolve_step_route(
+        effective_role,
+        action_mode='review',
+        review_tier=review_tier,
+        all_low_risk_assets=bool(tier_info.get('all_low_risk_assets')),
+        review_round=review_round,
+        warm_eligible=warm_eligible,
+        explicit_effort=effort_override,
+        codex_cli_available=_is_codex_cli_available(),
+    )
+    aiden_light_offloaded = bool(effective_role.get('review_aiden_offloaded'))
+    if aiden_light_offloaded:
+        resolved_model = effective_role.get('model')
+        effective_codex = _normalize_codex_model_effort(
+            board, resolved_model, effective_role.get('effort'),
+        )
+        effective_role.update(
+            model=effective_codex[0] or resolved_model,
+            effort=effective_codex[1] or 'medium',
+        )
+
+    if not aiden_light_offloaded and recommended_effort == 'medium' and not effort_override:
+        if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
+            effective_role['aiden_gemini_review_effort'] = 'medium'
         preserve_agy_warm_cache = False
         if warm_eligible and effective_role.get('host') == 'antigravity' and not callable(worker_executor):
             _, _, agy_detail = check_native_harness_ready(board, 'antigravity')
@@ -8966,6 +9729,7 @@ def _prepare_review_step_context(
     effective_role['review_tier'] = review_tier
     effective_role['review_diff_mode'] = diff_meta.get('mode')
     effective_role['review_diff_truncated'] = bool(diff_meta.get('truncated'))
+    effective_role['review_snapshot_incremental'] = bool(use_snapshot_incremental)
     effective_role['review_warm_skipped_reason'] = warm_skipped_reason or None
 
     return {
@@ -8983,6 +9747,7 @@ def _prepare_review_step_context(
         'review_tier': review_tier,
         'review_diff_mode': diff_meta.get('mode'),
         'review_diff_truncated': bool(diff_meta.get('truncated')),
+        'review_snapshot_incremental': bool(use_snapshot_incremental),
         'review_warm_skipped_reason': warm_skipped_reason or None,
     }
 
@@ -9017,12 +9782,14 @@ def _record_review_history_entry(
     )
     merged_files = _normalize_review_rel_paths([*(scope_paths or ()), *(reviewed_files or ())], cwd=cwd)
     last_findings = str(sub_res.get('clean_reply') or '').strip()[:700] if verdict == 'REVISE' else ''
+    snap_fn = getattr(review_guard, 'capture_worktree_snapshot_tree', None)
     if rkey in review_history and (
         warm_reuse
         or str(review_history[rkey].get('verdict') or '').strip().upper() == 'REVISE'
     ):
         existing_files = _normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd)
         combined_files = list(dict.fromkeys([*existing_files, *merged_files]))
+        snapshot_tree_sha = snap_fn(cwd, combined_files) if (cwd and combined_files and callable(snap_fn)) else ''
         review_history[rkey]['last_review_seq'] = max(
             int(review_history[rkey].get('last_review_seq') or 0),
             reply_seq,
@@ -9031,23 +9798,52 @@ def _record_review_history_entry(
         review_history[rkey]['review_count'] = int(review_history[rkey].get('review_count') or 0) + 1
         review_history[rkey]['verdict'] = verdict
         review_history[rkey]['reviewed_files'] = combined_files
+        review_history[rkey]['unresolved_files'] = list(combined_files) if verdict == 'REVISE' else []
         review_history[rkey]['last_findings'] = last_findings
         review_history[rkey]['recorded_at'] = time.time()
         if resolved_head:
             review_history[rkey]['head_sha'] = resolved_head
         else:
             review_history[rkey].setdefault('head_sha', '')
+        if snapshot_tree_sha:
+            review_history[rkey]['snapshot_tree_sha'] = snapshot_tree_sha
+        else:
+            review_history[rkey].setdefault('snapshot_tree_sha', '')
     else:
+        snapshot_tree_sha = snap_fn(cwd, merged_files) if (cwd and merged_files and callable(snap_fn)) else ''
         review_history[rkey] = {
             'binding_role_id': actual_binding_id,
             'last_review_seq': reply_seq,
             'review_count': 1,
             'verdict': verdict,
             'reviewed_files': merged_files,
+            'unresolved_files': list(merged_files) if verdict == 'REVISE' else [],
             'head_sha': resolved_head,
+            'snapshot_tree_sha': snapshot_tree_sha,
             'last_findings': last_findings,
             'recorded_at': time.time(),
         }
+    if verdict == 'PASS':
+        pass_files = set(_normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd))
+        for other_key, entry in review_history.items():
+            if (
+                other_key == rkey
+                or not isinstance(entry, dict)
+                or str(entry.get('verdict') or '').strip().upper() != 'REVISE'
+            ):
+                continue
+            unresolved = _normalize_review_rel_paths(
+                entry.get('unresolved_files') or entry.get('reviewed_files'),
+                cwd=cwd,
+            )
+            if not pass_files or (unresolved and set(unresolved).issubset(pass_files)):
+                entry['verdict'] = 'SUPERSEDED'
+                entry['unresolved_files'] = []
+                entry['superseded_by'] = rkey
+            elif unresolved and pass_files:
+                rem = [p for p in unresolved if p not in pass_files]
+                if len(rem) < len(unresolved):
+                    entry['unresolved_files'] = rem
 
 
 def _persist_recent_review_history(root_sid, review_history):
@@ -9142,6 +9938,203 @@ def _run_team_subtasks(ctx, handles, run_worker, respond):
                 ctx.subtasks = []
 
 
+def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
+    """Collect specialist receipt entries from the current turn ledger."""
+    receipt_entries = []
+    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq):
+        if entry.get('entry_kind') != 'role_reply':
+            continue
+        rid = entry.get('role_id') or ''
+        meta = entry.get('meta') or {}
+        if meta.get('delegated_to'):
+            continue
+        is_coord_flag = meta.get('is_coordinator')
+        if is_coord_flag is True:
+            continue
+        if is_coord_flag is None:
+            is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
+            if rid == coordinator_role_id and not is_sub:
+                continue
+        receipt_entries.append(entry)
+    return receipt_entries
+
+
+def _build_auto_chain_wave_payload(wave_steps):
+    """Normalize completed wave steps into the schema expected by `team_policy.decide_auto_chain_next`."""
+    payload = []
+    for step_role, _brief, parallel_meta, sub_res, rev_ctx in wave_steps or ():
+        role = step_role or {}
+        p_meta = parallel_meta or {}
+        res = sub_res or {}
+        reply_meta = dict(res.get('reply_meta') or {})
+        raw_reply = str(res.get('raw_reply') or '')
+        clean_reply = str(res.get('clean_reply') or '')
+        step_status, _ = _step_status_and_progress(raw_reply or clean_reply, reply_meta)
+        has_wait_tag = bool(teams.parse_wait_directive(raw_reply or clean_reply))
+        worker_error = bool(reply_meta.get('worker_error'))
+        blocked_or_waiting = (step_status in {'blocked', 'waiting'}) or has_wait_tag
+        changed_files = _step_changed_files(res)
+        receipt = {
+            'role': role.get('id') or '',
+            'seq': res.get('seq') if isinstance(res.get('seq'), int) else 1,
+            'reply': raw_reply or clean_reply,
+            'changed_files': changed_files,
+            'meta': {
+                key: reply_meta[key]
+                for key in (
+                    'action_mode', 'permission_mode', 'review_gate',
+                    'worker_error', 'verdict', 'step_status',
+                )
+                if key in reply_meta
+            },
+        }
+        has_failure_signal = (
+            worker_error
+            or step_status == 'failed'
+            or bool(final_gate_evidence.extract_receipt_signals([receipt]).get('has_failure_signal'))
+        )
+        slice_label = (
+            teams.normalize_delegate_slice(p_meta.get('slice'))
+            or teams.normalize_delegate_slice(reply_meta.get('slice_label'))
+            or ''
+        )
+        scope_paths = list(
+            teams.normalize_delegate_scope(p_meta.get('scope'))
+            or teams.normalize_delegate_scope(reply_meta.get('scope_paths'))
+            or (rev_ctx or {}).get('reviewed_files')
+            or ()
+        )
+        payload.append({
+            'role_id': role.get('id') or '',
+            'mention': role.get('mention') or '',
+            'host': role.get('host') or reply_meta.get('host') or '',
+            'action_mode': reply_meta.get('action_mode') or role.get('action_mode') or '',
+            'permission_mode': reply_meta.get('permission_mode') or role.get('permission_mode') or '',
+            'review_gate': bool(role.get('review_gate') or reply_meta.get('review_gate')),
+            'changed_files': changed_files,
+            'slice_label': slice_label,
+            'scope_paths': scope_paths,
+            'verdict': res.get('verdict') or reply_meta.get('verdict'),
+            'verdict_reason': res.get('verdict_reason') or '',
+            'clean_reply': clean_reply,
+            'worker_error': worker_error,
+            'blocked_or_waiting': blocked_or_waiting,
+            'has_failure_signal': has_failure_signal,
+        })
+    return payload
+
+
+def _cancel_async_code_review(root_sid, *, reason='superseded'):
+    try:
+        from tatai.core import async_code_review
+        async_code_review.cancel_async_review(root_sid, reason=reason)
+    except Exception:
+        pass
+
+
+def _maybe_schedule_async_code_review(
+    board,
+    root_sid,
+    *,
+    team_cfg,
+    roles_by_id,
+    current_role,
+    closing_result,
+    cwd,
+    turn_start_seq,
+    turn_start_head,
+    user_goal,
+    turn_read_only=False,
+    prev_sig=None,
+):
+    """Fire-and-forget heterogeneous diff review for large tested code changes (never blocks closing)."""
+    if turn_read_only or not cwd:
+        return prev_sig
+    try:
+        from tatai.core import async_code_review
+    except Exception:
+        return prev_sig
+    if not hasattr(team_policy, 'should_trigger_async_code_review'):
+        return prev_sig
+    try:
+        receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+        closing_files = _step_changed_files(closing_result)
+        changed_files = list(closing_files)
+        for entry in receipt_entries:
+            changed_files.extend(_step_changed_files(entry.get('meta') or {}))
+        attributed_changed_files = list(dict.fromkeys(changed_files))
+        real_files = team_policy.real_code_files_for_async_review(attributed_changed_files)
+        if not real_files:
+            return prev_sig
+        real_file_set = set(real_files)
+        latest_code_write_seq = 0
+        writer_models = []
+        for idx, entry in enumerate(receipt_entries, start=1):
+            meta = entry.get('meta') or {}
+            step_real = team_policy.real_code_files_for_async_review(_step_changed_files(meta))
+            if not step_real:
+                continue
+            latest_code_write_seq = max(latest_code_write_seq, _receipt_seq(entry, idx))
+            role_cfg = roles_by_id.get(entry.get('role_id') or '', {})
+            model = meta.get('model') or role_cfg.get('model') or ''
+            host = meta.get('aiden_gemini_origin_host') or meta.get('host') or role_cfg.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        closing_real = [p for p in team_policy.real_code_files_for_async_review(closing_files) if p in real_file_set]
+        if closing_real:
+            rmeta = (closing_result or {}).get('reply_meta') or {}
+            model = rmeta.get('model') or current_role.get('model') or ''
+            host = rmeta.get('aiden_gemini_origin_host') or rmeta.get('host') or current_role.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles_by_id)
+        tests_passed = (not has_failure_signal) and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=real_files,
+            after_seq=latest_code_write_seq,
+        )
+        if not tests_passed and not has_failure_signal and closing_real:
+            cleaned_closing = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str((closing_result or {}).get('clean_reply') or ''))
+            tests_passed = bool(_PASSING_VERIFICATION_RE.search(cleaned_closing))
+        sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+        snapshot = async_code_review.capture_diff_snapshot(
+            cwd,
+            changed_files=attributed_changed_files,
+            turn_start_head=turn_start_head,
+        )
+        should_run, trigger_reason = team_policy.should_trigger_async_code_review(
+            changed_files=attributed_changed_files,
+            changed_lines=snapshot.get('changed_lines'),
+            tests_passed=tests_passed,
+            has_failure_signal=has_failure_signal,
+            sync_review_already_ran=sync_review_already_ran,
+            turn_read_only=turn_read_only,
+        )
+        if not should_run or not snapshot.get('diff_text'):
+            return prev_sig
+        sig = (
+            tuple(sorted(snapshot.get('real_code_files') or ())),
+            snapshot.get('head_sha') or '',
+            len(snapshot.get('diff_text') or ''),
+        )
+        if sig == prev_sig:
+            return prev_sig
+        async_code_review.schedule_async_code_review(
+            board,
+            root_sid,
+            team_cfg=team_cfg,
+            cwd=cwd,
+            snapshot=snapshot,
+            user_goal=user_goal,
+            writer_models=writer_models,
+            trigger_reason=trigger_reason,
+            turn_seq=turn_start_seq,
+        )
+        return sig
+    except Exception:
+        return prev_sig
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -9160,6 +10153,7 @@ def _run_dynamic_flow(
     stop_event=None,
     worker_executor=None,
     direct_mention=False,
+    design_gate_state=None,
 ):
     stop_event = stop_event if stop_event is not None else threading.Event()
     ctx = _active_run(root_sid) or _TeamRunContext(stop_event, 'dynamic')
@@ -9314,6 +10308,28 @@ def _run_dynamic_flow(
     with board.lock:
         gate_cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
     turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
+    raw_dg = frame if (isinstance(frame, dict) and any(
+        k in frame for k in (
+            'turn_commitment', 'design_confirmation_required',
+            'design_confirmed', 'design_confirmed_by_checkpoint', 'design_gate_reason',
+        )
+    )) else (design_gate_state if isinstance(design_gate_state, dict) else None)
+    if raw_dg is not None:
+        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED)
+        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+        raw_req = bool(raw_dg.get('design_confirmation_required'))
+        # Ignore legacy regex-guessed `plan_only` locks persisted before the first-principles cleanup.
+        design_confirmation_required = bool(raw_req and design_gate_reason not in {'', 'plan_only'})
+        design_confirmed = bool(raw_dg.get('design_confirmed'))
+        design_confirmed_by_checkpoint = bool(raw_dg.get('design_confirmed_by_checkpoint'))
+        if not design_confirmation_required and design_gate_reason == 'plan_only':
+            design_gate_reason = ''
+    else:
+        turn_commitment = teams.TURN_COMMITMENT_AUTHORIZED
+        design_confirmation_required = False
+        design_confirmed = False
+        design_confirmed_by_checkpoint = False
+        design_gate_reason = ''
 
     def checkpoint_progress():
         return {
@@ -9327,16 +10343,29 @@ def _run_dynamic_flow(
             'stage_budget_bypassed': stage_budget_bypassed,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
             'turn_start_head': turn_start_head,
+            'turn_commitment': turn_commitment,
+            'design_confirmation_required': design_confirmation_required,
+            'design_confirmed': design_confirmed,
+            'design_confirmed_by_checkpoint': design_confirmed_by_checkpoint,
+            'design_gate_reason': design_gate_reason,
         }
 
     state_lock = threading.RLock()
     gate_state = initial_state.get('final_gate_state') or {}
     write_role_ids = set()
+    turn_written_files = set()
 
     def track_writer(role_id, permission, changed, tracked_doc_fetch=()):
+        filtered_changed = _without_ephemeral_doc_fetch_changes(changed, tracked_doc_fetch)
         if (permission in {'write', 'standard'} and not initial_state.get('turn_read_only')
-                and _without_ephemeral_doc_fetch_changes(changed, tracked_doc_fetch)):
-            write_role_ids.add(role_id)
+                and filtered_changed):
+            with state_lock:
+                write_role_ids.add(role_id)
+                clean_paths = [
+                    p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p
+                    for p in filtered_changed
+                ]
+                turn_written_files.update(_normalize_review_rel_paths(clean_paths, cwd=gate_cwd))
 
     def track_step_writer(role, result):
         meta = result['reply_meta']
@@ -9371,10 +10400,7 @@ def _run_dynamic_flow(
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
-    last_bounced_review_seq = None
-    last_bounced_write_seq = None
-    bounced_review_ledger_seq = 0
-    last_bounced_verify_write_seq = None
+    async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
     allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
@@ -9383,6 +10409,7 @@ def _run_dynamic_flow(
     unanswered_followups = []
     probe_followup_images = []
     probe_rejections = 0
+    res = None
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
         guard = _MidTurnInjectionGuard()
@@ -9668,10 +10695,24 @@ def _run_dynamic_flow(
             can_del = bool(current_role.get('can_delegate')) and len(roles_by_id) > 1
             active_override = step_harness_override
             step_harness_override = None
+            design_gate_active = bool(
+                design_confirmation_required
+                and not design_confirmed
+                and not initial_state.get('turn_read_only')
+            )
+            coordinator_design_confirm_mode = bool(
+                design_gate_active
+                and (
+                    escalated_to_coordinator
+                    or current_role['id'] == coord_id
+                )
+            )
             exec_role = (
                 dict(current_role, action_mode='escalate', phase_label='升级总控')
                 if pending_escalation_takeover else current_role
             )
+            if coordinator_design_confirm_mode:
+                exec_role = dict(exec_role, permission_mode='read_only')
             _save_inflight_checkpoint(root_sid, {
                 'dynamic_resume_role_id': current_role['id'],
                 'dynamic_coordinator_role_id': None,
@@ -9706,13 +10747,14 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1),
+                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1 or design_gate_active),
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
                     state_lock=state_lock,
                     resume_attach=coord_attach,
                     inflight_attach_key=_worker_attach_key(current_role['id']),
+                    design_confirm_mode=coordinator_design_confirm_mode,
                 )
             except _HarnessUnavailablePause as pause:
                 return _record_harness_pause_checkpoint(
@@ -9839,7 +10881,7 @@ def _run_dynamic_flow(
                                     stage_exec_secs=stage_exec_secs, stage_uncached_tokens=stage_uncached_tokens,
                                     stage_budget_bypassed=stage_budget_bypassed,
                                     dynamic_review_history=review_history, turn_start_head=turn_start_head,
-                                    extra_fields={'pending_coordinator_summary': True},
+                                    extra_fields={**checkpoint_progress(), 'pending_coordinator_summary': True},
                                 )
                                 return _record_dynamic_pause_checkpoint(
                                     board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=pause_reason,
@@ -9850,82 +10892,47 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
+                if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
+                    if (
+                        res['seq'] is None
+                        and not allow_mermaid and mermaid_guard_bounces < 1
+                        and budget_hops < hop_budget and not _stage_budget_reached()
+                        and teams.contains_mermaid_fence(res['clean_reply'])
+                    ):
+                        mermaid_guard_bounces += 1
+                        pending_coordinator_summary = True
+                        current_prompt = _mermaid_rewrite_instruction(board, root_sid, current_role, mermaid_guard_bounces)
+                        continue
+                    res['reply_meta']['is_intermediate'] = False
+                    if res['seq'] is None:
+                        _commit_role_reply(
+                            board, root_sid, current_role, res,
+                            clear_active_worker=True, allow_mermaid=allow_mermaid,
+                        )
+                    teams.update_team_state(
+                        root_sid,
+                        last_turn_was_proposal=True,
+                        last_design_coordinator_role_id=current_role['id'],
+                    )
+                    return 'completed'
+                async_review_launched_sig = _maybe_schedule_async_code_review(
+                    board,
+                    root_sid,
+                    team_cfg=team_cfg,
+                    roles_by_id=roles_by_id,
+                    current_role=current_role,
+                    closing_result=res,
+                    cwd=gate_cwd,
+                    turn_start_seq=turn_start_seq,
+                    turn_start_head=turn_start_head,
+                    user_goal=user_goal or turn_user_text,
+                    turn_read_only=bool(initial_state.get('turn_read_only')),
+                    prev_sig=async_review_launched_sig,
+                )
                 if res['seq'] is not None:
                     return 'completed'
                 with ctx.lock:
                     ctx.phase = 'final_gate'
-                if gate_enabled and budget_hops < hop_budget and not _stage_budget_reached():
-                    missing_review = _entry_coordinator_missing_review_bounce(
-                        root_sid,
-                        team_cfg,
-                        current_role,
-                        entry_id=entry_id,
-                        coord_id=coord_id,
-                        turn_start_seq=turn_start_seq,
-                        write_role_ids=write_role_ids,
-                        last_bounced_review_seq=last_bounced_review_seq,
-                        last_bounced_write_seq=last_bounced_write_seq,
-                        allow_escalation=effective_allow_escalation,
-                    )
-                    if missing_review is not None:
-                        last_bounced_review_seq = missing_review['latest_review_seq']
-                        last_bounced_write_seq = missing_review['latest_write_seq']
-                        bounced_review_ledger_seq = teams.append_ledger_entry(
-                            root_sid,
-                            'system',
-                            '结单前检测到委派改码尚无独立只读审查回执，已退回主控先派发独立审查。',
-                            role_id=current_role['id'],
-                            meta={
-                                'missing_independent_review_guard': True,
-                                'latest_write_seq': missing_review['latest_write_seq'],
-                                'changed_files': missing_review['changed_files'][:12],
-                            },
-                        )
-                        board.bump_event_seq()
-                        pending_coordinator_summary = True
-                        current_prompt = missing_review['instruction']
-                        continue
-                    if gate_rejects == 0:
-                        ignored_review_bounce = False
-                        if bounced_review_ledger_seq > 0:
-                            post_bounce_worker = any(
-                                int(e.get('seq') or 0) > bounced_review_ledger_seq
-                                and e.get('entry_kind') == 'role_reply'
-                                and not (e.get('meta') or {}).get('delegated_to')
-                                and (e.get('meta') or {}).get('is_coordinator') is not True
-                                for e in teams.list_ledger_entries(root_sid, after_seq=bounced_review_ledger_seq)
-                            )
-                            ignored_review_bounce = not post_bounce_worker
-                        if not ignored_review_bounce:
-                            missing_verify = _coordinator_missing_verification_bounce(
-                                root_sid,
-                                team_cfg,
-                                current_role,
-                                turn_start_seq=turn_start_seq,
-                                last_bounced_verify_write_seq=last_bounced_verify_write_seq,
-                            )
-                            if missing_verify is not None:
-                                last_bounced_verify_write_seq = missing_verify['latest_write_seq']
-                                teams.append_ledger_entry(
-                                    root_sid,
-                                    'system',
-                                    (
-                                        '结单前检测到最新代码改动尚无通过验证回执，已退回主控先派发终端验证/回归。'
-                                        if missing_verify['reason'] == 'missing_terminal_verification'
-                                        else '结单前检测到未解决失败信号且缺少基线对照归因，已退回主控先修复或完成基线对照。'
-                                    ),
-                                    role_id=current_role['id'],
-                                    meta={
-                                        'missing_terminal_verification_guard': True,
-                                        'reason': missing_verify['reason'],
-                                        'latest_write_seq': missing_verify['latest_write_seq'],
-                                        'changed_files': missing_verify['changed_files'][:12],
-                                    },
-                                )
-                                board.bump_event_seq()
-                                pending_coordinator_summary = True
-                                current_prompt = missing_verify['instruction']
-                                continue
                 if (
                     not allow_mermaid and mermaid_guard_bounces < 1
                     and budget_hops < hop_budget and not _stage_budget_reached()
@@ -9944,7 +10951,8 @@ def _run_dynamic_flow(
                 if audit and audit['gate_verdict'] == 'PASS' and audit.get('advisory_only'):
                     waiver_entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
                     if _should_bounce_for_user_waiver_question(
-                        audit, res, waiver_entries, has_budget=budget_hops < hop_budget and not _stage_budget_reached(),
+                        audit, res, waiver_entries, role=current_role,
+                        has_budget=budget_hops < hop_budget and not _stage_budget_reached(),
                         workflow_prompt=(initial_state.get('last_user_prompt') or '') if coordinated_workflow else '',
                     ):
                         host_role = dict(current_role, host=res['reply_meta'].get('host') or current_role['host'])
@@ -9978,6 +10986,15 @@ def _run_dynamic_flow(
                 )
                 continue
             probe_rejections = 0
+            if (
+                isinstance(res, dict)
+                and res.get('design_confirm_requested')
+                and not design_confirmed_by_checkpoint
+                and not initial_state.get('turn_read_only')
+            ):
+                design_confirmation_required = True
+                design_confirmed = False
+                design_gate_reason = design_gate_reason or 'explicit_confirm_design'
             delegations = _expand_oversized_review_delegations(
                 delegations,
                 root_sid=root_sid,
@@ -9989,6 +11006,13 @@ def _run_dynamic_flow(
             )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
+                if (
+                    routing.get('confirm_design') is True
+                    and not design_confirmed_by_checkpoint
+                ):
+                    design_confirmation_required = True
+                    design_confirmed = False
+                    design_gate_reason = routing.get('escalation_reason') or 'explicit_confirm_design'
                 meta = _build_handoff_meta(
                     current_role, target, dict(target, action_mode='escalate', phase_label='升级总控'),
                     changed_files=res['changed_files'], effort_override=None,
@@ -10034,7 +11058,10 @@ def _run_dynamic_flow(
                         stage_budget_bypassed=stage_budget_bypassed,
                         dynamic_review_history=review_history,
                         turn_start_head=turn_start_head,
-                        extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
+                        extra_fields={
+                            **checkpoint_progress(),
+                            **({'hop_limit_kind': 'stage_budget'} if stage_budget_reached else {}),
+                        },
                     )
                     return _record_dynamic_pause_checkpoint(
                         board,
@@ -10058,7 +11085,7 @@ def _run_dynamic_flow(
                 not archive_preflight_retried
                 and not initial_state.get('turn_read_only')
                 and res.get('archive_mode') == 'coordinator_write'
-                and res.get('actual_harness') != 'cli'
+                and teams.supports_interactive_archive_binding(current_role.get('host'), res.get('actual_harness'))
                 and res.get('worker_sid')
                 and _should_call_archive_bridge(worker_executor)
             ):
@@ -10079,7 +11106,9 @@ def _run_dynamic_flow(
                             )
                 except Exception:
                     pass  # The optional archive bridge may be unavailable.
-                if isinstance(probe, dict) and (archive_context := probe.get('context')):
+                if isinstance(probe, dict) and (archive_context := (
+                    probe.get('context') or probe.get('block') or probe.get('stop_reason')
+                )):
                     deferred_orders = '\n'.join(
                         f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
                     )
@@ -10112,10 +11141,19 @@ def _run_dynamic_flow(
 
         def _route_item(idx):
             item = delegations[idx]
-            explicit_rework = bool(
-                _has_active_review_revise(review_history)
-                or gate_rejects > 0
-                or _REVISION_BRIEF_RE.search(item[1] or '')
+            item_parallel = item[6] or {}
+            scope_paths = item_parallel.get('scope') or item_parallel.get('scope_paths')
+            slice_label = item_parallel.get('slice') or item_parallel.get('slice_label')
+            with state_lock:
+                written_snapshot = set(turn_written_files)
+            explicit_rework = _is_aiden_code_rework(
+                review_history,
+                scope_paths=scope_paths,
+                slice_label=slice_label,
+                brief=item[1] or '',
+                gate_rejects=gate_rejects,
+                turn_written_files=written_snapshot,
+                cwd=gate_cwd,
             )
             return _route_dynamic_delegation(
                 item,
@@ -10134,8 +11172,83 @@ def _run_dynamic_flow(
             )
 
         last_executed_role = None
+        auto_rework_count = 0
+        last_wave_steps = []
+        design_gate_active = bool(
+            design_confirmation_required
+            and not design_confirmed
+            and not initial_state.get('turn_read_only')
+        )
+
+        def _maybe_append_auto_chain():
+            nonlocal auto_rework_count, last_wave_steps
+            if pos < len(delegations) or not last_wave_steps:
+                return
+            completed_wave = last_wave_steps
+            last_wave_steps = []
+            receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+            already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+            explicit_review_fn = getattr(team_policy, 'user_explicitly_requested_code_review', None)
+            explicit_review_requested = bool(
+                callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
+            )
+            chain_kwargs = {
+                'wave_steps': _build_auto_chain_wave_payload(completed_wave),
+                'team_cfg': team_cfg,
+                'current_role': current_role,
+                'write_role_ids': write_role_ids,
+                'roles': roles_by_id,
+                'auto_rework_count': auto_rework_count,
+                'max_auto_rework': 1,
+                'has_remaining_delegations': False,
+                'has_unanswered_followups': bool(unanswered_followups),
+                'budget_exhausted': (budget_hops >= hop_budget),
+                'stage_budget_reached': _stage_budget_reached(),
+                'gate_enabled': gate_enabled,
+                'already_reviewed_clean': already_reviewed_clean,
+            }
+            if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
+                chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
+            next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
+            if next_chain is None or not roles_by_id.get(next_chain['target_role_id']):
+                return
+            synth_item = (
+                roles_by_id[next_chain['target_role_id']],
+                next_chain['brief'],
+                False,
+                None,
+                False,
+                next_chain.get('verify_mode'),
+                {'scope': list(next_chain.get('scope_paths') or ())},
+                {
+                    'action_mode': next_chain['mode'],
+                    'auto_chained_from': next_chain['auto_chained_from'],
+                },
+            )
+            if next_chain['action'] == 'auto_review':
+                expanded_items = _expand_oversized_review_delegations(
+                    [synth_item],
+                    root_sid=root_sid,
+                    turn_start_seq=turn_start_seq,
+                    cwd=gate_cwd,
+                    turn_start_head=turn_start_head,
+                    review_history=review_history,
+                    write_role_ids=write_role_ids,
+                )
+                delegations.extend(expanded_items)
+                for exp_target, *_, exp_routing in expanded_items:
+                    if (exp_routing or {}).get('action_mode') == 'review':
+                        batch_review_role_ids.add(exp_target['id'])
+            else:
+                if next_chain['action'] == 'auto_rework':
+                    auto_rework_count += 1
+                delegations.append(synth_item)
+                if next_chain['mode'] in {'code', 'ops'}:
+                    batch_write_role_ids.add(next_chain['target_role_id'])
+
         pos = 0
         while pos < len(delegations):
+            last_wave_steps = []
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
             routed_role = _route_item(pos)
             skip_handoff_log = pos in prelogged_indices
@@ -10150,6 +11263,100 @@ def _run_dynamic_flow(
                 prior_calls=prior_calls,
                 is_revision=is_rev,
             )
+            if design_gate_active and _is_mutating_delegation(routed_role, routing_meta, brief):
+                if isinstance(res, dict):
+                    clean_reply_text = (res.get('clean_reply') or '').strip()
+                    spec_text_val = (res.get('spec_text') or '').strip()
+                else:
+                    prior_coord_replies = [
+                        e for e in (teams.list_ledger_entries(root_sid, after_seq=turn_start_seq) or [])
+                        if e.get('entry_kind') == 'role_reply' and e.get('role_id') == current_role['id']
+                    ]
+                    raw_last = (prior_coord_replies[-1].get('text') or '') if prior_coord_replies else ''
+                    _, raw_last_no_spec = teams.extract_and_strip_spec(raw_last)
+                    clean_reply_text = teams.clean_display_reply(raw_last_no_spec).strip()
+                    spec_text_val = (teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or '').strip()
+                if spec_text_val and spec_text_val not in clean_reply_text:
+                    proposal_raw = (
+                        f"{clean_reply_text}\n\n### 方案与施工契约\n{spec_text_val}".strip()
+                        if clean_reply_text else f"### 方案与施工契约\n{spec_text_val}"
+                    )
+                else:
+                    proposal_raw = clean_reply_text
+                if len(proposal_raw) > 8000:
+                    design_proposal = proposal_raw[:7999].rstrip() + '…'
+                else:
+                    design_proposal = proposal_raw
+                pending_wave_preview = []
+                for k in range(pos, len(delegations)):
+                    _, k_brief, _, _, _, _, k_pmeta, k_rmeta = delegations[k]
+                    k_routed = _route_item(k)
+                    k_action = teams.normalize_action_mode((k_rmeta or {}).get('action_mode') or k_routed.get('action_mode'))
+                    pending_wave_preview.append({
+                        'role_id': k_routed['id'],
+                        'mention': k_routed['mention'],
+                        'role_name': k_routed['name'],
+                        'action_mode': k_action,
+                        'slice': (k_pmeta or {}).get('slice') or '',
+                        'scope': list((k_pmeta or {}).get('scope') or ()),
+                        'brief': ' '.join((k_brief or '').split())[:220],
+                    })
+                cp_summary = (clean_reply_text or design_proposal)[:1200].strip()
+                raw_feishu = design_proposal or cp_summary
+                feishu_summary = raw_feishu[:1399].rstrip() + '…' if len(raw_feishu) > 1400 else raw_feishu
+                remaining_ser = [
+                    _serialize_delegation_item(delegations[k], handoff_logged=False)
+                    for k in range(pos + 1, len(delegations))
+                ]
+                pause_reason = (
+                    f"@{current_role['mention']} 已完成只读方案规划，等待你确认后派发编码波次"
+                    f"（待执行 {len(pending_wave_preview)} 项工单，首棒 @{routed_role['mention']}）。"
+                )
+                checkpoint = _build_dynamic_guard_checkpoint(
+                    kind='design_confirm',
+                    target_role=routed_role,
+                    reason=pause_reason,
+                    pending_instruction=brief,
+                    coordinator_role_id=current_role['id'],
+                    remaining_delegations=remaining_ser,
+                    feedback_blocks=feedback_blocks,
+                    total_hops=total_hops,
+                    budget_hops=budget_hops,
+                    hop_budget=hop_budget,
+                    convergence_state=tracker.checkpoint_state(),
+                    escalated_to_coordinator=escalated_to_coordinator,
+                    allow_cli_fallback=allow_cli_fallback,
+                    effort_override=effort_override,
+                    force_fresh=force_fresh,
+                    verify_mode=eff_verify,
+                    parallel_meta=parallel_meta,
+                    routing_meta=routing_meta,
+                    user_goal=user_goal,
+                    role_mandates=role_mandates,
+                    stage_exec_secs=stage_exec_secs,
+                    stage_uncached_tokens=stage_uncached_tokens,
+                    stage_budget_bypassed=stage_budget_bypassed,
+                    dynamic_review_history=review_history,
+                    turn_start_head=turn_start_head,
+                    extra_fields={
+                        **checkpoint_progress(),
+                        'summary': cp_summary,
+                        'feishu_summary': feishu_summary,
+                        'design_proposal': design_proposal,
+                        'pending_wave_preview': pending_wave_preview,
+                        'has_pending_wave': True,
+                        'design_coordinator_role_id': current_role['id'],
+                        'design_coordinator_mention': current_role['mention'],
+                        'design_coordinator_name': current_role['name'],
+                    },
+                )
+                return _record_dynamic_pause_checkpoint(
+                    board,
+                    root_sid,
+                    checkpoint,
+                    role_id=current_role['id'],
+                    ledger_text=pause_reason,
+                )
             if (
                 routed_role.get('review_gate') and routed_role['id'] in write_role_ids
                 and (not closing_step or not budget_exhausted or skip_handoff_log)
@@ -10170,6 +11377,31 @@ def _run_dynamic_flow(
                 teams.append_ledger_entry(
                     root_sid, 'handoff', feedback, role_id=current_role['id'],
                     meta=dict(meta, self_review_blocked=True),
+                )
+                board.bump_event_seq()
+                feedback_blocks.append(feedback)
+                pos += 1
+                continue
+            if (
+                not skip_handoff_log
+                and tracker.should_block_redundant_ops_retry(routed_role, action_mode=routed_role.get('action_mode'))
+            ):
+                tracker.mark_redundant_ops_nudged(routed_role['id'])
+                if not budget_exhausted:
+                    total_hops += 1
+                    budget_hops += 1
+                    teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
+                feedback = (
+                    f"已拦截无源码改动的重复只读回归（@{routed_role['mention']} 已在相同工作区连续执行 2 轮 ops 仍未通过）。"
+                    '严禁继续空转重跑赌运气；请立即按失败日志派发一次性代码/测试修复工单，或向用户说明明确外部阻塞。'
+                )
+                meta = _build_handoff_meta(
+                    current_role, routed_role, routed_role,
+                    changed_files=res_changed_files, effort_override=effort_override,
+                )
+                teams.append_ledger_entry(
+                    root_sid, 'handoff', feedback, role_id=current_role['id'],
+                    meta=dict(meta, redundant_ops_retry_blocked=True),
                 )
                 board.bump_event_seq()
                 feedback_blocks.append(feedback)
@@ -10213,6 +11445,7 @@ def _run_dynamic_flow(
                     stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
+                    extra_fields=checkpoint_progress(),
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -10263,7 +11496,10 @@ def _run_dynamic_flow(
                     stage_budget_bypassed=stage_budget_bypassed,
                     dynamic_review_history=review_history,
                     turn_start_head=turn_start_head,
-                    extra_fields={'hop_limit_kind': 'stage_budget'} if stage_budget_reached else None,
+                    extra_fields={
+                        **checkpoint_progress(),
+                        **({'hop_limit_kind': 'stage_budget'} if stage_budget_reached else {}),
+                    },
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -10297,6 +11533,10 @@ def _run_dynamic_flow(
                         if cand_role.get('review_gate') and (cand_rid in write_role_ids or cand_rid in batch_writer_ids):
                             break
                         if cand_role.get('permission_mode') == 'write':
+                            break
+                        if design_gate_active and _is_mutating_delegation(
+                            cand_role, delegations[batch_end][7], delegations[batch_end][1],
+                        ):
                             break
                         if cand_meta.get('parallel') is False:
                             break
@@ -10483,6 +11723,8 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
                         defer_commit=True,
@@ -10542,7 +11784,9 @@ def _run_dynamic_flow(
                 role_total_calls[step_role['id']] = prior_calls + 1
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
+                last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
                 pos = batch_end
+                _maybe_append_auto_chain()
                 continue
 
             batch_id = uuid.uuid4().hex[:10]
@@ -10576,7 +11820,13 @@ def _run_dynamic_flow(
             for s_role, _ in prepared:
                 rid = s_role['id']
                 batch_role_totals[rid] = batch_role_totals.get(rid, 0) + 1
+            reserved_bindings = {
+                batch_review_ctx[i]['warm_binding_id']
+                for i in range(len(batch))
+                if batch_review_ctx[i]['warm_binding_id'] is not None
+            }
             role_ordinals_seen = {}
+            binding_ordinals_seen = {}
             batch_slot_infos = []
             for b_idx, item in enumerate(batch):
                 b_pmeta = item[6]
@@ -10584,14 +11834,22 @@ def _run_dynamic_flow(
                 rid = s_role['id']
                 warm_binding = batch_review_ctx[b_idx]['warm_binding_id']
                 binding_id = s_role.get('worker_binding_role_id')
+                base_binding = binding_id or rid
                 role_ordinals_seen[rid] = role_ordinals_seen.get(rid, 0) + 1
                 ordinal = role_ordinals_seen[rid]
                 needs_clone_slot = batch_role_totals[rid] > 1 or is_parallel_write_batch
-                resolved_binding_id = (
-                    warm_binding
-                    if warm_binding is not None
-                    else (f"{binding_id or rid}#{batch_id}:{b_idx + 1}" if needs_clone_slot else binding_id)
-                )
+                if warm_binding is not None:
+                    resolved_binding_id = warm_binding
+                else:
+                    cand_ord = binding_ordinals_seen.get(base_binding, 0) + 1
+                    while True:
+                        cand = base_binding if cand_ord == 1 else f"{base_binding}#slot{cand_ord}"
+                        if cand not in reserved_bindings:
+                            binding_ordinals_seen[base_binding] = cand_ord
+                            reserved_bindings.add(cand)
+                            resolved_binding_id = cand
+                            break
+                        cand_ord += 1
                 batch_slot_infos.append({
                     'slot_id': f"{rid}#{b_idx + 1}" if needs_clone_slot else None,
                     'instance_index': ordinal if needs_clone_slot else None,
@@ -10761,6 +12019,8 @@ def _run_dynamic_flow(
                         review_warm_reuse=rev_ctx['warm_reuse'],
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
+                        review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
                     )
@@ -10944,7 +12204,9 @@ def _run_dynamic_flow(
                     role_mandates=role_mandates,
                 )
 
+            last_wave_steps = wave_steps
             pos = batch_end
+            _maybe_append_auto_chain()
 
         if unanswered_followups:
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
@@ -10976,31 +12238,10 @@ def _run_dynamic_flow(
                 "若仍需继续推进下一阶段或委派专职角色，请按 <tower-delegate> 发出委派，系统将自动暂停等待用户确认继续。）"
             )
         else:
-            pending_review = (
-                _entry_coordinator_missing_review_bounce(
-                    root_sid,
-                    team_cfg,
-                    current_role,
-                    entry_id=entry_id,
-                    coord_id=coord_id,
-                    turn_start_seq=turn_start_seq,
-                    write_role_ids=write_role_ids,
-                    allow_escalation=effective_allow_escalation,
-                )
-                if gate_enabled else None
+            closing_hint = (
+                "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
+                "若全部任务已达成，请直接输出给用户的最终总结。"
             )
-            if pending_review is not None:
-                closing_hint = (
-                    "\n\n请检查上述结果：本轮委派改码尚未经过独立只读代码审查，"
-                    "结单前请先派出独立只读审查（推荐：\n"
-                    f"{pending_review['delegate_tag']}\n"
-                    "），收到 PASS 后再输出给用户的最终总结；若还需继续修改或补测请按协议继续。"
-                )
-            else:
-                closing_hint = (
-                    "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
-                    "若全部任务已达成，请直接输出给用户的最终总结。"
-                )
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
@@ -11041,6 +12282,7 @@ def start_team_turn(
     user_meta=None,
     require_idle=False,
     workflow_actor_sid=None,
+    override_checkpoint=None,
 ):
     """Start an asynchronous Multi-Agent orchestration turn on `root_session_id`."""
     info = teams.get_team_session(root_session_id)
@@ -11057,7 +12299,7 @@ def start_team_turn(
         if not current or state.get('enabled', True) is not True:
             raise RuntimeError('该会话未启用多 Agent 协同编队')
         paused = state.get('status') == 'paused_checkpoint'
-        checkpoint = state.get('checkpoint') if paused else None
+        checkpoint = dict(override_checkpoint) if isinstance(override_checkpoint, dict) else (state.get('checkpoint') if paused else None)
         if expected_checkpoint_id is not None and (checkpoint or {}).get('checkpoint_id') != expected_checkpoint_id:
             raise TeamBusyError('该暂停检查点已变化，请刷新会话状态')
         if auto_resume_until is not None and (
@@ -11080,11 +12322,28 @@ def start_team_turn(
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
     checkpoint = checkpoint or {}
+    _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
     now = time.time()
     clean_text = (prompt or '').strip()
+    active_cfg_roles = teams.active_roles(team_cfg) or roles
+    pre_mentioned_role, pre_stripped_text = teams.parse_user_mention(clean_text, active_cfg_roles)
+    cp_coord_id = checkpoint.get('design_coordinator_role_id') or checkpoint.get('dynamic_coordinator_role_id')
+    has_other_mention = bool(pre_mentioned_role is not None and pre_mentioned_role.get('id') != cp_coord_id)
+    design_reply_intent = None
+    if (
+        not resume_checkpoint
+        and paused
+        and checkpoint.get('kind') == 'design_confirm'
+        and not has_other_mention
+        and clean_text
+    ):
+        design_reply_intent = teams.classify_design_confirm_reply(
+            clean_text, has_pending_wave=bool(checkpoint.get('has_pending_wave')),
+        )
+    is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
 
     try:
         enable_stage_bypass = False
@@ -11107,11 +12366,13 @@ def start_team_turn(
                 user_meta['quote'] = quote
             user_entry_seq = teams.append_ledger_entry(root_session_id, 'user', user_text or '（查看图片）', meta=user_meta)
 
-        turn_read_only = bool(turn_read_only or (resume_checkpoint and (
-            checkpoint.get('turn_read_only') or state.get('turn_read_only')
-        )))
+        turn_read_only = bool(
+            turn_read_only
+            or design_reply_intent == 'cancel'
+            or (resume_checkpoint and (checkpoint.get('turn_read_only') or state.get('turn_read_only')))
+        )
         turn_start_seq = None
-        if resume_checkpoint or not record_user_entry:
+        if resume_checkpoint or is_design_cp_reply or not record_user_entry:
             prev_seq = state.get('turn_start_seq')
             if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq >= 0:
                 turn_start_seq = prev_seq
@@ -11126,7 +12387,7 @@ def start_team_turn(
                 turn_start_seq = entries[-1]['seq'] if entries else 0
         if not turn_read_only and not is_worktree_conflict:
             teams.auto_waive_discussion_acceptance_items(root_session_id)
-            if record_user_entry and user_text:
+            if record_user_entry and user_text and design_reply_intent != 'approve':
                 _, criteria_prompt = teams.parse_user_mention(user_text, roles)
                 teams.upsert_acceptance_items(
                     root_session_id,
@@ -11139,9 +12400,85 @@ def start_team_turn(
             if (resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
+        is_internal = bool(
+            is_worktree_conflict
+            or not record_user_entry
+            or (user_meta or {}).get('internal_worktree_task')
+            or req_id.startswith('workflow_')
+            or (record_user_entry and prev_gate_state and prev_gate_state.get('status') == 'reject')
+        )
+        if resume_checkpoint:
+            if checkpoint.get('kind') == 'design_confirm':
+                fresh_design_state = {
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': False,
+                    'design_confirmed': True,
+                    'design_confirmed_by_checkpoint': True,
+                    'design_gate_reason': '',
+                }
+            else:
+                cp_reason = str(checkpoint.get('design_gate_reason') or '')
+                carry_explicit_confirm = bool(
+                    checkpoint.get('design_confirmation_required')
+                    and cp_reason not in {'', 'plan_only'}
+                )
+                fresh_design_state = {
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': carry_explicit_confirm,
+                    'design_confirmed': bool(checkpoint.get('design_confirmed')),
+                    'design_confirmed_by_checkpoint': bool(checkpoint.get('design_confirmed_by_checkpoint')),
+                    'design_gate_reason': cp_reason if carry_explicit_confirm else '',
+                }
+        elif design_reply_intent == 'approve':
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': True,
+                'design_gate_reason': '',
+            }
+        elif design_reply_intent == 'cancel':
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': 'cancelled',
+            }
+        elif design_reply_intent in {'approve_with_revision', 'revise'}:
+            # Hand any substantive follow-up directly back to the coordinator LLM without regex re-locking.
+            design_reply_intent = 'revise'
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
+            }
+        else:
+            # First-principles boundary: never guess user intent with backend regexes to freeze coding.
+            # Pausing for design confirmation is driven solely by explicit structured signals
+            # (coordinator `<tower-design-confirm/>`, explicit frontline `confirm_design="true"`, or explicit read-only mode).
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
+            }
         initial_inflight = None
-        if resume_checkpoint and isinstance(checkpoint, dict):
-            initial_inflight = dict(checkpoint, updated_at=now)
+        if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
+            initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
+        elif is_design_cp_reply and isinstance(checkpoint, dict):
+            initial_inflight = {
+                'dynamic_resume_role_id': cp_coord_id or teams.coordinator_role_id(current['config']),
+                'next_stage_index': 0,
+                'pending_instruction': clean_text,
+                'user_goal': checkpoint.get('user_goal') or state.get('last_user_prompt') or clean_text,
+                'worker_attaches': {},
+                'updated_at': now,
+                **fresh_design_state,
+            }
         elif clean_text or state.get('last_user_prompt'):
             cfg = current['config']
             entry_rid = (
@@ -11156,6 +12493,7 @@ def start_team_turn(
                 'user_goal': clean_text or state.get('last_user_prompt') or '',
                 'worker_attaches': {},
                 'updated_at': now,
+                **fresh_design_state,
             }
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
@@ -11165,19 +12503,29 @@ def start_team_turn(
                          'final_gate_state': preserved_gate_state,
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': 'resolve_conflict' if is_worktree_conflict else None}
-        if record_user_entry and not resume_checkpoint:
+        if record_user_entry and not resume_checkpoint and not is_design_cp_reply:
             state_updates['hop_count'] = 0
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
-        if clean_text and not resume_checkpoint and not is_worktree_conflict:
+        if clean_text and not resume_checkpoint and not is_worktree_conflict and not is_design_cp_reply:
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
+        if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
+            state_updates['last_turn_was_proposal'] = False
+            state_updates['last_design_coordinator_role_id'] = None
         with board.lock:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
-            if checkpoint.get('kind') == 'service_restart':
+            if checkpoint.get('kind') in {'service_restart', 'design_confirm', 'desktop_question_resume'} and (resume_checkpoint or is_design_cp_reply):
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
+            if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
+                teams.append_ledger_entry(
+                    root_session_id,
+                    'user_confirmation',
+                    '已确认方案，开始执行编码',
+                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id')},
+                )
             if enable_stage_bypass:
                 teams.append_ledger_entry(
                     root_session_id, 'system', '已放行继续执行，本轮不再由阶段预算拦截。',
@@ -11279,7 +12627,71 @@ def start_team_turn(
                 (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)), None,
             ) if retry_upgrade else None
             # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
-            if not resume_checkpoint and not actor_sid and (mentioned_role is not None or retry_architect):
+            if design_reply_intent in {'approve_with_revision', 'revise', 'cancel'}:
+                cp = checkpoint
+                saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or clean_text
+                saved_mandates = cp.get('role_mandates') or {}
+                coord_rid = (
+                    cp.get('design_coordinator_role_id')
+                    or cp.get('dynamic_coordinator_role_id')
+                    or teams.coordinator_role_id(cfg)
+                )
+                target_coord = next(
+                    (r for r in cur_roles if r['id'] == coord_rid),
+                    None,
+                ) or next(
+                    (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)),
+                    cur_roles[0],
+                )
+                base_max_hops = max(1, int(cfg.get('max_hops', 12) or 12))
+                saved_hops = int(cp.get('dynamic_hops') or st.get('hop_count') or 0)
+                saved_budget_hops = int(cp.get('dynamic_budget_hops', saved_hops))
+                resume_budget = max(base_max_hops, int(cp.get('dynamic_hop_budget') or base_max_hops))
+                design_frame = {
+                    'hops': saved_hops,
+                    'budget_hops': saved_budget_hops,
+                    'hop_budget': resume_budget,
+                    'escalated_to_coordinator': True,
+                    'pending_escalation_takeover': False,
+                    'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
+                    'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
+                    'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
+                    'review_history': dict(cp.get('dynamic_review_history') or {}),
+                    'turn_start_head': cp.get('turn_start_head') or '',
+                    **fresh_design_state,
+                }
+                if design_reply_intent == 'approve_with_revision':
+                    design_instruction = (
+                        f"用户已确认方案并附带以下调整要求，请据此调整方案与 <tower-spec>（如有变化）并立即派发编码、审查与验证工单直至交付：\n\n{clean_text}"
+                    )
+                elif design_reply_intent == 'revise':
+                    design_instruction = (
+                        f"用户针对上述待确认方案给出了以下回复，请结合完整上下文直接判断用户意图并推进"
+                        f"（若用户已同意执行或附带微调要求，请调整方案并直接派发执行；"
+                        f"若用户仅咨询澄清、要求暂缓或明确要先看更新方案，请直接回复且不要派发写入工单，仅在确需再次由用户拍板时附 <tower-design-confirm/>）：\n\n{clean_text}"
+                    )
+                else:
+                    design_instruction = (
+                        f"用户已暂缓或取消本轮编码实施（{clean_text}）。请仅做只读回应或收口总结，严禁修改文件或派发任何写入工单。"
+                    )
+                outcome = _run_dynamic_flow(
+                    board,
+                    root_session_id,
+                    cfg,
+                    target_coord,
+                    design_instruction,
+                    user_goal=saved_goal,
+                    turn_start_seq=turn_start_seq,
+                    turn_user_text=st.get('last_user_prompt') or user_text,
+                    role_mandates=saved_mandates,
+                    harness_override=harness_override,
+                    resume_frame=design_frame,
+                    root_req_id=req_id,
+                    image_paths=image_paths,
+                    stop_event=stop_event,
+                    worker_executor=worker_executor,
+                )
+            elif not resume_checkpoint and design_reply_intent != 'approve' and not actor_sid and (mentioned_role is not None or retry_architect):
                 retry_frame = None
                 instruction = stripped_prompt
                 if retry_architect:
@@ -11289,6 +12701,7 @@ def start_team_turn(
                         'hops': retry_hops,
                         'budget_hops': int(st.get('budget_hop_count', retry_hops)),
                         'escalated_to_coordinator': True,
+                        **fresh_design_state,
                     }
                 outcome = _run_dynamic_flow(
                     board,
@@ -11306,10 +12719,11 @@ def start_team_turn(
                     worker_executor=worker_executor,
                     resume_frame=retry_frame,
                     direct_mention=mentioned_role is not None,
+                    design_gate_state=fresh_design_state,
                 )
-            elif resume_checkpoint:
+            elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
-                extra = f"\n\n用户补充说明：{clean_text}" if clean_text else ''
+                extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
@@ -11327,13 +12741,13 @@ def start_team_turn(
                             resume_budget = max(resume_budget, saved_budget_hops) + max(1, min(10, base_max_hops))
                     convergence_state = (
                         cp.get('dynamic_convergence_state')
-                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart'} else None
+                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart', 'design_confirm'} else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None
                     saved_attaches = (
                         dict(cp.get('worker_attaches') or {})
-                        if checkpoint_kind == 'service_restart' and isinstance(cp.get('worker_attaches'), dict) else {}
+                        if checkpoint_kind in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
                     )
                     dyn_role = next(
                         (r for r in cur_roles if r['id'] == cp['dynamic_resume_role_id']),
@@ -11360,6 +12774,7 @@ def start_team_turn(
                         'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
+                        **fresh_design_state,
                     }
                     if coord_id:
                         coord_role = next((r for r in cur_roles if r['id'] == coord_id), None)
@@ -11442,7 +12857,7 @@ def start_team_turn(
                         worker_executor=worker_executor,
                         resume_worker_attaches=(
                             dict(cp.get('worker_attaches') or {})
-                            if cp.get('kind') == 'service_restart' and isinstance(cp.get('worker_attaches'), dict) else None
+                            if cp.get('kind') in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
                         ),
                     )
             else:
@@ -11535,6 +12950,7 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
+                        design_gate_state=fresh_design_state,
                     )
             if outcome == 'completed' and not stop_event.is_set():
                 _notify_completed_turn_archive(
@@ -11709,6 +13125,122 @@ def start_team_turn(
     return req_id
 
 
+def resume_team_for_answered_desktop_worker(
+    board,
+    root_session_id,
+    worker_sid,
+    *,
+    baseline_count=0,
+    harness='app',
+):
+    """Attach an inactive team orchestrator to a worker resumed by a board desktop-question answer."""
+    if not root_session_id or not worker_sid or is_team_run_active(root_session_id):
+        return False
+    with board.lock:
+        if root_session_id not in board.sessions:
+            return False
+    info = teams.get_team_session(root_session_id)
+    if not info:
+        return False
+    state = info.get('state') or {}
+    if state.get('enabled', True) is not True or state.get('status') == 'running':
+        return False
+    cfg = info.get('config') or {}
+    roles = cfg.get('roles') or []
+    if not roles:
+        return False
+    role_id = None
+    for rid, worker in (info.get('workers') or {}).items():
+        if isinstance(worker, dict) and worker.get('worker_session_id') == worker_sid:
+            role_id = rid
+            break
+    if not role_id:
+        return False
+    base_rid = teams.base_role_id(role_id)
+    role = next((r for r in roles if r.get('id') == role_id), None) or next(
+        (r for r in roles if r.get('id') == base_rid), None,
+    )
+    if role is None:
+        return False
+    attach_key = _worker_attach_key(role['id'])
+    attach_entry = {
+        'worker_sid': worker_sid,
+        'baseline_count': max(0, int(baseline_count or 0)),
+        'host': 'antigravity',
+        'harness': harness or 'app',
+        'dispatched_at': time.time(),
+        'live_in_process': True,
+    }
+    existing_cp = (
+        state.get('checkpoint')
+        if state.get('status') == 'paused_checkpoint' and isinstance(state.get('checkpoint'), dict)
+        else None
+    )
+    if (
+        existing_cp is not None
+        and existing_cp.get('kind') == 'service_restart'
+        and existing_cp.get('dynamic_resume_role_id') == role['id']
+    ):
+        resume_cp = dict(existing_cp)
+        attaches = dict(resume_cp.get('worker_attaches') or {})
+        attaches[attach_key] = attach_entry
+        resume_cp['worker_attaches'] = attaches
+        resume_cp['kind'] = 'desktop_question_resume'
+        resume_cp.setdefault('turn_commitment', teams.TURN_COMMITMENT_AUTHORIZED)
+    else:
+        user_goal = (state.get('last_user_prompt') or '').strip()
+        if not user_goal:
+            entries = teams.list_ledger_entries(root_session_id)
+            last_user = next((e for e in reversed(entries) if e.get('entry_kind') == 'user'), None)
+            user_goal = (last_user.get('text') or '').strip() if last_user else ''
+        fallback_goal = user_goal or '请按用户在看板问题卡片中的选择继续执行。'
+        if cfg.get('mode') == 'pipeline':
+            role_idx = next((idx for idx, r in enumerate(roles) if r.get('id') == role['id']), 0)
+            resume_cp = {
+                'kind': 'desktop_question_resume',
+                'next_stage_index': role_idx,
+                'pending_instruction': fallback_goal,
+                'user_goal': fallback_goal,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': False,
+                'worker_attaches': {attach_key: attach_entry},
+            }
+        else:
+            coord_id = teams.coordinator_role_id(cfg)
+            entry_id = teams.entry_role_id(cfg)
+            is_controller = role['id'] in {coord_id, entry_id} or bool(role.get('can_delegate'))
+            resume_cp = {
+                'kind': 'desktop_question_resume',
+                'dynamic_resume_role_id': role['id'],
+                'dynamic_coordinator_role_id': None if is_controller else coord_id,
+                'escalated_to_coordinator': (role['id'] == coord_id and role['id'] != entry_id) or not is_controller,
+                'dynamic_handoff_logged': True,
+                'dynamic_hops': max(0, int(state.get('hop_count') or 0)),
+                'dynamic_budget_hops': max(0, int(state.get('budget_hop_count') or state.get('hop_count') or 0)),
+                'pending_instruction': fallback_goal,
+                'user_goal': fallback_goal,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': False,
+                'worker_attaches': {attach_key: attach_entry},
+            }
+    try:
+        start_team_turn(
+            board,
+            root_session_id,
+            prompt='',
+            resume_checkpoint=True,
+            override_checkpoint=resume_cp,
+            record_user_entry=False,
+        )
+    except TeamBusyError:
+        return False
+    return True
+
+
 def _abort_team_start(board, root_session_id, req_id, stop_event, error, *, preserve_business_activity=False):
     with board.lock, _active_runs_lock:
         try:
@@ -11752,7 +13284,7 @@ def _dispatch_next_team_followup(board, root_session_id):
 def _abort_single_worker(board, worker_sid, *, force=False):
     """Signal one host worker. Return whether an Antigravity desktop invocation was canceled."""
     now = time.time()
-    with board.lock:
+    with antigravity_desktop_dispatch_lock(worker_sid), board.lock:
         wtask = board.sessions.get(worker_sid) or {}
         fstate = board.followups.get(worker_sid) or {}
         bridge = fstate.get('bridge')
@@ -11761,6 +13293,13 @@ def _abort_single_worker(board, worker_sid, *, force=False):
         wnative_id = wtask.get('native_session_id') or worker_sid
         if force and isinstance(wtask, dict) and wtask.get('status') == 'running':
             wtask.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now, completed_at=now)
+        if wprovider == 'antigravity':
+            antigravity_desktop_takeovers(board).pop(worker_sid, None)
+            if force:
+                antigravity_stops(board).pop(worker_sid, None)
+                antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
+            else:
+                antigravity_stops(board)[worker_sid] = now
     for method_name in ('interrupt', 'stop', 'cancel'):
         fn = getattr(bridge, method_name, None)
         if callable(fn):
@@ -11770,11 +13309,6 @@ def _abort_single_worker(board, worker_sid, *, force=False):
             except Exception:
                 pass
     if wprovider == 'antigravity':
-        if force:
-            antigravity_stops(board).pop(worker_sid, None)
-            antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
-        else:
-            antigravity_stops(board)[worker_sid] = now
         try:
             if cancel_antigravity_invocation(wnative_id):
                 return True
@@ -12209,7 +13743,12 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
     formatting = (config.get('mode'), config.get('coordinator_role'), teams.coordinator_role_id(config))
-    prefix_key = (_team_ledger_content_stamp(ledger_stamp), include_question_cards, formatting)
+    prefix_key = (
+        _team_ledger_content_stamp(ledger_stamp),
+        include_question_cards,
+        formatting,
+        int(state.get('async_review_rev') or 0),
+    )
     key = None
     if ledger_only or (state.get('status') != 'running' and root_task.get('status') != 'running'):
         projection_stamp = raw_transcript_cache_stamp(board, root_task) if project_root else None

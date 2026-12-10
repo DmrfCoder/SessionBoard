@@ -96,7 +96,8 @@ public final class URLSessionBoardClient: BoardHTTPClient {
     private let tokenFile: URL
     private let session: URLSession
 
-    public init(port: Int, tokenFile: URL, timeout: TimeInterval = 2) {
+    // Leave time for the server's 2s lock probe to return HTTP 503 within the 5s health interval.
+    public init(port: Int, tokenFile: URL, timeout: TimeInterval = 4) {
         base = URL(string: "http://127.0.0.1:\(port)")!
         self.tokenFile = tokenFile
         let configuration = URLSessionConfiguration.ephemeral

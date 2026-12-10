@@ -128,7 +128,7 @@
   .markdown ul,.markdown ol,.process-content ul,.process-content ol{padding-left:1.25em;margin:.35em 0 .72em}
   .markdown ul ul,.markdown ol ol,.markdown ul ol,.markdown ol ul{padding-left:1.1em;margin:.25em 0 .35em}
   .markdown li+li,.process-content li+li{margin-top:.32em}
-  .markdown code,.process-content code{padding:1px 5px;font-size:.85em;border-radius:5px;background:#F4F4F5}
+  .markdown code,.process-content code{padding:1px 5px;font-size:.85em;border-radius:5px;background:var(--bg-muted,#F4F4F5)}
   .markdown pre,.process-content pre{padding:11px 12px;font-size:12px;line-height:1.56}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}

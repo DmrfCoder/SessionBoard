@@ -559,7 +559,7 @@ function renderWorktreeDetail(task){
   const job=wt?.latest_integration_job;
   rememberWorktreeIntegrationJob(state,job);
   const statusKey=JSON.stringify([wt?.session_id,wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,wt?.meta?.merged_head,
-    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.deferred_deploy?.at,
+    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.meta?.merged_at,wt?.deferred_deploy?.at,
     job?.job_id,job?.state,job?.updated_at,wt?.repo_lease?.holder_id,
     wt?.deploy_handoff?.state,wt?.deploy_handoff?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
@@ -740,6 +740,33 @@ function requestWorktreeIntegrationAction(state,action,payload){
   })
 }
 
+function worktreeMergedTimestamp(wt,autoMerge,job){
+  const raw=wt?.meta?.merged_at
+    ||(autoMerge?.state==='merged'?autoMerge.at:null)
+    ||(['merged','deployed'].includes(job?.state)?(job.merged_at||job.updated_at):null)
+    ||(wt?.status==='merged'?wt.updated_at:null);
+  const num=Number(raw);
+  if(!Number.isFinite(num)||num<=0)return null;
+  return num<1e12?num*1000:num;
+}
+
+function formatWorktreeMergedTime(ms){
+  if(!Number.isFinite(ms)||ms<=0)return '';
+  if(typeof formatMessageTime==='function'){
+    const formatted=formatMessageTime(ms);
+    if(formatted)return formatted;
+  }
+  const d=new Date(ms);
+  if(!Number.isFinite(d.getTime()))return '';
+  const pad=n=>String(n).padStart(2,'0');
+  const now=new Date();
+  const time=pad(d.getHours())+':'+pad(d.getMinutes());
+  if(d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth()&&d.getDate()===now.getDate()){
+    return '今天 '+time;
+  }
+  return pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+time;
+}
+
 function worktreeDeployBlockerText(message,deploySessionId){
   const text=message||'请检查主仓状态。';
   return deploySessionId?text:text.replace('请查看部署会话','请查看当前对话中的部署过程')
@@ -832,6 +859,7 @@ function worktreeBatchStage(batch){
   }
   if(batch.dismissed)return '部署受阻已解除';
   if(state==='started'||state==='running')return '发布中';
+  if(state==='blocked'&&batch.deferred_install?.status==='waiting')return '待空闲安装';
   if(state==='blocked')return '部署受阻';
   if(state==='settled'||state==='completed')return '已发布';
   return '等待部署'
@@ -907,7 +935,8 @@ function drawWorktreeIntegrator(state,bar){
   const activeLease=lease&&(!Number.isFinite(lease.expires_at)||lease.expires_at>Date.now()/1000);
   const signature=JSON.stringify([info.status,info.pending,info.pending_kind,info.queue_blocker,branch,
     info.pending_merge_count,info.pending_deploy_count,info.last_deployed_commit,
-    batch?.batch_id,batch?.batch_seq,batch?.state,batch?.kind,batch?.dismissed,blockedBatch,troubleshoot,
+    batch?.batch_id,batch?.batch_seq,batch?.state,batch?.kind,batch?.dismissed,
+    batch?.deferred_install?.status,batch?.message,blockedBatch,troubleshoot,
     activeLease&&lease.holder_kind,state.busy,state.notice,state.noticeError]);
   if(state.drawn===signature)return;
   state.drawn=signature;
@@ -1071,6 +1100,9 @@ function drawWorktreeDetail(state){
   const {task,detail,notice,busy,autoMergeRequest}=state;
   const waiting=task.worktree_wait,wt=task.worktree,warning=task.main_concurrency_warning;
   const bar=$('worktree-detail');
+  const keepBottom=()=>{
+    if(worktreeStateCurrent(state)&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
+  };
   if(task.main_readonly===true){
     if(state.drawn==='readonly_main')return;
     state.drawn='readonly_main';
@@ -1079,10 +1111,13 @@ function drawWorktreeDetail(state){
     bar.replaceChildren(worktreeNode('span','主仓只读问答（禁写）· 不阻塞主干集成',
       'worktree-badge worktree-badge-readonly worktree-main-readonly'));
     bar.hidden=false;
+    keepBottom();
     return
   }
   if(task.is_repo_integrator===true){
+    const previousDraw=state.drawn;
     drawWorktreeIntegrator(state,bar);
+    if(state.drawn!==previousDraw)keepBottom();
     return
   }
   delete bar.dataset.integrator;
@@ -1173,9 +1208,17 @@ function drawWorktreeDetail(state){
       return button
     };
     if(merging||isMerged){
-      const label=merging?'正在自动合回 '+targetBranch+'…':'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'');
+      const mergedMs=!merging&&isMerged?worktreeMergedTimestamp(wt,autoMerge,job):null;
+      const mergedTimeText=mergedMs?formatWorktreeMergedTime(mergedMs):'';
+      const label=merging
+        ?'正在自动合回 '+targetBranch+'…'
+        :'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'')+(mergedTimeText?' · '+mergedTimeText:'');
       const result=worktreeNode('span',label,
         'worktree-badge worktree-auto-merge-result'+(!merging&&isMerged?' worktree-auto-merge-success':''));
+      if(mergedMs){
+        const d=new Date(mergedMs);
+        if(Number.isFinite(d.getTime()))result.title='合回时间：'+d.toLocaleString('zh-CN',{hour12:false});
+      }
       result.setAttribute('role','status');
       summary.append(result)
     }
@@ -1269,7 +1312,8 @@ function drawWorktreeDetail(state){
     line.setAttribute('role',state.noticeError?'alert':'status');
     bar.append(line)
   }
-  bar.hidden=!bar.childNodes.length
+  bar.hidden=!bar.childNodes.length;
+  keepBottom()
 }
 
 async function runWorktreeAction(state,run){

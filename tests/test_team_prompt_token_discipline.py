@@ -95,6 +95,20 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         )
         self.assertNotIn(teams._CODE_TARGETED_VERIFY_RULE, p_coord_code)
 
+    def test_coordinator_prompts_stay_compact_and_mention_auto_chain(self):
+        p_22, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['2-2'], '修复线上问题',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        p_31, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.tiered, self.by_id['3-1'], '复杂架构重构',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertLessEqual(len(p_22), 3800)
+        self.assertLessEqual(len(p_31), 3500)
+        self.assertIn('后台异构 diff 审查', p_22)
+        self.assertIn('后台异构 diff 审查', p_31)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -32,6 +32,8 @@ function select(id,markAsRead=false,opts=null){
   if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
+  if(typeof lastSelectedSyncSig!=='undefined')lastSelectedSyncSig='';
+  if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=null;
   conversationScroller.reset();
   if(selected&&selected!==id&&typeof sessionNodeCaches!=='undefined'&&messageNodes.size){
     sessionNodeCaches.delete(selected);
@@ -128,6 +130,10 @@ function select(id,markAsRead=false,opts=null){
     }
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
+    const head=$('detail-head'),composer=$('composer-area');
+    if(head)head.hidden=false;
+    if(composer)composer.hidden=false;
+    conversationScroller.reset();
     showCachedConversation(id,gen);
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
@@ -192,7 +198,14 @@ function navigateToTask(id,markAsRead=true){
     if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
-    if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
+    if(isMobileLayout()){
+      saveListScroll();
+      const shell=$('shell');
+      if(!shell.classList.contains('mobile-detail')){
+        shell.classList.add('mobile-detail');
+        conversationScroller?.keepBottomIfNear?.()
+      }
+    }
     const task=tasks.find(x=>x.session_id===id);
     if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
       const clean=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();

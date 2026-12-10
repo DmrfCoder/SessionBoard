@@ -18,13 +18,18 @@ from pathlib import Path
 import sqlite3
 import stat
 import threading
+import time
+
+from tatai.storage.schema import DB_FILENAME, SCHEMA_VERSION
 
 MAX_KEEPERS = 8
 MAX_SCHEMA_ENTRIES = 64
+JOURNAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024
 
 _LOCK = threading.Lock()
 _KEEPERS = OrderedDict()       # resolved_path_str -> (identity, sqlite3.Connection)
 _SCHEMA_READY = OrderedDict()  # (namespace, resolved_path_str) -> identity
+_LAST_TRUNCATE_ATTEMPT = OrderedDict()
 
 
 def _safe_lstat(path):
@@ -84,19 +89,19 @@ def harden_db_permissions(path):
                 pass
 
 
-def _is_wal_header(path):
+def is_wal_header(path):
     """True when ``path`` is a regular SQLite file whose header marks WAL mode (bytes 18-19 == 2,2)."""
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
         fd = os.open(str(path), flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            hdr = os.pread(fd, 24, 0)
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    try:
-        hdr = os.read(fd, 24)
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
     return len(hdr) >= 20 and hdr[:16] == b'SQLite format 3\x00' and hdr[18] == 2 and hdr[19] == 2
 
 
@@ -107,6 +112,63 @@ def _close_quietly(conn):
         conn.close()
     except Exception:
         pass
+
+
+def _safe_sidecars(target):
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = Path(str(target) + suffix)
+        try:
+            info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return False
+    return True
+
+
+def maybe_truncate_wal(path, *, max_wal_bytes=6 * 1024 * 1024, min_interval=60.0) -> bool:
+    """Attempt a short, throttled WAL checkpoint. Call outside application locks."""
+    target = Path(path)
+    conn = None
+    try:
+        if os.stat(str(target) + '-wal', follow_symlinks=False).st_size <= max_wal_bytes:
+            return False
+        if _regular_owned_identity(target) is None:
+            return False
+        key = _resolve_key(target)
+        now = time.monotonic()
+        with _LOCK:
+            last = _LAST_TRUNCATE_ATTEMPT.get(key)
+            if last is not None and now - last < min_interval:
+                return False
+            _LAST_TRUNCATE_ATTEMPT[key] = now
+            _LAST_TRUNCATE_ATTEMPT.move_to_end(key)
+            while len(_LAST_TRUNCATE_ATTEMPT) > MAX_SCHEMA_ENTRIES:
+                _LAST_TRUNCATE_ATTEMPT.popitem(last=False)
+
+        parent = os.lstat(target.parent)
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid():
+            return False
+        if not _safe_sidecars(target) or not is_wal_header(target):
+            return False
+
+        conn = sqlite3.connect(target.absolute().as_uri() + '?mode=rw', uri=True, timeout=0.25, isolation_level=None)
+        conn.execute('PRAGMA busy_timeout=250')
+        if target.name == DB_FILENAME:
+            from tatai.storage.db import read_schema_version
+
+            if read_schema_version(conn) > SCHEMA_VERSION:
+                return False
+        harden_db_permissions(target)
+        conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
+        # SQLite reports (0, -1, -1) if there is no WAL to checkpoint.
+        return conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        _close_quietly(conn)
 
 
 def ensure_wal_keeper(path, *, harden_permissions=True):
@@ -140,19 +202,8 @@ def ensure_wal_keeper(path, *, harden_permissions=True):
     if stale_to_close is not None:
         _close_quietly(stale_to_close)
 
-    if not _is_wal_header(target):
+    if not is_wal_header(target) or not _safe_sidecars(target):
         return False
-
-    # Refuse symlinked sidecars before opening SQLite.
-    for suffix in ('-wal', '-shm', '-journal'):
-        sidecar_info = _safe_lstat(Path(str(target) + suffix))
-        if sidecar_info is not None:
-            if (
-                stat.S_ISLNK(sidecar_info.st_mode)
-                or not stat.S_ISREG(sidecar_info.st_mode)
-                or sidecar_info.st_uid != os.getuid()
-            ):
-                return False
 
     conn = None
     try:
@@ -203,6 +254,7 @@ def close_wal_keeper(path=None):
             to_close = [entry[1] for entry in _KEEPERS.values()]
             _KEEPERS.clear()
             _SCHEMA_READY.clear()
+            _LAST_TRUNCATE_ATTEMPT.clear()
         else:
             target_key = _resolve_key(path)
             prefix = target_key.rstrip(os.sep) + os.sep
@@ -212,6 +264,9 @@ def close_wal_keeper(path=None):
             for sk in list(_SCHEMA_READY):
                 if sk[1] == target_key or sk[1].startswith(prefix):
                     _SCHEMA_READY.pop(sk, None)
+            for k in list(_LAST_TRUNCATE_ATTEMPT):
+                if k == target_key or k.startswith(prefix):
+                    _LAST_TRUNCATE_ATTEMPT.pop(k, None)
     for conn in to_close:
         _close_quietly(conn)
 
@@ -227,15 +282,15 @@ def _schema_cookie(conn):
 
 
 def is_schema_initialized(namespace, path, *, conn=None):
-    """True if ``namespace`` schema was already verified/initialized for this exact DB inode & schema cookie."""
+    """Check the cached inode, also verifying the live schema cookie if a connection is supplied."""
     checked = _regular_owned_identity(path)
     if checked is None:
         return False
-    identity = (*checked[0], _schema_cookie(conn))
+    cookie = _schema_cookie(conn)
     cache_key = (namespace, _resolve_key(path))
     with _LOCK:
         recorded = _SCHEMA_READY.get(cache_key)
-        if recorded == identity:
+        if recorded is not None and recorded[:2] == checked[0] and (conn is None or recorded[2] == cookie):
             _SCHEMA_READY.move_to_end(cache_key)
             return True
     return False

@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 DATA = Path.home() / '.codex/session-board-ui'
+SHORT_TIMEOUT = 10
 
 
 def diagnostic(message):
@@ -23,7 +24,7 @@ def main():
             env.pop(name, None)
         env.update(BOARD_DATA_DIR=str(DATA), PLUGIN_DATA=str(DATA))
         result = subprocess.run([sys.executable, '-B', str(root / 'scripts/hook.py')],
-            input=sys.stdin.buffer.read(), capture_output=True, env=env, timeout=8)
+            input=sys.stdin.buffer.read(), capture_output=True, env=env, timeout=SHORT_TIMEOUT)
         if result.stderr:
             sys.stderr.buffer.write(result.stderr)
         if result.returncode:

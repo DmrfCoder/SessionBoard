@@ -541,7 +541,9 @@ class ClaudeHandlers:
                     output = hook_bridge.merge_output(event, output, policy)
                 if policy_block and event['hook_event_name'] == 'Stop':
                     continuing = True
-                self.record_claude_activity(event, continuing=continuing, standby_until=standby_until)
+                post_io = self._record_claude_activity_locked(
+                    event, continuing=continuing, standby_until=standby_until,
+                )
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
                     getattr(self.server, '_claude_active_subagents', {}).pop(root_sid, None)
@@ -552,22 +554,43 @@ class ClaudeHandlers:
                     and event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'}
                     and root_sid in pending_cli_followups(self.server)
                 )
-            observe_main_deploy_hook(self.server, event.get('root_session_id') or root_sid, event, output, wait=wait)
-            if wait is not None and wait.get('kind') == 'question':
-                svc = getattr(self.server, '_feishu_service', None)
-                if svc is not None:
-                    svc.trigger_scan()
-            if event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'} and not continuing:
-                wake_worktree_waiters(self.server)
-            if dispatch_pending:
-                threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
-            if (not event.get('subagent') and not is_child and not event.get('cli_runner')
-                    and event['hook_event_name'] == 'Stop'):
+            trigger_feishu_question = wait is not None and wait.get('kind') == 'question'
+            wake_waiters = event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'} and not continuing
+            sample_statusline = (
+                not event.get('subagent') and not is_child and not event.get('cli_runner')
+                and event['hook_event_name'] == 'Stop'
+            )
+
+            def _run_post_response():
+                self._finish_claude_activity_io(post_io)
+                observe_main_deploy_hook(self.server, event.get('root_session_id') or root_sid, event, output, wait=wait)
+                if trigger_feishu_question:
+                    svc = getattr(self.server, '_feishu_service', None)
+                    if svc is not None:
+                        try:
+                            svc.trigger_scan(session_id=root_sid)
+                        except TypeError:
+                            svc.trigger_scan()
+                if wake_waiters:
+                    wake_worktree_waiters(self.server)
+                if dispatch_pending:
+                    threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+                if sample_statusline:
+                    try:
+                        claude_statusline.trigger_background_sample(paths.DATA_DIR, min_age=30)
+                    except Exception:
+                        pass
+
+            body = {'output': output, 'wait': wait, 'session_id': root_sid}
+            executor = getattr(self.server, '_hook_executor', None)
+            if executor is not None and executor.running:
                 try:
-                    claude_statusline.trigger_background_sample(paths.DATA_DIR, min_age=30)
-                except Exception:
-                    pass
-            self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
+                    self.send_json(200, body)
+                finally:
+                    executor.submit(root_sid or '__global__', _run_post_response)
+            else:
+                _run_post_response()
+                self.send_json(200, body)
         except PermissionError:
             self.send_error(403)
         except (ValueError, TypeError, KeyError) as exc:
@@ -694,6 +717,14 @@ class ClaudeHandlers:
 
     def record_claude_activity(self, event, continuing=False, standby_until=None):
         """Drive Claude session observation from official Hook events while keeping child CLI runs merged."""
+        with self.server.lock:
+            post_io = self._record_claude_activity_locked(
+                event, continuing=continuing, standby_until=standby_until,
+            )
+        self._finish_claude_activity_io(post_io)
+
+    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None):
+        """Update in-memory Claude session state under `self.server.lock` and return deferred I/O work."""
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
         is_child = bool(event.get('is_child_continuation'))
@@ -750,20 +781,20 @@ class ClaudeHandlers:
                     else:
                         sub_map.pop(target_sid, None)
                         current.pop('active_subagents', None)
-            if sub_changed:
-                _notify_claude_events(self.server)
-            return
+            return {'notify_subagent': sub_changed} if sub_changed else None
         changed = False
         stats_path = None
         context_stats_path = None
+        activity_gen = 0
         with self.server.lock:
             if root_sid in self.server.excluded_sessions or sid in self.server.excluded_sessions:
-                return
+                return None
             if event.get('transcript_path'):
                 transcripts = getattr(self.server, 'claude_transcripts', None)
                 if transcripts is None:
                     transcripts = self.server.claude_transcripts = {}
                 transcripts[sid] = event['transcript_path']
+            target_task = None
             if is_child:
                 self.server.sessions.pop(sid, None)
                 root_task = self.server.sessions.get(root_sid)
@@ -773,6 +804,7 @@ class ClaudeHandlers:
                     if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
                         root_task['needs_input'] = True
                     changed = True
+                    target_task = root_task
                 if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
                     context_stats_path = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
             else:
@@ -783,17 +815,17 @@ class ClaudeHandlers:
                 session_title = clean_automatic_title(event.get('session_title'))
                 if current is None:
                     if not person_prompt:
-                        return
+                        return None
                     prompt = (editable_prompt(event.get('prompt')) or '').strip()
                     if observed_sessions.is_ignored_background_session(
                         title=session_title or prompt,
                         prompt=prompt,
                     ):
                         self.server.excluded_sessions.add(sid)
-                        return
-                    current = {'session_id': sid, 'created_at': now,
-                               'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
-                    self.server.sessions[sid] = current
+                        return None
+                    self.server.sessions[sid] = {'session_id': sid, 'created_at': now,
+                                                 'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
+                    current = self.server.sessions[sid]
                 cwd = event.get('cwd') or current.get('cwd')
                 current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
                 tpath_hint = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
@@ -855,6 +887,32 @@ class ClaudeHandlers:
                         current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                     stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
                     changed = True
+                target_task = current
+            if target_task is not None:
+                activity_gen = int(target_task.get('_activity_gen') or 0) + 1
+                target_task['_activity_gen'] = activity_gen
+        return {
+            'sid': sid,
+            'root_sid': root_sid,
+            'changed': changed,
+            'stats_path': stats_path,
+            'context_stats_path': context_stats_path,
+            'activity_gen': activity_gen,
+        }
+
+    def _finish_claude_activity_io(self, post_io):
+        """Run Claude transcript stats and observed-session persistence outside `self.server.lock`."""
+        if not post_io:
+            return
+        if post_io.get('notify_subagent'):
+            _notify_claude_events(self.server)
+            return
+        sid = post_io['sid']
+        root_sid = post_io['root_sid']
+        changed = post_io['changed']
+        stats_path = post_io['stats_path']
+        context_stats_path = post_io['context_stats_path']
+        gen = int(post_io.get('activity_gen') or 0)
         if stats_path:
             stats = dict(claude_sessions.turn_stats(stats_path))
             detail = dict(claude_sessions.turn_metrics_summary(stats_path))
@@ -871,14 +929,22 @@ class ClaudeHandlers:
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
-                        if stats:
+                        cur_gen = int(current.get('_activity_gen') or 0)
+                        if 'model' in stats:
+                            stat_model = stats.pop('model')
+                            if not current.get('model') or cur_gen == gen:
+                                current['model'] = stat_model
+                        if stats and int(current.get('_turn_stats_gen') or 0) <= gen:
                             current.update(stats)
-                        if ctx_updates:
+                            current['_turn_stats_gen'] = gen
+                        if ctx_updates and int(current.get('_context_gen') or 0) <= gen:
                             current.update(ctx_updates)
-                        if 'context_tokens' in ctx_updates and 'compaction_count' not in current:
-                            current['compaction_count'] = int(detail.get('compaction_count') or 0)
-                        if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
+                            if 'context_tokens' in ctx_updates and 'compaction_count' not in current:
+                                current['compaction_count'] = int(detail.get('compaction_count') or 0)
+                            current['_context_gen'] = gen
+                        if fallback_dur is not None and current.get('last_turn_duration_ms') is None and int(current.get('_turn_stats_gen') or 0) <= gen:
                             current['last_turn_duration_ms'] = fallback_dur
+                            current['_turn_stats_gen'] = gen
                         if first_ep and apply_session_origin(current, entrypoint=first_ep):
                             changed = True
         elif context_stats_path:
@@ -887,10 +953,11 @@ class ClaudeHandlers:
             if ctx_updates:
                 with self.server.lock:
                     target = self.server.sessions.get(root_sid)
-                    if target is not None:
+                    if target is not None and int(target.get('_context_gen') or 0) <= gen:
                         target.update(ctx_updates)
                         if 'context_tokens' in ctx_updates and 'compaction_count' not in target:
                             target['compaction_count'] = int(detail.get('compaction_count') or 0)
+                        target['_context_gen'] = gen
                         changed = True
         if changed:
             persist_observed(self.server)

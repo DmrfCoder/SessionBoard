@@ -1,0 +1,642 @@
+"""Non-blocking heterogeneous background code review for completed coding turns."""
+from __future__ import annotations
+
+from collections import Counter
+import os
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+import app_server_bridge
+import claude_launch
+
+from tatai.core import final_gate, team_policy, teams
+
+ASYNC_REVIEW_TIMEOUT = 120
+_GIT_TIMEOUT = 5
+_MAX_UNTRACKED_FILE_BYTES = 16384
+_MAX_FINDINGS = 8
+
+ASYNC_REVIEW_APP_PREAMBLE = (
+    '你是异步独立代码审查员，只读审查代码变更，严禁修改、创建或删除任何文件，'
+    '严禁执行任何改变工作区或外部状态的命令。仅聚焦客观存在的 P0/P1 真实缺陷。'
+)
+
+ASYNC_REVIEW_OUTPUT_SCHEMA: dict[str, Any] = {
+    'type': 'object',
+    'properties': {
+        'verdict': {'type': 'string', 'enum': ['CLEAN', 'ALERT']},
+        'summary': {'type': 'string'},
+        'findings': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'severity': {'type': 'string', 'enum': ['P0', 'P1']},
+                    'file': {'type': 'string'},
+                    'title': {'type': 'string'},
+                    'reason': {'type': 'string'},
+                    'impact': {'type': 'string'},
+                    'fix_hint': {'type': 'string'},
+                },
+                'required': ['severity', 'file', 'title', 'reason', 'impact', 'fix_hint'],
+                'additionalProperties': False,
+            },
+        },
+    },
+    'required': ['verdict', 'summary', 'findings'],
+    'additionalProperties': False,
+}
+
+_jobs_lock = threading.Lock()
+_active_jobs: dict[str, dict[str, Any]] = {}
+
+
+def _run_git(cwd: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+    """Run a read-only git command with a tight timeout, returning None on failure."""
+    try:
+        return subprocess.run(
+            ['git', '-C', cwd, *args],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=_GIT_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _clip_text(text: Any, limit: int) -> str:
+    raw = str(text or '').strip()
+    if len(raw) <= limit:
+        return raw
+    if limit <= 16:
+        return raw[:limit]
+    return raw[: limit - 12] + '\n…（已截断）'
+
+
+def _format_untracked_diff(cwd: str, rel_path: str) -> tuple[str, int]:
+    full_path = os.path.join(cwd, rel_path)
+    if not os.path.isfile(full_path):
+        return '', 0
+    try:
+        with open(full_path, 'rb') as fh:
+            raw = fh.read(_MAX_UNTRACKED_FILE_BYTES + 1)
+    except OSError:
+        return '', 0
+    if b'\x00' in raw:
+        return '', 0
+    truncated = len(raw) > _MAX_UNTRACKED_FILE_BYTES
+    text = raw[:_MAX_UNTRACKED_FILE_BYTES].decode('utf-8', errors='replace')
+    lines = text.splitlines()
+    if not lines:
+        return '', 0
+    plus_lines = '\n'.join(f'+{line}' for line in lines)
+    if truncated:
+        plus_lines += '\n+... (truncated)'
+    block = (
+        f'diff --git a/{rel_path} b/{rel_path}\n'
+        f'new file mode 100644\n'
+        f'--- /dev/null\n'
+        f'+++ b/{rel_path}\n'
+        f'@@ -0,0 +1,{len(lines)} @@\n'
+        f'{plus_lines}\n'
+    )
+    return block, len(lines)
+
+
+def capture_diff_snapshot(
+    cwd: str,
+    *,
+    changed_files: Any,
+    turn_start_head: str | None = None,
+    max_diff_chars: int = 48000,
+) -> dict[str, Any]:
+    """Capture a bounded read-only git diff snapshot scoped strictly to real code files."""
+    real_files = team_policy.real_code_files_for_async_review(changed_files)
+    if not real_files or not cwd or not os.path.isdir(cwd):
+        return {
+            'real_code_files': real_files,
+            'changed_lines': 0,
+            'diff_text': '',
+            'head_sha': '',
+        }
+
+    head_proc = _run_git(cwd, ['rev-parse', '--verify', 'HEAD^{commit}'])
+    head_sha = head_proc.stdout.strip() if head_proc and head_proc.returncode == 0 else ''
+
+    base_ref: str | None = None
+    candidate_start = str(turn_start_head or '').strip()
+    if candidate_start:
+        verify_proc = _run_git(cwd, ['rev-parse', '--verify', f'{candidate_start}^{{commit}}'])
+        if verify_proc and verify_proc.returncode == 0:
+            base_ref = verify_proc.stdout.strip()
+    if not base_ref and head_sha:
+        base_ref = 'HEAD'
+
+    changed_lines = 0
+    diff_chunks: list[str] = []
+
+    if base_ref:
+        numstat_proc = _run_git(cwd, ['diff', '--numstat', base_ref, '--', *real_files])
+        diff_proc = _run_git(cwd, ['diff', base_ref, '--', *real_files])
+    else:
+        numstat_proc = _run_git(cwd, ['diff', '--numstat', '--cached', '--', *real_files])
+        diff_proc = _run_git(cwd, ['diff', '--cached', '--', *real_files])
+
+    if numstat_proc and numstat_proc.returncode == 0:
+        for line in numstat_proc.stdout.splitlines():
+            parts = line.split('\t', 2)
+            if len(parts) < 3:
+                continue
+            added, deleted = parts[0].strip(), parts[1].strip()
+            if added.isdigit():
+                changed_lines += int(added)
+            if deleted.isdigit():
+                changed_lines += int(deleted)
+
+    if diff_proc and diff_proc.returncode == 0 and diff_proc.stdout:
+        diff_chunks.append(diff_proc.stdout)
+
+    untracked_proc = _run_git(cwd, ['ls-files', '--others', '--exclude-standard', '--', *real_files])
+    if untracked_proc and untracked_proc.returncode == 0:
+        for raw_rel in untracked_proc.stdout.splitlines():
+            rel = team_policy.normalize_changed_path(raw_rel)
+            if not rel:
+                continue
+            block, line_count = _format_untracked_diff(cwd, rel)
+            if block:
+                diff_chunks.append(block)
+                changed_lines += line_count
+
+    diff_text = '\n'.join(chunk.rstrip('\n') for chunk in diff_chunks if chunk).strip()
+    if max_diff_chars > 0 and len(diff_text) > max_diff_chars:
+        diff_text = _clip_text(diff_text, max_diff_chars)
+
+    return {
+        'real_code_files': real_files,
+        'changed_lines': changed_lines,
+        'diff_text': diff_text,
+        'head_sha': head_sha,
+    }
+
+
+def _parse_writer_entry(entry: Any) -> tuple[Any, Any]:
+    if isinstance(entry, dict):
+        return entry.get('model', ''), entry.get('host', '')
+    if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+        return entry[0], entry[1]
+    return entry, ''
+
+
+def _codex_cli_available() -> bool:
+    try:
+        return bool(app_server_bridge.resolve_codex_cli())
+    except (OSError, app_server_bridge.BridgeError):
+        return False
+
+
+def _claude_target_available(cwd: str) -> bool:
+    if not cwd or not claude_launch.resolve_claude():
+        return False
+    return bool(claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd))
+
+
+def resolve_async_review_target(
+    team_cfg: dict[str, Any] | None,
+    cwd: str,
+    *,
+    writer_models: Any = (),
+    exclude_families: Any = (),
+) -> dict[str, Any] | None:
+    """Select a strictly heterogeneous reviewer target with ordered heterogeneous fallbacks."""
+    del team_cfg
+    family_counts: Counter[str] = Counter()
+    for entry in writer_models or ():
+        model, host = _parse_writer_entry(entry)
+        family = team_policy.model_family(model, host)
+        if family in ('codex', 'claude', 'gemini'):
+            family_counts[family] += 1
+
+    writer_families = sorted(family_counts)
+    excluded = {
+        str(fam).strip().lower()
+        for fam in (exclude_families or ())
+        if str(fam or '').strip()
+    }
+    if {'codex', 'claude', 'gemini'}.issubset(family_counts):
+        primary_writer = family_counts.most_common(1)[0][0]
+        blocked_families = {primary_writer} | excluded
+    else:
+        blocked_families = set(writer_families) | excluded
+
+    candidates: list[dict[str, Any]] = []
+    if 'codex' not in blocked_families and _codex_cli_available():
+        route = team_policy.resolve_abundant_route(official_model='gpt-6.2-sol')
+        codex_target: dict[str, Any] = {
+            'host': 'codex',
+            'harness': 'cli',
+            'model': route['model'],
+            'effort': 'medium',
+            'reviewer_family': 'codex',
+        }
+        if route.get('provider'):
+            codex_target['model_provider'] = route['provider']
+        if route.get('tier'):
+            codex_target['aiden_route_tier'] = route['tier']
+        if route.get('fallback_from'):
+            codex_target['aiden_fallback_from'] = route['fallback_from']
+        candidates.append(codex_target)
+
+    if 'claude' not in blocked_families and _claude_target_available(cwd):
+        candidates.append({
+            'host': 'claude',
+            'harness': 'cli',
+            'model': 'sonnet',
+            'effort': 'medium',
+            'reviewer_family': 'claude',
+        })
+
+    if 'gemini' not in blocked_families:
+        candidates.append({
+            'host': 'antigravity',
+            'harness': 'app',
+            'model': 'gemini-4-neon-medium',
+            'effort': 'medium',
+            'reviewer_family': 'gemini',
+        })
+
+    if not candidates:
+        return None
+
+    primary = dict(candidates[0])
+    primary['writer_families'] = writer_families
+    primary['fallback_targets'] = [
+        dict(alt, writer_families=list(writer_families))
+        for alt in candidates[1:]
+    ]
+    return primary
+
+
+def build_async_review_prompt(snapshot: dict[str, Any], *, user_goal: str = '') -> str:
+    """Build a strict P0/P1-only background code review prompt from a diff snapshot."""
+    files = list((snapshot or {}).get('real_code_files') or ())
+    changed_lines = int((snapshot or {}).get('changed_lines') or 0)
+    head_sha = str((snapshot or {}).get('head_sha') or '').strip()
+    diff_text = str((snapshot or {}).get('diff_text') or '').strip()
+    goal_excerpt = _clip_text(user_goal, 1200)
+
+    parts = [
+        '请对以下已通过基础测试的代码改动做只读异步高危审查。',
+        '仅报告客观、具体的 P0/P1 真实缺陷：',
+        '- P0：崩溃/未捕获异常、并发竞态或死锁、数据损坏/丢失、严重安全或权限漏洞。',
+        '- P1：明确违反用户目标的核心逻辑错误、状态机/边界条件错误导致功能失效。',
+        '严禁报告代码风格、命名偏好、轻微重构建议、假设性担忧或 P2/P3 问题。',
+        '如果没有确凿的 P0/P1 缺陷，必须返回 verdict="CLEAN" 且 findings=[]。',
+    ]
+    if goal_excerpt:
+        parts.append(f'\n用户目标：\n{goal_excerpt}')
+    parts.append(f'\n变更文件（{len(files)} 个，约 {changed_lines} 行，HEAD={head_sha or "unknown"}）：')
+    parts.append('\n'.join(f'- {path}' for path in files[:40]) or '- (无)')
+    parts.append(f'\nDiff：\n```diff\n{diff_text or "(empty diff)"}\n```')
+    return '\n'.join(parts)
+
+
+def normalize_async_review_result(raw: Any) -> dict[str, Any]:
+    """Validate and denoise model output, forcing `CLEAN` when no valid P0/P1 findings remain."""
+    if not isinstance(raw, dict):
+        raise ValueError('异步审查输出格式无效')
+
+    normalized_findings: list[dict[str, str]] = []
+    for item in (raw.get('findings') or ()):
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get('severity') or '').strip().upper()
+        reason = _clip_text(item.get('reason'), 800)
+        if severity not in ('P0', 'P1') or not reason:
+            continue
+        title = _clip_text(item.get('title'), 160) or reason[:80]
+        normalized_findings.append({
+            'severity': severity,
+            'file': _clip_text(item.get('file'), 240),
+            'title': title,
+            'reason': reason,
+            'impact': _clip_text(item.get('impact'), 400),
+            'fix_hint': _clip_text(item.get('fix_hint'), 400),
+        })
+        if len(normalized_findings) >= _MAX_FINDINGS:
+            break
+
+    summary = _clip_text(raw.get('summary'), 500)
+    if not normalized_findings:
+        return {
+            'verdict': 'CLEAN',
+            'summary': summary or '未发现 P0/P1 缺陷',
+            'findings': [],
+        }
+
+    return {
+        'verdict': 'ALERT',
+        'summary': summary or f'发现 {len(normalized_findings)} 项 P0/P1 潜在缺陷',
+        'findings': normalized_findings,
+    }
+
+
+def build_async_review_fix_prompt(alert_meta: dict[str, Any]) -> str:
+    """Format an actionable remediation prompt from an `async_review_alert` metadata payload."""
+    findings = (alert_meta or {}).get('findings') or ()
+    summary = str((alert_meta or {}).get('summary') or '').strip()
+    lines = ['请针对后台代码审查发现的以下 P0/P1 问题进行定向修复并跑相关测试验证：']
+    if summary:
+        lines.append(f'摘要：{summary}')
+    for idx, finding in enumerate(findings, start=1):
+        if not isinstance(finding, dict):
+            continue
+        sev = finding.get('severity') or 'P1'
+        file_path = finding.get('file') or '(未知文件)'
+        title = finding.get('title') or ''
+        reason = finding.get('reason') or ''
+        impact = finding.get('impact') or ''
+        fix_hint = finding.get('fix_hint') or ''
+        header = f'{idx}. [{sev}] {file_path}' + (f' - {title}' if title else '')
+        lines.append(header)
+        if reason:
+            lines.append(f'   原因：{reason}')
+        if impact:
+            lines.append(f'   影响：{impact}')
+        if fix_hint:
+            lines.append(f'   修复建议：{fix_hint}')
+    return '\n'.join(lines)
+
+
+def _is_job_current(root_session_id: str, job_id: str, stop_event: threading.Event) -> bool:
+    if stop_event.is_set():
+        return False
+    with _jobs_lock:
+        current = _active_jobs.get(root_session_id)
+        return bool(current and current.get('job_id') == job_id)
+
+
+def _bump_board_seq(board: Any) -> None:
+    if board is not None and hasattr(board, 'bump_event_seq'):
+        try:
+            board.bump_event_seq()
+        except Exception:
+            pass
+
+
+def cancel_async_review(root_session_id: str, *, reason: str = 'superseded') -> bool:
+    """Cancel any active background code review for `root_session_id` without holding session locks."""
+    with _jobs_lock:
+        entry = _active_jobs.pop(root_session_id, None)
+    if entry is None:
+        return False
+    entry['stop_event'].set()
+    with entry['emit_lock']:
+        if entry.get('completed'):
+            return False
+        try:
+            teams.update_team_state(
+                root_session_id,
+                async_review_state={
+                    'job_id': entry['job_id'],
+                    'status': 'cancelled',
+                    'cancel_reason': reason,
+                    'updated_at': time.time(),
+                },
+            )
+        except Exception:
+            pass
+    return True
+
+
+def is_async_review_active(root_session_id: str) -> bool:
+    """Return True while a non-cancelled background code review thread is still running."""
+    with _jobs_lock:
+        entry = _active_jobs.get(root_session_id)
+        if not entry:
+            return False
+        thread = entry.get('thread')
+        return bool(not entry['stop_event'].is_set() and thread is not None and thread.is_alive())
+
+
+def schedule_async_code_review(
+    board: Any,
+    root_session_id: str,
+    *,
+    team_cfg: dict[str, Any] | None,
+    cwd: str,
+    snapshot: dict[str, Any],
+    user_goal: str,
+    writer_models: Any,
+    trigger_reason: str,
+    turn_seq: int = 0,
+    runner: Callable[..., dict[str, Any]] | None = None,
+) -> str | None:
+    """Schedule a non-blocking heterogeneous background code review for `root_session_id`."""
+    cancel_async_review(root_session_id, reason='superseded')
+
+    target = resolve_async_review_target(team_cfg, cwd, writer_models=writer_models)
+    if target is None:
+        try:
+            teams.update_team_state(
+                root_session_id,
+                async_review_state={
+                    'status': 'skipped_no_heterogeneous_host',
+                    'trigger_reason': trigger_reason,
+                    'turn_seq': turn_seq,
+                    'updated_at': time.time(),
+                },
+            )
+        except Exception:
+            pass
+        return None
+
+    job_id = 'acr_' + uuid.uuid4().hex[:12]
+    stop_event = threading.Event()
+    emit_lock = threading.Lock()
+    checked_files = list((snapshot or {}).get('real_code_files') or ())
+    changed_lines = int((snapshot or {}).get('changed_lines') or 0)
+    started_at = time.time()
+
+    try:
+        teams.update_team_state(
+            root_session_id,
+            async_review_state={
+                'job_id': job_id,
+                'status': 'running',
+                'trigger_reason': trigger_reason,
+                'turn_seq': turn_seq,
+                'reviewer_host': target.get('host'),
+                'reviewer_model': target.get('model'),
+                'reviewer_family': target.get('reviewer_family'),
+                'writer_families': list(target.get('writer_families') or ()),
+                'checked_files': checked_files,
+                'changed_lines': changed_lines,
+                'started_at': started_at,
+                'updated_at': started_at,
+            },
+        )
+    except Exception:
+        pass
+
+    def _worker() -> None:
+        started_mono = time.monotonic()
+        prompt = build_async_review_prompt(snapshot, user_goal=user_goal)
+        candidates = [target, *(target.get('fallback_targets') or ())]
+        normalized: dict[str, Any] | None = None
+        used_target = target
+        last_error = ''
+
+        try:
+            for candidate in candidates:
+                if not _is_job_current(root_session_id, job_id, stop_event):
+                    return
+                try:
+                    if callable(runner):
+                        raw = runner(
+                            candidate,
+                            cwd,
+                            prompt,
+                            output_schema=ASYNC_REVIEW_OUTPUT_SCHEMA,
+                            timeout=ASYNC_REVIEW_TIMEOUT,
+                            stop_event=stop_event,
+                        )
+                    else:
+                        raw = final_gate.run_readonly_structured_call(
+                            candidate,
+                            cwd,
+                            prompt,
+                            output_schema=ASYNC_REVIEW_OUTPUT_SCHEMA,
+                            app_title=final_gate.APP_GATE_TITLE,
+                            app_preamble=ASYNC_REVIEW_APP_PREAMBLE,
+                            timeout=ASYNC_REVIEW_TIMEOUT,
+                            stop_event=stop_event,
+                        )
+                    normalized = normalize_async_review_result(raw)
+                    used_target = candidate
+                    break
+                except InterruptedError:
+                    return
+                except Exception as exc:
+                    last_error = str(exc)[:300]
+
+            duration_ms = round((time.monotonic() - started_mono) * 1000)
+            with emit_lock:
+                if not _is_job_current(root_session_id, job_id, stop_event):
+                    return
+                with _jobs_lock:
+                    current = _active_jobs.get(root_session_id)
+                    if not current or current.get('job_id') != job_id:
+                        return
+                    current['completed'] = True
+                    _active_jobs.pop(root_session_id, None)
+
+                if normalized is None:
+                    teams.update_team_state(
+                        root_session_id,
+                        async_review_state={
+                            'job_id': job_id,
+                            'status': 'error',
+                            'trigger_reason': trigger_reason,
+                            'turn_seq': turn_seq,
+                            'reviewer_host': used_target.get('host'),
+                            'reviewer_model': used_target.get('model'),
+                            'reviewer_family': used_target.get('reviewer_family'),
+                            'writer_families': list(used_target.get('writer_families') or ()),
+                            'checked_files': checked_files,
+                            'changed_lines': changed_lines,
+                            'duration_ms': duration_ms,
+                            'error': last_error or 'async review failed',
+                            'updated_at': time.time(),
+                        },
+                    )
+                    return
+
+                if normalized['verdict'] == 'CLEAN':
+                    teams.update_team_state(
+                        root_session_id,
+                        async_review_state={
+                            'job_id': job_id,
+                            'status': 'clean',
+                            'verdict': 'CLEAN',
+                            'summary': normalized['summary'],
+                            'trigger_reason': trigger_reason,
+                            'turn_seq': turn_seq,
+                            'reviewer_host': used_target.get('host'),
+                            'reviewer_model': used_target.get('model'),
+                            'reviewer_family': used_target.get('reviewer_family'),
+                            'writer_families': list(used_target.get('writer_families') or ()),
+                            'checked_files': checked_files,
+                            'changed_lines': changed_lines,
+                            'duration_ms': duration_ms,
+                            'updated_at': time.time(),
+                        },
+                    )
+                    return
+
+                max_sev = (
+                    'P0'
+                    if any(item.get('severity') == 'P0' for item in normalized['findings'])
+                    else 'P1'
+                )
+                alert_meta = {
+                    'kind': 'async_review_alert',
+                    'alert_id': job_id,
+                    'status': 'open',
+                    'severity': max_sev,
+                    'reviewer_model': used_target.get('model'),
+                    'reviewer_host': used_target.get('host'),
+                    'reviewer_family': used_target.get('reviewer_family'),
+                    'writer_families': list(used_target.get('writer_families') or ()),
+                    'trigger_reason': trigger_reason,
+                    'checked_files': checked_files,
+                    'changed_lines': changed_lines,
+                    'summary': normalized['summary'],
+                    'findings': normalized['findings'],
+                    'duration_ms': duration_ms,
+                    'turn_seq': turn_seq,
+                }
+                teams.append_ledger_entry(
+                    root_session_id,
+                    'system',
+                    normalized['summary'],
+                    meta=alert_meta,
+                )
+                teams.update_team_state(
+                    root_session_id,
+                    async_review_state={
+                        **alert_meta,
+                        'job_id': job_id,
+                        'status': 'alert',
+                        'verdict': 'ALERT',
+                        'updated_at': time.time(),
+                    },
+                )
+                _bump_board_seq(board)
+        except Exception:
+            pass
+        finally:
+            with _jobs_lock:
+                current = _active_jobs.get(root_session_id)
+                if current and current.get('job_id') == job_id:
+                    _active_jobs.pop(root_session_id, None)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f'async-code-review-{job_id}',
+        daemon=True,
+    )
+    with _jobs_lock:
+        _active_jobs[root_session_id] = {
+            'job_id': job_id,
+            'stop_event': stop_event,
+            'emit_lock': emit_lock,
+            'thread': thread,
+        }
+    thread.start()
+    return job_id

@@ -111,20 +111,23 @@ def _ensure_aiden_gateway_running(base_url):
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
 AIDEN_NEON_MODEL = "gemini-4-neon"
 AIDEN_GW_PROVIDER = "aiden_gw"
+ABUNDANT_POOL_PROVIDERS = (AIDEN_GW_PROVIDER,)
+AIDEN_GEMINI_MODEL = f"{AIDEN_GW_PROVIDER}/{AIDEN_NEON_MODEL}"
 AIDEN_61_PRIMARY_MODEL = "aiden_gw/gpt-6.1-sol"
 AIDEN_61_FALLBACK_MODEL = "aiden_gw/team-gpt-6.1"
 AIDEN_61_MIN_QUOTA_PERCENT = 2.0
 AIDEN_61_COOLDOWN_SECS = 600.0
 _AIDEN_ROUTE_LOCK = threading.Lock()
+_AIDEN_GEMINI_START_LOCK = threading.Lock()
 _AIDEN_RAW_IDS_CACHE = {"ts": 0.0, "ids": frozenset(), "ttl": 0.0}
 _AIDEN_QUOTA_PCT_CACHE = {}
 _AIDEN_MODEL_COOLDOWNS = {}
 _AIDEN_QUEUE_OR_QUOTA_ERROR_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"queu(?:e|ed|ing)|busy|overload(?:ed|ing)?"
+    r"queu(?:e|es|ed|ing)|busy|overload(?:ed|ing)?"
     r"|rate[\s_-]*limit(?:ed|ing|s)?|too\s+many\s+requests"
     r"|429|502|503|504"
-    r"|quota|balance|credits?|insufficient|exhausted"
+    r"|quota|balance|credits?|insufficient|exhausted|capacity"
     r"|timed?\s*out|timeout"
     r"|connection[\s_-]*refused|econnrefused"
     r"|bad[\s_-]*gateway|service[\s_-]*unavailable|gateway[\s_-]*timeout"
@@ -550,6 +553,49 @@ def is_aiden_queue_or_quota_error(error_text):
     return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(text))
 
 
+def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
+    """Check the Gemini route without selecting a replacement model."""
+    route = {
+        "model": AIDEN_GEMINI_MODEL,
+        "wire_model": AIDEN_NEON_MODEL,
+        "provider": AIDEN_GW_PROVIDER,
+        "tier": "aiden_gemini",
+        "available": False,
+    }
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return dict(route, reason="no_aiden_gw")
+    names = (AIDEN_GEMINI_MODEL, AIDEN_NEON_MODEL)
+    excluded = {str(model).strip().lower() for model in (exclude_models or ())}
+    if excluded.intersection(names):
+        return dict(route, reason="excluded")
+    if any(is_aiden_model_in_cooldown(model) for model in names):
+        return dict(route, reason="cooldown")
+
+    refresh_models = False
+    try:
+        if _is_loopback_base_url(base_url) and not _loopback_listening(base_url):
+            if not ensure_running:
+                return dict(route, reason="aiden_gw_unavailable")
+            # Parallel role steps share one startup. The helper rechecks the listener under the lock.
+            with _AIDEN_GEMINI_START_LOCK:
+                if not _ensure_aiden_gateway_running(base_url):
+                    return dict(route, reason="aiden_gw_unavailable")
+            refresh_models = True
+    except (OSError, ValueError):
+        return dict(route, reason="aiden_gw_unavailable")
+
+    model_ids = aiden_gateway_raw_model_ids(force=refresh_models)
+    if not model_ids:
+        return dict(route, reason="aiden_gw_unavailable")
+    if AIDEN_NEON_MODEL not in model_ids:
+        return dict(route, reason="model_missing")
+    quota = _aiden_model_quota_available_percent(base_url, AIDEN_NEON_MODEL)
+    if quota is not None and quota < AIDEN_61_MIN_QUOTA_PERCENT:
+        return dict(route, reason="low_quota")
+    return dict(route, available=True, reason="available")
+
+
 def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
     """Select the active route for Codex 6.1: Aiden primary -> Aiden fallback -> official."""
     base_url = _read_aiden_gw_config()
@@ -571,6 +617,7 @@ def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
             "tier": "official",
             "fallback_from": None,
             "reason": "aiden_gw_unavailable",
+            "aiden_unavailable_reason": "aiden_gw_unavailable",
         }
     excluded = {str(m).strip().lower() for m in (exclude_models or ()) if str(m).strip()}
 
@@ -940,7 +987,7 @@ class AppServerBridge:
         with self._question_lock:
             return str(question_id) in self._expired_question_ids
 
-    def answer_question(self, payload):
+    def answer_question(self, payload, *, before_sync_reply=None):
         if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict):
             raise ValueError("答案格式不正确")
         with self._question_lock:
@@ -1006,6 +1053,11 @@ class AppServerBridge:
             })
             self.changed(status="running", awaiting_question=False)
             return {"ok": True, "resolved": True, "notice": "答案已提交，任务继续执行"}
+        if callable(before_sync_reply):
+            try:
+                before_sync_reply(group, cleaned)
+            except Exception:
+                pass
         try:
             self.question_reply.put_nowait(cleaned)
         except queue.Full as exc:
@@ -1996,7 +2048,7 @@ def start_named_thread(start_params, name):
         process.stdout.close()
 
 
-def query_app_server(requests, experimental=False):
+def query_app_server(requests, experimental=False, timeout=15):
     """Run short App Server requests in one temporary connection."""
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
@@ -2008,12 +2060,12 @@ def query_app_server(requests, experimental=False):
     client.process = process
     try:
         capabilities = {"experimentalApi": True} if experimental else {}
-        client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=15)
+        client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=timeout)
         client.send({"method": "initialized", "params": {}})
         results = []
         for method, params in requests:
             try:
-                results.append(client.request(method, params, timeout=15))
+                results.append(client.request(method, params, timeout=timeout))
             except BridgeError as exc:
                 results.append({"error": str(exc)})
         return results

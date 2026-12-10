@@ -102,6 +102,9 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if getattr(self, 'command', 'GET') != 'HEAD':
             self.wfile.write(data)
+            flush = getattr(self.wfile, 'flush', None)
+            if callable(flush):
+                flush()
 
     def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'

@@ -1,5 +1,5 @@
 """Domain storage repositories backed by `<DATA_DIR>/board-state.sqlite3`."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -8,11 +8,12 @@ import threading
 import time
 
 from tatai.storage.db import (
+    _OutdatedSchemaVersionError,
     _dir_lock,
     db_exists,
+    db_path,
     open_db,
     read_regular_bytes,
-    read_schema_version,
     resolve_data_dir,
     write_transaction,
 )
@@ -23,7 +24,6 @@ from tatai.storage.migrate import (
     sanitize_observed_metadata,
     upsert_observed_row_in_tx,
 )
-from tatai.storage.schema import SCHEMA_VERSION
 
 
 def _is_finite_number(value):
@@ -145,6 +145,69 @@ def upsert_observed_sessions(data_dir, rows, *, excluded=(), prefer_newer=True, 
                 for item in to_upsert:
                     upsert_observed_row_in_tx(conn, item)
                 return {'added': added, 'updated': updated, 'total': len(merged)}
+
+
+def upsert_observed_sessions_delta(data_dir, rows, *, deleted=(), prefer_newer=True, extra_sources=None):
+    """Incrementally merge only changed/deleted observed sessions without scanning the entire table.
+
+    Validates all incoming rows before touching disk and performs zero SQLite writes
+    when every target row already matches the database state.
+    """
+    incoming = {row['session_id']: sanitize_observed_metadata(row) for row in (rows or ())}
+    deleted_set = {sid for sid in (deleted or ()) if isinstance(sid, str) and sid and sid not in incoming}
+    if not incoming and not deleted_set:
+        return {'added': 0, 'updated': 0, 'deleted': 0}
+    target_ids = sorted(set(incoming) | deleted_set)
+    base = resolve_data_dir(data_dir)
+
+    def _fetch_targets(conn):
+        found = {}
+        for start in range(0, len(target_ids), 500):
+            chunk = target_ids[start:start + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for row in conn.execute(
+                f'SELECT session_id, metadata_json FROM observed_sessions WHERE session_id IN ({placeholders})',
+                chunk,
+            ).fetchall():
+                found[row['session_id']] = json.loads(row['metadata_json'])
+        return found
+
+    with _dir_lock(base):
+        ensure_migrated(base, extra_sources=extra_sources)
+
+        if db_exists(base):
+            # Fast read-only targeted diff check so an idempotent call never touches DB/WAL mtime.
+            with open_db(base, readonly=True) as conn:
+                previous = _fetch_targets(conn)
+            to_upsert = []
+            for sid, item in incoming.items():
+                current = previous.get(sid)
+                if current is None or (current != item and (not prefer_newer or item['updated_at'] >= current['updated_at'])):
+                    to_upsert.append(item)
+            to_delete = [sid for sid in deleted_set if sid in previous]
+            if not to_upsert and not to_delete:
+                return {'added': 0, 'updated': 0, 'deleted': 0}
+
+        with open_db(base, readonly=False) as conn:
+            with write_transaction(conn):
+                previous = _fetch_targets(conn)
+                to_upsert = []
+                added = 0
+                updated = 0
+                for sid, item in incoming.items():
+                    current = previous.get(sid)
+                    if current is None:
+                        to_upsert.append(item)
+                        added += 1
+                    elif current != item and (not prefer_newer or item['updated_at'] >= current['updated_at']):
+                        to_upsert.append(item)
+                        updated += 1
+                to_delete = [sid for sid in deleted_set if sid in previous]
+                for sid in to_delete:
+                    conn.execute('DELETE FROM observed_sessions WHERE session_id=?', (sid,))
+                for item in to_upsert:
+                    upsert_observed_row_in_tx(conn, item)
+                return {'added': added, 'updated': updated, 'deleted': len(to_delete)}
 
 
 # ------------------------------------------------------------------ created_threads
@@ -741,22 +804,50 @@ class WorktreeStore:
             for key, value in values.items()
         }
 
-    def _read(self, sql, params=()):
+    @contextmanager
+    def _reader(self):
         if not db_exists(self.data_dir):
-            return []
-        with open_db(self.data_dir, readonly=True) as conn:
-            if read_schema_version(conn) == SCHEMA_VERSION:
-                return [self._decode(row) for row in conn.execute(sql, params)]
+            yield None
+            return
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(open_db(self.data_dir, readonly=True, require_current_schema=True))
+            except _OutdatedSchemaVersionError:
+                # The first Worktree query may need to upgrade an older database.
+                with open_db(self.data_dir):
+                    pass
+                conn = stack.enter_context(open_db(self.data_dir, readonly=True, require_current_schema=True))
+            yield conn
 
-        # The first Worktree query may need to upgrade an older database.
-        with open_db(self.data_dir) as conn:
-            return [self._decode(row) for row in conn.execute(sql, params)]
+    def _read(self, sql, params=()):
+        with self._reader() as conn:
+            return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
+
+    def read_snapshot(self) -> dict:
+        """Read Worktree rows from a single SQLite snapshot, excluding expired leases."""
+        queries = {
+            'worktrees': ('SELECT * FROM session_worktrees ORDER BY created_at, rowid', ()),
+            'repo_integrators': ('SELECT * FROM worktree_repo_integrators ORDER BY created_at, rowid', ()),
+            'integration_jobs': ('SELECT * FROM worktree_integration_jobs ORDER BY created_at, rowid', ()),
+            'repo_leases': ('SELECT * FROM worktree_repo_leases WHERE expires_at>? ORDER BY repo_root', (time.time(),)),
+        }
+        with self._reader() as conn:
+            if conn is None:
+                return {key: [] for key in queries}
+            conn.execute('BEGIN')
+            try:
+                return {
+                    key: [self._decode(row) for row in conn.execute(sql, params)]
+                    for key, (sql, params) in queries.items()
+                }
+            finally:
+                conn.execute('ROLLBACK')
 
     @contextmanager
     def _write(self):
         ensure_migrated(self.data_dir)
         with open_db(self.data_dir) as conn:
-            with write_transaction(conn):
+            with write_transaction(conn, db_path=db_path(self.data_dir), domain='worktree'):
                 yield conn
             if conn.total_changes:
                 with self._revision_lock:
@@ -1131,10 +1222,17 @@ class WorktreeStore:
         return {row['holder_kind']: row['total'] for row in rows}
 
     def cleanup_expired_repo_leases(self, *, repo_root=None):
-        if not db_exists(self.data_dir):
+        now = time.time()
+        repo_root = str(repo_root) if repo_root is not None else None
+        sql = 'SELECT 1 FROM worktree_repo_leases WHERE expires_at<=?'
+        params = (now,)
+        if repo_root is not None:
+            sql += ' AND repo_root=?'
+            params += (repo_root,)
+        if not self._read(sql + ' LIMIT 1', params):
             return 0
         with self._write() as conn:
-            return self._cleanup_expired_leases_in_tx(conn, time.time(), str(repo_root) if repo_root is not None else None)
+            return self._cleanup_expired_leases_in_tx(conn, now, repo_root)
 
     def renew_repo_lease(self, repo_root, *, holder_kind, holder_id, lease_ttl=120.0, acquired_at=None):
         with self._write() as conn:

@@ -70,6 +70,7 @@ from tatai.storage.stores import (
     sync_usage_from_json,
     update_session_prefs,
     upsert_observed_sessions,
+    upsert_observed_sessions_delta,
 )
 
 __all__ = [

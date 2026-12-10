@@ -8,6 +8,7 @@ final class PayloadTests: XCTestCase {
         XCTAssertEqual(health?.pid, 42)
         XCTAssertEqual(health?.root, Fixtures.repository.path)
         XCTAssertEqual(health?.dataDirectory, Fixtures.dataDirectory.path)
+        XCTAssertNil(health?.error)
         XCTAssertNil(RuntimeHealth.decode(Data("[]".utf8)))
         XCTAssertNil(RuntimeHealth.decode(Data("not json".utf8)))
     }
@@ -28,6 +29,36 @@ final class PayloadTests: XCTestCase {
         let legacy = try! JSONSerialization.data(withJSONObject: [
             "service": AppIdentity.current.serviceName, "pid": 42, "runtime": ["root": Fixtures.repository.path, "pid": 42]])
         if case .ours = verdict(HTTPResponse(status: 200, body: legacy)) { XCTFail("missing data_dir") }
+    }
+
+    func testClassifiesOur503WithTheReportedErrorOrFallback() {
+        let configuration = Fixtures.configuration()
+        let locked = Fixtures.unhealthy(pid: 42)
+        XCTAssertEqual(RuntimeHealth.decode(locked.body)?.error, "board_lock_timeout")
+        XCTAssertEqual(HealthClassifier.classify(status: locked.status, body: locked.body, configuration: configuration),
+                       .unhealthy(pid: 42, detail: "board_lock_timeout"))
+
+        let noError = Fixtures.unhealthy(pid: 42, error: nil)
+        XCTAssertEqual(HealthClassifier.classify(status: noError.status, body: noError.body, configuration: configuration),
+                       .unhealthy(pid: 42, detail: "HTTP 503"))
+    }
+
+    func testRejects503WithInvalidIdentityAndOtherHTTPFailures() {
+        let configuration = Fixtures.configuration()
+        let responses: [(HTTPResponse, String)] = [
+            (Fixtures.unhealthy(pid: 42, service: "other"), "service other"),
+            (Fixtures.unhealthy(pid: 0), "no pid"),
+            (Fixtures.unhealthy(pid: 42, root: "/other"), "runtime root /other"),
+            (Fixtures.unhealthy(pid: 42, data: "/other/data"), "data directory /other/data"),
+            (Fixtures.unhealthy(pid: 42, data: nil), "data directory missing"),
+            (HTTPResponse(status: 503, body: Data("<html>".utf8)), "HTTP 503"),
+            (HTTPResponse(status: 500, body: Fixtures.unhealthy(pid: 42).body), "HTTP 500"),
+            (HTTPResponse(status: 404, body: Fixtures.unhealthy(pid: 42).body), "HTTP 404"),
+        ]
+        for (response, detail) in responses {
+            XCTAssertEqual(HealthClassifier.classify(status: response.status, body: response.body, configuration: configuration),
+                           .foreign(detail))
+        }
     }
 
     func testDecodesSessionsLeniently() throws {

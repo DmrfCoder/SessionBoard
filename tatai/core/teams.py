@@ -75,6 +75,11 @@ _STEP_STATUS_SCAN_RE = re.compile(
     r'|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
 )
+_DESIGN_CONFIRM_SCAN_RE = re.compile(
+    r'''(?P<tag><tower-design-confirm\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*?)(?:/>|>(?P<body>.*?)</tower-design-confirm\s*>))'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.IGNORECASE,
+)
 _PROBE_SCAN_RE = re.compile(
     r'''<tower-(?P<kind>probe|delegate|verdict)(?P<attrs>(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?)>'''
     r'(?P<body>.*?)</tower-(?P=kind)\s*>|' + _INLINE_CODE_PATTERN,
@@ -87,14 +92,15 @@ ACCEPTANCE_ITEM_RE = re.compile(r'<item\b([^>]*)>(.*?)</item\s*>', re.DOTALL | r
 _TAG_ATTR_RE = re.compile(r"""\s+([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""", re.IGNORECASE)
 DEFAULT_FINAL_GATE = {
     'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
-    'effort': 'medium', 'max_rejections': 2,
+    'effort': 'low', 'max_rejections': 1,
 }
 DEFAULT_RESEARCH_ROUTE = {
     'mode': 'role', 'host': 'antigravity', 'harness': 'auto', 'model': '', 'effort': 'medium',
 }
-TIERED_DEV_DEFAULT_RESEARCH_ROUTE = {
+_LEGACY_TIERED_DEV_RESEARCH_ROUTE = {
     **DEFAULT_RESEARCH_ROUTE, 'mode': 'custom', 'model': 'gemini-4-neon-medium',
 }
+TIERED_DEV_DEFAULT_RESEARCH_ROUTE = dict(DEFAULT_RESEARCH_ROUTE)
 WAIT_TAG_RE = re.compile(r'<tower-wait>(.*?)</tower-wait>', re.DOTALL | re.IGNORECASE)
 _RUNBOOK_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
 _CONTROL_FENCE_RE = re.compile(
@@ -305,7 +311,7 @@ _DAILY_DEV_V4_FACTORY_LEAD_PROMPT = (
     'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -339,7 +345,7 @@ _DAILY_DEV_V6_FACTORY_LEAD_PROMPT = (
     '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -375,7 +381,7 @@ _DAILY_DEV_V7_FACTORY_LEAD_PROMPT = (
     '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -387,9 +393,11 @@ _COORDINATOR_HEAVY_OPERATIONS = (
     '要求其返回对应操作与结果的独立原始回执，再据实收口。'
 )
 _PARALLEL_SLICE_REVIEW = (
-    '按 slice / scope 并发编码合龙后，按对应边界对称并发派出独立只读审查分身（mode="review"）。'
-    '每单带上对应 slice、scope，并在工单正文写明只审该范围内的差异与关联测试。'
-    '同波回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归。'
+    '并发编码合龙后，按聚合模块边界仅派 1–2 张合并的独立只读审查单（mode="review"），'
+    '严禁按切片机械 1 对 1 拆多张冷审查分片或把常规改动拆碎；每单注明对应 scope 的差异与关联测试。'
+    '各自热步内回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归；'
+    '生产源码审查 PASS 后若仅微调纯测试/文档（零生产文件改动）且验证全绿，直接收口免再多绕审查。'
+    '禁止无改动盲目重跑：失败日志已定位明确代码/测试竞态缺陷时，严禁不改代码反复重跑同一只读测试赌运气，直接精准修复并复跑。'
 )
 
 
@@ -558,14 +566,24 @@ _FIRST_LINE_SMALL_TASK_SCOPE = (
     '派出写码工单后保持只读审查并收口，写过的代码由其他角色复核。'
 )
 _FIRST_LINE_LIVE_SMALL_TASK_SCOPE = (
-    '只有边界明确、局限于既有单一模块且只需单路编码的小型需求，才由你制定子方案并按需委派实施与验证。'
-    '一旦向下委派了非纯文档代码修改，结单前必须显式派出独立只读审查'
-    '（优先 <tower-delegate to="2-2" mode="review">，系统会自动启动独立只读审查分身；'
-    '主控口头复核不计入独立审查回执，也严禁把复杂代码审查改派给 @1-2），收到 PASS 后再收口。写过的代码由其他角色复核。'
+    '【B 档·一线直推闭环】明确多文件修复与常规功能（≤1 轮调研锁定根因/接口、≤8 个源码文件且跨 1–2 个关联模块），'
+    '无论单路或 2–3 路互不重叠并行编码切片，均由你直推闭环，不升级：'
+    '派 @2-1 单路或 2–3 路均衡并发切片（标 slice 与 scope，热步内自跑定向单测，勿多派 @1-2 ops；'
+    '严禁把 >2–3 个大核源码文件全塞入单张 @2-1 切片拖慢）。'
+    '复杂核心/并发/安全/返修保留 @2-1 默认 high；根因与改点明确、非并发/安全的常规切片可设 effort="medium" 提速。'
+    '常规改动由编码角色完成并跑通定向自测即可直接收口，除非用户明确要求，否则无需结单前同步代码审查；'
+    '大改或高敏源码改动在功能测试通过后由系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），无需主控阻塞结单等待常规审查。'
 )
 _FIRST_LINE_ESCALATION_POLICY = (
-    '④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、多路并行编码、多方向并行拆分、高风险不确定需求，'
-    '以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
+    '【C 档·重型架构团队】④ 重型架构/高风险跨系统契约（从零新建独立子系统或架构选型、需权衡的跨系统协议/DB-Schema 破坏性重构、'
+    '≥3 个耦合子系统的高风险并发/锁/安全/存储大改，或用户明确点名 @3-1）才须一次性升级；'
+    '仅因多文件修 Bug、跨 1–2 个模块或拆 2–3 路并行编码切片严禁升级。'
+    '首棒已能判断时立即交棒。边界尚不明确时，最多做 1 步简短只读摸底，最迟下一棒交棒。'
+    '交棒前只做只读摸底，禁止自行派发编码或同身份审查工单。'
+)
+_FIRST_LINE_V7_ESCALATION_POLICY = (
+    '【C 档·并行架构团队】④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、可拆 ≥2 路并行编码切片、多方向并行拆分、'
+    '高风险不确定需求或高风险并发/锁/安全/存储重构，以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
     '首棒已能判断时立即交棒。边界尚不明确时，最多做 1 步简短只读摸底，最迟下一棒交棒。'
     '交棒前只做只读摸底，禁止自行派发编码或同身份审查工单。'
 )
@@ -636,16 +654,18 @@ _TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT = (
 )
 _TIERED_DEV_V7_TRIAGE_SUFFIX = (
     _FIRST_LINE_SMALL_TASK_SCOPE
-    + _FIRST_LINE_ESCALATION_POLICY
+    + _FIRST_LINE_V7_ESCALATION_POLICY
     + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，单独输出 '
     '<tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
     '一次性交棒 @3-1 压平 2–3 波并行闭环，让 @3-1 无需重复摸底即可直接接管拆单到交付。'
     '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
 )
 _FIRST_LINE_DIRECT_ANSWER = (
-    '按任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）路由：'
-    '① 强串行 + 轻执行 + 低风险（已知事实且无需跨会话翻长日志的简单问答、单线因果排查，'
+    '按风险与任务结构 A/B/C 三档自适应路由（任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性））：'
+    '【A 档·直通】① 强串行 + 轻执行 + 低风险（已知事实且无需跨会话翻长日志的简单问答、单线因果排查，'
     '以及 1–2 条轻量只读命令即可核清的状态/配置核查，不翻海量日志、不跨会话、不扫全仓）：直接回答，零派单；'
+    '纯低风险非核心资产改动（文档、样式、静态文案、纯单测补充，无接口/并发/安全改动）：'
+    '直派 @1-2（mode="code"）改完热步自测收口，跳过重型审查与终验；'
 )
 
 
@@ -698,16 +718,17 @@ def _architect_coordination_policy(entry_mention, light_mention, senior_mention)
         '遇 P0+P1+P2 等多阶段或反复回流-审查宏大目标时，按里程碑逐阶段推进，每阶段通过定向验证后再开启下一阶段。'
         '当需求跨越 3 个及以上独立里程碑或超过 12 个文件时，先完成并验证 Milestone 1 收口后再开启下一里程碑，'
         '避免单轮滚雪球超过 30 跳；审查派单严禁把覆盖超过 8 个改动文件的未展开整目录 scope 传入同一张 review 工单。'
-        f'若交棒边界已清晰，直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
+        f'若交棒边界已清晰，一次性规划契约并并发拆单：直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波'
+        '（务必均衡拆片，严禁把 >2–3 个大核源码文件塞入单一分片拖慢，重核改动拆为 2–3 路均衡分片）；'
         f'严格分层派单：契约清晰后，测试适配、UI/CSS 微调、配置脚本、标准单模块实现、局部返修、常规部署/回归/回流（ops）、'
-        f'常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium）并发执行；'
+        f'常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium）并发执行（各自在热步内完成定向自测，避免无效中间往返，总耗时力争小于等于单模型基准）；'
         f'将 @{senior_mention}（high）保留给核心实现、复杂重构与深层排障'
-        f'（仅用于核心状态机、并发锁、安全/L4 隔离及复杂跨模块重构；严禁将常规 ops 派给 @{senior_mention}，除非深层跨服务根因调试明确需要 effort="high"）。'
+        f'（仅用于核心状态机、并发锁、安全/L4 隔离及复杂跨模块重构，位置与改点已明确且非并发/安全的常规切片可设 effort="medium" 提速；严禁将常规 ops 派给 @{senior_mention}，除非深层跨服务根因调试明确需要 effort="high"）。'
         '派发编码、部署或收口工单时，必须前置写明本单必交验收命令与实测证据要求'
         '（改码须自跑定向单测通过后再回传，涉及构建/部署/重启须附带原始命令与输出回执），力争首轮即一次通过终验；'
         '若审查或终验发现局部缺陷，尽量合并为一张返修工单一次性闭环，禁止碎片化多轮来回。'
-        f'编码合龙后的验证波中，将独立只读 @{entry_mention} mode="review"'
-        f'（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）与 @{light_mention} mode="ops" 回归验证在同一波并发派出，'
+        f'编码合龙后的验证波中，仅派 1–2 张合并的独立只读 @{entry_mention} mode="review" 审查单'
+        f'（不再按切片机械 1 对 1 拆多张冷审），必要时才与 @{light_mention} mode="ops" 回归验证在同一波并发派出，'
         '核对精简原始证据后收口。'
     )
 
@@ -1124,9 +1145,11 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_v7',
     'seed_tiered_dev_v8',
     'seed_tiered_dev_v9',
+    'seed_tiered_dev_research_role_v1',
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
     'seed_final_gate_medium_v1',
+    'seed_final_gate_low_v1',
     'seed_convergence_stall_v1',
     'seed_daily_dev_reviewer_gate_v1',
 })
@@ -1281,9 +1304,34 @@ def ensure_seeded(data_dir=None):
                         missing_fields={'research_route': factory['research_route']},
                     )
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v9', '1')")
+                if 'seed_tiered_dev_research_role_v1' not in applied:
+                    _migrate_tiered_dev_research_role_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
+                if 'seed_final_gate_low_v1' not in applied:
+                    _migrate_final_gate_low_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_final_gate_low_v1', '1')")
         finally:
             conn.close()
         _invalidate_cache()
+
+
+def _migrate_tiered_dev_research_role_v1(conn, now):
+    """Migrate unmodified legacy tiered-dev research_route to role mode while keeping custom routes."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+    except (TypeError, ValueError):
+        return
+    if not isinstance(preset, dict):
+        return
+    if preset.get('research_route') == _LEGACY_TIERED_DEV_RESEARCH_ROUTE:
+        preset['research_route'] = dict(TIERED_DEV_DEFAULT_RESEARCH_ROUTE)
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
 
 
 def _upgrade_preset_role_prompts(conn, preset_id, replacements, now, *, missing_fields=None):
@@ -1576,7 +1624,7 @@ def _migrate_daily_dev_v3(conn, now):
 def _is_legacy_factory_final_gate(gate):
     return (
         isinstance(gate, dict)
-        and gate.get('effort') == 'xhigh'
+        and gate.get('effort') in ('xhigh', 'medium')
         and gate.get('host') == 'auto'
         and gate.get('model', '') == ''
         and gate.get('enabled') is True
@@ -1596,8 +1644,31 @@ def _migrate_final_gate_medium_v1(conn, now):
         if not isinstance(preset, dict):
             continue
         gate = preset.get('final_gate')
-        if _is_legacy_factory_final_gate(gate):
+        if _is_legacy_factory_final_gate(gate) and gate.get('effort') == 'xhigh':
             gate['effort'] = 'medium'
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, preset_id),
+            )
+
+
+def _migrate_final_gate_low_v1(conn, now):
+    """Non-destructively migrate unmodified factory final_gate defaults to low effort & 1 max rejection."""
+    for preset_id in ('daily-dev', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row['spec_json'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preset, dict):
+            continue
+        gate = preset.get('final_gate')
+        if _is_legacy_factory_final_gate(gate):
+            gate['effort'] = 'low'
+            if gate.get('max_rejections') == 2:
+                gate['max_rejections'] = 1
             conn.execute(
                 'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
                 (json.dumps(preset, ensure_ascii=False), now, preset_id),
@@ -1779,15 +1850,6 @@ def resolve_role_session_policy(team_config, role_spec, *, is_coordinator=False,
     explicit = str(role.get('session_policy') or '').strip().lower()
     if explicit in ('fresh', 'reuse'):
         return explicit
-    role_id = str(role.get('id') or '').strip().lower()
-    mention = str(role.get('mention') or '').strip().lstrip('@').lower()
-    if (
-        role.get('permission_mode') == 'read_only'
-        or bool(role.get('review_gate'))
-        or role_id in _FRESH_ROLE_IDS
-        or mention in _FRESH_ROLE_IDS
-    ):
-        return 'fresh'
     return 'reuse_within_turn'
 
 
@@ -1801,6 +1863,29 @@ def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, i
     if is_root_worker or (team_mode != 'pipeline' and is_coordinator):
         return 'coordinator_write'
     return 'read_only'
+
+
+def supports_interactive_archive_binding(host, harness):
+    """Return True when the coordinator channel can show an interactive board question card.
+
+    Codex `cli` runs through `codex app-server` with `request_user_input` enabled,
+    so it is interactive on Tower; only `claude -p` and `agy -p` (`cli`) are non-interactive.
+    """
+    norm_host = str(host or '').strip().lower()
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    return norm_harness != 'cli' or norm_host == 'codex'
+
+
+def archive_policy_harness(host, harness, *, archive_mode='read_only'):
+    """Return the harness reported to Problem Archive for interactivity gating."""
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    if (
+        archive_mode == 'coordinator_write'
+        and norm_harness == 'cli'
+        and supports_interactive_archive_binding(host, norm_harness)
+    ):
+        return 'app'
+    return norm_harness
 
 
 def active_roles(team_config):
@@ -1831,7 +1916,7 @@ def normalize_final_gate(raw):
         'host': host if host in ('auto', *VALID_HOSTS) else DEFAULT_FINAL_GATE['host'],
         'harness': 'cli',
         'model': model.strip()[:120] if isinstance(model, str) else '',
-        'effort': effort if effort in ('medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
+        'effort': effort if effort in ('low', 'medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
         'max_rejections': max(0, min(3, limit)) if type(limit) is int else DEFAULT_FINAL_GATE['max_rejections'],
     }
 
@@ -1935,6 +2020,7 @@ def validate_team_config(raw):
             raw.get('stage_budget_uncached_tokens'), DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS, 100_000_000,
         ),
         'auto_resume_on_restart': auto_resume_on_restart,
+        **({'auto_chain': raw.get('auto_chain') is not False} if 'auto_chain' in raw else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'research_route': normalize_research_route(raw.get('research_route')),
         'roles': roles,
@@ -2049,11 +2135,15 @@ def _legacy_session_overrides(config, baseline, snapshot):
     gate = overrides.get('final_gate', {})
     if _is_legacy_factory_final_gate(config['final_gate']):
         gate.pop('effort', None)
+        if config['final_gate'].get('max_rejections') == 2:
+            gate.pop('max_rejections', None)
     for key in tuple(gate):
         if config['final_gate'][key] == DEFAULT_FINAL_GATE[key]:
             gate.pop(key)
     if not gate:
         overrides.pop('final_gate', None)
+    if tiered and config.get('research_route') == _LEGACY_TIERED_DEV_RESEARCH_ROUTE:
+        overrides.pop('research_route', None)
 
     roles = _role_index(config)
     factory_roles = _role_index(factory)
@@ -2443,7 +2533,8 @@ _QUERY_START_RE = re.compile(
     r'what\b|why\b|how\b|did\b|was\b|were\b|has\b|have\b)', re.IGNORECASE
 )
 _QUERY_END_RE = re.compile(
-    r'(?:吗|么|呢|是什么|怎么样|多少|几次|几条|过没|了没|没有|对不对|好不好|'
+    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
+    r'在哪(?:里|儿)?|是吧|(?:生效|下载|同步|完成|更新|好|完)没|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
 _CHOICE_OR_HOWTO_END_RE = re.compile(
@@ -2453,6 +2544,7 @@ _CHOICE_OR_HOWTO_END_RE = re.compile(
 )
 _RECAP_LINE_RE = re.compile(
     r'(?:给我|帮我|请)?(?:完整|简要|详细)?(?:总结|汇总|梳理|概括|复盘|回顾)(?:一下|下)'
+    r'|(?:介绍|讲|说|说明)(?:一下|下)'
 )
 _RECAP_ACTION_EXCLUDE_RE = re.compile(
     r'(?:修改|修复|修(?:掉|好|一下|下)|改(?:代码|一下|下|掉|好|完)|把[^\n。；;]{1,20}(?:改|修|写|删|补)|'
@@ -2487,7 +2579,7 @@ _DEFER_CODING_RE = re.compile(
     r'|先(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚(?:再|后再)(?:改|动|写|做|实施|落地|编码)?'
     r'|(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚再(?:改|动|写|做|实施|落地|编码)'
     r'|先(?:聊|讨论|对齐)(?:一下)?方案(?:再|，|,|。|$)'
-    r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|实施|落地)'
+    r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|改|动|写|做|实施|落地|编码)'
 )
 _MID_QUESTION_END_RE = re.compile(
     r'(?:吗|(?<![什怎这那多要])么|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
@@ -2540,14 +2632,14 @@ _INVENTORY_QUERY_RE = re.compile(
     r'(?:哪些|几个|多少|啥|什么)(?:工作|问题|功能|地方|模块|文件|改动|任务|项|内容|部分)?'
     r'(?:没有|没|未)?(?:落地|完成|修复|覆盖|实现)?$'
     r'|还有(?:哪些|几个|多少|啥|什么)[^\n，,。；;]{0,16}(?:没有|没|未)(?:落地|完成|修复|覆盖|实现)'
-    r'|(?:落地|完成|实现|修复|覆盖)了(?:哪些|多少|几个|啥|什么)'
+    r'|(?:落地|完成|实现|修复|覆盖|安装|部署|配置|启用|开启|接入|发布|运行)了(?:哪些|多少|几个|啥|什么)'
 )
 _DIAGNOSTIC_ASK_RE = re.compile(
     r'(?:^|[\s，,])(?:咋|为什么|为何)(?:和|跟|与|就|会|没|不|还是|这么|那样|是)[^\n。；;]{1,24}$'
 )
 _OBSERVED_CONTEXT_CLAUSE_RE = re.compile(
     r'^(?:在|从)\s*\d{1,2}[:：]\d{2}'
-    r'|(?:刚才|刚刚|此前|之前|已经|已于|昨晚|今天|昨天)[^\n，,。；;]{0,20}(?:完成|同步|上线|下线|切换|部署|发布|通过|修复)'
+    r'|(?:刚才|刚刚|此前|之前|已经|已于|昨晚|今天|昨天)[^\n，,。；;]{0,20}(?:完成|同步|上线|下线|切换|部署|发布|通过|修复|合入)'
     r'|^(?:静态壳|云端静态壳|旧资源|新版|线上|服务|脚本|按钮|系统|环境|版本|页面|链接|整体样式|这里)'
     r'[^\n，,。；;]{0,24}(?:已|已经|完成了|现在是能|没问题了)'
     r'|(?:已下线|已完成|已同步|已切换|已生效)'
@@ -2621,7 +2713,7 @@ def _is_polite_imperative_question(clause):
     )
 
 
-def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False):
+def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, sentence=''):
     if not clause:
         return False
     if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
@@ -2630,6 +2722,12 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False):
         else:
             return False
     if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+        return False
+    if re.search(r'(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再)', clause):
+        return False
+    if re.match(r'^(?:我|我们)(?:要|得|需要)?先', clause) and (
+        _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
+    ):
         return False
     if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
         if not (
@@ -2652,7 +2750,9 @@ def _has_imperative_execution_clause(text):
             _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
         )
         for clause in _split_query_clauses(sentence):
-            if _is_imperative_execution_clause(clause, sentence_is_feasibility=sentence_is_feasibility):
+            if _is_imperative_execution_clause(
+                clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+            ):
                 return True
     return False
 
@@ -2663,7 +2763,7 @@ def _is_query_line(line):
         _FEASIBILITY_ASK_START_RE.match(line) and not re.search(r'帮我|麻烦|请', line)
     )
     has_action = any(
-        _is_imperative_execution_clause(c, sentence_is_feasibility=sentence_is_feasibility)
+        _is_imperative_execution_clause(c, sentence_is_feasibility=sentence_is_feasibility, sentence=line)
         for c in clauses
     )
     has_req = any(
@@ -2689,6 +2789,7 @@ def _is_query_line(line):
         or (not has_action and not has_req and (
             _EXPLAIN_QUERY_RE.search(line)
             or _DIAGNOSTIC_LOOK_RE.match(line)
+            or any(_DIAGNOSTIC_LOOK_RE.match(c) for c in clauses)
         ))
     )
 
@@ -2732,11 +2833,30 @@ _PLANNING_EXECUTION_BLOCK_RE = re.compile(
 )
 
 
+_HOLD_OFF_UNCONDITIONAL_RE = re.compile(
+    r'(?:先(?:别|不要|不)(?:着急|急着)|暂(?:时)?不(?:着急|急着))(?:做|改|动|写|实施|落地|编码)'
+    r'|(?:^|[，,。；;！？?!\n]\s*)(?:你)?(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|改代码|动|动代码|写|写代码|实施|落地|编码)\s*(?:$|[，,。；;！？?!\n])'
+    r'|(?<!不用)(?<!不必)(?<!无需)给我讲(?:一下|下|讲)[^\n。；;]*方案'
+    r'|方案[^\n。；;]*给我\s*review',
+    re.IGNORECASE,
+)
+_HOLD_OFF_NO_EXEC_RE = re.compile(
+    r'(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|动|写|实施|落地|编码)',
+    re.IGNORECASE,
+)
+
+
 def is_planning_or_discussion_prompt(text):
     """Return True for pure planning, scoping, discussion, design-review, or understanding-confirmation prompts."""
     text = strip_team_envelopes(text)
-    if not text or _has_imperative_execution_clause(text):
+    if not text:
         return False
+    if _HOLD_OFF_UNCONDITIONAL_RE.search(text):
+        return True
+    if _has_imperative_execution_clause(text):
+        return False
+    if _HOLD_OFF_NO_EXEC_RE.search(text):
+        return True
     if _UNDERSTANDING_CONFIRM_RE.search(text) or _PLANNING_QUESTION_RE.search(text):
         return True
     if _RECAP_LINE_RE.search(text) or _ARCHITECTURE_DISCUSSION_RE.search(text):
@@ -2751,10 +2871,12 @@ def is_planning_or_discussion_prompt(text):
 def is_acceptance_query(text):
     """Recognize fact, discussion, and recap prompts without treating change requests as questions."""
     text = strip_team_envelopes(text)
-    if not text or _has_imperative_execution_clause(text):
+    if not text:
         return False
     if is_planning_or_discussion_prompt(text):
         return True
+    if _has_imperative_execution_clause(text):
+        return False
     sentences = _split_query_sentences(text)
     if not sentences:
         return False
@@ -2774,6 +2896,344 @@ def is_acceptance_query(text):
                     return False
         return True
     return False
+
+
+TURN_COMMITMENT_AUTHORIZED = 'authorized'
+TURN_COMMITMENT_PLAN_ONLY = 'plan_only'
+TURN_COMMITMENT_UNCOMMITTED = 'uncommitted'
+
+_COLLOQUIAL_REPAIR_EDIT_RE = re.compile(
+    r'(?:修(?:复|掉|好|一下|下)|改(?:代码|掉|好|一下|下|完)|写(?:代码|单测|脚本|接口|功能)|'
+    r'加(?:个|一个|一下|下)?(?:功能|字段|接口|支持|校验|单测))'
+)
+_PLAN_CHOICE_EXEC_RE = re.compile(
+    r'按(?:方案|选项|计划|上述|这个|这套|[A-Za-z0-9一二三四五1-9]+)?[^\n，,。；;]{0,12}'
+    r'(?:开始|直接)?(?:实施|执行|实现|落地|改(?:代码|掉|好|一下|下|完)?(?=(?:$|[\s，,。；;]|代码|掉|好|一下|下|完))(?![^\n，,。；;]{0,12}(?:方案|设计|思路))|做(?![^\n，,。；;]{0,12}(?:方案|设计|思路))|推进|编码)'
+)
+_EN_EXEC_IMPERATIVE_RE = re.compile(
+    r'^(?:please\s+)?(?:go\s+ahead\s+and\s+)?'
+    r'(?:fix|implement|refactor|update|modify|change|edit|patch|add|write|create|build|deploy|ship|apply|migrate|execute|run)\b',
+    re.IGNORECASE,
+)
+_DIRECT_IMPL_MANDATE_RE = re.compile(
+    r'(?:设计并)?实现(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,16}的?(?:方案|思路|可行性|复杂度|评估|对比|讨论|探讨|原理|机制|细节|逻辑|流程|方式|路径|结构|成本|风险|影响))'
+    r'|(?:核验|验收|测试|验证)[^\n，,。；;]{0,16}结单'
+)
+_DECLARATIVE_NEED_RE = re.compile(r'^(?:(?:我|我们|这(?:个|项)?需求|该需求|本需求|系统|方案|这里|目前|现在)(?:还|也)?需要)')
+_DIAGNOSTIC_LOOK_CLAUSE_RE = re.compile(
+    r'^(?:(?:你|我|麻烦|请|帮我)(?:再|先)?|再|先)?(?:看看|看下|看一眼|查(?:一下|下|看)|了解(?:一下|下))'
+)
+_DIAGNOSTIC_LOOK_INLINE_EXEC_RE = re.compile(
+    r'(?:并|然后|之后|完了?)\s*(?:直接|马上|立刻)?(?:修|改|写|加|实施|执行|落地|实现)'
+)
+_EN_DIAGNOSTIC_LOOK_RE = re.compile(
+    r'^(?:please\s+)?(?:check|inspect|look\s+at|review)\s+(?:how|the\s+existing|current)\b',
+    re.IGNORECASE,
+)
+_PLAN_RECHECK_RE = re.compile(
+    r'(?:再|然后)?(?:给|发|让)我(?:再)?(?:看看|看下|看一眼|过一下|review|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
+    r'|(?:给|发|让)我(?:看下|看看|过一下|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)'
+    r'|(?:等)?我(?:确认|看完|review)(?:方案|设计|计划)?(?:之?后|后)?再(?:改(?:代码)?|动(?:代码)?|写(?:代码)?|做|实施|落地|编码|执行|开工|推进)?'
+    r'|修改后的方案',
+    re.IGNORECASE,
+)
+_ANALYSIS_OR_PLANNING_LEAD_RE = re.compile(
+    r'^(?:请(?:你|你们)?|帮我|麻烦|先)?(?:(?:用|按|从)[^\n，,。；;]{1,16})?'
+    r'(?:评估|估算|分析|解释|说明|梳理|探讨|讨论|对比|比较|看看|看下|查看|排查|'
+    r'设计(?!并(?:实现|改造|重构|开发|编写|落地))|出|给)'
+)
+_BRIDGED_EXEC_MANDATE_RE = re.compile(
+    r'(?:^|(?:并(?:且)?|然后|就|再|没问题)\s*)'
+    r'(?:(?:请(?:你|你们)?|帮我|麻烦|(?<!不是)(?<!已经)(?<!之前)(?<!以前)(?<!线上是)直接|立刻|马上|现在(?:开始)?|需要你(?:们)?|请先)\s*)'
+    r'(?:(?:在[^\n，,。；;]{1,20}[里下中上]|用[^\n，,。；;]{1,16}|按[^\n，,。；;]{1,16}|从[^\n，,。；;]{1,16}|同时|一并|顺便|彻底|全面|自主|稳步|持续|全量|直接|开始|先)\s*){0,3}'
+    r'(?:打包|构建|编译|安装|覆盖安装|部署|发布|上线|重启|测试|实测|回测|测(?!试方案|试计划|试思路|什么|哪些|吗)|'
+    r'修复|修(?:掉|好|一下|下)|改(?:代码|掉|好|一下|下|完|$)|写(?:代码|单测|脚本|接口|功能)|'
+    r'实现|重构|改造|解决|根治|推进|执行|实施|交付|落地|提纯)'
+    r'(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,8}的?(?:方案|思路|计划|规划|原理|风险|成本|影响|可行性|建议|文档|流程|历史|状态|原因|记录))',
+    re.IGNORECASE,
+)
+_AUTONOMOUS_EXEC_RE = re.compile(
+    r'(?:(?:自主|自行|稳步|持续|全量)(?:地)?(?:推进|执行|实施|交付|落地|提纯|完成)'
+    r'|(?:接手|负责)[^\n，,。；;]{0,28}(?:全量)?(?:交付|落地|实施|推进|重构|改造|开发)(?:任务)?'
+    r'|(?:从第一性原理|彻底|根源(?:上)?)(?:解决|修复|根治|重构|改造)'
+    r'|(?:解决|修复|根治)(?:此|这个|该|上述)(?:问题|缺陷|bug|报错|异常|卡点))'
+    r'(?![^\n，,。；;]{0,12}的(?:方案|思路|计划|成本|风险|影响|可行性|路径|设计))',
+    re.IGNORECASE,
+)
+_EVERYDAY_EXEC_MANDATE_RE = re.compile(
+    r'把[^\n，,。；;]{1,28}(?:commit|push)\b'
+    r'|(?:请|帮我|麻烦|直接|先|再|然后|并(?:且)?|顺便)\s*(?:commit|push)\b'
+    r'|(?:^|[\s，,。；;])(?:请|帮我|麻烦|直接|先|再|然后|并(?:且)?|你(?:们)?(?:先|直接|来)?)\s*'
+    r'完成(?!了?(?:哪些|多少|什么|几个|情况))[^\n，,。；;]{0,20}'
+    r'(?:测试|单测|回归|验证|修复|改造|重构|开发|部署|发布|上线|迁移|交付|落地)'
+    r'|(?:直接)?帮我(?:跑|测(?!试方案|试计划|试思路|什么|哪些|吗)|改|修|写|提|推|发|装|建|删|清|切|补)'
+    r'(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,8}的?(?:方案|思路|计划|规划|原理|风险|成本|影响|可行性|建议|评估))'
+    r'|(?:照|按)(?:此|这个|这套|上述)(?:直接)?(?:落地|执行|实施|推进|改|做|办|来|处理|开发|实现)'
+    r'|(?:你|你们)(?:直接|全权)?来(?:推进|做决策|拍板|决定|处理|定|主导|负责|执行|落地|搞定|收口)'
+    r'|(?:设置|建|创建|配|配置|加)(?:一个?|个)?(?:定时任务|cron|schedule|闹钟|提醒)'
+    r'|(?:^|[\s，,。；;])(?:请|帮我|麻烦|直接|先|再|然后|你(?:们)?(?:直接|先)?)?(?:启动|开跑|开干)(?:吧|了)?(?:$|[\s，,。；;！!])',
+    re.IGNORECASE,
+)
+_CONFIRM_LEAD_RE = re.compile(
+    r'^(?:确认|同意|认可|好的?|可以|行|没问题|批准|放行|启动|开始|继续|ok|okay|yes|lgtm|approved?|confirmed?|start|go|proceed)(?:[，,、\s！!。:：]|$)',
+    re.IGNORECASE,
+)
+_NUMBERED_ITEM_LEAD_RE = re.compile(r'^\s*(?:1\s*[.)、:：]|（\s*1\s*）|\(\s*1\s*\)|①)\s*')
+_CONFIRM_ADVERSATIVE_LEAD_RE = re.compile(
+    r'^(?:但是?|不过|可是|只是|就是|问题在于|不对|不行|等等|先别|先不)'
+)
+_PRIOR_OFFER_PLAN_FIRST_RE = re.compile(
+    r'(?:我来|我可以|帮你|给你|先)(?:出|给|拟|整理|设计)(?:一?个|一?套|一?版)?(?:详细|完整|具体|可行)?(?:方案|设计|计划|改造方案)'
+)
+_PRIOR_OFFER_EXEC_READY_RE = re.compile(
+    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,28}(?:我(?:就|来|这边|立刻|马上)?|安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|改))'
+    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|写入|改))'
+    r'|(?:是否(?:需要|要)?(?:我)?(?:立即|直接|现在|马上)?(?:开始|安排|启动)?(?:修复|修改|实施|执行|实测|测试|落地|推进|启动))'
+)
+_EXPLICIT_DESIGN_DEFER_RE = re.compile(
+    _DEFER_CODING_RE.pattern
+    + r'|先出(?:一版|个)?方案(?:再|确认|看|，|,|。|$)'
+    + r'|先给(?:我)?(?:出|看)(?:一版|个)?方案'
+    + r'|\bplan\s+only\b'
+    + r'|\bdon[\'’]?t\s+(?:edit|modify|change|code|implement|write)\b'
+    + r'|\bdo\s+not\s+(?:edit|modify|change|code|implement|write)\b',
+    re.IGNORECASE,
+)
+_GLOBAL_CODING_DEFER_RE = re.compile(
+    r'(?:先(?:别|不要|不)|暂(?:时)?不)(?:着急|急着)?(?:改代码|动代码|写代码|修改代码|编码)'
+    r'|先出(?:一版|个)?方案(?:再|确认|看|，|,|。|$)'
+    r'|先给(?:我)?(?:出|看)(?:一版|个)?方案'
+    r'|先(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚'
+    r'|先(?:聊|讨论|对齐)(?:一下)?方案'
+    r'|\bplan\s+only\b'
+    r'|\bdon[\'’]?t\s+(?:edit|modify|change|code|implement|write)\b'
+    r'|\bdo\s+not\s+(?:edit|modify|change|code|implement|write)\b',
+    re.IGNORECASE,
+)
+_LOCAL_ITEM_DEFER_PREFIX_RE = re.compile(
+    r'(?:这个|那个|这项|那项|这一项|这一块|这块|那块|这部分|那部分|第\s*[0-9一二三四五六七八九十]+\s*[点项条步个])\s*$'
+)
+_DESIGN_CANCEL_RE = re.compile(
+    r'(?:不用改了|暂不编码|先不改代码|取消实施|暂缓编码|不改了|先不做了|取消这次|^cancel$|\bcancel\b(?:\s+(?:implementation|coding))?)',
+    re.IGNORECASE,
+)
+_DESIGN_OPTION_SELECTOR_RE = re.compile(
+    r'(?:(?:选|用|改用|换|走|采用|采纳|按|照)\s*(?:第\s*)?(?:方案|选项|备选|计划|路线|option|plan)\s*[A-Za-z0-9一二三四五六七八九十]+'
+    r'|(?:方案|选项|option|plan)\s*[A-Za-z0-9一二三四五六七八九十]+)',
+    re.IGNORECASE,
+)
+_PURE_DESIGN_APPROVAL_RE = re.compile(
+    r'^(?:(?:好的?|可以|行|没问题|同意|认可|确认|批准|放行|收到|ok|okay|lgtm|approved?|confirmed?)[，,\s]*)*'
+    r'(?:(?:按(?:(?:这个|这套|此|原|上述)?方案|这个|这套|此|上述)(?:设计|思路)?|照(?:这个|此)|就这么|就这样)(?:开始)?(?:改|做|实施|执行|推进|落地|办)?'
+    r'|(?:确认|同意|可以)?(?:开始)?(?:改|编码|实施|执行|推进|落地)|同意|确认|批准|放行)(?:吧|了)?$',
+    re.IGNORECASE,
+)
+
+
+def has_execution_mandate(text):
+    """Return True when text contains a clear non-question, non-deferred execution/edit mandate."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return False
+    for sentence in _split_query_sentences(cleaned):
+        sentence_is_feasibility = bool(
+            _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
+        )
+        for clause in _split_query_clauses(sentence):
+            if _PLAN_RECHECK_RE.search(clause):
+                continue
+            if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
+                if not (re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause)):
+                    continue
+            if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+                continue
+            if re.search(r'(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再)', clause):
+                continue
+            if re.match(r'^(?:我|我们)(?:要|得|需要)?先', clause) and (
+                _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
+            ):
+                continue
+            if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+                continue
+            if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) and not _DIAGNOSTIC_LOOK_INLINE_EXEC_RE.search(clause):
+                continue
+            allow_new_exec = (
+                not _DECLARATIVE_NEED_RE.match(clause)
+                and not _ANALYSIS_OR_PLANNING_LEAD_RE.match(clause)
+            )
+            if (
+                _is_imperative_execution_clause(
+                    clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+                )
+                or _COLLOQUIAL_REPAIR_EDIT_RE.search(clause)
+                or _PLAN_CHOICE_EXEC_RE.search(clause)
+                or _EN_EXEC_IMPERATIVE_RE.match(clause)
+                or (allow_new_exec and (
+                    _BRIDGED_EXEC_MANDATE_RE.search(clause)
+                    or _AUTONOMOUS_EXEC_RE.search(clause)
+                    or _DIRECT_IMPL_MANDATE_RE.search(clause)
+                    or _EVERYDAY_EXEC_MANDATE_RE.search(clause)
+                ))
+            ):
+                return True
+    return False
+
+
+def has_diagnostic_look_clause(text):
+    """Return True for clause-leading inspection/read-first prompts without an execution mandate."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned or has_execution_mandate(cleaned):
+        return False
+    for sentence in _split_query_sentences(cleaned):
+        for clause in _split_query_clauses(sentence):
+            if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) or _EN_DIAGNOSTIC_LOOK_RE.match(clause):
+                return True
+    return False
+
+
+def classify_prior_assistant_offer(text) -> str:
+    """Classify the prior visible assistant reply's offer polarity (`plan_first`, `execution_ready`, or `none`)."""
+    cleaned = clean_display_reply(text or '')
+    if not cleaned:
+        return 'none'
+    tail = cleaned[-500:]
+    if _PRIOR_OFFER_PLAN_FIRST_RE.search(tail):
+        return 'plan_first'
+    if _PRIOR_OFFER_EXEC_READY_RE.search(tail):
+        return 'execution_ready'
+    return 'none'
+
+
+def classify_turn_commitment(
+    text,
+    *,
+    prior_turn_was_proposal=False,
+    pending_design_confirm=False,
+    prior_assistant_offer='none',
+    is_internal_execution=False,
+):
+    """Classify user speech-act commitment into `authorized`, `plan_only`, or `uncommitted`."""
+    if is_internal_execution:
+        return TURN_COMMITMENT_AUTHORIZED
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return TURN_COMMITMENT_UNCOMMITTED
+    recheck_match = None
+    for match in _PLAN_RECHECK_RE.finditer(cleaned):
+        recheck_match = match
+    if recheck_match is not None:
+        tail = cleaned[recheck_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            return TURN_COMMITMENT_PLAN_ONLY
+    defer_match = None
+    for match in _EXPLICIT_DESIGN_DEFER_RE.finditer(cleaned):
+        defer_match = match
+    if defer_match is not None:
+        tail = cleaned[defer_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            head = cleaned[:defer_match.start()].strip()
+            local_window = cleaned[defer_match.start():defer_match.end() + 8]
+            is_local_defer = bool(
+                head
+                and not _GLOBAL_CODING_DEFER_RE.search(local_window)
+                and (
+                    _LOCAL_ITEM_DEFER_PREFIX_RE.search(head)
+                    or re.match(r'^(?:先(?:别|不要|不)|暂(?:时)?不)(?:着急|急着)?做$', defer_match.group(0))
+                )
+            )
+            if not (is_local_defer and has_execution_mandate(head)):
+                return TURN_COMMITMENT_PLAN_ONLY
+    from tatai.core import goal_anchor
+    allow_offer_confirm = (
+        prior_assistant_offer == 'execution_ready'
+        or pending_design_confirm
+        or (prior_turn_was_proposal and prior_assistant_offer != 'plan_first')
+    )
+    if allow_offer_confirm:
+        if (
+            not goal_anchor.is_substantive_goal(cleaned)
+            or goal_anchor.is_short_choice_approval(cleaned)
+        ):
+            return TURN_COMMITMENT_AUTHORIZED
+        confirm_match = _CONFIRM_LEAD_RE.match(cleaned)
+        if confirm_match:
+            rest = cleaned[confirm_match.end():].strip()
+            if not rest:
+                return TURN_COMMITMENT_AUTHORIZED
+            blocked_rest = (
+                bool(_CONFIRM_ADVERSATIVE_LEAD_RE.match(rest))
+                or is_planning_or_discussion_prompt(rest)
+                or is_acceptance_query(rest)
+                or has_diagnostic_look_clause(rest)
+            )
+            if not blocked_rest and (
+                has_execution_mandate(rest)
+                or goal_anchor.is_short_choice_approval(rest)
+                or (
+                    (prior_assistant_offer == 'execution_ready' or pending_design_confirm)
+                    and not _DECLARATIVE_NEED_RE.match(rest)
+                    and not _is_question_clause(rest)
+                )
+            ):
+                return TURN_COMMITMENT_AUTHORIZED
+        numbered_lead = _NUMBERED_ITEM_LEAD_RE.match(cleaned)
+        if numbered_lead:
+            first_line, _, trailing = cleaned[numbered_lead.end():].partition('\n')
+            first_item = first_line.strip()
+            first_confirm = _CONFIRM_LEAD_RE.match(first_item)
+            if first_confirm and not _CONFIRM_ADVERSATIVE_LEAD_RE.match(first_item[first_confirm.end():].strip()):
+                if not trailing.strip() or not _DESIGN_CANCEL_RE.search(trailing):
+                    return TURN_COMMITMENT_AUTHORIZED
+    if has_execution_mandate(cleaned):
+        return TURN_COMMITMENT_AUTHORIZED
+    if (
+        is_planning_or_discussion_prompt(cleaned)
+        or is_acceptance_query(cleaned)
+        or has_diagnostic_look_clause(cleaned)
+    ):
+        return TURN_COMMITMENT_PLAN_ONLY
+    return TURN_COMMITMENT_UNCOMMITTED
+
+
+def classify_design_confirm_reply(text, *, has_pending_wave=False):
+    """Classify a user composer reply while paused at a `design_confirm` checkpoint."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return 'approve'
+    if _DESIGN_CANCEL_RE.search(cleaned) and not has_execution_mandate(cleaned):
+        return 'cancel'
+    from tatai.core import goal_anchor
+    normalized_bare = re.sub(r'[\s。！!~～]+$', '', cleaned)
+    has_alt_choice = bool(has_pending_wave and _DESIGN_OPTION_SELECTOR_RE.search(cleaned))
+    if not has_alt_choice and not _PLAN_RECHECK_RE.search(cleaned):
+        if not goal_anchor.is_substantive_goal(cleaned) or _PURE_DESIGN_APPROVAL_RE.match(normalized_bare):
+            return 'approve'
+    if classify_turn_commitment(cleaned, pending_design_confirm=True) == TURN_COMMITMENT_AUTHORIZED:
+        return 'approve_with_revision'
+    return 'revise'
+
+
+def design_revision_requires_reconfirm(text):
+    """Return True only when a design-confirm reply explicitly asks to recheck/defer/discuss before coding."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return False
+    recheck_match = None
+    for match in _PLAN_RECHECK_RE.finditer(cleaned):
+        recheck_match = match
+    if recheck_match is not None:
+        tail = cleaned[recheck_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            return True
+    if _EXPLICIT_DESIGN_DEFER_RE.search(cleaned):
+        return True
+    if has_execution_mandate(cleaned):
+        return False
+    return bool(
+        is_planning_or_discussion_prompt(cleaned)
+        or is_acceptance_query(cleaned)
+        or has_diagnostic_look_clause(cleaned)
+    )
 
 
 def extract_user_acceptance_items(text):
@@ -3299,6 +3759,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'phase_label': st.get('phase_label'),
         'active_probe': st.get('active_probe'),
         'final_gate_state': gate_state,
+        'async_review_state': st.get('async_review_state'),
         'status': st.get('status', 'idle'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
@@ -3604,13 +4065,116 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
         return public_session_info(root_session_id, data_dir=data_dir), changed
 
 
+def get_async_review_alert(root_session_id, alert_id, data_dir=None):
+    """Look up the async code review alert ledger entry matching `root_session_id` and `alert_id`."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None
+    if not isinstance(alert_id, str) or not alert_id:
+        return None
+    with _lock:
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT seq, text, meta_json, created_at FROM team_ledger "
+                "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
+                (root_session_id,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    meta = json.loads(r['meta_json'] or '{}')
+                except (TypeError, json.JSONDecodeError):
+                    meta = {}
+                if (
+                    isinstance(meta, dict)
+                    and meta.get('kind') == 'async_review_alert'
+                    and meta.get('alert_id') == alert_id
+                ):
+                    return {
+                        'seq': r['seq'],
+                        'text': r['text'],
+                        'meta': meta,
+                        'created_at': r['created_at'],
+                    }
+            return None
+        finally:
+            conn.close()
+
+
+def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by='user', data_dir=None):
+    """Resolve an async review alert (`dismissed` or `fix_dispatched`) inside one transaction."""
+    if status not in ('dismissed', 'fix_dispatched'):
+        raise ValueError(f'无效的审查提醒处理状态：{status}')
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None, False
+    if not isinstance(alert_id, str) or not alert_id:
+        return public_session_info(root_session_id, data_dir=data_dir), False
+    changed = False
+    with _lock:
+        conn = _open_db(data_dir, write=True)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                rows = conn.execute(
+                    "SELECT seq, meta_json FROM team_ledger "
+                    "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
+                    (root_session_id,),
+                ).fetchall()
+                matched_seq = None
+                matched_meta = None
+                for r in rows:
+                    try:
+                        meta = json.loads(r['meta_json'] or '{}')
+                    except (TypeError, json.JSONDecodeError):
+                        meta = {}
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get('kind') == 'async_review_alert'
+                        and meta.get('alert_id') == alert_id
+                    ):
+                        matched_seq = r['seq']
+                        matched_meta = meta
+                        break
+                if matched_seq is not None and matched_meta.get('status') != status:
+                    now = time.time()
+                    matched_meta['status'] = status
+                    matched_meta['resolved_at'] = now
+                    matched_meta['resolved_by'] = resolved_by
+                    conn.execute(
+                        'UPDATE team_ledger SET meta_json=? WHERE seq=?',
+                        (json.dumps(matched_meta, ensure_ascii=False), matched_seq),
+                    )
+                    sess_row = conn.execute(
+                        'SELECT state_json FROM team_sessions WHERE root_session_id=?',
+                        (root_session_id,),
+                    ).fetchone()
+                    if sess_row:
+                        state = json.loads(sess_row['state_json'])
+                        state['async_review_rev'] = int(state.get('async_review_rev') or 0) + 1
+                        async_state = state.get('async_review_state')
+                        if isinstance(async_state, dict) and async_state.get('alert_id') == alert_id:
+                            async_state['status'] = status
+                            async_state['resolved_at'] = now
+                        conn.execute(
+                            'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
+                            (json.dumps(state, ensure_ascii=False), now, root_session_id),
+                        )
+                    changed = True
+        finally:
+            conn.close()
+        if changed:
+            _invalidate_cache()
+        return public_session_info(root_session_id, data_dir=data_dir), changed
+
+
 def build_gate_rework_prompt(gate_state, *, note=''):
     """Use the pending findings as concrete instructions for the next turn."""
     def clean(value):
         if not isinstance(value, str):
             return ''
         value = re.sub(r'(?:执行与验证角色的)?原始回执共\s*\d+\s*条[，,]\s*省略\s*\d+\s*条[。.;；]?', '', value)
-        value = re.sub(r'\b(?:needs_execution|needs_report_fix|needs_user_waiver|unmet_criterion|hidden_failure|scope_shrinkage|FUSE_WARNING)\b', '', value)
+        value = re.sub(r'\b(?:needs_execution|needs_report_fix|needs_user_waiver|disclosed_blocker|unmet_criterion|hidden_failure|scope_shrinkage|FUSE_WARNING)\b', '', value)
         return re.sub(r'仍为\s*failed\b', '仍未通过', value, flags=re.I).strip(' ：:，,。\n\t')
 
     findings = []
@@ -3945,6 +4509,37 @@ def list_ledger_entries(root_session_id, *, after_seq=0, data_dir=None):
             conn.close()
 
 
+def latest_visible_role_reply_text(root_session_id, *, before_seq=None, data_dir=None) -> str:
+    """Return the latest user-visible `role_reply` text before `before_seq`, or `''`."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return ''
+    with _lock:
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return ''
+        with closing(conn):
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_ledger'"
+            ).fetchone():
+                return ''
+            sql = "SELECT text, meta_json FROM team_ledger WHERE root_session_id=? AND entry_kind='role_reply'"
+            params = [root_session_id]
+            if isinstance(before_seq, int) and not isinstance(before_seq, bool) and before_seq > 0:
+                sql += ' AND seq<?'
+                params.append(before_seq)
+            sql += ' ORDER BY seq DESC LIMIT 8'
+            for row in conn.execute(sql, params):
+                try:
+                    meta = json.loads(row['meta_json'] or '{}')
+                except json.JSONDecodeError:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                if not meta.get('is_intermediate') and not meta.get('delegated_to'):
+                    return (row['text'] or '').strip()
+            return ''
+
+
 def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
     """Return the latest `spec` ledger entry's stripped text at or after `after_seq`, or `''`."""
     if not isinstance(root_session_id, str) or not root_session_id:
@@ -4211,6 +4806,33 @@ def extract_and_strip_step_status(text) -> tuple[str | None, str]:
     return (status, cleaned)
 
 
+def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
+    """Extract `<tower-design-confirm/>` or `<tower-design-confirm>...</tower-design-confirm>` outside code."""
+    raw = text if isinstance(text, str) else ''
+    if '<tower-design-confirm' not in raw.lower():
+        return (False, '', raw)
+    matches = list(_iter_control_matches(raw, _DESIGN_CONFIRM_SCAN_RE, 'tag'))
+    if not matches:
+        return (False, '', raw)
+    summary = ''
+    parts = []
+    pos = 0
+    for match in matches:
+        body = (match.group('body') or '').strip()
+        if body:
+            summary = body[:1200].strip()
+        elif not summary:
+            attrs = _parse_tag_attrs(match.group('attrs'))
+            attr_sum = ' '.join((attrs.get('summary') or '').split())[:1200].strip()
+            if attr_sum:
+                summary = attr_sum
+        parts.append(raw[pos:match.start()])
+        pos = match.end()
+    parts.append(raw[pos:])
+    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', ''.join(parts)).strip()
+    return (True, summary, cleaned)
+
+
 def strip_acceptance_tags(text):
     text = SPEC_TAG_RE.sub('', text)
     text = ACCEPTANCE_TAG_RE.sub('', text)
@@ -4331,6 +4953,7 @@ def clean_display_reply(text):
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
     _, s = extract_and_strip_step_status(s)
+    _, _, s = extract_and_strip_design_confirm(s)
     s = DELEGATE_TAG_RE.sub('', s)
     s = WAIT_TAG_RE.sub('', s)
     s = VERDICT_TAG_RE.sub(lambda m: f"\n\n> **评审结论（{m.group(1).upper()}）**：{m.group(2).strip()}", s)
@@ -4522,11 +5145,20 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
             if include_parallel:
                 row.append(parallel_meta)
             if include_routing:
-                row.append({
+                routing_info = {
                     'level': normalize_role_level(attrs.get('level')),
                     'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
                     **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
-                })
+                }
+                raw_confirm = attrs.get('confirm_design', '').strip().lower()
+                if raw_confirm in {'1', 'true', 'yes'}:
+                    routing_info['confirm_design'] = True
+                elif raw_confirm in {'0', 'false', 'no'}:
+                    routing_info['confirm_design'] = False
+                esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
+                if esc_reason:
+                    routing_info['escalation_reason'] = esc_reason
+                row.append(routing_info)
             delegations.append(tuple(row))
     return delegations
 
@@ -5059,8 +5691,8 @@ _LOG_TO_FILE_BATCH_RULE = (
     '多项用例按小组分批执行，保持上下文精炼。'
 )
 _CODE_TARGETED_VERIFY_RULE = (
-    '定向验证边界纪律：编码完成后仅运行与本次改动直接相关的最小定向单测确认实现成立即交卷，'
-    '勿在编码步骤内反复跑全仓慢测试或压测（全量回归与构建由运维角色统一执行）。'
+    '定向验证边界纪律：编码完成后须在同一热步内运行与本次改动直接相关的最小定向单测并附原始结果再交卷'
+    '（勿为常规切片单测再多派额外 ops 跳次），勿在编码步骤内反复跑全仓慢测试或压测（跨切片/全量回归由合龙或运维统一执行）。'
 )
 
 
@@ -5111,6 +5743,9 @@ def build_worker_prompt_with_delta(
     review_warm_reuse=False,
     review_round=1,
     prior_review_findings=None,
+    review_diff_truncated=False,
+    review_snapshot_incremental=False,
+    design_confirm_mode=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -5122,11 +5757,12 @@ def build_worker_prompt_with_delta(
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
+    roster_prompt_limit = 25 if is_coordinator else 90
     roster_lines = [
         f"- @{r['mention']}（{r['name']} · {HOST_HARNESS_HINTS.get(r['host'], {}).get('label', r['host'])}"
         + (f" / {r['model']}" if r.get('model') else '')
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
-        + f"）：{(r.get('prompt') or '')[:90]}"
+        + f"）：{(r.get('prompt') or '')[:roster_prompt_limit]}"
         for r in roles
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
@@ -5139,6 +5775,11 @@ def build_worker_prompt_with_delta(
         is_coordinator=is_coordinator,
         is_root_worker=is_root_worker,
     )
+    policy_harness = archive_policy_harness(
+        role_spec.get('host'),
+        effective_harness,
+        archive_mode=archive_mode,
+    )
     policy_payload = {
         'v': 1,
         'root_session_id': str(root_session_id or ''),
@@ -5147,7 +5788,7 @@ def build_worker_prompt_with_delta(
         'role_name': str(role_spec.get('name') or ''),
         'team_mode': str((team_config or {}).get('mode') or 'dynamic'),
         'is_coordinator': bool(is_coordinator),
-        'harness': effective_harness,
+        'harness': policy_harness,
         'host': str(role_spec.get('host') or ''),
         'model': str(role_spec.get('model') or ''),
         'archive_mode': archive_mode,
@@ -5217,12 +5858,19 @@ def build_worker_prompt_with_delta(
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
+    if is_coordinator and design_confirm_mode:
+        parts.append(
+            "【方案确认门禁 · 本步只读规划】本步允许自由委派只读调研或规划（mode=\"research\" / mode=\"plan\"），严禁修改源码或直接启动编码波次。\n"
+            "• 若本轮是问答、复盘、诊断或纯方案探讨，直接清晰回答并结束本轮即可（无需附带任何确认标签）；\n"
+            "• 若已定稿并准备进入编码，先呈现精简方案（事实对照、契约变更、取舍与文件边界），再输出 <tower-spec> 与首波编码 <tower-delegate>——编排器会在执行首个写入工单前自动暂停呈报方案，待用户确认后放行。"
+        )
     is_review_step = (
         action == 'review'
         or (not action and bool(role_spec.get('review_gate')))
         or (role_spec.get('permission_mode') == 'read_only'
             and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'}))
     )
+    clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if is_review_step:
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
@@ -5233,6 +5881,14 @@ def build_worker_prompt_with_delta(
             "当差异包已内置完整函数级上下文且未截断时，优先直接基于差异包与前置客观验证回执一次给出结论，严禁整文件反复分段通读或跨片读取无关文件。"
             "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
         )
+        if review_diff_truncated:
+            parts.append(
+                "差异包截断边界：严禁通读整文件源码，仅可按上方 git diff --stat 统计定向读取被截断的具体代码块（hunk）行区间。"
+            )
+        elif clean_review_diff:
+            parts.append(
+                "工具读取收敛：差异包已完整包含本片改动，严禁重复整文件通读未变更区域；仅在确需核对外调签名时允许最小行区间抽查。"
+            )
         if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round >= 2:
             monotone_lines = [
                 f'当前为第 {review_round} 轮复审，严格遵循单调收敛原则：'
@@ -5240,6 +5896,10 @@ def build_worker_prompt_with_delta(
                 '严禁对未改动代码或极端理论叠加边界继续发散挑刺。'
                 '若上一轮阻塞缺陷均已闭合且增量无新回归，必须直接给出 PASS 放行。'
             ]
+            if review_snapshot_incremental:
+                monotone_lines.append(
+                    '当前差异包已基于上一轮审查快照自动提取为纯增量 diff（仅含一审之后的新增改动），严禁对一审已通过且未改动的代码重新通读。'
+                )
             if isinstance(prior_review_findings, str) and prior_review_findings.strip():
                 monotone_lines.append(f'上一轮待闭合阻塞缺陷摘要：\n{prior_review_findings.strip()[:900]}')
             parts.append('\n'.join(monotone_lines))
@@ -5247,7 +5907,6 @@ def build_worker_prompt_with_delta(
         parts.append(
             "同轮热复审纪律：当前沿用上轮审查热会话，仅核对返修后的增量差异是否彻底修复此前阻塞缺陷且未引入新回归，严禁从头重读未改动文件。"
         )
-    clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if clean_review_diff and (action == 'review' or role_spec.get('review_gate') or not is_coordinator):
         parts.append(
             "本单精准代码差异包（系统已按归因变更自动提取，请直接从此切入审查，无需满仓盲读）：\n"
@@ -5287,7 +5946,7 @@ def build_worker_prompt_with_delta(
             parts.append(_LOG_TO_FILE_BATCH_RULE)
         if action == 'code' and norm_verify != 'full':
             parts.append(_CODE_TARGETED_VERIFY_RULE)
-    if archive_mode == 'coordinator_write' and effective_harness != 'cli':
+    if archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness):
         workflow_note = (
             "用户未明确要求进入研发工作流时，按独立直通执行（direct / 不进入外部多阶段交付工作流），"
             "不要发起无关的开场问卷或调用 sleep 阻塞等待。"
@@ -5324,38 +5983,33 @@ def build_worker_prompt_with_delta(
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
     if is_first_line:
-        first_line_protocol = (
-            '一线首接协议：' + _FIRST_LINE_DIRECT_ANSWER
-            + '本单允许写入时，根因明确的 1–2 文件小修与 1–2 文件小 Bug 由你直接修改并跑定向单测，零子 Agent 调度，交由既有终验门禁核对。'
+        researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
+            (r for r in downward_roles if r['id'] == 'researcher'), None,
         )
-        researcher = next((r for r in downward_roles if r['id'] == '1-2'), None)
-        if researcher is None:
-            researcher = next((r for r in downward_roles if r['id'] == 'researcher'), None)
-        if allow_delegation and researcher:
-            heavy_list = [
-                f"@{r['mention']}" for r in downward_roles
-                if r['id'] in {'1-2', 'researcher', 'ops', 'operator', 'qa', 'verifier'}
-            ]
-            heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
-            first_line_protocol += _first_line_research_policy(
-                researcher['mention'], heavy_mentions=heavy_mentions, allow_escalation=allow_escalation,
-            )
-        first_line_protocol += _FIRST_LINE_LIVE_SMALL_TASK_SCOPE
+        light_m = researcher['mention'] if researcher else '1-2'
+        senior = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('permission_mode') == 'write'), None,
+        )
+        senior_m = senior['mention'] if senior else '2-1'
         coord = next((r for r in roles if r['id'] == coord_id), None)
+        coord_m = coord['mention'] if coord else coord_id
+        first_line_protocol = (
+            '一线首接协议：按 A/B/C 扁平路由：'
+            f'A 档直通：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
+            f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）热步自测收口；根因明确 1–2 文件小修允许写入时直接改完自测收口。'
+            f'B 档不升级：常规功能及 ≤8 源码文件的多模块修 Bug（跨 1–2 模块）由你直推：最多 1 波只读摸底，直接派 @{senior_m} 1–3 路均衡并行编码'
+            f'（标 slice/scope，热步自跑定向单测；单片禁塞 >2–3 大核源码；核心/并发/安全/返修用 high，常规明确定点可设 effort="medium"，低风险/测试派 @{light_m}）。'
+        )
         if not allow_escalation:
-            coord_mention = coord['mention'] if coord else coord_id
-            first_line_protocol += (
-                f'本轮禁止向架构总控 @{coord_mention} 升级交棒或直接派单。'
-                '由你保持主控身份，继续统筹允许的委派，或向用户说明结果和阻塞。'
-            )
+            first_line_protocol += f'C 档禁升级：本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单，由你全程统筹或说明阻塞。'
         elif allow_delegation and coord:
             first_line_protocol += (
-                _FIRST_LINE_ESCALATION_POLICY
-                + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，在回复末尾单独输出 '
-                f'<tower-delegate to="{coord["mention"]}" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
-                f'一次性交棒 @{coord["mention"]} 压平 2–3 波并行闭环，让 @{coord["mention"]} 无需重复摸底。'
-                f'本轮仅可升级一次，交棒后由 @{coord["mention"]} 接管到交付。'
-                f'升级任务编码完成后，由 @{coord["mention"]} 以 mode="review" 委派你独立只读审查并回报。'
+                f'C 档仅架构级才升 @{coord_m}：仅新建独立子系统/架构选型、跨系统协议或 Schema 破坏性重构、'
+                f'≥3 耦合子系统高危并发/安全大改（或点名 @{coord_m}）才升；多文件修 Bug 或拆并行编码禁升。'
+                '最多 1 步只读摸底（禁先派编码或同身份审查），带齐事实/路径/边界末尾单发 '
+                f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
+                '（仅遇重大架构分歧/前提翻转/不可逆高风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."，常规推进勿附，'
+                f'禁承诺“马上再回复”）；@{coord_m} 接管至交付并按需派你 mode="review"。'
             )
         parts.append(first_line_protocol)
     elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id:
@@ -5366,15 +6020,16 @@ def build_worker_prompt_with_delta(
         senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
             (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
         )
+        light_m = light_role['mention'] if light_role else '1-2'
+        senior_m = senior_role['mention'] if senior_role else '2-1'
+        entry_m = entry['mention']
         parts.append(
-            f'架构总控协议：收到一线升级或用户直接点名时，由你统筹本轮直到交付。'
-            f'可委派 @{entry["mention"]} 执行只读规划（mode="plan"）或审查（mode="review"），由你继续统筹收口。'
-            + _architect_coordination_policy(
-                entry['mention'],
-                light_role['mention'] if light_role else '1-2',
-                senior_role['mention'] if senior_role else '2-1',
-            )
-            + '核对原始验收证据后申请终验。'
+            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用交棒事实与边界统筹至交付'
+            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研）。'
+            f'可派 @{entry_m}（mode="plan"）或 @{entry_m}（mode="review"）只读规划/独立审查。'
+            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12 文件/≥3 阶段）先验 Milestone 1 再开下阶段。'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )
 
     if is_coordinator:
@@ -5386,114 +6041,68 @@ def build_worker_prompt_with_delta(
                 f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
                 f' 委派给 @{mention}。'
             )
+        entry_review = next((r for r in roles if r['id'] == '2-2'), None)
+        if entry_review is not None:
+            review_target_hint = f'（如用户明确要求审查，优先 <tower-delegate to="{entry_review["mention"]}" mode="review">）'
+        else:
+            rev_role = next((r for r in downward_roles if r['id'] in {'reviewer', 'code-reviewer'}), None)
+            review_target_hint = (
+                f'（如用户明确要求审查，派 @{rev_role["mention"]} mode="review"）'
+                if rev_role else '（如用户明确要求审查，派独立只读审查 mode="review"）'
+            )
         parts.append(
-            "禁止主控代跑终验取证：独立终验门禁仅核对专职执行角色的原始回执，看不到主控自己的终端或浏览器工具输出。"
-            "若派出的验证/测试角色因环境或工具受限未能完成检查，严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，"
-            "必须改派合适的执行角色（或要求其改用独立临时目录的无头浏览器兜底）重新取证，留下真实子角色回执后再收口。"
-            + _COORDINATOR_HEAVY_OPERATIONS
+            '编码验收与后台审查红线：常规改动由编码角色编写并跑通定向自测即可直接收口，除非用户明确要求代码审查，否则结单前无需派发同步审查'
+            f'{review_target_hint}；'
+            '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
+            '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
+            '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         parts.append(
-            '可脚本化查询的外部长任务优先用原生等待探针。单独输出 '
-            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0" label="等待说明">'
-            '只读查询命令</tower-probe>。等待期间零 Token、零编排跳数，命中、变化、超时或用户追问时继续。'
-            'expect 可选 exit0（退出码 0）、nonempty（退出码 0 且输出非空）、change（输出或退出码变化）。'
-            'change 可选 baseline 属性指定初始输出，缺省取首次查询。探针不可与委派或裁决同发。'
-            '可用 curl GET/HEAD、jq、文件读取和受限管道。'
-            '无法脚本化时，按 waiting 状态和 progress 进度指纹回报外部等待。'
+            '等待探针（禁与委派/裁决同发）：'
+            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
+            '（change 可加 baseline）；否则用 waiting + progress。'
         )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
-        parts.append(
-            "主控拆解与委派协议（你是团队的意图翻译官与责任委派员）：\n"
-            "1. 用户可能用口语化大白话下达需求（未必写了 @角色名、文件路径或验收步骤），请你先理解用户真实目标，"
-            "将其抽象并翻译成面向对应专职角色（可选：" + valid_mentions + "）的清晰、可直接执行的专业工单（写明目标、范围、约束、工作区落盘路径及验收标准）。\n"
-            "2. 需要调用专职角色时，在回复末尾输出如下标签（可输出一个或多个），系统会自动执行并将结果回传给你继续统筹：\n"
-            "<tower-delegate to=\"角色标识\">写明交给该角色的具体任务目标、输入条件、约束与期望产出路径</tower-delegate>\n"
-            "3. 若涉及页面实机审查或截图，请在派单中要求对方把截图保存在当前工作区目录（如 .ui-audit/）并返回路径，以便你直接读取图片做视觉判断；"
-            "若修改完成后需要复验，请主动再派单复验确认达标后再做最终汇报。\n"
-            "4. 若无需继续委派且全部任务已验收收口，直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。\n"
-            "5. 派发只读调研或排障工单时，只写核心待证问题、明确停止条件与已知关键路径/档案锚点，严禁罗列发散式穷举清单逼迫下级过度交付。\n"
-            "6. 派发编码、部署或收口验证工单时，前置写明本单必交的测试命令与原始证据要求（改码须自跑关联定向单测通过后再回传，涉及构建/部署/重启须留存对应命令与输出回执），减少因缺证据被打回返工；回答纯状态查询时如实区分历史已生效状态与本轮新执行动作。\n"
-            "7. 涉及多文件编码波次前，先输出精简 <tower-spec>...</tower-spec> 契约（写明文件边界、核心接口与必测命令），系统会自动同步给后续编码与审查角色；面对多阶段或长迭代大目标时，按里程碑逐阶段验收推进，前序阶段通过定向验证后再开启下一阶段。"
-        )
+        extra_hints = ''
         if is_coordinator:
             other_by_id = {r['id']: r for r in downward_roles}
             light_role = next((r for r in downward_roles if r.get('level') == '1-2' and r.get('permission_mode') == 'write'), None)
-            if any(normalize_role_level(r.get('level')) for r in roles):
-                parts.append(
-                    '职级派单：可附 level="1-2|2-1|2-2|3-1" 临时指定本单职级。省略 effort 时按职级自动调档。'
-                    '用 mode="research|plan|code|ops|review" 明确执行动作，依次对应只读调研、只读方案规划、编码、部署回测和独立只读审查。'
-                    '写过本轮代码的角色须由其他角色复核。'
-                    '只读调研（mode="research"）仅做静态读代码、查文档或看日志；凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。'
-                    '1–2 文件局部小修与纯测试补充优先派给 @1-2（mode="code"）；复杂架构代码审查派给 @2-2（mode="review"，只要 @2-2 未写本轮代码则严禁改派 @1-2 代审）。'
-                )
             coder_role = other_by_id.get('coder') or next(
                 (r for r in downward_roles if r.get('permission_mode') == 'write'
                  and (r['id'] != entry_id or entry_id == coord_id)), None,
             )
             coder_mention = coder_role['mention'] if coder_role else 'coder'
-            coder_ref = f'@{coder_mention}' if coder_role else '编码角色'
-            researcher_role = other_by_id.get('researcher')
-            researcher_ref = f"@{researcher_role['mention']} 全仓扫描" if researcher_role else '全仓调研扫描'
-            reviewer_role = other_by_id.get('reviewer')
-            reviewer_ref = f"@{reviewer_role['mention']}" if reviewer_role else '代码审查'
-            light_order = (
-                f'@{light_role["mention"]} 并附 mode="code"、level="1-2"、verify="targeted"'
-                if light_role else f'{coder_ref} 并附 verify="targeted"（按需可设 effort="medium"）'
-            )
-            fast_track_hint = '' if is_first_line else (
-                '简单问题/小修直通通道（Fast-Track）：'
-                '无需调研的已知事实问答由主控直接回答，不要派单；'
-                '简单局部 bug 修复（1-2 个文件、根因明确、改动很小且无复杂多阶段验收清单）直接单次派发 '
-                f'{light_order}，跳过不必要的 {researcher_ref} 与冗余的 {reviewer_ref}/重型部署环节。'
-            )
             ops_role = other_by_id.get('ops')
-            ops_effort_hint = (
-                f'排障与回测员（@{ops_role["mention"]}）默认采用中等思考深度（medium）以加快部署与测试轮询；'
-                '仅在极复杂多服务根因排障时按单临时指定 effort="high"。'
-            ) if ops_role else ''
-            readonly_mentions = [
-                f"@{r['mention']}" for r in downward_roles
-                if r.get('permission_mode') == 'read_only'
-            ]
-            readonly_hint = f"（如多张 {' / '.join(readonly_mentions[:2])}）" if readonly_mentions else ''
-            verify_mentions = [
-                f"@{other_by_id[rid]['mention']}"
-                for rid in ('reviewer', 'operator', 'qa', 'ops', 'verifier')
-                if rid in other_by_id
-            ]
-            if not verify_mentions:
-                verify_mentions = [
-                    f"@{r['mention']}" for r in downward_roles
-                    if r.get('permission_mode') != 'write' and r.get('id') != 'researcher'
-                ]
-            verify_hint = f"（如 {' + '.join(verify_mentions[:4])}）" if verify_mentions else ''
+            ops_hint = f'@{ops_role["mention"]} 默认 effort="medium"，深层排障才用 "high"。' if ops_role else ''
+            light_order = (
+                f'@{light_role["mention"]}（mode="code"）附 level="1-2" verify="targeted"'
+                if light_role else f'<tower-delegate to="{coder_mention}" verify="targeted">'
+            )
+            fast_track = '' if is_first_line else (
+                f'Fast-Track：已知事实零派单；简单小修直派 {light_order}，跳冗余调研/审查。'
+            )
+            extra_hints = fast_track + ops_hint
+        else:
+            coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
+            coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
+        parts.append(
+            f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+            f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
+            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
+            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。多文件编码先出 <tower-spec> 按里程碑推进。'
+            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            + extra_hints
+        )
+        if is_coordinator and not design_confirm_mode:
             parts.append(
-                '委派默认遵循角色的桌面原生通道配置。仅当单项任务可用脚本或无头浏览器完成，'
-                '无需操作桌面、复用真实登录态浏览器或调用桌面能力时，可用 '
-                '<tower-delegate to="operator" fallback="cli">任务</tower-delegate> 授权该单在原生离线时改走 CLI。'
-                '需要桌面能力的任务不得添加 fallback 属性。'
-                '可用 <tower-delegate to="角色" effort="medium">任务</tower-delegate> 临时指定本单思考深度，'
-                '可选 minimal、low、medium、high、xhigh、max，宿主不支持时沿用其可用档位。'
-                '常规任务省略 effort 即可沿用默认，覆写不会改动角色配置。'
-                + ops_effort_hint
-                + f'可用 <tower-delegate to="{coder_mention}" verify="targeted">任务</tower-delegate> 指定本单验证档位：'
-                'verify="targeted"（编码返修、中间改代码和局部小修默认档位，仅跑受影响模块的定向单测与新增回归用例），'
-                'verify="full"（复杂改动最终收口前集中执行一次全量回归或打包部署），'
-                'verify="none"（纯文档、注释或草稿仅做静态检查）。'
-                f'若审查发现多项问题，合并为一次 verify="targeted" 返修工单交给 {coder_ref} 集中修改，严禁每改一处就跑全量测试。'
-                + fast_track_hint
-                + '对重型执行角色开启全新主要阶段或需要摆脱旧上下文包袱时，可附带 fresh="true"（如 <tower-delegate to="coder" fresh="true">任务</tower-delegate>）强制新开干净子会话；'
-                '同阶段连续返修请省略 fresh 以复用热缓存。'
-                f'多需求拆单与轻量并行编码协议：遇到多个独立功能时拆分委派，若连续输出 2–3 张文件/目录范围完全不重叠的 {coder_ref} 工单，'
-                f'可同时标注 slice="简短需求名" 与 scope="路径1,路径2"（如 <tower-delegate to="{coder_mention}" slice="需求简称" scope="tatai/core/a.py,tests/test_a.py">任务</tower-delegate>），'
-                '系统校验范围零重叠后会自动同目录并发编码；存在公共入口文件重叠或前后依赖时请勿并发或标注 parallel="false" 顺序执行；'
-                '共享入口集成与全局打包构建留待并发合龙后，交对应执行角色统一执行一次。'
-                + _PARALLEL_SLICE_REVIEW
-                + f'同角色只读分身{readonly_hint}和跨角色非写源码验证单{verify_hint}可在同一回复并发输出自动并行。'
+                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 <tower-design-confirm/>。'
             )
     if expect_verdict:
         parts.append(

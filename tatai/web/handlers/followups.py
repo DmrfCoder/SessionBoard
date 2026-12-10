@@ -291,7 +291,8 @@ class FollowupHandlers:
                         (q for q in pending_bridge_qs if isinstance(q, dict) and q.get('id') == req_qid),
                         pending_bridge_qs[0] if isinstance(pending_bridge_qs[0], dict) else None,
                     )
-                    result = bridge.answer_question(payload)
+                    from tatai.core import hook_bridge
+                    result = hook_bridge.answer_codex_bridge_question(self.server, session_id, bridge, payload)
                     try:
                         teams.record_user_question_confirmation(
                             session_id,
@@ -355,9 +356,8 @@ class FollowupHandlers:
         from tatai.core import team_orchestrator
         from tatai.web.handlers.worktree import active_deploy_child, deployment_turn_active
 
-        with self.server.lock:
-            if not deployment_turn_active(self.server, session_id):
-                session_id = active_deploy_child(self.server, session_id) or session_id
+        if not deployment_turn_active(self.server, session_id):
+            session_id = active_deploy_child(self.server, session_id) or session_id
         if teams.is_team_session(session_id):
             payload = {}
             try:
@@ -1650,7 +1650,8 @@ class FollowupHandlers:
                 }
                 try:
                     if codex_bridge_ref is not None:
-                        codex_bridge_ref.answer_question(ans_payload)
+                        from tatai.core import hook_bridge
+                        hook_bridge.answer_codex_bridge_question(self.server, session_id, codex_bridge_ref, ans_payload)
                         ans_ok = True
                     else:
                         ans_res = self.server.questions.answer(session_id, ans_payload)
