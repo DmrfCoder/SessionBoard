@@ -1938,10 +1938,15 @@ function dedupeDesignConfirmProposal(proposalText, precedingReplyText) {
   return {text: proposal, hadPrecedingOverlap: false};
 }
 
-function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
+function isDesignConfirmStatusTemplate(text) {
+  return /已完成只读方案规划[，,]?\s*等待(?:你)?确认后派发编码波次/.test(String(text || '').trim());
+}
+
+function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
+  const container = document.createElement('div');
+  container.className = 'team-design-plain' + (isCurrentPause ? ' is-active' : '');
   const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
     && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
-  const designReason = tm.design_gate_reason ?? (cpMatched ? activeCp.design_gate_reason : '') ?? '';
   const designProposal = typeof tm.design_proposal === 'string'
     ? tm.design_proposal
     : (cpMatched && typeof activeCp.design_proposal === 'string' ? activeCp.design_proposal : '');
@@ -1952,57 +1957,87 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
   const precedingReplyText = renderContext?.precedingReplyText;
   const {text: proposalText, hadPrecedingOverlap} = dedupeDesignConfirmProposal(effectiveProposal, precedingReplyText);
-  if (!isCurrentPause && (hadPrecedingOverlap
-      || (!effectiveProposal && !wavePreview.length && precedingReplyText?.trim()))) return false;
-
-  const head = document.createElement('div');
-  head.className = 'team-checkpoint-head';
-  const title = document.createElement('span');
-  title.className = 'team-checkpoint-title';
-  title.textContent = '方案待确认';
-  const reasonPill = document.createElement('span');
-  reasonPill.className = 'team-design-reason-pill';
-  reasonPill.textContent = designConfirmReasonLabel(designReason);
-  head.append(title, reasonPill);
-  if (!isCurrentPause) {
-    const resolved = document.createElement('span');
-    resolved.className = 'team-design-resolved-badge';
-    resolved.textContent = '已处理';
-    head.append(resolved);
-  }
-  textWrap.append(head);
-
   const {text: summary} = dedupeDesignConfirmProposal(summaryText, precedingReplyText);
-  if (summary && summary !== proposalText) {
+  const fallbackSummary = !proposalText && summary && (isCurrentPause || !isDesignConfirmStatusTemplate(summary))
+    ? summary
+    : '';
+
+  if (!isCurrentPause && (hadPrecedingOverlap || (!proposalText && !fallbackSummary))) {
+    container.hidden = true;
+    return container;
+  }
+
+  if (proposalText) {
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'team-design-body markdown';
+    if (typeof renderMarkdown === 'function') {
+      renderMarkdown(bodyEl, proposalText, [], {sessionId});
+    } else {
+      bodyEl.textContent = proposalText;
+    }
+    container.append(bodyEl);
+  } else if (fallbackSummary) {
     const summaryEl = document.createElement('div');
     summaryEl.className = 'team-design-summary';
     if (typeof renderMarkdown === 'function') {
       summaryEl.classList.add('markdown');
-      renderMarkdown(summaryEl, summary, [], {sessionId});
+      renderMarkdown(summaryEl, fallbackSummary, [], {sessionId});
     } else {
-      summaryEl.textContent = summary;
+      summaryEl.textContent = fallbackSummary;
     }
-    textWrap.append(summaryEl);
+    container.append(summaryEl);
   }
 
-  if (proposalText) {
-    const proposal = document.createElement('div');
-    proposal.className = 'team-design-proposal markdown';
-    if (typeof renderMarkdown === 'function') {
-      renderMarkdown(proposal, proposalText, [], {sessionId});
-    } else {
-      proposal.textContent = proposalText;
-    }
-    textWrap.append(proposal);
+  if (!isCurrentPause) {
+    return container;
   }
 
-  if (wavePreview.length) {
+  const cpId = tm.checkpoint_id || activeCp?.checkpoint_id || '';
+  const bar = document.createElement('div');
+  bar.className = 'team-design-action-bar';
+
+  const row = document.createElement('div');
+  row.className = 'team-design-action-row';
+
+  const label = document.createElement('span');
+  label.className = 'team-design-action-label';
+  label.textContent = wavePreview.length > 0
+    ? `待确认后开始执行（${wavePreview.length} 项）`
+    : '待你确认后开始执行';
+
+  const act = document.createElement('div');
+  act.className = 'team-checkpoint-actions team-design-actions';
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'send';
+  confirmBtn.dataset.action = 'confirm-design';
+  confirmBtn.textContent = '确认开始';
+  confirmBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: confirmBtn, card: container}));
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'subtle-button team-design-dismiss-btn';
+  dismissBtn.dataset.action = 'dismiss-design';
+  dismissBtn.textContent = '暂不执行';
+  dismissBtn.addEventListener('click', () => dismissDesignCheckpoint(sessionId, cpId, {btn: dismissBtn, card: container}));
+
+  act.append(confirmBtn, dismissBtn);
+  row.append(label, act);
+  bar.append(row);
+
+  const hint = document.createElement('div');
+  hint.className = 'team-design-hint';
+  hint.textContent = '或直接在下方输入修改意见';
+  bar.append(hint);
+
+  if (wavePreview.length > 0) {
     const details = document.createElement('details');
     details.className = 'team-design-wave-preview';
-    details.open = isCurrentPause;
-    const summary = document.createElement('summary');
-    summary.className = 'team-design-wave-summary';
-    summary.textContent = `待派发编码任务（${wavePreview.length} 项）`;
+    details.open = false;
+    const waveSummary = document.createElement('summary');
+    waveSummary.className = 'team-design-wave-summary';
+    waveSummary.textContent = `查看待执行任务（${wavePreview.length} 项）`;
     const list = document.createElement('ul');
     list.className = 'team-design-wave-list';
     for (const rowItem of wavePreview) {
@@ -2033,10 +2068,12 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
       }
       list.append(li);
     }
-    details.append(summary, list);
-    textWrap.append(details);
+    details.append(waveSummary, list);
+    bar.append(details);
   }
-  return true;
+
+  container.append(bar);
+  return container;
 }
 
 function renderTeamEventCard(item, sessionId, renderContext = null) {
@@ -2115,6 +2152,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const activeCp = task?.team?.checkpoint;
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
+    if (isDesignConfirm) {
+      return renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId, renderContext);
+    }
     const card = document.createElement('section');
     if (isServiceRestart && (!isCurrentPause || activeCp?.kind !== cpKind)) {
       // Keep a DOM node for the conversation cache without rendering a historical recovery card.
@@ -2122,16 +2162,10 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + (isDesignConfirm ? ' is-design-confirm' + (!isCurrentPause ? ' is-resolved' : '') : '')
       + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isDesignConfirm) {
-      if (!renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext)) {
-        card.hidden = true;
-        return card;
-      }
-    } else if (isServiceRestart) {
+    if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
@@ -2234,30 +2268,8 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
-    let designHint = null;
     if (isCurrentPause) {
-      if (isDesignConfirm) {
-        const cpId = tm.checkpoint_id || activeCp?.checkpoint_id || '';
-        const mention = normalizeTeamMention(
-          tm.design_coordinator_mention || activeCp?.design_coordinator_mention || tm.next_role_mention || '3-1',
-        );
-        const confirmBtn = document.createElement('button');
-        confirmBtn.type = 'button';
-        confirmBtn.className = 'send';
-        confirmBtn.dataset.action = 'confirm-design';
-        confirmBtn.textContent = '确认方案并开始编码';
-        confirmBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: confirmBtn, card}));
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'subtle-button team-design-dismiss-btn';
-        dismissBtn.dataset.action = 'dismiss-design';
-        dismissBtn.textContent = '暂不编码，结束本轮';
-        dismissBtn.addEventListener('click', () => dismissDesignCheckpoint(sessionId, cpId, {btn: dismissBtn, card}));
-        act.append(confirmBtn, dismissBtn);
-        designHint = document.createElement('div');
-        designHint.className = 'team-design-hint';
-        designHint.textContent = `或直接在下方输入修改意见，将直达 @${mention} 调整方案`;
-      } else if (isServiceRestart) {
+      if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -2327,8 +2339,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
         act.append(btn);
       }
     }
-    if (designHint) card.append(textWrap, act, designHint);
-    else card.append(textWrap, act);
+    card.append(textWrap, act);
     return card;
   }
 

@@ -237,11 +237,11 @@ function designMessage(proposal, text = '', meta = {}) {
   };
 }
 
-test('active design_confirm card renders badge, reason pill, sanitized markdown, wave preview, buttons, and hint', () => {
+test('active design_confirm renders borderless plain markdown with lightweight action bar and collapsed task list', () => {
   const task = makeDesignTask({reason: 'cross_boundary_contract', coordinator: '3-1'});
   const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
 
-  const card = ctx.renderTeamEventCard({
+  const node = ctx.renderTeamEventCard({
     role: 'assistant',
     text: '',
     team_meta: {
@@ -256,26 +256,30 @@ test('active design_confirm card renders badge, reason pill, sanitized markdown,
     },
   }, 'team-1');
 
-  assert.ok(card.classList.contains('team-checkpoint-card'));
-  assert.ok(card.classList.contains('is-design-confirm'));
-  assert.ok(!card.classList.contains('is-resolved'));
+  assert.equal(node.tagName, 'DIV');
+  assert.ok(node.classList.contains('team-design-plain'));
+  assert.ok(node.classList.contains('is-active'));
+  assert.ok(!node.classList.contains('team-checkpoint-card'));
+  assert.ok(!node.classList.contains('is-design-confirm'));
+  assert.equal(node.querySelector('.team-checkpoint-title'), null);
+  assert.equal(node.querySelector('.team-design-reason-pill'), null);
+  assert.equal(node.querySelector('.team-design-proposal'), null);
 
-  const titleEl = card.querySelector('.team-checkpoint-title');
-  assert.equal(titleEl.textContent, '方案待确认');
-  const pillEl = card.querySelector('.team-design-reason-pill');
-  assert.equal(pillEl.textContent, '跨端契约变更');
-
-  const proposalEl = card.querySelector('.team-design-proposal');
-  assert.ok(proposalEl);
+  const bodyEl = node.querySelector('.team-design-body');
+  assert.ok(bodyEl?.classList.contains('markdown'));
   assert.equal(markdownCalls.length, 1);
   assert.equal(markdownCalls[0].src, task.team.checkpoint.design_proposal);
   assert.equal(markdownCalls[0].opts.sessionId, 'team-1');
-  assert.ok(!proposalEl.innerHTML.includes('<script>'));
+  assert.ok(!bodyEl.innerHTML.includes('<script>'));
 
-  const waveDetails = card.querySelector('details.team-design-wave-preview');
+  const actionBar = node.querySelector('.team-design-action-bar');
+  assert.ok(actionBar);
+  assert.equal(actionBar.querySelector('.team-design-action-label').textContent, '待确认后开始执行（2 项）');
+
+  const waveDetails = actionBar.querySelector('details.team-design-wave-preview');
   assert.ok(waveDetails);
-  assert.equal(waveDetails.open, true);
-  assert.equal(waveDetails.querySelector('summary.team-design-wave-summary').textContent, '待派发编码任务（2 项）');
+  assert.equal(waveDetails.open, false);
+  assert.equal(waveDetails.querySelector('summary.team-design-wave-summary').textContent, '查看待执行任务（2 项）');
   const rows = waveDetails.querySelectorAll('li.team-design-wave-row');
   assert.equal(rows.length, 2);
   assert.match(collectText(rows[0]), /@2-1 · 前端工程师/);
@@ -286,17 +290,21 @@ test('active design_confirm card renders badge, reason pill, sanitized markdown,
   assert.match(rows[1].querySelector('.team-design-wave-role').textContent, /<img src=x onerror=alert\(2\)>/);
   assert.match(rows[1].querySelector('.team-design-wave-brief').textContent, /<script>x<\/script>/);
 
-  const buttons = collectButtons(card);
+  const buttons = collectButtons(node);
   assert.equal(buttons.length, 2);
-  assert.equal(buttons[0].textContent, '确认方案并开始编码');
-  assert.equal(buttons[1].textContent, '暂不编码，结束本轮');
+  assert.equal(buttons[0].dataset.action, 'confirm-design');
+  assert.equal(buttons[0].className, 'send');
+  assert.equal(buttons[0].textContent, '确认开始');
+  assert.equal(buttons[1].dataset.action, 'dismiss-design');
+  assert.equal(buttons[1].className, 'subtle-button team-design-dismiss-btn');
+  assert.equal(buttons[1].textContent, '暂不执行');
 
-  const hintEl = card.querySelector('.team-design-hint');
+  const hintEl = node.querySelector('.team-design-hint');
   assert.ok(hintEl);
-  assert.equal(hintEl.textContent, '或直接在下方输入修改意见，将直达 @3-1 调整方案');
+  assert.equal(hintEl.textContent, '或直接在下方输入修改意见');
 });
 
-test('design_confirm maps all reason pills cleanly and omits empty proposal/wave blocks', () => {
+test('design_confirm maps all reason labels cleanly in flow model and omits empty proposal/wave blocks', () => {
   const reasonCases = [
     ['premise_flip', '前提变更'],
     ['cross_boundary_contract', '跨端契约变更'],
@@ -312,7 +320,8 @@ test('design_confirm maps all reason pills cleanly and omits empty proposal/wave
   for (const [reason, expected] of reasonCases) {
     const task = makeDesignTask({reason, proposal: '', wavePreview: []});
     const {ctx} = createTeamsContext({tasks: [task]});
-    const card = ctx.renderTeamEventCard({
+    assert.equal(ctx.designConfirmReasonLabel(reason), expected);
+    const node = ctx.renderTeamEventCard({
       team_meta: {
         kind: 'checkpoint',
         checkpoint_kind: 'design_confirm',
@@ -323,14 +332,15 @@ test('design_confirm maps all reason pills cleanly and omits empty proposal/wave
         has_pending_wave: false,
       },
     }, 'team-1');
-    assert.equal(card.querySelector('.team-design-reason-pill').textContent, expected);
-    assert.equal(card.querySelector('.team-design-summary'), null);
-    assert.equal(card.querySelector('.team-design-proposal'), null);
-    assert.equal(card.querySelector('details.team-design-wave-preview'), null);
+    assert.ok(node.classList.contains('team-design-plain'));
+    assert.equal(node.querySelector('.team-design-summary'), null);
+    assert.equal(node.querySelector('.team-design-body'), null);
+    assert.equal(node.querySelector('details.team-design-wave-preview'), null);
+    assert.equal(node.querySelector('.team-design-action-label').textContent, '待你确认后开始执行');
   }
 });
 
-test('historical checkpoint text with Markdown renders once in the scrollable proposal', () => {
+test('historical checkpoint text with Markdown renders once as clean plain markdown without card chrome', () => {
   const task = makeDesignTask({status: 'completed'});
   const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
   const samples = [
@@ -347,42 +357,55 @@ test('historical checkpoint text with Markdown renders once in the scrollable pr
   ];
 
   for (const text of samples) {
-    const card = ctx.renderTeamEventCard({
+    const node = ctx.renderTeamEventCard({
       text,
       team_meta: {kind: 'checkpoint', checkpoint_kind: 'design_confirm', design_proposal: ''},
     }, 'team-1');
-    const proposal = card.querySelector('.team-design-proposal');
-    assert.ok(proposal?.classList.contains('markdown'), text);
-    assert.equal(card.querySelector('.team-design-summary'), null);
-    assert.equal(markdownCalls.at(-1).el, proposal);
+    const body = node.querySelector('.team-design-body');
+    assert.ok(node.classList.contains('team-design-plain'));
+    assert.ok(!node.classList.contains('team-checkpoint-card'));
+    assert.ok(body?.classList.contains('markdown'), text);
+    assert.equal(node.querySelector('.team-design-summary'), null);
+    assert.equal(node.querySelector('.team-design-action-bar'), null);
+    assert.equal(markdownCalls.at(-1).el, body);
     assert.equal(markdownCalls.at(-1).src, text);
     assert.equal(markdownCalls.at(-1).opts.sessionId, 'team-1');
   }
   assert.equal(markdownCalls.length, samples.length);
 });
 
-test('design_confirm summary with inline Markdown uses the renderer when a proposal is present', () => {
+test('design_confirm omits summary when proposalText is present and falls back to summary only when proposal is empty', () => {
   const task = makeDesignTask({wavePreview: []});
   const {ctx, markdownCalls} = createTeamsContext({tasks: [task]});
-  const text = '**推荐方案**：运行 `verify()`';
-  const card = ctx.renderTeamEventCard({
-    text,
+  const templateSummary = '@3-1 已完成只读方案规划，等待你确认后派发编码波次（待执行 2 项工单，首棒 @2-1）。';
+  const nodeWithProposal = ctx.renderTeamEventCard({
+    text: templateSummary,
     team_meta: {kind: 'checkpoint', checkpoint_kind: 'design_confirm', checkpoint_id: 'cp-design-1'},
   }, 'team-1');
-  const summary = card.querySelector('.team-design-summary');
+  assert.equal(nodeWithProposal.querySelector('.team-design-summary'), null);
+  assert.equal(nodeWithProposal.querySelector('.team-design-body').textContent, task.team.checkpoint.design_proposal);
+  assert.equal(markdownCalls.length, 1);
+
+  const emptyProposalTask = makeDesignTask({proposal: '', wavePreview: []});
+  const {ctx: ctx2, markdownCalls: md2} = createTeamsContext({tasks: [emptyProposalTask]});
+  const nodeFallback = ctx2.renderTeamEventCard({
+    text: '请确认采用方案 A',
+    team_meta: {kind: 'checkpoint', checkpoint_kind: 'design_confirm', checkpoint_id: 'cp-design-1', design_proposal: ''},
+  }, 'team-1');
+  assert.equal(nodeFallback.querySelector('.team-design-body'), null);
+  const summary = nodeFallback.querySelector('.team-design-summary');
   assert.ok(summary?.classList.contains('markdown'));
-  assert.equal(markdownCalls.length, 2);
-  assert.equal(markdownCalls[0].el, summary);
-  assert.equal(markdownCalls[0].src, text);
-  assert.equal(markdownCalls[0].opts.sessionId, 'team-1');
-  assert.equal(markdownCalls[1].src, task.team.checkpoint.design_proposal);
+  assert.equal(summary.textContent, '请确认采用方案 A');
+  assert.equal(md2.length, 1);
 });
 
-test('historical/resolved design_confirm card hides active buttons and shows resolved badge', () => {
+test('historical/resolved design_confirm renders only clean markdown body and suppresses system pause template', () => {
   const completedTask = makeDesignTask({status: 'completed'});
   const {ctx} = createTeamsContext({tasks: [completedTask]});
+  const templateSummary = '@3-1 已完成只读方案规划，等待你确认后派发编码波次（待执行 2 项工单，首棒 @2-1）。';
 
-  const historicalCard = ctx.renderTeamEventCard({
+  const historicalNode = ctx.renderTeamEventCard({
+    text: templateSummary,
     team_meta: {
       kind: 'checkpoint',
       checkpoint_kind: 'design_confirm',
@@ -393,19 +416,38 @@ test('historical/resolved design_confirm card hides active buttons and shows res
     },
   }, 'team-1');
 
-  assert.ok(historicalCard.classList.contains('is-design-confirm'));
-  assert.ok(historicalCard.classList.contains('is-resolved'));
-  assert.equal(historicalCard.hidden, false);
-  assert.equal(historicalCard.querySelector('.team-design-resolved-badge').textContent, '已处理');
-  assert.equal(historicalCard.querySelector('.team-design-proposal').textContent, '历史方案');
-  assert.equal(historicalCard.querySelector('details.team-design-wave-preview').open, false);
-  assert.equal(collectButtons(historicalCard).length, 0);
-  assert.equal(historicalCard.querySelector('.team-design-hint'), null);
+  assert.ok(historicalNode.classList.contains('team-design-plain'));
+  assert.ok(!historicalNode.classList.contains('is-active'));
+  assert.ok(!historicalNode.classList.contains('team-checkpoint-card'));
+  assert.ok(!historicalNode.classList.contains('is-design-confirm'));
+  assert.equal(historicalNode.hidden, false);
+  assert.equal(historicalNode.querySelector('.team-checkpoint-title'), null);
+  assert.equal(historicalNode.querySelector('.team-design-reason-pill'), null);
+  assert.equal(historicalNode.querySelector('.team-design-resolved-badge'), null);
+  assert.equal(historicalNode.querySelector('.team-design-summary'), null);
+  assert.equal(historicalNode.querySelector('details.team-design-wave-preview'), null);
+  assert.equal(historicalNode.querySelector('.team-design-action-bar'), null);
+  assert.equal(historicalNode.querySelector('.team-design-body').textContent, '历史方案');
+  assert.equal(collectButtons(historicalNode).length, 0);
+  assert.equal(historicalNode.querySelector('.team-design-hint'), null);
+
+  // Historical checkpoint with only the system pause template sentence and no proposal should be hidden
+  const templateOnlyNode = ctx.renderTeamEventCard({
+    text: templateSummary,
+    team_meta: {
+      kind: 'checkpoint',
+      checkpoint_kind: 'design_confirm',
+      checkpoint_id: 'cp-old-2',
+      design_proposal: '',
+    },
+  }, 'team-1');
+  assert.equal(templateOnlyNode.hidden, true);
+  assert.equal(templateOnlyNode.children.length, 0);
 
   // Also check mismatched checkpoint_id while another checkpoint is active
   const pausedOther = makeDesignTask({status: 'paused_checkpoint', checkpointId: 'cp-new'});
   const {ctx: ctx2} = createTeamsContext({tasks: [pausedOther]});
-  const staleCard = ctx2.renderTeamEventCard({
+  const staleNode = ctx2.renderTeamEventCard({
     team_meta: {
       kind: 'checkpoint',
       checkpoint_kind: 'design_confirm',
@@ -414,8 +456,10 @@ test('historical/resolved design_confirm card hides active buttons and shows res
       design_proposal: '旧方案',
     },
   }, 'team-1');
-  assert.ok(staleCard.classList.contains('is-resolved'));
-  assert.equal(collectButtons(staleCard).length, 0);
+  assert.ok(staleNode.classList.contains('team-design-plain'));
+  assert.ok(!staleNode.classList.contains('is-active'));
+  assert.equal(staleNode.querySelector('.team-design-action-bar'), null);
+  assert.equal(collectButtons(staleNode).length, 0);
 });
 
 test('active design_confirm removes proposal and summary already displayed in the preceding reply', () => {
@@ -428,15 +472,15 @@ test('active design_confirm removes proposal and summary already displayed in th
     ['🧪'.repeat(7997) + '…', longReply],
   ];
   for (const [proposal, precedingReplyText] of samples) {
-    const card = ctx.renderTeamEventCard(designMessage(proposal, precedingReplyText.trim()), 'team-1', {
+    const node = ctx.renderTeamEventCard(designMessage(proposal, precedingReplyText.trim()), 'team-1', {
       precedingReplyText,
     });
-    assert.equal(card.hidden, false);
-    assert.equal(card.querySelector('.team-design-proposal'), null);
-    assert.equal(card.querySelector('.team-design-summary'), null);
-    assert.equal(card.querySelector('details.team-design-wave-preview').open, true);
-    assert.equal(collectButtons(card).length, 2);
-    assert.ok(card.querySelector('.team-design-hint'));
+    assert.equal(node.hidden, false);
+    assert.equal(node.querySelector('.team-design-body'), null);
+    assert.equal(node.querySelector('.team-design-summary'), null);
+    assert.equal(node.querySelector('details.team-design-wave-preview').open, false);
+    assert.equal(collectButtons(node).length, 2);
+    assert.ok(node.querySelector('.team-design-hint'));
   }
   assert.equal(markdownCalls.length, 0);
 });
@@ -445,31 +489,31 @@ test('active design_confirm keeps the added contract and unrelated text', () => 
   const {ctx, markdownCalls} = createTeamsContext({tasks: [makeDesignTask()]});
   const precedingReplyText = '### 方案\n落实变更';
   const increment = '### 方案与施工契约\n- 独立验证配置';
-  const card = ctx.renderTeamEventCard(designMessage(
+  const node = ctx.renderTeamEventCard(designMessage(
     precedingReplyText + '\r\n\r\n' + increment, '需要确认施工范围',
   ), 'team-1', {precedingReplyText});
-  assert.equal(card.querySelector('.team-design-proposal').textContent, increment);
-  assert.equal(card.querySelector('.team-design-summary').textContent, '需要确认施工范围');
+  assert.equal(node.querySelector('.team-design-body').textContent, increment);
+  assert.equal(node.querySelector('.team-design-summary'), null);
   assert.equal(markdownCalls.at(-1).src, increment);
 
   const partial = '### 方案…';
   const unrelated = ctx.renderTeamEventCard(designMessage(partial), 'team-1', {precedingReplyText});
-  assert.equal(unrelated.querySelector('.team-design-proposal').textContent, partial);
+  assert.equal(unrelated.querySelector('.team-design-body').textContent, partial);
 });
 
-test('resolved design_confirm hides a repeated or empty card and keeps independent wave details', () => {
+test('resolved design_confirm hides repeated or body-less checkpoints completely', () => {
   const {ctx, markdownCalls} = createTeamsContext({tasks: [makeDesignTask({status: 'completed'})]});
   const precedingReplyText = '已展示的方案';
   for (const proposal of [precedingReplyText, '']) {
-    const card = ctx.renderTeamEventCard(designMessage(proposal), 'team-1', {precedingReplyText});
-    assert.equal(card.hidden, true);
-    assert.equal(card.children.length, 0);
+    const node = ctx.renderTeamEventCard(designMessage(proposal), 'team-1', {precedingReplyText});
+    assert.equal(node.hidden, true);
+    assert.equal(node.children.length, 0);
   }
-  const card = ctx.renderTeamEventCard(designMessage('', '', {
+  const waveOnly = ctx.renderTeamEventCard(designMessage('', '', {
     pending_wave_preview: [{role_name: '前端工程师'}],
   }), 'team-1', {precedingReplyText});
-  assert.equal(card.hidden, false);
-  assert.equal(card.querySelector('details.team-design-wave-preview').open, false);
+  assert.equal(waveOnly.hidden, true);
+  assert.equal(waveOnly.children.length, 0);
   assert.equal(markdownCalls.length, 0);
 });
 
@@ -508,7 +552,7 @@ test('renderConversation dedupes against the adjacent visible reply and updates 
   const active = render(reply, compaction, restart);
   assert.deepEqual(renderOrder, ['before', 'composer', 'after']);
   assert.equal(active.hidden, false);
-  assert.equal(active.querySelector('.team-design-proposal'), null);
+  assert.equal(active.querySelector('.team-design-body'), null);
 
   task.team.status = 'completed';
   task.team.checkpoint = null;
@@ -520,7 +564,8 @@ test('renderConversation dedupes against the adjacent visible reply and updates 
   assert.notEqual(changed, resolved);
   const independent = render({...reply, text: '### 方案\n  需要验证接口'}, compaction, restart);
   assert.equal(independent.hidden, false);
-  assert.equal(independent.querySelector('.team-design-proposal').textContent, proposal);
+  assert.equal(independent.querySelector('.team-design-body').textContent, proposal);
+  assert.equal(independent.querySelector('.team-design-action-bar'), null);
   assert.equal(render(reply, compaction, restart).hidden, true);
 
   const foldedReply = {...reply, team_meta: {...reply.team_meta, is_intermediate: true}};
@@ -602,7 +647,7 @@ test('confirm button invokes continue_checkpoint and dismiss button invokes dism
   });
   assert.equal(ctx.tasks[0].team.status, 'paused_checkpoint');
   assert.equal(dismissBtn2.disabled, false);
-  assert.equal(dismissBtn2.textContent, '暂不编码，结束本轮');
+  assert.equal(dismissBtn2.textContent, '暂不执行');
   assert.equal(card2.querySelector('.team-checkpoint-feedback').textContent, '当前检查点已失效');
 
   // Verify confirm button calls continue_checkpoint
@@ -649,16 +694,18 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   );
 });
 
-test('team cards keep the light page colors when the system prefers dark mode', () => {
+test('design_confirm uses borderless full-width prose styles without 360px truncation or overflow', () => {
   const mobileCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/mobile.css'), 'utf8');
   const teamsCss = fs.readFileSync(path.join(ROOT, 'web/src/styles/teams.css'), 'utf8');
 
   assert.match(mobileCss, /\.markdown code,\.process-content code\{[^}]*background:var\(--bg-muted/);
   assert.doesNotMatch(teamsCss, /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i);
-  assert.match(teamsCss, /\.team-checkpoint-card\.is-design-confirm\{[^}]*background:linear-gradient\([^}]*var\(--bg-surface,#FFFFFF\)[^}]*color:var\(--text-primary,#111827\)/);
-  assert.match(teamsCss, /\.team-checkpoint-card\.is-design-confirm\.is-resolved\{background:var\(--bg-canvas,#F7F8FA\)/);
-  assert.match(teamsCss, /\.team-design-proposal\{[^}]*background:var\(--bg-surface,#FFFFFF\)[^}]*color:var\(--text-primary,#111827\)/);
-  assert.match(teamsCss, /\.team-design-reason-pill\{[^}]*background:#E0E7FF;color:#3730A3/);
+  assert.doesNotMatch(teamsCss, /\.team-checkpoint-card\.is-design-confirm/);
+  assert.doesNotMatch(teamsCss, /\.team-design-proposal/);
+  assert.doesNotMatch(teamsCss, /max-height\s*:\s*(?:360|260)px/);
+  assert.match(teamsCss, /\.team-design-plain\{[^}]*width:100%[^}]*max-width:100%[^}]*min-width:0[^}]*overflow-wrap:anywhere/);
+  assert.match(teamsCss, /\.team-design-plain \.markdown table\{[^}]*max-width:100%[^}]*overflow-x:auto/);
+  assert.match(teamsCss, /\.team-design-action-bar\{[^}]*border-top:1px solid/);
   assert.match(teamsCss, /\.team-checkpoint-feedback\{[^}]*color:#991B1B/);
   assert.match(teamsCss, /\.team-flow-node\.is-probing\{[^}]*background:#EFF6FF/);
   assert.match(teamsCss, /\.team-flow-gate-chip\.gate-accepted\{background:#dcfce7;color:#166534\}/);

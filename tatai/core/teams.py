@@ -2502,7 +2502,7 @@ _QUERY_START_RE = re.compile(
     r'what\b|why\b|how\b|did\b|was\b|were\b|has\b|have\b)', re.IGNORECASE
 )
 _QUERY_END_RE = re.compile(
-    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|没有|对不对|好不好|'
+    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
     r'在哪(?:里|儿)?|是吧|(?:生效|下载|同步|完成|更新|好|完)没|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
@@ -2902,7 +2902,7 @@ _EN_DIAGNOSTIC_LOOK_RE = re.compile(
 _PLAN_RECHECK_RE = re.compile(
     r'(?:再|然后)?(?:给|发|让)我(?:再)?(?:看看|看下|看一眼|过一下|review|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
     r'|(?:给|发|让)我(?:看下|看看|过一下|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)'
-    r'|等我(?:确认|看完|review)(?:方案|设计|计划)?(?:再|后再|之后)'
+    r'|(?:等)?我(?:确认|看完|review)(?:方案|设计|计划)?(?:之?后|后)?再(?:改(?:代码)?|动(?:代码)?|写(?:代码)?|做|实施|落地|编码|执行|开工|推进)?'
     r'|修改后的方案',
     re.IGNORECASE,
 )
@@ -2929,6 +2929,20 @@ _AUTONOMOUS_EXEC_RE = re.compile(
     r'(?![^\n，,。；;]{0,12}的(?:方案|思路|计划|成本|风险|影响|可行性|路径|设计))',
     re.IGNORECASE,
 )
+_EVERYDAY_EXEC_MANDATE_RE = re.compile(
+    r'把[^\n，,。；;]{1,28}(?:commit|push)\b'
+    r'|(?:请|帮我|麻烦|直接|先|再|然后|并(?:且)?|顺便)\s*(?:commit|push)\b'
+    r'|(?:^|[\s，,。；;])(?:请|帮我|麻烦|直接|先|再|然后|并(?:且)?|你(?:们)?(?:先|直接|来)?)\s*'
+    r'完成(?!了?(?:哪些|多少|什么|几个|情况))[^\n，,。；;]{0,20}'
+    r'(?:测试|单测|回归|验证|修复|改造|重构|开发|部署|发布|上线|迁移|交付|落地)'
+    r'|(?:直接)?帮我(?:跑|测(?!试方案|试计划|试思路|什么|哪些|吗)|改|修|写|提|推|发|装|建|删|清|切|补)'
+    r'(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,8}的?(?:方案|思路|计划|规划|原理|风险|成本|影响|可行性|建议|评估))'
+    r'|(?:照|按)(?:此|这个|这套|上述)(?:直接)?(?:落地|执行|实施|推进|改|做|办|来|处理|开发|实现)'
+    r'|(?:你|你们)(?:直接|全权)?来(?:推进|做决策|拍板|决定|处理|定|主导|负责|执行|落地|搞定|收口)'
+    r'|(?:设置|建|创建|配|配置|加)(?:一个?|个)?(?:定时任务|cron|schedule|闹钟|提醒)'
+    r'|(?:^|[\s，,。；;])(?:请|帮我|麻烦|直接|先|再|然后|你(?:们)?(?:直接|先)?)?(?:启动|开跑|开干)(?:吧|了)?(?:$|[\s，,。；;！!])',
+    re.IGNORECASE,
+)
 _CONFIRM_LEAD_RE = re.compile(
     r'^(?:确认|同意|好的?|可以|行|没问题|批准|放行|ok|okay|yes|lgtm|approved?|confirmed?)(?:[，,、\s！!。:：]|$)',
     re.IGNORECASE,
@@ -2952,6 +2966,20 @@ _EXPLICIT_DESIGN_DEFER_RE = re.compile(
     + r'|\bdon[\'’]?t\s+(?:edit|modify|change|code|implement|write)\b'
     + r'|\bdo\s+not\s+(?:edit|modify|change|code|implement|write)\b',
     re.IGNORECASE,
+)
+_GLOBAL_CODING_DEFER_RE = re.compile(
+    r'(?:先(?:别|不要|不)|暂(?:时)?不)(?:着急|急着)?(?:改代码|动代码|写代码|修改代码|编码)'
+    r'|先出(?:一版|个)?方案(?:再|确认|看|，|,|。|$)'
+    r'|先给(?:我)?(?:出|看)(?:一版|个)?方案'
+    r'|先(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚'
+    r'|先(?:聊|讨论|对齐)(?:一下)?方案'
+    r'|\bplan\s+only\b'
+    r'|\bdon[\'’]?t\s+(?:edit|modify|change|code|implement|write)\b'
+    r'|\bdo\s+not\s+(?:edit|modify|change|code|implement|write)\b',
+    re.IGNORECASE,
+)
+_LOCAL_ITEM_DEFER_PREFIX_RE = re.compile(
+    r'(?:这个|那个|这项|那项|这一项|这一块|这块|那块|这部分|那部分|第\s*[0-9一二三四五六七八九十]+\s*[点项条步个])\s*$'
 )
 _DESIGN_CANCEL_RE = re.compile(
     r'(?:不用改了|暂不编码|先不改代码|取消实施|暂缓编码|不改了|先不做了|取消这次|^cancel$|\bcancel\b(?:\s+(?:implementation|coding))?)',
@@ -3012,6 +3040,7 @@ def has_execution_mandate(text):
                     _BRIDGED_EXEC_MANDATE_RE.search(clause)
                     or _AUTONOMOUS_EXEC_RE.search(clause)
                     or _DIRECT_IMPL_MANDATE_RE.search(clause)
+                    or _EVERYDAY_EXEC_MANDATE_RE.search(clause)
                 ))
             ):
                 return True
@@ -3070,7 +3099,18 @@ def classify_turn_commitment(
     if defer_match is not None:
         tail = cleaned[defer_match.end():].strip()
         if not tail or not has_execution_mandate(tail):
-            return TURN_COMMITMENT_PLAN_ONLY
+            head = cleaned[:defer_match.start()].strip()
+            local_window = cleaned[defer_match.start():defer_match.end() + 8]
+            is_local_defer = bool(
+                head
+                and not _GLOBAL_CODING_DEFER_RE.search(local_window)
+                and (
+                    _LOCAL_ITEM_DEFER_PREFIX_RE.search(head)
+                    or re.match(r'^(?:先(?:别|不要|不)|暂(?:时)?不)(?:着急|急着)?做$', defer_match.group(0))
+                )
+            )
+            if not (is_local_defer and has_execution_mandate(head)):
+                return TURN_COMMITMENT_PLAN_ONLY
     from tatai.core import goal_anchor
     allow_offer_confirm = (
         prior_assistant_offer == 'execution_ready'
@@ -3131,6 +3171,29 @@ def classify_design_confirm_reply(text, *, has_pending_wave=False):
     if classify_turn_commitment(cleaned, pending_design_confirm=True) == TURN_COMMITMENT_AUTHORIZED:
         return 'approve_with_revision'
     return 'revise'
+
+
+def design_revision_requires_reconfirm(text):
+    """Return True only when a design-confirm reply explicitly asks to recheck/defer/discuss before coding."""
+    cleaned = strip_team_envelopes(text)
+    if not cleaned:
+        return False
+    recheck_match = None
+    for match in _PLAN_RECHECK_RE.finditer(cleaned):
+        recheck_match = match
+    if recheck_match is not None:
+        tail = cleaned[recheck_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            return True
+    if _EXPLICIT_DESIGN_DEFER_RE.search(cleaned):
+        return True
+    if has_execution_mandate(cleaned):
+        return False
+    return bool(
+        is_planning_or_discussion_prompt(cleaned)
+        or is_acceptance_query(cleaned)
+        or has_diagnostic_look_clause(cleaned)
+    )
 
 
 def extract_user_acceptance_items(text):

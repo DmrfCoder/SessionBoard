@@ -11000,18 +11000,17 @@ def _run_dynamic_flow(
             )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
-                if turn_commitment != teams.TURN_COMMITMENT_AUTHORIZED:
+                if turn_commitment == teams.TURN_COMMITMENT_PLAN_ONLY:
                     design_confirmation_required = True
                     design_confirmed = False
                     design_gate_reason = (
                         design_gate_reason
                         or routing.get('escalation_reason')
-                        or 'uncommitted_escalation'
+                        or 'plan_only'
                     )
                 elif (
                     routing.get('confirm_design') is True
                     and not design_confirmed_by_checkpoint
-                    and routing.get('escalation_reason') in {'premise_flip', 'cross_boundary_contract', 'plan_promised'}
                 ):
                     design_confirmation_required = True
                     design_confirmed = False
@@ -12435,17 +12434,33 @@ def start_team_turn(
                 'design_confirmed_by_checkpoint': True,
                 'design_gate_reason': '',
             }
-        elif design_reply_intent in {'revise', 'cancel'}:
+        elif design_reply_intent == 'cancel':
             fresh_design_state = {
                 'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
                 'design_confirmation_required': True,
                 'design_confirmed': False,
                 'design_confirmed_by_checkpoint': False,
-                'design_gate_reason': (
-                    'cancelled' if design_reply_intent == 'cancel'
-                    else (checkpoint.get('design_gate_reason') or 'design_revision')
-                ),
+                'design_gate_reason': 'cancelled',
             }
+        elif design_reply_intent == 'revise':
+            revise_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
+            if teams.design_revision_requires_reconfirm(revise_text):
+                fresh_design_state = {
+                    'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
+                    'design_confirmation_required': True,
+                    'design_confirmed': False,
+                    'design_confirmed_by_checkpoint': False,
+                    'design_gate_reason': checkpoint.get('design_gate_reason') or 'design_revision',
+                }
+            else:
+                design_reply_intent = 'approve_with_revision'
+                fresh_design_state = {
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': False,
+                    'design_confirmed': True,
+                    'design_confirmed_by_checkpoint': True,
+                    'design_gate_reason': '',
+                }
         else:
             tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
             prior_offer = 'none'
@@ -12477,17 +12492,12 @@ def start_team_turn(
                     'design_gate_reason': 'plan_only',
                 }
             else:
-                direct_coord = (
-                    pre_mentioned_role is not None
-                    and pre_mentioned_role.get('id') == teams.coordinator_role_id(team_cfg)
-                    and pre_mentioned_role.get('id') != teams.entry_role_id(team_cfg)
-                )
                 fresh_design_state = {
                     'turn_commitment': tc,
-                    'design_confirmation_required': direct_coord,
+                    'design_confirmation_required': False,
                     'design_confirmed': False,
                     'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': 'uncommitted_coordinator_direct' if direct_coord else '',
+                    'design_gate_reason': '',
                 }
         initial_inflight = None
         if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
