@@ -107,8 +107,8 @@ function conversationIsRunning(task,status){
   return task?.status==='running'||['starting','running'].includes(status)
 }
 
-const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event']);
+const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){

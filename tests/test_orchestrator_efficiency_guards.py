@@ -570,7 +570,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
         roles = {r['id']: r for r in teams.active_roles(cfg)}
         return cfg, roles
 
-    def test_entry_2_2_closing_after_delegated_code_is_bounced_to_independent_review_before_gate(self):
+    def test_entry_2_2_closing_after_delegated_code_proceeds_directly_to_gate_without_bounce(self):
         root_sid = 'entry-review-guard-1'
         cfg, roles = self._init_tiered_session(root_sid)
         cfg['auto_chain'] = False
@@ -586,27 +586,18 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             if rid == '2-2' and mode is None:
                 coord_turn['n'] += 1
                 if coord_turn['n'] == 1:
-                    self.assertIn('结单前必须显式派出独立只读审查', full_prompt)
+                    self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', full_prompt)
                     self.assertIn('<tower-delegate to="2-2" mode="review">', full_prompt)
+                    self.assertNotIn('结单前必须显式派出独立只读审查', full_prompt)
                     return '<tower-delegate to="2-1" mode="code" scope="app.py">修改缓存保护</tower-delegate>', 'coord-2-2'
                 if coord_turn['n'] == 2:
-                    # Feedback already nudged independent review; simulate coordinator still attempting premature closeout.
-                    self.assertIn('本轮委派改码尚未经过独立只读代码审查', instr)
-                    self.assertIn('<tower-delegate to="2-2" mode="review"', instr)
-                    return '我看了差异，已经修好，准备收口。', 'coord-2-2'
-                if coord_turn['n'] == 3:
-                    # Receives pre-gate bounce instruction and delegates isolated 2-2#review.
-                    self.assertIn('结单前审查拦截', instr)
-                    self.assertIn('<tower-delegate to="2-2" mode="review"', instr)
-                    return '<tower-delegate to="2-2" mode="review" scope="app.py">独立审查</tower-delegate>', 'coord-2-2'
-                return '独立审查已 PASS，全部完成。', 'coord-2-2'
+                    self.assertIn('[@2-1', instr)
+                    self.assertNotIn('本轮委派改码尚未经过独立只读代码审查', instr)
+                    return '已完成修改并自测通过，准备收口。', 'coord-2-2'
+                raise AssertionError(f'unexpected coordinator bounce turn {coord_turn["n"]}: {instr}')
             if rid == '2-1' and mode == 'code':
                 (self.workspace / 'app.py').write_text('CACHE_LIMIT = 60\n', encoding='utf-8')
                 return '已完成缓存保护修改，Ran 3 tests OK。', 'worker-2-1'
-            if rid == '2-2' and mode == 'review':
-                self.assertEqual(role['permission_mode'], 'read_only')
-                self.assertEqual(role.get('worker_binding_role_id'), '2-2#review')
-                return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'worker-2-2-review'
             raise AssertionError(f'unexpected call: {rid} {mode}')
 
         with patch.object(final_gate, 'evaluate', return_value={
@@ -619,26 +610,22 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             )
 
         self.assertEqual(outcome, 'completed')
-        # Gate was only invoked ONCE (after independent review ran), zero wasted REJECT rounds!
         mock_gate.assert_called_once()
         self.assertEqual([(c[0], c[1], c[2]) for c in calls], [
             ('2-2', None, None),
             ('2-1', 'code', None),
             ('2-2', None, None),
-            ('2-2', None, None),
-            ('2-2', 'review', '2-2#review'),
-            ('2-2', None, None),
         ])
         entries = teams.list_ledger_entries(root_sid)
         guard_entries = [e for e in entries if (e.get('meta') or {}).get('missing_independent_review_guard')]
-        self.assertEqual(len(guard_entries), 1)
+        self.assertEqual(guard_entries, [])
         gate_entries = [e for e in entries if e['entry_kind'] == 'gate']
         self.assertEqual(len(gate_entries), 1)
         self.assertEqual(gate_entries[0]['meta']['gate_verdict'], 'PASS')
         self.assertEqual(gate_entries[0]['meta'].get('gate_tier'), 'light')
 
-    def test_entry_review_guard_skips_direct_small_fix_and_pure_docs_and_caps_bounce_once(self):
-        # 1. Pure docs edit by @2-1 -> no review bounce
+    def test_entry_review_guard_skips_direct_small_fix_and_pure_docs_and_no_closeout_bounce(self):
+        # 1. Pure docs edit by @1-2 -> no review bounce
         root_doc = 'entry-review-guard-doc'
         cfg, roles = self._init_tiered_session(root_doc)
         start_doc = teams.append_ledger_entry(root_doc, 'user', '更新 README 文档')
@@ -663,7 +650,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             ), 'completed')
         self.assertEqual(doc_turn['n'], 2)
 
-        # 2. If @2-2 ignores the bounce once for the same write wave, falls through to final_gate (no loop)
+        # 2. Ordinary code delivery by @2-1 proceeds directly to final_gate without pre-gate procedural bounce
         root_cap = 'entry-review-guard-cap'
         cfg2, roles2 = self._init_tiered_session(root_cap)
         start_cap = teams.append_ledger_entry(root_cap, 'user', '修复工具函数')
@@ -674,7 +661,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                 cap_turn['n'] += 1
                 if cap_turn['n'] == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="util.py">修改</tower-delegate>', 'c-cap'
-                return '坚持直接收口。', 'c-cap'
+                return '已完成修改并验证，直接收口。', 'c-cap'
             (self.workspace / 'util.py').write_text('x = 1\n', encoding='utf-8')
             return '已修改 util.py。', 'w-cap'
 
@@ -686,8 +673,12 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                 user_goal='修复工具函数', turn_start_seq=start_cap,
                 turn_user_text='修复工具函数', worker_executor=stub_worker, stop_event=Event(),
             ), 'completed')
-        self.assertEqual(cap_turn['n'], 3)  # delegate -> bounced once -> fell through to gate
+        self.assertEqual(cap_turn['n'], 2)  # delegate -> proceeded directly to gate without bounce
         mock_gate.assert_called_once()
+        self.assertEqual(
+            [e for e in teams.list_ledger_entries(root_cap) if (e.get('meta') or {}).get('missing_independent_review_guard')],
+            [],
+        )
 
         # 3. If @2-2 itself also wrote code in this turn, bounce must NOT suggest self-reviewing @2-2
         root_self = 'entry-review-guard-self'
@@ -792,7 +783,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
         self.assertTrue(turn_ctx['turn_committed'])
         self.assertFalse(turn_ctx['has_passing_verification'])
         self.assertFalse(turn_ctx['has_independent_review'])
-        self.assertEqual(final_gate.explain_gate_mode(cfg, turn_ctx), ('full', 'scope_unknown'))
+        self.assertEqual(final_gate.explain_gate_mode(cfg, turn_ctx), ('light', 'task_delivery'))
 
     def test_doc_fetch_cache_does_not_disqualify_coordinator_from_independent_review(self):
         sid = 'doc-cache-attribution'
@@ -825,7 +816,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             if role.get('action_mode') == 'review':
                 return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'reviewer'
             if len(calls) == 3:
-                self.assertIn(f'to="2-2" mode="review" scope="{tracked}"', instruction)
+                self.assertIn(tracked, instruction)
                 return f'<tower-delegate to="2-2" mode="review" scope="{tracked}">独立审查</tower-delegate>', 'lead'
             return '已完成修改及独立审查。', 'lead'
 

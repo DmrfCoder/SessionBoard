@@ -588,13 +588,15 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(k_tiered['operator']['prompt'], custom_t_op_p)
 
     def test_final_gate_medium_v1_migration_preserves_customizations(self):
-        # 1) The new default and legacy daily-dev both use medium effort
+        # 1) The new default and legacy daily-dev both use low effort & max_rejections=1
         fresh = teams.load_catalog(self.data)
         self.assertEqual([p['id'] for p in fresh['presets']], ['tiered-dev'])
         self.assertEqual(len(fresh['roles']), 9)
-        self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'medium')
+        self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'low')
+        self.assertEqual(fresh['presets'][0]['final_gate']['max_rejections'], 1)
         daily = teams.validate_team_config(teams.daily_dev_preset())
-        self.assertEqual(daily['final_gate']['effort'], 'medium')
+        self.assertEqual(daily['final_gate']['effort'], 'low')
+        self.assertEqual(daily['final_gate']['max_rejections'], 1)
 
         restored = teams.reset_seed_catalog(self.data)
         self.assertEqual(restored['presets'], fresh['presets'])
@@ -602,11 +604,11 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         catalog = {'daily-dev': daily, 'tiered-dev': teams.validate_team_config(teams.tiered_dev_preset())}
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
             marker = db.execute(
-                "SELECT value FROM team_meta WHERE key='seed_final_gate_medium_v1'"
+                "SELECT value FROM team_meta WHERE key='seed_final_gate_low_v1'"
             ).fetchone()
         self.assertEqual(marker, ('1',))
 
-        # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' migrate to 'medium'
+        # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' / 'medium' migrate to 'low' & 1
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             for order, (pid, preset) in enumerate(catalog.items(), start=-1):
                 old_preset = dict(preset, final_gate={
@@ -615,11 +617,13 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                 })
                 db.execute("INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)",
                            (pid, json.dumps(old_preset), order))
-            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_final_gate_medium_v1', 'seed_final_gate_low_v1')")
 
         migrated = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
-        self.assertEqual(migrated['daily-dev']['final_gate']['effort'], 'medium')
-        self.assertEqual(migrated['tiered-dev']['final_gate']['effort'], 'medium')
+        self.assertEqual(migrated['daily-dev']['final_gate']['effort'], 'low')
+        self.assertEqual(migrated['daily-dev']['final_gate']['max_rejections'], 1)
+        self.assertEqual(migrated['tiered-dev']['final_gate']['effort'], 'low')
+        self.assertEqual(migrated['tiered-dev']['final_gate']['max_rejections'], 1)
 
         # 3) Customized built-ins (host/model/enabled changed) and custom presets MUST keep 'xhigh'
         custom_builtin = json.loads(json.dumps(catalog['daily-dev']))
@@ -632,7 +636,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         user_preset['final_gate'].update(host='auto', model='', enabled=True, effort='xhigh')
 
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
-            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_final_gate_medium_v1', 'seed_final_gate_low_v1')")
             db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(custom_builtin),))
             db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(custom_model_builtin),))
             db.execute(
@@ -995,8 +999,8 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertNotIn('可拆 ≥2 路并行编码切片', p_first)
         self.assertNotIn('四象限', p_first)
 
-        # All coordinators enforce auto-chain review, pure-test re-review skip, and anti-blind-rerun (once without bloat)
-        pure_test_rule = '过审后仅微调纯测试/文档且全绿直接收口。'
+        # All coordinators enforce Option B + async review, pure-test re-review skip, and anti-blind-rerun (once without bloat)
+        pure_test_rule = '后续仅微调纯测试/文档且全绿直接收口'
         no_blind_rerun_rule = '已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
         for prompt in (p_first, p_arch):
             self.assertEqual(prompt.count(pure_test_rule), 1)
@@ -1006,7 +1010,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         for prompt in (p_first, p_arch, p_lead):
             self.assertIn(pure_test_rule, prompt)
             self.assertIn(no_blind_rerun_rule, prompt)
-            self.assertIn('自动串联 1–2 片合并独立异构审查', prompt)
+            self.assertIn('后台异构 diff 审查', prompt)
 
 
 if __name__ == '__main__':

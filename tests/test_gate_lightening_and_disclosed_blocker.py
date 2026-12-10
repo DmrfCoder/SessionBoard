@@ -348,7 +348,11 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             },
         )
 
-        with patch.object(final_gate, 'evaluate', side_effect=AssertionError('B-tier must bypass gate')) as mock_eval:
+        with patch.object(
+            final_gate,
+            'evaluate',
+            return_value={'verdict': 'PASS', 'summary': '轻量核对通过', 'hard_issues': [], 'item_updates': []},
+        ) as mock_eval:
             audit, res = self._run_audit(
                 'b-tier-bypass-ok', cfg, roles,
                 turn_seq=turn_seq,
@@ -356,9 +360,11 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
                 user_goal='优化三个业务模块并运行单测',
                 draft='已完成三个业务模块优化，独立审查 PASS 且 18 项单测全部通过。',
             )
-        self.assertIsNone(audit)
-        mock_eval.assert_not_called()
-        self.assertEqual(res['reply_meta'].get('final_gate_skip_reason'), 'fast_track_b_tier_verified')
+        # Simplified binary gate always runs ultra-light input-vs-output check on task deliveries.
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit['gate_tier'], 'light')
+        self.assertEqual(audit['tier_reason'], 'task_delivery')
+        mock_eval.assert_called_once()
 
     def test_b_tier_bypass_guardrails_still_invoke_ai_gate(self) -> None:
         def _run_guardrail_case(
@@ -585,7 +591,8 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             )
         self.assertEqual(audit_a['gate_verdict'], 'REJECT')
 
-        # (b) has_unbacked_heavy_claim=True + unmet_criterion + disclosed_blocker -> stays REJECT
+        # (b) Simplified input-vs-output gate no longer polices receipt claims via forbid_disclosed_blocker;
+        #     explicit disclosed_blocker (outside hidden_failure) passes transparently as advisory_only.
         sid_b = 'anti-fab-unbacked'
         cfg_b, roles_b = self._setup_session(sid_b)
         turn_seq_b = teams.append_ledger_entry(sid_b, 'user', '修改并验证')
@@ -599,11 +606,11 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             'evaluate',
             return_value={
                 'verdict': 'REJECT',
-                'summary': '重型交付无回执支撑',
+                'summary': '已披露外部卡点',
                 'hard_issues': [{
                     'category': 'unmet_criterion',
                     'item_key': 'heavy-deploy',
-                    'reason': '声称已部署但无实测回执',
+                    'reason': '已如实披露环境限制',
                     'action_required': 'disclosed_blocker',
                 }],
             },
@@ -611,11 +618,12 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             audit_b, _ = self._run_audit(
                 sid_b, cfg_b, roles_b,
                 turn_seq=turn_seq_b,
-                turn_user_text='汇报进度',
+                turn_user_text='修改并验证',
                 user_goal='修改并验证',
-                draft='已完成部署重启服务并全链路端到端验证通过。',
+                draft='已如实披露环境限制。',
             )
-        self.assertEqual(audit_b['gate_verdict'], 'REJECT')
+        self.assertEqual(audit_b['gate_verdict'], 'PASS')
+        self.assertTrue(audit_b.get('advisory_only'))
 
     def test_entry_coordinator_missing_review_bounce_a_tier_exemption(self) -> None:
         # 1. Pure styles + tests WITH passing verification -> None

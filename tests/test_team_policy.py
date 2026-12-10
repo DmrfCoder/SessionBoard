@@ -358,7 +358,7 @@ class DecideAutoChainNextTests(unittest.TestCase):
         }
         self.team_cfg = {'entry_role': '3-1', 'coordinator_role': '3-1', 'auto_chain': True}
 
-    def test_code_wave_auto_chains_to_heterogeneous_gemini_reviewer(self):
+    def test_code_wave_default_option_b_skips_sync_auto_review(self):
         decision = team_policy.decide_auto_chain_next(
             wave_steps=[_code_step('2-1', ['tests/test_engine.py', 'tatai/core/engine.py'])],
             team_cfg=self.team_cfg,
@@ -366,14 +366,30 @@ class DecideAutoChainNextTests(unittest.TestCase):
             write_role_ids={'2-1'},
             roles=self.roles,
         )
-        self.assertIsNotNone(decision)
-        self.assertEqual(decision['action'], 'auto_review')
-        self.assertEqual(decision['target_role_id'], '2-2')
-        self.assertEqual(decision['mode'], 'review')
-        # Production files prioritized before test files
-        self.assertEqual(decision['scope_paths'], ['tatai/core/engine.py', 'tests/test_engine.py'])
-        self.assertEqual(decision['auto_chained_from'], 'code_wave')
-        self.assertEqual(decision['reason'], 'deterministic_post_code_review')
+        self.assertIsNone(decision)
+
+    def test_code_wave_auto_chains_when_explicit_code_review_requested_or_cfg_enabled(self):
+        for extra_kw, cfg_override in (
+            ({'explicit_code_review_requested': True}, {}),
+            ({'explicit_code_review_requested': False}, {'sync_auto_review': True}),
+        ):
+            with self.subTest(extra_kw=extra_kw, cfg_override=cfg_override):
+                decision = team_policy.decide_auto_chain_next(
+                    wave_steps=[_code_step('2-1', ['tests/test_engine.py', 'tatai/core/engine.py'])],
+                    team_cfg={**self.team_cfg, **cfg_override},
+                    current_role=self.roles['3-1'],
+                    write_role_ids={'2-1'},
+                    roles=self.roles,
+                    **extra_kw,
+                )
+                self.assertIsNotNone(decision)
+                self.assertEqual(decision['action'], 'auto_review')
+                self.assertEqual(decision['target_role_id'], '2-2')
+                self.assertEqual(decision['mode'], 'review')
+                # Production files prioritized before test files
+                self.assertEqual(decision['scope_paths'], ['tatai/core/engine.py', 'tests/test_engine.py'])
+                self.assertEqual(decision['auto_chained_from'], 'code_wave')
+                self.assertEqual(decision['reason'], 'deterministic_post_code_review')
 
     def test_code_wave_pure_low_risk_assets_wakes_coordinator(self):
         decision = team_policy.decide_auto_chain_next(
@@ -382,6 +398,7 @@ class DecideAutoChainNextTests(unittest.TestCase):
             current_role=self.roles['3-1'],
             write_role_ids={'1-2'},
             roles=self.roles,
+            explicit_code_review_requested=True,
         )
         self.assertIsNone(decision)
 
@@ -457,6 +474,7 @@ class DecideAutoChainNextTests(unittest.TestCase):
             current_role=self.roles['3-1'],
             write_role_ids={'2-1'},
             roles=self.roles,
+            explicit_code_review_requested=True,
         )
         self.assertIsNone(team_policy.decide_auto_chain_next(**{**base_kwargs, 'team_cfg': {'auto_chain': False}}))
         self.assertIsNone(team_policy.decide_auto_chain_next(**{**base_kwargs, 'gate_enabled': False}))

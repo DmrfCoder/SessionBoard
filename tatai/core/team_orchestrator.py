@@ -8063,6 +8063,10 @@ def _audit_closing_reply(
     explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
+        'turn_user_prompt': stripped_turn_text,
+        'user_goal': user_goal,
+        'has_task_imperative': has_turn_imperative,
+        'has_delivery_activity': bool(executed_roles or attributed_changed_files or turn_committed),
         'executed_roles': executed_roles,
         'changed_files': attributed_changed_files,
         'workspace_changed': workspace_changed,
@@ -8152,7 +8156,7 @@ def _audit_closing_reply(
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
         active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
-        phase_label='终验门禁核对中', active_task_brief='正在以独立冷上下文核对验收清单与原始实测回执…',
+        phase_label='任务交付核对中', active_task_brief='正在对照任务目标与最终回复做轻量核对…',
         final_gate_state={'status': 'running', **audit_meta},
     )
     board.bump_event_seq()
@@ -8235,10 +8239,7 @@ def _audit_closing_reply(
         and max(last_executed_seq, last_receipt_seq, last_user_confirmation_seq) < last_rejection['seq']
         and not closing_files
     )
-    sep_kwargs = {}
-    if _accepts_kwarg(final_gate.apply_non_blocking_separation, 'forbid_disclosed_blocker'):
-        sep_kwargs['forbid_disclosed_blocker'] = bool(turn_ctx.get('has_unbacked_heavy_claim'))
-    audit = final_gate.apply_non_blocking_separation(audit, **sep_kwargs)
+    audit = final_gate.apply_non_blocking_separation(audit)
     if audit['verdict'] == 'PASS':
         reviewed = {item['item_key']: (item['id'], item['updated_at']) for item in active_items}
         current_active = teams.filter_active_turn_acceptance_items(
@@ -8251,21 +8252,7 @@ def _audit_closing_reply(
             if item['required'] and item['status'] in ('pending', 'failed')
             and reviewed.get(item['item_key']) != (item['id'], item['updated_at'])
         ]
-        outstanding = []
-        if no_rework_progress:
-            for issue in last_rejection['meta'].get('hard_issues') or []:
-                key = issue.get('item_key') or ''
-                if issue['action_required'] == 'needs_execution' and (
-                    not key or (key in current_items and current_items[key]['status'] != 'waived')
-                ):
-                    outstanding.append(issue)
-        if outstanding:
-            audit = {
-                'verdict': 'REJECT',
-                'summary': '上一轮要求返修或补测，仍缺少新的执行回执。',
-                'hard_issues': outstanding,
-            }
-        elif changed_items:
+        if changed_items:
             audit = {
                 'verdict': 'REJECT',
                 'summary': '审查期间验收清单已更新，请按最新要求核对。',
@@ -8933,20 +8920,39 @@ def _ops_brief_requests_mutation(brief: str) -> bool:
     return False
 
 
+_QA_OBSERVATION_ROLE_IDS = frozenset({'qa', 'browser-qa', 'device-qa'})
+_QA_OBSERVATION_OPS_RE = re.compile(
+    r'(?:真机|云真机|验机|测试机|设备|推送|通知栏|logcat|adb|hdc|截图|观测|观察|复现|强杀|杀掉|冷启|实机)',
+    re.IGNORECASE,
+)
+_REPO_OR_PROD_MUTATION_RE = re.compile(
+    r'(?:部署|发布|上线|覆盖安装|本机安装|修改源码|改代码|修改配置|重启服务|停服|下线|回滚|迁移|'
+    r'git\s+(?:commit|push|merge|reset|checkout)|'
+    r'\b(?:deploy|release|rollback|migrate|commit|push|merge)\b)',
+    re.IGNORECASE,
+)
+
+
 def _is_mutating_delegation(routed_role, routing_meta, brief):
-    """Return True when a delegation is expected to modify files or mutate runtime state."""
+    """Return True when a delegation is expected to modify repo code or mutate production/service state."""
     role = routed_role if isinstance(routed_role, dict) else {}
     routing = routing_meta if isinstance(routing_meta, dict) else {}
     action = teams.normalize_action_mode(routing.get('action_mode') or role.get('action_mode'))
     perm = str(role.get('permission_mode') or '').strip().lower()
+    role_id = teams.base_role_id(str(role.get('id') or '').strip())
     if action in {'research', 'plan', 'review'}:
         return False
     if action == 'code':
         return True
     if perm == 'read_only':
         return False
+    if role_id in _QA_OBSERVATION_ROLE_IDS and not _REPO_OR_PROD_MUTATION_RE.search(brief or ''):
+        return False
     if action == 'ops':
-        return _ops_brief_requests_mutation(brief or '')
+        brief_text = brief or ''
+        if _QA_OBSERVATION_OPS_RE.search(brief_text) and not _REPO_OR_PROD_MUTATION_RE.search(brief_text):
+            return False
+        return _ops_brief_requests_mutation(brief_text)
     if perm == 'write':
         return True
     return False
@@ -9993,6 +9999,117 @@ def _build_auto_chain_wave_payload(wave_steps):
     return payload
 
 
+def _cancel_async_code_review(root_sid, *, reason='superseded'):
+    try:
+        from tatai.core import async_code_review
+        async_code_review.cancel_async_review(root_sid, reason=reason)
+    except Exception:
+        pass
+
+
+def _maybe_schedule_async_code_review(
+    board,
+    root_sid,
+    *,
+    team_cfg,
+    roles_by_id,
+    current_role,
+    closing_result,
+    cwd,
+    turn_start_seq,
+    turn_start_head,
+    user_goal,
+    turn_read_only=False,
+    prev_sig=None,
+):
+    """Fire-and-forget heterogeneous diff review for large tested code changes (never blocks closing)."""
+    if turn_read_only or not cwd:
+        return prev_sig
+    try:
+        from tatai.core import async_code_review
+    except Exception:
+        return prev_sig
+    if not hasattr(team_policy, 'should_trigger_async_code_review'):
+        return prev_sig
+    try:
+        receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+        closing_files = _step_changed_files(closing_result)
+        changed_files = list(closing_files)
+        for entry in receipt_entries:
+            changed_files.extend(_step_changed_files(entry.get('meta') or {}))
+        attributed_changed_files = list(dict.fromkeys(changed_files))
+        real_files = team_policy.real_code_files_for_async_review(attributed_changed_files)
+        if not real_files:
+            return prev_sig
+        real_file_set = set(real_files)
+        latest_code_write_seq = 0
+        writer_models = []
+        for idx, entry in enumerate(receipt_entries, start=1):
+            meta = entry.get('meta') or {}
+            step_real = team_policy.real_code_files_for_async_review(_step_changed_files(meta))
+            if not step_real:
+                continue
+            latest_code_write_seq = max(latest_code_write_seq, _receipt_seq(entry, idx))
+            role_cfg = roles_by_id.get(entry.get('role_id') or '', {})
+            model = meta.get('model') or role_cfg.get('model') or ''
+            host = meta.get('aiden_gemini_origin_host') or meta.get('host') or role_cfg.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        closing_real = [p for p in team_policy.real_code_files_for_async_review(closing_files) if p in real_file_set]
+        if closing_real:
+            rmeta = (closing_result or {}).get('reply_meta') or {}
+            model = rmeta.get('model') or current_role.get('model') or ''
+            host = rmeta.get('aiden_gemini_origin_host') or rmeta.get('host') or current_role.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles_by_id)
+        tests_passed = (not has_failure_signal) and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=real_files,
+            after_seq=latest_code_write_seq,
+        )
+        if not tests_passed and not has_failure_signal and closing_real:
+            cleaned_closing = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str((closing_result or {}).get('clean_reply') or ''))
+            tests_passed = bool(_PASSING_VERIFICATION_RE.search(cleaned_closing))
+        sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+        snapshot = async_code_review.capture_diff_snapshot(
+            cwd,
+            changed_files=attributed_changed_files,
+            turn_start_head=turn_start_head,
+        )
+        should_run, trigger_reason = team_policy.should_trigger_async_code_review(
+            changed_files=attributed_changed_files,
+            changed_lines=snapshot.get('changed_lines'),
+            tests_passed=tests_passed,
+            has_failure_signal=has_failure_signal,
+            sync_review_already_ran=sync_review_already_ran,
+            turn_read_only=turn_read_only,
+        )
+        if not should_run or not snapshot.get('diff_text'):
+            return prev_sig
+        sig = (
+            tuple(sorted(snapshot.get('real_code_files') or ())),
+            snapshot.get('head_sha') or '',
+            len(snapshot.get('diff_text') or ''),
+        )
+        if sig == prev_sig:
+            return prev_sig
+        async_code_review.schedule_async_code_review(
+            board,
+            root_sid,
+            team_cfg=team_cfg,
+            cwd=cwd,
+            snapshot=snapshot,
+            user_goal=user_goal,
+            writer_models=writer_models,
+            trigger_reason=trigger_reason,
+            turn_seq=turn_start_seq,
+        )
+        return sig
+    except Exception:
+        return prev_sig
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -10254,10 +10371,7 @@ def _run_dynamic_flow(
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
-    last_bounced_review_seq = None
-    last_bounced_write_seq = None
-    bounced_review_ledger_seq = 0
-    last_bounced_verify_write_seq = None
+    async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
     allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
@@ -10773,82 +10887,24 @@ def _run_dynamic_flow(
                         last_design_coordinator_role_id=current_role['id'],
                     )
                     return 'completed'
+                async_review_launched_sig = _maybe_schedule_async_code_review(
+                    board,
+                    root_sid,
+                    team_cfg=team_cfg,
+                    roles_by_id=roles_by_id,
+                    current_role=current_role,
+                    closing_result=res,
+                    cwd=gate_cwd,
+                    turn_start_seq=turn_start_seq,
+                    turn_start_head=turn_start_head,
+                    user_goal=user_goal or turn_user_text,
+                    turn_read_only=bool(initial_state.get('turn_read_only')),
+                    prev_sig=async_review_launched_sig,
+                )
                 if res['seq'] is not None:
                     return 'completed'
                 with ctx.lock:
                     ctx.phase = 'final_gate'
-                if gate_enabled and budget_hops < hop_budget and not _stage_budget_reached():
-                    missing_review = _entry_coordinator_missing_review_bounce(
-                        root_sid,
-                        team_cfg,
-                        current_role,
-                        entry_id=entry_id,
-                        coord_id=coord_id,
-                        turn_start_seq=turn_start_seq,
-                        write_role_ids=write_role_ids,
-                        last_bounced_review_seq=last_bounced_review_seq,
-                        last_bounced_write_seq=last_bounced_write_seq,
-                        allow_escalation=effective_allow_escalation,
-                    )
-                    if missing_review is not None:
-                        last_bounced_review_seq = missing_review['latest_review_seq']
-                        last_bounced_write_seq = missing_review['latest_write_seq']
-                        bounced_review_ledger_seq = teams.append_ledger_entry(
-                            root_sid,
-                            'system',
-                            '结单前检测到委派改码尚无独立只读审查回执，已退回主控先派发独立审查。',
-                            role_id=current_role['id'],
-                            meta={
-                                'missing_independent_review_guard': True,
-                                'latest_write_seq': missing_review['latest_write_seq'],
-                                'changed_files': missing_review['changed_files'][:12],
-                            },
-                        )
-                        board.bump_event_seq()
-                        pending_coordinator_summary = True
-                        current_prompt = missing_review['instruction']
-                        continue
-                    if gate_rejects == 0:
-                        ignored_review_bounce = False
-                        if bounced_review_ledger_seq > 0:
-                            post_bounce_worker = any(
-                                int(e.get('seq') or 0) > bounced_review_ledger_seq
-                                and e.get('entry_kind') == 'role_reply'
-                                and not (e.get('meta') or {}).get('delegated_to')
-                                and (e.get('meta') or {}).get('is_coordinator') is not True
-                                for e in teams.list_ledger_entries(root_sid, after_seq=bounced_review_ledger_seq)
-                            )
-                            ignored_review_bounce = not post_bounce_worker
-                        if not ignored_review_bounce:
-                            missing_verify = _coordinator_missing_verification_bounce(
-                                root_sid,
-                                team_cfg,
-                                current_role,
-                                turn_start_seq=turn_start_seq,
-                                last_bounced_verify_write_seq=last_bounced_verify_write_seq,
-                            )
-                            if missing_verify is not None:
-                                last_bounced_verify_write_seq = missing_verify['latest_write_seq']
-                                teams.append_ledger_entry(
-                                    root_sid,
-                                    'system',
-                                    (
-                                        '结单前检测到最新代码改动尚无通过验证回执，已退回主控先派发终端验证/回归。'
-                                        if missing_verify['reason'] == 'missing_terminal_verification'
-                                        else '结单前检测到未解决失败信号且缺少基线对照归因，已退回主控先修复或完成基线对照。'
-                                    ),
-                                    role_id=current_role['id'],
-                                    meta={
-                                        'missing_terminal_verification_guard': True,
-                                        'reason': missing_verify['reason'],
-                                        'latest_write_seq': missing_verify['latest_write_seq'],
-                                        'changed_files': missing_verify['changed_files'][:12],
-                                    },
-                                )
-                                board.bump_event_seq()
-                                pending_coordinator_summary = True
-                                current_prompt = missing_verify['instruction']
-                                continue
                 if (
                     not allow_mermaid and mermaid_guard_bounces < 1
                     and budget_hops < hop_budget and not _stage_budget_reached()
@@ -11113,21 +11169,28 @@ def _run_dynamic_flow(
             last_wave_steps = []
             receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
             already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
-            next_chain = team_policy.decide_auto_chain_next(
-                wave_steps=_build_auto_chain_wave_payload(completed_wave),
-                team_cfg=team_cfg,
-                current_role=current_role,
-                write_role_ids=write_role_ids,
-                roles=roles_by_id,
-                auto_rework_count=auto_rework_count,
-                max_auto_rework=1,
-                has_remaining_delegations=False,
-                has_unanswered_followups=bool(unanswered_followups),
-                budget_exhausted=(budget_hops >= hop_budget),
-                stage_budget_reached=_stage_budget_reached(),
-                gate_enabled=gate_enabled,
-                already_reviewed_clean=already_reviewed_clean,
+            explicit_review_fn = getattr(team_policy, 'user_explicitly_requested_code_review', None)
+            explicit_review_requested = bool(
+                callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
             )
+            chain_kwargs = {
+                'wave_steps': _build_auto_chain_wave_payload(completed_wave),
+                'team_cfg': team_cfg,
+                'current_role': current_role,
+                'write_role_ids': write_role_ids,
+                'roles': roles_by_id,
+                'auto_rework_count': auto_rework_count,
+                'max_auto_rework': 1,
+                'has_remaining_delegations': False,
+                'has_unanswered_followups': bool(unanswered_followups),
+                'budget_exhausted': (budget_hops >= hop_budget),
+                'stage_budget_reached': _stage_budget_reached(),
+                'gate_enabled': gate_enabled,
+                'already_reviewed_clean': already_reviewed_clean,
+            }
+            if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
+                chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
+            next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
             if next_chain is None or not roles_by_id.get(next_chain['target_role_id']):
                 return
             synth_item = (
@@ -12142,31 +12205,10 @@ def _run_dynamic_flow(
                 "若仍需继续推进下一阶段或委派专职角色，请按 <tower-delegate> 发出委派，系统将自动暂停等待用户确认继续。）"
             )
         else:
-            pending_review = (
-                _entry_coordinator_missing_review_bounce(
-                    root_sid,
-                    team_cfg,
-                    current_role,
-                    entry_id=entry_id,
-                    coord_id=coord_id,
-                    turn_start_seq=turn_start_seq,
-                    write_role_ids=write_role_ids,
-                    allow_escalation=effective_allow_escalation,
-                )
-                if gate_enabled else None
+            closing_hint = (
+                "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
+                "若全部任务已达成，请直接输出给用户的最终总结。"
             )
-            if pending_review is not None:
-                closing_hint = (
-                    "\n\n请检查上述结果：本轮委派改码尚未经过独立只读代码审查，"
-                    "结单前请先派出独立只读审查（推荐：\n"
-                    f"{pending_review['delegate_tag']}\n"
-                    "），收到 PASS 后再输出给用户的最终总结；若还需继续修改或补测请按协议继续。"
-                )
-            else:
-                closing_hint = (
-                    "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
-                    "若全部任务已达成，请直接输出给用户的最终总结。"
-                )
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
@@ -12247,6 +12289,7 @@ def start_team_turn(
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
     checkpoint = checkpoint or {}
+    _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
@@ -13685,7 +13728,12 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
     formatting = (config.get('mode'), config.get('coordinator_role'), teams.coordinator_role_id(config))
-    prefix_key = (_team_ledger_content_stamp(ledger_stamp), include_question_cards, formatting)
+    prefix_key = (
+        _team_ledger_content_stamp(ledger_stamp),
+        include_question_cards,
+        formatting,
+        int(state.get('async_review_rev') or 0),
+    )
     key = None
     if ledger_only or (state.get('status') != 'running' and root_task.get('status') != 'running'):
         projection_stamp = raw_transcript_cache_stamp(board, root_task) if project_root else None

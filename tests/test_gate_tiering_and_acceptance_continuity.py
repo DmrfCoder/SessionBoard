@@ -59,17 +59,17 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
         })
         self.assertEqual(mode, 'skip')
 
-        # Without read_only_investigation_only, executed_roles + heavy_delivery still triggers gate.
+        # Without read_only_investigation_only and pure_query=False, executed_roles + heavy_delivery triggers light gate.
         self.assertEqual(final_gate.classify_gate_mode(self.cfg, {
-            'pure_query': True,
+            'pure_query': False,
             'read_only_investigation_only': False,
             'executed_roles': ['1-2'],
             'changed_files': [],
             'heavy_delivery': True,
             'acceptance_items': [],
-        }), 'full')
+        }), 'light')
 
-    def test_heavy_delivery_requires_full_gate_when_reviewed_and_verified(self):
+    def test_heavy_delivery_triggers_light_input_output_gate(self):
         base = {
             'executed_roles': ['2-1', '2-2', '1-2'],
             'changed_files': [f'tatai/core/mod_{i}.py' for i in range(6)],
@@ -83,7 +83,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             'explicit_full_verification': False,
             'acceptance_items': [],
         }
-        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'light')
 
         for blocker in (
             {'has_independent_review': False},
@@ -92,7 +92,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             {'explicit_full_verification': True},
         ):
             with self.subTest(blocker=blocker):
-                self.assertEqual(final_gate.classify_gate_mode(self.cfg, dict(base, **blocker)), 'full')
+                self.assertEqual(final_gate.classify_gate_mode(self.cfg, dict(base, **blocker)), 'light')
 
     def test_prior_tree_verified_continuity_tiering(self):
         base = {
@@ -105,14 +105,14 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             'explicit_full_verification': False,
             'acceptance_items': [],
         }
-        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'skip')
+        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'light')
         self.assertEqual(
             final_gate.classify_gate_mode(self.cfg, dict(base, turn_committed=True, heavy_delivery=True)),
-            'full',
+            'light',
         )
         self.assertEqual(
             final_gate.classify_gate_mode(self.cfg, dict(base, heavy_delivery=True)),
-            'full',
+            'light',
         )
         for fallback_trigger in (
             {'has_failure_signal': True},
@@ -122,10 +122,10 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             with self.subTest(fallback_trigger=fallback_trigger):
                 self.assertEqual(
                     final_gate.classify_gate_mode(self.cfg, dict(base, **fallback_trigger)),
-                    'full',
+                    'light',
                 )
 
-    def test_build_prompt_forwards_accepted_by_user_and_accept_note(self):
+    def test_build_prompt_keeps_simplified_input_vs_output_payload(self):
         snapshot = {
             'head_sha': '1' * 40,
             'tree_sha': '2' * 40,
@@ -145,16 +145,15 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             turn_user_prompt='把刚采纳的结果合回主分支',
             prior_verified_tree_snapshot=snapshot,
         )
-        self.assertIn('【同代码快照跨轮零改码收口规则】', prompt)
-        self.assertIn('accepted_by_user=true', prompt)
-        self.assertIn('合并、部署交棒或提交收口', prompt)
-        self.assertIn('已通过或用户已采纳的测试与审查重新复跑', prompt)
-
+        self.assertIn('输入输出对齐核对门禁', prompt)
         evidence = json.loads(prompt.split('\n\n')[-1])
-        forwarded = evidence['prior_verified_tree_snapshot']
-        self.assertIs(forwarded['accepted_by_user'], True)
-        self.assertTrue(forwarded['accept_note'].startswith('手工核对无误，继续合并收口'))
-        self.assertLessEqual(len(forwarded['accept_note']), 300)
+        self.assertEqual(
+            set(evidence),
+            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+        )
+        self.assertEqual(evidence['current_turn_user_request'], '把刚采纳的结果合回主分支')
+        self.assertEqual(evidence['user_goal'], '合并到主分支并提交收口')
+        self.assertEqual(evidence['model_final_reply'], '已在相同代码快照上完成合并与收口。')
 
     def test_accept_final_gate_fuse_persists_snapshot_and_clears_review_history(self):
         with TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):

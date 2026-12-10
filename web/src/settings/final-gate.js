@@ -1,6 +1,6 @@
 // Shared by the catalog editor and the per-session team editor.
 export function defaultFinalGate() {
-  return {enabled: true, host: 'auto', harness: 'cli', model: '', effort: 'medium', max_rejections: 2};
+  return {enabled: true, host: 'auto', harness: 'cli', model: '', effort: 'low', max_rejections: 1};
 }
 
 export function renderFinalGateEditor(doc, team, onChange = () => {}) {
@@ -43,7 +43,7 @@ export function renderFinalGateEditor(doc, team, onChange = () => {}) {
   model.value = config.model;
   model.maxLength = 120;
   model.placeholder = '留空自动选模';
-  const effort = select('effort', [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']]);
+  const effort = select('effort', [['low', '低（推荐）'], ['medium', '中'], ['high', '高'], ['xhigh', '超高']]);
   const limit = select('max_rejections', [[0, '0 · 直接提示待裁决'], [1, '1'], [2, '2'], [3, '3']]);
   const grid = node('div', '', 'tm-grid-2');
   grid.append(field('审查宿主', host), field('模型', model), field('思考深度', effort), field('最多自动打回次数', limit));

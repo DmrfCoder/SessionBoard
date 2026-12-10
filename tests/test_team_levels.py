@@ -89,7 +89,7 @@ class TeamLevelTests(unittest.TestCase):
         teams.save_catalog({'presets': [self.cfg]})
         self.assertEqual(teams.get_team_session(self.sid)['config'], self.cfg)
         projected = teams.public_session_info(self.sid)
-        self.assertEqual(projected['final_gate']['effort'], 'medium')
+        self.assertEqual(projected['final_gate']['effort'], 'low')
         self.assertEqual(next(r['prompt'] for r in projected['roles'] if r['id'] == '2-2'), self.roles['2-2']['prompt'])
         self.assertNotIn('_session_overrides', projected)
         self.assertEqual(self._stored_config()['final_gate']['effort'], 'xhigh')
@@ -190,13 +190,13 @@ class TeamLevelTests(unittest.TestCase):
                          {'roles': {'reviewer': {'prompt': reviewer['prompt']}}})
 
     def test_legacy_session_inherits_gate_effort_with_custom_rejection_limit(self):
-        legacy_gate = dict(self.cfg['final_gate'], effort='xhigh', max_rejections=1)
+        legacy_gate = dict(self.cfg['final_gate'], effort='xhigh', max_rejections=3)
         self._store_legacy_config(dict(self.cfg, final_gate=legacy_gate))
         config = teams.get_team_session(self.sid)['config']
-        self.assertEqual(config['final_gate'], dict(legacy_gate, effort='medium'))
+        self.assertEqual(config['final_gate'], dict(legacy_gate, effort='low'))
 
         teams.save_catalog({'presets': [self.cfg]})
-        self.assertEqual(self._stored_config()['_session_overrides'], {'final_gate': {'max_rejections': 1}})
+        self.assertEqual(self._stored_config()['_session_overrides'], {'final_gate': {'max_rejections': 3}})
 
     def test_first_session_access_migrates_preset_without_loading_catalog(self):
         legacy = teams.validate_team_config(self.cfg)
@@ -204,7 +204,7 @@ class TeamLevelTests(unittest.TestCase):
         legacy['final_gate']['effort'] = 'xhigh'
         next(r for r in legacy['roles'] if r['id'] == '2-2')['prompt'] = teams._TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT
         legacy = teams.validate_team_config(legacy)
-        markers = ('seed_tiered_dev_v5', 'seed_convergence_stall_v1', 'seed_final_gate_medium_v1')
+        markers = ('seed_tiered_dev_v5', 'seed_convergence_stall_v1', 'seed_final_gate_medium_v1', 'seed_final_gate_low_v1')
         for access in ('read', 'update'):
             with self.subTest(access=access):
                 self._store_legacy_config(legacy)
@@ -228,7 +228,7 @@ class TeamLevelTests(unittest.TestCase):
     def test_first_session_read_uses_existing_preset_when_migration_is_read_only(self):
         legacy = dict(self.cfg, final_gate=dict(self.cfg['final_gate'], effort='xhigh'))
         self._store_legacy_config(legacy)
-        self._store_preset_before_migration(legacy, ('seed_final_gate_medium_v1',))
+        self._store_preset_before_migration(legacy, ('seed_final_gate_medium_v1', 'seed_final_gate_low_v1'))
         open_db = teams._open_db
 
         def open_read_only(data_dir=None, *, write=False):
@@ -703,8 +703,8 @@ class TeamLevelTests(unittest.TestCase):
                     self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,
                 )
                 self.assertLessEqual(len(prompt), max_len)
-                self.assertIn('自动串联 1–2 片合并独立异构审查', prompt)
-                self.assertIn('REVISE 自动回传热返修', prompt)
+                self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', prompt)
+                self.assertIn('系统自动触发非阻塞后台异构 diff 审查', prompt)
                 self.assertIn('单片禁塞 >2–3 大核源码', prompt)
                 self.assertIn('禁止主控代跑终验取证', prompt)
                 self.assertNotIn('四象限', prompt)
@@ -791,7 +791,8 @@ class TeamLevelTests(unittest.TestCase):
             '改点明确且非并发/安全可设 effort="medium"',
         ):
             self.assertIn(rule, protocol)
-        self.assertIn('自动串联 1–2 片合并独立异构审查', prompt)
+        self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', prompt)
+        self.assertIn('系统自动触发非阻塞后台异构 diff 审查', prompt)
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']

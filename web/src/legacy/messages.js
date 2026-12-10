@@ -3,7 +3,7 @@
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
-const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
 const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
