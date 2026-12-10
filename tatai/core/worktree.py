@@ -1371,16 +1371,18 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
                 root, preview['target_commit'], preview['head_commit'], merged_commit,
                 effective_mode=preview.get('effective_mode'),
             )
+        merged_at = time.time()
         merge_meta = {
             'merged_target': preview['target_branch'],
-            'merged_head': preview['head_commit'], 'merged_commit': merged_commit, 'auto_merge_armed': False,
+            'merged_head': preview['head_commit'], 'merged_commit': merged_commit,
+            'merged_at': merged_at, 'auto_merge_armed': False,
         }
         if merge_changes:
             merge_meta['last_merge_changes'] = merge_changes
         if (meta.get('auto_merge') or {}).get('state') == 'queued':
             merge_meta['auto_merge'] = {**meta['auto_merge'], 'state': 'merged', 'blocker': '', 'blockers': [],
                                         'merged_commit': merged_commit, 'target_branch': preview['target_branch'],
-                                        'at': time.time(), 'message': f'已合回 {preview["target_branch"]}'}
+                                        'at': merged_at, 'message': f'已合回 {preview["target_branch"]}'}
         if deferred_deploy is not None:
             merge_meta['deferred_deploy'] = {**deferred_deploy, 'target_branch': preview['target_branch'],
                                             'merged_commit': merged_commit}
@@ -1553,7 +1555,8 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             already_merged=preview['already_merged'], effective_mode=preview['effective_mode'],
         )
         return finish('merged', {'merged_target': branch, 'merged_head': merged_head,
-                                'merged_commit': merged_commit, 'last_merge_changes': merge_changes},
+                                'merged_commit': merged_commit, 'merged_at': time.time(),
+                                'last_merge_changes': merge_changes},
                       merged_commit=merged_commit, merge_changes=merge_changes,
                       merged_head=merged_head, merge_mode_used=preview['effective_mode'],
                       message=f'已自动合回 {branch}')
