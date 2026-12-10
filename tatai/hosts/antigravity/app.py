@@ -1103,11 +1103,15 @@ _ARCHIVING_BG_INFLIGHT = {}
 _UNARCHIVING_BG_INFLIGHT = set()
 _UNARCHIVE_BG_ATTEMPTED_AT = {}
 _MAX_ARCHIVED_BG_CACHE = 512
+_ARCHIVE_RPC_ANNOTATIONS_PATH = '/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations'
 _ARCHIVE_RPC_PATHS = (
+    _ARCHIVE_RPC_ANNOTATIONS_PATH,
     '/product.v1.ConversationService/UpdateConversation',
     '/jetski.product.v1.ConversationService/UpdateConversation',
 )
 _ARCHIVE_RPC_PATH_BY_PORT = {}
+_ARCHIVE_AUTH_BLOCKED_UNTIL = {}
+_ARCHIVE_AUTH_COOLDOWN = 300.0
 _ARCHIVE_WARN_LAST_AT = {}
 _ARCHIVE_WARN_INTERVAL = 60.0
 
@@ -1257,6 +1261,69 @@ def _warn_archive_failure(native_id, archived, hub_count, detail):
     )
 
 
+def _archive_request_body(rpc_path, native_id, archived):
+    if rpc_path == _ARCHIVE_RPC_ANNOTATIONS_PATH:
+        return json.dumps({
+            'cascadeId': native_id,
+            'annotations': {'archived': bool(archived)},
+            'mergeAnnotations': True,
+        }).encode('utf-8')
+    return json.dumps({
+        'conversationId': native_id,
+        'annotations': {'archived': bool(archived)},
+    }).encode('utf-8')
+
+
+def _is_hub_auth_blocked(http_port, csrf_token, *, now=None):
+    ts = time.monotonic() if now is None else float(now)
+    key = (http_port, csrf_token)
+    with _bg_archive_lock:
+        until = _ARCHIVE_AUTH_BLOCKED_UNTIL.get(key)
+        if until is None:
+            return False
+        if ts < until:
+            return True
+        _ARCHIVE_AUTH_BLOCKED_UNTIL.pop(key, None)
+        return False
+
+
+def _trip_hub_auth_block(http_port, csrf_token, detail, *, now=None):
+    ts = time.monotonic() if now is None else float(now)
+    key = (http_port, csrf_token)
+    with _bg_archive_lock:
+        prev_until = _ARCHIVE_AUTH_BLOCKED_UNTIL.get(key, 0.0)
+        already_blocked = ts < prev_until
+        if key not in _ARCHIVE_AUTH_BLOCKED_UNTIL and len(_ARCHIVE_AUTH_BLOCKED_UNTIL) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_AUTH_BLOCKED_UNTIL.pop(next(iter(_ARCHIVE_AUTH_BLOCKED_UNTIL)), None)
+        _ARCHIVE_AUTH_BLOCKED_UNTIL[key] = ts + _ARCHIVE_AUTH_COOLDOWN
+    if not already_blocked:
+        logging.getLogger(__name__).warning(
+            'Antigravity archive RPC auth rejected on hub port %s; pausing archive retries for %.0fs (%s)',
+            http_port,
+            _ARCHIVE_AUTH_COOLDOWN,
+            detail,
+        )
+
+
+def _clear_hub_auth_block(http_port, csrf_token):
+    with _bg_archive_lock:
+        _ARCHIVE_AUTH_BLOCKED_UNTIL.pop((http_port, csrf_token), None)
+
+
+def is_archive_auth_blocked(*, gemini_home=None, preferred_port=None):
+    """True when live daemon hub(s) exist and every one is currently in 401/403 archive cooldown."""
+    hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
+    valid = [
+        (h.get('http_port'), (h.get('csrf_token') or '').strip())
+        for h in hubs
+        if h.get('http_port') and (h.get('csrf_token') or '').strip()
+    ]
+    if not valid:
+        return False
+    now = time.monotonic()
+    return all(_is_hub_auth_blocked(port, tok, now=now) for port, tok in valid)
+
+
 def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_home, timeout):
     import socket
     from urllib import error as urllib_error
@@ -1265,16 +1332,15 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
     hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
     if not hubs:
         return False
-    body = json.dumps({
-        'conversationId': native_id,
-        'annotations': {'archived': archived},
-    }).encode('utf-8')
     attempted_hubs = 0
+    non_auth_failed_hubs = 0
     last_error = None
     for hub in hubs:
         http_port = hub.get('http_port')
         csrf_token = (hub.get('csrf_token') or '').strip()
         if not http_port or not csrf_token:
+            continue
+        if _is_hub_auth_blocked(http_port, csrf_token):
             continue
         attempted_hubs += 1
         headers = {
@@ -1283,7 +1349,10 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
             'x-codeium-csrf-token': csrf_token,
             'x-antigravity-csrf-token': csrf_token,
         }
+        hub_statuses = []
+        hub_last_error = None
         for rpc_path in _ordered_archive_paths(http_port):
+            body = _archive_request_body(rpc_path, native_id, archived)
             req = urllib_request.Request(
                 f'http://127.0.0.1:{http_port}{rpc_path}',
                 data=body,
@@ -1294,23 +1363,38 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
                 with urllib_request.urlopen(req, timeout=timeout) as resp:
                     status = getattr(resp, 'status', 200)
                     if 200 <= status < 300:
+                        _clear_hub_auth_block(http_port, csrf_token)
                         _remember_archive_path(http_port, rpc_path)
                         return True
-                    last_error = f'port={http_port} path={rpc_path} status={status}'
+                    hub_statuses.append(status)
+                    hub_last_error = f'port={http_port} path={rpc_path} status={status}'
+                    last_error = hub_last_error
             except Exception as exc:
                 if isinstance(exc, urllib_error.HTTPError):
-                    last_error = f'port={http_port} path={rpc_path} status={exc.code} error={exc}'
+                    hub_statuses.append(exc.code)
+                    hub_last_error = f'port={http_port} path={rpc_path} status={exc.code} error={exc}'
+                    last_error = hub_last_error
                     try:
                         exc.close()
                     except Exception:
                         pass
                 else:
-                    last_error = f'port={http_port} path={rpc_path} error={exc}'
+                    hub_statuses.append(None)
+                    hub_last_error = f'port={http_port} path={rpc_path} error={exc}'
+                    last_error = hub_last_error
                 reason = getattr(exc, 'reason', None)
                 if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)):
                     break
                 continue
-    if attempted_hubs > 0:
+        if (
+            hub_statuses
+            and any(code in {401, 403} for code in hub_statuses)
+            and all(code in {401, 403, 404} for code in hub_statuses)
+        ):
+            _trip_hub_auth_block(http_port, csrf_token, hub_last_error or 'HTTP 401/403')
+        else:
+            non_auth_failed_hubs += 1
+    if non_auth_failed_hubs > 0:
         _warn_archive_failure(native_id, archived, attempted_hubs, last_error or 'unknown error')
     return False
 

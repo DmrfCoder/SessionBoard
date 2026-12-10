@@ -6000,7 +6000,7 @@ def build_worker_prompt_with_delta(
                 f'≥3 耦合子系统高危并发/安全大改（或点名 @{coord_m}）才升；多文件修 Bug 或拆并行编码禁升。'
                 '最多 1 步只读摸底（禁先派编码或同身份审查），带齐事实/路径/边界末尾单发 '
                 f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
-                '（未授权改码/前提翻转/契约变更/曾承诺先出方案附 confirm_design="true" 与 escalation_reason="..."，'
+                '（仅遇重大架构分歧/前提翻转/不可逆高风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."，常规推进勿附，'
                 f'禁承诺“马上再回复”）；@{coord_m} 接管至交付并按需派你 mode="review"。'
             )
         parts.append(first_line_protocol)
@@ -6084,6 +6084,10 @@ def build_worker_prompt_with_delta(
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
             + extra_hints
         )
+        if is_coordinator and not design_confirm_mode:
+            parts.append(
+                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 <tower-design-confirm/>。'
+            )
     if expect_verdict:
         parts.append(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"

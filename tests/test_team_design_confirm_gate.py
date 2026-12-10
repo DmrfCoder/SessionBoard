@@ -299,7 +299,10 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertTrue(ok, f'session {sid} did not settle in time')
         return teams.public_session_info(sid, data_dir=self.data)
 
-    def test_scenario_a_b7996874_pauses_before_wave1_with_and_without_confirm_attr(self):
+    def test_scenario_a_explicit_confirm_attr_pauses_before_wave1_while_normal_escalation_executes(self):
+        # First-principles boundary:
+        # - Without explicit `confirm_design="true"`, backend NEVER uses natural-language regexes to block execution.
+        # - With explicit `confirm_design="true"` (structured model signal), @3-1 runs read_only & pauses before Wave 1.
         for idx, use_confirm_attr in enumerate((False, True)):
             sid = f'dc-scen-a-{idx}-4000-8000-00000000000{idx}'
             self._init_session(sid)
@@ -335,6 +338,12 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
                     worker_executor=worker,
                 )
                 pub = self._wait_settled(sid)
+                if not use_confirm_attr:
+                    self.assertEqual(pub['status'], 'idle')
+                    self.assertIsNone(pub['checkpoint'])
+                    self.assertEqual([c[0] for c in calls], ['2-2', '1-2', '2-2', '3-1', '2-1', '3-1'])
+                    continue
+
                 self.assertEqual(pub['status'], 'paused_checkpoint')
                 cp = pub['checkpoint']
                 self.assertEqual(cp['kind'], 'design_confirm')
@@ -351,9 +360,9 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
 
                 # Research ran freely; @3-1 ran in read_only + design_confirm_mode; @2-1 has NOT run yet!
                 self.assertEqual([(c[0], c[1]) for c in calls], [
-                    ('2-2', 'read_only'),
+                    ('2-2', 'write'),
                     ('1-2', 'read_only'),
-                    ('2-2', 'read_only'),
+                    ('2-2', 'write'),
                     ('3-1', 'read_only'),
                 ])
                 self.assertIn('方案确认门禁', calls[3][3])
@@ -430,17 +439,23 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
                 return ('方案2代码与单测均已完成。', 'w-21')
             return ('完成', 'w-other')
 
-        # Turn 1: planning prompt -> @3-1 runs read_only, final_gate skipped, settles idle with last_turn_was_proposal=True
+        # Turn 1: explicit confirm_design escalation with empty wave -> @3-1 runs read_only, final_gate skipped, settles idle with last_turn_was_proposal=True
+        def worker_with_confirm(role, full_prompt, instruction):
+            if role['id'] == '2-2' and '按方案2开始实施' not in instruction:
+                calls.append((role['id'], role.get('permission_mode'), instruction))
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">评估方案并给建议</tower-delegate>', 'w-22')
+            return worker(role, full_prompt, instruction)
+
         with patch.object(final_gate, 'evaluate', side_effect=AssertionError('final_gate must be skipped on zero-write proposal')):
-            team_orchestrator.start_team_turn(self.board, sid, prompt='帮我评估一下方案并给建议', worker_executor=worker)
+            team_orchestrator.start_team_turn(self.board, sid, prompt='帮我评估一下方案并给建议', worker_executor=worker_with_confirm)
             pub1 = self._wait_settled(sid)
         self.assertEqual(pub1['status'], 'idle')
         st1 = teams.get_team_session(sid, data_dir=self.data)['state']
         self.assertTrue(st1['last_turn_was_proposal'])
         self.assertEqual(st1['last_design_coordinator_role_id'], '3-1')
-        self.assertEqual([(c[0], c[1]) for c in calls], [('2-2', 'read_only'), ('3-1', 'read_only')])
+        self.assertEqual([(c[0], c[1]) for c in calls], [('2-2', 'write'), ('3-1', 'read_only')])
 
-        # Turn 2: plan choice execution -> authorized, zero double-confirm pause!
+        # Turn 2: plan choice execution -> zero double-confirm pause!
         calls.clear()
         team_orchestrator.start_team_turn(self.board, sid, prompt='按方案2开始实施', worker_executor=worker)
         pub2 = self._wait_settled(sid)
@@ -448,7 +463,8 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertIsNone(pub2['checkpoint'])
         self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-1', '3-1'])
 
-    def test_scenario_e_uncommitted_constraint_plus_look_escalates_and_pauses(self):
+    def test_scenario_e_colloquial_b7996874_and_legacy_plan_only_restart_never_false_pause(self):
+        # 1) Real-world colloquial prompt from b7996874 ("开始做...你想做啥就做啥...") must NEVER false-pause!
         sid = 'dc-scen-e-0001-4000-8000-000000000001'
         self._init_session(sid)
         calls = []
@@ -459,22 +475,74 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             if rid == '2-2':
                 if '已完成执行' not in instruction:
                     return ('<tower-delegate to="1-2" mode="research">看下现有代码</tower-delegate>', 'w-22')
-                return ('<tower-delegate to="3-1" escalate="true">需架构对齐后改动</tower-delegate>', 'w-22')
+                if '已完成代码改动' in instruction:
+                    return ('已全部排查并清理临时代码。', 'w-22')
+                return ('<tower-delegate to="2-1" mode="code">加线下诊断日志并修复</tower-delegate>', 'w-22')
             if rid == '1-2':
                 return ('已看清现有代码结构。', 'w-12')
-            if rid == '3-1':
-                return ('建议采用方案A。\n<tower-delegate to="2-1" mode="code">开始写代码</tower-delegate>', 'w-31')
-            return ('不应该直接跑到 2-1', 'w-21')
+            if rid == '2-1':
+                return ('已完成代码改动。', 'w-21')
+            return ('ok', 'w-other')
 
         team_orchestrator.start_team_turn(
             self.board, sid,
-            prompt='我们需要支持 X 和 Y，先看下现有代码怎么设计的',
+            prompt='开始做，允许你打印明文，现在是线下测试，你想做啥就做啥，只要最终完成排查验证后，你记得清除不应该带入线上的代码就行',
             worker_executor=worker,
         )
         pub = self._wait_settled(sid)
-        self.assertEqual(pub['status'], 'paused_checkpoint')
-        self.assertEqual(pub['checkpoint']['kind'], 'design_confirm')
-        self.assertEqual([c[0] for c in calls], ['2-2', '1-2', '2-2', '3-1'])
+        self.assertEqual(pub['status'], 'idle')
+        self.assertIsNone(pub['checkpoint'])
+        self.assertEqual([c[0] for c in calls], ['2-2', '1-2', '2-2', '2-1', '2-2'])
+
+        # 2) Legacy persisted service_restart checkpoint with regex `design_gate_reason='plan_only'`
+        #    is sanitized on recovery so upgrading never zombie-freezes an in-flight turn.
+        sid_leg = 'dc-scen-e-leg-4000-8000-000000000002'
+        self._init_session(sid_leg)
+        teams.update_team_state(
+            sid_leg,
+            status='paused_checkpoint',
+            checkpoint={
+                'checkpoint_id': 'legacy-plan-only-rst',
+                'kind': 'service_restart',
+                'dynamic_resume_role_id': '2-2',
+                'dynamic_coordinator_role_id': None,
+                'dynamic_remaining_delegations': [],
+                'dynamic_feedback_blocks': [],
+                'dynamic_hops': 1,
+                'dynamic_budget_hops': 1,
+                'dynamic_hop_budget': 12,
+                'pending_instruction': '继续执行排查与修复',
+                'user_goal': '开始做，你想做啥就做啥',
+                'turn_commitment': 'plan_only',
+                'design_confirmation_required': True,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': 'plan_only',
+            },
+        )
+        leg_calls = []
+
+        def worker_leg(role, full_prompt, instruction):
+            rid = role['id']
+            leg_calls.append(rid)
+            if rid == '2-2':
+                if '已完成执行' in instruction:
+                    return ('全部收口完成。', 'w-22')
+                return ('<tower-delegate to="2-1" mode="code">直接实施修复</tower-delegate>', 'w-22')
+            if rid == '2-1':
+                return ('修复完成。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid_leg,
+            resume_checkpoint=True,
+            expected_checkpoint_id='legacy-plan-only-rst',
+            worker_executor=worker_leg,
+        )
+        pub_leg = self._wait_settled(sid_leg)
+        self.assertEqual(pub_leg['status'], 'idle')
+        self.assertIsNone(pub_leg['checkpoint'])
+        self.assertEqual(leg_calls, ['2-2', '2-1', '2-2'])
 
     def test_scenario_f_composer_approval_revision_revise_and_execute_and_dismiss(self):
         # 1) Pure composer approval ("同意，按这个改") preserves turn_start_seq & resumes Wave 1 directly
@@ -486,11 +554,11 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             calls.append((rid, role.get('permission_mode'), instruction))
             if rid == '2-2':
-                return ('<tower-delegate to="3-1" escalate="true">升级架构</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">升级架构</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     return ('全部交付完成。', 'w-31')
-                if '修改意见' in instruction or '方案' in instruction and '第2点' in instruction:
+                if '修改意见' in instruction or ('方案' in instruction and '第2点' in instruction):
                     return (
                         '已按意见更新为第2点透传方案。\n'
                         '<tower-delegate to="2-1" mode="code">新版编码工单</tower-delegate>',
@@ -519,7 +587,8 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(calls[0][2], '旧版编码工单')
         self.assertEqual(teams.get_team_session(sid, data_dir=self.data)['state']['turn_start_seq'], orig_turn_start_seq)
 
-        # 2) Composer revision ("把第2点改一下再给我看下") clears stale Wave 1, routes to @3-1 read_only & re-pauses
+        # 2) Composer revision routes back to @3-1 WITHOUT regex re-locking:
+        #    if @3-1 itself emits <tower-design-confirm/> it re-pauses; if @3-1 dispatches code directly it executes!
         sid2 = 'dc-scen-f2-0001-4000-8000-000000000002'
         self._init_session(sid2)
         calls2 = []
@@ -528,14 +597,19 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             calls2.append((rid, role.get('permission_mode'), instruction))
             if rid == '2-2':
-                return ('<tower-delegate to="3-1" escalate="true">升级架构</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">升级架构</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     return ('交付完成。', 'w-31')
                 if '透传' in instruction:
                     return ('已把第2点改为透传。\n<tower-delegate to="2-1" mode="code">透传版编码</tower-delegate>', 'w-31')
                 if '把第2点改一下' in instruction:
-                    return ('已修改第2点方案。\n<tower-delegate to="2-1" mode="code">修改版编码</tower-delegate>', 'w-31')
+                    return (
+                        '已修改第2点方案。\n'
+                        '<tower-design-confirm>请确认更新后的第2点方案</tower-design-confirm>\n'
+                        '<tower-delegate to="2-1" mode="code">修改版编码</tower-delegate>',
+                        'w-31',
+                    )
                 return ('初版方案。\n<tower-delegate to="2-1" mode="code">初版编码</tower-delegate>', 'w-31')
             if rid == '2-1':
                 return (f'2-1 完成：{instruction}', 'w-21')
@@ -550,10 +624,10 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         pub2_rev = self._wait_settled(sid2)
         self.assertEqual(pub2_rev['status'], 'paused_checkpoint')
         self.assertEqual(pub2_rev['checkpoint']['kind'], 'design_confirm')
-        self.assertEqual(calls2, [('3-1', 'read_only', calls2[0][2])])
+        self.assertEqual(calls2, [('3-1', 'write', calls2[0][2])])
         self.assertEqual(pub2_rev['checkpoint']['pending_wave_preview'][0]['brief'], '修改版编码')
 
-        # 3) Composer approve_with_revision ("把第2点改成透传后直接开始改") clears stale Wave 1, executes immediately!
+        # 3) Composer follow-up ("把第2点改成透传后直接开始改") lets @3-1 execute immediately without regex re-lock!
         calls2.clear()
         team_orchestrator.start_team_turn(self.board, sid2, prompt='把第2点改成透传后直接开始改', worker_executor=worker_f2)
         done2 = self._wait_settled(sid2)
@@ -670,7 +744,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             mix_calls.append((rid, role.get('action_mode'), instruction))
             if rid == '2-2':
-                return ('<tower-delegate to="3-1" escalate="true">升级</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">升级</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     self.assertIn('调研回执：已查清接口', instruction)
@@ -803,11 +877,12 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             self.board, sid_plan, prompt='@3-1 先别改代码，给我讲一下登录态掉线方案', worker_executor=worker_dir,
         )
         pub_p = self._wait_settled(sid_plan)
-        self.assertEqual(pub_p['status'], 'paused_checkpoint')
-        self.assertEqual(pub_p['checkpoint']['kind'], 'design_confirm')
-        self.assertEqual(pub_p['checkpoint']['design_gate_reason'], 'plan_only')
-        self.assertEqual([(c[0], c[1]) for c in calls_u], [('3-1', 'read_only')])
-        self.assertIn('方案确认门禁', calls_u[0][2])
+        # First-principles boundary: backend never guesses user prose to freeze coding;
+        # when the LLM wants to pause, it emits <tower-design-confirm/> or replies without delegating code.
+        self.assertEqual(pub_p['status'], 'idle')
+        self.assertIsNone(pub_p['checkpoint'])
+        self.assertEqual([(c[0], c[1]) for c in calls_u], [('3-1', 'write'), ('2-1', 'write'), ('3-1', 'write')])
+        self.assertNotIn('方案确认门禁', calls_u[0][2])
 
         sid_auth = 'dc-dir-auth-4000-8000-000000000002'
         self._init_session(sid_auth)
@@ -850,8 +925,8 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(cp_co['pending_wave_preview'][0]['role_id'], '2-1')
         self.assertEqual(co_calls, ['2-2', '3-1'])
 
-        # 3) Mid-batch _HarnessUnavailablePause on [research, code] -> resume -> still populates non-empty
-        #    design_proposal & feishu_summary from ledger/spec fallback before hitting code wave.
+        # 3) Mid-batch _HarnessUnavailablePause on [research, code] with explicit confirm_design="true"
+        #    -> resume -> still populates non-empty design_proposal & feishu_summary from ledger/spec fallback.
         sid_hb = 'dc-hb-mid-0001-4000-8000-000000000001'
         self._init_session(sid_hb)
         hb_calls = []
@@ -860,7 +935,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             hb_calls.append(rid)
             if rid == '2-2':
-                return ('<tower-delegate to="3-1" escalate="true">升级</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">升级</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     return ('全部收口。', 'w-31')
@@ -1272,46 +1347,36 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
                 self.assertIsNone(pub['checkpoint'], case_id)
                 self.assertIn(('2-1', 'write'), calls, case_id)
 
-        # 2) Explicit brake prompts MUST still classify as plan_only and pause before mutating Wave 1
-        brake_prompts = [
-            '先别改代码，给我讲一下方案',
-            '先出方案，我确认后再改动',
-            '先出方案，我确认后再改代码',
-            '给我复盘清楚原因和优化方案，方案给我 review',
-        ]
-        for idx, brake_prompt in enumerate(brake_prompts):
-            with self.subTest(brake=brake_prompt):
-                self.assertEqual(
-                    teams.classify_turn_commitment(brake_prompt),
-                    teams.TURN_COMMITMENT_PLAN_ONLY,
-                    brake_prompt,
+        # 2) Explicit model-initiated design_confirm (<tower-design-confirm/>) pauses deterministically;
+        #    explicit read-only mode (turn_read_only=True) deterministically blocks writes without regex guessing.
+        sid_model = 'dc-model-ask-4000-8000-000000000001'
+        self._init_session(sid_model)
+        m_calls = []
+
+        def worker_model_ask(role, full_prompt, instruction):
+            rid = role['id']
+            m_calls.append((rid, role.get('permission_mode')))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                return (
+                    '方案如下，涉及破坏性 Schema 变更。\n'
+                    '<tower-design-confirm>请拍板 Schema 变更</tower-design-confirm>\n'
+                    '<tower-delegate to="2-1" mode="code">执行 Schema 变更</tower-delegate>',
+                    'w-31',
                 )
-                sid_b = f'dc-brake-{idx}-4000-8000-00000000000{idx}'
-                self._init_session(sid_b)
-                b_calls = []
+            return ('不应在确认前执行', 'w-21')
 
-                def worker_brake(role, full_prompt, instruction):
-                    rid = role['id']
-                    b_calls.append((rid, role.get('permission_mode')))
-                    if rid == '2-2':
-                        return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
-                    if rid == '3-1':
-                        return ('方案如下。\n<tower-delegate to="2-1" mode="code">擅自开始改代码</tower-delegate>', 'w-31')
-                    return ('不应直接执行', 'w-21')
+        team_orchestrator.start_team_turn(
+            self.board, sid_model, prompt='帮我做这个改造', worker_executor=worker_model_ask,
+        )
+        pub_m = self._wait_settled(sid_model)
+        self.assertEqual(pub_m['status'], 'paused_checkpoint')
+        self.assertEqual(pub_m['checkpoint']['kind'], 'design_confirm')
+        self.assertEqual(m_calls, [('2-2', 'write'), ('3-1', 'write')])
 
-                team_orchestrator.start_team_turn(self.board, sid_b, prompt=brake_prompt, worker_executor=worker_brake)
-                pub_b = self._wait_settled(sid_b)
-                self.assertEqual(pub_b['status'], 'paused_checkpoint', brake_prompt)
-                self.assertEqual(pub_b['checkpoint']['kind'], 'design_confirm', brake_prompt)
-                self.assertEqual(b_calls, [('2-2', 'read_only'), ('3-1', 'read_only')])
-
-        # 3) Waiting-state supplementary constraint reply (de3e22bb) must NOT deadlock/loop-card:
-        #    promotes to approve_with_revision and executes Wave 1 immediately!
-        self.assertFalse(teams.design_revision_requires_reconfirm('我希望 launch 从 A 表跑，坚决不跑 B 表'))
-        self.assertTrue(teams.design_revision_requires_reconfirm('把第2点改一下再给我看下'))
-        self.assertTrue(teams.design_revision_requires_reconfirm('先别改代码，把第2点重写成方案B'))
-        self.assertTrue(teams.design_revision_requires_reconfirm('第1点为什么这样设计？'))
-
+        # 3) Waiting-state supplementary constraint reply (de3e22bb) routes directly back to @3-1
+        #    without regex re-locking so @3-1 can execute Wave 1 immediately!
         sid_rev = 'dc-de3e22bb-4000-8000-000000000001'
         self._init_session(sid_rev)
         rev_calls = []
@@ -1320,7 +1385,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             rev_calls.append((rid, role.get('permission_mode'), instruction))
             if rid == '2-2':
-                return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
+                return ('<tower-delegate to="3-1" escalate="true" confirm_design="true">升级出方案</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     return ('已按 A 表约束完成交付。', 'w-31')
@@ -1346,7 +1411,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(pub_rev2['status'], 'idle')
         self.assertIsNone(pub_rev2['checkpoint'])
         self.assertEqual([(c[0], c[1]) for c in rev_calls], [('3-1', 'write'), ('2-1', 'write'), ('3-1', 'write')])
-        self.assertIn('立即派发编码', rev_calls[0][2])
+        self.assertIn('直接判断用户意图', rev_calls[0][2])
         self.assertEqual(rev_calls[1][2], '按 A 表实现 launch')
 
     def test_numbered_approval_reply_to_execution_ready_offer_authorizes_without_extra_pause(self):

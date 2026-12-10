@@ -10315,15 +10315,19 @@ def _run_dynamic_flow(
         )
     )) else (design_gate_state if isinstance(design_gate_state, dict) else None)
     if raw_dg is not None:
-        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_UNCOMMITTED)
-        design_confirmation_required = bool(raw_dg.get('design_confirmation_required'))
+        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED)
+        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+        raw_req = bool(raw_dg.get('design_confirmation_required'))
+        # Ignore legacy regex-guessed `plan_only` locks persisted before the first-principles cleanup.
+        design_confirmation_required = bool(raw_req and design_gate_reason not in {'', 'plan_only'})
         design_confirmed = bool(raw_dg.get('design_confirmed'))
         design_confirmed_by_checkpoint = bool(raw_dg.get('design_confirmed_by_checkpoint'))
-        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+        if not design_confirmation_required and design_gate_reason == 'plan_only':
+            design_gate_reason = ''
     else:
         turn_commitment = teams.TURN_COMMITMENT_AUTHORIZED
         design_confirmation_required = False
-        design_confirmed = True
+        design_confirmed = False
         design_confirmed_by_checkpoint = False
         design_gate_reason = ''
 
@@ -10701,7 +10705,6 @@ def _run_dynamic_flow(
                 and (
                     escalated_to_coordinator
                     or current_role['id'] == coord_id
-                    or turn_commitment == teams.TURN_COMMITMENT_PLAN_ONLY
                 )
             )
             exec_role = (
@@ -11003,15 +11006,7 @@ def _run_dynamic_flow(
             )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
-                if turn_commitment == teams.TURN_COMMITMENT_PLAN_ONLY:
-                    design_confirmation_required = True
-                    design_confirmed = False
-                    design_gate_reason = (
-                        design_gate_reason
-                        or routing.get('escalation_reason')
-                        or 'plan_only'
-                    )
-                elif (
+                if (
                     routing.get('confirm_design') is True
                     and not design_confirmed_by_checkpoint
                 ):
@@ -12422,14 +12417,19 @@ def start_team_turn(
                     'design_gate_reason': '',
                 }
             else:
+                cp_reason = str(checkpoint.get('design_gate_reason') or '')
+                carry_explicit_confirm = bool(
+                    checkpoint.get('design_confirmation_required')
+                    and cp_reason not in {'', 'plan_only'}
+                )
                 fresh_design_state = {
-                    'turn_commitment': checkpoint.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED,
-                    'design_confirmation_required': bool(checkpoint.get('design_confirmation_required')),
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': carry_explicit_confirm,
                     'design_confirmed': bool(checkpoint.get('design_confirmed')),
                     'design_confirmed_by_checkpoint': bool(checkpoint.get('design_confirmed_by_checkpoint')),
-                    'design_gate_reason': str(checkpoint.get('design_gate_reason') or ''),
+                    'design_gate_reason': cp_reason if carry_explicit_confirm else '',
                 }
-        elif design_reply_intent in {'approve', 'approve_with_revision'}:
+        elif design_reply_intent == 'approve':
             fresh_design_state = {
                 'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
                 'design_confirmation_required': False,
@@ -12439,69 +12439,33 @@ def start_team_turn(
             }
         elif design_reply_intent == 'cancel':
             fresh_design_state = {
-                'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
-                'design_confirmation_required': True,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
                 'design_confirmed': False,
                 'design_confirmed_by_checkpoint': False,
                 'design_gate_reason': 'cancelled',
             }
-        elif design_reply_intent == 'revise':
-            revise_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
-            if teams.design_revision_requires_reconfirm(revise_text):
-                fresh_design_state = {
-                    'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
-                    'design_confirmation_required': True,
-                    'design_confirmed': False,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': checkpoint.get('design_gate_reason') or 'design_revision',
-                }
-            else:
-                design_reply_intent = 'approve_with_revision'
-                fresh_design_state = {
-                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
-                    'design_confirmation_required': False,
-                    'design_confirmed': True,
-                    'design_confirmed_by_checkpoint': True,
-                    'design_gate_reason': '',
-                }
+        elif design_reply_intent in {'approve_with_revision', 'revise'}:
+            # Hand any substantive follow-up directly back to the coordinator LLM without regex re-locking.
+            design_reply_intent = 'revise'
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
+            }
         else:
-            tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
-            prior_offer = 'none'
-            if not is_internal and record_user_entry and tc_text:
-                prior_reply = teams.latest_visible_role_reply_text(
-                    root_session_id, before_seq=user_entry_seq,
-                )
-                prior_offer = teams.classify_prior_assistant_offer(prior_reply)
-            tc = teams.classify_turn_commitment(
-                tc_text,
-                prior_turn_was_proposal=bool(state.get('last_turn_was_proposal')),
-                prior_assistant_offer=prior_offer,
-                is_internal_execution=is_internal,
-            )
-            if tc == teams.TURN_COMMITMENT_AUTHORIZED:
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': False,
-                    'design_confirmed': True,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': '',
-                }
-            elif tc == teams.TURN_COMMITMENT_PLAN_ONLY:
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': True,
-                    'design_confirmed': False,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': 'plan_only',
-                }
-            else:
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': False,
-                    'design_confirmed': False,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': '',
-                }
+            # First-principles boundary: never guess user intent with backend regexes to freeze coding.
+            # Pausing for design confirmation is driven solely by explicit structured signals
+            # (coordinator `<tower-design-confirm/>`, explicit frontline `confirm_design="true"`, or explicit read-only mode).
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
+            }
         initial_inflight = None
         if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
             initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
@@ -12702,7 +12666,9 @@ def start_team_turn(
                     )
                 elif design_reply_intent == 'revise':
                     design_instruction = (
-                        f"用户对当前方案提出以下修改或澄清意见，请保持只读核查并输出更新后的精简方案，等待用户确认后再编码：\n\n{clean_text}"
+                        f"用户针对上述待确认方案给出了以下回复，请结合完整上下文直接判断用户意图并推进"
+                        f"（若用户已同意执行或附带微调要求，请调整方案并直接派发执行；"
+                        f"若用户仅咨询澄清、要求暂缓或明确要先看更新方案，请直接回复且不要派发写入工单，仅在确需再次由用户拍板时附 <tower-design-confirm/>）：\n\n{clean_text}"
                     )
                 else:
                     design_instruction = (

@@ -21,6 +21,7 @@ from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch,
     hide_background_conversation,
+    is_archive_auth_blocked,
     prune_phantom_antigravity_launches,
     schedule_hide_background_conversation,
 )
@@ -75,6 +76,7 @@ def _run_archive_backfill(board, state):
             ok = bool(hide_background_conversation(native_id, gemini_home=gemini_home, force=force))
         except Exception:
             ok = False
+        auth_blocked = (not ok) and is_archive_auth_blocked(gemini_home=gemini_home)
         with state['lock']:
             state['queued'].discard(native_id)
             if ok:
@@ -84,6 +86,15 @@ def _run_archive_backfill(board, state):
                     state['retry'].pop(next(iter(state['retry'])), None)
                 state['retry'][native_id] = (gemini_home, force)
                 state['last_retry_at'] = time.monotonic()
+                if auth_blocked:
+                    while state['queue']:
+                        rem_id, rem_ghome, rem_force = state['queue'].pop(0)
+                        state['queued'].discard(rem_id)
+                        if rem_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                            state['retry'].pop(next(iter(state['retry'])), None)
+                        state['retry'][rem_id] = (rem_ghome, rem_force)
+                    state['worker'] = None
+                    return
             has_more = bool(state['queue'])
         if has_more and BACKFILL_ARCHIVE_INTERVAL > 0:
             time.sleep(BACKFILL_ARCHIVE_INTERVAL)
@@ -146,6 +157,10 @@ def _maybe_retry_archive_backfill(board):
         if worker is not None and worker.is_alive():
             return
         if now - state['last_retry_at'] < BACKFILL_RETRY_INTERVAL:
+            return
+        retry_homes = {g_home for _, (g_home, _force) in state['retry'].items()}
+        if retry_homes and all(is_archive_auth_blocked(gemini_home=gh) for gh in retry_homes):
+            state['last_retry_at'] = now
             return
         state['last_retry_at'] = now
         for native_id, (g_home, force) in list(state['retry'].items()):

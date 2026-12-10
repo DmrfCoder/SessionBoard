@@ -50,6 +50,7 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
             agy_app._UNARCHIVING_BG_INFLIGHT.clear()
             agy_app._UNARCHIVE_BG_ATTEMPTED_AT.clear()
             agy_app._ARCHIVE_RPC_PATH_BY_PORT.clear()
+            agy_app._ARCHIVE_AUTH_BLOCKED_UNTIL.clear()
             agy_app._ARCHIVE_WARN_LAST_AT.clear()
 
     def tearDown(self):
@@ -59,7 +60,38 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
             agy_app._UNARCHIVING_BG_INFLIGHT.clear()
             agy_app._UNARCHIVE_BG_ATTEMPTED_AT.clear()
             agy_app._ARCHIVE_RPC_PATH_BY_PORT.clear()
+            agy_app._ARCHIVE_AUTH_BLOCKED_UNTIL.clear()
             agy_app._ARCHIVE_WARN_LAST_AT.clear()
+
+    def test_annotations_rpc_primary_path_payload_and_port_cache(self):
+        conv1 = str(uuid.uuid4())
+        conv2 = str(uuid.uuid4())
+        seen = []
+
+        def fake_urlopen(req, timeout=1.5):
+            headers_low = {k.lower(): v for k, v in req.header_items()}
+            seen.append((req.full_url, headers_low, json.loads(req.data.decode('utf-8'))))
+            if req.full_url.endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH):
+                return _FakeResp(200)
+            raise AssertionError(f'Unexpected URL: {req.full_url}')
+
+        hubs = [{'http_port': 54320, 'csrf_token': 'tok-ls'}]
+        with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs), \
+                patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            self.assertTrue(agy_app.hide_background_conversation(conv1, force=True))
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(
+                seen[0][2],
+                {'cascadeId': conv1, 'annotations': {'archived': True}, 'mergeAnnotations': True},
+            )
+            self.assertEqual(seen[0][1].get('x-codeium-csrf-token'), 'tok-ls')
+            self.assertEqual(seen[0][1].get('x-antigravity-csrf-token'), 'tok-ls')
+            self.assertTrue(agy_app.hide_background_conversation(conv2, force=True))
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(
+                agy_app._ARCHIVE_RPC_PATH_BY_PORT[54320],
+                agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH,
+            )
 
     def test_jetski_fallback_dual_csrf_headers_and_port_cache(self):
         conv1 = str(uuid.uuid4())
@@ -71,6 +103,8 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
             seen.append((req.full_url, headers_low, json.loads(req.data.decode('utf-8'))))
             self.assertEqual(headers_low.get('x-codeium-csrf-token'), 'tok-jetski')
             self.assertEqual(headers_low.get('x-antigravity-csrf-token'), 'tok-jetski')
+            if req.full_url.endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH):
+                raise _http_error(req.full_url, 404, 'Not Found')
             if req.full_url.endswith('/product.v1.ConversationService/UpdateConversation'):
                 raise _http_error(req.full_url, 404, 'Not Found')
             if req.full_url.endswith('/jetski.product.v1.ConversationService/UpdateConversation'):
@@ -81,16 +115,17 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
         with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs), \
                 patch('urllib.request.urlopen', side_effect=fake_urlopen):
             self.assertTrue(agy_app.hide_background_conversation(conv1, force=True))
-            # First call probed /product.v1... (404) then succeeded on /jetski.product.v1...
-            self.assertEqual(len(seen), 2)
-            self.assertTrue(seen[0][0].endswith('/product.v1.ConversationService/UpdateConversation'))
-            self.assertTrue(seen[1][0].endswith('/jetski.product.v1.ConversationService/UpdateConversation'))
-            self.assertEqual(seen[1][2], {'conversationId': conv1, 'annotations': {'archived': True}})
+            # First call probed LanguageServer annotations (404), /product.v1... (404), then succeeded on /jetski.product.v1...
+            self.assertEqual(len(seen), 3)
+            self.assertTrue(seen[0][0].endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH))
+            self.assertTrue(seen[1][0].endswith('/product.v1.ConversationService/UpdateConversation'))
+            self.assertTrue(seen[2][0].endswith('/jetski.product.v1.ConversationService/UpdateConversation'))
+            self.assertEqual(seen[2][2], {'conversationId': conv1, 'annotations': {'archived': True}})
 
             # Second call on the same port hits cached /jetski.product.v1... directly in 1 request.
             self.assertTrue(agy_app.hide_background_conversation(conv2, force=True))
-            self.assertEqual(len(seen), 3)
-            self.assertTrue(seen[2][0].endswith('/jetski.product.v1.ConversationService/UpdateConversation'))
+            self.assertEqual(len(seen), 4)
+            self.assertTrue(seen[3][0].endswith('/jetski.product.v1.ConversationService/UpdateConversation'))
 
     def test_cached_path_falls_back_when_hub_switches_protocol(self):
         conv = str(uuid.uuid4())
@@ -100,6 +135,8 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
         def fake_urlopen(req, timeout=1.5):
             seen_urls.append(req.full_url)
             if req.full_url.endswith('/jetski.product.v1.ConversationService/UpdateConversation'):
+                raise _http_error(req.full_url, 404, 'Not Found')
+            if req.full_url.endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH):
                 raise _http_error(req.full_url, 404, 'Not Found')
             return _FakeResp(200)
 
@@ -111,6 +148,7 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
                 [u.split('54322', 1)[1] for u in seen_urls],
                 [
                     '/jetski.product.v1.ConversationService/UpdateConversation',
+                    agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH,
                     '/product.v1.ConversationService/UpdateConversation',
                 ],
             )
@@ -158,12 +196,45 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
         hubs = [{'http_port': srv.server_port, 'csrf_token': 'real-csrf'}]
         with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs):
             self.assertTrue(agy_app.unhide_background_conversation(conv))
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][0], '/jetski.product.v1.ConversationService/UpdateConversation')
-        self.assertEqual(calls[1][1], 'real-csrf')
-        self.assertEqual(calls[1][2], 'real-csrf')
-        self.assertEqual(calls[1][3], {'conversationId': conv, 'annotations': {'archived': False}})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2][0], '/jetski.product.v1.ConversationService/UpdateConversation')
+        self.assertEqual(calls[2][1], 'real-csrf')
+        self.assertEqual(calls[2][2], 'real-csrf')
+        self.assertEqual(calls[2][3], {'conversationId': conv, 'annotations': {'archived': False}})
         self.assertNotIn(conv, agy_app._ARCHIVED_BG_CONVERSATIONS)
+
+    def test_auth_401_trips_circuit_breaker_and_resets_on_new_csrf_token(self):
+        conv1 = str(uuid.uuid4())
+        conv2 = str(uuid.uuid4())
+        conv3 = str(uuid.uuid4())
+        seen = []
+
+        def fake_urlopen(req, timeout=1.5):
+            seen.append((req.full_url, req.get_header('X-codeium-csrf-token')))
+            if req.get_header('X-codeium-csrf-token') == 'tok-v1':
+                raise _http_error(req.full_url, 401, 'Unauthorized')
+            return _FakeResp(200)
+
+        hubs_v1 = [{'http_port': 55666, 'csrf_token': 'tok-v1'}]
+        with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs_v1), \
+                patch('urllib.request.urlopen', side_effect=fake_urlopen), \
+                self.assertLogs(agy_app.__name__, level=logging.WARNING) as logs:
+            self.assertFalse(agy_app.hide_background_conversation(conv1, force=True))
+            self.assertTrue(agy_app.is_archive_auth_blocked())
+            # Second conversation on same (port, token) skips HTTP entirely and emits no extra warning.
+            self.assertFalse(agy_app.hide_background_conversation(conv2, force=True))
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('auth rejected', logs.output[0])
+        self.assertEqual(len(seen), 3)  # Only conv1 probed the 3 paths; conv2 did 0 HTTP calls.
+
+        # Restarted hub with a fresh CSRF token bypasses the old cooldown immediately.
+        hubs_v2 = [{'http_port': 55666, 'csrf_token': 'tok-v2'}]
+        with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs_v2), \
+                patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            self.assertFalse(agy_app.is_archive_auth_blocked())
+            self.assertTrue(agy_app.hide_background_conversation(conv3, force=True))
+        self.assertEqual(len(seen), 4)
 
     def test_all_hubs_fail_emits_rate_limited_warning(self):
         conv = str(uuid.uuid4())
@@ -448,6 +519,35 @@ class AntigravityBackfillAndDeployArchiveTests(unittest.TestCase):
                 {'status': 'ok', 'completed_at': time.time(), 'version': '1.0.99'},
             )
         hide_mock.assert_called_once_with(def_native, force=True)
+
+    def test_backfill_bails_immediately_when_hub_is_auth_blocked(self):
+        ids = [str(uuid.uuid4()) for _ in range(8)]
+        attempts = []
+
+        def fake_hide(native_id, *, gemini_home=None, force=False, **_kwargs):
+            attempts.append(native_id)
+            return False
+
+        with patch.object(agy_watch, 'hide_background_conversation', side_effect=fake_hide), \
+                patch.object(agy_watch, 'is_archive_auth_blocked', return_value=True), \
+                patch.object(agy_watch, 'BACKFILL_ARCHIVE_INTERVAL', 0.0):
+            agy_watch._enqueue_archive_backfill(
+                self.board, [(nid, True) for nid in ids], gemini_home=self.gemini,
+            )
+            self.assertTrue(self._wait_backfill_idle())
+
+        # Bailed after the very first failure instead of spinning through all 8 items.
+        self.assertEqual(len(attempts), 1)
+        state = agy_watch._archive_backfill_state(self.board)
+        self.assertEqual(set(state['retry'].keys()), set(ids))
+        self.assertFalse(state['queue'])
+
+        # Retry tick while still auth-blocked does not spawn a new worker.
+        state['last_retry_at'] = 0.0
+        with patch.object(agy_watch, 'hide_background_conversation', side_effect=fake_hide), \
+                patch.object(agy_watch, 'is_archive_auth_blocked', return_value=True):
+            agy_watch._maybe_retry_archive_backfill(self.board)
+        self.assertEqual(len(attempts), 1)
 
 
 if __name__ == '__main__':
