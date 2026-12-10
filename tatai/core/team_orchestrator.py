@@ -2302,23 +2302,46 @@ def _receipt_role_flags(entry, role_map):
     return role_id, meta, perm, action_mode, is_reviewer
 
 
+def _write_receipt_files(entry, role_map):
+    """Return (is_write, is_prod_write, changed_files) for a ledger receipt."""
+    _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
+    if is_reviewer and perm == 'read_only':
+        return False, False, []
+    raw_files = [
+        path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
+        for path in (meta.get(key) or ())
+    ]
+    filtered_files = _step_changed_files(meta)
+    only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
+    if filtered_files:
+        is_prod = not all(_is_low_risk_asset_path(path) for path in filtered_files)
+        return True, is_prod, filtered_files
+    if not only_ephemeral_doc_fetch and (perm == 'write' or action_mode == 'code'):
+        return True, True, []
+    return False, False, []
+
+
 def _latest_write_receipt_seq(receipt_entries, roles=None):
     role_map = roles or {}
     latest_write_seq = 0
     for idx, entry in enumerate(receipt_entries or (), start=1):
         seq = _receipt_seq(entry, idx)
-        _, meta, perm, action_mode, is_reviewer = _receipt_role_flags(entry, role_map)
-        if is_reviewer and perm == 'read_only':
-            continue
-        raw_files = [
-            path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
-            for path in (meta.get(key) or ())
-        ]
-        filtered_files = _step_changed_files(meta)
-        only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
-        if filtered_files or (not only_ephemeral_doc_fetch and (perm == 'write' or action_mode == 'code')):
+        is_write, _, _ = _write_receipt_files(entry, role_map)
+        if is_write:
             latest_write_seq = max(latest_write_seq, seq)
     return latest_write_seq
+
+
+def _latest_prod_write_receipt_seq(receipt_entries, roles=None):
+    """Return the latest receipt seq that modified non-low-risk (or unknown-scope) files."""
+    role_map = roles or {}
+    latest_prod_seq = 0
+    for idx, entry in enumerate(receipt_entries or (), start=1):
+        seq = _receipt_seq(entry, idx)
+        _, is_prod, _ = _write_receipt_files(entry, role_map)
+        if is_prod:
+            latest_prod_seq = max(latest_prod_seq, seq)
+    return latest_prod_seq
 
 
 def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
@@ -2582,6 +2605,9 @@ class _ConvergenceTracker:
         self.role_stall_counts: dict[str, int] = dict(state.get('role_stall_counts') or {})
         self.role_wait_stall_counts: dict[str, int] = dict(state.get('role_wait_stall_counts') or {})
         self.role_last_step: dict[str, dict] = dict(state.get('role_last_step') or {})
+        self.redundant_ops_nudge_roles: set[str] = {
+            str(rid) for rid in (state.get('redundant_ops_nudge_roles') or ()) if str(rid)
+        }
         self.passed_acceptance_count = state.get('passed_acceptance_count', passed_acceptance_count)
         self.role_traces: dict[str, list[dict]] = {
             rid: list(trace[-_STALL_TRACE_LIMIT:]) for rid, trace in (state.get('role_traces') or {}).items()
@@ -2650,6 +2676,8 @@ class _ConvergenceTracker:
             'passed_acceptance_count': self.passed_acceptance_count,
             'role_traces': {rid: list(trace) for rid, trace in self.role_traces.items()},
             'rework_trace': list(bucket.get('trace', ())),
+            **({'redundant_ops_nudge_roles': sorted(self.redundant_ops_nudge_roles)}
+               if self.redundant_ops_nudge_roles else {}),
         }
 
     def observe_coordinator_progress(self, role, result, passed_acceptance_count):
@@ -2662,6 +2690,7 @@ class _ConvergenceTracker:
             if files:
                 self._mark_reworked(files)
                 self._clear_other_role_stalls({role['id']}, preserve=self._unreworked_reviewers())
+                self.redundant_ops_nudge_roles.discard(role['id'])
 
     def observe_probe(self, role, probe_res):
         """Account for a probe completion without recording a delegation wave."""
@@ -2690,6 +2719,7 @@ class _ConvergenceTracker:
         for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
             for rid in mapping.keys() - preserve:
                 del mapping[rid]
+        self.redundant_ops_nudge_roles.intersection_update(preserve)
         if clear_rework:
             self.rework_buckets.clear()
 
@@ -2790,6 +2820,9 @@ class _ConvergenceTracker:
             for rid in mapping.keys() - preserve:
                 if changed_by - {rid}:
                     del mapping[rid]
+        for rid in list(self.redundant_ops_nudge_roles - set(preserve)):
+            if changed_by - {rid}:
+                self.redundant_ops_nudge_roles.discard(rid)
 
     def observe_wave(self, steps, passed_acceptance_count) -> bool:
         """Record completed steps and report whether this wave made progress."""
@@ -2982,6 +3015,8 @@ class _ConvergenceTracker:
                 continue
             tokens, length = _phase_brief_tokens(brief)
             self.role_stall_counts[rid] = self.role_stall_counts.get(rid, 0) + 1 if stalled else 0
+            if not stalled or changed_files:
+                self.redundant_ops_nudge_roles.discard(rid)
             if waiting_steps or rid in self.role_wait_stall_counts:
                 self.role_wait_stall_counts[rid] = (
                     self.role_wait_stall_counts.get(rid, 0) + 1 if wait_stalled and not stall_signal else 0
@@ -3012,6 +3047,26 @@ class _ConvergenceTracker:
         if acceptance_advanced:
             self.rework_buckets.clear()
         return not revise_steps and any_progressed
+
+    def should_block_redundant_ops_retry(self, role, *, action_mode=None):
+        """Block a 3rd unchanged-workspace failing ops retry once so the coordinator fixes or explains."""
+        if teams.normalize_action_mode(action_mode) != 'ops':
+            return False
+        rid = role['id']
+        if rid in self.redundant_ops_nudge_roles:
+            return False
+        last = self.role_last_step.get(rid) or {}
+        return (
+            last.get('action_mode') == 'ops'
+            and last.get('had_failure') is True
+            and not last.get('changed_files')
+            and self.role_stall_counts.get(rid, 0) >= 2
+        )
+
+    def mark_redundant_ops_nudged(self, role_id):
+        """Record that this role already received a redundant-ops nudge in the current stall cycle."""
+        if role_id:
+            self.redundant_ops_nudge_roles.add(str(role_id))
 
     def should_pause(self, role, *, slice_label=None, scope_paths=None):
         if self.limit <= 0:
@@ -7494,15 +7549,49 @@ def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq):
     }
 
 
-def _receipts_have_clean_independent_review(receipt_entries, roles):
-    """Require at least one clean review and full coverage of findings since the latest write."""
-    role_map = roles or {}
-    recent_reviews = _recent_independent_reviews(
-        receipt_entries, role_map, _latest_write_receipt_seq(receipt_entries, role_map),
-    )
+def _reviews_clean(recent_reviews):
     return any(_review_entry_is_clean(entry) for _, entry in recent_reviews) and all(
         _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews)
         for seq, entry in recent_reviews
+    )
+
+
+def _receipts_have_clean_independent_review(receipt_entries, roles):
+    """Require a clean review covering findings since the latest write (or post-PASS low-risk tweaks)."""
+    role_map = roles or {}
+    entries_list = list(receipt_entries or ())
+    latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
+    recent_reviews = _recent_independent_reviews(entries_list, role_map, latest_write_seq)
+    if _reviews_clean(recent_reviews):
+        return True
+    if latest_write_seq <= 0:
+        return False
+    latest_prod_write_seq = _latest_prod_write_receipt_seq(entries_list, role_map)
+    if latest_prod_write_seq >= latest_write_seq:
+        return False
+    first_write_seq = 0
+    post_prod_files = []
+    for idx, entry in enumerate(entries_list, start=1):
+        seq = _receipt_seq(entry, idx)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        if not is_write:
+            continue
+        if first_write_seq == 0:
+            first_write_seq = seq
+        if seq > latest_prod_write_seq:
+            if is_prod or not files or not all(_is_low_risk_asset_path(f) for f in files):
+                return False
+            post_prod_files.extend(files)
+    if not post_prod_files:
+        return False
+    min_review_seq = latest_prod_write_seq if latest_prod_write_seq > 0 else first_write_seq
+    prod_reviews = _recent_independent_reviews(entries_list, role_map, min_review_seq)
+    if not _reviews_clean(prod_reviews):
+        return False
+    if _receipts_have_unresolved_failure_signal(entries_list, role_map):
+        return False
+    return _receipts_have_passing_verification(
+        entries_list, changed_files=post_prod_files, after_seq=latest_write_seq,
     )
 
 
@@ -9475,7 +9564,6 @@ def _prepare_review_step_context(
         and not warm_eligible
         and not effort_override
         and _is_antigravity_gemini_role(effective_role)
-        and not get_team_aiden_gemini_enabled()
         and _is_codex_cli_available()
     ):
         route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
@@ -10983,6 +11071,31 @@ def _run_dynamic_flow(
                 teams.append_ledger_entry(
                     root_sid, 'handoff', feedback, role_id=current_role['id'],
                     meta=dict(meta, self_review_blocked=True),
+                )
+                board.bump_event_seq()
+                feedback_blocks.append(feedback)
+                pos += 1
+                continue
+            if (
+                not skip_handoff_log
+                and tracker.should_block_redundant_ops_retry(routed_role, action_mode=routed_role.get('action_mode'))
+            ):
+                tracker.mark_redundant_ops_nudged(routed_role['id'])
+                if not budget_exhausted:
+                    total_hops += 1
+                    budget_hops += 1
+                    teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
+                feedback = (
+                    f"已拦截无源码改动的重复只读回归（@{routed_role['mention']} 已在相同工作区连续执行 2 轮 ops 仍未通过）。"
+                    '严禁继续空转重跑赌运气；请立即按失败日志派发一次性代码/测试修复工单，或向用户说明明确外部阻塞。'
+                )
+                meta = _build_handoff_meta(
+                    current_role, routed_role, routed_role,
+                    changed_files=res_changed_files, effort_override=effort_override,
+                )
+                teams.append_ledger_entry(
+                    root_sid, 'handoff', feedback, role_id=current_role['id'],
+                    meta=dict(meta, redundant_ops_retry_blocked=True),
                 )
                 board.bump_event_seq()
                 feedback_blocks.append(feedback)

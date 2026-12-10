@@ -963,6 +963,228 @@ def render_markdown(report: dict[str, Any]) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def audit_team_session(
+    conn: sqlite3.Connection,
+    team_sid: str,
+    *,
+    single_wall_min: float | None = None,
+) -> dict[str, Any]:
+    """Load a single team session read-only and compute a critical-path & 3-pool A/B autopsy."""
+    sid = str(team_sid or '').strip()
+    if not sid:
+        raise ValueError('team_sid must be non-empty')
+    if single_wall_min is not None and float(single_wall_min) < 0.0:
+        raise ValueError('single_wall_min must be non-negative')
+
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if 'team_sessions' not in tables or 'team_ledger' not in tables:
+        raise ValueError('Missing team_sessions or team_ledger table')
+
+    sess_row = conn.execute(
+        'SELECT config_json FROM team_sessions WHERE root_session_id = ?',
+        (sid,),
+    ).fetchone()
+    ledger_rows = conn.execute(
+        'SELECT seq, entry_kind, role_id, text, meta_json, created_at '
+        'FROM team_ledger WHERE root_session_id = ? ORDER BY seq ASC',
+        (sid,),
+    ).fetchall()
+
+    if sess_row is None and not ledger_rows:
+        raise ValueError(f'Team session not found: {sid}')
+
+    cfg = eval_team_health._safe_json_loads(sess_row[0]) if sess_row else {}
+    preset_id = str(cfg.get('id') or cfg.get('preset_id') or cfg.get('preset') or '').strip() or 'unknown'
+
+    session_turns: list[dict[str, Any]] = []
+    last_gate_meta: dict[str, Any] | None = None
+    for seq, entry_kind, role_id, text, meta_raw, created_at_raw in ledger_rows:
+        ts = eval_team_health.parse_timestamp(created_at_raw)
+        if ts is None:
+            continue
+        meta = eval_team_health._safe_json_loads(meta_raw)
+        ek = str(entry_kind or '')
+        entry = {
+            'seq': int(seq),
+            'entry_kind': ek,
+            'role_id': role_id,
+            'text': text or '',
+            'meta': meta,
+            'created_at': ts,
+        }
+        if ek == 'gate':
+            last_gate_meta = meta
+        if ek == 'user':
+            session_turns.append({
+                'root_session_id': sid,
+                'user_seq': int(seq),
+                'user_created_at': ts,
+                'user_text': entry['text'],
+                'entries': [],
+                'next_user_text': None,
+            })
+        else:
+            if not session_turns:
+                session_turns.append({
+                    'root_session_id': sid,
+                    'user_seq': int(seq),
+                    'user_created_at': ts,
+                    'user_text': '',
+                    'entries': [],
+                    'next_user_text': None,
+                })
+            session_turns[-1]['entries'].append(entry)
+
+    for idx in range(len(session_turns) - 1):
+        session_turns[idx]['next_user_text'] = session_turns[idx + 1]['user_text']
+
+    if session_turns:
+        min_ts = min(t['user_created_at'] for t in session_turns)
+        max_ts = max(t['user_created_at'] for t in session_turns)
+        win_eval = eval_team_health.evaluate_window(
+            session_turns,
+            min_ts - 1.0,
+            max_ts + 1.0,
+            inclusive_end=True,
+            total_preset_sessions=1,
+        )
+    else:
+        win_eval = eval_team_health.evaluate_window([], 0.0, 1.0, inclusive_end=True, total_preset_sessions=1)
+
+    team_wall_min = 0.0
+    human_wait_min = 0.0
+    triage_ms = 0.0
+    escalation_overhead_ms = 0.0
+    review_test_ms = 0.0
+    for turn in session_turns:
+        info = eval_team_health._analyze_turn(turn)
+        sp = eval_team_health._compute_turn_speed_stats(turn, info)
+        team_wall_min += float(info['wall_min'])
+        human_wait_min += float(info['human_wait_min'])
+        triage_ms += float(sp['triage_2_2_ms'])
+        escalation_overhead_ms += float(sp['escalation_overhead_ms'])
+        review_test_ms += float(sp['review_test_ms'])
+
+    single_val = float(single_wall_min) if single_wall_min is not None else None
+    delta_min = (team_wall_min - single_val) if single_val is not None else None
+    delta_pct = _safe_div(delta_min, single_val) if (delta_min is not None and single_val is not None) else None
+    ab_verdict = ('PASS' if team_wall_min <= single_val else 'FAIL') if single_val is not None else None
+
+    tpq = win_eval['three_pool_quota']
+    ch = win_eval['choreography_health']
+    sh = win_eval['speed_health']
+    total_uncached_tokens = sum(float(p['uncached_tokens']) for p in tpq['pools'].values())
+
+    gate_meta = last_gate_meta or {}
+    final_gate_tier = str(gate_meta.get('gate_tier') or '').strip() or None
+    tier_reason = str(gate_meta.get('tier_reason') or '').strip() or None
+    gate_model = str(gate_meta.get('effective_model') or gate_meta.get('model') or '').strip() or None
+    gate_verdict = str(gate_meta.get('gate_verdict') or gate_meta.get('verdict') or '').strip().upper() or None
+
+    return {
+        'team_sid': sid,
+        'preset': preset_id,
+        'turns': len(session_turns),
+        'team_wall_min': team_wall_min,
+        'human_wait_min': human_wait_min,
+        'single_wall_min': single_val,
+        'delta_min': delta_min,
+        'delta_pct': delta_pct,
+        'ab_verdict': ab_verdict,
+        'three_pool_quota': {
+            'pools': tpq['pools'],
+            'total_uncached_tokens': total_uncached_tokens,
+        },
+        'review_uncached_tokens': ch['review_uncached_tokens'],
+        'code_uncached_tokens': ch['code_uncached_tokens'],
+        'review_to_code_uncached_ratio': ch['review_to_code_uncached_ratio'],
+        'prod_review_total': ch['prod_review_total'],
+        'prod_review_heterogeneous': ch['prod_review_heterogeneous'],
+        'prod_review_heterogeneous_rate': ch['prod_review_heterogeneous_rate'],
+        'critical_path': {
+            'triage_min': triage_ms / 60000.0,
+            'escalation_overhead_min': escalation_overhead_ms / 60000.0,
+            'coding_straggler_ratio': sh['straggler_ratio_median'],
+            'parallel_coding_waves': sh['parallel_coding_waves'],
+            'review_test_min': review_test_ms / 60000.0,
+            'consecutive_unchanged_ops_retries': sh['consecutive_unchanged_ops_retries'],
+            'redundant_ops_retry_blocked_count': sh['redundant_ops_retry_blocked_count'],
+            'final_gate_tier': final_gate_tier,
+            'tier_reason': tier_reason,
+            'model': gate_model,
+            'final_gate_verdict': gate_verdict,
+        },
+        'speed_health': sh,
+    }
+
+
+def render_session_audit_markdown(audit: dict[str, Any]) -> str:
+    """Render single-session A/B autopsy into crisp Markdown."""
+    cp = audit['critical_path']
+    pools = audit['three_pool_quota']['pools']
+    verdict = audit.get('ab_verdict')
+    if verdict is not None and audit.get('single_wall_min') is not None:
+        delta = audit.get('delta_min') or 0.0
+        sign = '+' if delta > 0 else ''
+        ab_line = (
+            f"**{verdict}** (`team={audit['team_wall_min']:.2f}m` vs "
+            f"`single={audit['single_wall_min']:.2f}m`, delta `{sign}{delta:.2f}m`)"
+        )
+    else:
+        ab_line = f"`team={audit['team_wall_min']:.2f}m` (未指定 `--single-wall-min`)"
+
+    strag_s = (
+        f"{cp['coding_straggler_ratio']:.2f}x"
+        if cp.get('coding_straggler_ratio') is not None
+        else '-'
+    )
+    lines: list[str] = [
+        f"# Live Single-vs-Team A/B 会话解剖 ({audit['team_sid']})",
+        '',
+        f"- **Preset**: `{audit['preset']}` | **轮次**: {audit['turns']} | **人工等待**: `{audit['human_wait_min']:.2f}m`",
+        f"- **A/B 耗时对决**: {ab_line}",
+        f"- **编排效率**: `review/code` 非缓存比 `{_fmt_ratio(audit['review_to_code_uncached_ratio'])}` | "
+        f"生产异构 Review 率 `{_fmt_pct(audit['prod_review_heterogeneous_rate'])}` "
+        f"({audit['prod_review_heterogeneous']}/{audit['prod_review_total']})",
+        '',
+        '## 三池 Token 拆解 (3-Pool Breakdown)',
+        '',
+        '| 配额池 | Steps | 非缓存 Token (占比) | 活跃耗时 |',
+        '|---|---:|---:|---:|',
+    ]
+    for pkey, plabel in (
+        ('gemini_scarce', 'Gemini 稀缺池 (`gemini_scarce`)'),
+        ('codex_official', 'Codex 官方池 (`codex_official`)'),
+        ('aiden_abundant', 'Aiden 充裕池 (`aiden_abundant`)'),
+        ('claude_other', 'Claude / 其他 (`claude_other`)'),
+    ):
+        ps = pools.get(pkey) or {}
+        lines.append(
+            f"| {plabel} | {ps.get('steps', 0)} | "
+            f"{_fmt_int(ps.get('uncached_tokens'))} ({_fmt_pct(ps.get('uncached_share'))}) | "
+            f"{_fmt_min(ps.get('duration_min'))} |"
+        )
+
+    lines.extend([
+        '',
+        '## 关键路径拆解 (Critical-Path Breakdown)',
+        '',
+        '| 维度 | 数值 |',
+        '|---|---:|',
+        f"| `triage_min` (`2-2` 非审协调) | {cp['triage_min']:.2f}m |",
+        f"| `escalation_overhead_min` (`2-2`+`3-1`) | {cp['escalation_overhead_min']:.2f}m |",
+        f"| `coding_straggler_ratio` (波次={cp['parallel_coding_waves']}) | {strag_s} |",
+        f"| `review_test_min` (Review + Ops/QA + Gate) | {cp['review_test_min']:.2f}m |",
+        f"| `consecutive_unchanged_ops_retries` | {cp['consecutive_unchanged_ops_retries']} |",
+        f"| `redundant_ops_retry_blocked_count` | {cp['redundant_ops_retry_blocked_count']} |",
+        f"| `final_gate_tier` / `tier_reason` / `model` | `{cp['final_gate_tier'] or '-'}` / `{cp['tier_reason'] or '-'}` / `{cp['model'] or '-'}` |",
+    ])
+    return '\n'.join(lines) + '\n'
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Read-only offline historical replay & A/B benchmark for Tower 3-pool team redesign',
@@ -972,6 +1194,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument('--since', default=None, help='Window start (ISO-8601 or unix epoch)')
     parser.add_argument('--until', '--now', dest='until', default=None, help='Window end (ISO-8601 or unix epoch)')
     parser.add_argument('--hours', type=float, default=24.0, help='Lookback hours when --since is omitted')
+    parser.add_argument('--audit-session', default=None, help='Audit a specific root_session_id read-only')
+    parser.add_argument(
+        '--single-wall-min',
+        type=float,
+        default=None,
+        help='Single-agent baseline wall time in minutes for PASS/FAIL A/B comparison with --audit-session',
+    )
     parser.add_argument('--json-out', default=None, help='Optional output file path for JSON report')
     parser.add_argument('--md-out', default=None, help='Optional output file path for Markdown report')
     parser.add_argument(
@@ -987,19 +1216,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
-        report = run_benchmark(
-            db_path=args.db,
-            preset=args.preset,
-            hours=args.hours,
-            since_str=args.since,
-            until_str=args.until,
-        )
+        if args.audit_session:
+            conn = eval_team_health.open_readonly_db(args.db)
+            try:
+                report = audit_team_session(
+                    conn,
+                    args.audit_session,
+                    single_wall_min=args.single_wall_min,
+                )
+            finally:
+                conn.close()
+            md_text = render_session_audit_markdown(report)
+        else:
+            report = run_benchmark(
+                db_path=args.db,
+                preset=args.preset,
+                hours=args.hours,
+                since_str=args.since,
+                until_str=args.until,
+            )
+            md_text = render_markdown(report)
     except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         return 2
 
     json_text = json.dumps(report, ensure_ascii=False, indent=2) + '\n'
-    md_text = render_markdown(report)
 
     if args.json_out:
         out_p = Path(os.path.expanduser(args.json_out))

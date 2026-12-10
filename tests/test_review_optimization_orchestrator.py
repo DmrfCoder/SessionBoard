@@ -1279,6 +1279,33 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             self.assertEqual(unavail_ctx['step_role'].get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
             self.assertFalse(unavail_ctx['step_role'].get('review_aiden_offloaded'))
 
+        # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 even when aiden_gemini switch is ON,
+        # while prod standard/deep reviews stay on Antigravity Gemini!
+        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=True), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+             patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):
+            light_on_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查文档与矢量图',
+                scope_paths=['docs/guide.mdx', 'assets/logo.svg', 'README'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(light_on_ctx['review_tier'], 'light')
+            self.assertEqual(light_on_ctx['step_role']['host'], 'codex')
+            self.assertEqual(light_on_ctx['step_role']['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertTrue(light_on_ctx['step_role'].get('review_aiden_offloaded'))
+
+            std_on_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查业务功能',
+                scope_paths=['src/backfetch.py'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(std_on_ctx['review_tier'], 'standard')
+            self.assertEqual(std_on_ctx['step_role']['host'], 'antigravity')
+            self.assertEqual(std_on_ctx['step_role']['model'], 'gemini-4-neon-medium')
+            self.assertFalse(std_on_ctx['step_role'].get('review_aiden_offloaded'))
+
 
 if __name__ == '__main__':
     unittest.main()

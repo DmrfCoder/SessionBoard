@@ -670,6 +670,173 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
         self.assertIn('| Tier B |', md)
         self.assertIn('| Tier C |', md)
 
+    def test_speed_health_critical_path_metrics_and_markdown(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-08 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-09 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            'CREATE TABLE team_sessions (root_session_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, '
+            'state_json TEXT NOT NULL, updated_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'CREATE TABLE team_ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+            'entry_kind TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, meta_json TEXT, created_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('s_speed', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), cur_ts),
+        )
+
+        def add(kind: str, *, role_id: str | None = None, text: str = '', meta: dict | None = None, ts: float = 0.0) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('s_speed', kind, role_id, text, json.dumps(meta) if meta is not None else None, ts),
+            )
+
+        # Baseline turn: 2-2 coordinator (30s) -> escalate handoff -> 3-1 escalate (90s)
+        # + sequential code (90s) -> 2 consecutive unchanged ops retries -> 1 review (30s)
+        # Total active = 240s (4.0m), coord = 120s (2.0m, 50%), wall = 240s (4.0m), overhead = 120s (2.0m, 50%)
+        add('user', text='基线关键路径', ts=base_ts)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=base_ts + 30)
+        add('handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, ts=base_ts + 31)
+        add('role_reply', role_id='3-1', meta={
+            'action_mode': 'escalate', 'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 2000},
+        }, ts=base_ts + 120)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['a.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 3000},
+        }, ts=base_ts + 210)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+        }, ts=base_ts + 220)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+        }, ts=base_ts + 230)
+        add('role_reply', role_id='2-2', meta={
+            'action_mode': 'review', 'verdict': 'PASS',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=base_ts + 240)
+
+        # Current Turn 1 (escalated):
+        # - Earlier 2-2 triage reply (15s) before 1-2:research, then last 2-2 reply (30s) right before escalate handoff
+        # - 3-1 first plan/escalate reply (60s), later 3-1 wrap-up reply (15s) -> overhead = 30s + 60s = 90s (1.5m)
+        # - Parallel wave #1 via parallel_batch_id='pb-1': 30s and 90s (>2s apart, same batch) -> straggler 3.0
+        # - Parallel wave #2 via <=2s finish gap (no batch_id): 0.5s (clamped to 1.0s) and 2.0s -> straggler 2.0
+        # - Sequential code reply (40s) + ops (no files) -> code (changed_files=['x.py']) -> ops (no files) -> 0 retries!
+        # - 2 ops replies with no files separated by coordinator & handoff -> 1 consecutive_unchanged_ops_retries
+        # - 1 redundant_ops_retry_blocked handoff (and 1 False distractor)
+        add('user', text='当前关键路径任务', ts=cur_ts)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 500},
+        }, ts=cur_ts + 15)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'research', 'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 500},
+        }, ts=cur_ts + 35)
+        add('role_reply', role_id='2-2', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 800},
+        }, ts=cur_ts + 65)
+        add('handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, ts=cur_ts + 66)
+        add('role_reply', role_id='3-1', meta={
+            'action_mode': 'escalate', 'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 1500},
+        }, ts=cur_ts + 126)
+        # Parallel wave 1 (same parallel_batch_id, 60s apart)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'parallel_batch_id': 'pb-1', 'changed_files': ['w1_a.py'],
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 156)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'code', 'parallel_batch_id': 'pb-1', 'changed_files': ['w1_b.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 216)
+        # Review breaks consecutive code wave
+        add('role_reply', role_id='2-2', meta={
+            'action_mode': 'review', 'verdict': 'PASS',
+            'turn_metrics': {'duration_ms': 25_000, 'input_tokens': 1000},
+        }, ts=cur_ts + 241)
+        # Parallel wave 2 (no batch_id, finishing within 2s, sub-second min clamped to 1.0s)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'code', 'changed_files': ['w2_a.py'],
+            'turn_metrics': {'duration_ms': 500, 'input_tokens': 200},
+        }, ts=cur_ts + 250.0)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['w2_b.py'],
+            'turn_metrics': {'duration_ms': 2_000, 'input_tokens': 300},
+        }, ts=cur_ts + 251.5)
+        # Sequential code reply 20s later (>2s gap, no batch_id -> not a parallel wave)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['seq.py'],
+            'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 500},
+        }, ts=cur_ts + 271.5)
+        # Ops -> code with files -> ops (must NOT count as unchanged retry)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 281.5)
+        add('role_reply', role_id='2-1', meta={
+            'action_mode': 'code', 'changed_files': ['fix.py'],
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 200},
+        }, ts=cur_ts + 296.5)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 306.5)
+        # Coordinator wrap-up + blocked handoff + blind retry ops -> 1 consecutive_unchanged_ops_retries
+        add('role_reply', role_id='3-1', meta={
+            'is_coordinator': True, 'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 400},
+        }, ts=cur_ts + 321.5)
+        add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': True, 'to_mention': '1-2'}, ts=cur_ts + 322.0)
+        add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': False, 'to_mention': '1-2'}, ts=cur_ts + 322.5)
+        add('role_reply', role_id='1-2', meta={
+            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 200},
+        }, ts=cur_ts + 360.0)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-09 09:50:00',
+            current_end_str='2026-12-09 10:30:00',
+            baseline_start_str='2026-12-08 09:50:00',
+            baseline_end_str='2026-12-08 10:30:00',
+        )
+        sh = report['current']['speed_health']
+        bsh = report['baseline']['speed_health']
+
+        # Coordinator: 2-2(15s) + 2-2(30s) + 3-1(60s) + 3-1(15s) = 120s = 2.0m (2-2 review 25s excluded)
+        # Total active: 15+20+30+60+30+90+25+0.5+2+20+10+15+10+15+10 = 352.5s = 5.875m
+        self.assertAlmostEqual(sh['coordinator_active_min'], 2.0, places=5)
+        self.assertAlmostEqual(sh['total_active_min'], 352.5 / 60.0, places=5)
+        self.assertAlmostEqual(sh['coordinator_time_share'], 120.0 / 352.5, places=6)
+
+        # Escalation overhead: last 2-2 (30s) + first 3-1 (60s) = 90s = 1.5m; turn wall = 360s = 6.0m -> share = 0.25
+        self.assertEqual(sh['escalated_turns_with_overhead'], 1)
+        self.assertAlmostEqual(sh['escalation_overhead_min_median'], 1.5, places=5)
+        self.assertAlmostEqual(sh['escalation_overhead_share'], 1.5 / 6.0, places=6)
+
+        # Parallel coding waves: wave 1 ratio = 90/30 = 3.0, wave 2 ratio = 2.0/1.0 = 2.0 -> median = 2.5
+        self.assertEqual(sh['parallel_coding_waves'], 2)
+        self.assertAlmostEqual(sh['straggler_ratio_median'], 2.5, places=5)
+
+        self.assertEqual(sh['redundant_ops_retry_blocked_count'], 1)
+        self.assertEqual(sh['consecutive_unchanged_ops_retries'], 1)
+        self.assertEqual(bsh['consecutive_unchanged_ops_retries'], 1)
+
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('## 关键路径耗时健康度 (Critical-Path Speed Health)', md)
+        self.assertIn('主控耗时占比 (`3-1`/`2-2`非审)', md)
+        self.assertIn('升级交接中位开销 (`2-2`+`3-1`)', md)
+        self.assertIn('并行编码拖尾比中位数', md)
+        self.assertIn('连续无变更空转运维重试', md)
+        self.assertIn('冗余运维重试拦截', md)
+        self.assertIn('<= 25.0%', md)
+        self.assertIn('<= 3.0m', md)
+        self.assertIn('<= 2.00x', md)
+
 
 if __name__ == '__main__':
     unittest.main()

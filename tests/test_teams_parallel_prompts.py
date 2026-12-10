@@ -973,6 +973,47 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             p_arch,
         )
 
+    def test_wave2_flat_first_balanced_slicing_and_anti_blind_rerun_prompts(self):
+        tiered = teams.tiered_dev_preset()
+        by_id = {r['id']: r for r in tiered['roles']}
+        daily = teams.daily_dev_preset()
+        daily_by_id = {r['id']: r for r in daily['roles']}
+        sid = 'p-wave2-slice-a-001'
+        teams.enable_team_session(sid, tiered, data_dir=self.data)
+
+        p_first, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['2-2'], '修复跨两个模块的双根因 Bug',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['3-1'], '重构跨系统协议',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        p_lead, _ = teams.build_worker_prompt_with_delta(
+            sid, daily, daily_by_id['lead'], '并行修复多文件缺陷',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+
+        # Flat-first B-tier ownership without over-escalation contradiction
+        self.assertIn('【B 档·一线直推闭环】', p_first)
+        self.assertIn('仅因多文件修 Bug、跨 1–2 个模块或拆 2–3 路并行编码切片严禁升级', p_first)
+        self.assertNotIn('可拆 ≥2 路并行编码切片', p_first)
+
+        # All coordinators enforce balanced parallel slicing, smart effort="medium",
+        # pure-test re-review skip, and anti-blind-rerun (once in tiered-dev prompts without bloat)
+        pure_test_rule = '生产源码审查 PASS 后若仅微调纯测试/文档（零生产文件改动）且验证全绿，直接收口免再多绕审查。'
+        no_blind_rerun_rule = '禁止无改动盲目重跑：失败日志已定位明确代码/测试竞态缺陷时，严禁不改代码反复重跑同一只读测试赌运气，直接精准修复并复跑。'
+        for prompt in (p_first, p_arch):
+            self.assertEqual(prompt.count(pure_test_rule), 1)
+            self.assertEqual(prompt.count(no_blind_rerun_rule), 1)
+        for prompt in (p_first, p_arch, p_lead):
+            self.assertIn('严禁把 >2–3 个大核源码文件塞入单张切片拖慢，重核改动应拆为 2–3 路均衡切片', prompt)
+            self.assertIn('可设 effort="medium" 提速', prompt)
+            self.assertIn(pure_test_rule, prompt)
+            self.assertIn(no_blind_rerun_rule, prompt)
+
+        self.assertIn('严禁把 >2–3 个大核源码文件塞入单一分片拖慢，重核改动拆为 2–3 路均衡分片', p_arch)
+
 
 if __name__ == '__main__':
     unittest.main()

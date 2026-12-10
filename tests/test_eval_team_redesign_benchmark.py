@@ -248,6 +248,162 @@ class TestEvalTeamRedesignBenchmark(unittest.TestCase):
         self.assertEqual(tiers.count('B'), 3)
         self.assertEqual(tiers.count('C'), 3)
 
+    def test_audit_team_session_and_cli_ab_pass_fail(self) -> None:
+        t0 = eval_team_health.parse_timestamp('2026-12-10 09:00:00')
+        assert t0 is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('ab_sess_1', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), t0),
+        )
+
+        def add(
+            kind: str,
+            *,
+            role_id: str | None = None,
+            text: str = '',
+            meta: dict | None = None,
+            offset: float = 0.0,
+        ) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('ab_sess_1', kind, role_id, text, json.dumps(meta) if meta is not None else None, t0 + offset),
+            )
+
+        # Wall time = 300s = 5.0m:
+        # 2-2 triage (30s) -> escalate handoff -> 3-1 escalate (60s) -> parallel code batch (30s & 90s => straggler 3.0)
+        # -> 2-2 heterogeneous neon-medium review (45s) -> 2 ops with 0 changed_files (15s + 15s, blocked handoff in between)
+        # -> full gate (15s) on aiden_gw/gpt-6.1-sol
+        add('user', text='实现并验证 Live A/B 审计', offset=0)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'is_coordinator': True, 'model': 'gemini-4-neon-medium',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 5_000, 'output_tokens': 500},
+        }, offset=30)
+        add('handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, offset=31)
+        add('role_reply', role_id='3-1', meta={
+            'host': 'claude', 'action_mode': 'escalate', 'model': 'claude-opus-4',
+            'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 12_000, 'output_tokens': 1_000},
+        }, offset=91)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'code', 'parallel_batch_id': 'ab-pb1',
+            'model': 'aiden_gw/gpt-6.1-sol', 'changed_files': ['ui.py'],
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 18_000, 'output_tokens': 2_000},
+        }, offset=121)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'parallel_batch_id': 'ab-pb1',
+            'model': 'gpt-6.2-sol', 'changed_files': ['api.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 70_000, 'output_tokens': 10_000},
+        }, offset=181)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'action_mode': 'review', 'review_tier': 'standard', 'verdict': 'PASS',
+            'model': 'gemini-4-neon-medium', 'changed_files': ['ui.py', 'api.py'],
+            'turn_metrics': {'duration_ms': 45_000, 'input_tokens': 40_000, 'output_tokens': 2_000},
+        }, offset=226)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 8_000, 'output_tokens': 500},
+        }, offset=241)
+        add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': True, 'to_mention': '1-2'}, offset=242)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 8_000, 'output_tokens': 500},
+        }, offset=285)
+        add('gate', meta={
+            'gate_tier': 'full', 'tier_reason': 'prod_multi_file', 'gate_verdict': 'PASS',
+            'model': 'aiden_gw/gpt-6.1-sol', 'host': 'codex',
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 10_000, 'output_tokens': 500},
+        }, offset=300)
+
+        conn.commit()
+        conn.close()
+
+        with open(self.db_path, 'rb') as fh:
+            before_sha = hashlib.sha256(fh.read()).hexdigest()
+        os.chmod(self.db_path, 0o444)
+        try:
+            # 1. Direct helper check + CLI PASS (--single-wall-min 6.0 >= 5.0)
+            ro_conn = eval_team_health.open_readonly_db(self.db_path)
+            try:
+                pass_audit = bench.audit_team_session(ro_conn, 'ab_sess_1', single_wall_min=6.0)
+            finally:
+                ro_conn.close()
+
+            self.assertEqual(pass_audit['team_sid'], 'ab_sess_1')
+            self.assertAlmostEqual(pass_audit['team_wall_min'], 5.0, places=5)
+            self.assertAlmostEqual(pass_audit['single_wall_min'], 6.0, places=5)
+            self.assertAlmostEqual(pass_audit['delta_min'], -1.0, places=5)
+            self.assertEqual(pass_audit['ab_verdict'], 'PASS')
+
+            pools = pass_audit['three_pool_quota']['pools']
+            self.assertAlmostEqual(pools['gemini_scarce']['uncached_tokens'], 47_500.0, places=2)
+            self.assertAlmostEqual(pools['codex_official']['uncached_tokens'], 80_000.0, places=2)
+            self.assertAlmostEqual(pools['aiden_abundant']['uncached_tokens'], 47_500.0, places=2)
+            self.assertAlmostEqual(pass_audit['review_to_code_uncached_ratio'], 42_000.0 / 100_000.0, places=6)
+            self.assertAlmostEqual(pass_audit['prod_review_heterogeneous_rate'], 1.0, places=6)
+
+            cp = pass_audit['critical_path']
+            self.assertAlmostEqual(cp['triage_min'], 0.5, places=5)
+            self.assertAlmostEqual(cp['escalation_overhead_min'], 1.5, places=5)
+            self.assertAlmostEqual(cp['coding_straggler_ratio'], 3.0, places=5)
+            # review (45s) + 2*ops (30s) + gate (15s) = 90s = 1.5m
+            self.assertAlmostEqual(cp['review_test_min'], 1.5, places=5)
+            self.assertEqual(cp['consecutive_unchanged_ops_retries'], 1)
+            self.assertEqual(cp['redundant_ops_retry_blocked_count'], 1)
+            self.assertEqual(cp['final_gate_tier'], 'full')
+            self.assertEqual(cp['tier_reason'], 'prod_multi_file')
+            self.assertEqual(cp['model'], 'aiden_gw/gpt-6.1-sol')
+
+            # 2. CLI --audit-session --single-wall-min 6.0 --format json -> PASS
+            out_pass = io.StringIO()
+            with contextlib.redirect_stdout(out_pass):
+                rc_pass = bench.main([
+                    '--db', self.db_path,
+                    '--audit-session', 'ab_sess_1',
+                    '--single-wall-min', '6.0',
+                    '--format', 'json',
+                ])
+            self.assertEqual(rc_pass, 0)
+            cli_pass = json.loads(out_pass.getvalue())
+            self.assertEqual(cli_pass['ab_verdict'], 'PASS')
+            self.assertAlmostEqual(cli_pass['delta_min'], -1.0, places=5)
+
+            # 3. CLI --audit-session --single-wall-min 4.0 --format markdown -> FAIL with exact delta +1.00m
+            out_fail_md = io.StringIO()
+            with contextlib.redirect_stdout(out_fail_md):
+                rc_fail = bench.main([
+                    '--db', self.db_path,
+                    '--audit-session', 'ab_sess_1',
+                    '--single-wall-min', '4.0',
+                    '--format', 'markdown',
+                ])
+            self.assertEqual(rc_fail, 0)
+            fail_md = out_fail_md.getvalue()
+            self.assertIn('**FAIL**', fail_md)
+            self.assertIn('+1.00m', fail_md)
+            self.assertIn('`full` / `prod_multi_file` / `aiden_gw/gpt-6.1-sol`', fail_md)
+            self.assertIn('`triage_min`', fail_md)
+            self.assertIn('`escalation_overhead_min`', fail_md)
+            self.assertIn('`coding_straggler_ratio`', fail_md)
+
+            # 4. Missing session returns exit code 2 cleanly
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_missing = bench.main([
+                    '--db', self.db_path,
+                    '--audit-session', 'nonexistent_sid',
+                ])
+            self.assertEqual(rc_missing, 2)
+            self.assertIn('not found', err_buf.getvalue())
+        finally:
+            os.chmod(self.db_path, 0o644)
+
+        with open(self.db_path, 'rb') as fh:
+            after_sha = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(before_sha, after_sha)
+
 
 if __name__ == '__main__':
     unittest.main()

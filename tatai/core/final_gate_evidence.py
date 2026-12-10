@@ -672,6 +672,19 @@ def _failure_recovered(row, later):
     return bool(later['passing']) and bool(_RECOVERY.search(later['reply']))
 
 
+def _warning_recovered(row, later):
+    if later['seq'] <= row['seq'] or later['unresolved_failures'] or later['warnings']:
+        return False
+    if row['kind'] == 'review':
+        return later['review_pass'] and later['role'] == row['role']
+    if later['independent'] or not later['passing']:
+        return False
+    commands = set(row['commands'])
+    if commands:
+        return commands.issubset(later['commands'])
+    return later['role'] == row['role'] and bool(_RECOVERY.search(later['reply']))
+
+
 def _signals(rows, latest_write_seq):
     recent = [row for row in rows if row['seq'] >= latest_write_seq]
     reviews = [row for row in recent if row['independent']]
@@ -681,8 +694,16 @@ def _signals(rows, latest_write_seq):
     heavy = {operation for row in rows for operation in row['heavy_ops']}
     has_passing_verification = any(row['passing'] and not row['unresolved_failures'] for row in recent)
     has_skip_or_warning_signal = (
-        any(row['warnings'] for row in recent)
-        or any(row['non_narrow_warnings'] for row in rows if row['seq'] < latest_write_seq)
+        any(
+            row['warnings']
+            and not any(new['role'] == row['role'] and _warning_recovered(row, new) for new in recent)
+            for row in recent
+        )
+        or any(
+            row['non_narrow_warnings']
+            and not any(_warning_recovered(row, new) for new in recent)
+            for row in rows if row['seq'] < latest_write_seq
+        )
         or (not has_passing_verification and any(row['narrow_warnings'] for row in rows if row['seq'] < latest_write_seq))
     )
     return {

@@ -686,7 +686,9 @@ class TeamLevelTests(unittest.TestCase):
             '① 强串行 + 轻执行 + 低风险',
             '② 强串行 + 重体力/高噪音/专职通道',
             '③ 可并行 + 局部只读/验证',
-            '④ 可并行写码或高风险跨模块契约',
+            '【B 档·一线直推闭环】',
+            '【C 档·重型架构团队】',
+            '④ 重型架构/高风险跨系统契约',
             '压平 2–3 波并行闭环',
         ):
             self.assertIn(phrase, first_line)
@@ -748,13 +750,22 @@ class TeamLevelTests(unittest.TestCase):
             self.sid, self.cfg, triage, '规划配置校验模块', allow_delegation=True, is_coordinator=True,
         )
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
-        for rule in ('零派单', '1–2 文件小', '既有单一模块', '单路编码', '新增独立模块', '跨模块接口契约',
-                     '核心实现与入口接入等多路编码并分别审查验收', '多方向并行拆分', '高风险不确定需求',
-                     '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
-                     '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
-                     '已验证事实、关键文件路径、模块边界',
-                     '由 @3-1 以 mode="review" 委派你独立只读审查'):
+        for rule in (
+            '零派单', '1–2 文件小',
+            '≤8 个源码文件且跨 1–2 个关联模块', '2–3 路互不重叠并行编码切片',
+            '严禁把 >2–3 个大核源码文件全塞入单张 @2-1 切片拖慢',
+            '保留 @2-1 默认 high', '可设 effort="medium" 提速',
+            '从零新建独立子系统或架构选型', '跨系统协议/DB-Schema 破坏性重构',
+            '≥3 个耦合子系统的高风险并发/锁/安全/存储大改', '用户明确点名 @3-1',
+            '仅因多文件修 Bug、跨 1–2 个模块或拆 2–3 路并行编码切片严禁升级',
+            '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
+            '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
+            '已验证事实、关键文件路径、模块边界', 'confirm_design="true"',
+            '由 @3-1 以 mode="review" 委派你独立只读审查',
+        ):
             self.assertIn(rule, protocol)
+        self.assertNotIn('可拆 ≥2 路并行编码切片', protocol)
+        self.assertNotIn('只有边界明确、局限于既有单一模块且只需单路编码', protocol)
 
     def test_architect_prompt_flattens_waves_and_differentiates_tiers(self):
         architect = self.roles['3-1']
@@ -765,9 +776,11 @@ class TeamLevelTests(unittest.TestCase):
         for rule in (
             '严禁自己重做长耗时串行全仓扫读',
             '直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波',
+            '严禁把 >2–3 个大核源码文件塞入单一分片拖慢，重核改动拆为 2–3 路均衡分片',
             '并发派出多张 @1-2 mode="research" 分片调研',
             '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
             '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
+            '位置与改点已明确且非并发/安全的常规切片可设 effort="medium" 提速',
             '仅派 1–2 张合并的独立只读 @2-2 mode="review" 审查单（不再按切片机械 1 对 1 拆多张冷审）',
             '与 @1-2 mode="ops" 回归验证在同一波并发派出',
         ):

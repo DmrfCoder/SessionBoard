@@ -267,6 +267,58 @@ class ReceiptSignalsTests(unittest.TestCase):
         not_superseded = evidence.extract_receipt_signals([explicit_skip, wave2, wave3])
         self.assertTrue(not_superseded['has_skip_or_warning_signal'])
 
+    def test_pre_fix_non_narrow_warnings_superseded_by_post_fix_full_pass(self):
+        # Pre-fix test failure with warning on full command, then test fix, then clean full pass
+        pre_warn = {
+            'seq': 1, 'role': '1-2',
+            'reply': '`pytest tests/test_suite.py`\n2 failed, 1 warning in 0.42s',
+        }
+        fix_write = {
+            'seq': 2, 'role': '1-2', 'changed_files': ['tests/test_suite.py'],
+            'reply': '修复测试用例',
+        }
+        post_pass = {
+            'seq': 3, 'role': '1-2',
+            'reply': '`pytest tests/test_suite.py`\n120 passed',
+        }
+        clean = evidence.extract_receipt_signals([pre_warn, fix_write, post_pass])
+        self.assertFalse(clean['has_failure_signal'])
+        self.assertFalse(clean['has_skip_or_warning_signal'])
+        self.assertTrue(clean['has_passing_verification'])
+        self.assertTrue(clean['negative_excerpts'])
+
+        # Different role with matching command also recovers pre-fix non-narrow warning
+        pre_warn_only = {
+            'seq': 1, 'role': 'qa',
+            'reply': '`pytest tests/test_suite.py`\n1 warning in 0.42s',
+        }
+        post_ops_pass = {'seq': 3, 'role': 'ops', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        self.assertFalse(
+            evidence.extract_receipt_signals([pre_warn_only, fix_write, post_ops_pass])['has_skip_or_warning_signal'],
+        )
+
+        # Unrecovered narrower check or check that still warns MUST keep has_skip_or_warning_signal=True
+        narrower_pass = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py::test_one`\n1 passed'}
+        still_warns = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n5 passed, 2 skipped'}
+        self.assertTrue(
+            evidence.extract_receipt_signals([pre_warn, fix_write, narrower_pass])['has_skip_or_warning_signal'],
+        )
+        self.assertTrue(
+            evidence.extract_receipt_signals([pre_warn, fix_write, still_warns])['has_skip_or_warning_signal'],
+        )
+
+        # Post-write same-role clean retry also recovers an earlier post-write warning receipt
+        post_write_warn = {'seq': 3, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n2 failed, 1 warning in 0.42s'}
+        post_write_retry = {'seq': 4, 'role': '1-2', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        recovered_recent = evidence.extract_receipt_signals([fix_write, post_write_warn, post_write_retry])
+        self.assertFalse(recovered_recent['has_failure_signal'])
+        self.assertFalse(recovered_recent['has_skip_or_warning_signal'])
+        # Different role without intervening write does NOT silence post-write warning
+        diff_role_retry = {'seq': 4, 'role': 'ops', 'reply': '`pytest tests/test_suite.py`\n120 passed'}
+        self.assertTrue(
+            evidence.extract_receipt_signals([fix_write, post_write_warn, diff_role_retry])['has_skip_or_warning_signal'],
+        )
+
 
 class HeavyOperationsTests(unittest.TestCase):
     def test_each_category_and_shared_results(self):

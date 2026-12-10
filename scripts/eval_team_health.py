@@ -577,6 +577,173 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_review_reply(meta: dict[str, Any]) -> bool:
+    action_mode = str(meta.get('action_mode') or '').strip().lower()
+    verdict = str(meta.get('verdict') or '').strip().upper()
+    return action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
+
+
+def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    """Compute per-turn critical-path speed metrics for speed_health and session audits."""
+    entries = turn['entries']
+    reply_net = info['reply_net_durations']
+
+    coordinator_active_ms = 0.0
+    triage_2_2_ms = 0.0
+    review_test_ms = 0.0
+    redundant_ops_retry_blocked = 0
+    consecutive_unchanged_ops_retries = 0
+
+    parallel_wave_ratios: list[float] = []
+    current_wave: list[tuple[dict[str, Any], float, str | None]] = []
+
+    def _flush_wave() -> None:
+        if len(current_wave) >= 2:
+            durs_sec = [max(1.0, d_ms / 1000.0) for _, d_ms, _ in current_wave]
+            parallel_wave_ratios.append(max(durs_sec) / min(durs_sec))
+        current_wave.clear()
+
+    prev_ops_unchanged = False
+    for entry in entries:
+        ek = entry['entry_kind']
+        meta = entry['meta']
+        rid = (entry['role_id'] or '').strip()
+
+        if ek == 'handoff':
+            if meta.get('redundant_ops_retry_blocked'):
+                redundant_ops_retry_blocked += 1
+            if any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or [])):
+                prev_ops_unchanged = False
+            continue
+
+        if ek == 'gate':
+            _flush_wave()
+            prev_ops_unchanged = False
+            gm = extract_reply_metrics(meta)
+            g_dur = gm['duration_ms'] if gm['duration_ms'] > 0.0 else _nonneg_num(meta.get('duration_ms'))
+            review_test_ms += g_dur
+            continue
+
+        if ek != 'role_reply':
+            continue
+
+        rm = extract_reply_metrics(meta)
+        dur = reply_net.get(id(entry), rm['duration_ms'])
+        action_mode = str(meta.get('action_mode') or '').strip().lower()
+        is_rev = _is_review_reply(meta)
+        is_coord = _is_coordinator_reply(rid, meta)
+
+        if (rid == '3-1' and not is_rev) or (rid == '2-2' and not is_rev):
+            coordinator_active_ms += dur
+        if rid == '2-2' and not is_rev:
+            triage_2_2_ms += dur
+
+        if is_rev or action_mode == 'ops' or rid == 'qa':
+            review_test_ms += dur
+
+        if action_mode == 'code' and dur > 0.0:
+            bid = str(meta.get('parallel_batch_id') or '').strip() or None
+            if not current_wave:
+                current_wave.append((entry, dur, bid))
+            else:
+                prev_entry = current_wave[-1][0]
+                wave_bid = current_wave[0][2]
+                same_batch = bool(wave_bid and bid and wave_bid == bid)
+                close_finish = (
+                    wave_bid is None
+                    and bid is None
+                    and abs(entry['created_at'] - prev_entry['created_at']) <= 2.0
+                )
+                if same_batch or close_finish:
+                    current_wave.append((entry, dur, bid))
+                else:
+                    _flush_wave()
+                    current_wave.append((entry, dur, bid))
+        else:
+            _flush_wave()
+
+        has_own_files = any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or []))
+        if has_own_files:
+            prev_ops_unchanged = False
+        if not is_coord:
+            if action_mode == 'ops':
+                if prev_ops_unchanged and not has_own_files:
+                    consecutive_unchanged_ops_retries += 1
+                prev_ops_unchanged = not has_own_files
+            else:
+                prev_ops_unchanged = False
+
+    _flush_wave()
+
+    escalation_overhead_ms = 0.0
+    has_escalation_overhead = False
+    if info['is_escalated']:
+        esc_idx: int | None = None
+        for idx, entry in enumerate(entries):
+            if entry['entry_kind'] == 'handoff' and bool(entry['meta'].get('escalated')):
+                esc_idx = idx
+                break
+        if esc_idx is None:
+            for idx, entry in enumerate(entries):
+                if entry['entry_kind'] == 'handoff':
+                    m = entry['meta']
+                    to_m = str(m.get('to_mention') or m.get('to_role_id') or '').strip()
+                    if str(m.get('action_mode') or '').strip().lower() == 'escalate' or to_m == '3-1':
+                        esc_idx = idx
+                        break
+
+        pre_2_2_dur = 0.0
+        first_3_1_dur = 0.0
+        found_pre_or_post = False
+        scan_before_end = esc_idx if esc_idx is not None else len(entries)
+        for idx in range(scan_before_end):
+            entry = entries[idx]
+            if entry['entry_kind'] != 'role_reply':
+                continue
+            rid = (entry['role_id'] or '').strip()
+            meta = entry['meta']
+            if rid == '2-2' and not _is_review_reply(meta):
+                rm = extract_reply_metrics(meta)
+                pre_2_2_dur = reply_net.get(id(entry), rm['duration_ms'])
+                found_pre_or_post = True
+            elif esc_idx is None and rid == '3-1' and not _is_review_reply(meta):
+                action_mode = str(meta.get('action_mode') or '').strip().lower()
+                if action_mode in ('escalate', 'plan', '') or _is_coordinator_reply(rid, meta):
+                    rm = extract_reply_metrics(meta)
+                    first_3_1_dur = reply_net.get(id(entry), rm['duration_ms'])
+                    found_pre_or_post = True
+                    break
+
+        if esc_idx is not None:
+            for idx in range(esc_idx + 1, len(entries)):
+                entry = entries[idx]
+                if entry['entry_kind'] != 'role_reply':
+                    continue
+                rid = (entry['role_id'] or '').strip()
+                meta = entry['meta']
+                if rid == '3-1' and not _is_review_reply(meta):
+                    action_mode = str(meta.get('action_mode') or '').strip().lower()
+                    if action_mode in ('escalate', 'plan', '') or _is_coordinator_reply(rid, meta):
+                        rm = extract_reply_metrics(meta)
+                        first_3_1_dur = reply_net.get(id(entry), rm['duration_ms'])
+                        found_pre_or_post = True
+                        break
+
+        escalation_overhead_ms = pre_2_2_dur + first_3_1_dur
+        has_escalation_overhead = found_pre_or_post and escalation_overhead_ms > 0.0
+
+    return {
+        'coordinator_active_ms': coordinator_active_ms,
+        'triage_2_2_ms': triage_2_2_ms,
+        'escalation_overhead_ms': escalation_overhead_ms,
+        'has_escalation_overhead': has_escalation_overhead,
+        'parallel_wave_ratios': parallel_wave_ratios,
+        'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked,
+        'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+        'review_test_ms': review_test_ms,
+    }
+
+
 def evaluate_window(
     turns: list[dict[str, Any]],
     start_ts: float,
@@ -716,8 +883,27 @@ def evaluate_window(
         for t in ('A', 'B', 'C')
     }
 
+    coordinator_active_ms = 0.0
+    escalated_overheads_min: list[float] = []
+    sum_escalation_overhead_min = 0.0
+    sum_escalated_wall_for_overhead_min = 0.0
+    parallel_wave_ratios: list[float] = []
+    redundant_ops_retry_blocked_count = 0
+    consecutive_unchanged_ops_retries = 0
+
     for turn in selected:
         info = _analyze_turn(turn)
+        sp = _compute_turn_speed_stats(turn, info)
+        coordinator_active_ms += sp['coordinator_active_ms']
+        if sp['has_escalation_overhead']:
+            oh_min = sp['escalation_overhead_ms'] / 60000.0
+            escalated_overheads_min.append(oh_min)
+            sum_escalation_overhead_min += oh_min
+            sum_escalated_wall_for_overhead_min += info['wall_min']
+        parallel_wave_ratios.extend(sp['parallel_wave_ratios'])
+        redundant_ops_retry_blocked_count += sp['redundant_ops_retry_blocked_count']
+        consecutive_unchanged_ops_retries += sp['consecutive_unchanged_ops_retries']
+
         turn_coder_family = info['primary_coder_family']
         turn_total_uncached_with_gates = 0.0
         turn_gemini_scarce_uncached = 0.0
@@ -1200,6 +1386,26 @@ def evaluate_window(
         },
     }
 
+    speed_health = {
+        'coordinator_active_min': coordinator_active_ms / 60000.0,
+        'total_active_min': total_duration_ms / 60000.0,
+        'coordinator_time_share': _safe_div(coordinator_active_ms, total_duration_ms),
+        'escalated_turns_with_overhead': len(escalated_overheads_min),
+        'escalation_overhead_min_median': (
+            statistics.median(escalated_overheads_min) if escalated_overheads_min else None
+        ),
+        'escalation_overhead_share': _safe_div(
+            sum_escalation_overhead_min,
+            sum_escalated_wall_for_overhead_min,
+        ),
+        'parallel_coding_waves': len(parallel_wave_ratios),
+        'straggler_ratio_median': (
+            statistics.median(parallel_wave_ratios) if parallel_wave_ratios else None
+        ),
+        'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked_count,
+        'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+    }
+
     return {
         'counts': counts,
         'meta': meta,
@@ -1210,6 +1416,7 @@ def evaluate_window(
         'model_comparison': model_comparison,
         'three_pool_quota': three_pool_quota,
         'choreography_health': choreography_health,
+        'speed_health': speed_health,
     }
 
 
@@ -1765,6 +1972,63 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"| Tier {t_key} | {ct.get('turns', 0)} | {c_med} ({c_p90}) | "
                     f"{c_utok} | {c_gshare} | {b_summary} |"
                 )
+
+    cur_sh = report['current'].get('speed_health')
+    base_sh = base_win_data.get('speed_health') if base_win_data else None
+    if cur_sh is not None:
+        lines.extend([
+            '',
+            '## 关键路径耗时健康度 (Critical-Path Speed Health)',
+            '',
+            '| 指标 | 当前值 | 基线值 | 变化 | 目标 | 状态 |',
+            '|---|---:|---:|---:|---|:---:|',
+        ])
+
+        def _fmt_ratio_x(val: float | None) -> str:
+            return '-' if val is None else f'{val:.2f}x'
+
+        def _fmt_delta_x(delta: float | None) -> str:
+            if delta is None:
+                return '-'
+            sign = '+' if delta > 0 else ''
+            return f'{sign}{delta:.2f}x'
+
+        sh_rows = [
+            ('coordinator_time_share', '主控耗时占比 (`3-1`/`2-2`非审)', 'pct', '<= 25.0%', 0.25, 0.35),
+            ('escalation_overhead_min_median', '升级交接中位开销 (`2-2`+`3-1`)', 'min', '<= 3.0m', 3.0, 5.0),
+            ('escalation_overhead_share', '升级交接耗时占比', 'pct', '<= 15.0%', 0.15, 0.25),
+            ('straggler_ratio_median', '并行编码拖尾比中位数', 'ratio_x', '<= 2.00x', 2.0, 3.0),
+            ('consecutive_unchanged_ops_retries', '连续无变更空转运维重试', 'int', '0', 0.0, 2.0),
+            ('redundant_ops_retry_blocked_count', '冗余运维重试拦截', 'int', '参考观测', None, None),
+        ]
+        for key, label, fmt, target_desc, target, warn in sh_rows:
+            c_val = cur_sh.get(key)
+            b_val = base_sh.get(key) if base_sh is not None else None
+            delta = (c_val - b_val) if (c_val is not None and b_val is not None) else None
+            if fmt == 'ratio_x':
+                c_s = _fmt_ratio_x(c_val)
+                b_s = _fmt_ratio_x(b_val)
+                d_s = _fmt_delta_x(delta)
+            else:
+                c_s = _fmt_val(c_val, fmt)
+                b_s = _fmt_val(b_val, fmt)
+                d_s = _fmt_delta(delta, fmt)
+            grade = _grade_metric(
+                key,
+                float(c_val) if c_val is not None else None,
+                float(b_val) if b_val is not None else None,
+                'info' if target is None else 'le',
+                target,
+                warn,
+            )
+            lines.append(f'| {label} | {c_s} | {b_s} | {d_s} | {target_desc} | {grade} |')
+
+        lines.append(
+            f"\n> ℹ️ 关键路径细节: 主控活跃 {cur_sh.get('coordinator_active_min', 0.0):.1f}m / "
+            f"总活跃 {cur_sh.get('total_active_min', 0.0):.1f}m | "
+            f"含升级开销轮次 {cur_sh.get('escalated_turns_with_overhead', 0)} | "
+            f"并行编码波次 {cur_sh.get('parallel_coding_waves', 0)}"
+        )
 
     return '\n'.join(lines) + '\n'
 
