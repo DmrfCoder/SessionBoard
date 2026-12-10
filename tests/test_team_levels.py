@@ -730,8 +730,8 @@ class TeamLevelTests(unittest.TestCase):
         daily_lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
         for content in (prompt, daily_lead['prompt']):
             for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
-                         '按对应边界对称并发派出独立只读审查分身（mode="review"）', '差异与关联测试',
-                         '同波回归回执已全绿且对应代码未变'):
+                         '仅派 1–2 张合并的独立只读审查单（mode="review"）', '差异与关联测试',
+                         '各自热步内回归回执已全绿且对应代码未变'):
                 self.assertIn(rule, content)
         reviewer_prompt, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, triage, '审查所分配的后端切片', action_mode='review',
@@ -768,7 +768,7 @@ class TeamLevelTests(unittest.TestCase):
             '并发派出多张 @1-2 mode="research" 分片调研',
             '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
             '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
-            '独立只读 @2-2 mode="review"（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）',
+            '仅派 1–2 张合并的独立只读 @2-2 mode="review" 审查单（不再按切片机械 1 对 1 拆多张冷审）',
             '与 @1-2 mode="ops" 回归验证在同一波并发派出',
         ):
             self.assertIn(rule, protocol)
@@ -812,11 +812,19 @@ class TeamLevelTests(unittest.TestCase):
         route = orchestrator._apply_level_and_mode_routing
         light, dev, reviewer = (self.roles[key] for key in ('1-2', '2-1', '2-2'))
         research = route(light, action_mode='research', team_cfg=self.cfg)
-        self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research', host='antigravity',
-                                        harness='auto', model='gemini-4-neon-medium', effort='medium',
+        self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
                                         permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
-                                        phase_label='只读调研', worker_binding_role_id='1-2#research',
-                                        research_route_applied=self.cfg['research_route']))
+                                        phase_label='只读调研', worker_binding_role_id='1-2#research'))
+        custom_cfg = dict(self.cfg, research_route={
+            'mode': 'custom', 'host': 'antigravity', 'harness': 'auto',
+            'model': 'gemini-4-neon-medium', 'effort': 'medium',
+        })
+        custom_research = route(light, action_mode='research', team_cfg=custom_cfg)
+        self.assertEqual(custom_research, dict(light, effective_level='1-2', action_mode='research', host='antigravity',
+                                               harness='auto', model='gemini-4-neon-medium', effort='medium',
+                                               permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+                                               phase_label='只读调研', worker_binding_role_id='1-2#research',
+                                               research_route_applied=custom_cfg['research_route']))
         research = route(light, action_mode='research')
         # Research keeps the configured host/model/effort; only read-only/fresh constraints are applied.
         self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
@@ -1246,13 +1254,17 @@ class TeamLevelTests(unittest.TestCase):
                 return '<tower-delegate to="1-2" mode="research" level="2-1">调研</tower-delegate>', None
             observed.update(teams.public_session_info(self.sid))
             self.assertIn('职级纪律（2-1）', prompt)
-            return '调研完成', 'agy-worker'
+            return '调研完成', 'research-worker'
 
-        outcome = orchestrator._run_dynamic_flow(board, self.sid, self.cfg, self.roles['3-1'], '调研', worker_executor=worker)
+        custom_cfg = dict(self.cfg, research_route={
+            'mode': 'custom', 'host': 'antigravity', 'harness': 'auto',
+            'model': 'gemini-4-neon-medium', 'effort': 'medium',
+        })
+        outcome = orchestrator._run_dynamic_flow(board, self.sid, custom_cfg, self.roles['3-1'], '调研', worker_executor=worker)
         self.assertEqual(outcome, 'completed')
         workers = teams.get_team_session(self.sid)['workers']
         self.assertEqual(workers['1-2']['worker_session_id'], 'codex-worker')
-        self.assertEqual(workers['1-2#research']['worker_session_id'], 'agy-worker')
+        self.assertEqual(workers['1-2#research']['worker_session_id'], 'research-worker')
         self.assertEqual(observed['active_role_host'], 'antigravity')
         ledger = teams.list_ledger_entries(self.sid)
         handoff = next(entry for entry in ledger if entry['entry_kind'] == 'handoff')
@@ -1261,7 +1273,7 @@ class TeamLevelTests(unittest.TestCase):
             self.assertEqual({key: meta[key] for key in ('role_level', 'effective_level', 'action_mode', 'phase_label')},
                              {'role_level': '1-2', 'effective_level': '2-1', 'action_mode': 'research', 'phase_label': '只读调研'})
         self.assertEqual(handoff['meta']['to_host'], 'antigravity')
-        self.assertEqual(handoff['meta']['research_route_applied'], self.cfg['research_route'])
+        self.assertEqual(handoff['meta']['research_route_applied'], custom_cfg['research_route'])
 
     def test_self_review_blocked_after_actual_write_and_independent_review_allowed(self):
         board, repo = self._flow_fixture()
@@ -1469,7 +1481,7 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertIn('已阻止 @2-1 审查自己在本轮的改动', instruction)
                 return '完成', None
             self.assertEqual((role['host'], role['effective_level'], role['action_mode']),
-                             ('antigravity', '2-1', 'research'))
+                             ('codex', '2-1', 'research'))
             self.assertEqual(role['worker_binding_role_id'], '1-2#research')
             return '完成调研', 'research-worker'
 
@@ -1690,6 +1702,25 @@ class TeamLevelTests(unittest.TestCase):
                     )
                 self.assertEqual(teams.load_catalog()['presets'][0], stored)
         self.assertNotIn('<tower-spec>', teams._TIERED_DEV_V8_FACTORY_ARCHITECT_PROMPT)
+
+    def test_tiered_research_role_migration_upgrades_legacy_default_and_preserves_custom(self):
+        teams.reset_seed_catalog()
+        marker = 'seed_tiered_dev_research_role_v1'
+        custom_route = {'mode': 'custom', 'host': 'codex', 'harness': 'cli', 'model': 'custom-model', 'effort': 'high'}
+        for custom in (False, True):
+            with self.subTest(custom=custom):
+                legacy = teams.validate_team_config(self.cfg)
+                legacy['research_route'] = custom_route if custom else dict(teams._LEGACY_TIERED_DEV_RESEARCH_ROUTE)
+                self._store_preset_before_migration(legacy, (marker,))
+                self._store_legacy_config(legacy)
+                stored = teams.load_catalog()['presets'][0]
+                resolved = teams.get_team_session(self.sid)['config']
+                expected_route = custom_route if custom else teams.TIERED_DEV_DEFAULT_RESEARCH_ROUTE
+                self.assertEqual(stored['research_route'], expected_route)
+                self.assertEqual(resolved['research_route'], expected_route)
+                # Idempotent on second ensure_seeded call.
+                teams.ensure_seeded()
+                self.assertEqual(teams.load_catalog()['presets'][0]['research_route'], expected_route)
 
     def test_extract_and_strip_spec_and_control_tag_stripping(self):
         self.assertEqual(teams.extract_and_strip_spec(None), ('', ''))

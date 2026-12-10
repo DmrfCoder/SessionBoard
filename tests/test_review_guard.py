@@ -292,16 +292,34 @@ class ClassifyReviewTierTests(unittest.TestCase):
         self.assertIsNone(res['recommended_effort'])
 
     def test_large_volume_triggers_deep(self):
-        res_lines = review_guard.classify_review_tier(['src/a.py'], changed_lines=251)
+        # 251 lines and 5-9 files stay standard/medium under the raised 10-file / 500-line threshold
+        res_mid_lines = review_guard.classify_review_tier(['src/a.py'], changed_lines=251)
+        self.assertEqual(res_mid_lines['tier'], 'standard')
+        self.assertEqual(res_mid_lines['recommended_effort'], 'medium')
+        self.assertFalse(res_mid_lines['all_low_risk_assets'])
+
+        res_mid_files = review_guard.classify_review_tier(
+            [f'src/f{i}.py' for i in range(9)],
+            changed_lines=120,
+        )
+        self.assertEqual(res_mid_files['tier'], 'standard')
+        self.assertEqual(res_mid_files['recommended_effort'], 'medium')
+        self.assertFalse(res_mid_files['all_low_risk_assets'])
+
+        res_lines = review_guard.classify_review_tier(['src/a.py'], changed_lines=501)
         self.assertEqual(res_lines['tier'], 'deep')
+        self.assertIsNone(res_lines['recommended_effort'])
         self.assertIn('large_change_volume', res_lines['reasons'])
+        self.assertFalse(res_lines['all_low_risk_assets'])
 
         res_files = review_guard.classify_review_tier(
-            ['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py', 'src/e.py'],
+            [f'src/f{i}.py' for i in range(10)],
             changed_lines=40,
         )
         self.assertEqual(res_files['tier'], 'deep')
+        self.assertIsNone(res_files['recommended_effort'])
         self.assertIn('large_change_volume', res_files['reasons'])
+        self.assertFalse(res_files['all_low_risk_assets'])
 
     def test_pure_tests_and_docs_trigger_light_with_medium_effort(self):
         res = review_guard.classify_review_tier(
@@ -311,22 +329,34 @@ class ClassifyReviewTierTests(unittest.TestCase):
         self.assertEqual(res['tier'], 'light')
         self.assertEqual(res['recommended_effort'], 'medium')
         self.assertIn('low_risk_assets', res['reasons'])
+        self.assertTrue(res['all_low_risk_assets'])
 
     def test_round1_production_code_stays_standard_while_low_risk_assets_go_light(self):
         small_prod = review_guard.classify_review_tier(['src/a.py', 'src/b.py'], changed_lines=60, review_round=1)
         self.assertEqual(small_prod['tier'], 'standard')
-        self.assertIsNone(small_prod['recommended_effort'])
+        self.assertEqual(small_prod['recommended_effort'], 'medium')
+        self.assertFalse(small_prod['all_low_risk_assets'])
 
         standard = review_guard.classify_review_tier(
-            ['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py'],
-            changed_lines=180,
+            ['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py', 'src/e.py', 'src/f.py'],
+            changed_lines=320,
             review_round=1,
         )
         self.assertEqual(standard['tier'], 'standard')
-        self.assertIsNone(standard['recommended_effort'])
+        self.assertEqual(standard['recommended_effort'], 'medium')
+        self.assertFalse(standard['all_low_risk_assets'])
+
+        explicit_standard = review_guard.classify_review_tier(
+            ['src/a.py', 'src/b.py'],
+            changed_lines=60,
+            review_round=1,
+            explicit_effort='high',
+        )
+        self.assertEqual(explicit_standard['tier'], 'standard')
+        self.assertIsNone(explicit_standard['recommended_effort'])
 
     def test_rereview_round_behavior(self):
-        # Round >= 2 micro fix (<= 3 files, <= 80 lines, non-deep-risk) -> light/medium
+        # Round >= 2 micro fix (<= 4 files, <= 80 lines, non-deep-risk) -> light/medium (not all_low_risk_assets)
         micro = review_guard.classify_review_tier(
             ['src/a.py', 'src/b.py'],
             changed_lines=60,
@@ -335,6 +365,7 @@ class ClassifyReviewTierTests(unittest.TestCase):
         self.assertEqual(micro['tier'], 'light')
         self.assertEqual(micro['recommended_effort'], 'medium')
         self.assertIn('rereview_micro', micro['reasons'])
+        self.assertFalse(micro['all_low_risk_assets'])
 
         # Round >= 2 with 0 newly changed files since snapshot (incremental_empty) -> light/medium
         empty_inc = review_guard.classify_review_tier(
@@ -346,15 +377,17 @@ class ClassifyReviewTierTests(unittest.TestCase):
         self.assertEqual(empty_inc['tier'], 'light')
         self.assertEqual(empty_inc['recommended_effort'], 'medium')
         self.assertIn('rereview_micro', empty_inc['reasons'])
+        self.assertFalse(empty_inc['all_low_risk_assets'])
 
-        # Round >= 2 major rework (> 80 lines) stays standard (high rigor)
+        # Round >= 2 major rework (> 80 lines) stays standard with medium effort
         major_rework = review_guard.classify_review_tier(
             ['src/a.py'],
             changed_lines=95,
             review_round=2,
         )
         self.assertEqual(major_rework['tier'], 'standard')
-        self.assertIsNone(major_rework['recommended_effort'])
+        self.assertEqual(major_rework['recommended_effort'], 'medium')
+        self.assertFalse(major_rework['all_low_risk_assets'])
 
         # Round >= 2 touching sanitization security must stay deep!
         sec_r2 = review_guard.classify_review_tier(
@@ -722,6 +755,37 @@ class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
                 self.assertEqual(review_guard.classify_review_tier(ls, changed_lines=80)['tier'], 'light')
             for ps in prod_shards:
                 self.assertIn(review_guard.classify_review_tier(ps, changed_lines=80)['tier'], {'standard', 'deep'})
+
+    def test_separate_low_risk_merges_into_single_shard_when_fitting_default_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_temp_git_repo(root)
+            # ~21KB total: >50% of 32KB target_budget, <=12 files, <=800 lines, <=32KB -> 1 merged shard!
+            files = {
+                'pkg/engine.py': 70,
+                'pkg/router.py': 70,
+                'tests/test_engine.py': 50,
+                'docs/overview.md': 50,
+            }
+            originals = {
+                p: _write_large_function_file(root / p, f'fn_{i}', n)
+                for i, (p, n) in enumerate(files.items())
+            }
+            base_sha = _commit_temp_git_repo(root, 'base')
+            for p, orig in originals.items():
+                edited = list(orig)
+                edited[25] = '    step_25 = "changed"'
+                (root / p).write_text('\n'.join(edited) + '\n', encoding='utf-8')
+            _commit_temp_git_repo(root, 'edit prod and tests')
+
+            all_paths = ['pkg/engine.py', 'tests/test_engine.py', 'pkg/router.py', 'docs/overview.md']
+            shards = review_guard.plan_review_shards_by_diff_budget(
+                str(root),
+                all_paths,
+                base_ref=base_sha,
+                separate_low_risk=True,
+            )
+            self.assertEqual(shards, [all_paths])
 
 
 class SnapshotTreeAndIncrementalDiffTests(unittest.TestCase):

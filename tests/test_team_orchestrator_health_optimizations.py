@@ -298,7 +298,7 @@ class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
             base_ref='deadbeef',
             max_files=team_orchestrator.AUTO_REVIEW_SHARD_MAX_FILES,
             max_lines=team_orchestrator.AUTO_REVIEW_SHARD_MAX_LINES,
-            max_packet_chars=24000,
+            max_packet_chars=40000,
             max_shards=min(team_orchestrator.AUTO_REVIEW_SHARD_CAP, team_orchestrator.MAX_PARALLEL_NONWRITE_BATCH),
             separate_low_risk=True,
             is_low_risk_path_fn=team_orchestrator._is_low_risk_asset_path,
@@ -317,23 +317,48 @@ class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
         teams.enable_team_session(root_sid, cfg, virtual_root=True)
         roles = {r['id']: r for r in teams.active_roles(cfg)}
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查变更')
-        changed = [f'f{i}.py' for i in range(10)]
+        changed_10 = [f'f{i}.py' for i in range(10)]
         teams.append_ledger_entry(
             root_sid, 'role_reply', '完成编码', role_id='2-1',
-            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed},
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed_10},
         )
         item = (
             roles['2-2'], '请审查改动', False, None, False, None,
             {'slice': 'core'},
             {'action_mode': 'review'},
         )
+        # 10 files / 120 lines fits inside 12-file / 800-line single-shard budget -> stays 1 merged shard!
         with patch.object(
             review_guard, 'plan_review_shards_by_diff_budget',
-            return_value=[changed],
+            return_value=[changed_10],
             create=True,
         ), patch.object(
             team_orchestrator, '_measure_paths_change_scope',
             return_value=(10, 120),
+        ):
+            not_expanded = team_orchestrator._expand_oversized_review_delegations(
+                [item],
+                root_sid=root_sid,
+                turn_start_seq=turn_start_seq,
+                cwd=str(self.workspace),
+                turn_start_head='deadbeef',
+                review_history={},
+            )
+        self.assertEqual(len(not_expanded), 1)
+
+        # 13 files exceeds AUTO_REVIEW_SHARD_MAX_FILES (12) -> falls back to 2 shards (capped at AUTO_REVIEW_SHARD_CAP=2)
+        changed_13 = [f'g{i}.py' for i in range(13)]
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '完成大改动', role_id='2-1',
+            meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': changed_13},
+        )
+        with patch.object(
+            review_guard, 'plan_review_shards_by_diff_budget',
+            return_value=[changed_13],
+            create=True,
+        ), patch.object(
+            team_orchestrator, '_measure_paths_change_scope',
+            return_value=(13, 120),
         ):
             expanded = team_orchestrator._expand_oversized_review_delegations(
                 [item],
@@ -805,6 +830,117 @@ class ReworkEscalationScopeTests(_IsolatedHealthTestCase):
             )
             self.assertEqual(routed_touched['model'], 'gpt-6.2-sol')
             self.assertTrue(routed_touched.get('aiden_61_rework_escalated'))
+
+
+class AbundantPoolResearchOffloadAndTelemetryTests(_IsolatedHealthTestCase):
+    def test_abundant_pool_constants_queue_error_regex_and_unavailable_reason(self):
+        self.assertEqual(app_server_bridge.ABUNDANT_POOL_PROVIDERS, (app_server_bridge.AIDEN_GW_PROVIDER,))
+        for signal in (
+            '503', '504', 'gateway timeout', 'overloaded', 'queue',
+            'too many requests', 'rate limit', 'quota', 'capacity',
+            'connection refused', 'bad gateway',
+        ):
+            with self.subTest(signal=signal):
+                self.assertTrue(app_server_bridge.is_aiden_queue_or_quota_error(f'upstream error: {signal}'))
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None):
+            no_gw = app_server_bridge.resolve_aiden_61_route()
+            self.assertEqual(no_gw['reason'], 'no_aiden_gw')
+            self.assertIsNone(no_gw.get('aiden_unavailable_reason'))
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://127.0.0.1:4100/v1'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset()):
+            offline = app_server_bridge.resolve_aiden_61_route()
+            self.assertEqual(offline['reason'], 'aiden_gw_unavailable')
+            self.assertIsNone(offline['fallback_from'])
+            self.assertEqual(offline.get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
+
+    def test_1_2_research_offloads_legacy_default_and_role_mode_while_respecting_custom_routes(self):
+        cfg_legacy = teams.tiered_dev_preset()
+        cfg_legacy['research_route'] = {
+            'mode': 'custom',
+            'host': 'antigravity',
+            'harness': 'auto',
+            'model': 'gemini-4-neon-medium',
+            'effort': 'medium',
+        }
+        roles = {r['id']: r for r in teams.active_roles(cfg_legacy)}
+        item = (roles['1-2'], '核对配置与历史单测', False, None, False, None, {}, {'action_mode': 'research'})
+
+        # 1. Healthy Aiden GW offloads legacy default 1-2:research to Aiden 6.1
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True):
+            routed_legacy = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_legacy['host'], 'codex')
+            self.assertEqual(routed_legacy['harness'], 'cli')
+            self.assertEqual(routed_legacy['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(routed_legacy['effort'], 'medium')
+            self.assertEqual(routed_legacy['worker_binding_role_id'], '1-2#research')
+            self.assertTrue(routed_legacy.get('research_aiden_offloaded'))
+            self.assertEqual(routed_legacy.get('aiden_route_tier'), 'aiden_primary')
+            meta_legacy = team_orchestrator._role_routing_metadata(routed_legacy)
+            self.assertTrue(meta_legacy.get('research_aiden_offloaded'))
+
+            # 2. mode='role' also routes 1-2:research to Aiden 6.1
+            cfg_role_mode = dict(cfg_legacy, research_route={'mode': 'role'})
+            routed_role_mode = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_role_mode,
+            )
+            self.assertEqual(routed_role_mode['host'], 'codex')
+            self.assertEqual(routed_role_mode['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertTrue(routed_role_mode.get('research_aiden_offloaded'))
+
+            # 3. Custom user research_route (non-legacy) is NEVER overridden!
+            custom_route = {
+                'mode': 'custom',
+                'host': 'antigravity',
+                'harness': 'app',
+                'model': 'gemini-4-neon-high',
+                'effort': 'high',
+            }
+            cfg_custom = dict(cfg_legacy, research_route=custom_route)
+            routed_custom = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_custom,
+            )
+            self.assertEqual(routed_custom['host'], 'antigravity')
+            self.assertEqual(routed_custom['model'], 'gemini-4-neon-high')
+            self.assertFalse(routed_custom.get('research_aiden_offloaded'))
+
+        # 4. Aiden GW offline on legacy default keeps Gemini cleanly and records aiden_unavailable_reason
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset()), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True):
+            routed_offline = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_offline['host'], 'antigravity')
+            self.assertEqual(routed_offline['model'], 'gemini-4-neon-medium')
+            self.assertFalse(routed_offline.get('research_aiden_offloaded'))
+            self.assertEqual(routed_offline.get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
+            self.assertEqual(
+                team_orchestrator._role_routing_metadata(routed_offline).get('aiden_unavailable_reason'),
+                'aiden_gw_unavailable',
+            )
+
+        # 5. No Aiden GW configured -> keeps Gemini cleanly with zero side effects and no unavailable reason
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None):
+            routed_no_gw = team_orchestrator._route_dynamic_delegation(
+                item, '3-1', '2-2', team_cfg=cfg_legacy,
+            )
+            self.assertEqual(routed_no_gw['host'], 'antigravity')
+            self.assertEqual(routed_no_gw['model'], 'gemini-4-neon-medium')
+            self.assertIsNone(routed_no_gw.get('aiden_unavailable_reason'))
+            self.assertFalse(routed_no_gw.get('research_aiden_offloaded'))
+
+    def test_low_risk_asset_path_never_strips_dot_directories_like_github_workflows(self):
+        self.assertFalse(team_orchestrator._is_low_risk_asset_path('.github/workflows/ci.md'))
+        self.assertFalse(team_orchestrator._is_low_risk_asset_path('./.github/workflows/README.md'))
+        self.assertTrue(team_orchestrator._is_low_risk_asset_path('./docs/guide.mdx'))
+        self.assertTrue(team_orchestrator._is_low_risk_asset_path('README'))
 
 
 if __name__ == '__main__':

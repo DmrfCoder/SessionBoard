@@ -205,10 +205,10 @@
         "max_rejections": 2
       },
       "research_route": {
-        "mode": "custom",
+        "mode": "role",
         "host": "antigravity",
         "harness": "auto",
-        "model": "gemini-4-neon-medium",
+        "model": "",
         "effort": "medium"
       },
       "roles": [

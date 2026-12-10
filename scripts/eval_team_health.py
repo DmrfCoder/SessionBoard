@@ -150,6 +150,130 @@ def _has_model_metadata(meta: dict[str, Any]) -> bool:
 
 
 TRACKED_MODEL_BUCKETS = ('gpt-6.1-sol', 'team-gpt-6.1', 'gpt-6.2-sol')
+QUOTA_POOL_KEYS = ('gemini_scarce', 'codex_official', 'aiden_abundant', 'claude_other')
+
+_LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
+_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.sass', '.less')
+_LOW_RISK_TEST_SUFFIXES = ('_test.py', '_test.go', '_test.rs')
+_LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
+_HIGH_RISK_PATH_RE = re.compile(
+    r'(?<![a-z0-9])(?:'
+    r'auth(?:entication|orization)?|oauth2?|sso|login|tokens?|jwt|permissions?|rbac|acl|polic(?:y|ies)|'
+    r'security|crypto|secrets?|credentials?|sandbox|hook[-_]bridge|'
+    r'pay|payments?|billing|checkout|wallets?|refunds?|invoices?|pricing|subscriptions?|orders?|'
+    r'team[-_]orchestrator|final[-_]gate|guards?|state[-_]machine|migrations?|schemas?|'
+    r'install[-_]app|build[-_]release|deploy(?:ment)?s?|releases?|rollbacks?|dockerfile|'
+    r'docker[-_]compose|k8s|helm|terraform'
+    r')(?![a-z0-9])'
+)
+_HIGH_RISK_DIR_RE = re.compile(r'(?:^|/)\.github/workflows(?:/|$)')
+_SENSITIVE_PATH_RE = re.compile(
+    r'(?:^|[/._-])(?:'
+    r'auth|oauth|sso|session|token|jwt|permission|rbac|acl|security|crypto|secret|credential|password|'
+    r'pay|payment|billing|checkout|wallet|refund|invoice|order|migration|schema|deploy|release|rollback|'
+    r'dockerfile|k8s|helm|terraform'
+    r')(?:$|[/._-])'
+)
+
+
+def classify_quota_pool(raw_model: Any, host: Any = None) -> str:
+    """Classify an invocation into 'aiden_abundant', 'gemini_scarce', 'codex_official', or 'claude_other'."""
+    model = str(raw_model or '').strip().lower()
+    if model.startswith('aiden_gw/'):
+        return 'aiden_abundant'
+    host_norm = str(host or '').strip().lower()
+    if model.startswith(('gemini-', 'neon-')) or host_norm == 'antigravity':
+        return 'gemini_scarce'
+    if model.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex')) or host_norm == 'codex':
+        return 'codex_official'
+    return 'claude_other'
+
+
+def _model_family(raw_model: Any, host: Any = None) -> str:
+    """Normalize model string (stripping 'aiden_gw/') into 'gemini', 'gpt', 'claude', or 'other'."""
+    model = str(raw_model or '').strip().lower()
+    if model.startswith('aiden_gw/'):
+        model = model[len('aiden_gw/'):]
+    if model.startswith(('gemini', 'neon', 'carbon')):
+        return 'gemini'
+    if model.startswith(('gpt', 'team-gpt', 'o1', 'o3', 'o4', 'codex')):
+        return 'gpt'
+    if model.startswith(('claude', 'opus', 'sonnet', 'haiku')):
+        return 'claude'
+    host_norm = str(host or '').strip().lower()
+    if host_norm == 'antigravity':
+        return 'gemini'
+    if host_norm == 'codex':
+        return 'gpt'
+    if host_norm == 'claude':
+        return 'claude'
+    return 'other'
+
+
+def _is_low_risk_asset_path(path: Any) -> bool:
+    """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
+    clean = str(path or '').strip().removesuffix(' (已删除/还原)').replace('\\', '/').lstrip('./')
+    if not clean or clean.endswith('/'):
+        return False
+    lower = clean.lower()
+    parts = lower.split('/')
+    basename = clean.rsplit('/', 1)[-1]
+    lower_base = basename.lower()
+    in_test_dir = 'tests' in parts[:-1] or '__tests__' in parts[:-1]
+    if '.' not in basename and not in_test_dir:
+        return False
+    is_doc_or_test = (
+        lower_base.endswith(_LOW_RISK_DOC_EXTS)
+        or in_test_dir
+        or (lower_base.startswith('test_') and lower_base.endswith('.py'))
+        or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES)
+        or '.test.' in lower_base
+        or '.spec.' in lower_base
+        or basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES)
+    )
+    if not is_doc_or_test:
+        words = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', clean).lower()
+        snake = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', clean).lower()
+        if _HIGH_RISK_PATH_RE.search(words) or _HIGH_RISK_DIR_RE.search(lower) or _SENSITIVE_PATH_RE.search(snake):
+            return False
+    if is_doc_or_test:
+        return True
+    if lower_base.endswith(_LOW_RISK_STYLE_EXTS):
+        return True
+    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
+        return True
+    return False
+
+
+def _turn_primary_coder_family(replies: list[dict[str, Any]]) -> str:
+    """Determine the primary coder family for heterogeneous review verification."""
+    code_replies = [
+        r for r in replies
+        if str(r['meta'].get('action_mode') or '').strip().lower() == 'code'
+    ]
+    if not code_replies:
+        code_replies = [
+            r for r in replies
+            if (r['role_id'] or '').strip() in ('2-1', '1-2', 'coder')
+            and (r['meta'].get('changed_files') or [])
+        ]
+    if not code_replies:
+        return 'gpt'
+    for pref in ('2-1', 'coder', '1-2'):
+        for r in code_replies:
+            if (r['role_id'] or '').strip() == pref:
+                meta = r['meta']
+                fam = _model_family(meta.get('effective_model') or meta.get('model'), meta.get('host'))
+                if fam != 'other':
+                    return fam
+                if pref in ('2-1', '1-2'):
+                    return 'gpt'
+    for r in code_replies:
+        meta = r['meta']
+        fam = _model_family(meta.get('effective_model') or meta.get('model'), meta.get('host'))
+        if fam != 'other':
+            return fam
+    return 'gpt'
 
 
 def _model_family_bucket(raw_model: Any) -> str:
@@ -393,6 +517,43 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
         and has_defect_signal(turn['next_user_text'])
     )
 
+    code_replies = [
+        r for r in replies
+        if str(r['meta'].get('action_mode') or '').strip().lower() == 'code'
+    ]
+    has_code_action = bool(code_replies)
+    escalated_to_3_1 = is_escalated or any((r['role_id'] or '').strip() == '3-1' for r in replies)
+    code_roles = {(r['role_id'] or '').strip() for r in code_replies if (r['role_id'] or '').strip()}
+    code_slices = {
+        str(r['meta'].get('slice_label') or r['meta'].get('slot_id') or '').strip()
+        for r in code_replies
+        if str(r['meta'].get('slice_label') or r['meta'].get('slot_id') or '').strip()
+    }
+    has_parallel_code_handoff = any(
+        (_parse_int(h['meta'].get('parallel_size')) or 0) >= 2
+        and str(h['meta'].get('action_mode') or '').strip().lower() == 'code'
+        for h in handoffs
+    )
+    has_parallel_code_reply = any(
+        (_parse_int(r['meta'].get('parallel_size')) or 0) >= 2
+        for r in code_replies
+    )
+    parallel_code_batches = (
+        len(code_roles) >= 2
+        or len(code_slices) >= 2
+        or has_parallel_code_handoff
+        or has_parallel_code_reply
+    )
+    all_low_risk_files = bool(unique_files) and all(_is_low_risk_asset_path(p) for p in unique_files)
+    if len(unique_files) == 0 and not has_code_action:
+        turn_tier = 'A'
+    elif escalated_to_3_1 or parallel_code_batches:
+        turn_tier = 'C'
+    elif all_low_risk_files and not escalated_to_3_1:
+        turn_tier = 'A'
+    else:
+        turn_tier = 'B'
+
     return {
         'replies': replies,
         'handoffs': handoffs,
@@ -411,6 +572,8 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
         'has_gate_reject': has_gate_reject,
         'is_closed_delivery': is_closed_delivery,
         'has_followup_defect': has_followup_defect,
+        'turn_tier': turn_tier,
+        'primary_coder_family': _turn_primary_coder_family(replies),
     }
 
 
@@ -517,8 +680,47 @@ def evaluate_window(
     aiden_61_rework_escalated_count = 0
     aiden_fallback_count = 0
 
+    pool_acc: dict[str, dict[str, float | int]] = {
+        p: {'steps': 0, 'uncached_tokens': 0.0, 'duration_ms': 0.0}
+        for p in QUOTA_POOL_KEYS
+    }
+    aiden_sub_acc: dict[str, dict[str, float | int]] = {
+        'aiden_gpt': {'steps': 0, 'uncached_tokens': 0.0},
+        'aiden_gemini': {'steps': 0, 'uncached_tokens': 0.0},
+    }
+    aiden_offload_eligible_steps = 0
+    aiden_offload_steps = 0
+    aiden_unavailable_count = 0
+
+    review_uncached_total = 0.0
+    code_uncached_total = 0.0
+    coordinator_calls = 0
+    prod_review_total = 0
+    prod_review_heterogeneous = 0
+    review_tier_acc: dict[str, dict[str, float | int]] = {
+        t: {'steps': 0, 'uncached_tokens': 0.0, 'duration_sec_sum': 0.0}
+        for t in ('light', 'standard', 'deep', 'unknown')
+    }
+    research_pool_acc: dict[str, dict[str, float | int]] = {
+        p: {'steps': 0, 'uncached_tokens': 0.0}
+        for p in QUOTA_POOL_KEYS
+    }
+    tier_acc: dict[str, dict[str, Any]] = {
+        t: {
+            'turns': 0,
+            'wall_mins': [],
+            'uncached_list': [],
+            'total_uncached': 0.0,
+            'gemini_scarce_uncached': 0.0,
+        }
+        for t in ('A', 'B', 'C')
+    }
+
     for turn in selected:
         info = _analyze_turn(turn)
+        turn_coder_family = info['primary_coder_family']
+        turn_total_uncached_with_gates = 0.0
+        turn_gemini_scarce_uncached = 0.0
         if info['human_wait_ms'] > 0.0:
             total_human_wait_ms += info['human_wait_ms']
             human_wait_turns += 1
@@ -559,12 +761,47 @@ def evaluate_window(
             meta = entry['meta']
             rid = (entry['role_id'] or '').strip()
 
+            if any(
+                meta.get(k)
+                for k in (
+                    'aiden_unavailable_reason',
+                    'aiden_fallback_from',
+                    'aiden_gemini_unavailable_reason',
+                    'aiden_gemini_fallback_from',
+                )
+            ):
+                aiden_unavailable_count += 1
+
             if ek == 'gate':
                 total_gates += 1
                 g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
                 if meta.get('aiden_fallback_from'):
                     aiden_fallback_count += 1
-                if str(meta.get('gate_tier') or '').strip().lower() == 'light':
+                g_tier = str(meta.get('gate_tier') or '').strip().lower()
+                g_model = meta.get('effective_model') or meta.get('model')
+                g_host = meta.get('host')
+                g_pool = classify_quota_pool(g_model, g_host)
+                g_metrics = extract_reply_metrics(meta)
+                g_unc = g_metrics['uncached_tokens']
+                g_dur = g_metrics['duration_ms'] if g_metrics['duration_ms'] > 0.0 else _nonneg_num(meta.get('duration_ms'))
+                if g_tier != 'skip':
+                    aiden_offload_eligible_steps += 1
+                    if g_pool == 'aiden_abundant':
+                        aiden_offload_steps += 1
+                if g_model or g_host:
+                    pool_acc[g_pool]['steps'] += 1
+                    pool_acc[g_pool]['uncached_tokens'] += g_unc
+                    pool_acc[g_pool]['duration_ms'] += g_dur
+                    if g_pool == 'aiden_abundant':
+                        g_fam = _model_family(g_model, g_host)
+                        sub_key = 'aiden_gemini' if g_fam == 'gemini' else ('aiden_gpt' if g_fam == 'gpt' else None)
+                        if sub_key:
+                            aiden_sub_acc[sub_key]['steps'] += 1
+                            aiden_sub_acc[sub_key]['uncached_tokens'] += g_unc
+                    if g_pool == 'gemini_scarce':
+                        turn_gemini_scarce_uncached += g_unc
+                    turn_total_uncached_with_gates += g_unc
+                if g_tier == 'light':
                     light_gates += 1
                     g_bucket = _model_family_bucket(meta.get('model') or meta.get('effective_model'))
                     if g_bucket in bucket_acc:
@@ -595,13 +832,32 @@ def evaluate_window(
                 continue
 
             total_role_replies += 1
-            if not _is_coordinator_reply(rid, meta):
+            is_coord = _is_coordinator_reply(rid, meta)
+            if is_coord:
+                coordinator_calls += 1
+            else:
                 non_coord_reply_count += 1
                 if _has_model_metadata(meta):
                     non_coord_with_model_count += 1
             metrics = extract_reply_metrics(meta)
             dur = info['reply_net_durations'].get(id(entry), metrics['duration_ms'])
             unc = metrics['uncached_tokens']
+
+            r_model = meta.get('effective_model') or meta.get('model')
+            r_host = meta.get('host')
+            r_pool = classify_quota_pool(r_model, r_host)
+            pool_acc[r_pool]['steps'] += 1
+            pool_acc[r_pool]['uncached_tokens'] += unc
+            pool_acc[r_pool]['duration_ms'] += dur
+            if r_pool == 'aiden_abundant':
+                r_fam = _model_family(r_model, r_host)
+                sub_key = 'aiden_gemini' if r_fam == 'gemini' else ('aiden_gpt' if r_fam == 'gpt' else None)
+                if sub_key:
+                    aiden_sub_acc[sub_key]['steps'] += 1
+                    aiden_sub_acc[sub_key]['uncached_tokens'] += unc
+            if r_pool == 'gemini_scarce':
+                turn_gemini_scarce_uncached += unc
+            turn_total_uncached_with_gates += unc
 
             total_duration_ms += dur
             total_uncached += unc
@@ -620,6 +876,7 @@ def evaluate_window(
 
             action_mode = str(meta.get('action_mode') or '').strip().lower()
             if action_mode == 'code':
+                code_uncached_total += unc
                 if rid == '1-2':
                     code_1_2_calls += 1
                 elif rid == '2-1':
@@ -629,6 +886,9 @@ def evaluate_window(
                     ops_1_2_calls += 1
                 elif rid == '2-1':
                     ops_2_1_calls += 1
+            elif action_mode == 'research':
+                research_pool_acc[r_pool]['steps'] += 1
+                research_pool_acc[r_pool]['uncached_tokens'] += unc
 
             if meta.get('ops_demoted_from'):
                 ops_demoted_count += 1
@@ -680,18 +940,43 @@ def evaluate_window(
                 review_revise_count += 1
 
             is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
+            review_tier = str(meta.get('review_tier') or '').strip().lower()
+            is_eligible_offload = (
+                action_mode in ('research', 'ops')
+                or rid == 'qa'
+                or (is_review_step and review_tier == 'light')
+            )
+            if is_eligible_offload:
+                aiden_offload_eligible_steps += 1
+                if r_pool == 'aiden_abundant':
+                    aiden_offload_steps += 1
+
             if is_review_step:
                 if verdict in REVIEW_REVISE_VERDICTS and pending_1_2_code_buckets:
                     for code_b in pending_1_2_code_buckets:
                         bucket_acc[code_b]['code_1_2_revise_steps'] += 1
                 pending_1_2_code_buckets.clear()
                 review_uncached_all.append(unc)
+                review_uncached_total += unc
+                rt_bucket = review_tier if review_tier in ('light', 'standard', 'deep') else 'unknown'
+                review_tier_acc[rt_bucket]['steps'] += 1
+                review_tier_acc[rt_bucket]['uncached_tokens'] += unc
+                review_tier_acc[rt_bucket]['duration_sec_sum'] += dur / 1000.0
+                r_files = meta.get('changed_files') or list(info['unique_changed_files'])
+                is_low_risk_review = (
+                    review_tier == 'light'
+                    or (not review_tier and bool(r_files) and all(_is_low_risk_asset_path(p) for p in r_files))
+                )
+                if not is_low_risk_review:
+                    prod_review_total += 1
+                    rev_fam = _model_family(r_model, r_host)
+                    if rev_fam != 'other' and turn_coder_family != 'other' and rev_fam != turn_coder_family:
+                        prod_review_heterogeneous += 1
                 if meta.get('auto_sharded_review'):
                     auto_review_sharded_count += 1
                 review_diff_mode = str(meta.get('review_diff_mode') or '').strip().lower()
                 if review_diff_mode == 'function_context':
                     review_function_context_count += 1
-                review_tier = str(meta.get('review_tier') or '').strip().lower()
                 if review_tier == 'light':
                     review_light_tier_count += 1
                 warm_skipped_reason = str(meta.get('review_warm_skipped_reason') or '').strip().lower()
@@ -717,6 +1002,13 @@ def evaluate_window(
 
             if not in_rework and verdict in REVIEW_REVISE_VERDICTS:
                 in_rework = True
+
+        t_bucket = tier_acc[info['turn_tier']]
+        t_bucket['turns'] += 1
+        t_bucket['wall_mins'].append(info['wall_min'])
+        t_bucket['uncached_list'].append(turn_total_uncached_with_gates)
+        t_bucket['total_uncached'] += turn_total_uncached_with_gates
+        t_bucket['gemini_scarce_uncached'] += turn_gemini_scarce_uncached
 
     escalated_count = len(escalated_wall_mins)
     sample_sufficient = escalated_count >= MIN_ESCALATED_SAMPLE
@@ -839,6 +1131,75 @@ def evaluate_window(
         'aiden_fallback_count': aiden_fallback_count,
     }
 
+    total_pool_uncached = sum(float(st['uncached_tokens']) for st in pool_acc.values())
+    total_pool_dur_ms = sum(float(st['duration_ms']) for st in pool_acc.values())
+    three_pool_quota = {
+        'pools': {
+            p: {
+                'steps': int(pool_acc[p]['steps']),
+                'uncached_tokens': float(pool_acc[p]['uncached_tokens']),
+                'uncached_share': _safe_div(float(pool_acc[p]['uncached_tokens']), total_pool_uncached),
+                'duration_min': float(pool_acc[p]['duration_ms']) / 60000.0,
+                'duration_share': _safe_div(float(pool_acc[p]['duration_ms']), total_pool_dur_ms),
+            }
+            for p in QUOTA_POOL_KEYS
+        },
+        'aiden_sub_pools': {
+            sub_k: {
+                'steps': int(aiden_sub_acc[sub_k]['steps']),
+                'uncached_tokens': float(aiden_sub_acc[sub_k]['uncached_tokens']),
+            }
+            for sub_k in ('aiden_gpt', 'aiden_gemini')
+        },
+        'aiden_offload_eligible_steps': aiden_offload_eligible_steps,
+        'aiden_offload_steps': aiden_offload_steps,
+        'aiden_offload_rate': _safe_div(aiden_offload_steps, aiden_offload_eligible_steps),
+        'aiden_unavailable_count': aiden_unavailable_count,
+    }
+
+    choreography_health = {
+        'review_uncached_tokens': review_uncached_total,
+        'code_uncached_tokens': code_uncached_total,
+        'review_to_code_uncached_ratio': _safe_div(review_uncached_total, code_uncached_total),
+        'coordinator_calls': coordinator_calls,
+        'coordinator_calls_per_turn': _safe_div(coordinator_calls, len(selected)),
+        'prod_review_total': prod_review_total,
+        'prod_review_heterogeneous': prod_review_heterogeneous,
+        'prod_review_heterogeneous_rate': _safe_div(prod_review_heterogeneous, prod_review_total),
+        'review_tier_distribution': {
+            rt: {
+                'steps': int(st['steps']),
+                'uncached_tokens': float(st['uncached_tokens']),
+                'avg_uncached_tokens': _safe_div(float(st['uncached_tokens']), int(st['steps'])),
+                'avg_duration_sec': _safe_div(float(st['duration_sec_sum']), int(st['steps'])),
+            }
+            for rt, st in review_tier_acc.items()
+        },
+        'research_pool_distribution': {
+            p: {
+                'steps': int(research_pool_acc[p]['steps']),
+                'uncached_tokens': float(research_pool_acc[p]['uncached_tokens']),
+            }
+            for p in QUOTA_POOL_KEYS
+        },
+        'tier_breakdown': {
+            t: {
+                'turns': int(st['turns']),
+                'median_wall_min': statistics.median(st['wall_mins']) if st['wall_mins'] else None,
+                'p90_wall_min': _percentile(st['wall_mins'], 90.0),
+                'median_uncached_tokens': (
+                    statistics.median(st['uncached_list']) if st['uncached_list'] else None
+                ),
+                'gemini_scarce_uncached_tokens': float(st['gemini_scarce_uncached']),
+                'gemini_scarce_share': _safe_div(
+                    float(st['gemini_scarce_uncached']),
+                    float(st['total_uncached']),
+                ),
+            }
+            for t, st in tier_acc.items()
+        },
+    }
+
     return {
         'counts': counts,
         'meta': meta,
@@ -847,6 +1208,8 @@ def evaluate_window(
         'layer3_guardrails': layer3,
         'unit_normalized': unit_normalized,
         'model_comparison': model_comparison,
+        'three_pool_quota': three_pool_quota,
+        'choreography_health': choreography_health,
     }
 
 
@@ -1275,6 +1638,133 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"\n> ℹ️ Aiden 6.1 分层策略: 返工自动升阶至 6.2 (`aiden_61_rework_escalated`) {rework_esc} 次 | "
             f"网关模型降级 (`aiden_fallback`) {aiden_fb} 次"
         )
+
+    cur_tpq = report['current'].get('three_pool_quota')
+    cur_ch = report['current'].get('choreography_health')
+    base_win_data = report.get('baseline') or {}
+    base_tpq = base_win_data.get('three_pool_quota') if base_win_data else None
+    base_ch = base_win_data.get('choreography_health') if base_win_data else None
+    if cur_tpq is not None or cur_ch is not None:
+        lines.extend([
+            '',
+            '## 三池额度与编排健康度 (3-Pool Quota & Choreography)',
+        ])
+        if cur_tpq is not None:
+            cur_pools = cur_tpq.get('pools') or {}
+            base_pools = (base_tpq or {}).get('pools') or {}
+            pool_labels = (
+                ('gemini_scarce', 'Gemini 稀缺池 (`gemini_scarce`)'),
+                ('codex_official', 'Codex 官方池 (`codex_official`)'),
+                ('aiden_abundant', 'Aiden 充裕池 (`aiden_abundant`)'),
+                ('claude_other', 'Claude / 其他 (`claude_other`)'),
+            )
+            lines.extend([
+                '',
+                '| 配额池 | 当前 Steps | 当前非缓存Token (占比) | 当前耗时 (占比) | 基线非缓存Token (占比) |',
+                '|---|---:|---:|---:|---:|',
+            ])
+            for pkey, plabel in pool_labels:
+                cp = cur_pools.get(pkey) or {}
+                bp = base_pools.get(pkey) or {}
+                c_tok = _fmt_val(cp.get('uncached_tokens'), 'int')
+                c_share = _fmt_val(cp.get('uncached_share'), 'pct')
+                c_dur = _fmt_val(cp.get('duration_min'), 'min')
+                c_dshare = _fmt_val(cp.get('duration_share'), 'pct')
+                if base_tpq is not None:
+                    b_cell = f"{_fmt_val(bp.get('uncached_tokens'), 'int')} ({_fmt_val(bp.get('uncached_share'), 'pct')})"
+                else:
+                    b_cell = '-'
+                lines.append(
+                    f"| {plabel} | {cp.get('steps', 0)} | {c_tok} ({c_share}) | {c_dur} ({c_dshare}) | {b_cell} |"
+                )
+            sub = cur_tpq.get('aiden_sub_pools') or {}
+            agpt = sub.get('aiden_gpt') or {}
+            agem = sub.get('aiden_gemini') or {}
+            offload_rate_s = _fmt_val(cur_tpq.get('aiden_offload_rate'), 'pct')
+            base_offload_s = (
+                f" vs 基线 {_fmt_val(base_tpq.get('aiden_offload_rate'), 'pct')}"
+                if base_tpq is not None else ''
+            )
+            lines.append(
+                f"\n> ℹ️ Aiden 子池与分流: `aiden_gpt` {agpt.get('steps', 0)} 步 "
+                f"({_fmt_val(agpt.get('uncached_tokens'), 'int')}) | "
+                f"`aiden_gemini` {agem.get('steps', 0)} 步 "
+                f"({_fmt_val(agem.get('uncached_tokens'), 'int')}) | "
+                f"可分流命中率 {cur_tpq.get('aiden_offload_steps', 0)}/"
+                f"{cur_tpq.get('aiden_offload_eligible_steps', 0)} ({offload_rate_s}{base_offload_s}) | "
+                f"Aiden 不可用/降级 {cur_tpq.get('aiden_unavailable_count', 0)} 次"
+            )
+
+        if cur_ch is not None:
+            cur_rc = cur_ch.get('review_to_code_uncached_ratio')
+            cur_rc_s = f'{cur_rc:.2f}' if cur_rc is not None else '-'
+            base_rc = (base_ch or {}).get('review_to_code_uncached_ratio')
+            base_rc_s = f' (基线 {base_rc:.2f})' if (base_ch is not None and base_rc is not None) else ''
+            het_s = _fmt_val(cur_ch.get('prod_review_heterogeneous_rate'), 'pct')
+            base_het_s = (
+                f" (基线 {_fmt_val(base_ch.get('prod_review_heterogeneous_rate'), 'pct')})"
+                if base_ch is not None else ''
+            )
+            coord_pt = cur_ch.get('coordinator_calls_per_turn')
+            coord_pt_s = f'{coord_pt:.2f}' if coord_pt is not None else '-'
+            lines.append(
+                f"\n> ℹ️ 编排健康度: `review/code` 非缓存Token比 **{cur_rc_s}**{base_rc_s} (目标 <= 1.10) | "
+                f"生产 Review 异构率 **{het_s}**{base_het_s} "
+                f"({cur_ch.get('prod_review_heterogeneous', 0)}/{cur_ch.get('prod_review_total', 0)}) | "
+                f"主控调用/轮 {coord_pt_s} ({cur_ch.get('coordinator_calls', 0)} 次)"
+            )
+
+            rpool = cur_ch.get('research_pool_distribution') or {}
+            brpool = (base_ch or {}).get('research_pool_distribution') or {}
+            res_parts = []
+            for pkey, plabel in (
+                ('aiden_abundant', 'Aiden'),
+                ('gemini_scarce', 'Gemini'),
+                ('codex_official', 'Codex'),
+                ('claude_other', 'Claude'),
+            ):
+                rp = rpool.get(pkey) or {}
+                brp = brpool.get(pkey) or {}
+                b_suffix = f" / 基线{brp.get('steps', 0)}" if base_ch is not None else ''
+                res_parts.append(
+                    f"{plabel} {rp.get('steps', 0)}步 ({_fmt_val(rp.get('uncached_tokens'), 'int')}{b_suffix})"
+                )
+            lines.append(f"\n> ℹ️ Research 池分布: {' | '.join(res_parts)}")
+
+            rtiers = cur_ch.get('review_tier_distribution') or {}
+            rt_parts = []
+            for rt in ('light', 'standard', 'deep', 'unknown'):
+                rts = rtiers.get(rt) or {}
+                avg_t = _fmt_val(rts.get('avg_uncached_tokens'), 'int')
+                avg_d = f"{rts['avg_duration_sec']:.1f}s" if rts.get('avg_duration_sec') is not None else '-'
+                rt_parts.append(f"`{rt}` {rts.get('steps', 0)}步 (均{avg_t} / {avg_d})")
+            lines.append(f"\n> ℹ️ Review 分层分布: {' | '.join(rt_parts)}")
+
+            cur_tb = cur_ch.get('tier_breakdown') or {}
+            base_tb = (base_ch or {}).get('tier_breakdown') or {}
+            lines.extend([
+                '',
+                '| 任务分层 (A/B/C) | 轮次 | 中位耗时 (P90) | 中位非缓存Token | Gemini 稀缺池占比 | 基线 (轮次 / 中位耗时 / Gemini占比) |',
+                '|---|---:|---:|---:|---:|---:|',
+            ])
+            for t_key in ('A', 'B', 'C'):
+                ct = cur_tb.get(t_key) or {}
+                bt = base_tb.get(t_key) or {}
+                c_med = _fmt_val(ct.get('median_wall_min'), 'min')
+                c_p90 = _fmt_val(ct.get('p90_wall_min'), 'min')
+                c_utok = _fmt_val(ct.get('median_uncached_tokens'), 'int')
+                c_gshare = _fmt_val(ct.get('gemini_scarce_share'), 'pct')
+                if base_ch is not None:
+                    b_summary = (
+                        f"{bt.get('turns', 0)} / {_fmt_val(bt.get('median_wall_min'), 'min')} / "
+                        f"{_fmt_val(bt.get('gemini_scarce_share'), 'pct')}"
+                    )
+                else:
+                    b_summary = '-'
+                lines.append(
+                    f"| Tier {t_key} | {ct.get('turns', 0)} | {c_med} ({c_p90}) | "
+                    f"{c_utok} | {c_gshare} | {b_summary} |"
+                )
 
     return '\n'.join(lines) + '\n'
 
