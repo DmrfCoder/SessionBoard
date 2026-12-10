@@ -36792,7 +36792,7 @@ function renderWorktreeDetail(task){
   const job=wt?.latest_integration_job;
   rememberWorktreeIntegrationJob(state,job);
   const statusKey=JSON.stringify([wt?.session_id,wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,wt?.meta?.merged_head,
-    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.deferred_deploy?.at,
+    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.meta?.merged_at,wt?.deferred_deploy?.at,
     job?.job_id,job?.state,job?.updated_at,wt?.repo_lease?.holder_id,
     wt?.deploy_handoff?.state,wt?.deploy_handoff?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
@@ -36971,6 +36971,33 @@ function requestWorktreeIntegrationAction(state,action,payload){
     if(merge)await finishWorktreeMerge(state,data,false);
     else await refreshAfterWorktreeAction(state,data,resolve?'已派发当前隔离会话解冲突并复测。':'已跳过本轮自动合回。')
   })
+}
+
+function worktreeMergedTimestamp(wt,autoMerge,job){
+  const raw=wt?.meta?.merged_at
+    ||(autoMerge?.state==='merged'?autoMerge.at:null)
+    ||(['merged','deployed'].includes(job?.state)?(job.merged_at||job.updated_at):null)
+    ||(wt?.status==='merged'?wt.updated_at:null);
+  const num=Number(raw);
+  if(!Number.isFinite(num)||num<=0)return null;
+  return num<1e12?num*1000:num;
+}
+
+function formatWorktreeMergedTime(ms){
+  if(!Number.isFinite(ms)||ms<=0)return '';
+  if(typeof formatMessageTime==='function'){
+    const formatted=formatMessageTime(ms);
+    if(formatted)return formatted;
+  }
+  const d=new Date(ms);
+  if(!Number.isFinite(d.getTime()))return '';
+  const pad=n=>String(n).padStart(2,'0');
+  const now=new Date();
+  const time=pad(d.getHours())+':'+pad(d.getMinutes());
+  if(d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth()&&d.getDate()===now.getDate()){
+    return '今天 '+time;
+  }
+  return pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+time;
 }
 
 function worktreeDeployBlockerText(message,deploySessionId){
@@ -37414,9 +37441,17 @@ function drawWorktreeDetail(state){
       return button
     };
     if(merging||isMerged){
-      const label=merging?'正在自动合回 '+targetBranch+'…':'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'');
+      const mergedMs=!merging&&isMerged?worktreeMergedTimestamp(wt,autoMerge,job):null;
+      const mergedTimeText=mergedMs?formatWorktreeMergedTime(mergedMs):'';
+      const label=merging
+        ?'正在自动合回 '+targetBranch+'…'
+        :'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'')+(mergedTimeText?' · '+mergedTimeText:'');
       const result=worktreeNode('span',label,
         'worktree-badge worktree-auto-merge-result'+(!merging&&isMerged?' worktree-auto-merge-success':''));
+      if(mergedMs){
+        const d=new Date(mergedMs);
+        if(Number.isFinite(d.getTime()))result.title='合回时间：'+d.toLocaleString('zh-CN',{hour12:false});
+      }
       result.setAttribute('role','status');
       summary.append(result)
     }
