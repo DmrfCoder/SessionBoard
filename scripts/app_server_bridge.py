@@ -987,7 +987,7 @@ class AppServerBridge:
         with self._question_lock:
             return str(question_id) in self._expired_question_ids
 
-    def answer_question(self, payload):
+    def answer_question(self, payload, *, before_sync_reply=None):
         if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict):
             raise ValueError("答案格式不正确")
         with self._question_lock:
@@ -1053,6 +1053,11 @@ class AppServerBridge:
             })
             self.changed(status="running", awaiting_question=False)
             return {"ok": True, "resolved": True, "notice": "答案已提交，任务继续执行"}
+        if callable(before_sync_reply):
+            try:
+                before_sync_reply(group, cleaned)
+            except Exception:
+                pass
         try:
             self.question_reply.put_nowait(cleaned)
         except queue.Full as exc:
