@@ -479,3 +479,155 @@ class AntigravityTranscriptAndArchiveTests(unittest.TestCase):
             'conversationId': OTHER_NATIVE, 'annotations': {'archived': False},
         })
         self.assertNotIn(OTHER_NATIVE, archived)
+
+    def test_cancel_antigravity_invocation_sends_codeium_csrf_header(self):
+        captured = {}
+
+        class FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        def fake_urlopen(req, timeout=2.5):
+            captured['url'] = req.full_url
+            captured['headers'] = {k.lower(): v for k, v in req.header_items()}
+            captured['body'] = json.loads(req.data.decode('utf-8'))
+            return FakeResp()
+
+        hubs = [{'http_port': 50466, 'csrf_token': 'secret-csrf-token'}]
+        with patch.object(app, 'ANTIGRAVITY_DIRECT_HUB_ENABLED', True), \
+                patch.object(app, 'discover_local_hubs', return_value=hubs), \
+                patch.object(app, 'order_hubs_for_conversation', return_value=hubs), \
+                patch.object(app, '_discover_all_daemon_hubs', return_value=[]):
+            ok = app.cancel_antigravity_invocation(OTHER_NATIVE, urlopen=fake_urlopen)
+        self.assertTrue(ok)
+        self.assertEqual(
+            captured['url'],
+            'http://127.0.0.1:50466/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation',
+        )
+        self.assertEqual(captured['headers'].get('x-codeium-csrf-token'), 'secret-csrf-token')
+        self.assertEqual(captured['headers'].get('x-antigravity-csrf-token'), 'secret-csrf-token')
+        self.assertEqual(captured['body'], {'cascadeId': OTHER_NATIVE})
+
+
+class InactiveTeamDesktopQuestionResumeTests(unittest.TestCase):
+    def setUp(self):
+        http_tests.AntigravityHttpTests.setUp(self)
+        self.patches = ExitStack()
+        self.addCleanup(self.patches.close)
+        self.gemini = self.root / 'gemini'
+        self.patches.enter_context(patch.object(antigravity_sessions, 'GEMINI_HOME', self.gemini))
+        self.patches.enter_context(patch.object(antigravity_launch, 'resolve_agy', return_value=None))
+
+    hook = http_tests.AntigravityHttpTests.hook
+    browser = http_tests.AntigravityHttpTests.browser
+    transcript = AntigravityDesktopTakeoverTests.transcript
+    desktop_question = AntigravityDesktopTakeoverTests.desktop_question
+    answer = AntigravityDesktopTakeoverTests.answer
+    app_ready = AntigravityDesktopTakeoverTests.app_ready
+
+    def test_answering_stopped_or_failed_team_worker_resumes_team_attached_to_worker(self):
+        cases = (
+            ('stopped', '3-1', self.native, 'd2b2c3d4-e5f6-4789-89ab-cdef01234567'),
+            ('failed', '2-2', OTHER_NATIVE, 'e2b2c3d4-e5f6-4789-89ab-cdef01234567'),
+        )
+        for team_status, role_id, native_id, root in cases:
+            with self.subTest(team_status=team_status):
+                worker, path = self.desktop_question(native_id)
+                cfg = teams.validate_team_config(teams.tiered_dev_preset())
+                self.board.sessions[root] = {
+                    'session_id': root, 'provider': 'antigravity', 'status': 'completed',
+                    'is_team_root': True, 'cwd': str(self.root), 'title': '测试协同',
+                }
+                teams.enable_team_session(root, cfg, virtual_root=True)
+                teams.bind_worker_session(root, role_id, worker, 'antigravity', native_id)
+                teams.update_team_state(
+                    root,
+                    status=team_status,
+                    active_role_id=None,
+                    active_worker_sid=None,
+                    last_user_prompt='原始协同目标',
+                    last_error='协同任务已停止' if team_status == 'stopped' else 'Tower 服务重启时任务已超过自动恢复时效窗口',
+                )
+                self.app_ready()
+                _, data = self.browser('GET', f'/api/sessions/{root}/questions')
+                card = data['pending'][0]
+                captured_resume = {}
+
+                def fake_start_team_turn(board, root_sid, **kwargs):
+                    captured_resume['root_sid'] = root_sid
+                    captured_resume['kwargs'] = kwargs
+                    return 'team_req_resumed'
+
+                def cancel(_native_id):
+                    self.hook('Stop', conversationId=native_id, transcriptPath=str(path),
+                              terminationReason='USER_CANCELED', fullyIdle=True)
+                    return True
+
+                with patch.object(handler, 'cancel_antigravity_invocation', side_effect=cancel), \
+                        patch.object(handler, 'dispatch_antigravity_sidecar_followup') as dispatch, \
+                        patch.object(team_orchestrator, 'start_team_turn', side_effect=fake_start_team_turn):
+                    status, result = self.answer(root, card['id'])
+                self.assertEqual(status, 200, result)
+                dispatch.assert_called_once()
+                self.assertEqual(captured_resume.get('root_sid'), root)
+                kwargs = captured_resume['kwargs']
+                self.assertTrue(kwargs['resume_checkpoint'])
+                self.assertFalse(kwargs['record_user_entry'])
+                cp = kwargs['override_checkpoint']
+                self.assertEqual(cp['kind'], 'desktop_question_resume')
+                self.assertEqual(cp['dynamic_resume_role_id'], role_id)
+                self.assertIsNone(cp['dynamic_coordinator_role_id'])
+                self.assertEqual(cp['user_goal'], '原始协同目标')
+                self.assertEqual(cp['turn_commitment'], teams.TURN_COMMITMENT_AUTHORIZED)
+                att = cp['worker_attaches'][role_id]
+                self.assertEqual(att['worker_sid'], worker)
+                self.assertEqual(att['host'], 'antigravity')
+                self.assertTrue(att['live_in_process'])
+
+    def test_try_attach_inflight_worker_live_in_process_skips_stale_idle_probe_and_preserves_native_id(self):
+        worker, _ = self.desktop_question()
+        root = 'f2b2c3d4-e5f6-4789-89ab-cdef01234567'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = next(r for r in cfg['roles'] if r['id'] == '3-1')
+        self.board.sessions[root] = {
+            'session_id': root, 'provider': 'antigravity', 'status': 'running',
+            'is_team_root': True, 'cwd': str(self.root), 'title': '测试协同',
+        }
+        teams.enable_team_session(root, cfg, virtual_root=True)
+        teams.bind_worker_session(root, '3-1', worker, 'antigravity', self.native)
+        with self.board.lock:
+            self.board.sessions[worker]['status'] = 'completed'
+            self.board.followups[worker] = {'status': 'starting'}
+        attach_info = {
+            'worker_sid': worker,
+            'baseline_count': 1,
+            'host': 'antigravity',
+            'harness': 'app',
+            'dispatched_at': time.time(),
+            'live_in_process': True,
+        }
+        stop = threading.Event()
+        with patch.object(team_orchestrator, '_probe_antigravity_worker_status') as probe, \
+                patch.object(team_orchestrator, '_await_worker_reply', return_value='已按确认方案完成') as await_reply, \
+                patch.object(team_orchestrator, '_apply_aiden_gemini_override') as aiden_override:
+            res = team_orchestrator._execute_role_step(
+                self.board,
+                root,
+                cfg,
+                role,
+                '原始协同目标',
+                step_index=1,
+                total_steps=None,
+                user_goal='原始协同目标',
+                stop_event=stop,
+                resume_attach=attach_info,
+            )
+        aiden_override.assert_not_called()
+        probe.assert_not_called()
+        await_reply.assert_called_once()
+        self.assertEqual(res['worker_sid'], worker)
+        self.assertEqual(res['raw_reply'], '已按确认方案完成')
+        bound = teams.get_team_session(root)['workers']['3-1']
+        self.assertEqual(bound['worker_session_id'], worker)
+        self.assertEqual(bound['native_session_id'], self.native)

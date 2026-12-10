@@ -1,6 +1,7 @@
 """The Antigravity desktop app as a follow-up channel: direct local hub (`agentapi`) discovery and
 presence-lock routing, background app wake, Sidecar fallback queue, and new-conversation binding."""
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -1195,6 +1196,7 @@ def cancel_antigravity_invocation(
             headers={
                 'Content-Type': 'application/json',
                 'Connect-Protocol-Version': '1',
+                'x-codeium-csrf-token': csrf_token,
                 'x-antigravity-csrf-token': csrf_token,
             },
             method='POST',
@@ -1203,7 +1205,13 @@ def cancel_antigravity_invocation(
             with urlopen(req, timeout=timeout) as resp:
                 if 200 <= getattr(resp, 'status', 200) < 300:
                     return True
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                'CancelCascadeInvocation failed for %s on hub port %s: %s',
+                conv_id,
+                http_port,
+                exc,
+            )
             continue
     return False
 

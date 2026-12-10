@@ -2,6 +2,7 @@
 answers, stop, settings, approvals, follow-ups and the Antigravity plugin's hooks and waits."""
 from contextlib import nullcontext
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -288,6 +289,16 @@ class AntigravityHandlers:
         if not use_app and not antigravity_launch.resolve_agy():
             self.send_json(503, {'error': 'Antigravity 桌面桥接离线且本机未找到 agy CLI，请打开 Antigravity 后重试'})
             return
+        team_root_sid = _teams.root_for_worker_session(session_id) or (
+            session_id if _teams.is_team_session(session_id) else None
+        )
+        pre_baseline_count = 0
+        if team_root_sid:
+            try:
+                from tatai.core.transcripts import read_raw_host_transcript
+                pre_baseline_count = len((read_raw_host_transcript(self.server, session_id) or {}).get('messages') or [])
+            except Exception:
+                pre_baseline_count = 0
         try:
             queued_for_app = self._continue_antigravity_desktop_answer(
                 session_id, task, takeover, step_index, request_id, clean_reply, raw_prompt,
@@ -306,6 +317,23 @@ class AntigravityHandlers:
             )
         except Exception:
             pass
+        team_resumed = False
+        if team_root_sid:
+            try:
+                from tatai.core import team_orchestrator as _team_orch
+                team_resumed = bool(_team_orch.resume_team_for_answered_desktop_worker(
+                    self.server,
+                    team_root_sid,
+                    session_id,
+                    baseline_count=pre_baseline_count,
+                    harness='app' if queued_for_app else 'cli',
+                ))
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    'Unable to resume inactive team %s after desktop question answer for worker %s',
+                    team_root_sid,
+                    session_id,
+                )
         svc = getattr(self.server, '_feishu_service', None)
         if svc is not None:
             svc.notify_question_answered(session_id)
@@ -315,9 +343,11 @@ class AntigravityHandlers:
                 self.server.event_seq = getattr(self.server, 'event_seq', 0) + 1
                 events.notify_all()
         if queued_for_app:
-            self.send_json(200, {'ok': True, 'resolved': False, 'notice': '答案已提交，等待 Antigravity 桌面端接收'})
+            notice = '答案已提交，已自动恢复协同并等待 Antigravity 桌面端接收' if team_resumed else '答案已提交，等待 Antigravity 桌面端接收'
+            self.send_json(200, {'ok': True, 'resolved': False, 'notice': notice})
         else:
-            self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，已自动继承上下文继续执行'})
+            notice = '答案已提交，已自动恢复协同继续执行' if team_resumed else '答案已提交，已自动继承上下文继续执行'
+            self.send_json(200, {'ok': True, 'resolved': True, 'notice': notice})
 
     def _continue_antigravity_desktop_answer(
         self, sid, task, takeover, step_index, request_id, clean_reply, raw_prompt,

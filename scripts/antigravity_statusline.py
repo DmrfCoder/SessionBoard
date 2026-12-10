@@ -410,6 +410,7 @@ def sample_from_local_hub(usage_file, *, home=None, timeout=2.5, urlopen=None, n
             headers={
                 'Content-Type': 'application/json',
                 'Connect-Protocol-Version': '1',
+                'x-codeium-csrf-token': hub['csrf_token'],
                 'x-antigravity-csrf-token': hub['csrf_token'],
             },
             method='POST',

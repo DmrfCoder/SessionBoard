@@ -166,6 +166,7 @@ class AntigravityStatuslineTests(unittest.TestCase):
             captured['url'],
             'http://127.0.0.1:60203/exa.language_server_pb.LanguageServerService/GetUserStatus',
         )
+        self.assertEqual(captured['headers'].get('x-codeium-csrf-token'), 'csrf-secret-token')
         self.assertEqual(captured['headers'].get('x-antigravity-csrf-token'), 'csrf-secret-token')
         self.assertEqual(captured['headers'].get('connect-protocol-version'), '1')
         saved = agy_sl.read_plan_usage(self.usage)

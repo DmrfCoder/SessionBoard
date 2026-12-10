@@ -5071,9 +5071,13 @@ def _try_attach_inflight_worker(
         return None, None, 0, None, False
     with board.lock:
         wtask = dict(board.sessions.get(worker_sid) or {})
+        wfstate = dict(board.followups.get(worker_sid) or {})
+        in_takeover = bool(active_antigravity_desktop_takeover(board, worker_sid))
+    live_in_process = bool(attach_info.get('live_in_process'))
+    f_busy = wfstate.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}
     t_status = wtask.get('status')
     # 1. If the worker turn already finished and wrote a final assistant reply on disk, harvest it directly.
-    if t_status != 'running':
+    if t_status != 'running' and not (live_in_process and (in_takeover or f_busy)):
         try:
             finished_reply = _extract_latest_assistant_reply(
                 board, worker_sid, baseline, flush_wait=0.0, final_only=True,
@@ -5084,7 +5088,7 @@ def _try_attach_inflight_worker(
             return finished_reply, worker_sid, baseline, attach_harness, True
         return None, None, 0, None, False
     # 1b. Pre-restart `running` status on an Antigravity App worker may be stale if the desktop conversation is already idle.
-    if attach_host == 'antigravity' and attach_harness == 'app':
+    if attach_host == 'antigravity' and attach_harness == 'app' and not (live_in_process and (in_takeover or f_busy)):
         native_id = str(wtask.get('native_session_id') or '').strip()
         transcripts = getattr(board, 'antigravity_transcripts', None) or {}
         transcript_hint = transcripts.get(worker_sid) or (transcripts.get(native_id) if native_id else None)
@@ -5111,7 +5115,7 @@ def _try_attach_inflight_worker(
                     sess['last_event'] = 'restart_stale_cleared'
             return None, None, 0, None, False
     # 2. If a desktop-native worker is still running in its host app, attach and wait instead of re-sending.
-    if attach_harness != 'app' and attach_host != 'trae':
+    if attach_harness != 'app' and attach_host != 'trae' and not live_in_process:
         return None, None, 0, None, False
     if parallel_group:
         _update_parallel_role_slot(
@@ -5343,7 +5347,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         and (kwargs.get('dynamic_controller') or kwargs.get('allow_delegation'))
     )
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
-    if not (isinstance(attach, dict) and attach.get('failover')):
+    if not (isinstance(attach, dict) and (attach.get('failover') or attach.get('live_in_process'))):
         role = _apply_aiden_gemini_override(
             role, effort_override=kwargs.get('effort_override'), workflow_actor=bound_workflow_actor,
         )
@@ -6201,8 +6205,14 @@ def _execute_role_attempt(
                 baseline_count = att_base
                 actual_harness = att_harness or actual_harness
                 if worker_sid:
+                    with board.lock:
+                        att_native_id = (board.sessions.get(worker_sid) or {}).get('native_session_id')
                     teams.bind_worker_session(
-                        root_sid, binding_role_id, worker_sid, role['host'], worker_sid,
+                        root_sid,
+                        binding_role_id,
+                        worker_sid,
+                        role['host'],
+                        att_native_id or (existing_worker or {}).get('native_session_id') or worker_sid,
                         app_model=resume_attach.get('app_model'),
                     )
         if attached:
@@ -11856,6 +11866,7 @@ def start_team_turn(
     user_meta=None,
     require_idle=False,
     workflow_actor_sid=None,
+    override_checkpoint=None,
 ):
     """Start an asynchronous Multi-Agent orchestration turn on `root_session_id`."""
     info = teams.get_team_session(root_session_id)
@@ -11872,7 +11883,7 @@ def start_team_turn(
         if not current or state.get('enabled', True) is not True:
             raise RuntimeError('该会话未启用多 Agent 协同编队')
         paused = state.get('status') == 'paused_checkpoint'
-        checkpoint = state.get('checkpoint') if paused else None
+        checkpoint = dict(override_checkpoint) if isinstance(override_checkpoint, dict) else (state.get('checkpoint') if paused else None)
         if expected_checkpoint_id is not None and (checkpoint or {}).get('checkpoint_id') != expected_checkpoint_id:
             raise TeamBusyError('该暂停检查点已变化，请刷新会话状态')
         if auto_resume_until is not None and (
@@ -12108,7 +12119,7 @@ def start_team_turn(
         with board.lock:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
-            if checkpoint.get('kind') in {'service_restart', 'design_confirm'} and (resume_checkpoint or is_design_cp_reply):
+            if checkpoint.get('kind') in {'service_restart', 'design_confirm', 'desktop_question_resume'} and (resume_checkpoint or is_design_cp_reply):
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
             if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
@@ -12337,7 +12348,7 @@ def start_team_turn(
                         convergence_state = None
                     saved_attaches = (
                         dict(cp.get('worker_attaches') or {})
-                        if checkpoint_kind == 'service_restart' and isinstance(cp.get('worker_attaches'), dict) else {}
+                        if checkpoint_kind in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
                     )
                     dyn_role = next(
                         (r for r in cur_roles if r['id'] == cp['dynamic_resume_role_id']),
@@ -12447,7 +12458,7 @@ def start_team_turn(
                         worker_executor=worker_executor,
                         resume_worker_attaches=(
                             dict(cp.get('worker_attaches') or {})
-                            if cp.get('kind') == 'service_restart' and isinstance(cp.get('worker_attaches'), dict) else None
+                            if cp.get('kind') in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
                         ),
                     )
             else:
@@ -12713,6 +12724,122 @@ def start_team_turn(
                           preserve_business_activity=is_worktree_conflict)
         raise
     return req_id
+
+
+def resume_team_for_answered_desktop_worker(
+    board,
+    root_session_id,
+    worker_sid,
+    *,
+    baseline_count=0,
+    harness='app',
+):
+    """Attach an inactive team orchestrator to a worker resumed by a board desktop-question answer."""
+    if not root_session_id or not worker_sid or is_team_run_active(root_session_id):
+        return False
+    with board.lock:
+        if root_session_id not in board.sessions:
+            return False
+    info = teams.get_team_session(root_session_id)
+    if not info:
+        return False
+    state = info.get('state') or {}
+    if state.get('enabled', True) is not True or state.get('status') == 'running':
+        return False
+    cfg = info.get('config') or {}
+    roles = cfg.get('roles') or []
+    if not roles:
+        return False
+    role_id = None
+    for rid, worker in (info.get('workers') or {}).items():
+        if isinstance(worker, dict) and worker.get('worker_session_id') == worker_sid:
+            role_id = rid
+            break
+    if not role_id:
+        return False
+    base_rid = teams.base_role_id(role_id)
+    role = next((r for r in roles if r.get('id') == role_id), None) or next(
+        (r for r in roles if r.get('id') == base_rid), None,
+    )
+    if role is None:
+        return False
+    attach_key = _worker_attach_key(role['id'])
+    attach_entry = {
+        'worker_sid': worker_sid,
+        'baseline_count': max(0, int(baseline_count or 0)),
+        'host': 'antigravity',
+        'harness': harness or 'app',
+        'dispatched_at': time.time(),
+        'live_in_process': True,
+    }
+    existing_cp = (
+        state.get('checkpoint')
+        if state.get('status') == 'paused_checkpoint' and isinstance(state.get('checkpoint'), dict)
+        else None
+    )
+    if (
+        existing_cp is not None
+        and existing_cp.get('kind') == 'service_restart'
+        and existing_cp.get('dynamic_resume_role_id') == role['id']
+    ):
+        resume_cp = dict(existing_cp)
+        attaches = dict(resume_cp.get('worker_attaches') or {})
+        attaches[attach_key] = attach_entry
+        resume_cp['worker_attaches'] = attaches
+        resume_cp['kind'] = 'desktop_question_resume'
+        resume_cp.setdefault('turn_commitment', teams.TURN_COMMITMENT_AUTHORIZED)
+    else:
+        user_goal = (state.get('last_user_prompt') or '').strip()
+        if not user_goal:
+            entries = teams.list_ledger_entries(root_session_id)
+            last_user = next((e for e in reversed(entries) if e.get('entry_kind') == 'user'), None)
+            user_goal = (last_user.get('text') or '').strip() if last_user else ''
+        fallback_goal = user_goal or '请按用户在看板问题卡片中的选择继续执行。'
+        if cfg.get('mode') == 'pipeline':
+            role_idx = next((idx for idx, r in enumerate(roles) if r.get('id') == role['id']), 0)
+            resume_cp = {
+                'kind': 'desktop_question_resume',
+                'next_stage_index': role_idx,
+                'pending_instruction': fallback_goal,
+                'user_goal': fallback_goal,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': False,
+                'worker_attaches': {attach_key: attach_entry},
+            }
+        else:
+            coord_id = teams.coordinator_role_id(cfg)
+            entry_id = teams.entry_role_id(cfg)
+            is_controller = role['id'] in {coord_id, entry_id} or bool(role.get('can_delegate'))
+            resume_cp = {
+                'kind': 'desktop_question_resume',
+                'dynamic_resume_role_id': role['id'],
+                'dynamic_coordinator_role_id': None if is_controller else coord_id,
+                'escalated_to_coordinator': (role['id'] == coord_id and role['id'] != entry_id) or not is_controller,
+                'dynamic_handoff_logged': True,
+                'dynamic_hops': max(0, int(state.get('hop_count') or 0)),
+                'dynamic_budget_hops': max(0, int(state.get('budget_hop_count') or state.get('hop_count') or 0)),
+                'pending_instruction': fallback_goal,
+                'user_goal': fallback_goal,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': True,
+                'design_confirmed_by_checkpoint': False,
+                'worker_attaches': {attach_key: attach_entry},
+            }
+    try:
+        start_team_turn(
+            board,
+            root_session_id,
+            prompt='',
+            resume_checkpoint=True,
+            override_checkpoint=resume_cp,
+            record_user_entry=False,
+        )
+    except TeamBusyError:
+        return False
+    return True
 
 
 def _abort_team_start(board, root_session_id, req_id, stop_event, error, *, preserve_business_activity=False):
