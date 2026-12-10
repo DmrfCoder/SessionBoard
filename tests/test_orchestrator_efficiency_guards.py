@@ -573,6 +573,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
     def test_entry_2_2_closing_after_delegated_code_is_bounced_to_independent_review_before_gate(self):
         root_sid = 'entry-review-guard-1'
         cfg, roles = self._init_tiered_session(root_sid)
+        cfg['auto_chain'] = False
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '修复消息缓存保护逻辑')
 
         calls = []

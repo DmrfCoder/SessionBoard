@@ -134,27 +134,27 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
             review_history={},
         )
 
-        self.assertEqual(len(expanded), 3)
+        self.assertEqual(len(expanded), 2)
         all_sharded_files = []
+        shard_sets = []
         for idx, item in enumerate(expanded):
             role, brief, _, _, _, _, p_meta, r_meta = item
             self.assertEqual(role['id'], '2-2')
             self.assertEqual(p_meta['slice'], f'agenttask-p{idx + 1}')
-            self.assertEqual(len(p_meta['scope']), 6)
+            self.assertEqual(len(p_meta['scope']), 9)
             self.assertTrue(r_meta['auto_sharded_review'])
-            self.assertEqual(r_meta['auto_review_shards'], 3)
-            self.assertIn(f'第 {idx + 1}/3 片', brief)
-            self.assertIn('共 6 个文件', brief)
-            # Every source file must be paired with its *_test.go in the same shard.
+            self.assertEqual(r_meta['auto_review_shards'], 2)
+            self.assertIn(f'第 {idx + 1}/2 片', brief)
             shard_set = set(p_meta['scope'])
-            for path in shard_set:
-                if path.endswith('_test.go'):
-                    self.assertIn(path.replace('_test.go', '.go'), shard_set)
-                elif path.endswith('.go'):
-                    self.assertIn(path.replace('.go', '_test.go'), shard_set)
             self.assertNotIn('other/unrelated.go', shard_set)
+            shard_sets.append(shard_set)
             all_sharded_files.extend(p_meta['scope'])
 
+        # Separate prod .go files from low-risk _test.go files across the 2 shards.
+        prod_expected = {p for p in go_files if not p.endswith('_test.go')}
+        test_expected = {p for p in go_files if p.endswith('_test.go')}
+        self.assertIn(prod_expected, shard_sets)
+        self.assertIn(test_expected, shard_sets)
         self.assertEqual(len(all_sharded_files), 18)
         self.assertEqual(set(all_sharded_files), set(go_files))
 
@@ -238,7 +238,7 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
         root_sid = 'auto-shard-lines'
         _, roles = self._setup_team(root_sid)
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查大 diff')
-        files = self._write_go_pairs('internal/heavy', 3, lines_per_file=100)  # 6 files, > 600 lines
+        files = self._write_go_pairs('internal/heavy', 3, lines_per_file=160)  # 6 files, > 960 lines (> 800 cap)
         teams.append_ledger_entry(
             root_sid, 'role_reply', '实现完毕', role_id='2-1',
             meta={'permission_mode': 'write', 'action_mode': 'code', 'changed_files': files},
@@ -260,6 +260,7 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
         self._init_git_repo()
         root_sid = 'auto-shard-e2e'
         cfg, roles = self._setup_team(root_sid)
+        cfg['auto_chain'] = False
         turn_seq = teams.append_ledger_entry(root_sid, 'user', '实现并审查 bulk 模块')
         state = {'step': 0, 'bulk_files': []}
 
@@ -272,8 +273,8 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
                     return '<tower-delegate to="2-2" mode="review" slice="bulk" scope="internal/bulk">审查 bulk</tower-delegate>', 'coord-1'
                 return '全部实现和并行分片审查已完成。', 'coord-1'
             if role['id'] == '2-1':
-                state['bulk_files'] = self._write_go_pairs('internal/bulk', 6)  # 12 files > 8
-                return '已完成 bulk 模块 12 个文件。', 'coder-1'
+                state['bulk_files'] = self._write_go_pairs('internal/bulk', 7)  # 14 files > 12
+                return '已完成 bulk 模块 14 个文件。', 'coder-1'
             return '本片审查通过 <tower-verdict status="PASS">PASS</tower-verdict>', f"rev-{role.get('worker_binding_role_id', 'x')}"
 
         with patch.object(final_gate, 'evaluate', return_value={

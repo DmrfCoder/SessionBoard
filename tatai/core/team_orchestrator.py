@@ -40,7 +40,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, team_policy, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -4347,6 +4347,7 @@ def _role_routing_metadata(role, phase_label=''):
         **({'aiden_gemini_origin_host': role['aiden_gemini_origin_host']} if role.get('aiden_gemini_origin_host') else {}),
         **({'aiden_gemini_fallback_from': role['aiden_gemini_fallback_from']} if role.get('aiden_gemini_fallback_from') else {}),
         **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
+        **({'auto_chained_from': role['auto_chained_from']} if role.get('auto_chained_from') else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
         }} if failover_from else {}),
@@ -8691,6 +8692,7 @@ def _normalize_routing_meta(raw):
     action = teams.normalize_action_mode(raw.get('action_mode'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
     esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
+    auto_chained_from = ' '.join(str(raw.get('auto_chained_from') or '').split())[:64].strip()
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
@@ -8699,6 +8701,7 @@ def _normalize_routing_meta(raw):
         **({'escalation_reason': esc_reason} if esc_reason else {}),
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
+        **({'auto_chained_from': auto_chained_from} if auto_chained_from else {}),
     }
 
 
@@ -8902,42 +8905,7 @@ _MICRO_CODE_PATH_RE = re.compile(
 
 def _is_low_risk_asset_path(path):
     """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
-    clean = re.sub(r'^(?:\./)+', '', str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/'))
-    if not clean or clean.endswith('/'):
-        return False
-    lower = clean.lower()
-    basename = clean.rsplit('/', 1)[-1]
-    lower_base = basename.lower()
-    in_test_dir = (
-        lower.startswith('tests/')
-        or '/tests/' in lower
-        or lower.startswith('__tests__/')
-        or '/__tests__/' in lower
-    )
-    is_readme_or_changelog = lower_base.startswith(('readme', 'changelog'))
-    if '.' not in basename and not in_test_dir and not is_readme_or_changelog:
-        return False
-    if (
-        final_gate._HIGH_RISK_DIRECTORY.search(lower)
-        or final_gate.is_high_risk_path(clean)
-        or final_gate.has_sensitive_changes([clean])
-    ):
-        return False
-    if in_test_dir:
-        return True
-    if '.' not in basename and is_readme_or_changelog:
-        return True
-    if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
-        return True
-    if '.test.' in lower_base or '.spec.' in lower_base:
-        return True
-    if basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
-        return True
-    if lower_base.endswith(_LOW_RISK_DOC_EXTS) or lower_base.endswith(_LOW_RISK_STYLE_EXTS):
-        return True
-    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
-        return True
-    return False
+    return team_policy.is_low_risk_asset_path(path, allow_svg_and_readme=True)
 
 
 def _is_low_risk_micro_code_path(path):
@@ -9036,71 +9004,22 @@ def _is_aiden_code_rework(
     return False
 
 
-_LEGACY_TIERED_RESEARCH_ROUTE = {
-    'mode': 'custom',
-    'host': 'antigravity',
-    'harness': 'auto',
-    'model': 'gemini-4-neon-medium',
-    'effort': 'medium',
-}
+_LEGACY_TIERED_RESEARCH_ROUTE = team_policy.LEGACY_TIERED_RESEARCH_ROUTE
 
 
 def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
     """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
-    base_id = teams.base_role_id(routed.get('id') or '')
-    research_route_applied = routed.get('research_route_applied')
-    if action == 'research' and research_route_applied:
-        if base_id == '1-2' and research_route_applied == _LEGACY_TIERED_RESEARCH_ROUTE:
-            route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
-            if (
-                isinstance(route, dict)
-                and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
-                and route.get('model')
-                and _is_codex_cli_available()
-            ):
-                routed['host'] = 'codex'
-                routed['harness'] = 'cli'
-                routed['model'] = route['model']
-                routed['effort'] = 'medium'
-                routed['worker_binding_role_id'] = '1-2#research'
-                routed['research_aiden_offloaded'] = True
-                routed['aiden_route_tier'] = route.get('tier')
-                if route.get('fallback_from'):
-                    routed['aiden_fallback_from'] = route['fallback_from']
-            elif isinstance(route, dict) and (
-                route.get('reason') == 'aiden_gw_unavailable'
-                or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
-            ):
-                routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+    resolved = team_policy.resolve_step_route(
+        routed,
+        action_mode=action,
+        is_rework=is_rework,
+        codex_cli_available=_is_codex_cli_available(),
+    )
+    if isinstance(routed, dict):
+        routed.clear()
+        routed.update(resolved)
         return routed
-
-    if routed.get('host') != 'codex':
-        return routed
-    if base_id not in {'1-2', 'qa'}:
-        return routed
-    current_model = (routed.get('model') or '').strip()
-    if current_model not in {'', 'gpt-6.2-sol'}:
-        return routed
-    if base_id == '1-2' and action == 'code' and bool(is_rework):
-        if app_server_bridge._read_aiden_gw_config():
-            routed['model'] = current_model or 'gpt-6.2-sol'
-            routed['aiden_61_rework_escalated'] = True
-        return routed
-    route = app_server_bridge.resolve_aiden_61_route(official_model=current_model or 'gpt-6.2-sol')
-    if isinstance(route, dict) and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER and route.get('model'):
-        routed['model'] = route['model']
-        routed['aiden_route_tier'] = route.get('tier')
-        if route.get('fallback_from'):
-            routed['aiden_fallback_from'] = route['fallback_from']
-        if base_id == '1-2' and action == 'research':
-            routed['research_aiden_offloaded'] = True
-    elif isinstance(route, dict):
-        if route.get('reason') == 'aiden_gw_unavailable' or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable':
-            routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
-        if route.get('fallback_from'):
-            routed['aiden_route_tier'] = 'official'
-            routed['aiden_fallback_from'] = route['fallback_from']
-    return routed
+    return resolved
 
 
 def _route_dynamic_delegation(
@@ -9162,6 +9081,7 @@ def _route_dynamic_delegation(
         and role['id'] == '2-1'
         and explicit_effort not in {'high', 'xhigh', 'max'}
         and explicit_level != '2-1'
+        and routing.get('auto_chained_from') != 'review_revise'
         and team_cfg
     ):
         scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
@@ -9222,6 +9142,8 @@ def _route_dynamic_delegation(
     auto_shards = _safe_nonneg_int(routing.get('auto_review_shards'))
     if auto_shards > 0:
         routed['auto_review_shards'] = auto_shards
+    if routing.get('auto_chained_from'):
+        routed['auto_chained_from'] = routing['auto_chained_from']
     if review_routed_from:
         routed['worker_binding_role_id'] = '2-2#review'
         routed['review_routed_from'] = review_routed_from
@@ -9556,50 +9478,26 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
-    aiden_light_offloaded = False
-    if (
-        review_tier == 'light'
-        and bool(tier_info.get('all_low_risk_assets'))
-        and review_round == 1
-        and not warm_eligible
-        and not effort_override
-        and _is_antigravity_gemini_role(effective_role)
-        and _is_codex_cli_available()
-    ):
-        route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
-        if (
-            isinstance(route, dict)
-            and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
-            and route.get('model')
-        ):
-            base_rid = teams.base_role_id(effective_role.get('id') or '')
-            effective_role.update(
-                host='codex',
-                harness='cli',
-                model=route['model'],
-                effort='medium',
-                permission_mode='read_only',
-                archive_mode='read_only',
-                session_policy='fresh',
-                worker_binding_role_id=f'{base_rid}#review#aiden-light',
-                review_aiden_offloaded=True,
-                aiden_route_tier=route.get('tier'),
-            )
-            if route.get('fallback_from'):
-                effective_role['aiden_fallback_from'] = route['fallback_from']
-            effective_codex = _normalize_codex_model_effort(
-                board, effective_role.get('model'), effective_role.get('effort'),
-            )
-            effective_role.update(
-                model=effective_codex[0] or route['model'],
-                effort=effective_codex[1] or 'medium',
-            )
-            aiden_light_offloaded = True
-        elif isinstance(route, dict) and (
-            route.get('reason') == 'aiden_gw_unavailable'
-            or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
-        ):
-            effective_role['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+    effective_role = team_policy.resolve_step_route(
+        effective_role,
+        action_mode='review',
+        review_tier=review_tier,
+        all_low_risk_assets=bool(tier_info.get('all_low_risk_assets')),
+        review_round=review_round,
+        warm_eligible=warm_eligible,
+        explicit_effort=effort_override,
+        codex_cli_available=_is_codex_cli_available(),
+    )
+    aiden_light_offloaded = bool(effective_role.get('review_aiden_offloaded'))
+    if aiden_light_offloaded:
+        resolved_model = effective_role.get('model')
+        effective_codex = _normalize_codex_model_effort(
+            board, resolved_model, effective_role.get('effort'),
+        )
+        effective_role.update(
+            model=effective_codex[0] or resolved_model,
+            effort=effective_codex[1] or 'medium',
+        )
 
     if not aiden_light_offloaded and recommended_effort == 'medium' and not effort_override:
         if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
@@ -9830,6 +9728,92 @@ def _run_team_subtasks(ctx, handles, run_worker, respond):
             with ctx.lock:
                 ctx.phase = 'settling'
                 ctx.subtasks = []
+
+
+def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
+    """Collect specialist receipt entries from the current turn ledger."""
+    receipt_entries = []
+    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq):
+        if entry.get('entry_kind') != 'role_reply':
+            continue
+        rid = entry.get('role_id') or ''
+        meta = entry.get('meta') or {}
+        if meta.get('delegated_to'):
+            continue
+        is_coord_flag = meta.get('is_coordinator')
+        if is_coord_flag is True:
+            continue
+        if is_coord_flag is None:
+            is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
+            if rid == coordinator_role_id and not is_sub:
+                continue
+        receipt_entries.append(entry)
+    return receipt_entries
+
+
+def _build_auto_chain_wave_payload(wave_steps):
+    """Normalize completed wave steps into the schema expected by `team_policy.decide_auto_chain_next`."""
+    payload = []
+    for step_role, _brief, parallel_meta, sub_res, rev_ctx in wave_steps or ():
+        role = step_role or {}
+        p_meta = parallel_meta or {}
+        res = sub_res or {}
+        reply_meta = dict(res.get('reply_meta') or {})
+        raw_reply = str(res.get('raw_reply') or '')
+        clean_reply = str(res.get('clean_reply') or '')
+        step_status, _ = _step_status_and_progress(raw_reply or clean_reply, reply_meta)
+        has_wait_tag = bool(teams.parse_wait_directive(raw_reply or clean_reply))
+        worker_error = bool(reply_meta.get('worker_error'))
+        blocked_or_waiting = (step_status in {'blocked', 'waiting'}) or has_wait_tag
+        changed_files = _step_changed_files(res)
+        receipt = {
+            'role': role.get('id') or '',
+            'seq': res.get('seq') if isinstance(res.get('seq'), int) else 1,
+            'reply': raw_reply or clean_reply,
+            'changed_files': changed_files,
+            'meta': {
+                key: reply_meta[key]
+                for key in (
+                    'action_mode', 'permission_mode', 'review_gate',
+                    'worker_error', 'verdict', 'step_status',
+                )
+                if key in reply_meta
+            },
+        }
+        has_failure_signal = (
+            worker_error
+            or step_status == 'failed'
+            or bool(final_gate_evidence.extract_receipt_signals([receipt]).get('has_failure_signal'))
+        )
+        slice_label = (
+            teams.normalize_delegate_slice(p_meta.get('slice'))
+            or teams.normalize_delegate_slice(reply_meta.get('slice_label'))
+            or ''
+        )
+        scope_paths = list(
+            teams.normalize_delegate_scope(p_meta.get('scope'))
+            or teams.normalize_delegate_scope(reply_meta.get('scope_paths'))
+            or (rev_ctx or {}).get('reviewed_files')
+            or ()
+        )
+        payload.append({
+            'role_id': role.get('id') or '',
+            'mention': role.get('mention') or '',
+            'host': role.get('host') or reply_meta.get('host') or '',
+            'action_mode': reply_meta.get('action_mode') or role.get('action_mode') or '',
+            'permission_mode': reply_meta.get('permission_mode') or role.get('permission_mode') or '',
+            'review_gate': bool(role.get('review_gate') or reply_meta.get('review_gate')),
+            'changed_files': changed_files,
+            'slice_label': slice_label,
+            'scope_paths': scope_paths,
+            'verdict': res.get('verdict') or reply_meta.get('verdict'),
+            'verdict_reason': res.get('verdict_reason') or '',
+            'clean_reply': clean_reply,
+            'worker_error': worker_error,
+            'blocked_or_waiting': blocked_or_waiting,
+            'has_failure_signal': has_failure_signal,
+        })
+    return payload
 
 
 def _run_dynamic_flow(
@@ -10936,13 +10920,76 @@ def _run_dynamic_flow(
             )
 
         last_executed_role = None
+        auto_rework_count = 0
+        last_wave_steps = []
         design_gate_active = bool(
             design_confirmation_required
             and not design_confirmed
             and not initial_state.get('turn_read_only')
         )
+
+        def _maybe_append_auto_chain():
+            nonlocal auto_rework_count, last_wave_steps
+            if pos < len(delegations) or not last_wave_steps:
+                return
+            completed_wave = last_wave_steps
+            last_wave_steps = []
+            receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+            already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+            next_chain = team_policy.decide_auto_chain_next(
+                wave_steps=_build_auto_chain_wave_payload(completed_wave),
+                team_cfg=team_cfg,
+                current_role=current_role,
+                write_role_ids=write_role_ids,
+                roles=roles_by_id,
+                auto_rework_count=auto_rework_count,
+                max_auto_rework=1,
+                has_remaining_delegations=False,
+                has_unanswered_followups=bool(unanswered_followups),
+                budget_exhausted=(budget_hops >= hop_budget),
+                stage_budget_reached=_stage_budget_reached(),
+                gate_enabled=gate_enabled,
+                already_reviewed_clean=already_reviewed_clean,
+            )
+            if next_chain is None or not roles_by_id.get(next_chain['target_role_id']):
+                return
+            synth_item = (
+                roles_by_id[next_chain['target_role_id']],
+                next_chain['brief'],
+                False,
+                None,
+                False,
+                next_chain.get('verify_mode'),
+                {'scope': list(next_chain.get('scope_paths') or ())},
+                {
+                    'action_mode': next_chain['mode'],
+                    'auto_chained_from': next_chain['auto_chained_from'],
+                },
+            )
+            if next_chain['action'] == 'auto_review':
+                expanded_items = _expand_oversized_review_delegations(
+                    [synth_item],
+                    root_sid=root_sid,
+                    turn_start_seq=turn_start_seq,
+                    cwd=gate_cwd,
+                    turn_start_head=turn_start_head,
+                    review_history=review_history,
+                    write_role_ids=write_role_ids,
+                )
+                delegations.extend(expanded_items)
+                for exp_target, *_, exp_routing in expanded_items:
+                    if (exp_routing or {}).get('action_mode') == 'review':
+                        batch_review_role_ids.add(exp_target['id'])
+            else:
+                if next_chain['action'] == 'auto_rework':
+                    auto_rework_count += 1
+                delegations.append(synth_item)
+                if next_chain['mode'] in {'code', 'ops'}:
+                    batch_write_role_ids.add(next_chain['target_role_id'])
+
         pos = 0
         while pos < len(delegations):
+            last_wave_steps = []
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
             routed_role = _route_item(pos)
             skip_handoff_log = pos in prelogged_indices
@@ -11478,7 +11525,9 @@ def _run_dynamic_flow(
                 role_total_calls[step_role['id']] = prior_calls + 1
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
+                last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
                 pos = batch_end
+                _maybe_append_auto_chain()
                 continue
 
             batch_id = uuid.uuid4().hex[:10]
@@ -11882,7 +11931,9 @@ def _run_dynamic_flow(
                     role_mandates=role_mandates,
                 )
 
+            last_wave_steps = wave_steps
             pos = batch_end
+            _maybe_append_auto_chain()
 
         if unanswered_followups:
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))

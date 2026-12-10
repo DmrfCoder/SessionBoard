@@ -15,7 +15,7 @@ import uuid
 import app_server_bridge
 import claude_launch
 
-from tatai.core import final_gate_evidence, goal_anchor, teams
+from tatai.core import final_gate_evidence, goal_anchor, team_policy, teams
 
 ISSUE_CATEGORIES = ('unmet_criterion', 'hidden_failure', 'scope_shrinkage')
 ISSUE_ACTIONS = ('needs_execution', 'needs_report_fix', 'needs_user_waiver')
@@ -63,22 +63,13 @@ OUTPUT_SCHEMA = _object({
 })
 
 
-_DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc', '.mdx')
-_STYLE_FILE_EXTENSIONS = ('.css', '.scss', '.less')
-_TEST_FILE_NAME = re.compile(r'^test_.*\.py$|(?:_test|\.test|\.spec)\.')
-_LOW_RISK_TEST_NAME_RE = re.compile(r'^(?:test_.*\.py|.+_test\.(?:py|go|rs)|.+\.(?:test|spec)\.[^.]+)$', re.I)
-_LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
-_HIGH_RISK_PATH = re.compile(
-    r'(?<![a-z0-9])(?:'
-    r'auth(?:entication|orization)?|oauth2?|sso|login|tokens?|jwt|permissions?|rbac|acl|polic(?:y|ies)|'
-    r'security|crypto|secrets?|credentials?|sandbox|hook[-_]bridge|'
-    r'pay|payments?|billing|checkout|wallets?|refunds?|invoices?|pricing|subscriptions?|orders?|'
-    r'team[-_]orchestrator|final[-_]gate|guards?|state[-_]machine|migrations?|schemas?|'
-    r'install[-_]app|build[-_]release|deploy(?:ment)?s?|releases?|rollbacks?|dockerfile|'
-    r'docker[-_]compose|k8s|helm|terraform'
-    r')(?![a-z0-9])'
-)
-_HIGH_RISK_DIRECTORY = re.compile(r'(?:^|/)\.github/workflows(?:/|$)')
+_DOC_FILE_EXTENSIONS = team_policy.DOC_FILE_EXTENSIONS
+_STYLE_FILE_EXTENSIONS = team_policy.STYLE_FILE_EXTENSIONS
+_TEST_FILE_NAME = team_policy._TEST_FILE_NAME
+_LOW_RISK_TEST_NAME_RE = team_policy._LOW_RISK_TEST_NAME_RE
+_LOW_RISK_TEST_CASE_SUFFIXES = team_policy._LOW_RISK_TEST_CASE_SUFFIXES
+_HIGH_RISK_PATH = team_policy.HIGH_RISK_PATH_RE
+_HIGH_RISK_DIRECTORY = team_policy.HIGH_RISK_DIRECTORY_RE
 _DELIVERY_CLAUSE_RE = re.compile(
     r'[，,。；;！？?!\n]|(?<=\.)\s+|但是?|不过|却|并(?:且)?(?=(?:仍|尚|暂)?未|没有|还没|无法)|\bbut\b',
     re.IGNORECASE,
@@ -187,20 +178,11 @@ def _nonneg_int(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-# Paths where even a tiny diff must not bypass every independent check (auth, permissions, payments, secrets,
-# state machines, schema migrations, deploy/CI). Matched on path tokens so `author.py` does not hit `auth`.
-_SENSITIVE_PATH_RE = re.compile(
-    r'(?:^|[^a-z0-9])(?:'
-    r'auth|authn|authz|oauth|sso|login|logout|signin|signup|passwords?|credentials?|secrets?|tokens?|jwt|'
-    r'permissions?|acl|rbac|privileges?|policy|policies|security|crypto|encrypt\w*|'
-    r'payments?|billing|checkout|invoices?|refunds?|wallets?|subscriptions?|pricing|orders?|'
-    r'state_?machines?|fsm|migrations?|deploy\w*|\.github|workflows?|dockerfile|k8s|helm|terraform'
-    r')(?:$|[^a-z0-9])'
-)
+_SENSITIVE_PATH_RE = team_policy.SENSITIVE_PATH_RE
 
 
 def _changed_path(path):
-    return str(path).strip().removesuffix(' (已删除/还原)').replace('\\', '/')
+    return team_policy.normalize_changed_path(path)
 
 
 def is_ephemeral_doc_fetch_artifact(path):
@@ -209,72 +191,35 @@ def is_ephemeral_doc_fetch_artifact(path):
 
 
 def _is_doc_or_test_path(path):
-    parts = path.lower().split('/')
-    name = parts[-1]
-    return name.endswith(_DOC_FILE_EXTENSIONS) or 'tests' in parts[:-1] or bool(_TEST_FILE_NAME.search(name))
+    return team_policy.is_doc_or_test_path(path)
 
 
 def has_sensitive_changes(changed_files):
     """Whether any changed path touches auth/permission/payment/secret/state-machine/migration/deploy code."""
-    for path in changed_files or ():
-        path = _changed_path(path)
-        if _is_doc_or_test_path(path):
-            continue
-        # Split camelCase so `AuthService.kt` / `paymentApi.ts` match like `auth_service` / `payment_api`.
-        norm = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', path).lower()
-        if norm and _SENSITIVE_PATH_RE.search(norm):
-            return True
-    return False
+    return team_policy.has_sensitive_changes(changed_files)
 
 
 def _is_pure_doc_changes(changed_files):
-    paths = [str(p).removesuffix(' (已删除/还原)').strip().lower() for p in (changed_files or ()) if str(p).strip()]
-    return bool(paths) and all(path.endswith(_DOC_FILE_EXTENSIONS) for path in paths)
+    return team_policy.is_pure_doc_changes(changed_files)
 
 
 def _is_low_risk_asset_path(path):
     """Return True only for a non-high-risk, non-sensitive doc, stylesheet, static locale, or unit-test file."""
-    norm = re.sub(r'^(?:\./)+', '', _changed_path(path))
-    if not norm or norm.endswith('/'):
-        return False
-    lower = norm.lower()
-    parts = lower.split('/')
-    orig_name = norm.rsplit('/', 1)[-1]
-    lower_name = parts[-1]
-    if _HIGH_RISK_DIRECTORY.search(lower) or is_high_risk_path(norm) or has_sensitive_changes([norm]):
-        return False
-    if lower_name.endswith(_DOC_FILE_EXTENSIONS) or lower_name.endswith(_STYLE_FILE_EXTENSIONS):
-        return True
-    if 'i18n' in parts[:-1] or 'locales' in parts[:-1]:
-        return True
-    if 'tests' in parts[:-1] or '__tests__' in parts[:-1]:
-        return True
-    if _LOW_RISK_TEST_NAME_RE.match(orig_name):
-        return True
-    return any(
-        orig_name.endswith(suffix) and len(orig_name) > len(suffix)
-        for suffix in _LOW_RISK_TEST_CASE_SUFFIXES
-    )
+    return team_policy.is_low_risk_asset_path(path, allow_svg_and_readme=False)
 
 
 def _is_pure_low_risk_asset_changes(changed_files):
     """Return True only when `changed_files` is non-empty and every entry is a pure low-risk asset."""
-    paths = [_changed_path(p) for p in (changed_files or ()) if _changed_path(p)]
-    return bool(paths) and all(_is_low_risk_asset_path(path) for path in paths)
+    return team_policy.is_pure_low_risk_asset_changes(changed_files, allow_svg_and_readme=False)
 
 
 def is_high_risk_path(path):
     """Identify production paths that require a final gate even for a small edit."""
-    path = _changed_path(path)
-    if _is_doc_or_test_path(path):
-        return False
-    # Match whole words, including camel case, so payload.py does not match pay.
-    words = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', path).lower()
-    return bool(_HIGH_RISK_PATH.search(words) or _HIGH_RISK_DIRECTORY.search(path.lower()))
+    return team_policy.is_high_risk_path(path)
 
 
 def has_high_risk_changed_files(changed_files):
-    return any(is_high_risk_path(path) for path in changed_files or ())
+    return team_policy.has_high_risk_changed_files(changed_files)
 
 
 def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full', allow_aiden_full=False):
@@ -307,25 +252,14 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
         'claude': 'opus',
         'antigravity': f'gemini-4-neon-{effort}',
     }[host]
-    selected_model = model or default_model
-    extra = {}
-    if (tier == 'light' or (tier == 'full' and allow_aiden_full)) and host == 'codex' and not model:
-        route_fn = getattr(app_server_bridge, 'resolve_aiden_61_route', None)
-        route = route_fn(official_model=default_model) if callable(route_fn) else None
-        if isinstance(route, dict) and route.get('provider') == 'aiden_gw' and route.get('model'):
-            selected_model = route['model']
-            extra['model_provider'] = 'aiden_gw'
-            if route.get('tier'):
-                extra['aiden_route_tier'] = route['tier']
-            if route.get('fallback_from'):
-                extra['aiden_fallback_from'] = route['fallback_from']
-        elif isinstance(route, dict) and route.get('reason') != 'no_aiden_gw':
-            if route.get('tier'):
-                extra['aiden_route_tier'] = route['tier']
-            if route.get('fallback_from'):
-                extra['aiden_fallback_from'] = route['fallback_from']
-            if route.get('reason') == 'aiden_gw_unavailable':
-                extra['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+    selected_model, extra = team_policy.resolve_gate_abundant_override(
+        host=host,
+        tier=tier,
+        explicit_model=model,
+        default_model=default_model,
+        allow_aiden_full=allow_aiden_full,
+        route_resolver=getattr(app_server_bridge, 'resolve_aiden_61_route', None),
+    )
     return {
         'host': host,
         # Antigravity gates run in the Gemini desktop App (hidden conversation), never its CLI.

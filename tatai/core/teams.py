@@ -1970,6 +1970,7 @@ def validate_team_config(raw):
             raw.get('stage_budget_uncached_tokens'), DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS, 100_000_000,
         ),
         'auto_resume_on_restart': auto_resume_on_restart,
+        **({'auto_chain': raw.get('auto_chain') is not False} if 'auto_chain' in raw else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'research_route': normalize_research_route(raw.get('research_route')),
         'roles': roles,
@@ -5507,11 +5508,12 @@ def build_worker_prompt_with_delta(
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
+    roster_prompt_limit = 25 if is_coordinator else 90
     roster_lines = [
         f"- @{r['mention']}（{r['name']} · {HOST_HARNESS_HINTS.get(r['host'], {}).get('label', r['host'])}"
         + (f" / {r['model']}" if r.get('model') else '')
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
-        + f"）：{(r.get('prompt') or '')[:90]}"
+        + f"）：{(r.get('prompt') or '')[:roster_prompt_limit]}"
         for r in roles
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
@@ -5727,41 +5729,33 @@ def build_worker_prompt_with_delta(
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
     if is_first_line:
-        first_line_protocol = (
-            '一线首接协议：' + _FIRST_LINE_DIRECT_ANSWER
-            + '本单允许写入时，根因明确的 1–2 文件小修与 1–2 文件小 Bug 由你直接修改并跑定向单测，零子 Agent 调度，交由既有终验门禁核对。'
+        researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
+            (r for r in downward_roles if r['id'] == 'researcher'), None,
         )
-        researcher = next((r for r in downward_roles if r['id'] == '1-2'), None)
-        if researcher is None:
-            researcher = next((r for r in downward_roles if r['id'] == 'researcher'), None)
-        if allow_delegation and researcher:
-            heavy_list = [
-                f"@{r['mention']}" for r in downward_roles
-                if r['id'] in {'1-2', 'researcher', 'ops', 'operator', 'qa', 'verifier'}
-            ]
-            heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
-            first_line_protocol += _first_line_research_policy(
-                researcher['mention'], heavy_mentions=heavy_mentions, allow_escalation=allow_escalation,
-            )
-        first_line_protocol += _FIRST_LINE_LIVE_SMALL_TASK_SCOPE
+        light_m = researcher['mention'] if researcher else '1-2'
+        senior = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('permission_mode') == 'write'), None,
+        )
+        senior_m = senior['mention'] if senior else '2-1'
         coord = next((r for r in roles if r['id'] == coord_id), None)
+        coord_m = coord['mention'] if coord else coord_id
+        first_line_protocol = (
+            '一线首接协议：按 A/B/C 扁平路由：'
+            f'A 档直通：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
+            f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）热步自测收口；根因明确 1–2 文件小修允许写入时直接改完自测收口。'
+            f'B 档不升级：常规功能及 ≤8 源码文件的多模块修 Bug（跨 1–2 模块）由你直推：最多 1 波只读摸底，直接派 @{senior_m} 1–3 路均衡并行编码'
+            f'（标 slice/scope，热步自跑定向单测；单片禁塞 >2–3 大核源码；核心/并发/安全/返修用 high，常规明确定点可设 effort="medium"，低风险/测试派 @{light_m}）。'
+        )
         if not allow_escalation:
-            coord_mention = coord['mention'] if coord else coord_id
-            first_line_protocol += (
-                f'本轮禁止向架构总控 @{coord_mention} 升级交棒或直接派单。'
-                '由你保持主控身份，继续统筹允许的委派，或向用户说明结果和阻塞。'
-            )
+            first_line_protocol += f'C 档禁升级：本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单，由你全程统筹或说明阻塞。'
         elif allow_delegation and coord:
             first_line_protocol += (
-                _FIRST_LINE_ESCALATION_POLICY
-                + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，在回复末尾单独输出 '
-                f'<tower-delegate to="{coord["mention"]}" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
-                f'一次性交棒 @{coord["mention"]} 压平 2–3 波并行闭环，让 @{coord["mention"]} 无需重复摸底。'
-                f'本轮仅可升级一次，交棒后由 @{coord["mention"]} 接管到交付。'
-                f'升级任务编码完成后，由 @{coord["mention"]} 以 mode="review" 委派你独立只读审查并回报。'
-                '若用户未直接授权改码、摸底发现前提翻转或跨端协议/Schema 契约变更、或你曾承诺先给方案再改，'
-                '请在升级标签附 confirm_design="true" 与 escalation_reason="premise_flip|cross_boundary_contract|architecture_choice|plan_promised"。'
-                '决定升级交棒的同一回复严禁承诺“马上/立即再回复”。'
+                f'C 档仅架构级才升 @{coord_m}：仅新建独立子系统/架构选型、跨系统协议或 Schema 破坏性重构、'
+                f'≥3 耦合子系统高危并发/安全大改（或点名 @{coord_m}）才升；多文件修 Bug 或拆并行编码禁升。'
+                '最多 1 步只读摸底（禁先派编码或同身份审查），带齐事实/路径/边界末尾单发 '
+                f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
+                '（未授权改码/前提翻转/契约变更/曾承诺先出方案附 confirm_design="true" 与 escalation_reason="..."，'
+                f'禁承诺“马上再回复”）；@{coord_m} 接管至交付并按需派你 mode="review"。'
             )
         parts.append(first_line_protocol)
     elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id:
@@ -5772,128 +5766,74 @@ def build_worker_prompt_with_delta(
         senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
             (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
         )
+        light_m = light_role['mention'] if light_role else '1-2'
+        senior_m = senior_role['mention'] if senior_role else '2-1'
+        entry_m = entry['mention']
         parts.append(
-            f'架构总控协议：收到一线升级或用户直接点名时，由你统筹本轮直到交付。'
-            f'可委派 @{entry["mention"]} 执行只读规划（mode="plan"）或审查（mode="review"），由你继续统筹收口。'
-            + _architect_coordination_policy(
-                entry['mention'],
-                light_role['mention'] if light_role else '1-2',
-                senior_role['mention'] if senior_role else '2-1',
-            )
-            + '核对原始验收证据后申请终验。'
+            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用交棒事实与边界统筹至交付'
+            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研）。'
+            f'可派 @{entry_m}（mode="plan"）或 @{entry_m}（mode="review"）只读规划/独立审查。'
+            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12 文件/≥3 阶段）先验 Milestone 1 再开下阶段。'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )
 
     if is_coordinator:
+        entry_review = next((r for r in roles if r['id'] == '2-2'), None)
+        if entry_review is not None:
+            review_target_hint = f'（优先 <tower-delegate to="{entry_review["mention"]}" mode="review">'
+        else:
+            rev_role = next((r for r in downward_roles if r['id'] in {'reviewer', 'code-reviewer'}), None)
+            review_target_hint = f'（派 @{rev_role["mention"]} mode="review"' if rev_role else '（派独立只读审查 mode="review"'
         parts.append(
-            "禁止主控代跑终验取证：独立终验门禁仅核对专职执行角色的原始回执，看不到主控自己的终端或浏览器工具输出。"
-            "若派出的验证/测试角色因环境或工具受限未能完成检查，严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，"
-            "必须改派合适的执行角色（或要求其改用独立临时目录的无头浏览器兜底）重新取证，留下真实子角色回执后再收口。"
-            + _COORDINATOR_HEAVY_OPERATIONS
+            '自动串联与红线：编码全成功且改生产源码时，系统自动串联 1–2 片合并独立异构审查（REVISE 自动回传热返修），无需主控中转；'
+            f'未自动串联且改生产源码时，结单前必须显式派出独立只读审查{review_target_hint}，写过代码禁自审，禁 1 对 1 拆冷审）。'
+            '过审后仅微调纯测试/文档且全绿直接收口。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
+            '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         parts.append(
-            '可脚本化查询的外部长任务优先用原生等待探针。单独输出 '
-            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0" label="等待说明">'
-            '只读查询命令</tower-probe>。等待期间零 Token、零编排跳数，命中、变化、超时或用户追问时继续。'
-            'expect 可选 exit0（退出码 0）、nonempty（退出码 0 且输出非空）、change（输出或退出码变化）。'
-            'change 可选 baseline 属性指定初始输出，缺省取首次查询。探针不可与委派或裁决同发。'
-            '可用 curl GET/HEAD、jq、文件读取和受限管道。'
-            '无法脚本化时，按 waiting 状态和 progress 进度指纹回报外部等待。'
+            '等待探针（禁与委派/裁决同发）：'
+            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
+            '（change 可加 baseline）；否则用 waiting + progress。'
         )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
-        parts.append(
-            "主控拆解与委派协议（你是团队的意图翻译官与责任委派员）：\n"
-            "1. 用户可能用口语化大白话下达需求（未必写了 @角色名、文件路径或验收步骤），请你先理解用户真实目标，"
-            "将其抽象并翻译成面向对应专职角色（可选：" + valid_mentions + "）的清晰、可直接执行的专业工单（写明目标、范围、约束、工作区落盘路径及验收标准）。\n"
-            "2. 需要调用专职角色时，在回复末尾输出如下标签（可输出一个或多个），系统会自动执行并将结果回传给你继续统筹：\n"
-            "<tower-delegate to=\"角色标识\">写明交给该角色的具体任务目标、输入条件、约束与期望产出路径</tower-delegate>\n"
-            "3. 若涉及页面实机审查或截图，请在派单中要求对方把截图保存在当前工作区目录（如 .ui-audit/）并返回路径，以便你直接读取图片做视觉判断；"
-            "若修改完成后需要复验，请主动再派单复验确认达标后再做最终汇报。\n"
-            "4. 若无需继续委派且全部任务已验收收口，直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。\n"
-            "5. 派发只读调研或排障工单时，只写核心待证问题、明确停止条件与已知关键路径/档案锚点，严禁罗列发散式穷举清单逼迫下级过度交付。\n"
-            "6. 派发编码、部署或收口验证工单时，前置写明本单必交的测试命令与原始证据要求（改码须自跑关联定向单测通过后再回传，涉及构建/部署/重启须留存对应命令与输出回执），减少因缺证据被打回返工；回答纯状态查询时如实区分历史已生效状态与本轮新执行动作。\n"
-            "7. 涉及多文件编码波次前，先输出精简 <tower-spec>...</tower-spec> 契约（写明文件边界、核心接口与必测命令），系统会自动同步给后续编码与审查角色；面对多阶段或长迭代大目标时，按里程碑逐阶段验收推进，前序阶段通过定向验证后再开启下一阶段。"
-        )
+        extra_hints = ''
         if is_coordinator:
             other_by_id = {r['id']: r for r in downward_roles}
             light_role = next((r for r in downward_roles if r.get('level') == '1-2' and r.get('permission_mode') == 'write'), None)
-            if any(normalize_role_level(r.get('level')) for r in roles):
-                parts.append(
-                    '职级派单：可附 level="1-2|2-1|2-2|3-1" 临时指定本单职级。省略 effort 时按职级自动调档。'
-                    '用 mode="research|plan|code|ops|review" 明确执行动作，依次对应只读调研、只读方案规划、编码、部署回测和独立只读审查。'
-                    '写过本轮代码的角色须由其他角色复核。'
-                    '只读调研（mode="research"）仅做静态读代码、查文档或看日志；凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。'
-                    '1–2 文件局部小修与纯测试补充优先派给 @1-2（mode="code"）；复杂架构代码审查派给 @2-2（mode="review"，只要 @2-2 未写本轮代码则严禁改派 @1-2 代审）。'
-                )
             coder_role = other_by_id.get('coder') or next(
                 (r for r in downward_roles if r.get('permission_mode') == 'write'
                  and (r['id'] != entry_id or entry_id == coord_id)), None,
             )
             coder_mention = coder_role['mention'] if coder_role else 'coder'
-            coder_ref = f'@{coder_mention}' if coder_role else '编码角色'
-            researcher_role = other_by_id.get('researcher')
-            researcher_ref = f"@{researcher_role['mention']} 全仓扫描" if researcher_role else '全仓调研扫描'
-            reviewer_role = other_by_id.get('reviewer')
-            reviewer_ref = f"@{reviewer_role['mention']}" if reviewer_role else '代码审查'
-            light_order = (
-                f'@{light_role["mention"]} 并附 mode="code"、level="1-2"、verify="targeted"'
-                if light_role else f'{coder_ref} 并附 verify="targeted"（按需可设 effort="medium"）'
-            )
-            fast_track_hint = '' if is_first_line else (
-                '简单问题/小修直通通道（Fast-Track）：'
-                '无需调研的已知事实问答由主控直接回答，不要派单；'
-                '简单局部 bug 修复（1-2 个文件、根因明确、改动很小且无复杂多阶段验收清单）直接单次派发 '
-                f'{light_order}，跳过不必要的 {researcher_ref} 与冗余的 {reviewer_ref}/重型部署环节。'
-            )
             ops_role = other_by_id.get('ops')
-            ops_effort_hint = (
-                f'排障与回测员（@{ops_role["mention"]}）默认采用中等思考深度（medium）以加快部署与测试轮询；'
-                '仅在极复杂多服务根因排障时按单临时指定 effort="high"。'
-            ) if ops_role else ''
-            readonly_mentions = [
-                f"@{r['mention']}" for r in downward_roles
-                if r.get('permission_mode') == 'read_only'
-            ]
-            readonly_hint = f"（如多张 {' / '.join(readonly_mentions[:2])}）" if readonly_mentions else ''
-            verify_mentions = [
-                f"@{other_by_id[rid]['mention']}"
-                for rid in ('reviewer', 'operator', 'qa', 'ops', 'verifier')
-                if rid in other_by_id
-            ]
-            if not verify_mentions:
-                verify_mentions = [
-                    f"@{r['mention']}" for r in downward_roles
-                    if r.get('permission_mode') != 'write' and r.get('id') != 'researcher'
-                ]
-            verify_hint = f"（如 {' + '.join(verify_mentions[:4])}）" if verify_mentions else ''
-            parts.append(
-                '委派默认遵循角色的桌面原生通道配置。仅当单项任务可用脚本或无头浏览器完成，'
-                '无需操作桌面、复用真实登录态浏览器或调用桌面能力时，可用 '
-                '<tower-delegate to="operator" fallback="cli">任务</tower-delegate> 授权该单在原生离线时改走 CLI。'
-                '需要桌面能力的任务不得添加 fallback 属性。'
-                '可用 <tower-delegate to="角色" effort="medium">任务</tower-delegate> 临时指定本单思考深度，'
-                '可选 minimal、low、medium、high、xhigh、max，宿主不支持时沿用其可用档位。'
-                '常规任务省略 effort 即可沿用默认，覆写不会改动角色配置。'
-                + ops_effort_hint
-                + f'可用 <tower-delegate to="{coder_mention}" verify="targeted">任务</tower-delegate> 指定本单验证档位：'
-                'verify="targeted"（编码返修、中间改代码和局部小修默认档位，仅跑受影响模块的定向单测与新增回归用例），'
-                'verify="full"（复杂改动最终收口前集中执行一次全量回归或打包部署），'
-                'verify="none"（纯文档、注释或草稿仅做静态检查）。'
-                f'若审查发现多项问题，合并为一次 verify="targeted" 返修工单交给 {coder_ref} 集中修改，严禁每改一处就跑全量测试。'
-                + fast_track_hint
-                + '对重型执行角色开启全新主要阶段或需要摆脱旧上下文包袱时，可附带 fresh="true"（如 <tower-delegate to="coder" fresh="true">任务</tower-delegate>）强制新开干净子会话；'
-                '同阶段连续返修请省略 fresh 以复用热缓存。'
-                f'并行编码协议：多独立需求或重核改动时，连续输出 2–3 张范围零重叠的 {coder_ref} 工单'
-                f'（标 slice="简短需求名" scope="路径1,路径2"，如 <tower-delegate to="{coder_mention}" slice="需求简称" scope="tatai/core/a.py,tests/test_a.py">任务</tower-delegate>）'
-                '即自动同目录并发；务必均衡拆片，严禁把 >2–3 个大核源码文件塞入单张切片拖慢，重核改动应拆为 2–3 路均衡切片'
-                '（复杂核心/并发/安全/返修保持 high，位置与改点明确且非并发/安全的常规切片可设 effort="medium" 提速）。'
-                '公共入口重叠或有前后依赖时标 parallel="false" 顺序执行，入口集成留待合龙后统一收尾。'
-                + _PARALLEL_SLICE_REVIEW
-                + f'同角色只读分身{readonly_hint}和跨角色非写源码验证单{verify_hint}可在同一回复并发输出自动并行。'
+            ops_hint = f'@{ops_role["mention"]} 默认 effort="medium"，深层排障才用 "high"。' if ops_role else ''
+            light_order = (
+                f'@{light_role["mention"]}（mode="code"）附 level="1-2" verify="targeted"'
+                if light_role else f'<tower-delegate to="{coder_mention}" verify="targeted">'
             )
+            fast_track = '' if is_first_line else (
+                f'Fast-Track：已知事实零派单；简单小修直派 {light_order}，跳冗余调研/审查。'
+            )
+            extra_hints = fast_track + ops_hint
+        else:
+            coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
+            coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
+        parts.append(
+            f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+            f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
+            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" fresh="true" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
+            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。多文件编码先出 <tower-spec> 按里程碑推进。'
+            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；新阶段加 fresh="true"，返修省略复用热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            + extra_hints
+        )
     if expect_verdict:
         parts.append(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"

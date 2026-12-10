@@ -1112,6 +1112,7 @@ def audit_team_session(
             'review_test_min': review_test_ms / 60000.0,
             'consecutive_unchanged_ops_retries': sh['consecutive_unchanged_ops_retries'],
             'redundant_ops_retry_blocked_count': sh['redundant_ops_retry_blocked_count'],
+            'auto_chained_steps': sh['auto_chained_steps'],
             'final_gate_tier': final_gate_tier,
             'tier_reason': tier_reason,
             'model': gate_model,
@@ -1180,6 +1181,7 @@ def render_session_audit_markdown(audit: dict[str, Any]) -> str:
         f"| `review_test_min` (Review + Ops/QA + Gate) | {cp['review_test_min']:.2f}m |",
         f"| `consecutive_unchanged_ops_retries` | {cp['consecutive_unchanged_ops_retries']} |",
         f"| `redundant_ops_retry_blocked_count` | {cp['redundant_ops_retry_blocked_count']} |",
+        f"| `auto_chained_steps` (省去主控唤醒) | {cp.get('auto_chained_steps', 0)} |",
         f"| `final_gate_tier` / `tier_reason` / `model` | `{cp['final_gate_tier'] or '-'}` / `{cp['tier_reason'] or '-'}` / `{cp['model'] or '-'}` |",
     ])
     return '\n'.join(lines) + '\n'

@@ -1956,6 +1956,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             with self.subTest(action=action):
                 sid = f'89d58c1d-0000-4000-8000-00000000010{idx}'
                 cfg = teams.daily_dev_preset()
+                cfg['auto_chain'] = False
                 cfg['roles'][0]['harness'] = 'cli' if action == 'needs_user_waiver' else 'app'
                 self._init_session(sid, cfg)
                 teams.upsert_acceptance_items(sid, ['核心单测必须通过', '如实披露验证范围'])
@@ -2397,7 +2398,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         for passing_round in (2, 3):
             with self.subTest(passing_round=passing_round):
                 sid = f'89d58c1d-0000-4000-8000-00000000011{passing_round}'
-                self._init_session(sid, teams.tiered_dev_preset())
+                cfg_par = teams.tiered_dev_preset()
+                cfg_par['auto_chain'] = False
+                self._init_session(sid, cfg_par)
                 criterion = '必须完成核心与入口的独立审查'
                 teams.upsert_acceptance_items(sid, [criterion])
                 gate_calls = []
@@ -2465,7 +2468,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         for second_verdict in ('PASS', 'REJECT'):
             with self.subTest(second_verdict=second_verdict):
                 sid = f'89d58c1d-0000-4000-8000-00000000012{int(second_verdict == "PASS")}'
-                self._init_session(sid, teams.tiered_dev_preset())
+                cfg_esc = teams.tiered_dev_preset()
+                cfg_esc['auto_chain'] = False
+                self._init_session(sid, cfg_esc)
                 criterion = '必须补齐接口的独立审查'
                 teams.upsert_acceptance_items(sid, [criterion])
                 calls = []
@@ -2606,6 +2611,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         # 2) Positive control: if Round 2 DOES execute a worker, max_rejections=2 still allows Round 3 recovery
         sid_ok = '89d58c1d-0000-4000-8000-000000000107'
         cfg_ok = self._init_session(sid_ok)
+        cfg_ok['auto_chain'] = False
         cfg_ok['max_hops'] = 4
         cfg_ok['final_gate']['max_rejections'] = 2
         teams.enable_team_session(sid_ok, cfg_ok, data_dir=self.data)
@@ -2999,6 +3005,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
     def test_review_auto_diff_warm_reuse_and_micro_rework_effort_downgrade(self):
         sid = '89d58c1d-0000-4000-8000-000000000403'
         cfg = teams.tiered_dev_preset()
+        cfg['auto_chain'] = False
         # Use codex for 2-2 in this test so model/effort downgrade reuses the exact
         # same worker session without Antigravity direct-bridge model-switch rotation.
         for r in cfg['roles']:
@@ -3057,9 +3064,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual(outcome, 'completed')
         self.assertEqual(len(review_calls), 3)
 
-        # 1st review: cold fresh @ high with full turn diff
+        # 1st review (standard B-tier small prod diff): cold fresh @ medium with full turn diff
         r1, r2, r3 = review_calls
-        self.assertEqual(r1['effort'], 'high')
+        self.assertEqual(r1['effort'], 'medium')
         self.assertEqual(r1['session_policy'], 'fresh')
         self.assertIn('本单精准代码差异包', r1['prompt'])
         self.assertIn('def compute(x):', r1['prompt'])
@@ -3074,10 +3081,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertIn('max(0, x + 1)', r2['prompt'])
         self.assertNotIn('已完成初始实现', r2['prompt'])
 
-        # 3rd review (large rework >80 lines): still warm reuse + same binding, stays high effort
+        # 3rd review (95-line standard prod diff, non-high-risk): still warm reuse + same binding, medium effort
         self.assertEqual(r3['session_policy'], 'reuse_within_turn')
         self.assertEqual(r3['binding_id'], r1['binding_id'])
-        self.assertEqual(r3['effort'], 'high')
+        self.assertEqual(r3['effort'], 'medium')
         self.assertIn('同轮热复审纪律', r3['prompt'])
         self.assertIn('LINE_90 = 90', r3['prompt'])
 

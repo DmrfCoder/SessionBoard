@@ -230,6 +230,7 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
         self._init_git_repo()
         root_sid = 'parallel-batch-recheck-root'
         cfg, roles = self._init_tiered_session(root_sid, gate_enabled=True)
+        cfg['auto_chain'] = False
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '并行审查 backfetch 和 maintainer 并在修复后复审')
         (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(limit + 1))\n', encoding='utf-8')
         (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')

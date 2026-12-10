@@ -753,9 +753,10 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
             'action_mode': 'code', 'parallel_batch_id': 'pb-1', 'changed_files': ['w1_b.py'],
             'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 1000},
         }, ts=cur_ts + 216)
-        # Review breaks consecutive code wave
+        # Review breaks consecutive code wave (auto-chained from code_wave)
+        add('handoff', role_id='3-1', meta={'auto_chained_from': 'code_wave', 'to_mention': '2-2'}, ts=cur_ts + 216.5)
         add('role_reply', role_id='2-2', meta={
-            'action_mode': 'review', 'verdict': 'PASS',
+            'action_mode': 'review', 'verdict': 'PASS', 'auto_chained_from': 'code_wave',
             'turn_metrics': {'duration_ms': 25_000, 'input_tokens': 1000},
         }, ts=cur_ts + 241)
         # Parallel wave 2 (no batch_id, finishing within 2s, sub-second min clamped to 1.0s)
@@ -825,6 +826,8 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
         self.assertEqual(sh['redundant_ops_retry_blocked_count'], 1)
         self.assertEqual(sh['consecutive_unchanged_ops_retries'], 1)
         self.assertEqual(bsh['consecutive_unchanged_ops_retries'], 1)
+        self.assertEqual(sh['auto_chained_steps'], 1)
+        self.assertEqual(bsh['auto_chained_steps'], 0)
 
         md = eval_team_health.render_markdown(report)
         self.assertIn('## 关键路径耗时健康度 (Critical-Path Speed Health)', md)
@@ -833,6 +836,8 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
         self.assertIn('并行编码拖尾比中位数', md)
         self.assertIn('连续无变更空转运维重试', md)
         self.assertIn('冗余运维重试拦截', md)
+        self.assertIn('自动串联步数 / 省去主控唤醒 (`auto_chained`)', md)
+        self.assertIn('自动串联省去唤醒 1 次', md)
         self.assertIn('<= 25.0%', md)
         self.assertIn('<= 3.0m', md)
         self.assertIn('<= 2.00x', md)

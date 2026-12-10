@@ -682,22 +682,33 @@ class TeamLevelTests(unittest.TestCase):
         )
         first_line = p_first.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for phrase in (
-            '任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）',
-            '① 强串行 + 轻执行 + 低风险',
-            '② 强串行 + 重体力/高噪音/专职通道',
-            '③ 可并行 + 局部只读/验证',
-            '【B 档·一线直推闭环】',
-            '【C 档·重型架构团队】',
-            '④ 重型架构/高风险跨系统契约',
-            '压平 2–3 波并行闭环',
+            '按 A/B/C 扁平路由',
+            'A 档直通',
+            'B 档不升级',
+            'C 档仅架构级才升 @3-1',
         ):
             self.assertIn(phrase, first_line)
             self.assertEqual(p_first.count(phrase), 1)
+        self.assertNotIn('四象限', p_first)
 
         p_arch, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, self.roles['3-1'], '接管并行重构', allow_delegation=True, is_coordinator=True,
         )
-        self.assertEqual(p_arch.count('铁证即止停止条件与已知锚点，要求精简回传'), 1)
+        self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
+
+    def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
+        for rid, max_len in (('2-2', 3600), ('3-1', 3600)):
+            with self.subTest(role=rid):
+                prompt, _ = teams.build_worker_prompt_with_delta(
+                    self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,
+                )
+                self.assertLessEqual(len(prompt), max_len)
+                self.assertIn('自动串联 1–2 片合并独立异构审查', prompt)
+                self.assertIn('REVISE 自动回传热返修', prompt)
+                self.assertIn('单片禁塞 >2–3 大核源码', prompt)
+                self.assertIn('禁止主控代跑终验取证', prompt)
+                self.assertNotIn('四象限', prompt)
+                self.assertEqual(prompt.count('主控拆解与委派协议'), 1)
 
     def test_tiered_coordinator_prompts_remove_long_duplicate_protocols(self):
         for rid, title, minimum_reduction in (
@@ -721,20 +732,18 @@ class TeamLevelTests(unittest.TestCase):
         )
         first_line = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '已知事实且无需跨会话翻长日志',
-            '1–2 条轻量只读命令即可核清的状态/配置核查',
-            '跨多模块或全仓定位',
-            '<tower-delegate to="1-2" mode="research">',
-            '并发拆多张 @1-2 mode="research" 分片',
-            '严禁一线主控长时间自行翻查原始日志或扫全仓',
+            '已知事实/1–2 条只读轻查直接答零派单',
+            '长日志/外部会话/跨仓查证派 @1-2（mode="research" 只读或 mode="ops" 取证，可并发）',
+            '1–3 路均衡并行编码',
         ):
             self.assertIn(rule, first_line)
+        self.assertIn('禁止主控代跑终验取证', prompt)
+        self.assertIn('禁 1 对 1 拆冷审', prompt)
         daily_lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
-        for content in (prompt, daily_lead['prompt']):
-            for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
-                         '仅派 1–2 张合并的独立只读审查单（mode="review"）', '差异与关联测试',
-                         '各自热步内回归回执已全绿且对应代码未变'):
-                self.assertIn(rule, content)
+        for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
+                     '仅派 1–2 张合并的独立只读审查单（mode="review"）', '差异与关联测试',
+                     '各自热步内回归回执已全绿且对应代码未变'):
+            self.assertIn(rule, daily_lead['prompt'])
         reviewer_prompt, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, triage, '审查所分配的后端切片', action_mode='review',
         )
@@ -751,17 +760,17 @@ class TeamLevelTests(unittest.TestCase):
         )
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '零派单', '1–2 文件小',
-            '≤8 个源码文件且跨 1–2 个关联模块', '2–3 路互不重叠并行编码切片',
-            '严禁把 >2–3 个大核源码文件全塞入单张 @2-1 切片拖慢',
-            '保留 @2-1 默认 high', '可设 effort="medium" 提速',
-            '从零新建独立子系统或架构选型', '跨系统协议/DB-Schema 破坏性重构',
-            '≥3 个耦合子系统的高风险并发/锁/安全/存储大改', '用户明确点名 @3-1',
-            '仅因多文件修 Bug、跨 1–2 个模块或拆 2–3 路并行编码切片严禁升级',
-            '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
-            '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
-            '已验证事实、关键文件路径、模块边界', 'confirm_design="true"',
-            '由 @3-1 以 mode="review" 委派你独立只读审查',
+            '零派单', '1–2 文件小修',
+            '≤8 源码文件的多模块修 Bug（跨 1–2 模块）', '1–3 路均衡并行编码',
+            '单片禁塞 >2–3 大核源码',
+            '用 high', '可设 effort="medium"',
+            '新建独立子系统/架构选型', '跨系统协议或 Schema 破坏性重构',
+            '≥3 耦合子系统高危并发/安全大改', '点名 @3-1',
+            '多文件修 Bug 或拆并行编码禁升',
+            '最多 1 步只读摸底', '禁先派编码或同身份审查',
+            '<tower-delegate to="3-1" escalate="true">',
+            '事实/路径/边界', 'confirm_design="true"',
+            '按需派你 mode="review"',
         ):
             self.assertIn(rule, protocol)
         self.assertNotIn('可拆 ≥2 路并行编码切片', protocol)
@@ -774,17 +783,15 @@ class TeamLevelTests(unittest.TestCase):
         )
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '严禁自己重做长耗时串行全仓扫读',
-            '直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波',
-            '严禁把 >2–3 个大核源码文件塞入单一分片拖慢，重核改动拆为 2–3 路均衡分片',
-            '并发派出多张 @1-2 mode="research" 分片调研',
-            '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
-            '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
-            '位置与改点已明确且非并发/安全的常规切片可设 effort="medium" 提速',
-            '仅派 1–2 张合并的独立只读 @2-2 mode="review" 审查单（不再按切片机械 1 对 1 拆多张冷审）',
-            '与 @1-2 mode="ops" 回归验证在同一波并发派出',
+            '禁重扫全仓',
+            '均衡并发拆派 @2-1 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码',
+            '并发派 @1-2 mode="research" 分片调研',
+            '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
+            '禁将常规 ops 派 @2-1',
+            '改点明确且非并发/安全可设 effort="medium"',
         ):
             self.assertIn(rule, protocol)
+        self.assertIn('自动串联 1–2 片合并独立异构审查', prompt)
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
@@ -914,7 +921,7 @@ class TeamLevelTests(unittest.TestCase):
         prompt, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, self.roles['3-1'], '修复小问题', allow_delegation=True, is_coordinator=True,
         )
-        self.assertIn('与冗余的 代码审查/重型部署环节', prompt)
+        self.assertIn('跳冗余调研/审查', prompt)
         self.assertNotIn('与冗余的 冗余代码审查', prompt)
 
     def _flow_fixture(self):

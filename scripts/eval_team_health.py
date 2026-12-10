@@ -593,6 +593,7 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
     review_test_ms = 0.0
     redundant_ops_retry_blocked = 0
     consecutive_unchanged_ops_retries = 0
+    auto_chained_steps = 0
 
     parallel_wave_ratios: list[float] = []
     current_wave: list[tuple[dict[str, Any], float, str | None]] = []
@@ -612,6 +613,8 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
         if ek == 'handoff':
             if meta.get('redundant_ops_retry_blocked'):
                 redundant_ops_retry_blocked += 1
+            if meta.get('auto_chained_from'):
+                auto_chained_steps += 1
             if any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or [])):
                 prev_ops_unchanged = False
             continue
@@ -740,6 +743,7 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
         'parallel_wave_ratios': parallel_wave_ratios,
         'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked,
         'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+        'auto_chained_steps': auto_chained_steps,
         'review_test_ms': review_test_ms,
     }
 
@@ -890,6 +894,7 @@ def evaluate_window(
     parallel_wave_ratios: list[float] = []
     redundant_ops_retry_blocked_count = 0
     consecutive_unchanged_ops_retries = 0
+    auto_chained_steps = 0
 
     for turn in selected:
         info = _analyze_turn(turn)
@@ -903,6 +908,7 @@ def evaluate_window(
         parallel_wave_ratios.extend(sp['parallel_wave_ratios'])
         redundant_ops_retry_blocked_count += sp['redundant_ops_retry_blocked_count']
         consecutive_unchanged_ops_retries += sp['consecutive_unchanged_ops_retries']
+        auto_chained_steps += sp['auto_chained_steps']
 
         turn_coder_family = info['primary_coder_family']
         turn_total_uncached_with_gates = 0.0
@@ -1404,6 +1410,7 @@ def evaluate_window(
         ),
         'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked_count,
         'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+        'auto_chained_steps': auto_chained_steps,
     }
 
     return {
@@ -2000,6 +2007,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ('straggler_ratio_median', '并行编码拖尾比中位数', 'ratio_x', '<= 2.00x', 2.0, 3.0),
             ('consecutive_unchanged_ops_retries', '连续无变更空转运维重试', 'int', '0', 0.0, 2.0),
             ('redundant_ops_retry_blocked_count', '冗余运维重试拦截', 'int', '参考观测', None, None),
+            ('auto_chained_steps', '自动串联步数 / 省去主控唤醒 (`auto_chained`)', 'int', '参考观测', None, None),
         ]
         for key, label, fmt, target_desc, target, warn in sh_rows:
             c_val = cur_sh.get(key)
@@ -2027,7 +2035,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"\n> ℹ️ 关键路径细节: 主控活跃 {cur_sh.get('coordinator_active_min', 0.0):.1f}m / "
             f"总活跃 {cur_sh.get('total_active_min', 0.0):.1f}m | "
             f"含升级开销轮次 {cur_sh.get('escalated_turns_with_overhead', 0)} | "
-            f"并行编码波次 {cur_sh.get('parallel_coding_waves', 0)}"
+            f"并行编码波次 {cur_sh.get('parallel_coding_waves', 0)} | "
+            f"自动串联省去唤醒 {cur_sh.get('auto_chained_steps', 0)} 次"
         )
 
     return '\n'.join(lines) + '\n'
