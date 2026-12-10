@@ -207,6 +207,49 @@ class ReceiptSignalsTests(unittest.TestCase):
         self.assertTrue(failing['has_skip_or_warning_signal'])
         self.assertTrue(failing['has_failure_signal'])
 
+    def test_benign_runtime_and_runner_warnings_and_safety_boundaries(self):
+        for reply in (
+            '30 passed\nPendingDeprecationWarning: old hook',
+            '30 passed\nResourceWarning: unclosed file',
+            '30 passed\nSyntaxWarning: invalid escape sequence',
+            'npm WARN deprecated inflight@1.0.6: This module is not supported\n25 passed',
+            'yarn warning "pkg > dep@1.0.0" has unmet peer dependency\n25 passed',
+            '10 passed, 1 warning in 0.42s',
+            '== 42 passed, 3 warnings in 2.1s ==',
+            'pytest tests/test_a.py\n退出码 0\n3 warnings in 2.1s',
+            '286 passed, 2 skipped, 1 warning in 0.42s',
+        ):
+            with self.subTest(benign_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertFalse(signals['has_skip_or_warning_signal'], reply)
+                self.assertFalse(signals['has_failure_signal'], reply)
+                self.assertTrue(signals['has_passing_verification'], reply)
+                self.assertEqual(signals['negative_excerpts'], [], reply)
+
+        for reply in (
+            'ResourceWarning: unclosed file',
+            'npm WARN deprecated inflight@1.0.6',
+            '1 warning in 0.42s',
+            '10 passed, 1 warning in 0.42s，移动端场景未覆盖',
+            '10 passed, 1 warning in 0.42s\n警告: 缺少环境变量',
+            '10 passed\nnpm WARN deprecated foo\n未验证回调路径',
+            '10 passed\nResourceWarning: unclosed socket，存在风险',
+            '5 passed, 2 skipped, 1 warning in 0.42s',
+        ):
+            with self.subTest(blocking_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertTrue(signals['has_skip_or_warning_signal'], reply)
+                self.assertTrue(signals['negative_excerpts'], reply)
+
+        for reply in (
+            '2 failed, 10 passed, 1 warning in 0.42s',
+            '1 failed, 10 passed\nResourceWarning: unclosed socket',
+        ):
+            with self.subTest(failing_reply=reply):
+                signals = evidence.extract_receipt_signals([{'seq': 3, 'role': 'qa', 'reply': reply}])
+                self.assertTrue(signals['has_failure_signal'], reply)
+                self.assertTrue(signals['has_skip_or_warning_signal'], reply)
+
     def test_pre_write_narrow_verify_superseded_by_clean_post_write_verification(self):
         wave1 = {'seq': 1, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '仅跑了单测'}
         wave2 = {'seq': 3, 'role': 'coder', 'changed_files': ['app.py'], 'reply': '已修复边界问题'}

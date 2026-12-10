@@ -173,9 +173,9 @@ MAX_WORKER_WAITS = 12
 CONVERGENCE_ROLE_CYCLE_LIMIT = 3  # Consecutive stalled waves before pausing a delegation.
 MAX_PARALLEL_NONWRITE_BATCH = 4
 MAX_PARALLEL_WRITE_BATCH = 3
-AUTO_REVIEW_SHARD_MAX_FILES = 8
-AUTO_REVIEW_SHARD_MAX_LINES = 500
-AUTO_REVIEW_SHARD_CAP = 3  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
+AUTO_REVIEW_SHARD_MAX_FILES = 12
+AUTO_REVIEW_SHARD_MAX_LINES = 800
+AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
@@ -2103,7 +2103,7 @@ def _expand_oversized_review_delegations(
                 'base_ref': turn_start_head,
                 'max_files': AUTO_REVIEW_SHARD_MAX_FILES,
                 'max_lines': AUTO_REVIEW_SHARD_MAX_LINES,
-                'max_packet_chars': 24000,
+                'max_packet_chars': 40000,
                 'max_shards': min(AUTO_REVIEW_SHARD_CAP, MAX_PARALLEL_NONWRITE_BATCH),
             }
             if _accepts_kwarg(planner, 'separate_low_risk'):
@@ -4286,6 +4286,9 @@ def _role_routing_metadata(role, phase_label=''):
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'aiden_route_tier': role['aiden_route_tier']} if role.get('aiden_route_tier') else {}),
         **({'aiden_fallback_from': role['aiden_fallback_from']} if role.get('aiden_fallback_from') else {}),
+        **({'aiden_unavailable_reason': role['aiden_unavailable_reason']} if role.get('aiden_unavailable_reason') else {}),
+        **({'research_aiden_offloaded': True} if role.get('research_aiden_offloaded') else {}),
+        **({'review_aiden_offloaded': True} if role.get('review_aiden_offloaded') else {}),
         **({'aiden_gemini_origin_host': role['aiden_gemini_origin_host']} if role.get('aiden_gemini_origin_host') else {}),
         **({'aiden_gemini_fallback_from': role['aiden_gemini_fallback_from']} if role.get('aiden_gemini_fallback_from') else {}),
         **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
@@ -7868,13 +7871,29 @@ def _audit_closing_reply(
 
     reply_meta = result['reply_meta']
     coordinator_host = reply_meta.get('aiden_gemini_origin_host') or reply_meta.get('host')
-    target = final_gate.resolve_gate_target(team_cfg, cwd, coordinator_host=coordinator_host, gate_mode=gate_mode)
+    allow_aiden_full = not (
+        turn_ctx.get('previous_rejection')
+        or turn_ctx.get('has_failure_signal')
+        or turn_ctx.get('has_unbacked_heavy_claim')
+        or turn_ctx.get('has_skip_or_warning_signal')
+    )
+    gate_target_kwargs = {
+        'coordinator_host': coordinator_host,
+        'gate_mode': gate_mode,
+    }
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'allow_aiden_full'):
+        gate_target_kwargs['allow_aiden_full'] = allow_aiden_full
+    target = final_gate.resolve_gate_target(team_cfg, cwd, **gate_target_kwargs)
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
         'gate_tier': target.get('gate_tier', gate_mode), 'tier_reason': tier_reason,
         'same_family_fallback': target['same_family_fallback'],
-        **({k: target[k] for k in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from') if target.get(k)}),
+        **({
+            k: target[k]
+            for k in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from', 'aiden_unavailable_reason')
+            if target.get(k)
+        }),
     }
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
@@ -7941,7 +7960,7 @@ def _audit_closing_reply(
     })
     if gate_diagnostics.get('model'):
         audit_meta['model'] = gate_diagnostics['model']
-    for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from'):
+    for key in ('model_provider', 'aiden_route_tier', 'aiden_fallback_from', 'aiden_unavailable_reason'):
         if key in gate_diagnostics:
             if gate_diagnostics[key] is not None:
                 audit_meta[key] = gate_diagnostics[key]
@@ -8770,8 +8789,8 @@ def _apply_level_and_mode_routing(
     return role
 
 
-_LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
-_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less')
+_LOW_RISK_DOC_EXTS = ('.md', '.mdx', '.markdown', '.txt', '.rst', '.adoc')
+_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less', '.svg')
 _LOW_RISK_TEST_SUFFIXES = ('_test.py', '_test.go', '_test.rs')
 _LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 _MICRO_CODE_PATH_RE = re.compile(
@@ -8784,7 +8803,7 @@ _MICRO_CODE_PATH_RE = re.compile(
 
 def _is_low_risk_asset_path(path):
     """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
-    clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
+    clean = re.sub(r'^(?:\./)+', '', str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/'))
     if not clean or clean.endswith('/'):
         return False
     lower = clean.lower()
@@ -8796,11 +8815,18 @@ def _is_low_risk_asset_path(path):
         or lower.startswith('__tests__/')
         or '/__tests__/' in lower
     )
-    if '.' not in basename and not in_test_dir:
+    is_readme_or_changelog = lower_base.startswith(('readme', 'changelog'))
+    if '.' not in basename and not in_test_dir and not is_readme_or_changelog:
         return False
-    if final_gate.is_high_risk_path(clean) or final_gate.has_sensitive_changes([clean]):
+    if (
+        final_gate._HIGH_RISK_DIRECTORY.search(lower)
+        or final_gate.is_high_risk_path(clean)
+        or final_gate.has_sensitive_changes([clean])
+    ):
         return False
     if in_test_dir:
+        return True
+    if '.' not in basename and is_readme_or_changelog:
         return True
     if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
         return True
@@ -8911,11 +8937,46 @@ def _is_aiden_code_rework(
     return False
 
 
+_LEGACY_TIERED_RESEARCH_ROUTE = {
+    'mode': 'custom',
+    'host': 'antigravity',
+    'harness': 'auto',
+    'model': 'gemini-4-neon-medium',
+    'effort': 'medium',
+}
+
+
 def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
-    """Route Codex @1-2 (ops / first-round code) and @qa through Aiden 6.1 when configured."""
+    """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
+    base_id = teams.base_role_id(routed.get('id') or '')
+    research_route_applied = routed.get('research_route_applied')
+    if action == 'research' and research_route_applied:
+        if base_id == '1-2' and research_route_applied == _LEGACY_TIERED_RESEARCH_ROUTE:
+            route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
+            if (
+                isinstance(route, dict)
+                and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
+                and route.get('model')
+                and _is_codex_cli_available()
+            ):
+                routed['host'] = 'codex'
+                routed['harness'] = 'cli'
+                routed['model'] = route['model']
+                routed['effort'] = 'medium'
+                routed['worker_binding_role_id'] = '1-2#research'
+                routed['research_aiden_offloaded'] = True
+                routed['aiden_route_tier'] = route.get('tier')
+                if route.get('fallback_from'):
+                    routed['aiden_fallback_from'] = route['fallback_from']
+            elif isinstance(route, dict) and (
+                route.get('reason') == 'aiden_gw_unavailable'
+                or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
+            ):
+                routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+        return routed
+
     if routed.get('host') != 'codex':
         return routed
-    base_id = teams.base_role_id(routed.get('id') or '')
     if base_id not in {'1-2', 'qa'}:
         return routed
     current_model = (routed.get('model') or '').strip()
@@ -8932,9 +8993,14 @@ def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
         routed['aiden_route_tier'] = route.get('tier')
         if route.get('fallback_from'):
             routed['aiden_fallback_from'] = route['fallback_from']
-    elif isinstance(route, dict) and route.get('fallback_from'):
-        routed['aiden_route_tier'] = 'official'
-        routed['aiden_fallback_from'] = route['fallback_from']
+        if base_id == '1-2' and action == 'research':
+            routed['research_aiden_offloaded'] = True
+    elif isinstance(route, dict):
+        if route.get('reason') == 'aiden_gw_unavailable' or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable':
+            routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+        if route.get('fallback_from'):
+            routed['aiden_route_tier'] = 'official'
+            routed['aiden_fallback_from'] = route['fallback_from']
     return routed
 
 
@@ -9391,7 +9457,53 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
-    if recommended_effort == 'medium' and not effort_override:
+    aiden_light_offloaded = False
+    if (
+        review_tier == 'light'
+        and bool(tier_info.get('all_low_risk_assets'))
+        and review_round == 1
+        and not warm_eligible
+        and not effort_override
+        and _is_antigravity_gemini_role(effective_role)
+        and not get_team_aiden_gemini_enabled()
+        and _is_codex_cli_available()
+    ):
+        route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
+        if (
+            isinstance(route, dict)
+            and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
+            and route.get('model')
+        ):
+            base_rid = teams.base_role_id(effective_role.get('id') or '')
+            effective_role.update(
+                host='codex',
+                harness='cli',
+                model=route['model'],
+                effort='medium',
+                permission_mode='read_only',
+                archive_mode='read_only',
+                session_policy='fresh',
+                worker_binding_role_id=f'{base_rid}#review#aiden-light',
+                review_aiden_offloaded=True,
+                aiden_route_tier=route.get('tier'),
+            )
+            if route.get('fallback_from'):
+                effective_role['aiden_fallback_from'] = route['fallback_from']
+            effective_codex = _normalize_codex_model_effort(
+                board, effective_role.get('model'), effective_role.get('effort'),
+            )
+            effective_role.update(
+                model=effective_codex[0] or route['model'],
+                effort=effective_codex[1] or 'medium',
+            )
+            aiden_light_offloaded = True
+        elif isinstance(route, dict) and (
+            route.get('reason') == 'aiden_gw_unavailable'
+            or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
+        ):
+            effective_role['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+
+    if not aiden_light_offloaded and recommended_effort == 'medium' and not effort_override:
         if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
             effective_role['aiden_gemini_review_effort'] = 'medium'
         preserve_agy_warm_cache = False

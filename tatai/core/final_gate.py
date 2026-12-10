@@ -63,8 +63,11 @@ OUTPUT_SCHEMA = _object({
 })
 
 
-_DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
+_DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc', '.mdx')
+_STYLE_FILE_EXTENSIONS = ('.css', '.scss', '.less')
 _TEST_FILE_NAME = re.compile(r'^test_.*\.py$|(?:_test|\.test|\.spec)\.')
+_LOW_RISK_TEST_NAME_RE = re.compile(r'^(?:test_.*\.py|.+_test\.(?:py|go|rs)|.+\.(?:test|spec)\.[^.]+)$', re.I)
+_LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 _HIGH_RISK_PATH = re.compile(
     r'(?<![a-z0-9])(?:'
     r'auth(?:entication|orization)?|oauth2?|sso|login|tokens?|jwt|permissions?|rbac|acl|polic(?:y|ies)|'
@@ -229,6 +232,37 @@ def _is_pure_doc_changes(changed_files):
     return bool(paths) and all(path.endswith(_DOC_FILE_EXTENSIONS) for path in paths)
 
 
+def _is_low_risk_asset_path(path):
+    """Return True only for a non-high-risk, non-sensitive doc, stylesheet, static locale, or unit-test file."""
+    norm = re.sub(r'^(?:\./)+', '', _changed_path(path))
+    if not norm or norm.endswith('/'):
+        return False
+    lower = norm.lower()
+    parts = lower.split('/')
+    orig_name = norm.rsplit('/', 1)[-1]
+    lower_name = parts[-1]
+    if _HIGH_RISK_DIRECTORY.search(lower) or is_high_risk_path(norm) or has_sensitive_changes([norm]):
+        return False
+    if lower_name.endswith(_DOC_FILE_EXTENSIONS) or lower_name.endswith(_STYLE_FILE_EXTENSIONS):
+        return True
+    if 'i18n' in parts[:-1] or 'locales' in parts[:-1]:
+        return True
+    if 'tests' in parts[:-1] or '__tests__' in parts[:-1]:
+        return True
+    if _LOW_RISK_TEST_NAME_RE.match(orig_name):
+        return True
+    return any(
+        orig_name.endswith(suffix) and len(orig_name) > len(suffix)
+        for suffix in _LOW_RISK_TEST_CASE_SUFFIXES
+    )
+
+
+def _is_pure_low_risk_asset_changes(changed_files):
+    """Return True only when `changed_files` is non-empty and every entry is a pure low-risk asset."""
+    paths = [_changed_path(p) for p in (changed_files or ()) if _changed_path(p)]
+    return bool(paths) and all(_is_low_risk_asset_path(path) for path in paths)
+
+
 def is_high_risk_path(path):
     """Identify production paths that require a final gate even for a small edit."""
     path = _changed_path(path)
@@ -243,7 +277,7 @@ def has_high_risk_changed_files(changed_files):
     return any(is_high_risk_path(path) for path in changed_files or ())
 
 
-def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full'):
+def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full', allow_aiden_full=False):
     config = teams.normalize_final_gate(team_cfg.get('final_gate'))
     coordinator = team_cfg.get('coordinator_role')
     lead = next(
@@ -275,7 +309,7 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     }[host]
     selected_model = model or default_model
     extra = {}
-    if tier == 'light' and host == 'codex' and not model:
+    if (tier == 'light' or (tier == 'full' and allow_aiden_full)) and host == 'codex' and not model:
         route_fn = getattr(app_server_bridge, 'resolve_aiden_61_route', None)
         route = route_fn(official_model=default_model) if callable(route_fn) else None
         if isinstance(route, dict) and route.get('provider') == 'aiden_gw' and route.get('model'):
@@ -290,6 +324,8 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
                 extra['aiden_route_tier'] = route['tier']
             if route.get('fallback_from'):
                 extra['aiden_fallback_from'] = route['fallback_from']
+            if route.get('reason') == 'aiden_gw_unavailable':
+                extra['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
     return {
         'host': host,
         # Antigravity gates run in the Gemini desktop App (hidden conversation), never its CLI.
@@ -426,6 +462,15 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         and (has_passing_verification or changed_file_count == 0)
     ):
         return 'skip', 'fast_track'
+    if (
+        _is_pure_low_risk_asset_changes(turn_ctx.get('changed_files'))
+        and not has_sensitive_changes(turn_ctx.get('changed_files'))
+        and not unmet_required
+        and has_passing_verification
+        and changed_file_count <= 6
+        and changed_lines <= 250
+    ):
+        return 'skip', 'fast_track_low_risk_assets'
     if reviewed_light_eligible:
         return 'light', 'reviewed_and_verified'
     if len(unmet_required) <= 2 and changed_file_count <= 5 and changed_lines <= 150:

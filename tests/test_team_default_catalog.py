@@ -151,9 +151,9 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         self.assertEqual(qa['archive_mode'], 'read_only')
         self.assertEqual(qa['color'], '#16a34a')
         research_route = ladder['research_route']
-        self.assertEqual(research_route['mode'], 'custom')
+        self.assertEqual(research_route['mode'], 'role')
         self.assertEqual(research_route['host'], 'antigravity')
-        self.assertEqual(research_route['model'], 'gemini-4-neon-medium')
+        self.assertEqual(research_route['model'], '')
         self.assertEqual(research_route['effort'], 'medium')
 
     def test_packaged_source_seeds_the_full_catalog(self):

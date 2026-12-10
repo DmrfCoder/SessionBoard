@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
+import app_server_bridge
 import confirmation_gate
 import followup_outbox
 import session_hosts
@@ -594,7 +595,7 @@ class RiskTieredEffortAndCachePreservationTests(_ReviewOptTestCase):
         self.assertEqual(light_ctx['step_role']['effort'], 'medium')
         self.assertEqual(light_ctx['codex_options'][1], 'medium')
 
-        # Round-1 production business code edit stays standard (high rigor)
+        # Round-1 production business code edit stays standard and routes to medium effort
         (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return [limit]\n', encoding='utf-8')
         (self.workspace / 'src' / 'bf_helper.py').write_text('HELPER_VER = 2\n', encoding='utf-8')
         std_ctx = team_orchestrator._prepare_review_step_context(
@@ -610,7 +611,38 @@ class RiskTieredEffortAndCachePreservationTests(_ReviewOptTestCase):
             turn_start_head=turn_start_head,
         )
         self.assertEqual(std_ctx['review_tier'], 'standard')
-        self.assertEqual(std_ctx['step_role']['effort'], 'high')
+        self.assertEqual(std_ctx['step_role']['effort'], 'medium')
+        self.assertEqual(std_ctx['codex_options'][1], 'medium')
+
+        # Antigravity Gemini reviewer on standard tier -> heterogeneous gemini-4-neon-medium
+        agy_std_reviewer = {
+            'id': '2-2',
+            'name': '高阶架构评审',
+            'mention': '2-2',
+            'host': 'antigravity',
+            'harness': 'app',
+            'model': 'gemini-4-neon-high',
+            'effort': 'high',
+            'permission_mode': 'read_only',
+            'action_mode': 'review',
+            'review_gate': True,
+        }
+        agy_std_ctx = team_orchestrator._prepare_review_step_context(
+            self.board,
+            root_sid,
+            cwd,
+            turn_start_seq,
+            agy_std_reviewer,
+            None,
+            brief='审查业务功能改动',
+            scope_paths=['src/backfetch.py', 'src/bf_helper.py'],
+            review_history={},
+            turn_start_head=turn_start_head,
+        )
+        self.assertEqual(agy_std_ctx['review_tier'], 'standard')
+        self.assertEqual(agy_std_ctx['step_role']['host'], 'antigravity')
+        self.assertEqual(agy_std_ctx['step_role']['model'], 'gemini-4-neon-medium')
+        self.assertEqual(agy_std_ctx['step_role']['effort'], 'medium')
 
         # 2) Explicit effort='high' is never overridden even for light tier
         explicit_ctx = team_orchestrator._prepare_review_step_context(
@@ -1109,6 +1141,143 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
                 self.assertEqual(ctx['step_role']['effort'], 'high')
         self.assertTrue(has_prod_shard)
         self.assertTrue(has_low_shard)
+
+    def test_pure_low_risk_light_review_offloads_to_aiden_while_prod_stays_heterogeneous_gemini(self):
+        turn_start_head = self._init_git_repo()
+        root_sid = 'aiden-light-review-offload'
+        cfg, roles = self._init_tiered_session(root_sid)
+        cwd = str(self.workspace)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '审查文档与业务代码')
+
+        # Verify expanded _is_low_risk_asset_path boundaries
+        for low_p in ('docs/guide.mdx', 'assets/logo.svg', 'README', 'CHANGELOG', 'README.md', 'CHANGELOG.md', 'tests/test_a.py'):
+            self.assertTrue(team_orchestrator._is_low_risk_asset_path(low_p), f'Expected low-risk: {low_p}')
+        for high_or_prod in ('README.py', 'CHANGELOG.sh', 'scripts/deploy.sh', '.github/workflows/ci.yml', 'package-lock.json', 'tatai/core/auth.py', 'src/backfetch.py'):
+            self.assertFalse(team_orchestrator._is_low_risk_asset_path(high_or_prod), f'Expected non-low-risk: {high_or_prod}')
+
+        (self.workspace / 'docs').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'assets').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'docs' / 'guide.mdx').write_text('# Guide\nHello\n', encoding='utf-8')
+        (self.workspace / 'assets' / 'logo.svg').write_text('<svg/>', encoding='utf-8')
+        (self.workspace / 'README').write_text('Tower README\n', encoding='utf-8')
+        (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return [limit]\n', encoding='utf-8')
+        (self.workspace / 'tatai' / 'core').mkdir(parents=True, exist_ok=True)
+        (self.workspace / 'tatai' / 'core' / 'auth.py').write_text('def auth():\n    return True\n', encoding='utf-8')
+
+        agy_reviewer = dict(
+            roles['2-2'],
+            host='antigravity',
+            harness='app',
+            model='gemini-4-neon-high',
+            effort='high',
+            action_mode='review',
+            review_gate=True,
+        )
+        healthy_route = {
+            'model': 'aiden_gw/gpt-6.1-sol',
+            'wire_model': 'gpt-6.1-sol',
+            'provider': app_server_bridge.AIDEN_GW_PROVIDER,
+            'tier': 'aiden_primary',
+            'fallback_from': None,
+            'reason': 'aiden_primary_available',
+        }
+
+        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=False), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+             patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):
+            # 1. Pure low-risk Round 1 light review -> offloads to Aiden 6.1
+            light_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查文档与矢量图',
+                scope_paths=['docs/guide.mdx', 'assets/logo.svg', 'README'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(light_ctx['review_tier'], 'light')
+            self.assertEqual(light_ctx['step_role']['host'], 'codex')
+            self.assertEqual(light_ctx['step_role']['harness'], 'cli')
+            self.assertEqual(light_ctx['step_role']['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(light_ctx['step_role']['effort'], 'medium')
+            self.assertEqual(light_ctx['step_role']['worker_binding_role_id'], '2-2#review#aiden-light')
+            self.assertTrue(light_ctx['step_role'].get('review_aiden_offloaded'))
+            self.assertEqual(light_ctx['step_role'].get('aiden_route_tier'), 'aiden_primary')
+            self.assertEqual(light_ctx['codex_options'], ('aiden_gw/gpt-6.1-sol', 'medium'))
+            routing_meta = team_orchestrator._role_routing_metadata(light_ctx['step_role'])
+            self.assertTrue(routing_meta.get('review_aiden_offloaded'))
+
+            # 2. Mixed prod + low-risk (or pure prod) standard review -> NEVER offloads, stays heterogeneous Gemini neon-medium!
+            std_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查业务功能与文档',
+                scope_paths=['src/backfetch.py', 'docs/guide.mdx'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(std_ctx['review_tier'], 'standard')
+            self.assertEqual(std_ctx['step_role']['host'], 'antigravity')
+            self.assertEqual(std_ctx['step_role']['model'], 'gemini-4-neon-medium')
+            self.assertEqual(std_ctx['step_role']['effort'], 'medium')
+            self.assertFalse(std_ctx['step_role'].get('review_aiden_offloaded'))
+
+            # 3. Deep review -> NEVER offloads, stays heterogeneous Gemini neon-high!
+            deep_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查鉴权模块',
+                scope_paths=['tatai/core/auth.py'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(deep_ctx['review_tier'], 'deep')
+            self.assertEqual(deep_ctx['step_role']['host'], 'antigravity')
+            self.assertEqual(deep_ctx['step_role']['model'], 'gemini-4-neon-high')
+            self.assertEqual(deep_ctx['step_role']['effort'], 'high')
+            self.assertFalse(deep_ctx['step_role'].get('review_aiden_offloaded'))
+
+            # 4. Round >= 2 rereview_micro of prod code -> stays on Gemini neon-medium, NEVER offloads!
+            r2_hist = {
+                'bf-slice': {
+                    'binding_role_id': '2-2#review',
+                    'last_review_seq': turn_start_seq + 1,
+                    'review_count': 1,
+                    'verdict': 'REVISE',
+                    'reviewed_files': ['src/backfetch.py'],
+                    'head_sha': turn_start_head,
+                    'last_findings': 'P1: check limit',
+                    'recorded_at': time.time() - 700.0,
+                },
+            }
+            r2_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='复审 backfetch', slice_label='bf-slice',
+                scope_paths=['src/backfetch.py'],
+                review_history=r2_hist, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(r2_ctx['review_tier'], 'light')
+            self.assertEqual(r2_ctx['review_round'], 2)
+            self.assertEqual(r2_ctx['step_role']['host'], 'antigravity')
+            self.assertEqual(r2_ctx['step_role']['model'], 'gemini-4-neon-medium')
+            self.assertFalse(r2_ctx['step_role'].get('review_aiden_offloaded'))
+
+        # 5. When Aiden GW is unavailable, light review stays on Gemini neon-medium & records aiden_unavailable_reason
+        unavailable_route = {
+            'model': 'gpt-6.2-sol',
+            'wire_model': 'gpt-6.2-sol',
+            'provider': None,
+            'tier': 'official',
+            'fallback_from': None,
+            'reason': 'aiden_gw_unavailable',
+            'aiden_unavailable_reason': 'aiden_gw_unavailable',
+        }
+        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=False), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+             patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=unavailable_route):
+            unavail_ctx = team_orchestrator._prepare_review_step_context(
+                self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
+                brief='审查文档',
+                scope_paths=['docs/guide.mdx'],
+                review_history={}, turn_start_head=turn_start_head,
+            )
+            self.assertEqual(unavail_ctx['step_role']['host'], 'antigravity')
+            self.assertEqual(unavail_ctx['step_role']['model'], 'gemini-4-neon-medium')
+            self.assertEqual(unavail_ctx['step_role'].get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
+            self.assertFalse(unavail_ctx['step_role'].get('review_aiden_offloaded'))
 
 
 if __name__ == '__main__':

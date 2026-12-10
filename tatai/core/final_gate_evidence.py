@@ -261,14 +261,23 @@ _FAILURE = re.compile(
     r'被阻塞|仍(?:然)?阻塞|\b(?:blocked by|remains blocked)\b',
     re.I,
 )
+_BENIGN_RUNTIME_WARNING_PATTERN = (
+    r'(?:'
+    r'\b(?:pending)?deprecationwarning\b'
+    r'|\b(?:resource|syntax)warning\b'
+    r'|\bnpm\s+warn\b(?:\s*[:：])?'
+    r'|\byarn\s+warning\b(?:\s*[:：])?'
+    r'|\b[1-9]\d*\s+warnings?\s+in\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?\s*(?:s|ms)\b'
+    r')'
+)
 _SKIP_OR_WARNING = re.compile(
-    rf'(?:\b[1-9]\d*\s*(?:{_SKIP_TERM})\b|(?:{_SKIP_TERM}){_COUNT_KEY}[1-9]\d*'
+    rf'(?:{_BENIGN_RUNTIME_WARNING_PATTERN}|\b[1-9]\d*\s*(?:{_SKIP_TERM})\b|(?:{_SKIP_TERM}){_COUNT_KEY}[1-9]\d*'
     rf'|[1-9]\d*\s*(?:项|个|条)?\s*(?:{_SKIP_CN}|告警|警告)'
     rf'|(?:{_SKIP_CN}|告警|警告)\s*[1-9]\d*\s*(?:项|个|条)'
     rf'|{_SKIP_CN}(?:的)?{_CASE}'
     rf'|{_SCOPED_SKIP}[^，,；;：:、]{{0,24}}?{_VERIFY_SCOPE}'
     rf'|{_VERIFY_SCOPE}(?:中|被|已|本轮|此次|全部|部分|暂时|暂且|有条件地|\s)*{_SCOPED_SKIP}'
-    r'|\bskipped\b|\b(?:warning|warn)\s*[:：]|\[(?:warn|warning)\]|\bdeprecationwarning\b'
+    r'|\bskipped\b|\b(?:warning|warn)\s*[:：]|\[(?:warn|warning)\]'
     r'|\b(?:tests?|cases?|scenarios?|checks?)\s+(?:(?:were|was)\s+)?skip(?:ped)?\b'
     r'|(?:未跑|没跑|未运行|未测试|未实测|未执行|未验证|未覆盖|未检查|未验收|未复测|'
     r'覆盖不全|覆盖不足|覆盖不完整|部分缺失|未解决(?:的)?(?:缺陷|阻塞|问题|报错|失败|(?:审查)?意见|争议|项)|未修复|待修复|遗留问题|'
@@ -302,7 +311,8 @@ _CLAUSE_PASSED_COUNT = re.compile(
 )
 _UNITTEST_RAN_ONLY = re.compile(r'^\s*Ran\s+([1-9]\d*(?:,\d{3})*)\s+tests?\b', re.I)
 _UNITTEST_OK_SKIPPED = re.compile(r'^\s*OK\s*\([^)]*skipped\s*=\s*\d+[^)]*\)[.。]?\s*$', re.I)
-_DEPRECATION_ONLY = re.compile(r'^\s*deprecationwarning\s*$', re.I)
+_BENIGN_RUNTIME_WARNING_ONLY = re.compile(rf'^\s*{_BENIGN_RUNTIME_WARNING_PATTERN}\s*$', re.I)
+_BENIGN_RUNTIME_WARNING_INLINE = re.compile(_BENIGN_RUNTIME_WARNING_PATTERN, re.I)
 _REVIEW_SLICE_SCOPE = re.compile(r'(?:仅|只)(?:覆盖|审阅|核查)(?:了)?(?:本|当前)(?:切片|分片)')
 _NARROW_VERIFY = re.compile(
     rf'(?:仅|只)(?:(?:跑|测|验证)(?:了|过)|(?:跑|测){_VERIFY_SCOPE}'
@@ -424,7 +434,7 @@ _EVIDENCE_TEXT = re.compile(
     r'connectionerror|readtimeout|block\w*|verdict|review|revise|reject|request_changes|skip\w*|test\w*|'
     r'covered|verified|run|uncovered|untested|unverified|unresolved (?:issues?|defects?|findings?)|outstanding|only|'
     r'pytest|unittest|py_compile|vitest|jest|xcodebuild|codesign|rsync|restart|install|build|'
-    r'gradlew|deprecationwarning|'
+    r'gradlew|(?:pending)?deprecationwarning|(?:resource|syntax)warning|'
     r'kubectl|rollout|adb|push|ok|cached|pass\w*)\b', re.I,
 )
 
@@ -512,10 +522,13 @@ def _passed_count_in_clause(cleaned, *, ran_tests_count=None):
     return max(counts) if counts else 0
 
 
-def _is_benign_conditional_skip(cleaned, skip_matches, *, failures_in_clause, narrow_matches, ran_tests_count):
+def _is_benign_conditional_skip(
+    cleaned, skip_matches, *, failures_in_clause, narrow_matches, ran_tests_count, has_explicit_gap=None,
+):
     if not skip_matches or failures_in_clause or narrow_matches:
         return False
-    if _PLAN.search(cleaned) or _EXPLICIT_GAP_OR_WARNING.search(cleaned):
+    explicit_gap = bool(_EXPLICIT_GAP_OR_WARNING.search(cleaned)) if has_explicit_gap is None else bool(has_explicit_gap)
+    if _PLAN.search(cleaned) or explicit_gap:
         return False
     skipped_counts = [_extract_numeric_skip(match) for match in skip_matches]
     if any(count is None for count in skipped_counts):
@@ -548,13 +561,22 @@ def _scan_receipt(row):
         slice_review = row['kind'] == 'review' and _REVIEW_SLICE_SCOPE.search(cleaned)
         targeted = _TARGETED_VERIFY.search(cleaned) and not _BROADER_VERIFY_REQUIRED.search(cleaned)
         narrow_matches = [] if (slice_review or targeted) else list(_NARROW_VERIFY.finditer(cleaned))
+        cleaned_without_benign_warnings = _BENIGN_RUNTIME_WARNING_INLINE.sub(_masked, cleaned)
+        has_explicit_gap_or_warning = bool(_EXPLICIT_GAP_OR_WARNING.search(cleaned_without_benign_warnings))
+        benign_warning_matches = [
+            match for match in skip_matches if _BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group())
+        ]
+        non_benign_skip_matches = [
+            match for match in skip_matches if not _BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group())
+        ]
         if _is_benign_conditional_skip(
-            cleaned, skip_matches,
+            cleaned, non_benign_skip_matches,
             failures_in_clause=failures_in_clause,
             narrow_matches=narrow_matches,
             ran_tests_count=ran_tests_count,
+            has_explicit_gap=has_explicit_gap_or_warning,
         ):
-            skip_matches = []
+            skip_matches = benign_warning_matches
         ran_only = _UNITTEST_RAN_ONLY.match(cleaned)
         ran_tests_count = (
             int(ran_only.group(1).replace(',', ''))
@@ -562,14 +584,14 @@ def _scan_receipt(row):
             else None
         )
         warnings_in_clause = skip_matches + narrow_matches
-        is_isolated_deprecation = (
+        is_isolated_benign_warning = (
             bool(skip_matches) and not failures_in_clause and not narrow_matches
-            and not _EXPLICIT_GAP_OR_WARNING.search(cleaned)
-            and all(_DEPRECATION_ONLY.fullmatch(match.group()) for match in skip_matches)
+            and not has_explicit_gap_or_warning
+            and all(_BENIGN_RUNTIME_WARNING_ONLY.fullmatch(match.group()) for match in skip_matches)
         )
         failures.extend(_excerpt(clause, match, limit=160) for match in failures_in_clause)
         for match in skip_matches:
-            kind = 'deprecation' if is_isolated_deprecation else 'non_narrow'
+            kind = 'benign_warning' if is_isolated_benign_warning else 'non_narrow'
             clause_warnings.append((kind, _excerpt(clause, match, limit=120)))
         for match in narrow_matches:
             clause_warnings.append(('narrow', _excerpt(clause, match, limit=120)))
@@ -593,15 +615,15 @@ def _scan_receipt(row):
         passing.append(zero_failure.group())
     passing = _dedupe(passing) if row['kind'] not in {'review', 'research', 'plan'} else []
     has_blocking_or_no_pass = bool(
-        failures or not passing or any(kind != 'deprecation' for kind, _ in clause_warnings)
+        failures or not passing or any(kind != 'benign_warning' for kind, _ in clause_warnings)
     )
     warnings = [
         excerpt for kind, excerpt in clause_warnings
-        if kind != 'deprecation' or has_blocking_or_no_pass
+        if kind != 'benign_warning' or has_blocking_or_no_pass
     ]
     non_narrow_warnings = [
         excerpt for kind, excerpt in clause_warnings
-        if kind == 'non_narrow' or (kind == 'deprecation' and has_blocking_or_no_pass)
+        if kind == 'non_narrow' or (kind == 'benign_warning' and has_blocking_or_no_pass)
     ]
     narrow_warnings = [excerpt for kind, excerpt in clause_warnings if kind == 'narrow']
     review = (_REVIEW_PASS.search(reply) or _REVIEW_PASS_END.search(reply)) if row['independent'] else None

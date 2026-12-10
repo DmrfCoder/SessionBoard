@@ -916,10 +916,10 @@ def plan_review_shards_by_diff_budget(
     paths: Any,
     *,
     base_ref: str | None = None,
-    max_files: int = 8,
-    max_lines: int = 500,
-    max_packet_chars: int = 24000,
-    max_shards: int = 3,
+    max_files: int = 12,
+    max_lines: int = 800,
+    max_packet_chars: int = 40000,
+    max_shards: int = 2,
     separate_low_risk: bool = False,
     is_low_risk_path_fn: Callable[[str], bool] | None = None,
 ) -> list[list[str]]:
@@ -986,9 +986,7 @@ def plan_review_shards_by_diff_budget(
         low_fn = is_low_risk_path_fn or _default_is_low_risk_path
         prod_paths = [p for p in clean_paths if not low_fn(p)]
         low_paths = [p for p in clean_paths if low_fn(p)]
-        if prod_paths and low_paths and (
-            oversized or (len(low_paths) >= 2 and total_est_chars > int(target_budget * 0.5))
-        ):
+        if prod_paths and low_paths and oversized:
             prod_chars = sum(weights[p] for p in prod_paths)
             prod_lines = sum(line_counts[p] for p in prod_paths)
             low_chars = sum(weights[p] for p in low_paths)
@@ -1294,6 +1292,7 @@ def classify_review_tier(
             'tier': 'light',
             'recommended_effort': None if has_explicit_effort else 'medium',
             'reasons': ['low_risk_assets'],
+            'all_low_risk_assets': bool(is_all_low_risk),
         }
 
     deep_reasons: list[str] = []
@@ -1316,6 +1315,7 @@ def classify_review_tier(
             'tier': 'deep',
             'recommended_effort': None,
             'reasons': deep_reasons,
+            'all_low_risk_assets': bool(is_all_low_risk),
         }
 
     is_rereview = (
@@ -1328,19 +1328,22 @@ def classify_review_tier(
             'tier': 'light',
             'recommended_effort': None if has_explicit_effort else 'medium',
             'reasons': ['rereview_micro'],
+            'all_low_risk_assets': bool(is_all_low_risk),
         }
 
-    if eff_file_count >= 5 or eff_lines > 250:
+    if eff_file_count >= 10 or eff_lines > 500:
         return {
             'tier': 'deep',
             'recommended_effort': None,
             'reasons': ['large_change_volume'],
+            'all_low_risk_assets': bool(is_all_low_risk),
         }
 
     return {
         'tier': 'standard',
-        'recommended_effort': None,
+        'recommended_effort': None if has_explicit_effort else 'medium',
         'reasons': ['standard_default'],
+        'all_low_risk_assets': bool(is_all_low_risk),
     }
 
 

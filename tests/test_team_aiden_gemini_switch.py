@@ -217,8 +217,15 @@ class OrchestratorTests(fixtures._IsolatedAidenTestCase):
 
     def test_runtime_routing_covers_controllers_review_research_pipeline_and_custom_roles(self):
         before = deepcopy(self.cfg)
+        gemini_research_cfg = dict(
+            self.cfg,
+            research_route={
+                'mode': 'custom', 'host': 'antigravity', 'harness': 'auto',
+                'model': 'gemini-4-neon-medium', 'effort': 'medium',
+            },
+        )
         research = orchestrator._apply_level_and_mode_routing(
-            self.roles['1-2'], action_mode='research', team_cfg=self.cfg,
+            self.roles['1-2'], action_mode='research', team_cfg=gemini_research_cfg,
         )
         self.assertEqual(research['host'], 'antigravity')
         review = dict(self.roles['2-2'], action_mode='review', permission_mode='read_only')

@@ -293,6 +293,111 @@ class FinalGateTests(unittest.TestCase):
                     changed_lines=10, has_passing_verification=True,
                 )), 'skip')
 
+    def test_pure_low_risk_asset_fast_track_and_guardrails(self):
+        pure_assets = [
+            'README.md', 'docs/guide.mdx', 'web/styles/theme.scss',
+            'web/i18n/zh-CN.json', 'src/locales/en.yaml', 'tests/test_ui.py',
+        ]
+        self.assertTrue(final_gate._is_pure_low_risk_asset_changes(pure_assets))
+        self.assertTrue(final_gate._is_pure_low_risk_asset_changes([
+            '__tests__/widget.ts', 'pkg/foo_test.go', 'crates/bar_test.rs',
+            'src/ButtonTest.java', 'src/PanelTest.kt', 'ios/AppTests.swift',
+            'web/panel.less', 'docs/notes.txt (已删除/还原)',
+        ]))
+        self.assertFalse(final_gate._is_pure_low_risk_asset_changes([]))
+        self.assertFalse(final_gate._is_pure_low_risk_asset_changes(None))
+
+        ctx = {
+            'executed_roles': ['2-2', '1-2'],
+            'changed_files': pure_assets,
+            'changed_file_count': 6,
+            'changed_lines': 250,
+            'has_passing_verification': True,
+        }
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'fast_track_low_risk_assets'))
+
+        # Even 1 production source file, high-risk path, or sensitive path must disable the fast-track.
+        for mixed in (
+            ['docs/guide.mdx', 'web/app.css', 'src/main.py'],
+            ['styles/auth.css'],
+            ['locales/secrets.json'],
+            ['.github/workflows/ci.md'],
+            ['tests/test_ui.py', 'tatai/core/final_gate.py'],
+        ):
+            with self.subTest(mixed=mixed):
+                self.assertFalse(final_gate._is_pure_low_risk_asset_changes(mixed))
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {
+                'executed_roles': ['2-2', '1-2'],
+                'changed_files': ['docs/guide.mdx', 'web/app.css', 'src/main.py'],
+                'changed_file_count': 3,
+                'changed_lines': 60,
+                'has_passing_verification': True,
+            }),
+            ('light', 'localized_changes'),
+        )
+        # Unverified test/style edits or fail-up flags / size over budget must not skip.
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {
+                'executed_roles': ['2-2', '1-2'],
+                'changed_files': ['web/styles/theme.css', 'tests/test_ui.py', 'web/i18n/zh.json'],
+                'changed_file_count': 3,
+                'changed_lines': 60,
+                'has_passing_verification': False,
+            }),
+            ('light', 'localized_changes'),
+        )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**ctx, 'has_skip_or_warning_signal': True}),
+            ('full', 'fail_up_skip_or_warning'),
+        )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**ctx, 'changed_lines': 251}),
+            ('full', 'delivery_scope'),
+        )
+
+    def test_resolve_gate_target_clean_full_offloads_to_aiden_when_allowed(self):
+        import app_server_bridge
+        cfg = {**self.cfg, 'final_gate': {'enabled': True, 'host': 'codex', 'model': '', 'effort': 'medium'}}
+        healthy_route = {
+            'model': 'aiden_gw/gpt-6.1-sol', 'wire_model': 'gpt-6.1-sol',
+            'provider': 'aiden_gw', 'tier': 'aiden_primary', 'fallback_from': None,
+            'reason': 'aiden_primary_available',
+        }
+        with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route) as mock_route:
+            default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
+            self.assertEqual(default_full['model'], 'gpt-6.2-sol')
+            self.assertNotIn('model_provider', default_full)
+            mock_route.assert_not_called()
+
+            clean_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            self.assertEqual(clean_full['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(clean_full['model_provider'], 'aiden_gw')
+            self.assertEqual(clean_full['aiden_route_tier'], 'aiden_primary')
+            self.assertEqual(clean_full['effort'], 'medium')
+            mock_route.assert_called_once_with(official_model='gpt-6.2-sol')
+
+        unavailable_route = {
+            'model': 'gpt-6.2-sol', 'wire_model': 'gpt-6.2-sol',
+            'provider': None, 'tier': 'official', 'fallback_from': None,
+            'reason': 'aiden_gw_unavailable',
+        }
+        with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=unavailable_route):
+            fallback_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            self.assertEqual(fallback_target['model'], 'gpt-6.2-sol')
+            self.assertEqual(fallback_target['aiden_unavailable_reason'], 'aiden_gw_unavailable')
+            self.assertNotIn('model_provider', fallback_target)
+
+        no_aiden_route = {
+            'model': 'gpt-6.2-sol', 'wire_model': 'gpt-6.2-sol',
+            'provider': None, 'tier': 'official', 'fallback_from': None,
+            'reason': 'no_aiden_gw',
+        }
+        with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=no_aiden_route):
+            no_aiden_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            self.assertEqual(no_aiden_target['model'], 'gpt-6.2-sol')
+            self.assertNotIn('aiden_unavailable_reason', no_aiden_target)
+
     def test_heterogeneous_routing_and_untrusted_claude(self):
         self.assertEqual(final_gate.resolve_gate_target(self.cfg, '/workspace')['model'], 'gpt-6.2-sol')
         self.cfg['roles'][0]['host'] = 'codex'

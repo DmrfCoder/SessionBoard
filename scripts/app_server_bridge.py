@@ -111,6 +111,7 @@ def _ensure_aiden_gateway_running(base_url):
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
 AIDEN_NEON_MODEL = "gemini-4-neon"
 AIDEN_GW_PROVIDER = "aiden_gw"
+ABUNDANT_POOL_PROVIDERS = (AIDEN_GW_PROVIDER,)
 AIDEN_GEMINI_MODEL = f"{AIDEN_GW_PROVIDER}/{AIDEN_NEON_MODEL}"
 AIDEN_61_PRIMARY_MODEL = "aiden_gw/gpt-6.1-sol"
 AIDEN_61_FALLBACK_MODEL = "aiden_gw/team-gpt-6.1"
@@ -123,10 +124,10 @@ _AIDEN_QUOTA_PCT_CACHE = {}
 _AIDEN_MODEL_COOLDOWNS = {}
 _AIDEN_QUEUE_OR_QUOTA_ERROR_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"queu(?:e|ed|ing)|busy|overload(?:ed|ing)?"
+    r"queu(?:e|es|ed|ing)|busy|overload(?:ed|ing)?"
     r"|rate[\s_-]*limit(?:ed|ing|s)?|too\s+many\s+requests"
     r"|429|502|503|504"
-    r"|quota|balance|credits?|insufficient|exhausted"
+    r"|quota|balance|credits?|insufficient|exhausted|capacity"
     r"|timed?\s*out|timeout"
     r"|connection[\s_-]*refused|econnrefused"
     r"|bad[\s_-]*gateway|service[\s_-]*unavailable|gateway[\s_-]*timeout"
@@ -616,6 +617,7 @@ def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
             "tier": "official",
             "fallback_from": None,
             "reason": "aiden_gw_unavailable",
+            "aiden_unavailable_reason": "aiden_gw_unavailable",
         }
     excluded = {str(m).strip().lower() for m in (exclude_models or ()) if str(m).strip()}
 

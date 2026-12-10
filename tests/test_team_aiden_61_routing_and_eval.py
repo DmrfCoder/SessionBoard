@@ -467,5 +467,209 @@ class EvalTeamHealthModelComparisonTests(unittest.TestCase):
         self.assertIn('网关模型降级 (`aiden_fallback`) 2 次', md)
 
 
+class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, 'teams.sqlite3')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_classify_quota_pool_and_model_family(self) -> None:
+        self.assertEqual(eval_team_health.classify_quota_pool('aiden_gw/gpt-6.1-sol', 'codex'), 'aiden_abundant')
+        self.assertEqual(eval_team_health.classify_quota_pool('AIDEN_GW/gemini-4-neon', 'codex'), 'aiden_abundant')
+        self.assertEqual(eval_team_health.classify_quota_pool('gemini-4-neon-high', 'antigravity'), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool('neon-medium', None), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, 'antigravity'), 'gemini_scarce')
+        self.assertEqual(eval_team_health.classify_quota_pool('gpt-6.2-sol', 'codex'), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('o3-mini', None), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('codex-mini', None), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, 'codex'), 'codex_official')
+        self.assertEqual(eval_team_health.classify_quota_pool('claude-opus-4', 'claude'), 'claude_other')
+        self.assertEqual(eval_team_health.classify_quota_pool(None, None), 'claude_other')
+
+        self.assertEqual(eval_team_health._model_family('aiden_gw/gemini-4-neon', 'codex'), 'gemini')
+        self.assertEqual(eval_team_health._model_family('aiden_gw/gpt-6.1-sol', 'codex'), 'gpt')
+        self.assertEqual(eval_team_health._model_family('aiden_gw/team-gpt-6.1', None), 'gpt')
+        self.assertEqual(eval_team_health._model_family('neon-medium', None), 'gemini')
+        self.assertEqual(eval_team_health._model_family('claude-sonnet-4', 'claude'), 'claude')
+        self.assertEqual(eval_team_health._model_family('', 'antigravity'), 'gemini')
+        self.assertEqual(eval_team_health._model_family('', 'codex'), 'gpt')
+        self.assertEqual(eval_team_health._model_family('llama-3', 'local'), 'other')
+
+    def test_three_pool_quota_choreography_and_markdown_comparison(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-08 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-09 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            'CREATE TABLE team_sessions (root_session_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, '
+            'state_json TEXT NOT NULL, updated_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'CREATE TABLE team_ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+            'entry_kind TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, meta_json TEXT, created_at REAL NOT NULL)'
+        )
+        conn.execute(
+            'INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+            ('s_pool', json.dumps({'id': 'tiered-dev'}), json.dumps({'status': 'idle'}), cur_ts),
+        )
+
+        def add(kind: str, *, role_id: str | None = None, text: str = '', meta: dict | None = None, ts: float = 0.0) -> None:
+            conn.execute(
+                'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                ('s_pool', kind, role_id, text, json.dumps(meta) if meta is not None else None, ts),
+            )
+
+        # Baseline turn (Tier B): Gemini research + 2-1 code + same-family GPT review (not heterogeneous)
+        add('user', text='修复路由问题', ts=base_ts)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'antigravity', 'action_mode': 'research', 'model': 'gemini-4-neon-high',
+            'turn_metrics': {'duration_ms': 120_000, 'input_tokens': 80_000, 'output_tokens': 2_000},
+        }, ts=base_ts + 120)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['app.py'],
+            'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 40_000, 'output_tokens': 5_000},
+        }, ts=base_ts + 180)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'standard', 'verdict': 'PASS',
+            'model': 'gpt-6.2-sol', 'changed_files': ['app.py'],
+            'turn_metrics': {'duration_ms': 60_000, 'input_tokens': 90_000, 'output_tokens': 2_000},
+        }, ts=base_ts + 240)
+
+        # Current Turn 1 (Tier A - low-risk docs + light review on Aiden + aiden_unavailable entry)
+        add('user', text='更新文档与测试', ts=cur_ts)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'is_coordinator': True, 'delegated_to': ['1-2'],
+            'model': 'gemini-4-neon-medium',
+            'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 4_000, 'output_tokens': 500},
+        }, ts=cur_ts + 10)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'aiden_gw/gpt-6.1-sol',
+            'changed_files': ['README.md', 'tests/test_doc.py'],
+            'turn_metrics': {'duration_ms': 20_000, 'input_tokens': 10_000, 'output_tokens': 1_000},
+        }, ts=cur_ts + 30)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'light', 'verdict': 'PASS',
+            'model': 'aiden_gw/gpt-6.1-sol', 'changed_files': ['README.md', 'tests/test_doc.py'],
+            'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 8_000, 'output_tokens': 500},
+        }, ts=cur_ts + 45)
+        add('gate', meta={
+            'gate_tier': 'light', 'gate_verdict': 'PASS',
+            'model': 'aiden_gw/gpt-6.1-sol', 'host': 'codex',
+            'duration_ms': 12_000,
+        }, ts=cur_ts + 60)
+
+        # Current Turn 2 (Tier B - Aiden research + 2-1 code + heterogeneous neon-medium review + qa)
+        t2 = cur_ts + 300
+        add('user', text='实现过滤逻辑', ts=t2)
+        add('role_reply', role_id='1-2', meta={
+            'host': 'codex', 'action_mode': 'research', 'model': 'aiden_gw/gpt-6.1-sol',
+            'turn_metrics': {'duration_ms': 40_000, 'input_tokens': 20_000, 'output_tokens': 2_000},
+        }, ts=t2 + 40)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['core/filter.py'],
+            'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 45_000, 'output_tokens': 5_000},
+        }, ts=t2 + 130)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'codex', 'action_mode': 'review', 'review_tier': 'standard', 'verdict': 'PASS',
+            'model': 'aiden_gw/gemini-4-neon', 'changed_files': ['core/filter.py'],
+            'turn_metrics': {'duration_ms': 35_000, 'input_tokens': 30_000, 'output_tokens': 2_000},
+        }, ts=t2 + 165)
+        add('role_reply', role_id='qa', meta={
+            'host': 'codex', 'action_mode': 'ops', 'model': 'aiden_gw/gpt-6.1-sol',
+            'aiden_unavailable_reason': 'degraded_recovered',
+            'turn_metrics': {'duration_ms': 25_000, 'input_tokens': 12_000, 'output_tokens': 1_000},
+        }, ts=t2 + 190)
+
+        # Current Turn 3 (Tier C - escalated to 3-1 + deep neon-high heterogeneous review)
+        t3 = cur_ts + 900
+        add('user', text='重构核心门禁', ts=t3)
+        add('handoff', role_id='3-1', meta={'escalated': True, 'action_mode': 'code'}, ts=t3 + 5)
+        add('role_reply', role_id='3-1', meta={
+            'host': 'claude', 'is_coordinator': True, 'model': 'claude-opus-4',
+            'turn_metrics': {'duration_ms': 30_000, 'input_tokens': 15_000, 'output_tokens': 1_500},
+        }, ts=t3 + 35)
+        add('role_reply', role_id='2-1', meta={
+            'host': 'codex', 'action_mode': 'code', 'model': 'gpt-6.2-sol', 'changed_files': ['tatai/core/final_gate.py'],
+            'turn_metrics': {'duration_ms': 120_000, 'input_tokens': 80_000, 'output_tokens': 10_000},
+        }, ts=t3 + 155)
+        add('role_reply', role_id='2-2', meta={
+            'host': 'antigravity', 'action_mode': 'review', 'review_tier': 'deep', 'verdict': 'PASS',
+            'model': 'gemini-4-neon-high', 'changed_files': ['tatai/core/final_gate.py'],
+            'turn_metrics': {'duration_ms': 180_000, 'input_tokens': 95_000, 'output_tokens': 5_000},
+        }, ts=t3 + 335)
+        add('gate', meta={
+            'gate_tier': 'full', 'gate_verdict': 'PASS', 'model': 'gpt-6.2-sol', 'host': 'codex',
+            'duration_ms': 50_000,
+        }, ts=t3 + 385)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-09 09:50:00',
+            current_end_str='2026-12-09 10:30:00',
+            baseline_start_str='2026-12-08 09:50:00',
+            baseline_end_str='2026-12-08 10:30:00',
+        )
+        cur = report['current']
+        tpq = cur['three_pool_quota']
+        ch = cur['choreography_health']
+
+        # Pools & sub-pools
+        self.assertGreater(tpq['pools']['aiden_abundant']['steps'], 0)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gemini']['steps'], 1)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gemini']['uncached_tokens'], 32_000.0)
+        self.assertEqual(tpq['aiden_sub_pools']['aiden_gpt']['steps'], 5)
+        self.assertEqual(tpq['aiden_unavailable_count'], 1)
+        # Eligible: Turn1 (light review + light gate) + Turn2 (research + qa) + Turn3 (full gate) = 5
+        self.assertEqual(tpq['aiden_offload_eligible_steps'], 5)
+        self.assertEqual(tpq['aiden_offload_steps'], 4)
+        self.assertAlmostEqual(tpq['aiden_offload_rate'], 0.8)
+
+        # Choreography health
+        self.assertEqual(ch['coordinator_calls'], 2)
+        self.assertAlmostEqual(ch['coordinator_calls_per_turn'], 2 / 3)
+        # Prod reviews in current: Turn 2 (standard, aiden_gw/gemini-4-neon vs gpt) + Turn 3 (deep, gemini vs gpt)
+        self.assertEqual(ch['prod_review_total'], 2)
+        self.assertEqual(ch['prod_review_heterogeneous'], 2)
+        self.assertAlmostEqual(ch['prod_review_heterogeneous_rate'], 1.0)
+        # Baseline had same-family review -> 0% heterogeneous
+        self.assertEqual(report['baseline']['choreography_health']['prod_review_total'], 1)
+        self.assertEqual(report['baseline']['choreography_health']['prod_review_heterogeneous'], 0)
+        self.assertAlmostEqual(report['baseline']['choreography_health']['prod_review_heterogeneous_rate'], 0.0)
+
+        # Review tier distribution & research pool split
+        self.assertEqual(ch['review_tier_distribution']['light']['steps'], 1)
+        self.assertEqual(ch['review_tier_distribution']['standard']['steps'], 1)
+        self.assertEqual(ch['review_tier_distribution']['deep']['steps'], 1)
+        self.assertEqual(ch['research_pool_distribution']['aiden_abundant']['steps'], 1)
+        self.assertEqual(ch['research_pool_distribution']['gemini_scarce']['steps'], 0)
+
+        # Tier A / B / C breakdown
+        self.assertEqual(ch['tier_breakdown']['A']['turns'], 1)
+        self.assertEqual(ch['tier_breakdown']['B']['turns'], 1)
+        self.assertEqual(ch['tier_breakdown']['C']['turns'], 1)
+        self.assertGreater(ch['tier_breakdown']['C']['gemini_scarce_uncached_tokens'], 0.0)
+
+        # Markdown rendering contains 3-pool & choreography section with baseline comparison
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('## 三池额度与编排健康度 (3-Pool Quota & Choreography)', md)
+        self.assertIn('Gemini 稀缺池 (`gemini_scarce`)', md)
+        self.assertIn('Codex 官方池 (`codex_official`)', md)
+        self.assertIn('Aiden 充裕池 (`aiden_abundant`)', md)
+        self.assertIn('`review/code` 非缓存Token比', md)
+        self.assertIn('生产 Review 异构率 **100.0%** (基线 0.0%)', md)
+        self.assertIn('Research 池分布:', md)
+        self.assertIn('| Tier A |', md)
+        self.assertIn('| Tier B |', md)
+        self.assertIn('| Tier C |', md)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -97,9 +97,10 @@ DEFAULT_FINAL_GATE = {
 DEFAULT_RESEARCH_ROUTE = {
     'mode': 'role', 'host': 'antigravity', 'harness': 'auto', 'model': '', 'effort': 'medium',
 }
-TIERED_DEV_DEFAULT_RESEARCH_ROUTE = {
+_LEGACY_TIERED_DEV_RESEARCH_ROUTE = {
     **DEFAULT_RESEARCH_ROUTE, 'mode': 'custom', 'model': 'gemini-4-neon-medium',
 }
+TIERED_DEV_DEFAULT_RESEARCH_ROUTE = dict(DEFAULT_RESEARCH_ROUTE)
 WAIT_TAG_RE = re.compile(r'<tower-wait>(.*?)</tower-wait>', re.DOTALL | re.IGNORECASE)
 _RUNBOOK_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
 _CONTROL_FENCE_RE = re.compile(
@@ -392,9 +393,9 @@ _COORDINATOR_HEAVY_OPERATIONS = (
     '要求其返回对应操作与结果的独立原始回执，再据实收口。'
 )
 _PARALLEL_SLICE_REVIEW = (
-    '按 slice / scope 并发编码合龙后，按对应边界对称并发派出独立只读审查分身（mode="review"）。'
-    '每单带上对应 slice、scope，并在工单正文写明只审该范围内的差异与关联测试。'
-    '同波回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归。'
+    '并发编码合龙后，按聚合模块边界仅派 1–2 张合并的独立只读审查单（mode="review"），'
+    '严禁按切片机械 1 对 1 拆多张冷审查分片或把常规改动拆碎；每单注明对应 scope 的差异与关联测试。'
+    '各自热步内回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归。'
 )
 
 
@@ -563,14 +564,15 @@ _FIRST_LINE_SMALL_TASK_SCOPE = (
     '派出写码工单后保持只读审查并收口，写过的代码由其他角色复核。'
 )
 _FIRST_LINE_LIVE_SMALL_TASK_SCOPE = (
-    '只有边界明确、局限于既有单一模块且只需单路编码的小型需求，才由你制定子方案并按需委派实施与验证。'
-    '一旦向下委派了非纯文档代码修改，结单前必须显式派出独立只读审查'
-    '（优先 <tower-delegate to="2-2" mode="review">，系统会自动启动独立只读审查分身；'
-    '主控口头复核不计入独立审查回执，也严禁把复杂代码审查改派给 @1-2），收到 PASS 后再收口。写过的代码由其他角色复核。'
+    '【B 档·常规双人闭环】只有边界明确、局限于既有单一模块且只需单路编码的小型或常规主线功能/缺陷修复，才由你制定子方案并按需委派实施与验证：'
+    '派 @2-1（核心实现）编码并在同一热步内自跑关联定向单测（勿为常规切片单测再多派一跳 @1-2 ops）。'
+    '一旦向下委派了非纯低风险资产代码修改，结单前必须显式派出合并 1 张独立只读审查'
+    '（优先 <tower-delegate to="2-2" mode="review">，严禁把常规改动拆成多张冷审查分片，'
+    '主控口头复核不计入独立审查回执，也严禁把复杂代码审查改派给 @1-2），收到 PASS 后轻量终验收口。写过的代码由其他角色复核。'
 )
 _FIRST_LINE_ESCALATION_POLICY = (
-    '④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、多路并行编码、多方向并行拆分、高风险不确定需求，'
-    '以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
+    '【C 档·并行架构团队】④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、可拆 ≥2 路并行编码切片、多方向并行拆分、'
+    '高风险不确定需求或高风险并发/锁/安全/存储重构，以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
     '首棒已能判断时立即交棒。边界尚不明确时，最多做 1 步简短只读摸底，最迟下一棒交棒。'
     '交棒前只做只读摸底，禁止自行派发编码或同身份审查工单。'
 )
@@ -648,9 +650,11 @@ _TIERED_DEV_V7_TRIAGE_SUFFIX = (
     '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
 )
 _FIRST_LINE_DIRECT_ANSWER = (
-    '按任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）路由：'
-    '① 强串行 + 轻执行 + 低风险（已知事实且无需跨会话翻长日志的简单问答、单线因果排查，'
+    '按风险与任务结构 A/B/C 三档自适应路由（任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性））：'
+    '【A 档·直通】① 强串行 + 轻执行 + 低风险（已知事实且无需跨会话翻长日志的简单问答、单线因果排查，'
     '以及 1–2 条轻量只读命令即可核清的状态/配置核查，不翻海量日志、不跨会话、不扫全仓）：直接回答，零派单；'
+    '纯低风险非核心资产改动（文档、样式、静态文案、纯单测补充，无接口/并发/安全改动）：'
+    '直派 @1-2（mode="code"）改完热步自测收口，跳过重型审查与终验；'
 )
 
 
@@ -703,16 +707,16 @@ def _architect_coordination_policy(entry_mention, light_mention, senior_mention)
         '遇 P0+P1+P2 等多阶段或反复回流-审查宏大目标时，按里程碑逐阶段推进，每阶段通过定向验证后再开启下一阶段。'
         '当需求跨越 3 个及以上独立里程碑或超过 12 个文件时，先完成并验证 Milestone 1 收口后再开启下一里程碑，'
         '避免单轮滚雪球超过 30 跳；审查派单严禁把覆盖超过 8 个改动文件的未展开整目录 scope 传入同一张 review 工单。'
-        f'若交棒边界已清晰，直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
+        f'若交棒边界已清晰，一次性规划契约并并发拆单：直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
         f'严格分层派单：契约清晰后，测试适配、UI/CSS 微调、配置脚本、标准单模块实现、局部返修、常规部署/回归/回流（ops）、'
-        f'常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium）并发执行；'
+        f'常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium）并发执行（各自在热步内完成定向自测，避免无效中间往返，总耗时力争小于等于单模型基准）；'
         f'将 @{senior_mention}（high）保留给核心实现、复杂重构与深层排障'
         f'（仅用于核心状态机、并发锁、安全/L4 隔离及复杂跨模块重构；严禁将常规 ops 派给 @{senior_mention}，除非深层跨服务根因调试明确需要 effort="high"）。'
         '派发编码、部署或收口工单时，必须前置写明本单必交验收命令与实测证据要求'
         '（改码须自跑定向单测通过后再回传，涉及构建/部署/重启须附带原始命令与输出回执），力争首轮即一次通过终验；'
         '若审查或终验发现局部缺陷，尽量合并为一张返修工单一次性闭环，禁止碎片化多轮来回。'
-        f'编码合龙后的验证波中，将独立只读 @{entry_mention} mode="review"'
-        f'（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）与 @{light_mention} mode="ops" 回归验证在同一波并发派出，'
+        f'编码合龙后的验证波中，仅派 1–2 张合并的独立只读 @{entry_mention} mode="review" 审查单'
+        f'（不再按切片机械 1 对 1 拆多张冷审），必要时才与 @{light_mention} mode="ops" 回归验证在同一波并发派出，'
         '核对精简原始证据后收口。'
     )
 
@@ -1129,6 +1133,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_v7',
     'seed_tiered_dev_v8',
     'seed_tiered_dev_v9',
+    'seed_tiered_dev_research_role_v1',
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
     'seed_final_gate_medium_v1',
@@ -1286,9 +1291,31 @@ def ensure_seeded(data_dir=None):
                         missing_fields={'research_route': factory['research_route']},
                     )
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v9', '1')")
+                if 'seed_tiered_dev_research_role_v1' not in applied:
+                    _migrate_tiered_dev_research_role_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
         finally:
             conn.close()
         _invalidate_cache()
+
+
+def _migrate_tiered_dev_research_role_v1(conn, now):
+    """Migrate unmodified legacy tiered-dev research_route to role mode while keeping custom routes."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+    except (TypeError, ValueError):
+        return
+    if not isinstance(preset, dict):
+        return
+    if preset.get('research_route') == _LEGACY_TIERED_DEV_RESEARCH_ROUTE:
+        preset['research_route'] = dict(TIERED_DEV_DEFAULT_RESEARCH_ROUTE)
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
 
 
 def _upgrade_preset_role_prompts(conn, preset_id, replacements, now, *, missing_fields=None):
@@ -2051,6 +2078,8 @@ def _legacy_session_overrides(config, baseline, snapshot):
             gate.pop(key)
     if not gate:
         overrides.pop('final_gate', None)
+    if tiered and config.get('research_route') == _LEGACY_TIERED_DEV_RESEARCH_ROUTE:
+        overrides.pop('research_route', None)
 
     roles = _role_index(config)
     factory_roles = _role_index(factory)
@@ -5401,8 +5430,8 @@ _LOG_TO_FILE_BATCH_RULE = (
     '多项用例按小组分批执行，保持上下文精炼。'
 )
 _CODE_TARGETED_VERIFY_RULE = (
-    '定向验证边界纪律：编码完成后仅运行与本次改动直接相关的最小定向单测确认实现成立即交卷，'
-    '勿在编码步骤内反复跑全仓慢测试或压测（全量回归与构建由运维角色统一执行）。'
+    '定向验证边界纪律：编码完成后须在同一热步内运行与本次改动直接相关的最小定向单测并附原始结果再交卷'
+    '（勿为常规切片单测再多派额外 ops 跳次），勿在编码步骤内反复跑全仓慢测试或压测（跨切片/全量回归由合龙或运维统一执行）。'
 )
 
 
