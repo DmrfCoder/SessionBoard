@@ -10642,6 +10642,84 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const source = rawCode.trimStart();
     return language === "html" && DOCUMENT_START.test(source) && hasVisualMarkup(source) ? "html" : null;
   }
+  var FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+  var FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+  function findVisualCloseEnd(body, lang) {
+    let cursor = 0;
+    let svgDepth = 0;
+    while ((cursor = body.indexOf("<", cursor)) !== -1) {
+      const start = ++cursor;
+      if (body.startsWith("!--", start)) {
+        const end = body.indexOf("-->", start + 3);
+        if (end < 0) return -1;
+        cursor = end + 3;
+        continue;
+      }
+      if (body[start] === "!" || body[start] === "?") {
+        const decl = readAttributes(body, start + 1);
+        if (!decl) return -1;
+        cursor = decl.end;
+        continue;
+      }
+      const isClosing = body[start] === "/";
+      const nameStart = start + Number(isClosing);
+      if (!/[a-z]/i.test(body[nameStart] || "")) continue;
+      const tag = readTag(body, nameStart);
+      if (!tag) return -1;
+      cursor = tag.end;
+      if (lang === "svg") {
+        if (tag.name === "svg") {
+          if (isClosing) {
+            if (svgDepth > 0 && --svgDepth === 0) return tag.end;
+          } else {
+            const selfClosing = /\/\s*>$/.test(body.slice(start, tag.end));
+            if (!selfClosing) svgDepth++;
+            else if (svgDepth === 0) return tag.end;
+          }
+        }
+      } else if (isClosing && tag.name === "html") {
+        return tag.end;
+      }
+    }
+    return -1;
+  }
+  function closeUnclosedVisualFences(source) {
+    if (typeof source !== "string" || !source.includes("```") && !source.includes("~~~")) return source;
+    let openFence = null;
+    let pos = 0;
+    while (pos < source.length) {
+      let lineEnd = source.indexOf("\n", pos);
+      const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+      if (lineEnd === -1) lineEnd = source.length;
+      const line = source[lineEnd - 1] === "\r" ? source.slice(pos, lineEnd - 1) : source.slice(pos, lineEnd);
+      if (!openFence) {
+        const match = FENCE_OPEN_RE.exec(line);
+        if (match) {
+          const marker = match[1];
+          const info = match[2];
+          if (marker[0] !== "`" || !info.includes("`")) {
+            const lang = info.trim().split(/\s+/)[0].toLowerCase();
+            openFence = { char: marker[0], len: marker.length, lang, contentStart: nextPos };
+          }
+        }
+      } else {
+        const close = FENCE_CLOSE_RE.exec(line);
+        if (close && close[1][0] === openFence.char && close[1].length >= openFence.len) {
+          openFence = null;
+        }
+      }
+      pos = nextPos;
+    }
+    if (!openFence || openFence.lang !== "svg" && openFence.lang !== "html-visual" && openFence.lang !== "html") {
+      return source;
+    }
+    const body = source.slice(openFence.contentStart);
+    const closeEnd = findVisualCloseEnd(body, openFence.lang);
+    if (closeEnd <= 0 || !/\S/.test(body.slice(closeEnd))) return source;
+    const insertAt = openFence.contentStart + closeEnd;
+    const fence = openFence.char.repeat(openFence.len);
+    return source.slice(0, insertAt) + "\n" + fence + "\n" + source.slice(insertAt);
+  }
 
   // web/src/visual/index.js
   var MIN_HEIGHT = 220;
@@ -10817,11 +10895,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     return rules.join("\n");
   }
+  var BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
+  var VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
   function sanitizeVisualSvg(rawSvg, window2 = globalThis) {
     const invalid = { ok: false };
     if (typeof rawSvg !== "string" || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
     try {
-      const parsed = new window2.DOMParser().parseFromString(rawSvg, "image/svg+xml");
+      const parser = new window2.DOMParser();
+      let parsed = parser.parseFromString(rawSvg, "image/svg+xml");
+      if (parsed.getElementsByTagNameNS("*", "parsererror").length && rawSvg.includes("&")) {
+        const escaped = rawSvg.replace(BARE_AMPERSAND_RE, "&amp;");
+        if (escaped !== rawSvg) parsed = parser.parseFromString(escaped, "image/svg+xml");
+      }
       const root = parsed.documentElement;
       if (root?.localName !== "svg" || root.namespaceURI && root.namespaceURI !== SVG_NS || parsed.getElementsByTagNameNS("*", "parsererror").length) return invalid;
       const target = parsed.implementation.createDocument(SVG_NS, "svg");
@@ -10871,6 +10956,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       }
       if (!drawable) return invalid;
+      const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute("viewBox") || "");
+      if (vbMatch) {
+        const vbW = Number(vbMatch[1]);
+        const vbH = Number(vbMatch[2]);
+        if (vbW > 0 && vbH > 0) {
+          const wAttr = (target.documentElement.getAttribute("width") || "").trim();
+          const hAttr = (target.documentElement.getAttribute("height") || "").trim();
+          if (!wAttr || wAttr.endsWith("%")) target.documentElement.setAttribute("width", vbMatch[1]);
+          if (!hAttr || hAttr.endsWith("%")) target.documentElement.setAttribute("height", vbMatch[2]);
+        }
+      }
       const svg = new window2.XMLSerializer().serializeToString(target.documentElement);
       return { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
     } catch {
@@ -10972,6 +11068,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     return {
       classifyVisualCodeBlock,
+      closeUnclosedVisualFences,
       sanitizeVisualSvg: (source) => sanitizeVisualSvg(source, win),
       mountHtml,
       dispose() {
@@ -31024,7 +31121,9 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
   if(typeof marked==='undefined'||typeof DOMPurify==='undefined'){element.textContent=source;return}
   const inPreview=!!options.inPreview,previewBase=options.previewBase||'',previewSid=options.sessionId||(typeof selected!=='undefined'?selected:null);
   const vis=preprocessCodexDirectives(source);
-  const car=inPreview?unwrapCarouselMarkdown(vis.source,part=>marked.parse(part,{gfm:true,breaks:true})):{source:vis.source,blocks:[]};
+  const repaired=typeof Tatai!=='undefined'&&typeof Tatai?.visual?.closeUnclosedVisualFences==='function'
+    ?Tatai.visual.closeUnclosedVisualFences(vis.source):vis.source;
+  const car=inPreview?unwrapCarouselMarkdown(repaired,part=>marked.parse(part,{gfm:true,breaks:true})):{source:repaired,blocks:[]};
   let html=marked.parse(car.source,{gfm:true,breaks:true});
   if(car.blocks.length)html=html.replace(/<p>\s*@@SB_CAROUSEL_(\d+)@@\s*<\/p>|@@SB_CAROUSEL_(\d+)@@/g,(_,a,b)=>car.blocks[Number(a??b)]||'');
   DOMPurify.addHook('beforeSanitizeAttributes',node=>{

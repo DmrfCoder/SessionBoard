@@ -124,6 +124,11 @@ MANAGE_TASK_LIST_RE = re.compile(
     r'^You have\s+(\d+)\s+background task\(s\)\s+currently running:\s*(\[.*)',
     re.DOTALL | re.IGNORECASE,
 )
+SUBAGENT_ERROR_STOPPED_RE = re.compile(
+    r'with id "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"\s+'
+    r'encountered an error and has either stopped or failed to start execution',
+    re.IGNORECASE,
+)
 _BG_TASK_TAIL_BYTES = 512 * 1024
 _BG_TASK_MAX_AGE_SECONDS = 7200
 
@@ -135,6 +140,8 @@ _desktop_question_cache = OrderedDict()
 _DESKTOP_QUESTION_CACHE_MAX = 4096
 _background_task_cache = OrderedDict()
 _BACKGROUND_TASK_CACHE_MAX = 8192
+_root_turn_ctx_cache = OrderedDict()
+_ROOT_TURN_CTX_CACHE_MAX = 4096
 _subagent_step_cache = OrderedDict()
 _SUBAGENT_STEP_CACHE_MAX = 1024
 _SUBAGENT_STEP_TAIL_BYTES = 48 * 1024
@@ -1969,6 +1976,104 @@ def subagent_parent_info(native_id, gemini_home=None):
     return result
 
 
+def _resolve_root_transcript(cid, transcripts=None, *, gemini_home=None, root_transcript=None):
+    root_path = preferred_transcript(root_transcript) if root_transcript else None
+    if root_path is None and transcripts and cid in transcripts:
+        entry = transcripts[cid]
+        cand = entry[0] if isinstance(entry, tuple) else entry
+        root_path = preferred_transcript(cand)
+    if root_path is None and cid:
+        root_path = find_transcript(cid, gemini_home=gemini_home)
+    return root_path
+
+
+def _root_turn_context(root_path):
+    """Extract current turn start, final-answer tail status, and error-stopped subagents from root tail."""
+    empty = {'last_turn_start_ts': 0.0, 'tail_is_final_answer': False, 'stopped_subagents': {}}
+    chosen = preferred_transcript(root_path) if root_path else None
+    if chosen is None:
+        return empty
+    try:
+        resolved = chosen.resolve()
+        st = resolved.stat()
+    except OSError:
+        return empty
+    key = str(resolved)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, cached = _lru_get(_root_turn_ctx_cache, key)
+    if hit and cached[0] == stamp:
+        return cached[1]
+    records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
+    last_turn_start_ts = 0.0
+    stopped_subagents = {}
+    for rec in records:
+        step_type = rec.get('type')
+        step_ts = _parse_timestamp(rec.get('created_at')) or 0.0
+        content = rec.get('content')
+        if step_type == 'USER_INPUT':
+            if not _is_auto_nudge_content(content):
+                if rec.get('source') == 'USER_EXPLICIT' or _record_board_followup(rec)[0] is not None:
+                    if step_ts > last_turn_start_ts:
+                        last_turn_start_ts = step_ts
+        elif step_type == 'SYSTEM_MESSAGE' and isinstance(content, str):
+            for match in SUBAGENT_ERROR_STOPPED_RE.finditer(content):
+                sub_id = match.group(1).lower()
+                if step_ts > stopped_subagents.get(sub_id, 0.0):
+                    stopped_subagents[sub_id] = step_ts
+            if not _is_auto_nudge_content(content):
+                if _record_board_followup(rec)[0] is not None or extract_workflow_trigger(content)[0] is not None:
+                    if step_ts > last_turn_start_ts:
+                        last_turn_start_ts = step_ts
+    tail_is_final = False
+    if records:
+        last = records[-1]
+        last_content = last.get('content')
+        tail_is_final = bool(
+            last.get('type') == 'PLANNER_RESPONSE'
+            and last.get('status') == 'DONE'
+            and not last.get('tool_calls')
+            and isinstance(last_content, str)
+            and last_content.strip()
+        )
+    ctx = {
+        'last_turn_start_ts': last_turn_start_ts,
+        'tail_is_final_answer': tail_is_final,
+        'stopped_subagents': stopped_subagents,
+    }
+    with _lock:
+        _lru_set(_root_turn_ctx_cache, key, (stamp, ctx), _ROOT_TURN_CTX_CACHE_MAX)
+    return ctx
+
+
+def _descendant_bg_active(child, desc_path, root_ctx, *, now=None):
+    """Return True if an idle not_fully_idle descendant still has live background work for the current turn."""
+    if desc_path is None:
+        return False
+    bg_tasks = active_background_tasks(desc_path, now=now, is_subagent=True)
+    if not bg_tasks:
+        return False
+    child_activity = float(child.get('updated_at') or 0.0)
+    for task in bg_tasks:
+        ts = float(task.get('updated_at') or 0.0)
+        if ts > child_activity:
+            child_activity = ts
+    try:
+        mtime = desc_path.stat().st_mtime
+        if mtime > child_activity:
+            child_activity = mtime
+    except OSError:
+        pass
+    if root_ctx:
+        stopped_ts = root_ctx['stopped_subagents'].get(str(child.get('cid') or '').lower())
+        if stopped_ts and child_activity <= stopped_ts + 5.0:
+            return False
+        turn_start = root_ctx['last_turn_start_ts']
+        if root_ctx['tail_is_final_answer'] and turn_start > 0 and child_activity > 0 and child_activity < turn_start - 2.0:
+            return False
+    return True
+
+
 def _has_active_background_work(cid, children_map, transcripts=None, now=None, *, gemini_home=None, root_transcript=None):
     """Return True if `cid` has a running descendant or unfinished non-daemon background task."""
     descendants = _collect_descendants(cid, children_map)
@@ -1977,21 +2082,20 @@ def _has_active_background_work(cid, children_map, transcripts=None, now=None, *
         if child.get('status') == 'CASCADE_RUN_STATUS_RUNNING':
             return True
 
-    root_path = preferred_transcript(root_transcript) if root_transcript else None
-    if root_path is None and transcripts and cid in transcripts:
-        entry = transcripts[cid]
-        cand = entry[0] if isinstance(entry, tuple) else entry
-        root_path = preferred_transcript(cand)
-    if root_path is None and cid:
-        root_path = find_transcript(cid, gemini_home=gemini_home)
+    root_path = _resolve_root_transcript(cid, transcripts=transcripts, gemini_home=gemini_home, root_transcript=root_transcript)
     if root_path is not None and has_active_background_task(root_path, now=now):
         return True
 
+    root_ctx = None
     for child in descendants:
         if not child.get('not_fully_idle'):
             continue
         desc_path = _descendant_transcript(child['cid'], child.get('app'), gemini_home=gemini_home)
-        if desc_path is not None and has_active_background_task(desc_path, now=now, is_subagent=True):
+        if desc_path is None:
+            continue
+        if root_ctx is None and root_path is not None:
+            root_ctx = _root_turn_context(root_path)
+        if _descendant_bg_active(child, desc_path, root_ctx, now=now):
             return True
 
     return False
@@ -2286,6 +2390,8 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
     parent_running = bool(summary.get('running'))
     subagent_activity_at = 0.0
     active_subagents = []
+    root_path = None
+    root_ctx = None
     for child in _collect_descendants(cid, children_map):
         agent_name = child.get('agent_name') or ''
         if _is_monitor_agent(agent_name):
@@ -2306,11 +2412,16 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
         if desc_updated_at > subagent_activity_at:
             subagent_activity_at = desc_updated_at
 
-        is_active = child_running or (
-            child_not_idle
-            and desc_path is not None
-            and has_active_background_task(desc_path, now=now, is_subagent=True)
-        )
+        if child_running:
+            is_active = True
+        elif child_not_idle and desc_path is not None:
+            if root_ctx is None:
+                if root_path is None:
+                    root_path = _resolve_root_transcript(cid, transcripts=transcripts, gemini_home=gemini_home)
+                root_ctx = _root_turn_context(root_path) if root_path is not None else {}
+            is_active = _descendant_bg_active(child, desc_path, root_ctx or None, now=now)
+        else:
+            is_active = False
         if is_active:
             step_summary, step_ts = _latest_subagent_step(desc_path) if desc_path is not None else ('', 0.0)
             if step_ts > desc_updated_at:

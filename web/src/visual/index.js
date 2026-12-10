@@ -1,7 +1,7 @@
-import { classifyVisualCodeBlock } from './detect.js';
+import { classifyVisualCodeBlock, closeUnclosedVisualFences } from './detect.js';
 import { pageBase } from '../net/direct.js';
 
-export { classifyVisualCodeBlock };
+export { classifyVisualCodeBlock, closeUnclosedVisualFences };
 
 const MIN_HEIGHT = 220;
 const MAX_HEIGHT = 720;
@@ -188,11 +188,19 @@ function cleanStylesheet(source, window) {
   return rules.join('\n');
 }
 
+const BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
+const VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
+
 export function sanitizeVisualSvg(rawSvg, window = globalThis) {
   const invalid = { ok: false };
   if (typeof rawSvg !== 'string' || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
   try {
-    const parsed = new window.DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+    const parser = new window.DOMParser();
+    let parsed = parser.parseFromString(rawSvg, 'image/svg+xml');
+    if (parsed.getElementsByTagNameNS('*', 'parsererror').length && rawSvg.includes('&')) {
+      const escaped = rawSvg.replace(BARE_AMPERSAND_RE, '&amp;');
+      if (escaped !== rawSvg) parsed = parser.parseFromString(escaped, 'image/svg+xml');
+    }
     const root = parsed.documentElement;
     if (root?.localName !== 'svg' || (root.namespaceURI && root.namespaceURI !== SVG_NS) ||
         parsed.getElementsByTagNameNS('*', 'parsererror').length) return invalid;
@@ -244,6 +252,17 @@ export function sanitizeVisualSvg(rawSvg, window = globalThis) {
       }
     }
     if (!drawable) return invalid;
+    const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute('viewBox') || '');
+    if (vbMatch) {
+      const vbW = Number(vbMatch[1]);
+      const vbH = Number(vbMatch[2]);
+      if (vbW > 0 && vbH > 0) {
+        const wAttr = (target.documentElement.getAttribute('width') || '').trim();
+        const hAttr = (target.documentElement.getAttribute('height') || '').trim();
+        if (!wAttr || wAttr.endsWith('%')) target.documentElement.setAttribute('width', vbMatch[1]);
+        if (!hAttr || hAttr.endsWith('%')) target.documentElement.setAttribute('height', vbMatch[2]);
+      }
+    }
     const svg = new window.XMLSerializer().serializeToString(target.documentElement);
     return { ok: true, dataUrl: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) };
   } catch {
@@ -348,6 +367,7 @@ export function createVisualRenderer({
 
   return {
     classifyVisualCodeBlock,
+    closeUnclosedVisualFences,
     sanitizeVisualSvg: source => sanitizeVisualSvg(source, win),
     mountHtml,
     dispose() {
