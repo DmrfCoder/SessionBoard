@@ -8449,6 +8449,49 @@ _MUTATING_OPS_RE = re.compile(
 )
 
 
+_OPS_CLAUSE_SPLIT_RE = re.compile(r'[\n。；;，,（）()]')
+_OPS_LEADING_PROHIBITION_RE = re.compile(
+    r'^(?:(?:请|务必|严格|切记|并且|并|且)?'
+    r'(?:严禁|禁止|不得|不可(?:执行)?|不要|勿|切勿|不能|无需|不必|不用|不触发|不执行|不进行|'
+    r'不改|不写|不删|不做|不重启|不部署|不修改|无(?:任何)?写))'
+    r'|^(?:(?:please\s+)?(?:do\s+not|don[\'’]?t|must\s+not|never|avoid|without|no)\b)',
+    re.IGNORECASE,
+)
+_OPS_INLINE_PROHIBITION_TAIL_RE = re.compile(
+    r'(?:严禁|禁止|不得|不要|勿|切勿|不触发|不执行|不修改|不改|不写|不删|不重启|不部署|'
+    r'\b(?:do\s+not|don[\'’]?t|must\s+not|never|without\s+(?:modifying|editing|writing|restarting|deploying|changing))\b).*$',
+    re.IGNORECASE,
+)
+_OPS_PASSIVE_OBJECT_RE = re.compile(
+    r'(?:查看|核查|检查|读取|查询|排查|统计|确认|比对|对照|审计|观测|获取|拉取|列出)'
+    r'[^\n。；;，,]{0,18}'
+    r'(?:修改|更新|变更|部署|发布|重启|构建|提交|推送|合并|删除|写入)'
+    r'(?:记录|日志|历史|状态|时间|版本|配置|开关|结果|情况|差异|列表|信息|脚本|问题|原因|报错|异常|流程|步骤|命令|输出)'
+)
+_OPS_READONLY_GIT_RE = re.compile(
+    r'\bgit\s+(?:status|diff|log|show|rev-parse|ls-files|branch\s+-[a-z]*l)\b',
+    re.IGNORECASE,
+)
+
+
+def _ops_brief_requests_mutation(brief: str) -> bool:
+    """Return True only when an `ops` brief has an affirmative mutation directive outside prohibitions."""
+    if not isinstance(brief, str) or not brief.strip():
+        return False
+    for raw_clause in _OPS_CLAUSE_SPLIT_RE.split(brief):
+        clause = raw_clause.strip()
+        if not clause or _OPS_LEADING_PROHIBITION_RE.match(clause):
+            continue
+        clause = _OPS_INLINE_PROHIBITION_TAIL_RE.sub('', clause).strip()
+        if not clause:
+            continue
+        clause = _OPS_PASSIVE_OBJECT_RE.sub(' ', clause)
+        clause = _OPS_READONLY_GIT_RE.sub(' ', clause)
+        if _MUTATING_OPS_RE.search(clause):
+            return True
+    return False
+
+
 def _is_mutating_delegation(routed_role, routing_meta, brief):
     """Return True when a delegation is expected to modify files or mutate runtime state."""
     role = routed_role if isinstance(routed_role, dict) else {}
@@ -8461,10 +8504,10 @@ def _is_mutating_delegation(routed_role, routing_meta, brief):
         return True
     if perm == 'read_only':
         return False
+    if action == 'ops':
+        return _ops_brief_requests_mutation(brief or '')
     if perm == 'write':
         return True
-    if action == 'ops':
-        return bool(_MUTATING_OPS_RE.search(brief or ''))
     return False
 
 
@@ -10191,62 +10234,7 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
-                if (
-                    res.get('design_confirm_requested')
-                    and not design_confirmed_by_checkpoint
-                    and not initial_state.get('turn_read_only')
-                ):
-                    res['reply_meta']['is_intermediate'] = False
-                    if res['seq'] is None:
-                        _commit_role_reply(
-                            board, root_sid, current_role, res,
-                            clear_active_worker=True, allow_mermaid=allow_mermaid,
-                        )
-                    explicit_summary = (res.get('design_confirm_summary') or '').strip()
-                    proposal_raw = (res.get('clean_reply') or explicit_summary or '').strip()
-                    design_proposal = proposal_raw[:7999].rstrip() + '…' if len(proposal_raw) > 8000 else proposal_raw
-                    pause_reason = explicit_summary or f"@{current_role['mention']} 已完成方案规划，等待你确认后再开始编码。"
-                    cp_summary = (explicit_summary or design_proposal)[:1200].strip()
-                    raw_feishu = design_proposal or cp_summary
-                    feishu_summary = raw_feishu[:1399].rstrip() + '…' if len(raw_feishu) > 1400 else raw_feishu
-                    checkpoint = _build_dynamic_guard_checkpoint(
-                        kind='design_confirm',
-                        target_role=current_role,
-                        reason=pause_reason,
-                        pending_instruction='用户已确认上述方案。请按确认后的方案输出 <tower-spec> 并派发编码、审查与验证工单直至交付。',
-                        coordinator_role_id=None,
-                        remaining_delegations=[],
-                        feedback_blocks=[],
-                        total_hops=total_hops,
-                        budget_hops=budget_hops,
-                        hop_budget=hop_budget,
-                        convergence_state=tracker.checkpoint_state(),
-                        escalated_to_coordinator=escalated_to_coordinator,
-                        user_goal=user_goal,
-                        role_mandates=role_mandates,
-                        stage_exec_secs=stage_exec_secs,
-                        stage_uncached_tokens=stage_uncached_tokens,
-                        stage_budget_bypassed=stage_budget_bypassed,
-                        dynamic_review_history=review_history,
-                        turn_start_head=turn_start_head,
-                        extra_fields={
-                            **checkpoint_progress(),
-                            'summary': cp_summary,
-                            'feishu_summary': feishu_summary,
-                            'design_proposal': design_proposal,
-                            'pending_wave_preview': [],
-                            'has_pending_wave': False,
-                            'design_coordinator_role_id': current_role['id'],
-                            'design_coordinator_mention': current_role['mention'],
-                            'design_coordinator_name': current_role['name'],
-                        },
-                    )
-                    return _record_dynamic_pause_checkpoint(
-                        board, root_sid, checkpoint,
-                        role_id=current_role['id'],
-                        ledger_text=pause_reason,
-                    )
-                if design_gate_active and not turn_written_files:
+                if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
                     if (
                         res['seq'] is None
                         and not allow_mermaid and mermaid_guard_bounces < 1
@@ -11772,9 +11760,16 @@ def start_team_turn(
             }
         else:
             tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
+            prior_offer = 'none'
+            if not is_internal and record_user_entry and tc_text:
+                prior_reply = teams.latest_visible_role_reply_text(
+                    root_session_id, before_seq=user_entry_seq,
+                )
+                prior_offer = teams.classify_prior_assistant_offer(prior_reply)
             tc = teams.classify_turn_commitment(
                 tc_text,
                 prior_turn_was_proposal=bool(state.get('last_turn_was_proposal')),
+                prior_assistant_offer=prior_offer,
                 is_internal_execution=is_internal,
             )
             if tc == teams.TURN_COMMITMENT_AUTHORIZED:

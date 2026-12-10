@@ -228,7 +228,9 @@ class DesignConfirmProtocolAndPromptTests(unittest.TestCase):
             allow_delegation=True, is_coordinator=True, design_confirm_mode=True, data_dir=self.data,
         )
         self.assertIn('方案确认门禁', p_arch_gate)
-        self.assertIn('<tower-design-confirm/>', p_arch_gate)
+        self.assertIn('无需附带任何确认标签', p_arch_gate)
+        self.assertIn('<tower-spec>', p_arch_gate)
+        self.assertNotIn('<tower-design-confirm/>', p_arch_gate)
 
 
 class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
@@ -264,8 +266,8 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
     def tearDown(self):
         self.board.server_close()
         for thread in enumerate_threads():
-            if thread not in self.initial_threads and thread.name.startswith('team-orch-'):
-                thread.join(timeout=3.0)
+            if thread not in self.initial_threads and thread.is_alive():
+                thread.join(timeout=2.0)
         self.stack.close()
         self.tmp.cleanup()
 
@@ -594,39 +596,37 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(entries3[-1]['meta'], {'kind': 'design_confirm_dismissed', 'checkpoint_id': cp3_id})
         self.assertEqual(self.board.sessions[sid3]['last_event'], 'team_design_dismissed')
 
-    def test_cooperative_design_confirm_without_summary_persists_proposal_and_short_reason(self):
-        pause_reason = '@3-1 已完成方案规划，等待你确认后再开始编码。'
-        for index, body_length in enumerate((1500, 8100)):
-            with self.subTest(body_length=body_length):
+    def test_empty_wave_design_confirm_tag_settles_idle_without_blocking_checkpoint(self):
+        for index, tag in enumerate((
+            '<tower-design-confirm/>',
+            '<tower-design-confirm>请拍板选项</tower-design-confirm>',
+        )):
+            with self.subTest(tag=tag):
                 sid = f'dc-coop-0002-4000-8000-00000000000{index}'
                 self._init_session(sid)
-                proposal = '### 改造方案\n\n**实现细节**\n\n' + '详' * body_length + '\n\n尾部 `verify()`'
+                proposal = '### 改造方案\n\n- 选项1：保守改动\n- 选项2：彻底重构'
 
                 def worker(role, full_prompt, instruction):
                     if role['id'] == '2-2':
                         return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
-                    return (proposal + '\n<tower-design-confirm/>', 'w-31')
+                    return (proposal + '\n' + tag, 'w-31')
 
                 team_orchestrator.start_team_turn(
                     self.board, sid, prompt='我们先梳理下改造方案', worker_executor=worker,
                 )
                 pub = self._wait_settled(sid)
-                self.assertEqual(pub['status'], 'paused_checkpoint')
-                cp = pub['checkpoint']
-                self.assertEqual(cp['kind'], 'design_confirm')
-                self.assertEqual(cp['reason'], pause_reason)
-                self.assertEqual(cp['summary'], proposal[:1200])
-                self.assertEqual(cp['feishu_summary'], proposal[:1399] + '…')
-                expected_proposal = proposal[:7999] + '…' if len(proposal) > 8000 else proposal
-                self.assertEqual(cp['design_proposal'], expected_proposal)
+                self.assertEqual(pub['status'], 'idle')
+                self.assertIsNone(pub['checkpoint'])
+                st = teams.get_team_session(sid, data_dir=self.data)['state']
+                self.assertTrue(st['last_turn_was_proposal'])
+                self.assertEqual(st['last_design_coordinator_role_id'], '3-1')
+                entries = teams.list_ledger_entries(sid, data_dir=self.data)
+                self.assertFalse(any(e['entry_kind'] == 'checkpoint' for e in entries))
+                replies = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == '3-1']
+                self.assertEqual(teams.clean_display_reply(replies[-1]['text']), proposal)
 
-                ledger = teams.list_ledger_entries(sid, data_dir=self.data)
-                self.assertEqual(ledger[-1]['entry_kind'], 'checkpoint')
-                self.assertEqual(ledger[-1]['text'], pause_reason)
-                self.assertEqual(ledger[-1]['meta']['design_proposal'], expected_proposal)
-
-    def test_cooperative_design_confirm_tag_and_mixed_batch_and_mid_wave1_restart(self):
-        # 1) Cooperative <tower-design-confirm/> pause (has_pending_wave=False) -> confirm -> runs Wave 1
+    def test_empty_wave_proposal_settles_idle_then_choice_turn_executes_and_mixed_batch_and_mid_wave1_restart(self):
+        # 1) Empty-wave <tower-design-confirm> settles idle (no blocking checkpoint); follow-up choice executes Wave 1
         sid = 'dc-coop-0001-4000-8000-000000000001'
         self._init_session(sid)
         calls = []
@@ -635,11 +635,13 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             rid = role['id']
             calls.append((rid, role.get('permission_mode'), instruction))
             if rid == '2-2':
+                if '按方案2开始实施' in instruction:
+                    return ('<tower-delegate to="3-1" escalate="true">用户选定方案2</tower-delegate>', 'w-22')
                 return ('<tower-delegate to="3-1" escalate="true">升级出方案</tower-delegate>', 'w-22')
             if rid == '3-1':
                 if '已完成执行' in instruction:
                     return ('交付完成。', 'w-31')
-                if '用户已确认上述方案' in instruction:
+                if '按方案2开始实施' in instruction or '用户选定方案2' in instruction:
                     return ('<tower-spec>契约</tower-spec>\n<tower-delegate to="2-1" mode="code">开始编码</tower-delegate>', 'w-31')
                 return ('请确认方案：\n- 选项1\n- 选项2\n<tower-design-confirm>请拍板选项</tower-design-confirm>', 'w-31')
             if rid == '2-1':
@@ -648,25 +650,16 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
 
         team_orchestrator.start_team_turn(self.board, sid, prompt='我们先梳理下改造方案', worker_executor=worker_coop)
         pub = self._wait_settled(sid)
-        self.assertEqual(pub['status'], 'paused_checkpoint')
-        cp = pub['checkpoint']
-        self.assertEqual(cp['kind'], 'design_confirm')
-        self.assertFalse(cp['has_pending_wave'])
-        self.assertEqual(cp['summary'], '请拍板选项')
-        self.assertEqual(cp['reason'], '请拍板选项')
-        self.assertEqual(cp['design_proposal'], '请确认方案：\n- 选项1\n- 选项2')
-        self.assertEqual(cp['feishu_summary'], cp['design_proposal'])
-        ledger = teams.list_ledger_entries(sid, data_dir=self.data)
-        self.assertEqual(ledger[-1]['entry_kind'], 'checkpoint')
-        self.assertEqual(ledger[-1]['text'], '请拍板选项')
+        self.assertEqual(pub['status'], 'idle')
+        self.assertIsNone(pub['checkpoint'])
+        st = teams.get_team_session(sid, data_dir=self.data)['state']
+        self.assertTrue(st['last_turn_was_proposal'])
 
-        team_orchestrator.start_team_turn(
-            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
-            worker_executor=worker_coop,
-        )
+        team_orchestrator.start_team_turn(self.board, sid, prompt='按方案2开始实施', worker_executor=worker_coop)
         done = self._wait_settled(sid)
         self.assertEqual(done['status'], 'idle')
-        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '3-1', '2-1', '3-1'])
+        self.assertIsNone(done['checkpoint'])
+        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-2', '3-1', '2-1', '3-1'])
 
         # 2) Mixed [research, code] batch in same coordinator reply preserves research feedback across pause
         sid_mix = 'dc-mix-0001-4000-8000-000000000001'
@@ -892,6 +885,256 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertIn('边界：core/light.py', cp_hb2['design_proposal'])
         self.assertTrue(cp_hb2['feishu_summary'].strip())
         self.assertIn('调研完成：现有 2 处调用', cp_hb2['dynamic_feedback_blocks'][0])
+
+    def test_ops_brief_polarity_and_passive_diagnostics_and_e2e_readonly_ops(self):
+        ops_role = {'id': '1-2', 'permission_mode': 'write', 'action_mode': 'ops'}
+        ops_meta = {'action_mode': 'ops'}
+        readonly_briefs = [
+            '只读排查构建脚本问题（纯只读，严禁修改任何文件或重启服务）',
+            '核查本地服务状态，严禁修改、新建或删除任何代码',
+            '只读核查生产日志，严禁修改源码或重启服务',
+            '查看修改记录与变更历史并输出汇总',
+            '运行 git status 与 git diff 查看当前工作区差异，do not modify or restart anything',
+        ]
+        for brief in readonly_briefs:
+            with self.subTest(readonly_brief=brief):
+                self.assertFalse(team_orchestrator._is_mutating_delegation(ops_role, ops_meta, brief), brief)
+
+        mutating_briefs = [
+            '先只读核查配置，若异常则修改配置并重启服务',
+            '执行本地构建打包并重启服务验证',
+            'run make test and deploy the updated bundle',
+        ]
+        for brief in mutating_briefs:
+            with self.subTest(mutating_brief=brief):
+                self.assertTrue(team_orchestrator._is_mutating_delegation(ops_role, ops_meta, brief), brief)
+
+        # E2E: plan_only / uncommitted turn dispatching read-only ops runs without design_confirm pause
+        sid = 'dc-ops-ro-0001-4000-8000-000000000001'
+        self._init_session(sid)
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('action_mode')))
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">升级核查</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('已完成只读排查汇总。', 'w-31')
+                return (
+                    '<tower-delegate to="1-2" mode="ops">只读核查生产日志，严禁修改、新建或删除任何代码或重启服务</tower-delegate>',
+                    'w-31',
+                )
+            if rid == '1-2':
+                return ('只读排查回执：发现 1 处超时日志。', 'w-12')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, prompt='看下为什么最近构建偶发超时，先不改代码', worker_executor=worker,
+        )
+        pub = self._wait_settled(sid)
+        self.assertEqual(pub['status'], 'idle')
+        self.assertIsNone(pub['checkpoint'])
+        self.assertEqual(calls, [('2-2', None), ('3-1', 'escalate'), ('1-2', 'ops'), ('3-1', None)])
+
+    def test_recalibrated_16_production_patterns_and_prior_offer_polarity(self):
+        # Prior assistant offer polarity unit checks
+        self.assertEqual(
+            teams.classify_prior_assistant_offer('告诉我一声，我来出方案并安排实现'),
+            'plan_first',
+        )
+        self.assertEqual(
+            teams.classify_prior_assistant_offer('如果你需要，你可以直接确认，我这边立即开始修复。'),
+            'execution_ready',
+        )
+        self.assertEqual(
+            teams.classify_prior_assistant_offer('确认后即可安排测试与修改。'),
+            'execution_ready',
+        )
+        self.assertEqual(
+            teams.classify_prior_assistant_offer('是否需要我直接开始修复？'),
+            'execution_ready',
+        )
+        self.assertEqual(
+            teams.classify_prior_assistant_offer('今天已完成日志分析。'),
+            'none',
+        )
+
+        # Card #10 / #13: overnight autonomous execution + self-check phrasing ("确认方案无遗漏后直接按小批次稳步推进")
+        overnight_prompt = (
+            '背景如下，我要去睡觉了，请你在成本可控前提下自主推进，明早给我清晰交付结果。'
+            '请先核对边界，确认方案无遗漏后直接按小批次稳步推进，完成后跑回归测试。'
+        )
+        self.assertEqual(teams.classify_turn_commitment(overnight_prompt), teams.TURN_COMMITMENT_AUTHORIZED)
+
+        # Card #1: locative-bridged build/test + execution-ready prior offer
+        locative_prompt = '直接在工程下打包测试，需要你同时测线上不带按钮和带按钮场景'
+        self.assertEqual(
+            teams.classify_turn_commitment(locative_prompt, prior_assistant_offer='execution_ready'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+
+        # Card #16: leading confirmation + "从第一性原理解决此问题" after execution_ready offer
+        self.assertEqual(
+            teams.classify_turn_commitment('可以，从第一性原理解决此问题', prior_assistant_offer='execution_ready'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+
+        # Card #15: plan_first prior offer + declarative requirement -> uncommitted (must pause before Wave 1 write)
+        self.assertEqual(
+            teams.classify_turn_commitment(
+                '需支持单聊直接发任务',
+                prior_turn_was_proposal=True,
+                prior_assistant_offer='plan_first',
+            ),
+            teams.TURN_COMMITMENT_UNCOMMITTED,
+        )
+
+        # Tail-override on _PLAN_RECHECK_RE
+        self.assertEqual(
+            teams.classify_turn_commitment('把第2点改一下再给我看下'),
+            teams.TURN_COMMITMENT_PLAN_ONLY,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('给我看下方案，没问题直接开始改'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+
+        # E2E Card #10/#13 overnight autonomous run -> zero pause
+        sid_auto = 'dc-card10-0001-4000-8000-000000000001'
+        self._init_session(sid_auto)
+
+        def worker_exec(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == '2-2':
+                return ('<tower-delegate to="3-1" escalate="true">自主推进任务</tower-delegate>', 'w-22')
+            if rid == '3-1':
+                if '已完成执行' in instruction:
+                    return ('交付完成。', 'w-31')
+                return ('<tower-delegate to="2-1" mode="code">执行重构并测试</tower-delegate>', 'w-31')
+            if rid == '2-1':
+                return ('重构与测试通过。', 'w-21')
+            return ('ok', 'w-other')
+
+        team_orchestrator.start_team_turn(self.board, sid_auto, prompt=overnight_prompt, worker_executor=worker_exec)
+        self.assertEqual(self._wait_settled(sid_auto)['status'], 'idle')
+
+        # E2E Card #16 with prior execution_ready ledger reply -> zero pause
+        sid_16 = 'dc-card16-0001-4000-8000-000000000001'
+        self._init_session(sid_16)
+        teams.append_ledger_entry(
+            sid_16, 'role_reply', '是否需要我直接开始修复？确认后即可安排修改与实测。',
+            role_id='2-2', meta={'is_intermediate': False},
+        )
+        team_orchestrator.start_team_turn(
+            self.board, sid_16, prompt='可以，从第一性原理解决此问题', worker_executor=worker_exec,
+        )
+        self.assertEqual(self._wait_settled(sid_16)['status'], 'idle')
+
+        # E2E Card #15 with prior plan_first ledger reply + declarative constraint -> pauses ONCE before Wave 1 write
+        sid_15 = 'dc-card15-0001-4000-8000-000000000001'
+        self._init_session(sid_15)
+        teams.append_ledger_entry(
+            sid_15, 'role_reply', '告诉我一声，我来出方案并安排实现',
+            role_id='2-2', meta={'is_intermediate': False},
+        )
+        teams.update_team_state(sid_15, last_turn_was_proposal=True)
+        team_orchestrator.start_team_turn(
+            self.board, sid_15, prompt='需支持单聊直接发任务', worker_executor=worker_exec,
+        )
+        pub_15 = self._wait_settled(sid_15)
+        self.assertEqual(pub_15['status'], 'paused_checkpoint')
+        self.assertEqual(pub_15['checkpoint']['kind'], 'design_confirm')
+
+        # E2E Q&A / retrospective / context health check / plan-only discussion -> settle idle with ZERO checkpoint
+        non_blocking_prompts = [
+            '刚才的构建为什么失败了？给我复盘一下原因',
+            '你刚才真的跑过测试了吗？把真实输出贴出来我核对一下',
+            '帮我总结一下这一轮所有修改',
+            '当前上下文还健康吗？大概占了多少',
+            '帮我评估一下方案A和方案B的利弊，先别改代码',
+        ]
+        for idx, nb_prompt in enumerate(non_blocking_prompts):
+            with self.subTest(non_blocking=nb_prompt):
+                sid_nb = f'dc-nb-{idx}-0001-4000-8000-00000000000{idx}'
+                self._init_session(sid_nb)
+
+                def worker_nb(role, full_prompt, instruction):
+                    if role['id'] == '2-2':
+                        return ('这是纯只读核查后的清晰回答。', 'w-22')
+                    return ('只读结论。', 'w-other')
+
+                team_orchestrator.start_team_turn(self.board, sid_nb, prompt=nb_prompt, worker_executor=worker_nb)
+                pub_nb = self._wait_settled(sid_nb)
+                self.assertEqual(pub_nb['status'], 'idle')
+                self.assertIsNone(pub_nb['checkpoint'])
+                self.assertFalse(any(
+                    e['entry_kind'] == 'checkpoint'
+                    for e in teams.list_ledger_entries(sid_nb, data_dir=self.data)
+                ))
+
+    def test_confirm_lead_polarity_and_declarative_analysis_counterexamples(self):
+        # Confirmation-lead adversative / planning / diagnostic / declarative counterexamples
+        for reply in (
+            '好的，但第2点为什么这样设计？',
+            '可以，但服务端不能改，先评估下风险',
+            'OK，先看下现有代码怎么设计的',
+        ):
+            with self.subTest(design_reply=reply):
+                self.assertEqual(teams.classify_design_confirm_reply(reply, has_pending_wave=True), 'revise')
+                self.assertNotEqual(
+                    teams.classify_turn_commitment(reply, pending_design_confirm=True),
+                    teams.TURN_COMMITMENT_AUTHORIZED,
+                )
+                self.assertNotEqual(
+                    teams.classify_turn_commitment(reply, prior_assistant_offer='execution_ready'),
+                    teams.TURN_COMMITMENT_AUTHORIZED,
+                )
+
+        for reply in (
+            '好的，帮我评估一下方案A和方案B的利弊',
+            '好的，我们需要支持 X 和 Y',
+        ):
+            with self.subTest(after_proposal=reply):
+                self.assertNotEqual(
+                    teams.classify_turn_commitment(reply, prior_turn_was_proposal=True),
+                    teams.TURN_COMMITMENT_AUTHORIZED,
+                )
+
+        # Declarative / analysis / prefix-trap counterexamples must NOT trigger execution mandate
+        counterexamples = [
+            '我们需要支持 App 直接修改配置',
+            '这个需求需要支持 CLI 直接安装',
+            '请用大白话解释实现原理',
+            '请从代码角度分析重构方案',
+            '帮我按当前架构分析改造风险',
+            '请先按这个思路改进一下设计方案',
+            '帮我评估彻底重构这个模块的成本',
+            '帮我设计一个彻底解决这个问题的方案',
+            '我们需要彻底解决这个问题',
+        ]
+        for text in counterexamples:
+            with self.subTest(counterexample=text):
+                self.assertFalse(teams.has_execution_mandate(text), text)
+                self.assertNotEqual(
+                    teams.classify_turn_commitment(text),
+                    teams.TURN_COMMITMENT_AUTHORIZED,
+                    text,
+                )
+
+        # Verify Cards #1, #10, #13, #16 remain authorized
+        self.assertEqual(
+            teams.classify_turn_commitment(
+                '直接在工程下打包测试，需要你同时测线上不带按钮和带按钮场景',
+                prior_assistant_offer='execution_ready',
+            ),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment('可以，从第一性原理解决此问题', prior_assistant_offer='execution_ready'),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
 
 
 if __name__ == '__main__':
