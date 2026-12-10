@@ -2152,7 +2152,7 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-plan-stage{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);font-size:12px}
 .team-plan-mandate{flex:1 0 100%;margin-top:2px;color:var(--text-secondary,#52525B);font-size:11.5px;line-height:1.45;padding-left:2px}
 
-.team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1E3A8A}
+.team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1E3A8A;max-width:100%;min-width:0;box-sizing:border-box}
 .team-checkpoint-card.is-warning{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
 .team-checkpoint-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px;line-height:1.5;white-space:pre-line}
 .team-checkpoint-title{font-weight:700;font-size:13px}
@@ -2172,7 +2172,7 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-feedback{flex-basis:100%;margin-top:8px;padding:7px 10px;border-radius:8px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.22);color:#991B1B;font-size:12px;line-height:1.5}
 .team-checkpoint-card.is-design-confirm{flex-direction:column;align-items:stretch;gap:10px;background:linear-gradient(180deg,color-mix(in srgb,var(--bg-surface,#FFFFFF) 94%,#4F46E5),color-mix(in srgb,var(--bg-surface,#FFFFFF) 97%,#2563EB));border-color:#C7D2FE;border-inline-start:3px solid #4F46E5;color:var(--text-primary,#111827)}
 .team-checkpoint-card.is-design-confirm.is-resolved{background:var(--bg-canvas,#F7F8FA);border-color:var(--border-default,#E1E5EC);border-inline-start-color:#94A3B8}
-.team-checkpoint-card.is-design-confirm .team-checkpoint-body{flex:none;gap:8px;white-space:normal}
+.team-checkpoint-card.is-design-confirm .team-checkpoint-body{flex:none;width:100%;max-width:100%;min-width:0;gap:8px;white-space:normal}
 .team-checkpoint-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
 .team-checkpoint-card.is-design-confirm .team-checkpoint-title{color:#3730A3;font-size:13.5px}
 .team-checkpoint-card.is-design-confirm.is-resolved .team-checkpoint-title{color:var(--text-primary,#111827)}
@@ -2184,19 +2184,19 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-design-summary.markdown>:is(ul,ol){padding-inline-start:1.4em}
 .team-design-summary.markdown>:first-child{margin-block-start:0}
 .team-design-summary.markdown>:last-child{margin-block-end:0}
-.team-design-proposal{padding:10px 12px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid color-mix(in srgb,#6366F1 18%,var(--border-default,#E1E5EC));color:var(--text-primary,#111827);font-size:13px;line-height:1.55;max-height:360px;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.team-design-proposal{padding:10px 12px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid color-mix(in srgb,#6366F1 18%,var(--border-default,#E1E5EC));color:var(--text-primary,#111827);font-size:13px;line-height:1.55;max-width:100%;min-width:0;max-height:360px;overflow-x:auto;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;box-sizing:border-box}
 .team-design-proposal>:first-child{margin-top:0}
 .team-design-proposal>:last-child{margin-bottom:0}
 .team-design-proposal p,.team-design-proposal ul,.team-design-proposal ol,.team-design-proposal pre,.team-design-proposal blockquote{margin:6px 0}
 .team-design-proposal h1,.team-design-proposal h2,.team-design-proposal h3,.team-design-proposal h4{margin:10px 0 4px;font-size:13.5px;line-height:1.4}
 .team-design-proposal ul,.team-design-proposal ol{padding-inline-start:20px}
-.team-design-wave-preview{border-radius:8px;border:1px solid color-mix(in srgb,#4F46E5 20%,var(--border-default,#E1E5EC));background:color-mix(in srgb,var(--bg-surface,#FFFFFF) 82%,transparent);padding:7px 10px}
+.team-design-wave-preview{border-radius:8px;border:1px solid color-mix(in srgb,#4F46E5 20%,var(--border-default,#E1E5EC));background:color-mix(in srgb,var(--bg-surface,#FFFFFF) 82%,transparent);padding:7px 10px;min-width:0;max-width:100%;box-sizing:border-box}
 .team-design-wave-summary{cursor:pointer;font-size:12px;font-weight:650;color:#3730A3;user-select:none}
-.team-design-wave-list{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:6px}
-.team-design-wave-row{padding:6px 8px;border-radius:6px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);display:flex;flex-direction:column;gap:3px;font-size:12px}
-.team-design-wave-row-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.team-design-wave-list{list-style:none;margin:6px 0 0;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}
+.team-design-wave-row{padding:6px 8px;border-radius:6px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);display:flex;flex-direction:column;gap:3px;font-size:12px;min-width:0;max-width:100%;box-sizing:border-box}
+.team-design-wave-row-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}
 .team-design-wave-role{color:var(--text-primary,#111827);font-weight:650}
-.team-design-wave-scope{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:600;background:#EEF2FF;color:#4338CA;border:1px solid #C7D2FE}
+.team-design-wave-scope{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:600;background:#EEF2FF;color:#4338CA;border:1px solid #C7D2FE;max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;box-sizing:border-box}
 .team-design-wave-brief{color:var(--text-secondary,#4B5563);line-height:1.45;overflow-wrap:anywhere}
 .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send{background:#4F46E5;border-color:#4F46E5;color:#FFFFFF}
 .team-checkpoint-card.is-design-confirm .team-checkpoint-actions .send:hover:not(:disabled){background:#4338CA;border-color:#4338CA}
@@ -23256,7 +23256,8 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
       const mentionText = rawMention ? `@${normalizeTeamMention(rawMention, rawMention)}` : '';
       roleEl.textContent = [mentionText, rowItem.role_name || ''].filter(Boolean).join(' · ') || '编码成员';
       rowHead.append(roleEl);
-      const scopeLabel = [rowItem.slice, rowItem.scope].filter(Boolean).join(' · ');
+      const formattedScope = rowItem.scope ? String(rowItem.scope).replace(/,(?=\S)/g, ', ') : '';
+      const scopeLabel = [rowItem.slice, formattedScope].filter(Boolean).join(' · ');
       if (scopeLabel) {
         const scopeTag = document.createElement('span');
         scopeTag.className = 'team-design-wave-scope';

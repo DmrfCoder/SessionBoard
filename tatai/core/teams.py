@@ -2910,9 +2910,10 @@ _AUTONOMOUS_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFIRM_LEAD_RE = re.compile(
-    r'^(?:确认|同意|好的?|可以|行|没问题|批准|放行|ok|okay|yes|lgtm|approved?|confirmed?)(?:[，,、\s！!。:：]|$)',
+    r'^(?:确认|同意|认可|好的?|可以|行|没问题|批准|放行|启动|开始|继续|ok|okay|yes|lgtm|approved?|confirmed?|start|go|proceed)(?:[，,、\s！!。:：]|$)',
     re.IGNORECASE,
 )
+_NUMBERED_ITEM_LEAD_RE = re.compile(r'^\s*(?:1\s*[.)、:：]|（\s*1\s*）|\(\s*1\s*\)|①)\s*')
 _CONFIRM_ADVERSATIVE_LEAD_RE = re.compile(
     r'^(?:但是?|不过|可是|只是|就是|问题在于|不对|不行|等等|先别|先不)'
 )
@@ -2920,9 +2921,9 @@ _PRIOR_OFFER_PLAN_FIRST_RE = re.compile(
     r'(?:我来|我可以|帮你|给你|先)(?:出|给|拟|整理|设计)(?:一?个|一?套|一?版)?(?:详细|完整|具体|可行)?(?:方案|设计|计划|改造方案)'
 )
 _PRIOR_OFFER_EXEC_READY_RE = re.compile(
-    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,20}(?:我(?:就|来|这边)|安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|改))'
-    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|写入|改))'
-    r'|(?:是否(?:需要|要)(?:我)?(?:直接|现在|马上)?(?:开始|安排)?(?:修复|修改|实施|执行|实测|测试|落地))'
+    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,28}(?:我(?:就|来|这边|立刻|马上)?|安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|改))'
+    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|写入|改))'
+    r'|(?:是否(?:需要|要)?(?:我)?(?:立即|直接|现在|马上)?(?:开始|安排|启动)?(?:修复|修改|实施|执行|实测|测试|落地|推进|启动))'
 )
 _EXPLICIT_DESIGN_DEFER_RE = re.compile(
     _DEFER_CODING_RE.pattern
@@ -3084,6 +3085,14 @@ def classify_turn_commitment(
                 )
             ):
                 return TURN_COMMITMENT_AUTHORIZED
+        numbered_lead = _NUMBERED_ITEM_LEAD_RE.match(cleaned)
+        if numbered_lead:
+            first_line, _, trailing = cleaned[numbered_lead.end():].partition('\n')
+            first_item = first_line.strip()
+            first_confirm = _CONFIRM_LEAD_RE.match(first_item)
+            if first_confirm and not _CONFIRM_ADVERSATIVE_LEAD_RE.match(first_item[first_confirm.end():].strip()):
+                if not trailing.strip() or not _DESIGN_CANCEL_RE.search(trailing):
+                    return TURN_COMMITMENT_AUTHORIZED
     if has_execution_mandate(cleaned):
         return TURN_COMMITMENT_AUTHORIZED
     if (
