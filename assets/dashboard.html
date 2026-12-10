@@ -2464,6 +2464,34 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-gate-ruling-button.is-primary:hover:not(:disabled){opacity:.85}
 .team-gate-ruling-button:disabled{opacity:.55;cursor:wait}
 .team-gate-ruling-bar button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+.team-async-review-card{--async-review-accent:#dc2626;box-sizing:border-box;min-width:0;max-width:100%;margin:8px 0;padding:10px 12px;border:1px solid color-mix(in srgb,var(--async-review-accent) 28%,var(--border-default,#e4e4e7));border-inline-start:3px solid var(--async-review-accent);border-radius:10px;background:color-mix(in srgb,var(--bg-surface,#fff) 93%,#ef4444);color:var(--text-primary,#18181b);display:grid;grid-template-columns:minmax(0,1fr);gap:8px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.team-async-review-card.is-resolved{--async-review-accent:#71717a;border-color:var(--border-default,#e4e4e7);border-inline-start-color:var(--border-strong,#a1a1aa);background:var(--bg-canvas,#f7f8fa)}
+.team-async-review-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}
+.team-async-review-title{font-weight:700;font-size:13px;line-height:1.4;color:#991b1b}
+.team-async-review-card.is-resolved .team-async-review-title{color:var(--text-primary,#18181b)}
+.team-async-review-meta{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11.5px;font-weight:560;background:color-mix(in srgb,var(--bg-surface,#fff) 78%,transparent);border:1px solid color-mix(in srgb,var(--async-review-accent) 18%,var(--border-default,#e4e4e7));color:var(--text-secondary,#52525b);max-width:100%;overflow-wrap:anywhere}
+.team-async-review-status{margin-inline-start:auto;display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:620;background:var(--bg-muted,#f1f3f6);color:var(--text-secondary,#4b5563);border:1px solid var(--border-default,#e1e5ec);white-space:nowrap}
+.team-async-review-status.is-fix_dispatched{background:#dbeafe;color:#1e40af;border-color:#bfdbfe}
+.team-async-review-summary{min-width:0;color:var(--text-primary,#18181b);font-size:12.5px;line-height:1.5;overflow-wrap:anywhere}
+.team-async-review-findings{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0;max-width:100%}
+.team-async-review-finding{display:flex;flex-direction:column;gap:4px;min-width:0;padding:7px 9px;border-radius:8px;border:1px solid color-mix(in srgb,var(--async-review-accent) 18%,var(--border-default,#e4e4e7));background:color-mix(in srgb,var(--bg-surface,#fff) 82%,transparent)}
+.team-async-review-finding-head{display:flex;flex-wrap:wrap;align-items:center;gap:5px 7px;min-width:0}
+.team-async-review-sev{display:inline-flex;align-items:center;flex:none;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:700;line-height:1.4;white-space:nowrap;border:1px solid transparent}
+.team-async-review-sev.is-p0{background:#fee2e2;color:#991b1b;border-color:#fecaca}
+.team-async-review-sev.is-p1{background:#fef3c7;color:#92400e;border-color:#fde68a}
+.team-async-review-file{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;padding:1px 6px;border-radius:5px;background:var(--bg-muted,#f4f4f5);border:1px solid var(--border-subtle,#eceef2);color:var(--text-primary,#18181b);min-width:0;max-width:100%;overflow-wrap:anywhere}
+.team-async-review-reason{color:var(--text-primary,#18181b);font-size:12.5px;line-height:1.48;overflow-wrap:anywhere}
+.team-async-review-impact{color:var(--text-secondary,#52525b);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.team-async-review-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.team-async-review-btn{min-height:34px;padding:5px 12px;border:1px solid var(--border-strong,#cbd2dc);border-radius:8px;background:var(--bg-surface,#fff);color:var(--text-primary,#18181b);font:inherit;font-size:12.5px;font-weight:620;cursor:pointer;transition:background .12s ease,border-color .12s ease,opacity .12s ease}
+.team-async-review-btn:hover:not(:disabled){background:var(--bg-hover,#eceff3)}
+.team-async-review-btn.is-primary{border-color:#dc2626;background:#dc2626;color:#fff}
+.team-async-review-btn.is-primary:hover:not(:disabled){background:#b91c1c;border-color:#b91c1c}
+.team-async-review-btn.is-dismiss{color:var(--text-secondary,#52525b)}
+.team-async-review-btn:disabled{opacity:.55;cursor:wait}
+.team-async-review-btn:focus-visible{outline:2px solid var(--status-run,#2563eb);outline-offset:2px}
+.team-async-review-error{padding:6px 9px;border-radius:7px;background:color-mix(in srgb,var(--bg-surface,#fff) 86%,#ef4444);border:1px solid color-mix(in srgb,#dc2626 28%,var(--border-default,#e4e4e7));color:#991b1b;font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.team-async-review-error[hidden]{display:none}
 @media(max-width:640px){
   .team-gate-ruling-bar{gap:6px;padding:8px 10px}
   .team-gate-ruling-head{gap:2px 8px}
@@ -2494,6 +2522,9 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .team-handoff-head{flex-wrap:wrap;gap:4px 6px}
   .team-design-proposal{max-height:260px;padding:8px 10px}
   .team-checkpoint-card.is-design-confirm .team-checkpoint-actions button{min-height:40px}
+  .team-async-review-card{padding:9px 10px;font-size:12.5px}
+  .team-async-review-actions{gap:6px}
+  .team-async-review-btn{min-height:40px;flex:1 1 auto}
 }
 /* Single-session sharing modal, guest attribution badge, and read-only guest footer. */
 .guest-msg-badge{
@@ -16981,7 +17012,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/settings/final-gate.js
   function defaultFinalGate() {
-    return { enabled: true, host: "auto", harness: "cli", model: "", effort: "medium", max_rejections: 2 };
+    return { enabled: true, host: "auto", harness: "cli", model: "", effort: "low", max_rejections: 1 };
   }
   function renderFinalGateEditor(doc2, team, onChange = () => {
   }) {
@@ -17026,7 +17057,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     model.value = config.model;
     model.maxLength = 120;
     model.placeholder = "留空自动选模";
-    const effort = select("effort", [["medium", "中（推荐）"], ["high", "高"], ["xhigh", "超高"]]);
+    const effort = select("effort", [["low", "低（推荐）"], ["medium", "中"], ["high", "高"], ["xhigh", "超高"]]);
     const limit = select("max_rejections", [[0, "0 · 直接提示待裁决"], [1, "1"], [2, "2"], [3, "3"]]);
     const grid = node("div", "", "tm-grid-2");
     grid.append(field("审查宿主", host), field("模型", model), field("思考深度", effort), field("最多自动打回次数", limit));
@@ -22948,6 +22979,186 @@ function renderGateCard(tm) {
   return card;
 }
 
+function asyncReviewStatusLabel(status) {
+  if (status === 'fix_dispatched') return '已派发修复';
+  if (status === 'dismissed') return '已忽略';
+  return status && status !== 'open' ? '已处理' : '';
+}
+
+function renderAsyncReviewAlertCard(item, tm, sessionId) {
+  const status = String(tm?.status || 'open').trim() || 'open';
+  const isResolved = status !== 'open';
+  const alertId = tm?.alert_id ? String(tm.alert_id) : '';
+  const card = document.createElement('section');
+  card.className = 'team-async-review-card' + (isResolved ? ' is-resolved' : '');
+  if (alertId) {
+    card.dataset.alertId = alertId;
+    card.setAttribute('data-alert-id', alertId);
+  }
+
+  const head = document.createElement('div');
+  head.className = 'team-async-review-head';
+  const title = document.createElement('strong');
+  title.className = 'team-async-review-title';
+  title.textContent = '后台异构代码审查发现高危问题';
+  head.append(title);
+
+  const metaText = [
+    tm?.reviewer_model || tm?.reviewer_host || '',
+    Array.isArray(tm?.checked_files) && tm.checked_files.length
+      ? `${tm.checked_files.length} 个文件`
+      : '',
+  ].filter(Boolean).join(' · ');
+  if (metaText) {
+    const meta = document.createElement('span');
+    meta.className = 'team-async-review-meta';
+    meta.textContent = metaText;
+    head.append(meta);
+  }
+
+  let statusBadge = null;
+  const applyResolvedBadge = (nextStatus) => {
+    const label = asyncReviewStatusLabel(nextStatus);
+    if (!label) return;
+    if (!statusBadge) {
+      statusBadge = document.createElement('span');
+      head.append(statusBadge);
+    }
+    statusBadge.className = 'team-async-review-status is-' + nextStatus;
+    statusBadge.textContent = label;
+  };
+  if (isResolved) applyResolvedBadge(status);
+  card.append(head);
+
+  const summaryText = String(tm?.summary || item?.text || '').trim();
+  if (summaryText) {
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'team-async-review-summary';
+    summaryEl.textContent = summaryText;
+    card.append(summaryEl);
+  }
+
+  const findings = Array.isArray(tm?.findings) ? tm.findings : [];
+  if (findings.length) {
+    const list = document.createElement('ul');
+    list.className = 'team-async-review-findings';
+    for (const finding of findings) {
+      if (!finding || typeof finding !== 'object') continue;
+      const li = document.createElement('li');
+      li.className = 'team-async-review-finding';
+      const rowHead = document.createElement('div');
+      rowHead.className = 'team-async-review-finding-head';
+
+      const rawSev = String(finding.severity || 'P1').trim().toUpperCase();
+      const sevLabel = rawSev === 'P0' ? 'P0' : rawSev === 'P1' ? 'P1' : rawSev;
+      const sev = document.createElement('span');
+      sev.className = 'team-async-review-sev ' + (sevLabel === 'P0' ? 'is-p0' : 'is-p1');
+      sev.textContent = sevLabel;
+      rowHead.append(sev);
+
+      const filePath = String(finding.file || '').trim();
+      if (filePath) {
+        const fileEl = document.createElement('code');
+        fileEl.className = 'team-async-review-file';
+        fileEl.textContent = filePath;
+        rowHead.append(fileEl);
+      }
+      li.append(rowHead);
+
+      const fTitle = String(finding.title || '').trim();
+      const fReason = String(finding.reason || '').trim();
+      const reasonText = fTitle && fReason && fTitle !== fReason
+        ? `${fTitle}：${fReason}`
+        : (fTitle || fReason);
+      if (reasonText) {
+        const reasonEl = document.createElement('div');
+        reasonEl.className = 'team-async-review-reason';
+        reasonEl.textContent = reasonText;
+        li.append(reasonEl);
+      }
+
+      const impactText = String(finding.impact || '').trim();
+      if (impactText) {
+        const impactEl = document.createElement('div');
+        impactEl.className = 'team-async-review-impact';
+        impactEl.textContent = `影响：${impactText}`;
+        li.append(impactEl);
+      }
+      list.append(li);
+    }
+    if (list.children.length) card.append(list);
+  }
+
+  if (!isResolved && alertId) {
+    const actions = document.createElement('div');
+    actions.className = 'team-async-review-actions';
+    const fixBtn = document.createElement('button');
+    fixBtn.type = 'button';
+    fixBtn.className = 'team-async-review-btn is-primary';
+    fixBtn.textContent = '一键让编队修复';
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'team-async-review-btn is-dismiss';
+    dismissBtn.textContent = '忽略';
+    actions.append(fixBtn, dismissBtn);
+
+    const errorEl = document.createElement('div');
+    errorEl.className = 'team-async-review-error';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
+
+    let submitting = false;
+    const submitAlertAction = async (actionName, nextStatus, fallbackError) => {
+      if (submitting || !sessionId) return;
+      submitting = true;
+      fixBtn.disabled = true;
+      dismissBtn.disabled = true;
+      errorEl.textContent = '';
+      errorEl.hidden = true;
+      try {
+        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/team`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: actionName, alert_id: alertId}),
+        });
+        const data = typeof readJson === 'function' ? await readJson(response) : {};
+        if (!response.ok || data?.ok === false) {
+          throw new Error(data?.error || fallbackError);
+        }
+        if (typeof cacheSessionTeamMutation === 'function') {
+          cacheSessionTeamMutation(sessionId, data);
+        }
+        if (data?.team && Array.isArray(tasks)) {
+          const task = tasks.find((t) => t.session_id === sessionId);
+          if (task) {
+            task.team = data.team;
+            if (data.team.status === 'running') task.status = 'running';
+          }
+        }
+        card.classList.add('is-resolved');
+        actions.hidden = true;
+        actions.remove();
+        applyResolvedBadge(nextStatus);
+        if (typeof showTask === 'function') showTask();
+        if (typeof refreshMessages === 'function') refreshMessages();
+        if (typeof refresh === 'function') void refresh({silent: true});
+      } catch (err) {
+        submitting = false;
+        fixBtn.disabled = false;
+        dismissBtn.disabled = false;
+        errorEl.textContent = err?.message || fallbackError;
+        errorEl.hidden = false;
+      }
+    };
+
+    fixBtn.addEventListener('click', () => submitAlertAction('async_review_fix', 'fix_dispatched', '派发修复失败，请重试'));
+    dismissBtn.addEventListener('click', () => submitAlertAction('async_review_dismiss', 'dismissed', '忽略告警失败，请重试'));
+    card.append(actions, errorEl);
+  }
+
+  return card;
+}
+
 const TEAM_ROLE_LEVELS = new Set(['1-2', '2-1', '2-2', '3-1']);
 const TEAM_ESCALATE_LABEL = '升级总控';
 const TEAM_ACTION_LABELS = {
@@ -23193,6 +23404,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
   }
   if (tm.kind === 'gate') {
     return renderGateCard(tm);
+  }
+  if (tm.kind === 'async_review_alert') {
+    return renderAsyncReviewAlertCard(item, tm, sessionId);
   }
   const roster = typeof tasks !== 'undefined' && Array.isArray(tasks)
     ? tasks.find((task) => task.session_id === sessionId)?.team?.roles
@@ -29879,7 +30093,7 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
-const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
 const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
@@ -32482,8 +32696,8 @@ function conversationIsRunning(task,status){
   return task?.status==='running'||['starting','running'].includes(status)
 }
 
-const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event']);
+const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){

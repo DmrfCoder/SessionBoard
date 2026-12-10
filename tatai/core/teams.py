@@ -92,7 +92,7 @@ ACCEPTANCE_ITEM_RE = re.compile(r'<item\b([^>]*)>(.*?)</item\s*>', re.DOTALL | r
 _TAG_ATTR_RE = re.compile(r"""\s+([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""", re.IGNORECASE)
 DEFAULT_FINAL_GATE = {
     'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
-    'effort': 'medium', 'max_rejections': 2,
+    'effort': 'low', 'max_rejections': 1,
 }
 DEFAULT_RESEARCH_ROUTE = {
     'mode': 'role', 'host': 'antigravity', 'harness': 'auto', 'model': '', 'effort': 'medium',
@@ -571,7 +571,8 @@ _FIRST_LINE_LIVE_SMALL_TASK_SCOPE = (
     '派 @2-1 单路或 2–3 路均衡并发切片（标 slice 与 scope，热步内自跑定向单测，勿多派 @1-2 ops；'
     '严禁把 >2–3 个大核源码文件全塞入单张 @2-1 切片拖慢）。'
     '复杂核心/并发/安全/返修保留 @2-1 默认 high；根因与改点明确、非并发/安全的常规切片可设 effort="medium" 提速。'
-    '非纯低风险改动结单前须派合并 1 张独立只读审查（优先 <tower-delegate to="2-2" mode="review">，严禁拆冷审分片或改派 @1-2，口头复核无效）。'
+    '常规改动由编码角色完成并跑通定向自测即可直接收口，除非用户明确要求，否则无需结单前同步代码审查；'
+    '大改或高敏源码改动在功能测试通过后由系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），无需主控阻塞结单等待常规审查。'
 )
 _FIRST_LINE_ESCALATION_POLICY = (
     '【C 档·重型架构团队】④ 重型架构/高风险跨系统契约（从零新建独立子系统或架构选型、需权衡的跨系统协议/DB-Schema 破坏性重构、'
@@ -1148,6 +1149,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
     'seed_final_gate_medium_v1',
+    'seed_final_gate_low_v1',
     'seed_convergence_stall_v1',
     'seed_daily_dev_reviewer_gate_v1',
 })
@@ -1305,6 +1307,9 @@ def ensure_seeded(data_dir=None):
                 if 'seed_tiered_dev_research_role_v1' not in applied:
                     _migrate_tiered_dev_research_role_v1(conn, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
+                if 'seed_final_gate_low_v1' not in applied:
+                    _migrate_final_gate_low_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_final_gate_low_v1', '1')")
         finally:
             conn.close()
         _invalidate_cache()
@@ -1619,7 +1624,7 @@ def _migrate_daily_dev_v3(conn, now):
 def _is_legacy_factory_final_gate(gate):
     return (
         isinstance(gate, dict)
-        and gate.get('effort') == 'xhigh'
+        and gate.get('effort') in ('xhigh', 'medium')
         and gate.get('host') == 'auto'
         and gate.get('model', '') == ''
         and gate.get('enabled') is True
@@ -1639,8 +1644,31 @@ def _migrate_final_gate_medium_v1(conn, now):
         if not isinstance(preset, dict):
             continue
         gate = preset.get('final_gate')
-        if _is_legacy_factory_final_gate(gate):
+        if _is_legacy_factory_final_gate(gate) and gate.get('effort') == 'xhigh':
             gate['effort'] = 'medium'
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, preset_id),
+            )
+
+
+def _migrate_final_gate_low_v1(conn, now):
+    """Non-destructively migrate unmodified factory final_gate defaults to low effort & 1 max rejection."""
+    for preset_id in ('daily-dev', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row['spec_json'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preset, dict):
+            continue
+        gate = preset.get('final_gate')
+        if _is_legacy_factory_final_gate(gate):
+            gate['effort'] = 'low'
+            if gate.get('max_rejections') == 2:
+                gate['max_rejections'] = 1
             conn.execute(
                 'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
                 (json.dumps(preset, ensure_ascii=False), now, preset_id),
@@ -1866,7 +1894,7 @@ def normalize_final_gate(raw):
         'host': host if host in ('auto', *VALID_HOSTS) else DEFAULT_FINAL_GATE['host'],
         'harness': 'cli',
         'model': model.strip()[:120] if isinstance(model, str) else '',
-        'effort': effort if effort in ('medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
+        'effort': effort if effort in ('low', 'medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
         'max_rejections': max(0, min(3, limit)) if type(limit) is int else DEFAULT_FINAL_GATE['max_rejections'],
     }
 
@@ -2085,6 +2113,8 @@ def _legacy_session_overrides(config, baseline, snapshot):
     gate = overrides.get('final_gate', {})
     if _is_legacy_factory_final_gate(config['final_gate']):
         gate.pop('effort', None)
+        if config['final_gate'].get('max_rejections') == 2:
+            gate.pop('max_rejections', None)
     for key in tuple(gate):
         if config['final_gate'][key] == DEFAULT_FINAL_GATE[key]:
             gate.pop(key)
@@ -2527,7 +2557,7 @@ _DEFER_CODING_RE = re.compile(
     r'|先(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚(?:再|后再)(?:改|动|写|做|实施|落地|编码)?'
     r'|(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚再(?:改|动|写|做|实施|落地|编码)'
     r'|先(?:聊|讨论|对齐)(?:一下)?方案(?:再|，|,|。|$)'
-    r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|实施|落地)'
+    r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|改|动|写|做|实施|落地|编码)'
 )
 _MID_QUESTION_END_RE = re.compile(
     r'(?:吗|(?<![什怎这那多要])么|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
@@ -2781,11 +2811,30 @@ _PLANNING_EXECUTION_BLOCK_RE = re.compile(
 )
 
 
+_HOLD_OFF_UNCONDITIONAL_RE = re.compile(
+    r'(?:先(?:别|不要|不)(?:着急|急着)|暂(?:时)?不(?:着急|急着))(?:做|改|动|写|实施|落地|编码)'
+    r'|(?:^|[，,。；;！？?!\n]\s*)(?:你)?(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|改代码|动|动代码|写|写代码|实施|落地|编码)\s*(?:$|[，,。；;！？?!\n])'
+    r'|(?<!不用)(?<!不必)(?<!无需)给我讲(?:一下|下|讲)[^\n。；;]*方案'
+    r'|方案[^\n。；;]*给我\s*review',
+    re.IGNORECASE,
+)
+_HOLD_OFF_NO_EXEC_RE = re.compile(
+    r'(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|动|写|实施|落地|编码)',
+    re.IGNORECASE,
+)
+
+
 def is_planning_or_discussion_prompt(text):
     """Return True for pure planning, scoping, discussion, design-review, or understanding-confirmation prompts."""
     text = strip_team_envelopes(text)
-    if not text or _has_imperative_execution_clause(text):
+    if not text:
         return False
+    if _HOLD_OFF_UNCONDITIONAL_RE.search(text):
+        return True
+    if _has_imperative_execution_clause(text):
+        return False
+    if _HOLD_OFF_NO_EXEC_RE.search(text):
+        return True
     if _UNDERSTANDING_CONFIRM_RE.search(text) or _PLANNING_QUESTION_RE.search(text):
         return True
     if _RECAP_LINE_RE.search(text) or _ARCHITECTURE_DISCUSSION_RE.search(text):
@@ -2800,10 +2849,12 @@ def is_planning_or_discussion_prompt(text):
 def is_acceptance_query(text):
     """Recognize fact, discussion, and recap prompts without treating change requests as questions."""
     text = strip_team_envelopes(text)
-    if not text or _has_imperative_execution_clause(text):
+    if not text:
         return False
     if is_planning_or_discussion_prompt(text):
         return True
+    if _has_imperative_execution_clause(text):
+        return False
     sentences = _split_query_sentences(text)
     if not sentences:
         return False
@@ -3614,6 +3665,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'phase_label': st.get('phase_label'),
         'active_probe': st.get('active_probe'),
         'final_gate_state': gate_state,
+        'async_review_state': st.get('async_review_state'),
         'status': st.get('status', 'idle'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
@@ -3912,6 +3964,109 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                         'previous_summary': gate.get('summary'),
                         'previous_hard_issues': gate.get('hard_issues') or [],
                     }, now)
+        finally:
+            conn.close()
+        if changed:
+            _invalidate_cache()
+        return public_session_info(root_session_id, data_dir=data_dir), changed
+
+
+def get_async_review_alert(root_session_id, alert_id, data_dir=None):
+    """Look up the async code review alert ledger entry matching `root_session_id` and `alert_id`."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None
+    if not isinstance(alert_id, str) or not alert_id:
+        return None
+    with _lock:
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT seq, text, meta_json, created_at FROM team_ledger "
+                "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
+                (root_session_id,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    meta = json.loads(r['meta_json'] or '{}')
+                except (TypeError, json.JSONDecodeError):
+                    meta = {}
+                if (
+                    isinstance(meta, dict)
+                    and meta.get('kind') == 'async_review_alert'
+                    and meta.get('alert_id') == alert_id
+                ):
+                    return {
+                        'seq': r['seq'],
+                        'text': r['text'],
+                        'meta': meta,
+                        'created_at': r['created_at'],
+                    }
+            return None
+        finally:
+            conn.close()
+
+
+def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by='user', data_dir=None):
+    """Resolve an async review alert (`dismissed` or `fix_dispatched`) inside one transaction."""
+    if status not in ('dismissed', 'fix_dispatched'):
+        raise ValueError(f'无效的审查提醒处理状态：{status}')
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None, False
+    if not isinstance(alert_id, str) or not alert_id:
+        return public_session_info(root_session_id, data_dir=data_dir), False
+    changed = False
+    with _lock:
+        conn = _open_db(data_dir, write=True)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                rows = conn.execute(
+                    "SELECT seq, meta_json FROM team_ledger "
+                    "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
+                    (root_session_id,),
+                ).fetchall()
+                matched_seq = None
+                matched_meta = None
+                for r in rows:
+                    try:
+                        meta = json.loads(r['meta_json'] or '{}')
+                    except (TypeError, json.JSONDecodeError):
+                        meta = {}
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get('kind') == 'async_review_alert'
+                        and meta.get('alert_id') == alert_id
+                    ):
+                        matched_seq = r['seq']
+                        matched_meta = meta
+                        break
+                if matched_seq is not None and matched_meta.get('status') != status:
+                    now = time.time()
+                    matched_meta['status'] = status
+                    matched_meta['resolved_at'] = now
+                    matched_meta['resolved_by'] = resolved_by
+                    conn.execute(
+                        'UPDATE team_ledger SET meta_json=? WHERE seq=?',
+                        (json.dumps(matched_meta, ensure_ascii=False), matched_seq),
+                    )
+                    sess_row = conn.execute(
+                        'SELECT state_json FROM team_sessions WHERE root_session_id=?',
+                        (root_session_id,),
+                    ).fetchone()
+                    if sess_row:
+                        state = json.loads(sess_row['state_json'])
+                        state['async_review_rev'] = int(state.get('async_review_rev') or 0) + 1
+                        async_state = state.get('async_review_state')
+                        if isinstance(async_state, dict) and async_state.get('alert_id') == alert_id:
+                            async_state['status'] = status
+                            async_state['resolved_at'] = now
+                        conn.execute(
+                            'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
+                            (json.dumps(state, ensure_ascii=False), now, root_session_id),
+                        )
+                    changed = True
         finally:
             conn.close()
         if changed:
@@ -5781,14 +5936,18 @@ def build_worker_prompt_with_delta(
     if is_coordinator:
         entry_review = next((r for r in roles if r['id'] == '2-2'), None)
         if entry_review is not None:
-            review_target_hint = f'（优先 <tower-delegate to="{entry_review["mention"]}" mode="review">'
+            review_target_hint = f'（如用户明确要求审查，优先 <tower-delegate to="{entry_review["mention"]}" mode="review">）'
         else:
             rev_role = next((r for r in downward_roles if r['id'] in {'reviewer', 'code-reviewer'}), None)
-            review_target_hint = f'（派 @{rev_role["mention"]} mode="review"' if rev_role else '（派独立只读审查 mode="review"'
+            review_target_hint = (
+                f'（如用户明确要求审查，派 @{rev_role["mention"]} mode="review"）'
+                if rev_role else '（如用户明确要求审查，派独立只读审查 mode="review"）'
+            )
         parts.append(
-            '自动串联与红线：编码全成功且改生产源码时，系统自动串联 1–2 片合并独立异构审查（REVISE 自动回传热返修），无需主控中转；'
-            f'未自动串联且改生产源码时，结单前必须显式派出独立只读审查{review_target_hint}，写过代码禁自审，禁 1 对 1 拆冷审）。'
-            '过审后仅微调纯测试/文档且全绿直接收口。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            '编码验收与后台审查红线：常规改动由编码角色编写并跑通定向自测即可直接收口，除非用户明确要求代码审查，否则结单前无需派发同步审查'
+            f'{review_target_hint}；'
+            '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
+            '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
             '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
             '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
         )

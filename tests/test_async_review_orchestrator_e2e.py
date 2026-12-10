@@ -1,0 +1,322 @@
+"""End-to-end orchestration tests for Option B, simplified input-vs-output gate, and async heterogeneous code review."""
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(REPO_ROOT), str(REPO_ROOT / 'scripts')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tatai import paths
+from tatai.core import async_code_review, board as core_board, final_gate, team_orchestrator, team_policy, teams
+from tatai.web import handler as web_handler
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ['git', *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _wait_until(predicate, *, timeout: float = 5.0, interval: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.data_dir = self.root / 'data'
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir(parents=True, exist_ok=True)
+        _git(self.repo, 'init')
+        _git(self.repo, 'config', 'user.email', 'test@example.com')
+        _git(self.repo, 'config', 'user.name', 'Test User')
+        (self.repo / 'app.py').write_text('VAL = 1\n', encoding='utf-8')
+        _git(self.repo, 'add', '.')
+        _git(self.repo, 'commit', '-m', 'init')
+
+        self._patches = [
+            patch.object(paths, 'DATA_DIR', self.data_dir),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data_dir / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data_dir / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data_dir / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data_dir / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data_dir / 'uploads'),
+            patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+            patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+        ]
+        for p in self._patches:
+            p.start()
+        teams._invalidate_cache()
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+
+    def tearDown(self):
+        for sid in list(self.board.sessions):
+            async_code_review.cancel_async_review(sid, reason='teardown')
+        self.board.server_close()
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _init_session(self, sid: str, cfg=None):
+        team_cfg = cfg or teams.tiered_dev_preset()
+        teams.enable_team_session(sid, team_cfg)
+        self.board.sessions[sid] = {
+            'session_id': sid,
+            'provider': 'antigravity',
+            'cwd': str(self.repo),
+            'status': 'idle',
+        }
+        return team_cfg, {r['id']: r for r in teams.active_roles(team_cfg)}
+
+    def test_consultation_and_plan_review_turns_skip_final_gate(self):
+        prompts = [
+            '你先给我讲一下你的预期方案给我review',
+            '这个报错是什么原因导致的？先别改代码',
+            '你觉得这个思路如何，有没有更好的思路，你先别着急做',
+        ]
+        for idx, user_prompt in enumerate(prompts):
+            with self.subTest(prompt=user_prompt):
+                sid = f'consult-skip-0000-4000-8000-00000000000{idx}'
+                self._init_session(sid)
+
+                def worker(role, full_prompt, instr):
+                    return '以下是详细分析与预期方案，供你 review。', f'w-{role["id"]}'
+
+                with patch.object(final_gate, 'evaluate') as mock_gate:
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt=user_prompt, worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                mock_gate.assert_not_called()
+                self.assertFalse(any(e['entry_kind'] == 'gate' for e in teams.list_ledger_entries(sid)))
+
+    def test_option_b_skips_sync_review_and_procedural_guards_even_with_qa_screenshots(self):
+        sid = 'option-b-no-guard-4000-8000-000000000001'
+        self._init_session(sid)
+        calls = []
+
+        def worker(role, full_prompt, instr):
+            rid = role['id']
+            mode = role.get('action_mode')
+            calls.append((rid, mode))
+            if rid == '2-2' and mode is None:
+                if len([c for c in calls if c == ('2-2', None)]) == 1:
+                    return (
+                        '<tower-delegate to="2-1" mode="code" scope="app.py">修改 app.py 并跑单测</tower-delegate>\n'
+                        '<tower-delegate to="qa" mode="ops">在华为真机上截图留证</tower-delegate>',
+                        'coord-2-2',
+                    )
+                return '已完成 app.py 修改、单测通过并在华为真机截图验证。', 'coord-2-2'
+            if rid == '2-1' and mode == 'code':
+                (self.repo / 'app.py').write_text('VAL = 2\n', encoding='utf-8')
+                return '已更新 app.py，Ran 5 tests in 0.05s OK', 'w-2-1'
+            if rid == 'qa' and mode == 'ops':
+                shot_dir = self.repo / '.ui-audit' / 'demo'
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                (shot_dir / 'huawei.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+                return '已在纯华为真机完成截图留证。', 'w-qa'
+            raise AssertionError(f'unexpected call: {rid} {mode}')
+
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '输出完整覆盖需求', 'hard_issues': [], 'item_updates': [],
+        }) as mock_gate, patch.object(async_code_review, 'schedule_async_code_review') as mock_async:
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='修改 app.py 并在纯华为真机截图验证', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        # Zero sync code review, zero pre-gate bounce guards, only 2 coordinator calls!
+        self.assertEqual(calls, [('2-2', None), ('2-1', 'code'), ('qa', 'ops'), ('2-2', None)])
+        mock_gate.assert_called_once()
+        # Small 1-file non-sensitive edit + .png screenshot does NOT trigger async review
+        mock_async.assert_not_called()
+        entries = teams.list_ledger_entries(sid)
+        self.assertFalse(any((e.get('meta') or {}).get('missing_independent_review_guard') for e in entries))
+        self.assertFalse(any((e.get('meta') or {}).get('missing_terminal_verification_guard') for e in entries))
+
+    def test_large_tested_change_triggers_non_blocking_async_review_alert_and_cancel(self):
+        sid = 'async-e2e-alert-0000-4000-8000-000000000001'
+        self._init_session(sid)
+        release_review = threading.Event()
+        review_started = threading.Event()
+        captured = {}
+
+        orig_schedule = async_code_review.schedule_async_code_review
+
+        def fake_schedule(board, root_sid, **kwargs):
+            captured.update(kwargs)
+            return orig_schedule(
+                board, root_sid, **kwargs, runner=fake_runner,
+            )
+
+        def fake_runner(target, cwd, prompt, *, output_schema, timeout, stop_event, **_extra):
+            review_started.set()
+            release_review.wait(timeout=3.0)
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError('cancelled')
+            return {
+                'verdict': 'ALERT',
+                'summary': '发现 1 个 P0 空指针边界风险',
+                'findings': [{
+                    'severity': 'P0',
+                    'file': 'mod0.py',
+                    'title': '空输入导致崩溃',
+                    'reason': '未判空直接索引',
+                    'impact': '服务 500 崩溃',
+                    'fix_hint': '补充空值保护',
+                }],
+            }
+
+        coord_calls = {'n': 0}
+
+        def worker(role, full_prompt, instr):
+            rid = role['id']
+            mode = role.get('action_mode')
+            if rid == '2-2' and mode is None:
+                coord_calls['n'] += 1
+                if coord_calls['n'] == 1:
+                    return '<tower-delegate to="2-1" mode="code">重构 4 个模块并跑单测</tower-delegate>', 'c-22'
+                return '已完成 4 个模块重构，单测全绿。', 'c-22'
+            if rid == '2-1' and mode == 'code':
+                for i in range(4):
+                    (self.repo / f'mod{i}.py').write_text(f'def fn_{i}(x):\n    return x[0]\n', encoding='utf-8')
+                return '已更新 mod0..mod3，Ran 12 tests in 0.04s OK', 'w-21'
+            raise AssertionError(f'unexpected call: {rid} {mode}')
+
+        fake_target = {
+            'host': 'antigravity',
+            'harness': 'app',
+            'model': 'gemini-4-neon-medium',
+            'effort': 'medium',
+            'reviewer_family': 'gemini',
+            'writer_families': ['codex'],
+            'fallback_targets': [],
+        }
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '交付完整', 'hard_issues': [], 'item_updates': [],
+        }), patch.object(async_code_review, 'resolve_async_review_target', return_value=fake_target), \
+             patch.object(async_code_review, 'schedule_async_code_review', side_effect=fake_schedule):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='重构 4 个核心模块并跑完单测', worker_executor=worker,
+            )
+            # Turn MUST complete immediately even while async review is still blocked on release_review!
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid), timeout=3.0))
+            self.assertTrue(review_started.wait(timeout=2.0))
+            self.assertEqual(captured.get('trigger_reason'), 'large_file_count')
+            # Session is already idle while async review runs in background
+            self.assertEqual(teams.public_session_info(sid)['status'], 'idle')
+            # Release background reviewer -> P0 alert card lands asynchronously
+            release_review.set()
+            self.assertTrue(_wait_until(lambda: any(
+                (e.get('meta') or {}).get('kind') == 'async_review_alert'
+                for e in teams.list_ledger_entries(sid)
+            ), timeout=3.0))
+
+        alerts = [
+            e['meta'] for e in teams.list_ledger_entries(sid)
+            if (e.get('meta') or {}).get('kind') == 'async_review_alert'
+        ]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]['status'], 'open')
+        self.assertEqual(alerts[0]['severity'], 'P0')
+        self.assertEqual(alerts[0]['reviewer_family'], 'gemini')
+        self.assertEqual(len(alerts[0]['findings']), 1)
+
+        # Resolve alert -> transcript cache invalidates cleanly via async_review_rev
+        alert_id = alerts[0]['alert_id']
+        tr_before = team_orchestrator.read_team_transcript(self.board, sid, ledger_only=True)
+        card_before = [m for m in tr_before['messages'] if (m.get('team_meta') or {}).get('kind') == 'async_review_alert']
+        self.assertEqual(card_before[0]['team_meta']['status'], 'open')
+
+        _, changed = teams.resolve_async_review_alert(sid, alert_id, status='dismissed')
+        self.assertTrue(changed)
+        tr_after = team_orchestrator.read_team_transcript(self.board, sid, ledger_only=True)
+        card_after = [m for m in tr_after['messages'] if (m.get('team_meta') or {}).get('kind') == 'async_review_alert']
+        self.assertEqual(card_after[0]['team_meta']['status'], 'dismissed')
+
+    def test_followup_turn_cancels_inflight_stale_async_review(self):
+        sid = 'async-e2e-cancel-000-4000-8000-000000000002'
+        self._init_session(sid)
+        review_started = threading.Event()
+        review_cancelled = threading.Event()
+        orig_schedule = async_code_review.schedule_async_code_review
+
+        def slow_runner(target, cwd, prompt, *, output_schema, timeout, stop_event, **_extra):
+            review_started.set()
+            if stop_event is not None:
+                stop_event.wait(timeout=3.0)
+                if stop_event.is_set():
+                    review_cancelled.set()
+                    raise InterruptedError('cancelled')
+            return {'verdict': 'ALERT', 'summary': 'stale', 'findings': [{
+                'severity': 'P0', 'file': 'mod0.py', 'title': 'stale', 'reason': 'stale', 'impact': 'x', 'fix_hint': 'y',
+            }]}
+
+        def fake_schedule(board, root_sid, **kwargs):
+            return orig_schedule(board, root_sid, **kwargs, runner=slow_runner)
+
+        turn = {'n': 0}
+
+        def worker(role, full_prompt, instr):
+            rid = role['id']
+            mode = role.get('action_mode')
+            if rid == '2-2' and mode is None:
+                if '重构 4 个核心模块' in instr:
+                    turn['n'] += 1
+                    return '<tower-delegate to="2-1" mode="code">重构 4 个模块</tower-delegate>', 'c-22'
+                if '执行反馈' in instr or '已完成执行' in instr:
+                    return '已完成 4 个模块重构，单测全绿。', 'c-22'
+                return '好的，这是纯咨询说明。', 'c-22'
+            if rid == '2-1' and mode == 'code':
+                for i in range(4):
+                    (self.repo / f'mod{i}.py').write_text(f'def fn_{i}(x):\n    return x\n', encoding='utf-8')
+                return '已更新 mod0..mod3，Ran 8 tests in 0.03s OK', 'w-21'
+            raise AssertionError(f'unexpected call: {rid} {mode}')
+
+        fake_target = {
+            'host': 'antigravity', 'harness': 'app', 'model': 'gemini-4-neon-medium',
+            'effort': 'medium', 'reviewer_family': 'gemini', 'writer_families': ['codex'], 'fallback_targets': [],
+        }
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '交付完整', 'hard_issues': [], 'item_updates': [],
+        }), patch.object(async_code_review, 'resolve_async_review_target', return_value=fake_target), \
+             patch.object(async_code_review, 'schedule_async_code_review', side_effect=fake_schedule):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='重构 4 个核心模块并跑单测', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid), timeout=3.0))
+            self.assertTrue(review_started.wait(timeout=2.0))
+            # Start a new user follow-up while async review is still running -> cancels stale review!
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='解释一下刚才的设计思路，先不改代码', worker_executor=worker,
+            )
+            self.assertTrue(review_cancelled.wait(timeout=2.0))
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid), timeout=3.0))
+
+        self.assertFalse(any(
+            (e.get('meta') or {}).get('kind') == 'async_review_alert'
+            for e in teams.list_ledger_entries(sid)
+        ))
+
+
+if __name__ == '__main__':
+    unittest.main()

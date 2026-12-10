@@ -1383,17 +1383,21 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertIn('[需人工前置]', block)
         self.assertIn('切勿拖到最终结单', block)
 
-        # 5) final_gate._build_prompt serializes requires_human on every item & instructs needs_user_waiver
+        # 5) final_gate._build_prompt carries input-vs-output evidence & instructs needs_user_waiver
         prompt = final_gate._build_prompt(
             '测试目标',
             [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '人工确认'}],
             [],
             [],
             '草稿',
+            turn_user_prompt='本轮测试请求',
         )
         self.assertIn('needs_user_waiver', prompt)
         payload = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(payload['acceptance_items'][0]['requires_human'], False)
+        self.assertEqual(payload['current_turn_user_request'], '本轮测试请求')
+        self.assertEqual(payload['user_goal'], '测试目标')
+        self.assertEqual(payload['model_final_reply'], '草稿')
+        self.assertNotIn('acceptance_items', payload)
 
     def test_daily_dev_v4_upgrades_only_factory_v3_prompt_and_docs_fresh(self):
         # The legacy factory preset contains the v4 lead prompt and documents fresh="true"

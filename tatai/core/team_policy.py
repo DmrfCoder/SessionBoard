@@ -10,9 +10,12 @@ from tatai.core import teams
 DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc', '.mdx')
 STYLE_FILE_EXTENSIONS = ('.css', '.scss', '.less')
 ASSET_EXTRA_EXTENSIONS = ('.svg',)
+IMAGE_ARTIFACT_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.svg')
 ABUNDANT_POOL_PROVIDERS = tuple(getattr(app_server_bridge, 'ABUNDANT_POOL_PROVIDERS', ('aiden_gw',)))
 B_TIER_GATE_BYPASS_MAX_FILES = 10
 B_TIER_GATE_BYPASS_MAX_LINES = 500
+ASYNC_REVIEW_MIN_FILES = 4
+ASYNC_REVIEW_MIN_LINES = 150
 
 LEGACY_TIERED_RESEARCH_ROUTE = {
     'mode': 'custom',
@@ -229,6 +232,90 @@ def is_pure_low_risk_asset_changes(changed_files: Any, *, allow_svg_and_readme: 
         is_low_risk_asset_path(path, allow_svg_and_readme=allow_svg_and_readme)
         for path in paths
     )
+
+
+_REVIEW_NEGATION_RE = re.compile(
+    r'(?:不要|不用|不需要|不必|无需|别|跳过|免于|免去|取消|skip|no|without)\s*'
+    r'(?:再|做|执行|进行|跑|触发|走)?\s*(?:独立)?\s*(?:代码)?(?:审查|code\s*review|review)'
+    r'|免审|跳过审查',
+    re.IGNORECASE,
+)
+_EXPLICIT_CODE_REVIEW_RE = re.compile(
+    r'(?:做|执行|进行|跑|来|安排)?(?:一下|下|一次|一轮|个)?\s*(?:独立)?代码审查'
+    r'|\bcode\s*review\b'
+    r'|(?:独立)?审查(?:一下|下|一轮)?\s*(?:这[个次波份]|本次|当前)?\s*(?:代码|改动|变更|diff|pr)'
+    r'|(?:帮我|请|麻烦|给我)?\s*review\s*(?:一下|下|一轮)?\s*(?:这[个次波份]|本次|当前)?\s*(?:代码|改动|变更|diff|pr)'
+    r'|(?:代码|改动|变更|diff|pr)\s*(?:做|进行)?\s*(?:一下|下)?\s*(?:独立)?(?:审查|review)',
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_code_review(text: Any) -> bool:
+    """Return True only when the user explicitly requests a code review (excluding negations and plan reviews)."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _REVIEW_NEGATION_RE.search(text):
+        return False
+    return bool(_EXPLICIT_CODE_REVIEW_RE.search(text))
+
+
+def is_non_code_for_async_review(path: Any) -> bool:
+    """Return True for docs, tests, styles, static locales, images, and `.ui-audit/` artifacts unless high-risk/sensitive."""
+    norm = normalize_changed_path(path)
+    if not norm or norm.endswith('/'):
+        return False
+    lower = norm.lower()
+    parts = lower.split('/')
+    lower_name = parts[-1]
+    if HIGH_RISK_DIRECTORY_RE.search(lower) or is_high_risk_path(norm) or has_sensitive_changes([norm]):
+        return False
+    if is_low_risk_asset_path(norm, allow_svg_and_readme=True):
+        return True
+    if lower_name.endswith(IMAGE_ARTIFACT_EXTENSIONS):
+        return True
+    return '.ui-audit' in parts[:-1]
+
+
+def real_code_files_for_async_review(changed_files: Any) -> list[str]:
+    """Return deduplicated normalized paths representing real code changes for async review."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in changed_files or ():
+        norm = normalize_changed_path(raw)
+        if not norm or norm.endswith('/') or norm in seen:
+            continue
+        if not is_non_code_for_async_review(norm):
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def should_trigger_async_code_review(
+    *,
+    changed_files: Any,
+    changed_lines: int | None,
+    tests_passed: bool,
+    has_failure_signal: bool = False,
+    sync_review_already_ran: bool = False,
+    turn_read_only: bool = False,
+) -> tuple[bool, str]:
+    """Decide whether a completed turn warrants a non-blocking background code review."""
+    if turn_read_only:
+        return (False, 'read_only')
+    if sync_review_already_ran:
+        return (False, 'already_reviewed_sync')
+    if has_failure_signal or not tests_passed:
+        return (False, 'tests_not_passed')
+    real_files = real_code_files_for_async_review(changed_files)
+    if not real_files:
+        return (False, 'no_real_code_changes')
+    if has_sensitive_changes(real_files) or has_high_risk_changed_files(real_files):
+        return (True, 'sensitive_path')
+    if len(real_files) >= ASYNC_REVIEW_MIN_FILES:
+        return (True, 'large_file_count')
+    if isinstance(changed_lines, int) and not isinstance(changed_lines, bool) and changed_lines >= ASYNC_REVIEW_MIN_LINES:
+        return (True, 'large_line_diff')
+    return (False, 'below_threshold')
 
 
 def classify_quota_pool(model: str, host: str = '') -> str:
@@ -584,6 +671,7 @@ def decide_auto_chain_next(
     stage_budget_reached: bool = False,
     gate_enabled: bool = True,
     already_reviewed_clean: bool = False,
+    explicit_code_review_requested: bool = False,
     review_role_selector: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Pure deterministic state machine deciding whether to auto-chain review/rework or wake coordinator."""
@@ -595,6 +683,8 @@ def decide_auto_chain_next(
         return None
 
     if all(_is_code_step(step) for step in wave_steps):
+        if not (explicit_code_review_requested or (team_cfg or {}).get('sync_auto_review') is True):
+            return None
         coord_id = str((current_role or {}).get('id') or '').strip()
         if coord_id and all(
             step.get('role_id') == coord_id and step.get('action_mode') != 'code'

@@ -900,6 +900,17 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             with self.subTest(readonly_brief=brief):
                 self.assertFalse(team_orchestrator._is_mutating_delegation(ops_role, ops_meta, brief), brief)
 
+        qa_role = {'id': 'qa', 'permission_mode': 'write', 'action_mode': 'ops'}
+        qa_observation_briefs = [
+            '在已持有的纯华为真机上观察推送通知到达情况，必要时清理通知栏并截图留证',
+            '强杀测试 App 后冷启，用 adb logcat 观察推送回调并保存截图',
+            '在云真机上安装测试包并验证消息到达',
+        ]
+        for brief in qa_observation_briefs:
+            with self.subTest(qa_brief=brief):
+                self.assertFalse(team_orchestrator._is_mutating_delegation(qa_role, ops_meta, brief), brief)
+                self.assertFalse(team_orchestrator._is_mutating_delegation(ops_role, ops_meta, brief), brief)
+
         mutating_briefs = [
             '先只读核查配置，若异常则修改配置并重启服务',
             '执行本地构建打包并重启服务验证',

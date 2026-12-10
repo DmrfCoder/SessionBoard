@@ -1464,20 +1464,21 @@ test('Remote settings tab never resets unsaved enable toggle/slug/PIN on SSE ref
   settings.close();
 });
 
-test('Final Gate editor defaults effort to medium with 3 effort options and concise hint', async () => {
+test('Final Gate editor defaults effort to low with 4 effort options and concise hint', async () => {
   const {defaultFinalGate, renderFinalGateEditor} = await importWebModule('settings/final-gate.js');
   const {doc} = createMockDocument();
-  assert.equal(defaultFinalGate().effort, 'medium');
+  assert.equal(defaultFinalGate().effort, 'low');
+  assert.equal(defaultFinalGate().max_rejections, 1);
 
   const team = {final_gate: {}};
   let changed = 0;
   const editor = renderFinalGateEditor(doc, team, () => { changed += 1; });
   const effortSelect = editor.querySelectorAll('select').find((el) => el.name === 'final-gate-effort');
   assert.ok(effortSelect);
-  assert.equal(effortSelect.value, 'medium');
+  assert.equal(effortSelect.value, 'low');
   assert.deepEqual(
     effortSelect.options.map((opt) => [opt.value, opt.textContent]),
-    [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']],
+    [['low', '低（推荐）'], ['medium', '中'], ['high', '高'], ['xhigh', '超高']],
   );
   assert.equal(
     editor.querySelector('.tm-static-hint').textContent,

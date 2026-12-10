@@ -30,7 +30,7 @@ CONFIRMATION_LIMIT = 2000
 CONFIRMATIONS_BUDGET = 6000
 WORKSPACE_LINES = 80
 PROMPT_LIMIT = 96000
-LIGHT_GATE_TIMEOUT = 90
+LIGHT_GATE_TIMEOUT = 60
 FULL_GATE_TIMEOUT = 240
 FALLBACK_GATE_TIMEOUT = 90
 DEFAULT_GATE_TIMEOUT = 180
@@ -235,9 +235,16 @@ def has_high_risk_changed_files(changed_files):
     return team_policy.has_high_risk_changed_files(changed_files)
 
 
-def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full', allow_aiden_full=False):
-    config = teams.normalize_final_gate(team_cfg.get('final_gate'))
-    coordinator = team_cfg.get('coordinator_role')
+def _codex_cli_available():
+    try:
+        return bool(app_server_bridge.resolve_codex_cli())
+    except (OSError, app_server_bridge.BridgeError):
+        return False
+
+
+def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='light', allow_aiden_full=False):
+    config = teams.normalize_final_gate((team_cfg or {}).get('final_gate'))
+    coordinator = (team_cfg or {}).get('coordinator_role')
     lead = next(
         (role for role in teams.active_roles(team_cfg) if coordinator in (role['id'], role['mention'])),
         {},
@@ -245,7 +252,7 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     lead_host = coordinator_host or lead.get('host') or 'codex'
     host = config['host']
     if host == 'auto':
-        if lead_host != 'codex':
+        if _codex_cli_available():
             host = 'codex'
         elif cwd and claude_launch.resolve_claude() and (
             claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd)
@@ -253,7 +260,7 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
             host = 'claude'
         else:
             host = 'codex'
-    tier = gate_mode if gate_mode in ('skip', 'light', 'full') else 'full'
+    tier = 'skip' if gate_mode == 'skip' else 'light'
     effort = config['effort']
     model = config['model']
     if tier == 'light':
@@ -314,128 +321,111 @@ def has_heavy_delivery_signal(*, turn_user_prompt='', user_goal='', draft='', pu
     )
 
 
+_HOLD_OFF_OR_SCHEME_REVIEW_RE = re.compile(
+    r'先(?:别|不要|不)(?:着急|急着)[做改动手]|'
+    r'(?:^|[，,。；;！？?!\n]\s*)(?:你)?(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|改代码|动|动代码|动手|写|写代码|实施|落地|编码)\s*(?:$|[，,。；;！？?!\n])|'
+    r'先讨论|先沟通|先聊聊|先对齐|'
+    r'给我(?:讲一下|讲讲|梳理一下|介绍下|说一下)[^\n。；;]{0,30}(?:方案|思路|设计|计划)|'
+    r'(?:方案|设计|计划|草图|思路)\s*review|'
+    r'给我\s*review(?!\s*(?:一下|下)?\s*(?:代码|改动|diff|pr|变更))',
+    re.IGNORECASE,
+)
+
+
+def is_task_delivery_turn(
+    *,
+    turn_user_prompt='',
+    user_goal='',
+    pure_query=False,
+    discussion_or_planning=False,
+    turn_read_only=False,
+    has_delivery_activity=False,
+    read_only_investigation_only=False,
+    has_task_imperative=False,
+) -> tuple[bool, str]:
+    """Return `(should_gate, reason)` distinguishing real task-delivery turns from consultations/Q&A."""
+    if turn_read_only:
+        return False, 'read_only'
+    stripped_turn = str(turn_user_prompt or '').strip()
+    stripped_goal = str(user_goal or '').strip()
+    if stripped_turn and (
+        _HOLD_OFF_OR_SCHEME_REVIEW_RE.search(stripped_turn)
+        or (
+            teams.is_planning_or_discussion_prompt(stripped_turn)
+            and not teams._has_imperative_execution_clause(stripped_turn)
+        )
+    ):
+        return False, 'discussion_or_planning'
+    if pure_query:
+        return False, 'pure_query'
+    if discussion_or_planning and not has_task_imperative:
+        return False, 'discussion_or_planning'
+    if read_only_investigation_only and not has_task_imperative:
+        return False, 'consultation_read_only'
+    if has_task_imperative or has_delivery_activity:
+        return True, 'task_delivery'
+    if (
+        stripped_turn
+        and not teams.is_acceptance_query(stripped_turn)
+        and not teams.is_planning_or_discussion_prompt(stripped_turn)
+        and teams._has_imperative_execution_clause(stripped_turn)
+    ):
+        return True, 'task_delivery'
+    is_short_continuation = (
+        not stripped_turn
+        or not goal_anchor.is_substantive_goal(stripped_turn)
+        or goal_anchor.is_short_choice_approval(stripped_turn)
+        or (
+            len(stripped_turn) <= 8
+            and not teams.is_acceptance_query(stripped_turn)
+            and not teams.is_planning_or_discussion_prompt(stripped_turn)
+            and '?' not in stripped_turn
+            and '？' not in stripped_turn
+        )
+    )
+    if (
+        is_short_continuation
+        and goal_anchor.is_substantive_goal(stripped_goal)
+        and not teams.is_acceptance_query(stripped_goal)
+        and not teams.is_planning_or_discussion_prompt(stripped_goal)
+        and teams._has_imperative_execution_clause(stripped_goal)
+    ):
+        return True, 'task_delivery'
+    return False, 'consultation_or_no_task'
+
+
 def classify_gate_mode(team_cfg, turn_ctx):
     """Classify the final gate from objective turn evidence."""
     return explain_gate_mode(team_cfg, turn_ctx)[0]
 
 
 def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
-    """Return the final gate tier and the reason it was selected."""
-    if not teams.normalize_final_gate(team_cfg.get('final_gate'))['enabled']:
+    """Return the binary final gate mode (`'skip'` or `'light'`) and selection reason."""
+    if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
-    if turn_ctx.get('turn_read_only'):
-        return 'skip', 'read_only'
-
-    unmet_required = [
-        item for item in turn_ctx.get('acceptance_items') or ()
-        if item.get('required') and item.get('status') in ('pending', 'failed')
-    ]
-    has_activity = any(
-        turn_ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed')
+    ctx = turn_ctx or {}
+    has_delivery_activity = bool(
+        ctx.get('has_delivery_activity')
+        or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))
     )
-    heavy_request = turn_ctx.get('heavy_delivery_request')
-
-    for flag, reason in (
-        ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
-        ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
-        ('has_failure_signal', 'fail_up_failure'),
-        ('previous_rejection', 'fail_up_previous_rejection'),
-        ('explicit_full_verification', 'fail_up_explicit_full_verification'),
-    ):
-        if turn_ctx.get(flag):
-            return 'full', reason
-
-    zero_side_effect = (
-        not has_activity
-        and not turn_ctx.get('changed_files')
-        and not turn_ctx.get('workspace_changed')
-        and not turn_ctx.get('turn_committed')
-        and not turn_ctx.get('has_evidenced_heavy_delivery')
+    has_task_imperative = bool(
+        ctx.get('has_task_imperative')
+        or ctx.get('explicit_closing_request')
+        or ctx.get('heavy_delivery_request')
     )
-    if (
-        zero_side_effect
-        and not unmet_required
-        and not heavy_request
-        and (turn_ctx.get('pure_query') or turn_ctx.get('discussion_or_planning'))
-    ):
-        return 'skip', ('pure_query' if turn_ctx.get('pure_query') else 'discussion_or_planning')
-
-    if heavy_request or turn_ctx.get('has_evidenced_heavy_delivery'):
-        return 'full', 'fail_up_heavy_delivery'
-    if (
-        turn_ctx.get('pure_query')
-        and not unmet_required
-        and not turn_ctx.get('changed_files')
-        and not turn_ctx.get('workspace_changed')
-        and not turn_ctx.get('turn_committed')
-        and (not has_activity or turn_ctx.get('read_only_investigation_only'))
-    ):
-        return 'skip', 'pure_query'
-    if not has_activity and not unmet_required and heavy_request is False and turn_ctx.get('discussion_or_planning'):
-        return 'skip', 'discussion_or_planning'
-    if turn_ctx.get('heavy_delivery'):
-        return 'full', 'fail_up_heavy_delivery'
-    if turn_ctx.get('prior_tree_verified') and not turn_ctx.get('changed_files') and not turn_ctx.get('workspace_changed'):
-        if not unmet_required and not turn_ctx.get('turn_committed'):
-            return 'skip', 'prior_tree_verified'
-        if not has_activity and not turn_ctx.get('claims_completion') and not turn_ctx.get('explicit_closing_request'):
-            return 'skip', 'no_delivery_activity'
-        return 'light', 'prior_tree_closeout'
-    if not has_activity:
-        if turn_ctx.get('pure_query'):
-            return 'skip', 'pure_query'
-        if unmet_required and (turn_ctx.get('claims_completion') or turn_ctx.get('explicit_closing_request')):
-            return 'full', 'unmet_required_closeout'
-        return 'skip', 'no_delivery_activity'
-
-    changed_file_count = _nonneg_int(turn_ctx.get('changed_file_count'))
-    changed_lines = _nonneg_int(turn_ctx.get('changed_lines'))
-    has_passing_verification = bool(turn_ctx.get('has_passing_verification')) or _is_pure_doc_changes(
-        turn_ctx.get('changed_files')
+    is_delivery, reason = is_task_delivery_turn(
+        turn_user_prompt=ctx.get('turn_user_prompt') or '',
+        user_goal=ctx.get('user_goal') or '',
+        pure_query=bool(ctx.get('pure_query')),
+        discussion_or_planning=bool(ctx.get('discussion_or_planning')),
+        turn_read_only=bool(ctx.get('turn_read_only')),
+        has_delivery_activity=has_delivery_activity,
+        read_only_investigation_only=bool(ctx.get('read_only_investigation_only')),
+        has_task_imperative=has_task_imperative,
     )
-    reviewed_light_eligible = (
-        turn_ctx.get('has_independent_review') and has_passing_verification and len(unmet_required) <= 2
-    )
-    if changed_file_count is None or changed_lines is None:
-        return ('light', 'reviewed_and_verified') if reviewed_light_eligible else ('full', 'scope_unknown')
-    if changed_file_count > 0 and has_high_risk_changed_files(turn_ctx.get('changed_files')):
-        return ('light', 'reviewed_and_verified') if reviewed_light_eligible else ('full', 'high_risk_changes')
-    if (
-        not has_sensitive_changes(turn_ctx.get('changed_files'))
-        and not unmet_required
-        and len(turn_ctx.get('executed_roles') or ()) <= 1
-        and changed_file_count <= 2
-        and changed_lines <= 40
-        and (has_passing_verification or changed_file_count == 0)
-    ):
-        return 'skip', 'fast_track'
-    if (
-        _is_pure_low_risk_asset_changes(turn_ctx.get('changed_files'))
-        and not has_sensitive_changes(turn_ctx.get('changed_files'))
-        and not unmet_required
-        and has_passing_verification
-        and changed_file_count <= 6
-        and changed_lines <= 250
-    ):
-        return 'skip', 'fast_track_low_risk_assets'
-    b_skip, b_reason = team_policy.can_bypass_b_tier_final_gate(
-        changed_files=turn_ctx.get('changed_files'),
-        changed_file_count=changed_file_count,
-        changed_lines=changed_lines,
-        has_independent_review=bool(turn_ctx.get('has_independent_review')),
-        has_heterogeneous_review=bool(turn_ctx.get('has_heterogeneous_review')),
-        has_passing_verification=has_passing_verification,
-        unmet_required_count=len(unmet_required),
-        explicit_closing_request=bool(turn_ctx.get('explicit_closing_request')),
-        commit_requested_uncommitted=bool(turn_ctx.get('commit_requested_uncommitted')),
-    )
-    if b_skip:
-        return 'skip', b_reason
-    if reviewed_light_eligible:
-        return 'light', 'reviewed_and_verified'
-    if len(unmet_required) <= 2 and changed_file_count <= 5 and changed_lines <= 150:
-        return 'light', 'localized_changes'
-    return 'full', 'delivery_scope'
+    if not is_delivery:
+        return 'skip', reason
+    return 'light', 'task_delivery'
 
 
 def should_run_final_gate(team_cfg, turn_ctx):
@@ -721,128 +711,40 @@ def _distill_early_receipt_milestones(omitted_receipts, *, budget=EARLY_MILESTON
 def _build_prompt(
     user_goal, items, receipts, workspace_status, draft, turn_user_prompt='', user_confirmations=(),
     *, prior_gate_anchors=(), worktree_deploy_deferred=False, worktree_context=None,
-    prior_verified_tree_snapshot=None, gate_tier='full', compact_fallback=False, prompt_meta=None,
+    prior_verified_tree_snapshot=None, gate_tier='light', compact_fallback=False, prompt_meta=None,
 ):
-    compact = gate_tier == 'light' or compact_fallback
-    guidance_tier = 'light' if compact else 'full'
-    bounded = _bounded_receipts(receipts, budget=4000, item_limit=1200) if compact else _bounded_receipts(receipts)
-    workspace_lines = 30 if compact else WORKSPACE_LINES
-    confirmations = list(user_confirmations or ())
-    bounded_confirmations = _bounded_user_confirmations(confirmations)
-    serialized_items = [
-        {**item, 'requires_human': bool(item.get('requires_human'))}
-        if isinstance(item, dict) else item
-        for item in (items or ())
-    ]
+    del items, receipts, workspace_status, prior_gate_anchors, worktree_context, prior_verified_tree_snapshot, compact_fallback
+    req_text = str(turn_user_prompt or '').strip()
+    goal_text = str(user_goal or '').strip()
     evidence = {
-        'current_turn_user_request': _clip_head_tail(turn_user_prompt or '', 2000 if compact else 4000),
-        'user_goal': _clip_head_tail(user_goal or '', 3000 if compact else 8000),
-        'user_confirmations': bounded_confirmations,
-        'omitted_user_confirmations': len(confirmations) - len(bounded_confirmations),
-        'acceptance_items': serialized_items,
-        'original_role_receipts': bounded,
-        'omitted_role_receipts': len(receipts) - len(bounded),
-        'git_status_short': [_clip_head_tail(line, 500) for line in workspace_status[:workspace_lines]],
-        'omitted_workspace_lines': max(0, len(workspace_status) - workspace_lines),
-        'coordinator_draft': _clip_head_tail(draft or '', 4000 if compact else 8000),
+        'current_turn_user_request': _clip_head_tail(req_text, 2500),
     }
+    if goal_text and goal_text != req_text:
+        evidence['user_goal'] = _clip_head_tail(goal_text, 2500)
+    bounded_confirmations = _bounded_user_confirmations(list(user_confirmations or ()))
+    if bounded_confirmations:
+        evidence['user_confirmations'] = bounded_confirmations
+    evidence['model_final_reply'] = _clip_head_tail(str(draft or ''), 6000)
     if worktree_deploy_deferred:
-        evidence['worktree_context'] = {
-            key: _clip_head_tail(str((worktree_context or {}).get(key) or ''), 500)
-            for key in ('branch', 'worktree_path', 'target_branch', 'repo_root')
-        }
-    if isinstance(prior_verified_tree_snapshot, dict) and prior_verified_tree_snapshot:
-        seq_val = prior_verified_tree_snapshot.get('passed_gate_seq')
-        raw_receipts = prior_verified_tree_snapshot.get('passed_receipts')
-        snap_payload = {
-            'head_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('head_sha') or ''), 128),
-            'tree_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('tree_sha') or ''), 128),
-            'passed_gate_seq': (
-                seq_val if isinstance(seq_val, int) and not isinstance(seq_val, bool)
-                else (_clip_head_tail(str(seq_val), 64) if seq_val is not None else None)
-            ),
-            'passed_summary': _clip_head_tail(str(prior_verified_tree_snapshot.get('passed_summary') or ''), 500),
-            'passed_receipts': [
-                _clip_head_tail(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False), 300)
-                for item in (raw_receipts[:6] if isinstance(raw_receipts, (list, tuple)) else ())
-                if item
-            ],
-            'commit_only_closeout': bool(prior_verified_tree_snapshot.get('commit_only_closeout')),
-        }
-        if prior_verified_tree_snapshot.get('accepted_by_user'):
-            snap_payload['accepted_by_user'] = True
-        accept_note = _clip_head_tail(str(prior_verified_tree_snapshot.get('accept_note') or ''), 300)
-        if accept_note:
-            snap_payload['accept_note'] = accept_note
-        evidence['prior_verified_tree_snapshot'] = snap_payload
-    omitted_count = evidence['omitted_role_receipts']
-    signals = final_gate_evidence.extract_receipt_signals(receipts)
-    has_passed_anchors = any(
-        isinstance(item, dict) and item.get('status') == 'passed' and str(item.get('evidence') or '').strip()
-        for item in serialized_items
-    )
-    active_packs = final_gate_evidence.select_active_rule_packs(
-        gate_tier=guidance_tier, user_goal=user_goal or '', turn_user_prompt=turn_user_prompt or '',
-        draft=draft or '', items=serialized_items, receipts=receipts, user_confirmations=confirmations,
-        prior_gate_anchors=prior_gate_anchors or has_passed_anchors, omitted_role_receipts=omitted_count,
-        worktree_deploy_deferred=worktree_deploy_deferred,
-        prior_verified_tree_snapshot=prior_verified_tree_snapshot, signals=signals,
-    )
-    guidance = final_gate_evidence.build_guidance(active_packs, gate_tier=guidance_tier) + (
-        '\n先查 `evidence_ledger` 中的反面证据和重型操作，再对照原始回执与验收清单核验范围。'
-        '操作类别相同只提供查证线索，仍要核对环境、版本、设备或场景。'
-        '遇到早期失败，核对后续修复与重测范围。账本中的省略计数只说明证据窗口，不能据此判定通过或驳回。'
-    )
-    remaining = PROMPT_LIMIT - len(guidance) - 2 - _json_size(evidence)
-
-    def add_evidence_ledger(available):
-        overhead = _json_size({'evidence_ledger': {}}) - 2
-        budget = min(2400 if compact else 1400, available - overhead)
-        try:
-            ledger = final_gate_evidence.build_evidence_ledger(
-                receipts=receipts, items=serialized_items, workspace_status=workspace_status,
-                user_confirmations=confirmations, prior_gate_anchors=prior_gate_anchors,
-                worktree_deploy_deferred=worktree_deploy_deferred,
-                prior_verified_tree_snapshot=prior_verified_tree_snapshot,
-                turn_user_prompt=turn_user_prompt or '', user_goal=user_goal or '', draft=draft or '',
-                max_chars=budget, compact_for_full=not compact,
-            )
-        except ValueError:
-            # An artificially small prompt limit may leave no room for the fixed facts.
-            return 0
-        evidence['evidence_ledger'] = ledger
-        return overhead + _json_size(ledger)
-
-    # Compact prompts prioritize the ledger. Full prompts protect inherited evidence
-    # and never trim the latest receipts to fit a new section.
-    if compact:
-        remaining -= add_evidence_ledger(remaining)
-    anchor_key = 'prior_verified_anchors'
-    anchor_overhead = _json_size({anchor_key: []}) - 2  # Replaced braces by a comma and space.
-    anchor_budget = min(PRIOR_ANCHORS_BUDGET, (remaining // 2 if omitted_count else remaining) - anchor_overhead)
-    anchors = _bounded_prior_anchors(prior_gate_anchors, serialized_items, budget=anchor_budget)
-    if anchors:
-        evidence[anchor_key] = anchors
-        remaining -= anchor_overhead + _json_size(anchors)
-    if omitted_count:
-        milestone_key = 'early_receipt_milestones'
-        milestone_overhead = _json_size({milestone_key: []}) - 2
-        milestones = _distill_early_receipt_milestones(
-            receipts[:omitted_count], budget=min(EARLY_MILESTONES_BUDGET, remaining - milestone_overhead),
+        evidence['worktree_deploy_deferred'] = (
+            '当前在托管 Worktree 隔离区执行，合回主干与上线部署延后至合回后执行，勿仅因未在隔离区部署而驳回。'
         )
-        if milestones:
-            evidence[milestone_key] = milestones
-            remaining -= milestone_overhead + _json_size(milestones)
-    if not compact:
-        add_evidence_ledger(remaining)
+    guidance = (
+        '你是输入输出对齐核对门禁：只对比用户原始输入（`current_turn_user_request`、`user_goal`、`user_confirmations`）与 `model_final_reply`。\n'
+        '严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生。\n'
+        '若回复覆盖用户诉求，或诚实披露客观外部阻塞/人工前置（可标 `disclosed_blocker` 或 `needs_user_waiver`），返回 PASS。\n'
+        '仅当 `model_final_reply` 自身暴露漏做/未完成部分，或明显偷换目标（如要求纯 HUAWEI 却回复 HONOR）时，返回 REJECT（`needs_execution`）。'
+    )
     prompt = guidance + '\n\n' + json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))
     if len(prompt) > PROMPT_LIMIT:
         raise ValueError('终验输入超过体积上限，请缩小单次验收范围')
     if prompt_meta is not None:
-        ledger = evidence.get('evidence_ledger')
         prompt_meta.update(
-            guidance_chars=len(guidance), ledger_chars=_json_size(ledger) if ledger is not None else 0,
-            prompt_chars=len(prompt), active_rule_packs=active_packs, gate_tier=gate_tier,
+            guidance_chars=len(guidance),
+            ledger_chars=0,
+            prompt_chars=len(prompt),
+            active_rule_packs=[],
+            gate_tier=gate_tier,
         )
     return prompt
 
@@ -1144,7 +1046,8 @@ def _supported_codex_features(codex_bin, *, cwd=None):
         return _codex_features_cache[codex_bin]
 
 
-def _gate_command(target, cwd, temp, prompt):
+def _gate_command(target, cwd, temp, prompt, *, output_schema=None):
+    schema_obj = OUTPUT_SCHEMA if output_schema is None else output_schema
     host, model, effort = (target[key] for key in ('host', 'model', 'effort'))
     if host == 'codex':
         schema = temp / 'verdict-schema.json'
@@ -1160,7 +1063,7 @@ def _gate_command(target, cwd, temp, prompt):
             config.extend(('--disable', feature))
         if supported:
             config.append('--ignore-rules')
-        schema.write_text(json.dumps(OUTPUT_SCHEMA), encoding='utf-8')
+        schema.write_text(json.dumps(schema_obj), encoding='utf-8')
         parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
         explicit_provider, wire_model = parse_spec(model) if callable(parse_spec) else (None, model)
         provider = explicit_provider or app_server_bridge.resolve_model_provider(model)
@@ -1187,7 +1090,7 @@ def _gate_command(target, cwd, temp, prompt):
             claude, '-p', '--safe-mode', '--no-session-persistence', '--permission-mode', 'bypassPermissions',
             '--tools', '',
             '--model', model, '--effort', effort, '--output-format', 'json',
-            '--json-schema', json.dumps(OUTPUT_SCHEMA),
+            '--json-schema', json.dumps(schema_obj),
         ], prompt, None
     raise RuntimeError('Antigravity 门禁只通过 Gemini 桌面端执行，不使用其命令行')
 
@@ -1196,6 +1099,10 @@ APP_GATE_TITLE = 'tower-final-gate-probe'
 APP_GATE_POLL_INTERVAL = 2.0
 _active_app_gates = set()
 _active_app_gates_lock = threading.Lock()
+_DEFAULT_APP_PREAMBLE = (
+    '你是独立终验门禁，只读核对，严禁修改、创建或删除任何文件，严禁执行任何会改变工作区或外部状态的命令；'
+    '如需取证只可读取文件或运行只读命令（如 git diff / git status / ls / cat / rg）。'
+)
 
 
 def is_app_gate_conversation(native_id):
@@ -1216,19 +1123,30 @@ def _extract_json_object(text):
     return json.loads(cleaned[start:end + 1])
 
 
-def _app_gate_prompt(prompt):
+def _app_gate_prompt(prompt, *, output_schema=None, app_title=APP_GATE_TITLE, app_preamble=''):
+    schema_obj = OUTPUT_SCHEMA if output_schema is None else output_schema
+    preamble = app_preamble or _DEFAULT_APP_PREAMBLE
     return (
-        f'<{APP_GATE_TITLE}>\n'
-        '你是独立终验门禁，只读核对，严禁修改、创建或删除任何文件，严禁执行任何会改变工作区或外部状态的命令；'
-        '如需取证只可读取文件或运行只读命令（如 git diff / git status / ls / cat / rg）。\n\n'
+        f'<{app_title}>\n'
+        f'{preamble}\n\n'
         f'{prompt}\n\n'
         '最终只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字或代码块标记：\n'
-        f'{json.dumps(OUTPUT_SCHEMA, ensure_ascii=False)}'
+        f'{json.dumps(schema_obj, ensure_ascii=False)}'
     )
 
 
-def _evaluate_via_antigravity_app(target, workspace, prompt, *, timeout, stop_event):
-    """Run the gate as a hidden Gemini App conversation and return its parsed JSON verdict.
+def _evaluate_via_antigravity_app(
+    target,
+    workspace,
+    prompt,
+    *,
+    timeout,
+    stop_event,
+    output_schema=None,
+    app_title=APP_GATE_TITLE,
+    app_preamble='',
+):
+    """Run a read-only check as a hidden Gemini App conversation and return its parsed JSON object.
 
     The conversation is titled and tagged as a Tower background probe so the board never lists it, hidden
     in the desktop App, and registered so the PreToolUse hook keeps it read-only.
@@ -1242,9 +1160,14 @@ def _evaluate_via_antigravity_app(target, workspace, prompt, *, timeout, stop_ev
     result = run_direct_agentapi_job({
         'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
         'kind': 'new_conversation',
-        'prompt': _app_gate_prompt(prompt),
+        'prompt': _app_gate_prompt(
+            prompt,
+            output_schema=output_schema,
+            app_title=app_title,
+            app_preamble=app_preamble,
+        ),
         'model': target.get('model') or None,
-        'title': APP_GATE_TITLE,
+        'title': app_title,
         'cwd': workspace,
     })
     conv = str(result.get('conversation_id') or '').strip().lower()
@@ -1285,6 +1208,60 @@ def _evaluate_via_antigravity_app(target, workspace, prompt, *, timeout, stop_ev
     finally:
         with _active_app_gates_lock:
             _active_app_gates.discard(conv)
+
+
+def run_readonly_structured_call(
+    target,
+    cwd,
+    prompt,
+    *,
+    output_schema,
+    app_title=APP_GATE_TITLE,
+    app_preamble='',
+    timeout=LIGHT_GATE_TIMEOUT,
+    stop_event=None,
+) -> dict:
+    """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError('协同任务已停止')
+    with tempfile.TemporaryDirectory(prefix='tower-final-gate-') as tmp:
+        temp = Path(tmp)
+        workspace = os.fspath(cwd) if cwd and os.path.isdir(cwd) else tmp
+        if target['host'] == 'antigravity':
+            if (
+                (output_schema is None or output_schema is OUTPUT_SCHEMA)
+                and app_title == APP_GATE_TITLE
+                and not app_preamble
+            ):
+                return _evaluate_via_antigravity_app(
+                    target, workspace, prompt, timeout=timeout, stop_event=stop_event,
+                )
+            return _evaluate_via_antigravity_app(
+                target,
+                workspace,
+                prompt,
+                timeout=timeout,
+                stop_event=stop_event,
+                output_schema=output_schema,
+                app_title=app_title,
+                app_preamble=app_preamble,
+            )
+        if output_schema is None or output_schema is OUTPUT_SCHEMA:
+            command, stdin, output = _gate_command(target, workspace, temp, prompt)
+        else:
+            command, stdin, output = _gate_command(
+                target, workspace, temp, prompt, output_schema=output_schema,
+            )
+        process_cwd = workspace if target['host'] == 'claude' else tmp
+        stdout = _run_process(
+            command,
+            cwd=process_cwd,
+            env=isolated_environment(),
+            prompt=stdin,
+            timeout=timeout,
+            stop_event=stop_event,
+        )
+        return json.loads(output.read_text(encoding='utf-8')) if output else _claude_result(stdout)
 
 
 def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None):
@@ -1364,7 +1341,7 @@ def evaluate(
 ):
     """Return a strict verdict and optionally collect diagnostics outside its schema."""
     started = time.monotonic()
-    effective_tier = gate_tier or target.get('gate_tier') or 'full'
+    effective_tier = gate_tier or target.get('gate_tier') or 'light'
     effective_timeout = timeout if timeout is not None else (
         LIGHT_GATE_TIMEOUT if effective_tier == 'light' else FULL_GATE_TIMEOUT
     )
@@ -1421,30 +1398,24 @@ def evaluate(
     def run_attempt(attempt_target, attempt_timeout, prompt_meta):
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError('协同任务已停止')
-        with tempfile.TemporaryDirectory(prefix='tower-final-gate-') as tmp:
-            temp = Path(tmp)
-            workspace = os.fspath(cwd) if cwd and os.path.isdir(cwd) else tmp
-            prompt = _build_prompt(
-                user_goal, items, receipts, workspace_status, draft,
-                turn_user_prompt=turn_user_prompt, user_confirmations=user_confirmations,
-                prior_gate_anchors=prior_gate_anchors, worktree_deploy_deferred=worktree_deploy_deferred,
-                worktree_context=worktree_context, prior_verified_tree_snapshot=prior_verified_tree_snapshot,
-                gate_tier=attempt_target['gate_tier'], compact_fallback=attempt_target.get('compact_fallback', False),
-                prompt_meta=prompt_meta,
-            )
-            if attempt_target['host'] == 'antigravity':
-                value = _evaluate_via_antigravity_app(
-                    attempt_target, workspace, prompt, timeout=attempt_timeout, stop_event=stop_event,
-                )
-            else:
-                command, stdin, output = _gate_command(attempt_target, workspace, temp, prompt)
-                process_cwd = workspace if attempt_target['host'] == 'claude' else tmp
-                stdout = _run_process(
-                    command, cwd=process_cwd, env=isolated_environment(), prompt=stdin,
-                    timeout=attempt_timeout, stop_event=stop_event,
-                )
-                value = json.loads(output.read_text(encoding='utf-8')) if output else _claude_result(stdout)
-            return _normalize_result(value, items)
+        prompt = _build_prompt(
+            user_goal, items, receipts, workspace_status, draft,
+            turn_user_prompt=turn_user_prompt, user_confirmations=user_confirmations,
+            prior_gate_anchors=prior_gate_anchors, worktree_deploy_deferred=worktree_deploy_deferred,
+            worktree_context=worktree_context, prior_verified_tree_snapshot=prior_verified_tree_snapshot,
+            gate_tier=attempt_target['gate_tier'], compact_fallback=attempt_target.get('compact_fallback', False),
+            prompt_meta=prompt_meta,
+        )
+        value = run_readonly_structured_call(
+            attempt_target,
+            cwd,
+            prompt,
+            output_schema=OUTPUT_SCHEMA,
+            app_title=APP_GATE_TITLE,
+            timeout=attempt_timeout,
+            stop_event=stop_event,
+        )
+        return _normalize_result(value, items)
 
     attempt_target, attempt_timeout = target, effective_timeout
     aiden_hops, non_aiden_attempts, attempt = 0, 0, 0

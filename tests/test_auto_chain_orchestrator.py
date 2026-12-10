@@ -105,7 +105,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
         self._init_git_repo()
         sid = 'auto-chain-happy'
         cfg, roles = self._init_tiered_session(sid)
-        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 返回值并验收')
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 返回值并做代码审查')
 
         calls = []
         coord_calls = 0
@@ -139,9 +139,9 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                  'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
              }) as mock_gate:
             outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid, cfg, roles['2-2'], '修复 app.py 返回值并验收',
-                user_goal='修复 app.py 返回值并验收', turn_start_seq=turn_start_seq,
-                turn_user_text='修复 app.py 返回值并验收', worker_executor=fake_exec, stop_event=Event(),
+                self.board, sid, cfg, roles['2-2'], '修复 app.py 返回值并做代码审查',
+                user_goal='修复 app.py 返回值并做代码审查', turn_start_seq=turn_start_seq,
+                turn_user_text='修复 app.py 返回值并做代码审查', worker_executor=fake_exec, stop_event=Event(),
             )
 
         self.assertEqual(outcome, 'completed')
@@ -175,7 +175,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
         self._init_git_repo()
         sid = 'auto-chain-rework'
         cfg, roles = self._init_tiered_session(sid)
-        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 边界条件')
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 边界条件并做代码审查')
 
         calls = []
         coord_calls = 0
@@ -217,9 +217,9 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                  'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
              }) as mock_gate:
             outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid, cfg, roles['3-1'], '修复 app.py 边界条件',
-                user_goal='修复 app.py 边界条件', turn_start_seq=turn_start_seq,
-                turn_user_text='修复 app.py 边界条件', worker_executor=fake_exec, stop_event=Event(),
+                self.board, sid, cfg, roles['3-1'], '修复 app.py 边界条件并做代码审查',
+                user_goal='修复 app.py 边界条件并做代码审查', turn_start_seq=turn_start_seq,
+                turn_user_text='修复 app.py 边界条件并做代码审查', worker_executor=fake_exec, stop_event=Event(),
             )
 
         self.assertEqual(outcome, 'completed')
@@ -383,11 +383,96 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                 self.assertEqual(coord_calls, 2)
                 self.assertEqual(calls, [(coord_id, None), ('1-2', 'code'), (coord_id, None)])
 
+    def test_ordinary_coding_task_without_review_request_skips_sync_auto_review(self):
+        self._init_git_repo()
+        sid = 'auto-chain-skip-sync-review'
+        cfg, roles = self._init_tiered_session(sid)
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 返回值')
+
+        calls = []
+        coord_calls = 0
+
+        def fake_exec(role, _prompt, instr):
+            nonlocal coord_calls
+            rid = role['id']
+            mode = role.get('action_mode')
+            calls.append((rid, mode))
+            if rid == '2-2' and mode is None:
+                coord_calls += 1
+                if coord_calls == 1:
+                    return '<tower-delegate to="2-1" mode="code" scope="app.py">修改 app.py</tower-delegate>', 'coord-2-2'
+                self.assertIn('[@2-1', instr)
+                self.assertNotIn('[@2-2', instr)
+                return '已完成修改并自测通过，直接交付。', 'coord-2-2'
+            if rid == '2-1' and mode == 'code':
+                (self.workspace / 'app.py').write_text('def run():\n    return 42\n', encoding='utf-8')
+                return '已更新 app.py，Ran 3 tests in 0.1s OK', 'worker-2-1'
+            raise AssertionError(f'sync auto-review should NOT have run: {rid} {mode}')
+
+        with patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
+             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
+             }) as mock_gate:
+            outcome = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, roles['2-2'], '修复 app.py 返回值',
+                user_goal='修复 app.py 返回值', turn_start_seq=turn_start_seq,
+                turn_user_text='修复 app.py 返回值', worker_executor=fake_exec, stop_event=Event(),
+            )
+
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(coord_calls, 2)
+        mock_gate.assert_called_once()
+        self.assertEqual(calls, [('2-2', None), ('2-1', 'code'), ('2-2', None)])
+        entries = teams.list_ledger_entries(sid, after_seq=turn_start_seq)
+        self.assertFalse(any((e.get('meta') or {}).get('auto_chained_from') for e in entries))
+
+        # When team_cfg['sync_auto_review'] = True, ordinary coding tasks auto-chain sync review even without prompt keyword.
+        sid2 = 'auto-chain-cfg-sync-review'
+        cfg2, roles2 = self._init_tiered_session(sid2)
+        cfg2['sync_auto_review'] = True
+        teams.update_team_session_config(sid2, cfg2)
+        turn_start_seq2 = teams.append_ledger_entry(sid2, 'user', '修复 app.py 返回值')
+        calls2 = []
+        coord_calls2 = 0
+
+        def fake_exec2(role, _prompt, instr):
+            nonlocal coord_calls2
+            rid = role['id']
+            mode = role.get('action_mode')
+            calls2.append((rid, mode, role.get('auto_chained_from')))
+            if rid == '2-2' and mode is None:
+                coord_calls2 += 1
+                if coord_calls2 == 1:
+                    return '<tower-delegate to="2-1" mode="code" scope="app.py">修改 app.py</tower-delegate>', 'coord-2-2'
+                self.assertIn('评审结论：PASS', instr)
+                return '已完成修改并通过同步审查。', 'coord-2-2'
+            if rid == '2-1' and mode == 'code':
+                (self.workspace / 'app.py').write_text('def run():\n    return 84\n', encoding='utf-8')
+                return '已更新 app.py，Ran 3 tests in 0.1s OK', 'worker-2-1'
+            if rid == '2-2' and mode == 'review':
+                return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'worker-2-2-review'
+            raise AssertionError(f'unexpected call: {rid} {mode}')
+
+        with patch.object(final_gate, 'should_run_final_gate', return_value=False):
+            outcome2 = team_orchestrator._run_dynamic_flow(
+                self.board, sid2, cfg2, roles2['2-2'], '修复 app.py 返回值',
+                user_goal='修复 app.py 返回值', turn_start_seq=turn_start_seq2,
+                turn_user_text='修复 app.py 返回值', worker_executor=fake_exec2, stop_event=Event(),
+            )
+        self.assertEqual(outcome2, 'completed')
+        self.assertEqual(calls2, [
+            ('2-2', None, None),
+            ('2-1', 'code', None),
+            ('2-2', 'review', 'code_wave'),
+            ('2-2', None, None),
+        ])
+
     def test_auto_chain_false_disables_chaining(self):
         self._init_git_repo()
         sid = 'auto-chain-disabled'
         cfg, roles = self._init_tiered_session(sid, auto_chain=False)
-        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py')
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复 app.py 并做代码审查')
 
         calls = []
         coord_calls = 0
@@ -402,7 +487,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                 if coord_calls == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="app.py">改 app.py</tower-delegate>', 'c1'
                 if coord_calls == 2:
-                    self.assertIn('尚未经过独立只读代码审查', instr)
+                    self.assertIn('[@2-1', instr)
                     return '<tower-delegate to="2-2" mode="review" scope="app.py">手动审查</tower-delegate>', 'c1'
                 return '手动审查通过，完成。', 'c1'
             if rid == '2-1' and mode == 'code':
@@ -417,9 +502,9 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
             'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
         }):
             outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid, cfg, roles['2-2'], '修复 app.py',
-                user_goal='修复 app.py', turn_start_seq=turn_start_seq,
-                turn_user_text='修复 app.py', worker_executor=fake_exec, stop_event=Event(),
+                self.board, sid, cfg, roles['2-2'], '修复 app.py 并做代码审查',
+                user_goal='修复 app.py 并做代码审查', turn_start_seq=turn_start_seq,
+                turn_user_text='修复 app.py 并做代码审查', worker_executor=fake_exec, stop_event=Event(),
             )
 
         self.assertEqual(outcome, 'completed')
@@ -430,7 +515,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
         self._init_git_repo()
         sid = 'auto-chain-multi-coder'
         cfg, roles = self._init_tiered_session(sid)
-        turn_start_seq = teams.append_ledger_entry(sid, 'user', '并行修改两个模块')
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '并行修改两个模块并做代码审查')
 
         calls = []
         coord_instrs = []
@@ -459,9 +544,9 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
 
         with patch.object(final_gate, 'should_run_final_gate', return_value=False):
             outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid, cfg, roles['3-1'], '并行修改两个模块',
-                user_goal='并行修改两个模块', turn_start_seq=turn_start_seq,
-                turn_user_text='并行修改两个模块', worker_executor=fake_exec, stop_event=Event(),
+                self.board, sid, cfg, roles['3-1'], '并行修改两个模块并做代码审查',
+                user_goal='并行修改两个模块并做代码审查', turn_start_seq=turn_start_seq,
+                turn_user_text='并行修改两个模块并做代码审查', worker_executor=fake_exec, stop_event=Event(),
             )
 
         self.assertEqual(outcome, 'completed')
@@ -473,7 +558,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
         self._init_git_repo()
         sid = 'auto-chain-second-revise'
         cfg, roles = self._init_tiered_session(sid)
-        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复复杂逻辑')
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修复复杂逻辑并做代码审查')
 
         calls = []
         coord_instrs = []
@@ -503,9 +588,9 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
 
         with patch.object(final_gate, 'should_run_final_gate', return_value=False):
             outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid, cfg, roles['3-1'], '修复复杂逻辑',
-                user_goal='修复复杂逻辑', turn_start_seq=turn_start_seq,
-                turn_user_text='修复复杂逻辑', worker_executor=fake_exec, stop_event=Event(),
+                self.board, sid, cfg, roles['3-1'], '修复复杂逻辑并做代码审查',
+                user_goal='修复复杂逻辑并做代码审查', turn_start_seq=turn_start_seq,
+                turn_user_text='修复复杂逻辑并做代码审查', worker_executor=fake_exec, stop_event=Event(),
             )
 
         self.assertEqual(outcome, 'completed')

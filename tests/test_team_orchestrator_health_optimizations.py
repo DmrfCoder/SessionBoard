@@ -513,7 +513,7 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
             sid_waive, cfg_w, roles_w['3-1'], turn_start_seq=start_w,
         ))
 
-    def test_run_dynamic_flow_bounces_for_verification_and_caps_at_once_per_write(self):
+    def test_run_dynamic_flow_proceeds_directly_to_gate_without_verification_bounce(self):
         sid = 'verify-guard-e2e'
         cfg, roles = self._init_session(sid)
         turn_seq = teams.append_ledger_entry(sid, 'user', '修改 core.py 并收口')
@@ -527,22 +527,15 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
                 if len(coord_calls) == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="core.py,api.py,util.py">改代码</tower-delegate>', 'coord-1'
                 if len(coord_calls) == 2:
-                    return '<tower-delegate to="2-2" mode="review" scope="core.py,api.py,util.py">审查</tower-delegate>', 'coord-1'
-                if len(coord_calls) == 3:
-                    return '准备直接结单。', 'coord-1'
-                if len(coord_calls) == 4:
-                    self.assertIn('结单前终端验证拦截', instr)
-                    return '<tower-delegate to="1-2" mode="ops">执行单测</tower-delegate>', 'coord-1'
-                return '单测已通过，全部完成。', 'coord-1'
+                    self.assertNotIn('结单前终端验证拦截', instr)
+                    self.assertNotIn('结单前审查拦截', instr)
+                    return '修改与单测已通过，全部完成。', 'coord-1'
+                raise AssertionError(f'unexpected coordinator bounce turn {len(coord_calls)}: {instr}')
             if rid == '2-1':
                 (self.workspace / 'core.py').write_text('OK = True\n', encoding='utf-8')
                 (self.workspace / 'api.py').write_text('API = True\n', encoding='utf-8')
                 (self.workspace / 'util.py').write_text('UTIL = True\n', encoding='utf-8')
-                return '已更新 core.py, api.py, util.py。', 'coder-1'
-            if rid == '2-2' and mode == 'review':
-                return '<tower-verdict status="PASS">PASS</tower-verdict>', 'rev-1'
-            if rid == '1-2' and mode == 'ops':
-                return 'Ran 4 tests in 0.1s\nOK', 'ops-1'
+                return '已更新 core.py, api.py, util.py，Ran 4 tests in 0.1s\nOK', 'coder-1'
             raise AssertionError(f'unexpected call: {rid} {mode}')
 
         with patch.object(final_gate, 'evaluate', return_value={
@@ -556,13 +549,19 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
 
         self.assertEqual(outcome, 'completed')
         mock_gate.assert_called_once()
-        self.assertEqual(len(coord_calls), 5)
+        self.assertEqual(len(coord_calls), 2)
+        entries = teams.list_ledger_entries(sid)
         sys_guards = [
-            e for e in teams.list_ledger_entries(sid)
-            if e['entry_kind'] == 'system' and (e.get('meta') or {}).get('missing_terminal_verification_guard')
+            e for e in entries
+            if e['entry_kind'] == 'system' and (
+                (e.get('meta') or {}).get('missing_terminal_verification_guard')
+                or (e.get('meta') or {}).get('missing_independent_review_guard')
+            )
         ]
-        self.assertEqual(len(sys_guards), 1)
-        self.assertEqual(sys_guards[0]['meta']['reason'], 'missing_terminal_verification')
+        self.assertEqual(sys_guards, [])
+        gate_entries = [e for e in entries if e['entry_kind'] == 'gate']
+        self.assertEqual(len(gate_entries), 1)
+        self.assertEqual(gate_entries[0]['meta'].get('gate_tier'), 'light')
 
 
 class MermaidClosingGuardTests(_IsolatedHealthTestCase):

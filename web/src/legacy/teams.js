@@ -1626,6 +1626,186 @@ function renderGateCard(tm) {
   return card;
 }
 
+function asyncReviewStatusLabel(status) {
+  if (status === 'fix_dispatched') return '已派发修复';
+  if (status === 'dismissed') return '已忽略';
+  return status && status !== 'open' ? '已处理' : '';
+}
+
+function renderAsyncReviewAlertCard(item, tm, sessionId) {
+  const status = String(tm?.status || 'open').trim() || 'open';
+  const isResolved = status !== 'open';
+  const alertId = tm?.alert_id ? String(tm.alert_id) : '';
+  const card = document.createElement('section');
+  card.className = 'team-async-review-card' + (isResolved ? ' is-resolved' : '');
+  if (alertId) {
+    card.dataset.alertId = alertId;
+    card.setAttribute('data-alert-id', alertId);
+  }
+
+  const head = document.createElement('div');
+  head.className = 'team-async-review-head';
+  const title = document.createElement('strong');
+  title.className = 'team-async-review-title';
+  title.textContent = '后台异构代码审查发现高危问题';
+  head.append(title);
+
+  const metaText = [
+    tm?.reviewer_model || tm?.reviewer_host || '',
+    Array.isArray(tm?.checked_files) && tm.checked_files.length
+      ? `${tm.checked_files.length} 个文件`
+      : '',
+  ].filter(Boolean).join(' · ');
+  if (metaText) {
+    const meta = document.createElement('span');
+    meta.className = 'team-async-review-meta';
+    meta.textContent = metaText;
+    head.append(meta);
+  }
+
+  let statusBadge = null;
+  const applyResolvedBadge = (nextStatus) => {
+    const label = asyncReviewStatusLabel(nextStatus);
+    if (!label) return;
+    if (!statusBadge) {
+      statusBadge = document.createElement('span');
+      head.append(statusBadge);
+    }
+    statusBadge.className = 'team-async-review-status is-' + nextStatus;
+    statusBadge.textContent = label;
+  };
+  if (isResolved) applyResolvedBadge(status);
+  card.append(head);
+
+  const summaryText = String(tm?.summary || item?.text || '').trim();
+  if (summaryText) {
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'team-async-review-summary';
+    summaryEl.textContent = summaryText;
+    card.append(summaryEl);
+  }
+
+  const findings = Array.isArray(tm?.findings) ? tm.findings : [];
+  if (findings.length) {
+    const list = document.createElement('ul');
+    list.className = 'team-async-review-findings';
+    for (const finding of findings) {
+      if (!finding || typeof finding !== 'object') continue;
+      const li = document.createElement('li');
+      li.className = 'team-async-review-finding';
+      const rowHead = document.createElement('div');
+      rowHead.className = 'team-async-review-finding-head';
+
+      const rawSev = String(finding.severity || 'P1').trim().toUpperCase();
+      const sevLabel = rawSev === 'P0' ? 'P0' : rawSev === 'P1' ? 'P1' : rawSev;
+      const sev = document.createElement('span');
+      sev.className = 'team-async-review-sev ' + (sevLabel === 'P0' ? 'is-p0' : 'is-p1');
+      sev.textContent = sevLabel;
+      rowHead.append(sev);
+
+      const filePath = String(finding.file || '').trim();
+      if (filePath) {
+        const fileEl = document.createElement('code');
+        fileEl.className = 'team-async-review-file';
+        fileEl.textContent = filePath;
+        rowHead.append(fileEl);
+      }
+      li.append(rowHead);
+
+      const fTitle = String(finding.title || '').trim();
+      const fReason = String(finding.reason || '').trim();
+      const reasonText = fTitle && fReason && fTitle !== fReason
+        ? `${fTitle}：${fReason}`
+        : (fTitle || fReason);
+      if (reasonText) {
+        const reasonEl = document.createElement('div');
+        reasonEl.className = 'team-async-review-reason';
+        reasonEl.textContent = reasonText;
+        li.append(reasonEl);
+      }
+
+      const impactText = String(finding.impact || '').trim();
+      if (impactText) {
+        const impactEl = document.createElement('div');
+        impactEl.className = 'team-async-review-impact';
+        impactEl.textContent = `影响：${impactText}`;
+        li.append(impactEl);
+      }
+      list.append(li);
+    }
+    if (list.children.length) card.append(list);
+  }
+
+  if (!isResolved && alertId) {
+    const actions = document.createElement('div');
+    actions.className = 'team-async-review-actions';
+    const fixBtn = document.createElement('button');
+    fixBtn.type = 'button';
+    fixBtn.className = 'team-async-review-btn is-primary';
+    fixBtn.textContent = '一键让编队修复';
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'team-async-review-btn is-dismiss';
+    dismissBtn.textContent = '忽略';
+    actions.append(fixBtn, dismissBtn);
+
+    const errorEl = document.createElement('div');
+    errorEl.className = 'team-async-review-error';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
+
+    let submitting = false;
+    const submitAlertAction = async (actionName, nextStatus, fallbackError) => {
+      if (submitting || !sessionId) return;
+      submitting = true;
+      fixBtn.disabled = true;
+      dismissBtn.disabled = true;
+      errorEl.textContent = '';
+      errorEl.hidden = true;
+      try {
+        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/team`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: actionName, alert_id: alertId}),
+        });
+        const data = typeof readJson === 'function' ? await readJson(response) : {};
+        if (!response.ok || data?.ok === false) {
+          throw new Error(data?.error || fallbackError);
+        }
+        if (typeof cacheSessionTeamMutation === 'function') {
+          cacheSessionTeamMutation(sessionId, data);
+        }
+        if (data?.team && Array.isArray(tasks)) {
+          const task = tasks.find((t) => t.session_id === sessionId);
+          if (task) {
+            task.team = data.team;
+            if (data.team.status === 'running') task.status = 'running';
+          }
+        }
+        card.classList.add('is-resolved');
+        actions.hidden = true;
+        actions.remove();
+        applyResolvedBadge(nextStatus);
+        if (typeof showTask === 'function') showTask();
+        if (typeof refreshMessages === 'function') refreshMessages();
+        if (typeof refresh === 'function') void refresh({silent: true});
+      } catch (err) {
+        submitting = false;
+        fixBtn.disabled = false;
+        dismissBtn.disabled = false;
+        errorEl.textContent = err?.message || fallbackError;
+        errorEl.hidden = false;
+      }
+    };
+
+    fixBtn.addEventListener('click', () => submitAlertAction('async_review_fix', 'fix_dispatched', '派发修复失败，请重试'));
+    dismissBtn.addEventListener('click', () => submitAlertAction('async_review_dismiss', 'dismissed', '忽略告警失败，请重试'));
+    card.append(actions, errorEl);
+  }
+
+  return card;
+}
+
 const TEAM_ROLE_LEVELS = new Set(['1-2', '2-1', '2-2', '3-1']);
 const TEAM_ESCALATE_LABEL = '升级总控';
 const TEAM_ACTION_LABELS = {
@@ -1871,6 +2051,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
   }
   if (tm.kind === 'gate') {
     return renderGateCard(tm);
+  }
+  if (tm.kind === 'async_review_alert') {
+    return renderAsyncReviewAlertCard(item, tm, sessionId);
   }
   const roster = typeof tasks !== 'undefined' && Array.isArray(tasks)
     ? tasks.find((task) => task.session_id === sessionId)?.team?.roles

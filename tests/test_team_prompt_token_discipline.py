@@ -106,8 +106,8 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         )
         self.assertLessEqual(len(p_22), 3800)
         self.assertLessEqual(len(p_31), 3500)
-        self.assertIn('自动串联', p_22)
-        self.assertIn('自动串联', p_31)
+        self.assertIn('后台异构 diff 审查', p_22)
+        self.assertIn('后台异构 diff 审查', p_31)
 
 
 if __name__ == '__main__':
