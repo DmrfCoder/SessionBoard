@@ -1950,7 +1950,10 @@ class FeishuService:
                 bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
             if _is_bridge_with_questions(bridge):
                 try:
-                    bridge.answer_question({'question_id': ticket_id, 'answers': answers_map})
+                    from tatai.core import hook_bridge
+                    hook_bridge.answer_codex_bridge_question(
+                        self.board, sid, bridge, {'question_id': ticket_id, 'answers': answers_map},
+                    )
                     resolved = True
                     with self.board.lock:
                         _clear_settled_followup(self.board, sid)

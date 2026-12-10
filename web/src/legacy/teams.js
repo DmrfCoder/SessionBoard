@@ -2052,7 +2052,8 @@ function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId,
       const mentionText = rawMention ? `@${normalizeTeamMention(rawMention, rawMention)}` : '';
       roleEl.textContent = [mentionText, rowItem.role_name || ''].filter(Boolean).join(' · ') || '编码成员';
       rowHead.append(roleEl);
-      const scopeLabel = [rowItem.slice, rowItem.scope].filter(Boolean).join(' · ');
+      const formattedScope = rowItem.scope ? String(rowItem.scope).replace(/,(?=\S)/g, ', ') : '';
+      const scopeLabel = [rowItem.slice, formattedScope].filter(Boolean).join(' · ');
       if (scopeLabel) {
         const scopeTag = document.createElement('span');
         scopeTag.className = 'team-design-wave-scope';

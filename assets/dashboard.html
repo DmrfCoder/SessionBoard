@@ -2152,7 +2152,7 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-plan-stage{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);font-size:12px}
 .team-plan-mandate{flex:1 0 100%;margin-top:2px;color:var(--text-secondary,#52525B);font-size:11.5px;line-height:1.45;padding-left:2px}
 
-.team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1E3A8A}
+.team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1E3A8A;max-width:100%;min-width:0;box-sizing:border-box}
 .team-checkpoint-card.is-warning{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
 .team-checkpoint-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px;line-height:1.5;white-space:pre-line}
 .team-checkpoint-title{font-weight:700;font-size:13px}
@@ -2187,14 +2187,14 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-design-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .team-design-dismiss-btn{color:var(--text-secondary,#4B5563);border-color:var(--border-strong,#CBD2DC)}
 .team-design-hint{font-size:12px;color:var(--text-tertiary,#6B7280);line-height:1.45}
-.team-design-wave-preview{margin-top:2px;font-size:12px;color:var(--text-secondary,#4B5563)}
+.team-design-wave-preview{margin-top:2px;font-size:12px;color:var(--text-secondary,#4B5563);min-width:0;max-width:100%;box-sizing:border-box}
 .team-design-wave-summary{cursor:pointer;font-size:12px;font-weight:560;color:var(--text-tertiary,#6B7280);user-select:none;width:fit-content}
 .team-design-wave-summary:hover{color:var(--text-primary,#111827)}
-.team-design-wave-list{list-style:none;margin:6px 0 0;padding:0 0 0 10px;border-left:2px solid var(--border-subtle,#ECEEF2);display:grid;gap:6px}
-.team-design-wave-row{display:flex;flex-direction:column;gap:2px;font-size:12px}
-.team-design-wave-row-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.team-design-wave-list{list-style:none;margin:6px 0 0;padding:0 0 0 10px;border-left:2px solid var(--border-subtle,#ECEEF2);display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0}
+.team-design-wave-row{display:flex;flex-direction:column;gap:2px;font-size:12px;min-width:0;max-width:100%;box-sizing:border-box}
+.team-design-wave-row-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}
 .team-design-wave-role{color:var(--text-primary,#111827);font-weight:620}
-.team-design-wave-scope{display:inline-flex;align-items:center;padding:0 6px;border-radius:4px;font-size:11px;font-weight:560;background:var(--bg-muted,#F1F3F6);color:var(--text-secondary,#4B5563)}
+.team-design-wave-scope{display:inline-flex;align-items:center;padding:0 6px;border-radius:4px;font-size:11px;font-weight:560;background:var(--bg-muted,#F1F3F6);color:var(--text-secondary,#4B5563);max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;box-sizing:border-box}
 .team-design-wave-brief{color:var(--text-secondary,#4B5563);line-height:1.45;overflow-wrap:anywhere}
 
 /* Composer @Role Mention Menu & Inline `@` Autocomplete Popover */
@@ -10668,6 +10668,84 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const source = rawCode.trimStart();
     return language === "html" && DOCUMENT_START.test(source) && hasVisualMarkup(source) ? "html" : null;
   }
+  var FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+  var FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+  function findVisualCloseEnd(body, lang) {
+    let cursor = 0;
+    let svgDepth = 0;
+    while ((cursor = body.indexOf("<", cursor)) !== -1) {
+      const start = ++cursor;
+      if (body.startsWith("!--", start)) {
+        const end = body.indexOf("-->", start + 3);
+        if (end < 0) return -1;
+        cursor = end + 3;
+        continue;
+      }
+      if (body[start] === "!" || body[start] === "?") {
+        const decl = readAttributes(body, start + 1);
+        if (!decl) return -1;
+        cursor = decl.end;
+        continue;
+      }
+      const isClosing = body[start] === "/";
+      const nameStart = start + Number(isClosing);
+      if (!/[a-z]/i.test(body[nameStart] || "")) continue;
+      const tag = readTag(body, nameStart);
+      if (!tag) return -1;
+      cursor = tag.end;
+      if (lang === "svg") {
+        if (tag.name === "svg") {
+          if (isClosing) {
+            if (svgDepth > 0 && --svgDepth === 0) return tag.end;
+          } else {
+            const selfClosing = /\/\s*>$/.test(body.slice(start, tag.end));
+            if (!selfClosing) svgDepth++;
+            else if (svgDepth === 0) return tag.end;
+          }
+        }
+      } else if (isClosing && tag.name === "html") {
+        return tag.end;
+      }
+    }
+    return -1;
+  }
+  function closeUnclosedVisualFences(source) {
+    if (typeof source !== "string" || !source.includes("```") && !source.includes("~~~")) return source;
+    let openFence = null;
+    let pos = 0;
+    while (pos < source.length) {
+      let lineEnd = source.indexOf("\n", pos);
+      const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+      if (lineEnd === -1) lineEnd = source.length;
+      const line = source[lineEnd - 1] === "\r" ? source.slice(pos, lineEnd - 1) : source.slice(pos, lineEnd);
+      if (!openFence) {
+        const match = FENCE_OPEN_RE.exec(line);
+        if (match) {
+          const marker = match[1];
+          const info = match[2];
+          if (marker[0] !== "`" || !info.includes("`")) {
+            const lang = info.trim().split(/\s+/)[0].toLowerCase();
+            openFence = { char: marker[0], len: marker.length, lang, contentStart: nextPos };
+          }
+        }
+      } else {
+        const close = FENCE_CLOSE_RE.exec(line);
+        if (close && close[1][0] === openFence.char && close[1].length >= openFence.len) {
+          openFence = null;
+        }
+      }
+      pos = nextPos;
+    }
+    if (!openFence || openFence.lang !== "svg" && openFence.lang !== "html-visual" && openFence.lang !== "html") {
+      return source;
+    }
+    const body = source.slice(openFence.contentStart);
+    const closeEnd = findVisualCloseEnd(body, openFence.lang);
+    if (closeEnd <= 0 || !/\S/.test(body.slice(closeEnd))) return source;
+    const insertAt = openFence.contentStart + closeEnd;
+    const fence = openFence.char.repeat(openFence.len);
+    return source.slice(0, insertAt) + "\n" + fence + "\n" + source.slice(insertAt);
+  }
 
   // web/src/visual/index.js
   var MIN_HEIGHT = 220;
@@ -10843,11 +10921,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     return rules.join("\n");
   }
+  var BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
+  var VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
   function sanitizeVisualSvg(rawSvg, window2 = globalThis) {
     const invalid = { ok: false };
     if (typeof rawSvg !== "string" || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
     try {
-      const parsed = new window2.DOMParser().parseFromString(rawSvg, "image/svg+xml");
+      const parser = new window2.DOMParser();
+      let parsed = parser.parseFromString(rawSvg, "image/svg+xml");
+      if (parsed.getElementsByTagNameNS("*", "parsererror").length && rawSvg.includes("&")) {
+        const escaped = rawSvg.replace(BARE_AMPERSAND_RE, "&amp;");
+        if (escaped !== rawSvg) parsed = parser.parseFromString(escaped, "image/svg+xml");
+      }
       const root = parsed.documentElement;
       if (root?.localName !== "svg" || root.namespaceURI && root.namespaceURI !== SVG_NS || parsed.getElementsByTagNameNS("*", "parsererror").length) return invalid;
       const target = parsed.implementation.createDocument(SVG_NS, "svg");
@@ -10897,6 +10982,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       }
       if (!drawable) return invalid;
+      const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute("viewBox") || "");
+      if (vbMatch) {
+        const vbW = Number(vbMatch[1]);
+        const vbH = Number(vbMatch[2]);
+        if (vbW > 0 && vbH > 0) {
+          const wAttr = (target.documentElement.getAttribute("width") || "").trim();
+          const hAttr = (target.documentElement.getAttribute("height") || "").trim();
+          if (!wAttr || wAttr.endsWith("%")) target.documentElement.setAttribute("width", vbMatch[1]);
+          if (!hAttr || hAttr.endsWith("%")) target.documentElement.setAttribute("height", vbMatch[2]);
+        }
+      }
       const svg = new window2.XMLSerializer().serializeToString(target.documentElement);
       return { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
     } catch {
@@ -10998,6 +11094,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     return {
       classifyVisualCodeBlock,
+      closeUnclosedVisualFences,
       sanitizeVisualSvg: (source) => sanitizeVisualSvg(source, win),
       mountHtml,
       dispose() {
@@ -23400,7 +23497,8 @@ function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId,
       const mentionText = rawMention ? `@${normalizeTeamMention(rawMention, rawMention)}` : '';
       roleEl.textContent = [mentionText, rowItem.role_name || ''].filter(Boolean).join(' · ') || '编码成员';
       rowHead.append(roleEl);
-      const scopeLabel = [rowItem.slice, rowItem.scope].filter(Boolean).join(' · ');
+      const formattedScope = rowItem.scope ? String(rowItem.scope).replace(/,(?=\S)/g, ', ') : '';
+      const scopeLabel = [rowItem.slice, formattedScope].filter(Boolean).join(' · ');
       if (scopeLabel) {
         const scopeTag = document.createElement('span');
         scopeTag.className = 'team-design-wave-scope';
@@ -31244,7 +31342,9 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
   if(typeof marked==='undefined'||typeof DOMPurify==='undefined'){element.textContent=source;return}
   const inPreview=!!options.inPreview,previewBase=options.previewBase||'',previewSid=options.sessionId||(typeof selected!=='undefined'?selected:null);
   const vis=preprocessCodexDirectives(source);
-  const car=inPreview?unwrapCarouselMarkdown(vis.source,part=>marked.parse(part,{gfm:true,breaks:true})):{source:vis.source,blocks:[]};
+  const repaired=typeof Tatai!=='undefined'&&typeof Tatai?.visual?.closeUnclosedVisualFences==='function'
+    ?Tatai.visual.closeUnclosedVisualFences(vis.source):vis.source;
+  const car=inPreview?unwrapCarouselMarkdown(repaired,part=>marked.parse(part,{gfm:true,breaks:true})):{source:repaired,blocks:[]};
   let html=marked.parse(car.source,{gfm:true,breaks:true});
   if(car.blocks.length)html=html.replace(/<p>\s*@@SB_CAROUSEL_(\d+)@@\s*<\/p>|@@SB_CAROUSEL_(\d+)@@/g,(_,a,b)=>car.blocks[Number(a??b)]||'');
   DOMPurify.addHook('beforeSanitizeAttributes',node=>{
@@ -36912,7 +37012,7 @@ function renderWorktreeDetail(task){
   const job=wt?.latest_integration_job;
   rememberWorktreeIntegrationJob(state,job);
   const statusKey=JSON.stringify([wt?.session_id,wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,wt?.meta?.merged_head,
-    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.deferred_deploy?.at,
+    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.meta?.merged_at,wt?.deferred_deploy?.at,
     job?.job_id,job?.state,job?.updated_at,wt?.repo_lease?.holder_id,
     wt?.deploy_handoff?.state,wt?.deploy_handoff?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
@@ -37091,6 +37191,33 @@ function requestWorktreeIntegrationAction(state,action,payload){
     if(merge)await finishWorktreeMerge(state,data,false);
     else await refreshAfterWorktreeAction(state,data,resolve?'已派发当前隔离会话解冲突并复测。':'已跳过本轮自动合回。')
   })
+}
+
+function worktreeMergedTimestamp(wt,autoMerge,job){
+  const raw=wt?.meta?.merged_at
+    ||(autoMerge?.state==='merged'?autoMerge.at:null)
+    ||(['merged','deployed'].includes(job?.state)?(job.merged_at||job.updated_at):null)
+    ||(wt?.status==='merged'?wt.updated_at:null);
+  const num=Number(raw);
+  if(!Number.isFinite(num)||num<=0)return null;
+  return num<1e12?num*1000:num;
+}
+
+function formatWorktreeMergedTime(ms){
+  if(!Number.isFinite(ms)||ms<=0)return '';
+  if(typeof formatMessageTime==='function'){
+    const formatted=formatMessageTime(ms);
+    if(formatted)return formatted;
+  }
+  const d=new Date(ms);
+  if(!Number.isFinite(d.getTime()))return '';
+  const pad=n=>String(n).padStart(2,'0');
+  const now=new Date();
+  const time=pad(d.getHours())+':'+pad(d.getMinutes());
+  if(d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth()&&d.getDate()===now.getDate()){
+    return '今天 '+time;
+  }
+  return pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+time;
 }
 
 function worktreeDeployBlockerText(message,deploySessionId){
@@ -37534,9 +37661,17 @@ function drawWorktreeDetail(state){
       return button
     };
     if(merging||isMerged){
-      const label=merging?'正在自动合回 '+targetBranch+'…':'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'');
+      const mergedMs=!merging&&isMerged?worktreeMergedTimestamp(wt,autoMerge,job):null;
+      const mergedTimeText=mergedMs?formatWorktreeMergedTime(mergedMs):'';
+      const label=merging
+        ?'正在自动合回 '+targetBranch+'…'
+        :'已合回 '+targetBranch+(job?.state==='deployed'?'，已部署':'')+(mergedTimeText?' · '+mergedTimeText:'');
       const result=worktreeNode('span',label,
         'worktree-badge worktree-auto-merge-result'+(!merging&&isMerged?' worktree-auto-merge-success':''));
+      if(mergedMs){
+        const d=new Date(mergedMs);
+        if(Number.isFinite(d.getTime()))result.title='合回时间：'+d.toLocaleString('zh-CN',{hour12:false});
+      }
       result.setAttribute('role','status');
       summary.append(result)
     }
