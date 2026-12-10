@@ -483,5 +483,97 @@ class DecideAutoChainNextTests(unittest.TestCase):
         )
 
 
+class ModelFamilyAndBTierBypassTests(unittest.TestCase):
+    def test_model_family_strips_provider_prefix_and_maps_all_families(self):
+        cases = (
+            ('aiden_gw/gpt-6.1-sol', 'codex', 'codex'),
+            ('aiden_gw/gpt-6.1-sol', '', 'codex'),
+            ('aiden_gw/team-gpt-6.1', 'codex', 'codex'),
+            ('  Aiden_GW/GPT-6.1-SOL  ', '', 'codex'),
+            ('aiden_gw/gemini-4-neon-high', 'codex', 'gemini'),
+            ('aiden_gw/neon-fast', 'codex', 'gemini'),
+            ('gemini-4-neon-medium', 'antigravity', 'gemini'),
+            ('neon-high', '', 'gemini'),
+            ('claude-opus-4-6', 'claude', 'claude'),
+            ('anthropic/claude-sonnet-4', '', 'claude'),
+            ('opus', '', 'claude'),
+            ('sonnet', '', 'claude'),
+            ('haiku', '', 'claude'),
+            ('gpt-6.2-sol', 'codex', 'codex'),
+            ('team-gpt-6.1', '', 'codex'),
+            ('codex-mini', '', 'codex'),
+            ('o1', '', 'codex'),
+            ('o3-pro', '', 'codex'),
+            ('o4-mini', '', 'codex'),
+            ('', 'antigravity', 'gemini'),
+            ('custom-model', 'codex', 'codex'),
+            (None, 'claude', 'claude'),
+            ('doubao-1.5', '', 'other'),
+            (None, None, 'other'),
+        )
+        for model, host, expected in cases:
+            with self.subTest(model=model, host=host):
+                self.assertEqual(team_policy.model_family(model, host), expected)
+
+    def test_is_heterogeneous_pair(self):
+        self.assertTrue(team_policy.is_heterogeneous_pair(
+            'aiden_gw/gpt-6.1-sol', 'codex', 'aiden_gw/gemini-4-neon-high', 'codex',
+        ))
+        self.assertTrue(team_policy.is_heterogeneous_pair(
+            'gpt-6.2-sol', 'codex', 'gemini-4-neon-high', 'antigravity',
+        ))
+        self.assertTrue(team_policy.is_heterogeneous_pair('opus', 'claude', 'gpt-6.2-sol', 'codex'))
+        self.assertFalse(team_policy.is_heterogeneous_pair(
+            'aiden_gw/gpt-6.1-sol', 'codex', 'gpt-6.2-sol', 'codex',
+        ))
+        self.assertFalse(team_policy.is_heterogeneous_pair(
+            'gemini-4-neon-high', 'antigravity', 'aiden_gw/gemini-4-neon-medium', 'codex',
+        ))
+        self.assertFalse(team_policy.is_heterogeneous_pair('doubao-1.5', '', 'opus', 'claude'))
+        self.assertFalse(team_policy.is_heterogeneous_pair('doubao-1.5', '', 'ark-pro', ''))
+
+    def test_can_bypass_b_tier_final_gate_boundaries_and_guards(self):
+        base = dict(
+            changed_files=['tatai/core/engine.py', 'tatai/core/board.py', 'tests/test_engine.py'],
+            changed_file_count=10,
+            changed_lines=500,
+            has_independent_review=True,
+            has_heterogeneous_review=True,
+            has_passing_verification=True,
+        )
+        self.assertEqual(team_policy.can_bypass_b_tier_final_gate(**base), (True, 'fast_track_b_tier_verified'))
+        self.assertEqual(
+            team_policy.can_bypass_b_tier_final_gate(**{**base, 'changed_lines': 0}),
+            (True, 'fast_track_b_tier_verified'),
+        )
+
+        reject_overrides = (
+            {'changed_file_count': 0},
+            {'changed_file_count': 11},
+            {'changed_file_count': None},
+            {'changed_file_count': True},
+            {'changed_lines': -1},
+            {'changed_lines': 501},
+            {'changed_lines': None},
+            {'changed_lines': True},
+            {'changed_files': []},
+            {'changed_files': None},
+            {'changed_files': ['tatai/core/final_gate.py']},
+            {'changed_files': ['authn/identity.py']},
+            {'unmet_required_count': 1},
+            {'explicit_closing_request': True},
+            {'commit_requested_uncommitted': True},
+            {'has_independent_review': False},
+            {'has_heterogeneous_review': False},
+            {'has_passing_verification': False},
+        )
+        for override in reject_overrides:
+            with self.subTest(override=override):
+                self.assertEqual(
+                    team_policy.can_bypass_b_tier_final_gate(**{**base, **override}),
+                    (False, ''),
+                )
+
+
 if __name__ == '__main__':
     unittest.main()

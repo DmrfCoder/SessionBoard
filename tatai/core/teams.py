@@ -3925,7 +3925,7 @@ def build_gate_rework_prompt(gate_state, *, note=''):
         if not isinstance(value, str):
             return ''
         value = re.sub(r'(?:执行与验证角色的)?原始回执共\s*\d+\s*条[，,]\s*省略\s*\d+\s*条[。.;；]?', '', value)
-        value = re.sub(r'\b(?:needs_execution|needs_report_fix|needs_user_waiver|unmet_criterion|hidden_failure|scope_shrinkage|FUSE_WARNING)\b', '', value)
+        value = re.sub(r'\b(?:needs_execution|needs_report_fix|needs_user_waiver|disclosed_blocker|unmet_criterion|hidden_failure|scope_shrinkage|FUSE_WARNING)\b', '', value)
         return re.sub(r'仍为\s*failed\b', '仍未通过', value, flags=re.I).strip(' ：:，,。\n\t')
 
     findings = []

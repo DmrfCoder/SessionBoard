@@ -18,8 +18,8 @@ import claude_launch
 from tatai.core import final_gate_evidence, goal_anchor, team_policy, teams
 
 ISSUE_CATEGORIES = ('unmet_criterion', 'hidden_failure', 'scope_shrinkage')
-ISSUE_ACTIONS = ('needs_execution', 'needs_report_fix', 'needs_user_waiver')
-ADVISORY_ACTIONS = ISSUE_ACTIONS[1:]
+ISSUE_ACTIONS = ('needs_execution', 'needs_report_fix', 'needs_user_waiver', 'disclosed_blocker')
+ADVISORY_ACTIONS = ('needs_report_fix', 'needs_user_waiver', 'disclosed_blocker')
 ITEM_STATUSES = ('passed', 'failed', 'pending')
 TEXT = {'type': 'string'}
 RECEIPT_LIMIT = 4000
@@ -132,25 +132,38 @@ _DEFERRED_DELIVERY_RE = re.compile(
 )
 
 
-def partition_gate_issues(issues):
+def partition_gate_issues(issues, *, forbid_disclosed_blocker=False):
     """Split gate issues into `(blocking_issues, advisory_issues)`."""
     blocking, advisory = [], []
     for item in issues or ():
         if isinstance(item, dict) and item.get('action_required') in ADVISORY_ACTIONS:
-            advisory.append(item)
+            if item.get('action_required') == 'disclosed_blocker' and (
+                forbid_disclosed_blocker or item.get('category') == 'hidden_failure'
+            ):
+                blocking.append({**item, 'action_required': 'needs_execution'})
+            else:
+                advisory.append(item)
         else:
             blocking.append(item)
     return blocking, advisory
 
 
-def apply_non_blocking_separation(audit):
+def apply_non_blocking_separation(audit, *, forbid_disclosed_blocker=False):
     """Keep execution failures blocking and carry forward all advisory notes."""
     if not isinstance(audit, dict) or audit.get('verdict') not in ('PASS', 'REJECT'):
         return audit
     verdict = audit['verdict']
-    blocking, advisories = partition_gate_issues(audit.get('hard_issues') or ())
+    raw_issues = audit.get('hard_issues') or ()
+    blocking, advisories = partition_gate_issues(
+        raw_issues, forbid_disclosed_blocker=forbid_disclosed_blocker,
+    )
     existing = audit.get('advisory_notes')
-    if not advisories and existing is None and not (blocking and verdict == 'PASS'):
+    if (
+        not advisories
+        and existing is None
+        and not (blocking and verdict == 'PASS')
+        and blocking == list(raw_issues)
+    ):
         return audit
     notes = list(existing) if isinstance(existing, (list, tuple)) else [existing] if existing else []
     for issue in advisories:
@@ -405,6 +418,19 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         and changed_lines <= 250
     ):
         return 'skip', 'fast_track_low_risk_assets'
+    b_skip, b_reason = team_policy.can_bypass_b_tier_final_gate(
+        changed_files=turn_ctx.get('changed_files'),
+        changed_file_count=changed_file_count,
+        changed_lines=changed_lines,
+        has_independent_review=bool(turn_ctx.get('has_independent_review')),
+        has_heterogeneous_review=bool(turn_ctx.get('has_heterogeneous_review')),
+        has_passing_verification=has_passing_verification,
+        unmet_required_count=len(unmet_required),
+        explicit_closing_request=bool(turn_ctx.get('explicit_closing_request')),
+        commit_requested_uncommitted=bool(turn_ctx.get('commit_requested_uncommitted')),
+    )
+    if b_skip:
+        return 'skip', b_reason
     if reviewed_light_eligible:
         return 'light', 'reviewed_and_verified'
     if len(unmet_required) <= 2 and changed_file_count <= 5 and changed_lines <= 150:

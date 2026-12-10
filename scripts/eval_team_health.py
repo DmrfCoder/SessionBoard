@@ -786,6 +786,8 @@ def evaluate_window(
     auto_review_sharded_count = 0
     missing_review_guard_count = 0
     missing_verification_guard_count = 0
+    b_tier_gate_bypass_count = 0
+    disclosed_blocker_pass_count = 0
     non_coord_reply_count = 0
     non_coord_with_model_count = 0
 
@@ -1005,6 +1007,14 @@ def evaluate_window(
                             b_stat['light_gate_reject'] += 1
                         elif g_verdict == 'ERROR':
                             b_stat['light_gate_error'] += 1
+                if g_verdict == 'PASS' and (
+                    bool(meta.get('disclosed_blocker_pass'))
+                    or any(
+                        isinstance(note, dict) and note.get('action_required') == 'disclosed_blocker'
+                        for note in (meta.get('advisory_notes') or ())
+                    )
+                ):
+                    disclosed_blocker_pass_count += 1
                 if g_verdict == 'REJECT':
                     in_rework = True
                 continue
@@ -1027,6 +1037,8 @@ def evaluate_window(
             is_coord = _is_coordinator_reply(rid, meta)
             if is_coord:
                 coordinator_calls += 1
+                if str(meta.get('final_gate_skip_reason') or '').strip() == 'fast_track_b_tier_verified':
+                    b_tier_gate_bypass_count += 1
             else:
                 non_coord_reply_count += 1
                 if _has_model_metadata(meta):
@@ -1248,6 +1260,8 @@ def evaluate_window(
         'auto_review_sharded_count': auto_review_sharded_count,
         'missing_review_guard_count': missing_review_guard_count,
         'missing_verification_guard_count': missing_verification_guard_count,
+        'b_tier_gate_bypass_count': b_tier_gate_bypass_count,
+        'disclosed_blocker_pass_count': disclosed_blocker_pass_count,
         'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
         'review_function_context_rate': _safe_div(review_function_context_count, review_total_count),
         'review_light_tier_share': _safe_div(review_light_tier_count, review_total_count),
@@ -1788,6 +1802,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
         f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
         f"缺终端验证拦截 (`missing_terminal_verification_guard`) {l2['missing_verification_guard_count']} 次 | "
+        f"B级跨族快道跳过门禁 (`fast_track_b_tier_verified`) {l2.get('b_tier_gate_bypass_count', 0)} 次 | "
+        f"已披露卡点放行 (`disclosed_blocker_pass`) {l2.get('disclosed_blocker_pass_count', 0)} 次 | "
         f"非主控回执模型覆盖率 (`effective_model`/`model`) {_fmt_val(l2['receipt_model_metadata_rate'], 'pct')}"
     )
 

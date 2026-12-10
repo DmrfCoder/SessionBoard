@@ -7596,6 +7596,110 @@ def _receipts_have_clean_independent_review(receipt_entries, roles):
     )
 
 
+def _entry_model_and_host(entry, roles) -> tuple[str, str]:
+    """Resolve effective `(model, host)` for a ledger receipt, keeping Aiden offloaded GPT distinct from Gemini."""
+    role_map = roles or {}
+    rid = str((entry or {}).get('role_id') or '').strip()
+    meta = (entry or {}).get('meta') or {}
+    role_cfg = role_map.get(rid) or role_map.get(teams.base_role_id(rid)) or {}
+    model = str(meta.get('effective_model') or meta.get('model') or role_cfg.get('model') or '').strip()
+    host = str(meta.get('to_host') or meta.get('host') or role_cfg.get('host') or '').strip()
+    origin_host = str(meta.get('aiden_gemini_origin_host') or '').strip()
+    model_lower = model.lower()
+    if (
+        origin_host
+        and not meta.get('review_aiden_offloaded')
+        and (model_lower.startswith('aiden_gw/gemini') or model_lower.startswith('gemini'))
+    ):
+        host = origin_host
+    return model, host
+
+
+def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
+    """Return True when every production write receipt is covered by a cross-family clean independent review."""
+    role_map = roles or {}
+    entries_list = list(receipt_entries or ())
+    if not _receipts_have_clean_independent_review(entries_list, role_map):
+        return False
+    hetero_fn = getattr(team_policy, 'is_heterogeneous_pair', None)
+    if not callable(hetero_fn):
+        return False
+    prod_writes = []
+    latest_prod_write_seq = 0
+    for idx, entry in enumerate(entries_list, start=1):
+        seq = _receipt_seq(entry, idx)
+        is_write, is_prod, _ = _write_receipt_files(entry, role_map)
+        if is_write and is_prod:
+            latest_prod_write_seq = max(latest_prod_write_seq, seq)
+            w_rid = str(entry.get('role_id') or '').strip()
+            w_base = teams.base_role_id(w_rid)
+            w_model, w_host = _entry_model_and_host(entry, role_map)
+            prod_writes.append((w_rid, w_base, w_model, w_host))
+    if latest_prod_write_seq <= 0 or not prod_writes:
+        return False
+    clean_reviews = []
+    for _, r_entry in _recent_independent_reviews(entries_list, role_map, latest_prod_write_seq):
+        if not _review_entry_is_clean(r_entry):
+            continue
+        r_rid = str(r_entry.get('role_id') or '').strip()
+        r_base = teams.base_role_id(r_rid)
+        r_model, r_host = _entry_model_and_host(r_entry, role_map)
+        clean_reviews.append((r_rid, r_base, r_model, r_host))
+    if not clean_reviews:
+        return False
+    for w_rid, w_base, w_model, w_host in prod_writes:
+        if not any(
+            r_rid != w_rid
+            and r_base != w_base
+            and hetero_fn(w_model, w_host, r_model, r_host)
+            for r_rid, r_base, r_model, r_host in clean_reviews
+        ):
+            return False
+    return True
+
+
+_COMMIT_REQUEST_RE = re.compile(
+    r'(?:'
+    r'\bgit\s+commit\b'
+    r'|提交(?:代码|改动|变更|收口|当前改动|本轮改动|到[^\n，,。；;？?]{1,16}分支)'
+    r'|(?:做(?:个|一次)|完成|执行|进行|帮我|顺手|顺便|并|改完|修完)\s*提交(?=(?:一下|下)?(?:$|[\s，,。；;！!]))'
+    r'|(?:please\s+|go\s+ahead\s+and\s+)?commit\s+(?:the\s+|these\s+|all\s+|your\s+)?(?:changes|code|files|edits)\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_NEGATION_RE = re.compile(
+    r'(?:'
+    r'(?:不要|别|勿|切勿|严禁|禁止|不得|不可|先不|先别|暂不|未|尚未|还没|没有|无需|不用|不必|不能|不需|不)\s*(?:执行|进行|做)?\s*(?:git\s+)?(?:提交|commit)'
+    r'|\b(?:do\s+not|don\'t|never|without|no)\s+(?:git\s+)?commit\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_QUESTION_RE = re.compile(
+    r'(?:是否|要不要|需不需要|能不能|可不可以|吗\s*[？?]?$|呢\s*[？?]?$|[？?]$)',
+    re.IGNORECASE,
+)
+
+
+def _turn_requests_uncommitted_commit(stripped_turn_text: str, turn_committed: bool) -> bool:
+    """Detect explicit affirmative commit requests when no commit has landed yet."""
+    if turn_committed or not stripped_turn_text:
+        return False
+    text = str(stripped_turn_text).strip()
+    if not text or teams.is_acceptance_query(text):
+        return False
+    for clause in re.split(r'[\n。；;，,]+', text):
+        piece = clause.strip()
+        if not piece:
+            continue
+        if _COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece):
+            continue
+        if _COMMIT_NEGATION_RE.search(piece):
+            continue
+        if _COMMIT_REQUEST_RE.search(piece):
+            return True
+    return False
+
+
 def _resolve_turn_started_at(root_sid, turn_start_seq, entries):
     if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0:
         for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq - 1):
@@ -7936,19 +8040,22 @@ def _audit_closing_reply(
         'explicit_full_verification': explicit_full_verification,
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
+        'has_heterogeneous_review': _receipts_have_clean_heterogeneous_review(receipt_entries, roles),
+        'commit_requested_uncommitted': _turn_requests_uncommitted_commit(stripped_turn_text, turn_committed),
         'turn_committed': turn_committed,
         'read_only_investigation_only': read_only_investigation_only,
         'prior_tree_verified': prior_snap_matches,
     }
     gate_mode = final_gate.classify_gate_mode(team_cfg, turn_ctx)
-    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
-        return None
-
     tier_reason = gate_mode
     if hasattr(final_gate, 'explain_gate_mode'):
         explained_mode, reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
-        if explained_mode == gate_mode:
+        if explained_mode == gate_mode and reason:
             tier_reason = reason
+    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
+        if isinstance(result, dict) and isinstance(result.get('reply_meta'), dict) and tier_reason:
+            result['reply_meta']['final_gate_skip_reason'] = tier_reason
+        return None
 
     # A direct @role turn may have produced the evidence before the closing turn.
     # Recover it only after the current-turn trigger decision.
@@ -8081,7 +8188,10 @@ def _audit_closing_reply(
         and max(last_executed_seq, last_receipt_seq, last_user_confirmation_seq) < last_rejection['seq']
         and not closing_files
     )
-    audit = final_gate.apply_non_blocking_separation(audit)
+    sep_kwargs = {}
+    if _accepts_kwarg(final_gate.apply_non_blocking_separation, 'forbid_disclosed_blocker'):
+        sep_kwargs['forbid_disclosed_blocker'] = bool(turn_ctx.get('has_unbacked_heavy_claim'))
+    audit = final_gate.apply_non_blocking_separation(audit, **sep_kwargs)
     if audit['verdict'] == 'PASS':
         reviewed = {item['item_key']: (item['id'], item['updated_at']) for item in active_items}
         current_active = teams.filter_active_turn_acceptance_items(
@@ -8191,7 +8301,15 @@ def _audit_closing_reply(
             if stagnation_stop_loss else
             '已达到自动复核打回上限，上方已展示当前回复；你可直接采纳、继续追问，或在顶部验收清单中豁免/删除不适用项。'
         )
-    pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
+    has_disclosed_blocker = any(
+        isinstance(note, dict) and note.get('action_required') == 'disclosed_blocker'
+        for note in (audit_meta.get('advisory_notes') or ())
+    )
+    if verdict == 'PASS' and has_disclosed_blocker:
+        audit_meta['disclosed_blocker_pass'] = True
+        pass_title = '终验放行 · 附已披露卡点'
+    else:
+        pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
     title = {
         'PASS': pass_title,
         'REJECT': '终验门禁拦截打回',
@@ -8211,7 +8329,7 @@ def _audit_closing_reply(
     }
     if verdict == 'PASS':
         state_updates['recent_review_history'] = {}
-    if verdict == 'PASS' and (receipts or audit_meta.get('passed_items')):
+    if verdict == 'PASS' and not has_disclosed_blocker and (receipts or audit_meta.get('passed_items')):
         snap = _capture_verified_repo_snapshot(cwd)
         if snap is not None:
             current_receipts = [
@@ -8341,6 +8459,17 @@ def _entry_coordinator_missing_review_bounce(
     if last_user_confirm_seq > delegated_write_seq:
         return None
     if _receipts_have_clean_independent_review(receipt_entries, roles):
+        return None
+    if (
+        team_policy.is_pure_low_risk_asset_changes(delegated_changed_files, allow_svg_and_readme=False)
+        and not _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+        and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=delegated_changed_files,
+            changed_file_count=len(delegated_changed_files),
+            after_seq=delegated_write_seq,
+        )
+    ):
         return None
 
     writers = set(write_role_ids or ())
@@ -8658,6 +8787,7 @@ def _gate_rework_instruction(audit, role):
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
         'needs_user_waiver': f'确需豁免时通过 {_coordinator_question_tool_name(role)} 解释原因并请用户明确裁决',
+        'disclosed_blocker': '若属客观无法继续的外部卡点或未达标实验，请在回复中完整如实披露并交由用户决策',
     }
     lines = [
         '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。',
