@@ -997,6 +997,91 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         self.assertEqual(board_stop.sessions[sid]['status'], 'completed')
         self.assertEqual(board_stop.followups[sid]['status'], 'completed')
 
+    def test_error_stopped_and_prior_turn_idle_subagent_orphan_does_not_block_root_completion(self):
+        root_id = '8bfda651-8fbd-4eaf-b46c-0a1c5f89465e'
+        sub_id = '716e4b9e-f330-418a-8490-2fe3d3f4f05d'
+        root_path = self._transcript_path(root_id)
+        sub_path = self._transcript_path(sub_id)
+        t0 = 1_800_000_000
+        iso = lambda dt: datetime.fromtimestamp(dt, timezone.utc).isoformat()
+
+        # Subagent launched a background command and died without writing a completion record.
+        sub_rows = self._background_command(sub_id, t0)
+        _write_jsonl(sub_path, sub_rows)
+        os.utime(sub_path, (t0 + 20, t0 + 20))
+        sub_log = sub_path.parent.parent / 'tasks' / 'task-1.log'
+        sub_log.parent.mkdir(parents=True, exist_ok=True)
+        sub_log.write_text('Ran 255 tests in 16s\nOK\n', encoding='utf-8')
+        os.utime(sub_log, (t0 + 18, t0 + 18))
+
+        # Case A: Same turn, parent received Antigravity's subagent error-stopped notification.
+        _write_jsonl(root_path, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': iso(t0 - 60),
+             'content': '<USER_REQUEST>\nRun refactor\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE', 'created_at': iso(t0 + 22),
+             'content': (
+                 '<SYSTEM_MESSAGE>\n[Message] timestamp=' + iso(t0 + 22) + ' sender=system '
+                 f'content=The subagent coder with id "{sub_id}" encountered an error and has either stopped '
+                 'or failed to start execution: NOT_FOUND (code 404)\n</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': iso(t0 + 40),
+             'content': '已收口完成。'},
+        ])
+        os.utime(root_path, (t0 + 40, t0 + 40))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, 'Refactor', '', 3, iso(t0 + 40), self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, iso(t0 - 60), 0),
+            (sub_id, 'Coder', '', 3, iso(t0 + 22), self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', 'neon_coder', root_id, 1, 1, 0, '0001-01-01 00:00:00+00:00', -1),
+        ])
+        self.assertFalse(agy_sessions.conversation_has_active_background_work(
+            root_id, transcript_path=root_path, gemini_home=self.gemini, now=t0 + 60,
+        ))
+        with patch.object(agy_sessions.time, 'time', return_value=t0 + 60):
+            sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        self.assertFalse(sessions[0]['running'])
+        self.assertTrue(sessions[0]['idle'])
+        self.assertEqual(sessions[0]['active_subagents'], [])
+
+        # Case B: Later turn (error notification scrolled out of tail) — parent started a new board turn
+        # at t0 + 3600 and finished with a final answer at t0 + 3645 while idle subagent stayed untouched since t0 + 22.
+        _write_jsonl(root_path, [
+            {'step_index': 10, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE', 'created_at': iso(t0 + 3600),
+             'content': (
+                 '<SYSTEM_MESSAGE>\n[Message] sender=system content=【看板追问】\n'
+                 '<session-board-request>req_turn2</session-board-request>\n\n'
+                 '根据目前的发现，token消耗、时间消耗主要的原因是啥\n</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 11, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': iso(t0 + 3645),
+             'content': '最终分析结论。'},
+        ])
+        os.utime(root_path, (t0 + 3645, t0 + 3645))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, 'Refactor', '', 12, iso(t0 + 3645), self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, iso(t0 - 60), 0),
+            (sub_id, 'Coder', '', 3, iso(t0 + 22), self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', 'neon_coder', root_id, 1, 1, 0, '0001-01-01 00:00:00+00:00', -1),
+        ])
+        self.assertFalse(agy_sessions.conversation_has_active_background_work(
+            root_id, transcript_path=root_path, gemini_home=self.gemini, now=t0 + 3660,
+        ))
+        with patch.object(agy_sessions.time, 'time', return_value=t0 + 3660):
+            sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        self.assertFalse(sessions[0]['running'])
+        self.assertTrue(sessions[0]['idle'])
+        self.assertEqual(sessions[0]['active_subagents'], [])
+
+        # Case C: Safety guard — if the subagent's log IS actively updated during Turn 2, root stays running.
+        os.utime(sub_log, (t0 + 3630, t0 + 3630))
+        self.assertTrue(agy_sessions.conversation_has_active_background_work(
+            root_id, transcript_path=root_path, gemini_home=self.gemini, now=t0 + 3660,
+        ))
+        with patch.object(agy_sessions.time, 'time', return_value=t0 + 3660):
+            sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        self.assertTrue(sessions[0]['running'])
+        self.assertFalse(sessions[0]['idle'])
+        self.assertEqual(len(sessions[0]['active_subagents']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

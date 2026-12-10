@@ -89,3 +89,84 @@ export function classifyVisualCodeBlock(lang, rawCode) {
   const source = rawCode.trimStart();
   return language === 'html' && DOCUMENT_START.test(source) && hasVisualMarkup(source) ? 'html' : null;
 }
+
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function findVisualCloseEnd(body, lang) {
+  let cursor = 0;
+  let svgDepth = 0;
+  while ((cursor = body.indexOf('<', cursor)) !== -1) {
+    const start = ++cursor;
+    if (body.startsWith('!--', start)) {
+      const end = body.indexOf('-->', start + 3);
+      if (end < 0) return -1;
+      cursor = end + 3;
+      continue;
+    }
+    if (body[start] === '!' || body[start] === '?') {
+      const decl = readAttributes(body, start + 1);
+      if (!decl) return -1;
+      cursor = decl.end;
+      continue;
+    }
+    const isClosing = body[start] === '/';
+    const nameStart = start + Number(isClosing);
+    if (!/[a-z]/i.test(body[nameStart] || '')) continue;
+    const tag = readTag(body, nameStart);
+    if (!tag) return -1;
+    cursor = tag.end;
+    if (lang === 'svg') {
+      if (tag.name === 'svg') {
+        if (isClosing) {
+          if (svgDepth > 0 && --svgDepth === 0) return tag.end;
+        } else {
+          const selfClosing = /\/\s*>$/.test(body.slice(start, tag.end));
+          if (!selfClosing) svgDepth++;
+          else if (svgDepth === 0) return tag.end;
+        }
+      }
+    } else if (isClosing && tag.name === 'html') {
+      return tag.end;
+    }
+  }
+  return -1;
+}
+
+export function closeUnclosedVisualFences(source) {
+  if (typeof source !== 'string' || (!source.includes('```') && !source.includes('~~~'))) return source;
+  let openFence = null;
+  let pos = 0;
+  while (pos < source.length) {
+    let lineEnd = source.indexOf('\n', pos);
+    const nextPos = lineEnd === -1 ? source.length : lineEnd + 1;
+    if (lineEnd === -1) lineEnd = source.length;
+    const line = source[lineEnd - 1] === '\r' ? source.slice(pos, lineEnd - 1) : source.slice(pos, lineEnd);
+    if (!openFence) {
+      const match = FENCE_OPEN_RE.exec(line);
+      if (match) {
+        const marker = match[1];
+        const info = match[2];
+        if (marker[0] !== '`' || !info.includes('`')) {
+          const lang = info.trim().split(/\s+/)[0].toLowerCase();
+          openFence = { char: marker[0], len: marker.length, lang, contentStart: nextPos };
+        }
+      }
+    } else {
+      const close = FENCE_CLOSE_RE.exec(line);
+      if (close && close[1][0] === openFence.char && close[1].length >= openFence.len) {
+        openFence = null;
+      }
+    }
+    pos = nextPos;
+  }
+  if (!openFence || (openFence.lang !== 'svg' && openFence.lang !== 'html-visual' && openFence.lang !== 'html')) {
+    return source;
+  }
+  const body = source.slice(openFence.contentStart);
+  const closeEnd = findVisualCloseEnd(body, openFence.lang);
+  if (closeEnd <= 0 || !/\S/.test(body.slice(closeEnd))) return source;
+  const insertAt = openFence.contentStart + closeEnd;
+  const fence = openFence.char.repeat(openFence.len);
+  return source.slice(0, insertAt) + '\n' + fence + '\n' + source.slice(insertAt);
+}
