@@ -1133,9 +1133,11 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.assertFalse(any(e['entry_kind'] == 'gate' for e in entries))
 
     def test_e2e_medium_fix_uses_light_gate_and_explicit_full_or_failure_uses_full_gate(self):
-        # 1) Medium 3-file edit -> light gate (effort='low', gate_tier='light')
+        # 1a) Medium 3-file edit WITHOUT independent review -> light gate (effort='low', gate_tier='light')
         sid_med = '2b000011-0000-4000-8000-000000000011'
-        self._init_session(sid_med)
+        cfg_med = teams.daily_dev_preset()
+        cfg_med['auto_chain'] = False
+        self._init_session(sid_med, cfg=cfg_med)
         lead_calls_med = {'n': 0}
 
         def worker_med(role, full_prompt, instruction):
@@ -1162,6 +1164,36 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.assertEqual(target_med['gate_tier'], 'light')
         gate_entries_med = [e for e in teams.list_ledger_entries(sid_med) if e['entry_kind'] == 'gate']
         self.assertEqual(gate_entries_med[-1]['meta']['gate_tier'], 'light')
+
+        # 1b) Same medium 3-file edit WITH auto-chained cross-family review + passing tests -> B-tier bypass skips AI gate
+        _git(self.repo, 'checkout', '--', '.')
+        sid_med_bypass = '2b000011-0000-4000-8000-00000000001b'
+        self._init_session(sid_med_bypass)
+        lead_calls_bypass = {'n': 0}
+
+        def worker_med_bypass(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls_bypass['n'] += 1
+                if lead_calls_bypass['n'] == 1:
+                    return ('<tower-delegate to="coder" verify="targeted">修改三个模块并快测</tower-delegate>', sid_med_bypass)
+                return ('三个模块已修改并验证完成。', sid_med_bypass)
+            if role['id'] == 'coder':
+                for idx in range(3):
+                    (self.repo / f'mod{idx}.py').write_text('\n'.join(f'line_{n} = {n}' for n in range(25)) + '\n', encoding='utf-8')
+                return ('已修改 mod0..mod2，定向单测全部通过（Ran 6 tests OK）。', 'w-coder-med-b')
+            return ('独立审查通过 <tower-verdict status="PASS">PASS</tower-verdict>', 'w-rev-med-b')
+
+        with patch.object(final_gate, 'evaluate') as gate_eval_b:
+            team_orchestrator.start_team_turn(
+                self.board, sid_med_bypass, prompt='调整三个模块配置解析', worker_executor=worker_med_bypass,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_med_bypass)))
+        gate_eval_b.assert_not_called()
+        closing_replies_b = [
+            e['meta'] for e in teams.list_ledger_entries(sid_med_bypass)
+            if e['entry_kind'] == 'role_reply' and e.get('role_id') == 'lead' and not e['meta'].get('delegated_to')
+        ]
+        self.assertEqual(closing_replies_b[-1].get('final_gate_skip_reason'), 'fast_track_b_tier_verified')
 
         # 2) Reset repo clean, then run trivial 1-file fix where worker receipt has failure signal -> full gate!
         # With explicit xhigh config, full preserves xhigh while light uses low.
@@ -2689,7 +2721,23 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             sid_ok, 'role_reply', 'Ran 10 tests in 0.08s OK', role_id='1-2',
             meta={'action_mode': 'verify', 'permission_mode': 'standard'},
         )
+        # 1a) B-tier (6 files, 220 lines): Wave 1 REVISE -> Wave 2 fix + cross-family PASS + passing verification => B-tier bypass skips AI gate
+        res_b = {'clean_reply': '已完成修复并全部通过验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}}
         with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
+             patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+             patch.object(final_gate, 'evaluate') as gate_eval_b:
+            meta_b = team_orchestrator._audit_closing_reply(
+                self.board, sid_ok, cfg, lead_role, res_b,
+                cfg['final_gate'], str(self.repo),
+                user_goal='修复并验证核心模块', turn_user_text='修复并验证核心模块',
+                turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=None,
+            )
+        self.assertIsNone(meta_b)
+        gate_eval_b.assert_not_called()
+        self.assertEqual(res_b['reply_meta'].get('final_gate_skip_reason'), 'fast_track_b_tier_verified')
+
+        # 1b) C-tier (12 files, 600 lines): Wave 1 REVISE -> Wave 2 fix + PASS + passing verification => downgrades to 'light'
+        with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(12, 600)), \
              patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
              patch.object(final_gate, 'evaluate', return_value={
                  'verdict': 'PASS', 'summary': '已验证通过', 'hard_issues': [], 'item_updates': [],
@@ -2836,8 +2884,25 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     sid, 'role_reply', 'Ran 5 tests in 0.05s OK', role_id='1-2',
                     meta={'action_mode': 'verify', 'permission_mode': 'standard'},
                 )
-                seen_items = []
+                # New substantive turn with clean cross-family review + passing verification:
+                # B-tier scope (6, 220) bypasses AI gate because old pending items are isolated;
+                # C-tier scope (12, 600) downgrades to 'light' and receives empty items (zero leaked old items).
+                res_b2 = {'clean_reply': '第二轮问题已修复并验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}}
                 with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
+                     patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+                     patch.object(final_gate, 'evaluate') as gate_eval_b2:
+                    meta_b2 = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, lead_role, res_b2,
+                        cfg['final_gate'], str(self.repo),
+                        user_goal='修复第二轮小问题并验证', turn_user_text='修复第二轮小问题并验证',
+                        turn_start_seq=t2_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+                self.assertIsNone(meta_b2)
+                gate_eval_b2.assert_not_called()
+                self.assertEqual(res_b2['reply_meta'].get('final_gate_skip_reason'), 'fast_track_b_tier_verified')
+
+                seen_items = []
+                with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(12, 600)), \
                      patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
                      patch.object(final_gate, 'evaluate', side_effect=lambda *a, **kw: (
                          seen_items.append(kw['items']) or {

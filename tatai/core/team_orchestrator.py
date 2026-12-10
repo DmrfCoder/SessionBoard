@@ -7616,7 +7616,7 @@ def _entry_model_and_host(entry, roles) -> tuple[str, str]:
 
 
 def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
-    """Return True when every production write receipt is covered by a cross-family clean independent review."""
+    """Return True when every production write file is covered by a cross-family clean independent review."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
     if not _receipts_have_clean_independent_review(entries_list, role_map):
@@ -7628,13 +7628,19 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
     latest_prod_write_seq = 0
     for idx, entry in enumerate(entries_list, start=1):
         seq = _receipt_seq(entry, idx)
-        is_write, is_prod, _ = _write_receipt_files(entry, role_map)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map)
         if is_write and is_prod:
             latest_prod_write_seq = max(latest_prod_write_seq, seq)
             w_rid = str(entry.get('role_id') or '').strip()
             w_base = teams.base_role_id(w_rid)
             w_model, w_host = _entry_model_and_host(entry, role_map)
-            prod_writes.append((w_rid, w_base, w_model, w_host))
+            prod_files = [
+                team_policy.normalize_changed_path(f)
+                for f in (files or ())
+                if team_policy.normalize_changed_path(f)
+                and not team_policy.is_low_risk_asset_path(f, allow_svg_and_readme=False)
+            ]
+            prod_writes.append((w_rid, w_base, w_model, w_host, prod_files))
     if latest_prod_write_seq <= 0 or not prod_writes:
         return False
     clean_reviews = []
@@ -7644,17 +7650,31 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
         r_rid = str(r_entry.get('role_id') or '').strip()
         r_base = teams.base_role_id(r_rid)
         r_model, r_host = _entry_model_and_host(r_entry, role_map)
-        clean_reviews.append((r_rid, r_base, r_model, r_host))
+        r_scopes, _ = _review_entry_scope(r_entry)
+        clean_reviews.append((r_rid, r_base, r_model, r_host, r_scopes))
     if not clean_reviews:
         return False
-    for w_rid, w_base, w_model, w_host in prod_writes:
-        if not any(
-            r_rid != w_rid
-            and r_base != w_base
-            and hetero_fn(w_model, w_host, r_model, r_host)
-            for r_rid, r_base, r_model, r_host in clean_reviews
-        ):
+
+    def _scope_covers(scopes, target_path):
+        if not scopes:
+            return True
+        return any(
+            path == '.' or target_path == path or target_path.startswith(path + '/')
+            for path in scopes
+        )
+
+    for w_rid, w_base, w_model, w_host, prod_files in prod_writes:
+        matching_reviews = [
+            r_scopes
+            for r_rid, r_base, r_model, r_host, r_scopes in clean_reviews
+            if r_rid != w_rid and r_base != w_base and hetero_fn(w_model, w_host, r_model, r_host)
+        ]
+        if not matching_reviews:
             return False
+        if prod_files:
+            for prod_path in prod_files:
+                if not any(_scope_covers(r_scopes, prod_path) for r_scopes in matching_reviews):
+                    return False
     return True
 
 
@@ -7680,14 +7700,36 @@ _COMMIT_QUESTION_RE = re.compile(
 )
 
 
-def _turn_requests_uncommitted_commit(stripped_turn_text: str, turn_committed: bool) -> bool:
+def _turn_requests_uncommitted_commit(
+    stripped_turn_text: str, turn_committed: bool, *, effective_turn_goal: str = '',
+) -> bool:
     """Detect explicit affirmative commit requests when no commit has landed yet."""
-    if turn_committed or not stripped_turn_text:
+    if turn_committed:
         return False
-    text = str(stripped_turn_text).strip()
-    if not text or teams.is_acceptance_query(text):
+    turn_text = str(stripped_turn_text or '').strip()
+    if turn_text and _COMMIT_NEGATION_RE.search(turn_text):
+        # Respect explicit user override declining commit in this turn.
+        has_affirmative_turn = any(
+            not (_COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece) or _COMMIT_NEGATION_RE.search(piece))
+            and _COMMIT_REQUEST_RE.search(piece)
+            for piece in (c.strip() for c in re.split(r'[\n。；;，,]+', turn_text))
+            if piece
+        )
+        if not has_affirmative_turn:
+            return False
+    candidate = turn_text
+    if (
+        effective_turn_goal
+        and (
+            not candidate
+            or not goal_anchor.is_substantive_goal(candidate)
+            or goal_anchor.is_short_choice_approval(candidate)
+        )
+    ):
+        candidate = str(effective_turn_goal).strip()
+    if not candidate or teams.is_acceptance_query(candidate):
         return False
-    for clause in re.split(r'[\n。；;，,]+', text):
+    for clause in re.split(r'[\n。；;，,]+', candidate):
         piece = clause.strip()
         if not piece:
             continue
@@ -8041,7 +8083,9 @@ def _audit_closing_reply(
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
         'has_heterogeneous_review': _receipts_have_clean_heterogeneous_review(receipt_entries, roles),
-        'commit_requested_uncommitted': _turn_requests_uncommitted_commit(stripped_turn_text, turn_committed),
+        'commit_requested_uncommitted': _turn_requests_uncommitted_commit(
+            stripped_turn_text, turn_committed, effective_turn_goal=effective_turn_goal,
+        ),
         'turn_committed': turn_committed,
         'read_only_investigation_only': read_only_investigation_only,
         'prior_tree_verified': prior_snap_matches,
