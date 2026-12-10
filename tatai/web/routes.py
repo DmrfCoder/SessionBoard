@@ -38,7 +38,7 @@ from tatai.core import archive_bridge, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
-from tatai.core.events import content_stamp
+from tatai.core.events import content_stamp, worktree_view_inputs
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
@@ -50,7 +50,7 @@ from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, 
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready, direct_bridge_available
-from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
+from tatai.hosts.antigravity.state import antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
@@ -62,7 +62,7 @@ from tatai.web.auth import (
 )
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences, set_custom_session_title
+from tatai.web.handlers.sessions import load_custom_titles, load_ui_preferences, save_ui_preferences, set_custom_session_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
@@ -322,6 +322,7 @@ def get_health(self, path, match):
             'error': 'board_lock_timeout',
             'service': identity.SERVICE,
             'pid': RUNTIME['pid'],
+            'runtime': dict(RUNTIME),
         })
         return
     status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
@@ -463,194 +464,199 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
     agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
-    pinned_map = load_pinned_sessions(server)
-    custom_titles = load_custom_titles(server)
-    board_state = _board_state(server)
-    read_markers = _board_dict(board_state, 'read_markers')
-    followups = _board_dict(board_state, 'followups')
-    rollout_paths = _board_dict(board_state, 'rollout_paths')
-    antigravity_transcripts = _board_dict(board_state, 'antigravity_transcripts')
-    claude_transcripts = _board_dict(board_state, 'claude_transcripts')
-    archived_sessions = _board_dict(board_state, 'archived_sessions')
-    claude_stop_requests = _board_dict(board_state, 'claude_stop_requests')
-    antigravity_stop_requests = _board_dict(board_state, 'antigravity_stop_requests')
-    visibility = SimpleNamespace(rollout_paths=rollout_paths)
-    question_views = []
-    readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
+    store = worktree.worktree_store(server)
+    readonly = storage.get_all_session_prefs(store.data_dir, 'worktree')
+    records, deployments, children, integrators, conflicts = worktree_view_inputs(server, session_id=session_id)
     with server.lock:
-        records = worktree.worktree_store(server).list_worktrees()
-        deployments = worktree.deployment_records(server, records=records)
-        conflicts = worktree.conflict_records(server, records=records)
-        hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
+        launches = worktree._deployment_launches_locked(server)
         if prune_children:
             for cid in child_ids:
                 server.sessions.pop(cid, None)
-        sessions = sorted(
-            (
-                single_model_task_view(server, item, single_targets=single_targets)[1]
-                for item in server.sessions.values()
-                if is_visible_session(visibility, item, child_ids, hidden_team_workers, hidden_deploys)
-            ),
-            key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
-            reverse=True,
-        )
-        sessions.extend(worktree_integrator.integrator_session_views(server, session_id=session_id))
-        summaries = sessions if session_id is None else [
-            task for task in sessions if task['session_id'] == session_id
-        ]
-        if not summaries:
-            return []
-        for task in summaries:
-            if task.get('is_repo_integrator'):
-                task['supports_mid_turn_followup'] = False
-                task['content_stamp'] = content_stamp(
-                    server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
-                    team_flags=team_flags, deploy_records=deployments,
-                )
-                active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
-                if active_run_sid:
-                    question_views.append((
-                        task,
-                        _question_sids_for_session(
-                            active_run_sid, team_ids=team_ids, single_targets=single_targets,
-                        ),
-                    ))
-                continue
-            task.setdefault('provider', 'codex')
-            task.setdefault('native_session_id', task['session_id'])
-            sid = task['session_id']
-            if (readonly.get(sid) or {}).get('main_readonly') is True:
-                task['main_readonly'] = True
-            native_sid = single_targets.get(sid) or sid
-            question_sids = [native_sid]
-            auto_title = task.get('title') or ''
-            custom_title = custom_titles.get(sid) or None
-            task['auto_title'] = auto_title
-            task['custom_title'] = custom_title
-            if custom_title:
-                task['title'] = custom_title
-            tpath_hint = (
-                antigravity_transcripts.get(native_sid) if task['provider'] == 'antigravity'
-                else claude_transcripts.get(native_sid) if task['provider'] == 'claude'
-                else None
-            )
-            rpath_hint = rollout_paths.get(native_sid) if task['provider'] == 'codex' else None
-            origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
-            task['origin'] = origin_info['origin']
-            task['endpoint'] = origin_info['endpoint']
-            if origin_info.get('sub_origin'):
-                task['sub_origin'] = origin_info['sub_origin']
-            ep = origin_info['endpoint']
-            task['permission_tier'] = perms.effective_tier_for(ep, native_sid)
-            task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(native_sid)
-            pcount = pending_counts.get(native_sid, 0)
-            task['pending_approvals'] = pcount
-            task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
-            pinned_at = pinned_map.get(sid)
-            task['pinned'] = isinstance(pinned_at, (int, float))
-            if task['pinned']:
-                task['pinned_at'] = pinned_at
+        board_state = _board_state(server)
+        pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
+        custom_titles = dict(_board_dict(board_state, 'custom_titles'))
+        read_markers = dict(_board_dict(board_state, 'read_markers'))
+        followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
+                     if isinstance(row, dict)}
+        rollout_paths = dict(_board_dict(board_state, 'rollout_paths'))
+        antigravity_transcripts = dict(_board_dict(board_state, 'antigravity_transcripts'))
+        claude_transcripts = dict(_board_dict(board_state, 'claude_transcripts'))
+        archived_sessions = dict(_board_dict(board_state, 'archived_sessions'))
+        claude_stop_requests = dict(_board_dict(board_state, 'claude_stop_requests'))
+        antigravity_stop_requests = dict(_board_dict(board_state, 'antigravity_stop_requests'))
+        session_view = SimpleNamespace(followups=followups, sessions={sid: dict(task) for sid, task in server.sessions.items()})
+    hidden_deploys = worktree.hidden_deploy_session_ids(
+        server, records=deployments, integrator_children=children, launches=launches,
+    )
+    visibility = SimpleNamespace(rollout_paths=rollout_paths)
+    sessions = sorted(
+        (
+            single_model_task_view(session_view, item, single_targets=single_targets)[1]
+            for item in session_view.sessions.values()
+            if is_visible_session(visibility, item, child_ids, hidden_team_workers, hidden_deploys)
+        ),
+        key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
+        reverse=True,
+    )
+    sessions.extend(integrators)
+    summaries = sessions if session_id is None else [
+        task for task in sessions if task['session_id'] == session_id
+    ]
+    question_views = []
+    if not summaries:
+        return []
+    for task in summaries:
+        if task.get('is_repo_integrator'):
+            task['supports_mid_turn_followup'] = False
             task['content_stamp'] = content_stamp(
-                server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
-                deploy_records=deployments, conflict_records=conflicts,
+                server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
+                team_flags=team_flags, deploy_records=deployments,
             )
-            pending_outbox = pending_outbox_map.get(native_sid)
-            if pending_outbox:
-                task['pending_outbox'] = pending_outbox
-            cont = continuations_map.get(native_sid)
-            task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
-            if is_local:
-                cmd = terminal_resume_command(task)
-                if cmd:
-                    task['resume_command'] = cmd
-            if task['provider'] == 'claude':
-                stop_ts = claude_stop_requests.get(native_sid)
-                task['stop_requested'] = stop_ts is not None
-                task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
-                task['needs_approval'] = False
-            elif task['provider'] == 'antigravity':
-                stop_ts = antigravity_stop_requests.get(native_sid)
-                task['stop_requested'] = stop_ts is not None
-                task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
-                task['needs_approval'] = False
-            elif task['provider'] == 'codex':
-                state = followups.get(native_sid)
-                if not isinstance(state, dict):
-                    state = None
-                task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
-            if pcount > 0:
-                task['needs_approval'] = True
-            team_info = tpub = None
-            if sid in team_ids or sid in history_ids:
-                team_info = teams.get_team_session(sid)
-                tpub = teams.serialize_team_session(team_info, slim=slim)
-                if team_info and tpub is None:
-                    task['has_team_resume_config'] = True
-                    if not slim:
-                        task['team_resume_config'] = team_info['config']
-                if tpub:
-                    task['team'] = tpub
-                    if tpub.get('status') != 'running' and task.get('status') == 'running':
-                        task['status'] = 'completed'
-                        task.pop('turn_started_at', None)
-                        task.pop('current_turn_tokens', None)
-                        task.pop('current_turn_usage', None)
-                        task.pop('active_subagents', None)
-                    if tpub.get('checkpoint'):
-                        task['needs_input'] = True
-                    wsid = tpub.get('active_worker_sid')
-                    active_worker_pairs = _team_active_worker_pairs(tpub)
-                    question_sids = _team_question_sids(sid, wsid or sid, active_worker_pairs)
-                    external_worker_sids = [
-                        worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
-                    ]
-                    ctx_task = None
-                    ctx_role = None
-                    running_in_place = (tpub.get('status') == 'running' and wsid == sid)
+            active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
+            if active_run_sid:
+                question_views.append((
+                    task,
+                    _question_sids_for_session(
+                        active_run_sid, team_ids=team_ids, single_targets=single_targets,
+                    ),
+                ))
+            continue
+        task.setdefault('provider', 'codex')
+        task.setdefault('native_session_id', task['session_id'])
+        sid = task['session_id']
+        if (readonly.get(sid) or {}).get('main_readonly') is True:
+            task['main_readonly'] = True
+        native_sid = single_targets.get(sid) or sid
+        question_sids = [native_sid]
+        auto_title = task.get('title') or ''
+        custom_title = custom_titles.get(sid) or None
+        task['auto_title'] = auto_title
+        task['custom_title'] = custom_title
+        if custom_title:
+            task['title'] = custom_title
+        tpath_hint = (
+            antigravity_transcripts.get(native_sid) if task['provider'] == 'antigravity'
+            else claude_transcripts.get(native_sid) if task['provider'] == 'claude'
+            else None
+        )
+        rpath_hint = rollout_paths.get(native_sid) if task['provider'] == 'codex' else None
+        origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
+        task['origin'] = origin_info['origin']
+        task['endpoint'] = origin_info['endpoint']
+        if origin_info.get('sub_origin'):
+            task['sub_origin'] = origin_info['sub_origin']
+        ep = origin_info['endpoint']
+        task['permission_tier'] = perms.effective_tier_for(ep, native_sid)
+        task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(native_sid)
+        pcount = pending_counts.get(native_sid, 0)
+        task['pending_approvals'] = pcount
+        task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
+        pinned_at = pinned_map.get(sid)
+        task['pinned'] = isinstance(pinned_at, (int, float))
+        if task['pinned']:
+            task['pinned_at'] = pinned_at
+        task['content_stamp'] = content_stamp(
+            server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
+            deploy_records=deployments, conflict_records=conflicts,
+        )
+        pending_outbox = pending_outbox_map.get(native_sid)
+        if pending_outbox:
+            task['pending_outbox'] = pending_outbox
+        cont = continuations_map.get(native_sid)
+        task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
+        if is_local:
+            cmd = terminal_resume_command(task)
+            if cmd:
+                task['resume_command'] = cmd
+        if task['provider'] == 'claude':
+            stop_ts = claude_stop_requests.get(native_sid)
+            task['stop_requested'] = stop_ts is not None
+            task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+            task['needs_approval'] = False
+        elif task['provider'] == 'antigravity':
+            stop_ts = antigravity_stop_requests.get(native_sid)
+            task['stop_requested'] = stop_ts is not None
+            task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+            task['needs_approval'] = False
+        elif task['provider'] == 'codex':
+            state = followups.get(native_sid)
+            if not isinstance(state, dict):
+                state = None
+            task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
+        if pcount > 0:
+            task['needs_approval'] = True
+        team_info = tpub = None
+        if sid in team_ids or sid in history_ids:
+            team_info = teams.get_team_session(sid)
+            tpub = teams.serialize_team_session(team_info, slim=slim)
+            if team_info and tpub is None:
+                task['has_team_resume_config'] = True
+                if not slim:
+                    task['team_resume_config'] = team_info['config']
+            if tpub:
+                task['team'] = tpub
+                if tpub.get('status') != 'running' and task.get('status') == 'running':
+                    task['status'] = 'completed'
+                    task.pop('turn_started_at', None)
+                    task.pop('current_turn_tokens', None)
+                    task.pop('current_turn_usage', None)
+                    task.pop('active_subagents', None)
+                if tpub.get('checkpoint'):
+                    task['needs_input'] = True
+                wsid = tpub.get('active_worker_sid')
+                active_worker_pairs = _team_active_worker_pairs(tpub)
+                question_sids = _team_question_sids(sid, wsid or sid, active_worker_pairs)
+                external_worker_sids = [
+                    worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
+                ]
+                ctx_task = None
+                ctx_role = None
+                running_in_place = (tpub.get('status') == 'running' and wsid == sid)
+                if tpub.get('status') == 'running':
+                    for slot_role_id, slot_worker_sid in active_worker_pairs:
+                        if slot_worker_sid == sid:
+                            continue
+                        wtask_ctx = session_view.sessions.get(slot_worker_sid)
+                        if isinstance(wtask_ctx, dict) and (wtask_ctx.get('context_tokens') or 0) > 0:
+                            ctx_task = wtask_ctx
+                            ctx_role = slot_role_id
+                            break
+                if ctx_task is None and not running_in_place:
+                    coord_wsid = teams.coordinator_worker_sid(team_info)
+                    if coord_wsid and coord_wsid != sid:
+                        ctask = session_view.sessions.get(coord_wsid)
+                        if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
+                            ctx_task = ctask
+                            ctx_role = teams.coordinator_role_id(team_info['config'])
+                if isinstance(ctx_task, dict):
+                    for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
+                        val = ctx_task.get(ck)
+                        if val is not None:
+                            task[ck] = val
+                        else:
+                            task.pop(ck, None)
+                    if ctx_role:
+                        task['context_source_role'] = ctx_role
+                elif running_in_place and task.get('context_tokens') and tpub.get('active_role_id'):
+                    task['context_source_role'] = tpub.get('active_role_id')
+                if external_worker_sids:
                     if tpub.get('status') == 'running':
-                        for slot_role_id, slot_worker_sid in active_worker_pairs:
-                            if slot_worker_sid == sid:
-                                continue
-                            wtask_ctx = server.sessions.get(slot_worker_sid)
-                            if isinstance(wtask_ctx, dict) and (wtask_ctx.get('context_tokens') or 0) > 0:
-                                ctx_task = wtask_ctx
-                                ctx_role = slot_role_id
-                                break
-                    if ctx_task is None and not running_in_place:
-                        coord_wsid = teams.coordinator_worker_sid(team_info)
-                        if coord_wsid and coord_wsid != sid:
-                            ctask = server.sessions.get(coord_wsid)
-                            if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
-                                ctx_task = ctask
-                                ctx_role = teams.coordinator_role_id(team_info['config'])
-                    if isinstance(ctx_task, dict):
-                        for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
-                            val = ctx_task.get(ck)
-                            if val is not None:
-                                task[ck] = val
-                            else:
-                                task.pop(ck, None)
-                        if ctx_role:
-                            task['context_source_role'] = ctx_role
-                    elif running_in_place and task.get('context_tokens') and tpub.get('active_role_id'):
-                        task['context_source_role'] = tpub.get('active_role_id')
-                    if external_worker_sids:
-                        if tpub.get('status') == 'running':
-                            _sync_team_worker_activity(server, task, external_worker_sids)
-                        total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
-                        if total_wpcount > 0:
-                            task['pending_approvals'] = pcount + total_wpcount
-                            task['needs_approval'] = True
-            task['supports_mid_turn_followup'] = session_supports_mid_turn_followup(
-                server, sid, task=task, team_info=team_info if tpub else None,
-                antigravity_mode=agy_mode, transcript_path=tpath_hint, antigravity_bridge_ready=agy_bridge_ready,
-            ) and not any(
-                session_followup_wait_reason(
-                    server, question_sid, server.sessions.get(question_sid) or {}, followups.get(question_sid) or {},
-                )
-                for question_sid in question_sids if question_sid != sid
+                        _sync_team_worker_activity(session_view, task, external_worker_sids)
+                    total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
+                    if total_wpcount > 0:
+                        task['pending_approvals'] = pcount + total_wpcount
+                        task['needs_approval'] = True
+        task['supports_mid_turn_followup'] = session_supports_mid_turn_followup(
+            server, sid, task=task, team_info=team_info if tpub else None,
+            antigravity_mode=agy_mode, transcript_path=tpath_hint, antigravity_bridge_ready=agy_bridge_ready,
+        ) and not any(
+            session_followup_wait_reason(
+                server, question_sid, session_view.sessions.get(question_sid) or {}, followups.get(question_sid) or {},
             )
-            question_views.append((task, question_sids))
+            for question_sid in question_sids if question_sid != sid
+        )
+        question_views.append((task, question_sids))
+    with server.lock:
         question_sources = _snapshot_question_sources(
             server, {sid for _, sids in question_views for sid in sids}
         )
@@ -659,7 +665,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
         if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
             task['supports_mid_turn_followup'] = False
-    worktree.annotate_sessions(server, sessions)
+    worktree.annotate_sessions(server, sessions, records=records, readonly=readonly)
     for task in summaries:
         sid = task['session_id']
         if task.get('worktree_conflict_running'):
@@ -896,7 +902,8 @@ def get_confirmation(self, path, match):
                      local=self.from_local_browser())
     elif provider == 'antigravity':
         with self.server.lock:
-            headless = antigravity_is_headless(self.server, sid)
+            launch_id = (self.server.sessions.get(sid) or {}).get('launch_id')
+        headless = antigravity_launch.board_launched(launch_id, paths.DATA_DIR / 'antigravity-launch')
         value.update(antigravity_prefs(self.server).get(sid, headless=headless), antigravity=True,
                      headless=headless, local=self.from_local_browser())
     self.send_json(200, value)
@@ -1040,7 +1047,7 @@ def get_quota_usage(self, path, match):
         return
 
     with self.server.lock:
-        custom_titles = load_custom_titles(self.server)
+        custom_titles = _board_dict(_board_state(self.server), 'custom_titles')
         session_info = {
             sid: {
                 'title': custom_titles.get(sid) or task.get('title'),

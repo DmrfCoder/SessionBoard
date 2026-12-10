@@ -10,7 +10,6 @@ final class SupervisorTests: XCTestCase {
         let clock: FakeClock
     }
 
-    /// `healthyPID` decides who answers `/health`: nil means nothing listens.
     func makeHarness(policy: SupervisorPolicy = SupervisorPolicy(), legacy: Bool = false) -> Harness {
         let launcher = FakeLauncher()
         let http = FakeHTTP()
@@ -90,6 +89,72 @@ final class SupervisorTests: XCTestCase {
         XCTAssertTrue(h.supervisor.isQuiescent)
     }
 
+    func testAdoptsOur503AndStartsCountingHealthyUptimeAtTheFirst200() async {
+        for (timeSinceRecovery, expectedAttempt) in [(59.0, 2), (60.0, 1)] {
+            let h = makeHarness()
+            await startToRunning(h)
+            h.launcher.last.exitStatus = 1
+            await h.supervisor.tick()
+            h.clock.advance(1)
+            await h.supervisor.tick()
+            XCTAssertEqual(h.supervisor.phase, .probing)
+
+            let survivor = FakeProcess(pid: 777)
+            h.launcher.running[survivor.pid] = survivor
+            h.http.responder = { _ in Fixtures.unhealthy(pid: 777) }
+            await h.supervisor.tick()
+            XCTAssertEqual(h.supervisor.phase, .running(pid: 777, adopted: true))
+            XCTAssertEqual(h.launcher.attached, [777])
+            XCTAssertEqual(h.launcher.launched.count, 1)
+
+            h.clock.advance(10)
+            h.http.responder = { _ in Fixtures.health(pid: 777) }
+            await h.supervisor.tick()
+            h.http.responder = { _ in Fixtures.unhealthy(pid: 777) }
+            await h.supervisor.tick()
+            await h.supervisor.tick()
+            XCTAssertEqual(h.supervisor.phase, .running(pid: 777, adopted: true))
+            XCTAssertTrue(survivor.signals.isEmpty)
+
+            h.http.responder = { _ in Fixtures.health(pid: 777) }
+            await h.supervisor.tick()
+            h.clock.advance(timeSinceRecovery)
+            survivor.exitStatus = 1
+            await h.supervisor.tick()
+            let delay = h.supervisor.policy.backoff.delay(forAttempt: expectedAttempt)
+            XCTAssertEqual(h.supervisor.phase, .backingOff(until: h.clock.now + delay, attempt: expectedAttempt))
+        }
+    }
+
+    func testCountsTheInitial503WhenAdoptingDuringProbing() async {
+        let h = makeHarness()
+        let survivor = FakeProcess(pid: 777)
+        h.launcher.running[survivor.pid] = survivor
+        h.http.responder = { _ in Fixtures.unhealthy(pid: 777) }
+        h.supervisor.start()
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .running(pid: 777, adopted: true))
+        XCTAssertTrue(h.launcher.launched.isEmpty)
+
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .running(pid: 777, adopted: true))
+        XCTAssertTrue(survivor.signals.isEmpty)
+
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .stopping(pid: 777))
+        XCTAssertEqual(survivor.signals, [SIGTERM])
+    }
+
+    func testLaunchesAfterFailingToAttachToOur503DuringProbing() async {
+        let h = makeHarness()
+        h.http.responder = { _ in Fixtures.unhealthy(pid: 777) }
+        h.supervisor.start()
+        await h.supervisor.tick()
+        XCTAssertEqual(h.launcher.attached, [777])
+        XCTAssertEqual(h.launcher.launched.count, 1)
+        XCTAssertEqual(h.supervisor.phase, .starting(pid: h.launcher.last.pid))
+    }
+
     func testForeignListenerIsNeverReplaced() async {
         for response in [
             Fixtures.health(pid: 9, service: "someone-else"),
@@ -141,6 +206,75 @@ final class SupervisorTests: XCTestCase {
         await h.supervisor.tick()
         XCTAssertEqual(ours.signals, [SIGTERM])
         XCTAssertEqual(h.supervisor.phase, .running(pid: 555, adopted: true))
+    }
+
+    func testStopsTheDuplicateAndAdoptsTheOtherPIDFromOur503() async {
+        let h = makeHarness()
+        h.supervisor.start()
+        await h.supervisor.tick()
+        let duplicate = h.launcher.last
+        let survivor = FakeProcess(pid: 555)
+        h.launcher.running[survivor.pid] = survivor
+        h.http.responder = { _ in Fixtures.unhealthy(pid: 555) }
+        await h.supervisor.tick()
+        XCTAssertEqual(duplicate.signals, [SIGTERM])
+        XCTAssertEqual(h.launcher.attached, [555])
+        XCTAssertEqual(h.supervisor.phase, .running(pid: 555, adopted: true))
+
+        await h.supervisor.tick()
+        XCTAssertTrue(survivor.signals.isEmpty)
+        await h.supervisor.tick()
+        XCTAssertEqual(survivor.signals, [SIGTERM])
+        XCTAssertEqual(h.supervisor.phase, .stopping(pid: 555))
+    }
+
+    func testReturnsToProbingWhenTheOtherPIDFromOur503IsGone() async {
+        let h = makeHarness()
+        h.supervisor.start()
+        await h.supervisor.tick()
+        let duplicate = h.launcher.last
+        h.http.responder = { _ in Fixtures.unhealthy(pid: 555) }
+        await h.supervisor.tick()
+        XCTAssertEqual(duplicate.signals, [SIGTERM])
+        XCTAssertEqual(h.launcher.attached, [555])
+        XCTAssertEqual(h.supervisor.phase, .probing)
+    }
+
+    func testStartingServiceWaitsThroughItsOwn503AndRecovers() async {
+        let h = makeHarness()
+        h.supervisor.start()
+        await h.supervisor.tick()
+        let process = h.launcher.last
+        let pid = process.pid
+        h.http.responder = { _ in Fixtures.unhealthy(pid: pid) }
+        h.clock.advance(29)
+        await h.supervisor.tick()
+        XCTAssertTrue(process.signals.isEmpty)
+        XCTAssertTrue(h.launcher.attached.isEmpty)
+        XCTAssertEqual(h.supervisor.phase, .starting(pid: pid))
+
+        answerForLastLaunch(h)
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .running(pid: pid, adopted: false))
+    }
+
+    func testStartingServiceThatKeepsReturning503IsKilledAtTheStartupDeadline() async {
+        let h = makeHarness()
+        h.supervisor.start()
+        await h.supervisor.tick()
+        let process = h.launcher.last
+        let pid = process.pid
+        h.http.responder = { _ in Fixtures.unhealthy(pid: pid) }
+        h.clock.advance(29)
+        await h.supervisor.tick()
+        XCTAssertTrue(process.signals.isEmpty)
+        XCTAssertEqual(h.supervisor.phase, .starting(pid: pid))
+
+        h.clock.advance(1)
+        await h.supervisor.tick()
+        XCTAssertEqual(process.signals, [SIGKILL])
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .backingOff(until: h.clock.now + 1, attempt: 1))
     }
 
     // MARK: Crashes and backoff
@@ -262,6 +396,33 @@ final class SupervisorTests: XCTestCase {
         XCTAssertEqual(h.supervisor.phase, .stopping(pid: process.pid))
         await h.supervisor.tick()
         guard case .backingOff = h.supervisor.phase else { return XCTFail("got \(h.supervisor.phase)") }
+    }
+
+    func testRunningServiceGracefullyRestartsAfterThreeOwn503s() async {
+        let h = makeHarness()
+        await startToRunning(h)
+        let process = h.launcher.last
+        let pid = process.pid
+        h.http.responder = { _ in Fixtures.unhealthy(pid: pid) }
+        await h.supervisor.tick()
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .running(pid: pid, adopted: false))
+        XCTAssertTrue(process.signals.isEmpty)
+
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .stopping(pid: pid))
+        XCTAssertEqual(process.signals, [SIGTERM])
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .backingOff(until: h.clock.now + 1, attempt: 1))
+
+        answerForLastLaunch(h)
+        h.clock.advance(1)
+        await h.supervisor.tick()  // -> probing
+        await h.supervisor.tick()  // -> launch
+        await h.supervisor.tick()  // -> running
+        XCTAssertEqual(h.launcher.launched.count, 2)
+        XCTAssertEqual(h.supervisor.phase, .running(pid: h.launcher.last.pid, adopted: false))
+        XCTAssertEqual(process.signals, [SIGTERM])
     }
 
     func testOneGoodProbeClearsEarlierFailures() async {

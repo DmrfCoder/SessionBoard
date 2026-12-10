@@ -97,11 +97,28 @@ enum Fixtures {
 
     static func health(pid: Int32, service: String = AppIdentity.current.serviceName,
                        root: String = repository.path, data: String = dataDirectory.path) -> HTTPResponse {
-        let body: [String: Any] = [
-            "service": service, "pid": Int(pid), "booted_at": 1, "observed_since": 1,
-            "runtime": ["version": String(repeating: "a", count: 64), "root": root, "pid": Int(pid),
-                        "python": "/usr/bin/python3", "data_dir": data],
+        healthResponse(status: 200, pid: pid, service: service, root: root, data: data, error: nil)
+    }
+
+    static func unhealthy(pid: Int32, service: String = AppIdentity.current.serviceName,
+                          root: String = repository.path, data: String? = dataDirectory.path,
+                          error: String? = "board_lock_timeout") -> HTTPResponse {
+        healthResponse(status: 503, pid: pid, service: service, root: root, data: data, error: error)
+    }
+
+    private static func healthResponse(status: Int, pid: Int32, service: String, root: String, data: String?,
+                                       error: String?) -> HTTPResponse {
+        var runtime: [String: Any] = [
+            "version": String(repeating: "a", count: 64), "root": root, "pid": Int(pid),
+            "python": "/usr/bin/python3",
         ]
-        return HTTPResponse(status: 200, body: try! JSONSerialization.data(withJSONObject: body))
+        runtime["data_dir"] = data
+        var body: [String: Any] = ["service": service, "pid": Int(pid), "runtime": runtime]
+        body["error"] = error
+        if status == 200 {
+            body["booted_at"] = 1
+            body["observed_since"] = 1
+        }
+        return HTTPResponse(status: status, body: try! JSONSerialization.data(withJSONObject: body))
     }
 }

@@ -81,7 +81,9 @@ class NewSessionSyncTests(GitWorktreeFixture):
             conn.close()
 
     def create_session(self, **payload):
-        return self.request('/api/threads', {'prompt': '首条消息', 'projectId': str(self.repo), **payload})
+        return self.request('/api/threads', {
+            'prompt': '首条消息', 'projectId': str(self.repo), 'worktree_mode': 'direct', **payload,
+        })
 
     def assert_summary(self, body, *, provider):
         sid = str(uuid.UUID(body['threadId']))
@@ -94,7 +96,7 @@ class NewSessionSyncTests(GitWorktreeFixture):
         self.assertEqual(summary['auto_title'], '首条消息')
         for field in ('permission_tier', 'content_stamp', 'board_archived', 'unread', 'worktree', 'pinned'):
             self.assertIn(field, summary)
-        code, listing = self.request('/api/sessions')
+        code, listing = self.request('/api/sessions?detail=full')
         self.assertEqual(code, 200, listing)
         self.assertEqual(summary, next(row for row in listing['sessions'] if row['session_id'] == sid))
         return summary

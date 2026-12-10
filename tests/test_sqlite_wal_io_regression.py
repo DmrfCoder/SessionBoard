@@ -1,4 +1,5 @@
 """Regression tests preventing SQLite WAL `-shm` thrashing, uncached hot reads, and idle disk writes."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -24,6 +25,8 @@ from tatai.core import events as core_events
 from tatai.core import teams, worktree_integrator
 from tatai.hosts.codex import watch as codex_watch
 from tatai.storage import wal_keeper
+from tatai.storage.schema import MIGRATIONS
+from tatai.storage.stores import get_worktree_store
 from tatai.web import app as web_app
 from tatai.web import handler as web_handler
 
@@ -101,6 +104,223 @@ class SqliteWalIoRegressionTests(unittest.TestCase):
         sym = self.data / 'sym.sqlite3'
         sym.symlink_to(decoy)
         self.assertFalse(wal_keeper.ensure_wal_keeper(sym))
+
+    def test_wal_truncate_skips_small_wal_handles_busy_and_throttles_retries(self):
+        with storage.open_db(self.data):
+            pass
+        target = storage.db_path(self.data)
+        wal = Path(str(target) + '-wal')
+        with patch.object(sqlite3, 'connect', side_effect=AssertionError('small WAL opened')):
+            self.assertFalse(wal_keeper.maybe_truncate_wal(target))
+
+        with closing(sqlite3.connect(str(target), isolation_level=None)) as writer:
+            writer.execute("INSERT INTO runtime_kv VALUES('bulk', zeroblob(7 * 1024 * 1024), 1)")
+            self.assertGreater(wal.stat().st_size, 6 * 1024 * 1024)
+            writer.execute('BEGIN IMMEDIATE')
+            self.assertFalse(wal_keeper.maybe_truncate_wal(target))
+            writer.execute('ROLLBACK')
+
+        with patch.object(sqlite3, 'connect', side_effect=AssertionError('throttled WAL opened')):
+            self.assertFalse(wal_keeper.maybe_truncate_wal(target))
+        self.assertTrue(wal_keeper.maybe_truncate_wal(target, min_interval=0))
+        self.assertEqual(wal.stat().st_size, 0)
+
+    def test_wal_truncate_refuses_cyclic_symlink_before_opening_sqlite(self):
+        target = self.data / 'cyclic.sqlite3'
+        target.symlink_to(target.name)
+        target.with_name(target.name + '-wal').write_bytes(b'wal')
+        with patch.object(sqlite3, 'connect', side_effect=AssertionError('symlinked database opened')):
+            self.assertFalse(wal_keeper.maybe_truncate_wal(target, max_wal_bytes=0))
+
+    def test_steady_writer_bypasses_directory_lock_and_cold_wal_skips_mode_change(self):
+        with storage.open_db(self.data) as conn:
+            self.assertEqual(conn.execute('PRAGMA journal_size_limit').fetchone()[0], 4 * 1024 * 1024)
+        target = storage.db_path(self.data)
+        self.assertTrue(wal_keeper.is_wal_header(target))
+        self.assertTrue(wal_keeper.is_schema_initialized('board_state', target))
+        sql = []
+        real_connect = sqlite3.connect
+
+        def trace_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(sql.append)
+            return conn
+
+        with patch.object(sqlite3, 'connect', side_effect=trace_connect):
+            with patch.object(storage.db, '_dir_lock', side_effect=AssertionError('steady writer took lock')):
+                with storage.open_db(self.data) as conn:
+                    self.assertEqual(conn.execute('PRAGMA journal_size_limit').fetchone()[0], 4 * 1024 * 1024)
+            # Clearing the keeper and schema markers simulates a freshly started writer.
+            wal_keeper.close_wal_keeper(target)
+            self.assertFalse(wal_keeper.is_schema_initialized('board_state', target))
+            with storage.open_db(self.data) as conn:
+                self.assertEqual(conn.execute('PRAGMA journal_size_limit').fetchone()[0], 4 * 1024 * 1024)
+        self.assertFalse(any('JOURNAL_MODE' in statement.upper() for statement in sql), sql)
+
+    def test_worktree_snapshot_reads_all_rows_on_one_connection_and_one_schema_check(self):
+        store = get_worktree_store(self.data)
+        with patch.object(sqlite3, 'connect', side_effect=AssertionError('missing database opened')):
+            self.assertEqual(store.read_snapshot(), {
+                'worktrees': [], 'repo_integrators': [], 'integration_jobs': [], 'repo_leases': [],
+            })
+        with patch.object(time, 'time', return_value=100):
+            row = store.create_worktree(
+                'session', repo_root='/repo', worktree_path='/worktree', branch_name='isolated', base_ref='main',
+                base_commit='head', host='codex', managed_by_tower=True, status='active', meta={'key': 'value'},
+            )
+            integrator = store.upsert_repo_integrator('/repo', 'integrator', title='Integrator')
+            job = store.create_integration_job(
+                'job', repo_root='/repo', worktree_session_id='session', bound_session_id='integrator',
+                turn_key='turn', branch_name='isolated', target_branch='main', deploy_requested=True,
+            )
+            store.acquire_repo_lease('/expired', holder_kind='merge', holder_id='expired', lease_ttl=1)
+            active = store.acquire_repo_lease('/repo', holder_kind='merge', holder_id='active', lease_ttl=10)
+
+        with patch.object(time, 'time', return_value=101), \
+                patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect, \
+                patch.object(storage.db, 'read_schema_version', wraps=storage.db.read_schema_version) as version:
+            snapshot = store.read_snapshot()
+        self.assertEqual(connect.call_count, 1)
+        self.assertEqual(version.call_count, 1)
+        self.assertEqual(snapshot, {
+            'worktrees': [row], 'repo_integrators': [integrator], 'integration_jobs': [job], 'repo_leases': [active],
+        })
+
+    def test_worktree_snapshot_upgrades_existing_schema_and_keeps_rows(self):
+        target = storage.db_path(self.data)
+        with closing(sqlite3.connect(str(target))) as legacy:
+            for version, name, ddl in MIGRATIONS[:2]:
+                legacy.executescript(ddl)
+                legacy.execute('INSERT INTO schema_migrations VALUES(?, ?, 1)', (version, name))
+            legacy.execute('PRAGMA user_version=2')
+            legacy.execute(
+                '''INSERT INTO session_worktrees (
+                       session_id, repo_root, worktree_path, branch_name, base_ref, base_commit,
+                       host, managed_by_tower, status, created_at, updated_at
+                   ) VALUES ('legacy', '/repo', '/worktree', 'isolated', 'main', 'head', 'codex', 1, 'active', 1, 1)'''
+            )
+            legacy.commit()
+        with storage.open_db(self.data, readonly=True) as conn:
+            self.assertEqual(storage.db.read_schema_version(conn), 2)
+
+        snapshot = get_worktree_store(self.data).read_snapshot()
+        self.assertEqual([row['session_id'] for row in snapshot['worktrees']], ['legacy'])
+        self.assertEqual(snapshot['repo_integrators'], [])
+        self.assertEqual(snapshot['integration_jobs'], [])
+        self.assertEqual(snapshot['repo_leases'], [])
+        with storage.open_db(self.data, readonly=True) as conn:
+            self.assertEqual(storage.db.read_schema_version(conn), storage.SCHEMA_VERSION)
+
+    def test_cleanup_expired_repo_leases_writes_only_when_a_matching_lease_expired(self):
+        store = get_worktree_store(self.data)
+        with patch.object(time, 'time', return_value=100):
+            store.acquire_repo_lease('/expired', holder_kind='merge', holder_id='expired', lease_ttl=1)
+            store.acquire_repo_lease('/active', holder_kind='merge', holder_id='active', lease_ttl=10)
+            with patch.object(store, '_write', side_effect=AssertionError('unexpired leases opened a write')):
+                self.assertEqual(store.cleanup_expired_repo_leases(), 0)
+        with patch.object(time, 'time', return_value=101):
+            with patch.object(store, '_write', side_effect=AssertionError('unmatched leases opened a write')):
+                self.assertEqual(store.cleanup_expired_repo_leases(repo_root='/active'), 0)
+            self.assertEqual(store.cleanup_expired_repo_leases(), 1)
+        self.assertEqual([row['repo_root'] for row in store.list_repo_leases(include_expired=True)], ['/active'])
+
+    def test_worktree_fingerprint_ignores_local_usage_and_markers_preserving_external_and_worktree_writes(self):
+        store = get_worktree_store(self.data)
+        store.set_repo_preference('/repo', 'use_worktree')
+        target = storage.db_path(self.data)
+        signature = storage.db.effective_worktree_db_signature
+        initial = signature(self.data)
+        self.assertTrue(storage.save_usage_snapshot(self.data, 'claude', {'sampledAt': 1, 'windows': [{}]}))
+        self.assertNotEqual(wal_keeper.db_and_wal_signature(target), initial)
+        self.assertEqual(signature(self.data), initial)
+        for seen_at in range(1, 75):
+            storage.save_read_marker(self.data, 'session', seen_at)
+            self.assertEqual(signature(self.data), initial)
+
+        with closing(sqlite3.connect(str(target))) as external:
+            external.execute("UPDATE worktree_repo_prefs SET preference='direct_main' WHERE repo_root='/repo'")
+            external.commit()
+        external_sig = signature(self.data)
+        self.assertNotEqual(external_sig, initial)
+        storage.save_read_marker(self.data, 'session', 100)
+        self.assertEqual(signature(self.data), external_sig)
+
+        revision = store.write_revision()
+        store.set_repo_preference('/repo', 'use_worktree')
+        self.assertGreater(store.write_revision(), revision)
+        self.assertNotEqual(signature(self.data), external_sig)
+
+    def test_worktree_fingerprint_does_not_absorb_external_commit_in_local_commit_gap(self):
+        store = get_worktree_store(self.data)
+        store.set_repo_preference('/repo', 'use_worktree')
+        initial = storage.db.effective_worktree_db_signature(self.data)
+        target = storage.db_path(self.data)
+        with storage.open_db(self.data) as conn, closing(sqlite3.connect(str(target))) as external:
+            def write_in_commit_gap(statement):
+                if statement == 'PRAGMA busy_timeout=0':
+                    external.execute("UPDATE worktree_repo_prefs SET preference='direct_main' WHERE repo_root='/repo'")
+                    external.commit()
+
+            conn.set_trace_callback(write_in_commit_gap)
+            with storage.write_transaction(conn):
+                conn.execute("INSERT INTO runtime_kv VALUES('local', '{}', 1)")
+            self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], storage.BUSY_TIMEOUT_MS)
+        self.assertEqual(store.get_repo_preference('/repo'), 'direct_main')
+        self.assertNotEqual(storage.db.effective_worktree_db_signature(self.data), initial)
+
+    def test_worktree_fingerprint_keeps_anchor_across_concurrent_local_commits(self):
+        get_worktree_store(self.data).set_repo_preference('/repo', 'use_worktree')
+        initial = storage.db.effective_worktree_db_signature(self.data)
+        first_committed = threading.Event()
+        second_opened = threading.Event()
+        second_writing = threading.Event()
+        release_first = threading.Event()
+        record_commit = storage.db._record_non_worktree_commit
+
+        def delay_first_record(*args):
+            if not first_committed.is_set():
+                first_committed.set()
+                self.assertTrue(release_first.wait(5))
+            return record_commit(*args)
+
+        def write_marker(name, opened=None, writing=None):
+            with storage.open_db(self.data) as conn:
+                if opened is not None:
+                    opened.set()
+                with storage.write_transaction(conn):
+                    if writing is not None:
+                        writing.set()
+                    conn.execute('INSERT INTO read_markers VALUES(?, 1, 1)', (name,))
+
+        with patch.object(storage.db, '_record_non_worktree_commit', side_effect=delay_first_record), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(write_marker, 'first')
+            try:
+                self.assertTrue(first_committed.wait(5))
+                second = pool.submit(write_marker, 'second', second_opened, second_writing)
+                self.assertTrue(second_opened.wait(5))
+                self.assertFalse(second_writing.wait(0.1))
+            finally:
+                release_first.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+
+        self.assertEqual(storage.load_read_markers(self.data), {'first': 1, 'second': 1})
+        self.assertEqual(storage.db.effective_worktree_db_signature(self.data), initial)
+
+    def test_worktree_fingerprint_does_not_absorb_a_replaced_db_inode(self):
+        store = get_worktree_store(self.data)
+        store.set_repo_preference('/repo', 'use_worktree')
+        target = storage.db_path(self.data)
+        raw = wal_keeper.db_and_wal_signature(target)
+        device, inode, mtime, size = raw[0]
+        replacement = ((device, inode + 1, mtime, size), None)
+
+        with storage.open_db(self.data) as conn, \
+                patch.object(storage.db, 'db_and_wal_signature', side_effect=[raw, replacement, replacement]):
+            with storage.write_transaction(conn):
+                conn.execute("INSERT INTO runtime_kv VALUES('local', '{}', 1)")
+            self.assertEqual(storage.db.effective_worktree_db_signature(self.data), replacement)
 
     def test_cli_continuations_get_cached_defensive_and_fresh_on_wal_writes(self):
         root_native = '11111111-1111-4111-8111-111111111111'

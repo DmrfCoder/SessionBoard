@@ -8,6 +8,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -22,8 +23,7 @@ from tatai.core.permissions import PermissionSettings
 from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
-from tatai.storage import db_path
-from tatai.storage.wal_keeper import db_and_wal_signature
+from tatai.storage import db, db_path, wal_keeper
 
 
 def _raw_host_sources(board, task, *, discover_children=False, continuations=None):
@@ -196,13 +196,13 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     record = deploy_records.get(sid)
     if not record:
         return stamp
+    children = worktree._record_children(board, record)
     with board.lock:
-        children = worktree._record_children(board, record)
         child_tasks = [dict(board.sessions.get(entry['session_id']) or {}, session_id=entry['session_id'])
                        for entry in children if entry['session_id'] not in _visited]
-        state = worktree._deploy_status(
-            board, record['meta'].get('deploy_handoff') or {}, worktree._active_deploy_child(board, children),
-        )
+    state = worktree._deploy_status(
+        board, record['meta'].get('deploy_handoff') or {}, worktree._active_deploy_child(board, children),
+    )
     child_stamps = [
         (content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
                        outbox_stamps=outbox_stamps, team_flags=team_flags, deploy_records=deploy_records,
@@ -216,51 +216,86 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     return f'{stamp}:d{_stamp_digest(deployment)}'
 
 
-def _worktree_signature_inputs(board):
-    """Reuse Worktree data while the commit revision and DB fingerprint stay stable."""
+def _worktree_snapshot(board, store):
+    """Reuse the persisted snapshot while its generation and leases are current."""
+    read_snapshot = getattr(store, 'read_snapshot', None)
+    if not callable(read_snapshot):
+        return None
+    path = db_path(store.data_dir)
+    effective_signature = getattr(db, 'effective_worktree_db_signature', None)
+
+    def fingerprint():
+        signature = (effective_signature(store.data_dir) if effective_signature
+                     else wal_keeper.db_and_wal_signature(path))
+        return path, store.write_revision(), signature
+
+    key = fingerprint()
+    cached = vars(board).get('_worktree_snapshot_cache')
+    if cached is not None and cached[0] == key and time.time() < cached[2]:
+        return cached[1]
+
+    snapshot = read_snapshot()
+    expires_at = min((lease['expires_at'] for lease in snapshot['repo_leases']), default=float('inf'))
+    now = time.time()
+    if expires_at <= now:
+        # A lease may expire while SQLite is acquiring the read snapshot.
+        snapshot = {**snapshot, 'repo_leases': [lease for lease in snapshot['repo_leases']
+                                              if lease['expires_at'] > now]}
+        expires_at = min((lease['expires_at'] for lease in snapshot['repo_leases']), default=float('inf'))
+    if fingerprint() == key:
+        board._worktree_snapshot_cache = (key, snapshot, expires_at)
+    return snapshot
+
+
+def _worktree_signature_inputs(board, *, session_id=None):
     from tatai.core import worktree_integrator
     from tatai.web.handlers import worktree
 
     store = worktree.worktree_store(board)
-    path = db_path(store.data_dir)
-    fingerprint = (store.write_revision(), db_and_wal_signature(path))
-    key = (path, fingerprint)
-    cached = vars(board).get('_worktree_signature_inputs_cache')
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    snapshot = _worktree_snapshot(board, store)
+    records = store.list_worktrees() if snapshot is None else snapshot['worktrees']
+    rows = None if snapshot is None else snapshot['repo_integrators']
+    return (
+        records,
+        worktree.deployment_records(board, records=records),
+        worktree_integrator.hidden_session_ids(board, rows=rows),
+        worktree_integrator.integrator_session_views(board, session_id=session_id, snapshot=snapshot),
+        worktree.conflict_records(board, records=records),
+    )
 
-    records = store.list_worktrees()
-    inputs = (worktree.deployment_records(board, records=records), worktree_integrator.hidden_session_ids(board),
-              worktree_integrator.integrator_session_views(board), worktree.conflict_records(board, records=records))
-    # Do not cache a mix of rows read across a concurrent commit.
-    if (store.write_revision(), db_and_wal_signature(path)) == fingerprint:
-        board._worktree_signature_inputs_cache = (key, inputs)
-    return inputs
+
+def worktree_view_inputs(board, *, session_id=None):
+    """Return cached Worktree views for read-only consumers."""
+    return _worktree_signature_inputs(board, session_id=session_id)
 
 
 def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
-    from tatai.core import teams, worktree_integrator
+    from tatai.core import teams
     from tatai.web.handlers import worktree
     continuations = cli_continuations.all_continuations()
     outbox_stamps = followup_outbox.unlanded_stamps()
     team_flags = teams.runtime_flags()
+    _, deployments, integrator_children, integrators, conflicts = worktree_view_inputs(board)
     with board.lock:
-        deployments, integrator_children, integrators, conflicts = _worktree_signature_inputs(board)
-        hidden_deploys = worktree.hidden_deploy_session_ids(
-            board, records=deployments, integrator_children=integrator_children,
-        )
-        custom_titles = getattr(board, 'custom_titles', None) or {}
-        read_markers = getattr(board, 'read_markers', None) or {}
-        archived_sessions = getattr(board, 'archived_sessions', None) or {}
+        launches = worktree._deployment_launches_locked(board)
+        custom_titles = dict(getattr(board, 'custom_titles', None) or {})
+        read_markers = dict(getattr(board, 'read_markers', None) or {})
+        archived_sessions = dict(getattr(board, 'archived_sessions', None) or {})
+        followups = {sid: dict(state) for sid, state in (getattr(board, 'followups', None) or {}).items()
+                     if isinstance(state, dict)}
+        claude_stops = dict(getattr(board, 'claude_stop_requests', None) or {})
+        antigravity_stops = dict(getattr(board, 'antigravity_stop_requests', None) or {})
         tasks = {sid: dict(task) for sid, task in board.sessions.items()}
-        for task in integrators:
-            tasks[task['session_id']] = {**task, **worktree_integrator.integrator_runtime_fields(board, task)}
-        activity_views = {
-            sid: worktree.apply_conflict_activity_guard(board, tasks[sid], record)
-            for sid, record in conflicts.items() if sid in tasks
-        }
-        rows = [[
+    hidden_deploys = worktree.hidden_deploy_session_ids(
+        board, records=deployments, integrator_children=integrator_children, launches=launches,
+    )
+    tasks.update((task['session_id'], task) for task in integrators)
+    activity_views = {
+        sid: worktree.apply_conflict_activity_guard(board, tasks[sid], record)
+        for sid, record in conflicts.items() if sid in tasks
+    }
+    rows = [[
             sid,
             task.get('status'),
             task.get('endpoint'),
@@ -271,15 +306,15 @@ def board_signature(board, *, transcript_snapshot=None):
             read_markers.get(sid, 0),
             archived_sessions.get(sid),
             custom_titles.get(sid),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('status'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('stopped'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('error'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('client_request_id'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('dismissed'),
+            followups.get(sid, {}).get('status'),
+            followups.get(sid, {}).get('stopped'),
+            followups.get(sid, {}).get('error'),
+            followups.get(sid, {}).get('client_request_id'),
+            followups.get(sid, {}).get('dismissed'),
             task.get('turn_id'),
             task.get('stop_requested'),
-            (getattr(board, 'claude_stop_requests', {}) or {}).get(sid),
-            (getattr(board, 'antigravity_stop_requests', {}) or {}).get(sid),
+            claude_stops.get(sid),
+            antigravity_stops.get(sid),
             transcript_metrics_version(task) if sid in hidden_deploys else None,
             task.get('total_tokens') if sid in hidden_deploys else None,
             worktree.conflict_activity_signature(conflicts.get(sid)),
@@ -305,8 +340,7 @@ def board_signature(board, *, transcript_snapshot=None):
             if record := conflicts.get(sid):
                 view = worktree.apply_conflict_activity_guard(board, view, record)
             if record := deployments.get(sid):
-                with board.lock:
-                    worktree.project_deploy_activity(board, view, record)
+                worktree.project_deploy_activity(board, view, record)
             transcript_snapshot[sid] = (
                 view.get('status'), stamp, view.get('last_activity_at') or view.get('updated_at') or 0,
                 board_archived(view, row[8]),
@@ -347,6 +381,7 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
     """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
     last = None
     last_spool = 0.0
+    last_wal_check = None
     previous = None
     prewarm = rounds is None or vars(board).get('enable_transcript_prewarm', False)
     if prewarm:
@@ -359,6 +394,21 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
                 replay_pending_spool(board)
             except Exception:
                 pass
+        for method in ('flush_deferred_unarchives', 'flush_deferred_created_thread_settlements'):
+            flush = getattr(board, method, None)
+            if flush is not None:
+                try:
+                    flush()
+                except (sqlite3.Error, OSError):
+                    pass
+        if last_wal_check is None or now_mono - last_wal_check >= SPOOL_REPLAY_INTERVAL:
+            last_wal_check = now_mono
+            store = getattr(board, 'worktree_store', None)
+            if store is not None:
+                try:
+                    wal_keeper.maybe_truncate_wal(db_path(store.data_dir))
+                except Exception:
+                    pass
         try:
             snapshot = {} if prewarm else None
             signature = board_signature(board, transcript_snapshot=snapshot)

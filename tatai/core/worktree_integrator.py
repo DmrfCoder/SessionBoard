@@ -89,11 +89,13 @@ def record_merge_event(board, record, result, *, deploy_requested=False, job_id=
     from tatai.web.handlers import worktree as handlers
 
     store = _store(board)
-    with board.lock, store._write() as conn:
-        row = _ensure_in_tx(store, conn, os.path.realpath(record['repo_root']), record['host'])
-        source = handlers._record_sid(record)
+    root = os.path.realpath(record['repo_root'])
+    source = handlers._record_sid(record)
+    with board.lock:
         task = board.sessions.get(source) or {}
         title = task.get('custom_title') or task.get('title') or record['meta'].get('title') or source
+    with store._write() as conn:
+        row = _ensure_in_tx(store, conn, root, record['host'])
         events = row['meta'].get('events', [])
         if job_id and any(event.get('job_id') == job_id for event in events):
             return
@@ -161,6 +163,12 @@ def _lease_keys(batch):
 def _runtime(board):
     # Presence means that this process launched the turn and may authorize settlement.
     return vars(board).setdefault('_worktree_deploy_batches', {})
+
+
+def _deployment_dispatch_lock(board):
+    # A locally claimed batch must publish its runtime before reconciliation
+    # can see the committed row and mistake it for a batch lost on restart.
+    return vars(board).setdefault('_worktree_deployment_dispatch_lock', threading.Lock())
 
 
 def _handoff_fields(row, batch):
@@ -279,7 +287,7 @@ def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
 def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=None, pre_deploy_sync=None, deployed_commit=None,
             restart_lost=False, deferred_install=None):
     store = _store(board)
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _read_integrator(store, conn, root)
         batch = _active_batch(row) if row else None
         if not batch or batch['batch_id'] != batch_id:
@@ -329,9 +337,10 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
 
     job, handoff = job or {}, handoff or {}
     sid = job.get('bound_session_id') or handlers._record_sid(record)
-    task = board.sessions.get(sid) or {}
     record_meta = record['meta']
-    title = task.get('custom_title') or task.get('title') or record_meta.get('title') or sid
+    with board.lock:
+        task = board.sessions.get(sid) or {}
+        title = task.get('custom_title') or task.get('title') or record_meta.get('title') or sid
     commit = job.get('merged_commit') or handoff.get('merged_commit')
     branch = job.get('target_branch') or handoff.get('target_branch')
     job_meta = job.get('meta') or {}
@@ -399,8 +408,11 @@ def _collect_undeployed_merges(board, store, root, records, *, branch, commit, l
     return extra
 
 
-def _collect_sources(board, store, root, records, retry_id):
-    jobs = store.list_integration_jobs(repo_root=root, state='merged', deploy_requested=True)
+def _collect_sources(board, store, root, records, retry_id, *, jobs_by_id=None):
+    jobs = (store.list_integration_jobs(repo_root=root, state='merged', deploy_requested=True)
+            if jobs_by_id is None else (
+                job for job in jobs_by_id.values() if job['state'] == 'merged' and job['deploy_requested']
+            ))
     rows = {record['session_id']: record for record in records}
     sources, considered = [], set()
     for job in jobs:
@@ -430,7 +442,7 @@ def _collect_sources(board, store, root, records, retry_id):
         if not (queued or retry):
             continue
         job_id = handoff.get('integration_job_id')
-        job = store.get_integration_job(job_id) if job_id else None
+        job = (store.get_integration_job(job_id) if jobs_by_id is None else jobs_by_id.get(job_id)) if job_id else None
         if job and job['state'] not in {'merged', 'skipped'}:
             continue
         sources.append(_source(board, record, job=job, handoff=handoff))
@@ -625,21 +637,23 @@ def _batch_request(row, batch, manual, *, launch_request=None):
     return {**request, 'prompt': separator.join([header, *sections, *tail])}
 
 
-def _integration_in_progress(board, store, root, records):
+def _integration_in_progress(board, store, root, records, *, merging=None):
     from tatai.web.handlers import worktree as handlers
 
-    in_flight, _, _ = handlers._auto_merge_turns(board)
-    _, _, post_commits = handlers._main_deploy_state(board)
-    return root in post_commits or store.count_integration_jobs(repo_root=root, state='merging') or any(
-        record['session_id'] in in_flight or (record['meta'].get('deploy_handoff') or {}).get('launch_id')
-        for record in records
-    )
+    with board.lock:
+        in_flight, _, _ = handlers._auto_merge_turns(board)
+        _, _, post_commits = handlers._main_deploy_state(board)
+        busy = root in post_commits or any(record['session_id'] in in_flight for record in records)
+    if merging is None:
+        merging = store.count_integration_jobs(repo_root=root, state='merging')
+    return busy or merging or any((record['meta'].get('deploy_handoff') or {}).get('launch_id')
+                                   for record in records)
 
 
-def _main_checkout_blocker(board, root, *, is_troubleshoot):
+def _main_checkout_blocker(board, root, *, is_troubleshoot, snapshot=None):
     from tatai.web.handlers import worktree as handlers
 
-    if peers := handlers.active_main_sessions(board, root):
+    if peers := handlers.active_main_sessions(board, root, snapshot=snapshot):
         sessions = [{
             'session_id': peer['session_id'],
             'title': worktree.sanitize_error_detail(peer.get('title'), max_chars=96) or '',
@@ -658,19 +672,23 @@ def _main_checkout_blocker(board, root, *, is_troubleshoot):
     return None
 
 
-def _queue_blocker(board, store, root, *, is_troubleshoot=False):
-    if _integration_in_progress(board, store, root, store.list_worktrees(repo_root=root)):
+def _queue_blocker(board, store, root, records, lease, *, is_troubleshoot=False, jobs_by_id=None, snapshot=None):
+    merging = None if jobs_by_id is None else any(job['state'] == 'merging' for job in jobs_by_id.values())
+    if _integration_in_progress(board, store, root, records, merging=merging):
         return {'reason': 'integration_in_progress', 'message': '等待仓库中的合回或部署操作完成'}
-    if store.get_repo_lease(root):
+    if lease:
         return {'reason': 'repo_lease_held', 'message': '主仓操作租约仍在使用中'}
     try:
-        checkout = _main_checkout_blocker(board, root, is_troubleshoot=is_troubleshoot)
+        checkout = _main_checkout_blocker(board, root, is_troubleshoot=is_troubleshoot, snapshot=snapshot)
     except (OSError, worktree.WorktreeError) as exc:
         detail = worktree.sanitize_error_detail(exc, max_chars=300)
         return {'reason': 'main_checkout_busy', 'message': f'暂时无法检查主目录状态：{detail or "Git 检查失败"}'}
     if checkout:
         return checkout
-    if not is_troubleshoot and store.count_integration_jobs(repo_root=root, state='queued'):
+    if not is_troubleshoot and (
+        store.count_integration_jobs(repo_root=root, state='queued') if jobs_by_id is None
+        else any(job['state'] == 'queued' for job in jobs_by_id.values())
+    ):
         return {'reason': 'integration_in_progress', 'message': '等待排队中的合回先完成'}
     return None
 
@@ -751,7 +769,8 @@ def _claim_batch(board, store, root, records):
             row['meta']['team_config'] = request['team']
         _save_batch(store, conn, row, batch, new=True)
         _save_integrator(store, conn, row, host=request['host'])
-    _runtime(board)[batch_id] = {'committing': False, 'launching': True, 'syncing': sync_enabled}
+    with board.lock:
+        _runtime(board)[batch_id] = {'committing': False, 'launching': True, 'syncing': sync_enabled}
     return batch, request
 
 
@@ -793,10 +812,11 @@ def _sync_batch_before_launch(board, root, batch, request):
     def checkout_busy(repo):
         with board.lock:
             runtime = _runtime(board).get(batch_id)
-            lease = store.get_repo_lease(repo)
-            return (not runtime or runtime.get('stopping') or not lease
-                    or any(lease[key] != value for key, value in _lease_keys(batch).items())
-                    or handlers.active_main_sessions(board, repo))
+            if not runtime or runtime.get('stopping'):
+                return True
+        lease = store.get_repo_lease(repo)
+        return (not lease or any(lease[key] != value for key, value in _lease_keys(batch).items())
+                or handlers.active_main_sessions(board, repo))
 
     sync = worktree.sync_main_with_remote_before_deploy(
         root, expected_branch=batch['target_branch'], expected_commit=batch['target_commit'],
@@ -807,7 +827,7 @@ def _sync_batch_before_launch(board, root, batch, request):
     if not sync['ok']:
         _finish(board, root, batch_id, error=sync['message'], error_detail=receipt['error_detail'], pre_deploy_sync=receipt)
         return None, None
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _read_integrator(store, conn, root)
         runtime = _runtime(board).get(batch_id)
         if not row or row['active_batch_id'] != batch_id or not runtime or runtime.get('stopping'):
@@ -821,10 +841,12 @@ def _sync_batch_before_launch(board, root, batch, request):
             manual = {'prompt': batch['manual_prompt']} if batch.get('manual_prompt') else None
             request = _batch_request(row, batch, manual, launch_request=request)
             _save_batch(store, conn, row, batch)
-            runtime['syncing'] = False
     if not renewed:
         _finish(board, root, batch_id, error='远端同步结束时发布租约已失效，请重试部署', pre_deploy_sync=receipt)
         return None, None
+    with board.lock:
+        if _runtime(board).get(batch_id) is runtime:
+            runtime['syncing'] = False
     board.bump_event_seq()
     return batch, request
 
@@ -877,7 +899,7 @@ def dispatch_deployments(board, records, occupied=(), *, roots=None):
         if row['meta'].get('manual_request'):
             by_root.setdefault(row['repo_root'], [])
     pending = []
-    with board.lock:
+    with _deployment_dispatch_lock(board):
         for root, rows in by_root.items():
             if root in occupied or roots is not None and root not in roots:
                 continue
@@ -910,23 +932,26 @@ def _launch_batch(store, launch_id):
 
 def bind_launch(board, launch_id, *, sid=None, error=None, authoritative=False):
     store = _store(board)
+    row, batch = _launch_batch(store, launch_id)
+    if not batch:
+        return False
+    root, batch_id = row['repo_root'], batch['batch_id']
+    if error and row['active_batch_id'] == batch_id:
+        _finish(board, root, batch_id, error=error)
+        return True
+    if not sid:
+        return True
+
     with board.lock:
-        row, batch = _launch_batch(store, launch_id)
+        submitted_at = ((getattr(board, 'followups', {}) or {}).get(sid) or {}).get('submitted_at')
+    with store._write() as conn:
+        row = _read_integrator(store, conn, root)
+        batch = next((item for item in _batches(row) if item['batch_id'] == batch_id), None) if row else None
         if not batch:
             return False
-        root, batch_id = row['repo_root'], batch['batch_id']
-        if error and row['active_batch_id'] == batch_id:
-            _finish(board, root, batch_id, error=error)
-            return True
-        if not sid:
-            return True
         previous = batch['run_session_id']
         if previous and previous != sid and not authoritative:
             return True
-        if task := (getattr(board, 'sessions', None) or {}).get(sid):
-            task.pop('is_team_worker', None)
-        followup = (getattr(board, 'followups', {}) or {}).get(sid) or {}
-        submitted_at = followup.get('submitted_at')
         if previous == sid and (batch.get('deploy_submitted_at') or not submitted_at):
             return True
         bound = {
@@ -934,18 +959,19 @@ def bind_launch(board, launch_id, *, sid=None, error=None, authoritative=False):
                 [*batch.get('run_session_ids', []), *([previous] if previous else []), sid],
             )),
         }
-        with store._write() as conn:
-            row = _read_integrator(store, conn, root)
-            if row['active_batch_id'] == batch_id:
-                bound.update(state='started', started_at=batch['started_at'] or time.time(),
-                             deploy_submitted_at=submitted_at,
-                             message='正在主仓排查' if _is_troubleshoot(batch) else '正在主仓执行部署与验收')
-                _save_batch(store, conn, row, bound)
-            else:
-                meta = row['meta']
-                _save_integrator(store, conn, row, meta={**meta, 'batches': [
-                    bound if item['batch_id'] == batch_id else item for item in _batches(row)
-                ]})
+        if row['active_batch_id'] == batch_id:
+            bound.update(state='started', started_at=batch['started_at'] or time.time(),
+                         deploy_submitted_at=submitted_at,
+                         message='正在主仓排查' if _is_troubleshoot(batch) else '正在主仓执行部署与验收')
+            _save_batch(store, conn, row, bound)
+        else:
+            meta = row['meta']
+            _save_integrator(store, conn, row, meta={**meta, 'batches': [
+                bound if item['batch_id'] == batch_id else item for item in _batches(row)
+            ]})
+    with board.lock:
+        if task := (getattr(board, 'sessions', None) or {}).get(sid):
+            task.pop('is_team_worker', None)
     board.bump_event_seq()
     return True
 
@@ -953,14 +979,13 @@ def bind_launch(board, launch_id, *, sid=None, error=None, authoritative=False):
 def recover_antigravity_launch(board, launch_id):
     from tatai.web.handlers import worktree as handlers
 
-    with board.lock:
-        row, batch = _launch_batch(_store(board), launch_id)
-        if not batch or batch['host'] != 'antigravity':
-            return False
-        handlers._restore_antigravity_deploy_launch(
-            board, {'session_id': row['session_id'], 'repo_root': row['repo_root'], 'meta': {'title': _TITLE}},
-            launch_id,
-        )
+    row, batch = _launch_batch(_store(board), launch_id)
+    if not batch or batch['host'] != 'antigravity':
+        return False
+    handlers._restore_antigravity_deploy_launch(
+        board, {'session_id': row['session_id'], 'repo_root': row['repo_root'], 'meta': {'title': _TITLE}},
+        launch_id,
+    )
     return True
 
 
@@ -1087,11 +1112,11 @@ def _settle_batch(board, row, batch):
             raise worktree.WorktreeError('部署会话仍有待回答的问题')
         with board.lock:
             submitted = (board.followups.get(sid) or {}).get('submitted_at')
-            initial_submit = batch.get('deploy_submitted_at')
-            changed_turn = initial_submit and submitted and initial_submit != submitted
-            if (handlers._deploy_turn_state(board, sid) != 'completed' or changed_turn
-                    or not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)):
-                raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
+        initial_submit = batch.get('deploy_submitted_at')
+        changed_turn = initial_submit and submitted and initial_submit != submitted
+        if (handlers._deploy_turn_state(board, sid) != 'completed' or changed_turn
+                or not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)):
+            raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
         if _is_troubleshoot(batch):
             _finish(board, root, batch_id)
             return
@@ -1175,10 +1200,10 @@ def lost_deploy_children(board):
     }
 
 
-def inactive_deploy_children(board):
+def inactive_deploy_children(board, *, rows=None):
     active_ids = set()
     inactive_ids = set()
-    for row in _store(board).list_repo_integrators():
+    for row in _store(board).list_repo_integrators() if rows is None else rows:
         active_batch_id = row.get('active_batch_id')
         for batch in _batches(row):
             sids = [sid for sid in (batch['run_session_id'], *batch.get('run_session_ids', [])) if sid]
@@ -1196,13 +1221,17 @@ def reconcile_deployments(board, *, restarting=False):
 
     store = _store(board)
     pending = []
-    with board.lock:
+    with _deployment_dispatch_lock(board):
         for row in store.list_repo_integrators(status='deploying'):
             batch = _active_batch(row)
             if not batch:
                 continue
             root, batch_id = row['repo_root'], batch['batch_id']
-            runtime = _runtime(board).get(batch_id)
+            with board.lock:
+                runtime = dict(_runtime(board).get(batch_id) or {})
+                sid = batch['run_session_id']
+                task = dict(board.sessions.get(sid) or {})
+                followup = dict((getattr(board, 'followups', {}) or {}).get(sid) or {})
             if restarting or not runtime:
                 reason = '服务重启后部署失联，请核对后重试'
                 _finish(board, root, batch_id, error=reason, restart_lost=True)
@@ -1215,28 +1244,30 @@ def reconcile_deployments(board, *, restarting=False):
             if (runtime['committing'] or runtime.get('syncing') or runtime.get('stopping')
                     or runtime.get('check_after', 0) > time.monotonic()):
                 continue
-            sid = batch['run_session_id']
-            if not sid or sid not in board.sessions:
+            if not task:
                 if time.time() - (batch.get('synced_at') or batch['queued_at']) >= _LEASE_TTL:
                     _finish(board, root, batch_id, error='部署宿主未返回可观测会话，请核对后重试')
                 continue
             if runtime['launching']:
                 continue
-            if batch.get('host') != 'team' and (task := board.sessions.get(sid)) and task.get('is_team_worker'):
-                if not teams.root_for_worker_session(sid):
-                    task.pop('is_team_worker', None)
+            if batch.get('host') != 'team' and task.get('is_team_worker') and not teams.root_for_worker_session(sid):
+                with board.lock:
+                    if current := board.sessions.get(sid):
+                        current.pop('is_team_worker', None)
             turn_state = handlers._deploy_turn_state(board, sid)
             if turn_state == 'running':
                 continue
             if turn_state != 'completed':
-                task = board.sessions.get(sid) or {}
-                followup = (getattr(board, 'followups', {}) or {}).get(sid) or {}
                 detail = task.get('error_detail') or task.get('error') or followup.get('error')
                 error = ('主仓排查失败或已停止，请查看批次结果' if _is_troubleshoot(batch)
                          else '主干部署未通过验收或已停止，请查看批次结果')
                 _finish(board, root, batch_id, error=error, error_detail=detail)
                 continue
-            runtime['committing'] = True
+            with board.lock:
+                current = _runtime(board).get(batch_id)
+                if not current or current.get('stopping') or current['committing']:
+                    continue
+                current['committing'] = True
             pending.append((row, batch))
         if restarting:
             for lease in store.list_repo_leases():
@@ -1259,7 +1290,7 @@ def reconcile_deployments(board, *, restarting=False):
 
 def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, exited_dead=False):
     bumped = False
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         current_row = _read_integrator(store, conn, root)
         if not current_row:
             return
@@ -1394,8 +1425,10 @@ def integrator_parent(board, child_sid):
     return next((row['session_id'] for row in _store(board).list_repo_integrators() if child_sid in child_ids(row)), None)
 
 
-def hidden_session_ids(board):
-    return {sid for row in _store(board).list_repo_integrators() for sid in child_ids(row)}
+def hidden_session_ids(board, *, rows=None):
+    if rows is None:
+        rows = _store(board).list_repo_integrators()
+    return {sid for row in rows for sid in child_ids(row)}
 
 
 def _public_batch(batch):
@@ -1424,58 +1457,83 @@ def integrator_runtime_fields(board, task):
     }
 
 
-def integrator_session_views(board, *, session_id=None):
+def integrator_session_views(board, *, session_id=None, snapshot=None):
     store = _store(board)
-    with board.lock:
-        views = []
+    records_by_root, jobs_by_root = {}, {}
+    read_snapshot = getattr(store, 'read_snapshot', None)
+    if snapshot is None and callable(read_snapshot):
+        snapshot = read_snapshot()
+    if snapshot is None:
         rows = [store.get_repo_integrator_by_session(session_id)] if session_id else store.list_repo_integrators()
-        for row in rows:
-            if not row:
-                continue
-            root, sid = row['repo_root'], row['session_id']
-            batches = _batches(row)
-            events = row['meta'].get('events', [])
-            active = _active_batch(row)
-            latest = max([row['created_at'], *[event['at'] for event in events], *[
-                batch.get('completed_at') or batch.get('started_at') or batch['queued_at'] for batch in batches
-            ]])
-            view = {key: row[key] for key in ('repo_root', 'host', 'title', 'active_run_session_id',
-                                               'active_batch_id', 'status', 'last_deployed_commit')}
-            manual = row['meta'].get('manual_request')
+    else:
+        rows = snapshot['repo_integrators']
+        for record in snapshot['worktrees']:
+            records_by_root.setdefault(record['repo_root'], []).append(record)
+        for job in snapshot['integration_jobs']:
+            jobs_by_root.setdefault(job['repo_root'], {})[job['job_id']] = job
+        leases = {lease['repo_root']: lease for lease in snapshot['repo_leases']}
+
+    views = []
+    for row in rows:
+        if not row or session_id and row['session_id'] != session_id:
+            continue
+        root, sid = row['repo_root'], row['session_id']
+        batches = _batches(row)
+        events = row['meta'].get('events', [])
+        active = _active_batch(row)
+        latest = max([row['created_at'], *[event['at'] for event in events], *[
+            batch.get('completed_at') or batch.get('started_at') or batch['queued_at'] for batch in batches
+        ]])
+        view = {key: row[key] for key in ('repo_root', 'host', 'title', 'active_run_session_id',
+                                           'active_batch_id', 'status', 'last_deployed_commit')}
+        manual = row['meta'].get('manual_request')
+        if snapshot is None:
             records = store.list_worktrees(repo_root=root)
-            pending = _collect_sources(board, store, root, records, (manual or {}).get('retry_batch_id'))
-            latest_batch = batches[-1] if batches else None
-            blocked = _latest_blocked_deploy_batch(row)
-            troubleshoot = next((batch for batch in reversed(batches) if _is_troubleshoot(batch)), None)
-            active_sources = {(s['job_id'], s['record_id'], s['request_at']) for s in (active or {}).get('sources', ())}
-            pending_deploy_count = sum(
-                (source['job_id'], source['record_id'], source['request_at']) not in active_sources for source in pending
-            ) + int(bool(manual) and not _is_troubleshoot(manual) and not pending)
-            view.update(
-                batches=[_public_batch(batch) for batch in batches], events=events,
-                latest_batch=_public_batch(latest_batch) if latest_batch else None,
-                active_batch=_public_batch(active) if active else None, pending=bool(manual),
-                blocked_batch=_public_batch(blocked) if blocked else None,
-                latest_troubleshoot_batch=_public_batch(troubleshoot) if troubleshoot else None,
-                pending_kind=(manual.get('kind') or 'deploy') if manual is not None else None,
-                pending_skip_remote_sync=bool((manual or {}).get('skip_remote_sync')),
-                pending_merge_count=store.count_integration_jobs(repo_root=root, state=('queued', 'merging')),
-                pending_deploy_count=pending_deploy_count,
-                queue_blocker=_queue_blocker(board, store, root, is_troubleshoot=_is_troubleshoot(manual))
-                if manual or pending_deploy_count and not active else None,
-                repo_lease=store.get_repo_lease(root),
-                target_branch=(active or latest_batch or (events[-1] if events else {})).get('target_branch'),
-            )
-            task = {
-                'session_id': sid, 'is_repo_integrator': True, 'provider': row['host'], 'title': _TITLE,
-                'auto_title': _TITLE, 'repo_root': root, 'cwd': root, 'project_root': root,
-                'project_name': os.path.basename(root), 'status': 'running' if active else 'completed',
-                'updated_at': latest, 'created_at': row['created_at'], 'last_activity_at': latest,
-                'created_by_board': True, 'integrator': view, 'worktree_deploy_running': bool(active),
-            }
+            jobs_by_id = None
+            merge_count = store.count_integration_jobs(repo_root=root, state=('queued', 'merging'))
+            lease = store.get_repo_lease(root)
+        else:
+            records = records_by_root.get(root, ())
+            jobs_by_id = jobs_by_root.get(root, {})
+            merge_count = sum(job['state'] in {'queued', 'merging'} for job in jobs_by_id.values())
+            lease = leases.get(root)
+        pending = _collect_sources(board, store, root, records, (manual or {}).get('retry_batch_id'),
+                                   jobs_by_id=jobs_by_id)
+        latest_batch = batches[-1] if batches else None
+        blocked = _latest_blocked_deploy_batch(row)
+        troubleshoot = next((batch for batch in reversed(batches) if _is_troubleshoot(batch)), None)
+        active_sources = {(s['job_id'], s['record_id'], s['request_at']) for s in (active or {}).get('sources', ())}
+        pending_deploy_count = sum(
+            (source['job_id'], source['record_id'], source['request_at']) not in active_sources for source in pending
+        ) + int(bool(manual) and not _is_troubleshoot(manual) and not pending)
+        view.update(
+            batches=[_public_batch(batch) for batch in batches], events=events,
+            latest_batch=_public_batch(latest_batch) if latest_batch else None,
+            active_batch=_public_batch(active) if active else None, pending=bool(manual),
+            blocked_batch=_public_batch(blocked) if blocked else None,
+            latest_troubleshoot_batch=_public_batch(troubleshoot) if troubleshoot else None,
+            pending_kind=(manual.get('kind') or 'deploy') if manual is not None else None,
+            pending_skip_remote_sync=bool((manual or {}).get('skip_remote_sync')),
+            pending_merge_count=merge_count,
+            pending_deploy_count=pending_deploy_count,
+            queue_blocker=_queue_blocker(board, store, root, records, lease, is_troubleshoot=_is_troubleshoot(manual),
+                                         jobs_by_id=jobs_by_id, snapshot=snapshot)
+            if manual or pending_deploy_count and not active else None,
+            repo_lease=lease,
+            target_branch=(active or latest_batch or (events[-1] if events else {})).get('target_branch'),
+        )
+        task = {
+            'session_id': sid, 'is_repo_integrator': True, 'provider': row['host'], 'title': _TITLE,
+            'auto_title': _TITLE, 'repo_root': root, 'cwd': root, 'project_root': root,
+            'project_name': os.path.basename(root), 'status': 'running' if active else 'completed',
+            'updated_at': latest, 'created_at': row['created_at'], 'last_activity_at': latest,
+            'created_by_board': True, 'integrator': view, 'worktree_deploy_running': bool(active),
+        }
+        views.append(task)
+    with board.lock:
+        for task in views:
             task.update(integrator_runtime_fields(board, task))
-            views.append(task)
-        return views
+    return views
 
 
 def mark_read(board, sid):
@@ -1483,14 +1541,15 @@ def mark_read(board, sid):
     from tatai import paths
     from tatai.storage.stores import save_read_marker
 
+    task = next(iter(integrator_session_views(board, session_id=sid)), None)
+    if not task:
+        return False
+    directory, sources = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
     with board.lock:
-        task = next(iter(integrator_session_views(board, session_id=sid)), None)
-        if not task:
-            return False
         seen = max(board.read_markers.get(sid, 0), task['last_activity_at'])
-        directory, sources = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
-        save_read_marker(directory, sid, seen, extra_sources=sources)
-        board.read_markers[sid] = seen
+    persisted = save_read_marker(directory, sid, seen, extra_sources=sources)
+    with board.lock:
+        board.read_markers[sid] = max(board.read_markers.get(sid, 0), persisted)
     board.bump_event_seq()
     return True
 
@@ -1556,7 +1615,7 @@ def request_deployment(board, sid, payload):
         raise WorktreeRequestError('skip_remote_sync 必须为布尔值')
     options = _launch_options(payload)
     store = _store(board)
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _checked_integrator(store, conn, sid)
         target = _blocked_target(row, retry_id) if retry_id or payload.get('retry', True) is not False else None
         _save_manual_request(store, conn, row, {
@@ -1579,7 +1638,7 @@ def request_troubleshoot(board, sid, payload):
     if payload.get('image_ids'):
         raise WorktreeRequestError('主仓排查暂不支持图片')
     store = _store(board)
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _checked_integrator(store, conn, sid)
         target = _blocked_target(row, batch_id) or {}
         default_prompt = ('请排查这批部署受阻的原因，在授权范围内修复，并告知是否可以重试。' if target
@@ -1614,7 +1673,7 @@ def dismiss_blocker(board, sid, payload):
 
     batch_id = _optional_text(payload, 'batch_id')
     store = _store(board)
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _checked_integrator(store, conn, sid)
         batch = _latest_blocked_deploy_batch(row)
         if not batch or batch_id and batch_id != batch['batch_id']:
@@ -1645,7 +1704,7 @@ def cancel_queue(board, sid, payload):
     from tatai.web.handlers.worktree import WorktreeRequestError
 
     store = _store(board)
-    with board.lock, store._write() as conn:
+    with store._write() as conn:
         row = _checked_integrator(store, conn, sid, allow_queued=True)
         if not row['meta'].get('manual_request'):
             raise WorktreeRequestError('当前没有可取消的排队请求', 409)

@@ -355,9 +355,8 @@ class FollowupHandlers:
         from tatai.core import team_orchestrator
         from tatai.web.handlers.worktree import active_deploy_child, deployment_turn_active
 
-        with self.server.lock:
-            if not deployment_turn_active(self.server, session_id):
-                session_id = active_deploy_child(self.server, session_id) or session_id
+        if not deployment_turn_active(self.server, session_id):
+            session_id = active_deploy_child(self.server, session_id) or session_id
         if teams.is_team_session(session_id):
             payload = {}
             try:

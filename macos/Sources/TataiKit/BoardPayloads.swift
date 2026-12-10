@@ -4,19 +4,22 @@ import Foundation
 ///
 /// scripts/server.py answers `{"service", "pid", "runtime": {"version", "root",
 /// "pid", "python", "data_dir"}, "booted_at", "observed_since"}`.
+/// HTTP 503 includes the same service identity and an optional `error` detail.
 public struct RuntimeHealth: Equatable, Sendable {
     public var service: String
     public var pid: Int32?
     public var root: String?
     public var dataDirectory: String?
     public var version: String?
+    public var error: String?
 
-    public init(service: String, pid: Int32?, root: String?, dataDirectory: String?, version: String?) {
+    public init(service: String, pid: Int32?, root: String?, dataDirectory: String?, version: String?, error: String? = nil) {
         self.service = service
         self.pid = pid
         self.root = root
         self.dataDirectory = dataDirectory
         self.version = version
+        self.error = error
     }
 
     /// nil when the body is not a board health answer at all.
@@ -30,7 +33,8 @@ public struct RuntimeHealth: Equatable, Sendable {
             pid: pid.flatMap { Int32(exactly: $0) },
             root: runtime["root"] as? String,
             dataDirectory: runtime["data_dir"] as? String,
-            version: runtime["version"] as? String)
+            version: runtime["version"] as? String,
+            error: object["error"] as? String)
     }
 }
 
@@ -38,6 +42,8 @@ public struct RuntimeHealth: Equatable, Sendable {
 public enum HealthVerdict: Equatable, Sendable {
     /// Our service, for this runtime root and data directory, with this PID.
     case ours(pid: Int32)
+    /// Our service answered with HTTP 503.
+    case unhealthy(pid: Int32, detail: String)
     /// Something answers on the port, but it is not this configuration's service.
     case foreign(String)
     /// Nothing answers.
@@ -46,7 +52,7 @@ public enum HealthVerdict: Equatable, Sendable {
 
 public enum HealthClassifier {
     public static func classify(status: Int, body: Data, configuration: RuntimeConfiguration) -> HealthVerdict {
-        guard status == 200, let health = RuntimeHealth.decode(body) else {
+        guard status == 200 || status == 503, let health = RuntimeHealth.decode(body) else {
             return .foreign("HTTP \(status)")
         }
         guard health.service == configuration.identity.serviceName else {
@@ -59,6 +65,7 @@ public enum HealthClassifier {
         guard let data = health.dataDirectory, RuntimeConfiguration.samePath(data, configuration.dataDirectory) else {
             return .foreign("data directory " + (health.dataDirectory ?? "missing"))
         }
+        if status == 503 { return .unhealthy(pid: pid, detail: health.error ?? "HTTP 503") }
         return .ours(pid: pid)
     }
 }

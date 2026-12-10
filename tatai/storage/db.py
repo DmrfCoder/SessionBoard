@@ -1,5 +1,6 @@
 """Low-level SQLite connection handling, safety guards, schema migration runner, and atomic I/O."""
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 import errno
 import json
 import os
@@ -9,14 +10,18 @@ import sqlite3
 import stat
 import threading
 import time
+from weakref import WeakValueDictionary
 
 from tatai import paths
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
 from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION
 from tatai.storage.wal_keeper import (
+    JOURNAL_SIZE_LIMIT_BYTES,
     close_wal_keeper,
+    db_and_wal_signature,
     ensure_wal_keeper,
     is_schema_initialized,
+    is_wal_header,
     mark_schema_initialized,
 )
 
@@ -24,6 +29,15 @@ BUSY_TIMEOUT_MS = 5000
 
 _INIT_LOCKS_GUARD = threading.Lock()
 _INIT_LOCKS = {}
+_OPEN_DB_PATHS = {}
+_WORKTREE_SIGNATURE_LOCK = threading.Lock()
+_DB_WRITE_LOCKS = WeakValueDictionary()
+_NON_WORKTREE_COMMITS = OrderedDict()
+_MAX_SIGNATURE_PATHS = 64
+
+
+class _OutdatedSchemaVersionError(Exception):
+    """A read requires an upgrade before querying the current schema."""
 
 
 def _dir_lock(data_dir):
@@ -139,12 +153,8 @@ def read_schema_version(conn):
     return max(user_ver, table_ver)
 
 
-def _apply_schema(conn, target_path):
+def _apply_schema(conn, target_path, current_ver):
     """Verify schema version compatibility and apply pending forward migrations."""
-    current_ver = read_schema_version(conn)
-    if current_ver > SCHEMA_VERSION:
-        raise UnsupportedSchemaVersionError(current_ver, SCHEMA_VERSION, target_path)
-
     expected = {version for version, _, _ in MIGRATIONS}
     if current_ver == SCHEMA_VERSION and expected <= _applied_migrations(conn):
         return current_ver
@@ -204,11 +214,12 @@ def _split_sql(ddl):
     return statements
 
 
-def connect(data_dir=None, *, readonly=False):
+def connect(data_dir=None, *, readonly=False, require_current_schema=False):
     """Open `<data_dir>/board-state.sqlite3` with WAL, busy_timeout, 0600 mode, and schema check.
 
     When ``readonly=True``, fails with ``FileNotFoundError`` if the database does not exist,
     opens with ``PRAGMA query_only=ON``, and still refuses unknown future schema versions.
+    ``require_current_schema`` also rejects older schemas on read-only connections.
     """
     base = resolve_data_dir(data_dir)
     target = base / DB_FILENAME
@@ -227,17 +238,25 @@ def connect(data_dir=None, *, readonly=False):
             ver = read_schema_version(conn)
             if ver > SCHEMA_VERSION:
                 raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+            if require_current_schema and ver < SCHEMA_VERSION:
+                raise _OutdatedSchemaVersionError(ver)
             ensure_wal_keeper(target, harden_permissions=True)
         except BaseException:
             conn.close()
             raise
         return conn
 
+    if is_schema_initialized('board_state', target):
+        _check_safe_directory(base, create=False)
+        _check_db_and_sidecars(target)
+        conn = _connect_writable(target, initialized_only=True)
+        if conn is not None:
+            return conn
+
     with _dir_lock(base):
         _check_safe_directory(base, create=True)
         _check_db_and_sidecars(target)
-        existed = target.exists()
-        if not existed:
+        if not target.exists():
             # Pre-create the empty regular file with 0600 permissions before sqlite3 opens it.
             flags = (
                 os.O_RDWR
@@ -254,60 +273,153 @@ def connect(data_dir=None, *, readonly=False):
                     os.close(fd)
             except FileExistsError:
                 _check_safe_file(target, allow_missing=False)
-        conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
-            # Inspect schema version BEFORE setting WAL or touching schema so a newer DB
-            # is never altered in any way.
-            ver = read_schema_version(conn)
-            if ver > SCHEMA_VERSION:
-                raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
-            if ver == SCHEMA_VERSION and is_schema_initialized('board_state', target, conn=conn):
-                conn.execute('PRAGMA synchronous=NORMAL')
-                conn.execute('PRAGMA foreign_keys=ON')
-                _harden_db_permissions(target)
-                ensure_wal_keeper(target, harden_permissions=True)
-            else:
+        return _connect_writable(target)
+
+
+def _connect_writable(target, *, initialized_only=False):
+    conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
+        # Refuse a newer schema before changing journal mode or database contents.
+        ver = read_schema_version(conn)
+        if ver > SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+        initialized = ver == SCHEMA_VERSION and is_schema_initialized('board_state', target, conn=conn)
+        if not initialized:
+            if initialized_only:
+                conn.close()
+                return None
+            if not is_wal_header(target):
                 conn.execute('PRAGMA journal_mode=WAL')
-                conn.execute('PRAGMA synchronous=NORMAL')
-                conn.execute('PRAGMA foreign_keys=ON')
-                _apply_schema(conn, target)
-                _harden_db_permissions(target)
-                mark_schema_initialized('board_state', target, conn=conn)
-                ensure_wal_keeper(target, harden_permissions=True)
-        except BaseException:
-            conn.close()
-            raise
-        return conn
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
+        if not initialized:
+            _apply_schema(conn, target, ver)
+            mark_schema_initialized('board_state', target, conn=conn)
+        _harden_db_permissions(target)
+        ensure_wal_keeper(target, harden_permissions=True)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 @contextmanager
-def open_db(data_dir=None, *, readonly=False):
+def open_db(data_dir=None, *, readonly=False, require_current_schema=False):
     """Context manager wrapping :func:`connect`."""
-    conn = connect(data_dir, readonly=readonly)
+    base = resolve_data_dir(data_dir)
+    conn = connect(base, readonly=readonly, require_current_schema=require_current_schema)
     try:
+        if not readonly:
+            _OPEN_DB_PATHS[id(conn)] = base / DB_FILENAME
         yield conn
     finally:
+        _OPEN_DB_PATHS.pop(id(conn), None)
         conn.close()
 
 
-@contextmanager
-def write_transaction(conn):
-    """Execute statements inside a single ``BEGIN IMMEDIATE`` transaction."""
-    conn.execute('BEGIN IMMEDIATE')
+def _transaction_db_path(conn):
+    target = _OPEN_DB_PATHS.get(id(conn))
+    if target is not None:
+        return target
+    # Callers of bare connect() own close(), so their connections are never registered.
+    cursor = conn.execute('PRAGMA database_list')
+    cursor.row_factory = None
+    for _, schema, filename in cursor:
+        if schema == 'main' and Path(filename).name == DB_FILENAME:
+            return Path(filename)
+    return None
+
+
+def effective_worktree_db_signature(data_dir):
+    """Return the DB/WAL fingerprint with known local non-Worktree commits removed."""
+    target = db_path(data_dir).resolve()
+    raw = db_and_wal_signature(target)
+    with _WORKTREE_SIGNATURE_LOCK:
+        terminal, anchor = _NON_WORKTREE_COMMITS.get(target, (None, None))
+        return anchor if terminal == raw else raw
+
+
+def _db_write_lock(target):
+    # Keep local commits ordered through fingerprint publication. SQLite still
+    # coordinates with external writers, and connection opening stays parallel.
+    with _WORKTREE_SIGNATURE_LOCK:
+        lock = _DB_WRITE_LOCKS.get(target)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_WRITE_LOCKS[target] = lock
+        return lock
+
+
+def _record_non_worktree_commit(conn, target, before_sig, before_version):
+    # COMMIT releases SQLite's writer lock before Python can sample the files. Take
+    # it back without waiting, and verify that another connection did not commit
+    # in the gap. Including another writer's fingerprint could hide Worktree changes.
+    timeout = conn.execute('PRAGMA busy_timeout').fetchone()[0]
+    conn.execute('PRAGMA busy_timeout=0')
     try:
-        yield conn
-    except BaseException:
-        if conn.in_transaction:
-            try:
-                conn.execute('ROLLBACK')
-            except sqlite3.Error:
-                pass
-        raise
-    else:
-        if conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if conn.execute('PRAGMA data_version').fetchone()[0] != before_version:
+                return
+            after_sig = db_and_wal_signature(target)
+            before_db, after_db = before_sig[0], after_sig[0]
+            # data_version refers to the open inode. A replacement at the same path
+            # can change the file fingerprint without changing data_version.
+            if (after_sig == before_sig or before_db is None or after_db is None
+                    or before_db[:2] != after_db[:2]):
+                return
+            with _WORKTREE_SIGNATURE_LOCK:
+                terminal, anchor = _NON_WORKTREE_COMMITS.get(target, (None, None))
+                # Collapse adjacent commits to a single edge, so long chains keep
+                # the same anchor without retaining every intermediate fingerprint.
+                _NON_WORKTREE_COMMITS[target] = (after_sig, anchor if terminal == before_sig else before_sig)
+                _NON_WORKTREE_COMMITS.move_to_end(target)
+                while len(_NON_WORKTREE_COMMITS) > _MAX_SIGNATURE_PATHS:
+                    _NON_WORKTREE_COMMITS.popitem(last=False)
+        finally:
+            conn.execute('ROLLBACK')
+    finally:
+        conn.execute(f'PRAGMA busy_timeout={timeout}')
+
+
+@contextmanager
+def write_transaction(conn, *, db_path=None, domain='other'):
+    """Execute statements atomically and track committed board-state writes by domain."""
+    target = Path(db_path) if db_path is not None else _transaction_db_path(conn)
+    if target is not None:
+        target = target.resolve()
+    with _db_write_lock(target) if target is not None else nullcontext():
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            changes_before = conn.total_changes
+            if target is not None and domain != 'worktree':
+                version_before = conn.execute('PRAGMA data_version').fetchone()[0]
+                signature_before = db_and_wal_signature(target)
+            yield conn
+            if not conn.in_transaction:
+                return
             conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+            raise
+        if target is None or conn.total_changes == changes_before:
+            return
+        if domain == 'worktree':
+            with _WORKTREE_SIGNATURE_LOCK:
+                _NON_WORKTREE_COMMITS.pop(target, None)
+        else:
+            try:
+                _record_non_worktree_commit(conn, target, signature_before, version_before)
+            except sqlite3.Error:
+                # The write already committed. Observers fall back to the raw signature.
+                pass
 
 
 def read_regular_bytes(path, *, limit=32 * 1024 * 1024):

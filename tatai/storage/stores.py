@@ -1,5 +1,5 @@
 """Domain storage repositories backed by `<DATA_DIR>/board-state.sqlite3`."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -8,11 +8,12 @@ import threading
 import time
 
 from tatai.storage.db import (
+    _OutdatedSchemaVersionError,
     _dir_lock,
     db_exists,
+    db_path,
     open_db,
     read_regular_bytes,
-    read_schema_version,
     resolve_data_dir,
     write_transaction,
 )
@@ -23,7 +24,6 @@ from tatai.storage.migrate import (
     sanitize_observed_metadata,
     upsert_observed_row_in_tx,
 )
-from tatai.storage.schema import SCHEMA_VERSION
 
 
 def _is_finite_number(value):
@@ -804,22 +804,50 @@ class WorktreeStore:
             for key, value in values.items()
         }
 
-    def _read(self, sql, params=()):
+    @contextmanager
+    def _reader(self):
         if not db_exists(self.data_dir):
-            return []
-        with open_db(self.data_dir, readonly=True) as conn:
-            if read_schema_version(conn) == SCHEMA_VERSION:
-                return [self._decode(row) for row in conn.execute(sql, params)]
+            yield None
+            return
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(open_db(self.data_dir, readonly=True, require_current_schema=True))
+            except _OutdatedSchemaVersionError:
+                # The first Worktree query may need to upgrade an older database.
+                with open_db(self.data_dir):
+                    pass
+                conn = stack.enter_context(open_db(self.data_dir, readonly=True, require_current_schema=True))
+            yield conn
 
-        # The first Worktree query may need to upgrade an older database.
-        with open_db(self.data_dir) as conn:
-            return [self._decode(row) for row in conn.execute(sql, params)]
+    def _read(self, sql, params=()):
+        with self._reader() as conn:
+            return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
+
+    def read_snapshot(self) -> dict:
+        """Read Worktree rows from a single SQLite snapshot, excluding expired leases."""
+        queries = {
+            'worktrees': ('SELECT * FROM session_worktrees ORDER BY created_at, rowid', ()),
+            'repo_integrators': ('SELECT * FROM worktree_repo_integrators ORDER BY created_at, rowid', ()),
+            'integration_jobs': ('SELECT * FROM worktree_integration_jobs ORDER BY created_at, rowid', ()),
+            'repo_leases': ('SELECT * FROM worktree_repo_leases WHERE expires_at>? ORDER BY repo_root', (time.time(),)),
+        }
+        with self._reader() as conn:
+            if conn is None:
+                return {key: [] for key in queries}
+            conn.execute('BEGIN')
+            try:
+                return {
+                    key: [self._decode(row) for row in conn.execute(sql, params)]
+                    for key, (sql, params) in queries.items()
+                }
+            finally:
+                conn.execute('ROLLBACK')
 
     @contextmanager
     def _write(self):
         ensure_migrated(self.data_dir)
         with open_db(self.data_dir) as conn:
-            with write_transaction(conn):
+            with write_transaction(conn, db_path=db_path(self.data_dir), domain='worktree'):
                 yield conn
             if conn.total_changes:
                 with self._revision_lock:
@@ -1194,10 +1222,17 @@ class WorktreeStore:
         return {row['holder_kind']: row['total'] for row in rows}
 
     def cleanup_expired_repo_leases(self, *, repo_root=None):
-        if not db_exists(self.data_dir):
+        now = time.time()
+        repo_root = str(repo_root) if repo_root is not None else None
+        sql = 'SELECT 1 FROM worktree_repo_leases WHERE expires_at<=?'
+        params = (now,)
+        if repo_root is not None:
+            sql += ' AND repo_root=?'
+            params += (repo_root,)
+        if not self._read(sql + ' LIMIT 1', params):
             return 0
         with self._write() as conn:
-            return self._cleanup_expired_leases_in_tx(conn, time.time(), str(repo_root) if repo_root is not None else None)
+            return self._cleanup_expired_leases_in_tx(conn, now, repo_root)
 
     def renew_repo_lease(self, repo_root, *, holder_kind, holder_id, lease_ttl=120.0, acquired_at=None):
         with self._write() as conn:

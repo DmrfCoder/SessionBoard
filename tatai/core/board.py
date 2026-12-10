@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import copy
 from http.server import ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import antigravity_sessions
 from app_questions import QuestionService
@@ -50,6 +52,7 @@ _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
 _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
 _INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
 _INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
+_LOG = logging.getLogger(__name__)
 
 _PERSISTABLE_KEYS = (
     frozenset(observed_sessions.TEXT_FIELDS)
@@ -534,6 +537,13 @@ def _state_target(kind, current_path, initial_path):
     return data_dir, extra
 
 
+def _persist_followup_request(session_id, request_id, now):
+    directory, extra = _state_target(
+        'followup_requests', paths.FOLLOWUP_REQUESTS_FILE, _INITIAL_FOLLOWUP_REQUESTS_FILE,
+    )
+    storage.record_followup_request(directory, session_id, request_id, now, extra_sources=extra)
+
+
 def observation_boundary(now):
     """Keep the task window across service restarts, but reset after a Mac reboot."""
     try:
@@ -563,6 +573,40 @@ def observation_boundary(now):
     return start
 
 
+class _BoardLock:
+    """Release the board lock before running work requested during admission."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._pending = threading.local()
+
+    def acquire(self, blocking=True, timeout=-1):
+        return self._lock.acquire(blocking, timeout)
+
+    def _is_owned(self):
+        return self._lock._is_owned()
+
+    def after_release(self, callback, *args):
+        callbacks = getattr(self._pending, 'callbacks', None)
+        if callbacks is None:
+            callbacks = self._pending.callbacks = []
+        callbacks.append((callback, args))
+
+    def release(self):
+        self._lock.release()
+        callbacks = getattr(self._pending, 'callbacks', None)
+        if callbacks and not self._lock._is_owned():
+            self._pending.callbacks = None
+            for callback, args in callbacks:
+                callback(*args)
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 class Board(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -571,7 +615,8 @@ class Board(ThreadingHTTPServer):
         self.booted_at = time.time()
         self.events = threading.Condition()
         self.event_seq = 0
-        self.lock = threading.RLock()
+        self.lock = _BoardLock()
+        self._deferred_auto_merge_arms = {}
         self.observed_since = observation_boundary(self.booted_at)
         self.sessions = _TrackedSessionsMap(lock=self.lock)
         self.observed_sessions_path = paths.DATA_DIR / 'observed-sessions.json'
@@ -733,10 +778,16 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             self.followup_requests = {}
         try:
-            from tatai.web.handlers.sessions import load_custom_titles
-            load_custom_titles(self)
+            from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
+            # Load into private state before the server begins serving requests.
+            preferences = SimpleNamespace(lock=nullcontext())
+            load_custom_titles(preferences)
+            load_pinned_sessions(preferences)
+            del preferences.lock
+            vars(self).update(vars(preferences))
         except (OSError, ValueError):
-            self.custom_titles = {}
+            vars(self).setdefault('custom_titles', {})
+            vars(self).setdefault('pinned_sessions', {})
         try:
             restore_queued_cli_followups(self)
         except Exception:
@@ -744,6 +795,7 @@ class Board(ThreadingHTTPServer):
         try:
             from tatai.core import team_orchestrator
             team_orchestrator.reconcile_interrupted_team_sessions(self)
+            self.flush_deferred_created_thread_settlements()
         except Exception:
             pass
 
@@ -1212,12 +1264,16 @@ class Board(ThreadingHTTPServer):
     def record_followup_request(self, session_id, request_id):
         """Persist accepted IDs before dispatch so retries cannot deliver twice."""
         now = time.time()
-        self.followup_requests[f'{session_id}:{request_id}'] = now
-        if len(self.followup_requests) > 2000:
-            latest = sorted(self.followup_requests.items(), key=lambda pair: pair[1], reverse=True)[:1000]
-            self.followup_requests = dict(latest)
-        fr_dir, fr_extra = _state_target('followup_requests', paths.FOLLOWUP_REQUESTS_FILE, _INITIAL_FOLLOWUP_REQUESTS_FILE)
-        storage.record_followup_request(fr_dir, session_id, request_id, now, extra_sources=fr_extra)
+        with self.lock:
+            self.followup_requests[f'{session_id}:{request_id}'] = now
+            if len(self.followup_requests) > 2000:
+                latest = sorted(self.followup_requests.items(), key=lambda pair: pair[1], reverse=True)[:1000]
+                self.followup_requests = dict(latest)
+            after_release = getattr(self.lock, 'after_release', None)
+            if callable(after_release):
+                after_release(_persist_followup_request, session_id, request_id, now)
+        if not callable(after_release):
+            _persist_followup_request(session_id, request_id, now)
 
     def save_created_threads(self):
         with self.lock:
@@ -1235,16 +1291,28 @@ class Board(ThreadingHTTPServer):
 
     def reconcile_created_team_thread(self, session_id, settlement, *, stale_only=False):
         """Settle the existing created-thread row without rebuilding other session records."""
+        owns_lock = getattr(self.lock, '_is_owned', None)
+        after_release = getattr(self.lock, 'after_release', None)
+        if callable(after_release) and owns_lock and owns_lock():
+            # The team orchestrator calls this while publishing its in-memory settlement.
+            pending = vars(self).setdefault('_deferred_created_thread_settlements', {})
+            previous = pending.get(session_id)
+            if previous is None or previous[0]['updated_at'] <= settlement['updated_at']:
+                pending[session_id] = (dict(settlement), stale_only)
+                after_release(self.flush_deferred_created_thread_settlements)
+            return True
         ct_dir, _ = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
         if not storage.db_exists(ct_dir):
             return False
-        with self.lock, storage.open_db(ct_dir) as conn, storage.write_transaction(conn):
+        with storage.open_db(ct_dir) as conn, storage.write_transaction(conn):
             row = conn.execute(
                 'SELECT payload_json FROM created_threads WHERE session_id=?', (session_id,),
             ).fetchone()
             if row is None:
                 return False
             payload = json.loads(row['payload_json'])
+            if (payload.get('updated_at') or 0) > settlement['updated_at']:
+                return False
             if stale_only and payload.get('status') != 'running' and not payload.get('status_pending'):
                 return False
             payload.update(settlement)
@@ -1254,26 +1322,51 @@ class Board(ThreadingHTTPServer):
             )
         return True
 
+    def flush_deferred_created_thread_settlements(self):
+        with self.lock:
+            queue = vars(self).get('_deferred_created_thread_settlements', {})
+            pending = list(queue.items())
+        for sid, entry in pending:
+            settlement, stale_only = entry
+            try:
+                self.reconcile_created_team_thread(sid, settlement, stale_only=stale_only)
+            except (sqlite3.Error, OSError):
+                _LOG.warning('Unable to settle created thread %s, will retry', sid, exc_info=True)
+                continue
+            with self.lock:
+                if queue.get(sid) is entry:
+                    queue.pop(sid)
+
     def mark_read(self, session_id):
+        from tatai.core import teams
         from tatai.web.handlers.worktree import mark_conflict_guard_read
 
         with self.lock:
             task = self.sessions.get(session_id)
             if task is None:
                 return False
-            _, view = single_model_task_view(self, task)
-            seen_at = mark_conflict_guard_read(self, session_id, task=view)
-            if seen_at is None:
-                seen_at = view.get('last_activity_at') or view.get('updated_at') or 0
-            new_seen = max(self.read_markers.get(session_id, 0), seen_at)
-            self.read_markers[session_id] = new_seen
-            rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
-            storage.save_read_marker(rm_dir, session_id, new_seen, extra_sources=rm_extra)
-            # The reply has been seen: clear the "finished with a new reply" flag so later activity that is not
-            # a reply (a CLI process exiting after its turn, child/worker hook events, metadata refreshes) cannot
-            # turn the session unread again. Only the next real turn end sets it back. Codex mirrors its desktop
-            # app's own unread state, so it keeps that sync.
-            cleared = bool(task.get('app_unread')) and task.get('provider') != 'codex'
+            activity = _read_activity(task)
+        target = teams.resolve_single_model_target(session_id)
+        with self.lock:
+            current = self.sessions.get(session_id)
+            if current is not task or _read_activity(task) != activity:
+                return current is not None
+            _, view = single_model_task_view(self, task, single_targets={session_id: target})
+            previous = self.read_markers.get(session_id, 0)
+
+        seen_at = mark_conflict_guard_read(self, session_id, task=view)
+        if seen_at is None:
+            seen_at = view.get('last_activity_at') or view.get('updated_at') or 0
+        seen_at = max(previous, seen_at)
+        rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
+        storage.save_read_marker(rm_dir, session_id, seen_at, extra_sources=rm_extra)
+
+        with self.lock:
+            self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
+            current = self.sessions.get(session_id)
+            # A newly arrived reply must survive a read of the previous turn.
+            cleared = bool(current is task and task.get('app_unread') and task.get('provider') != 'codex'
+                           and _read_activity(task) == activity)
             if cleared:
                 task['app_unread'] = False
         if cleared:
@@ -1282,63 +1375,112 @@ class Board(ThreadingHTTPServer):
         return True
 
     def advance_read_marker(self, session_id, seen_at):
-        """Monotonically advance `read_markers[session_id]` from desktop host view state."""
+        """Monotonically advance the read marker from desktop host view state."""
         if not isinstance(seen_at, (int, float)) or isinstance(seen_at, bool) or seen_at <= 0:
             return False
-        changed = False
-        cleared_unread = False
         with self.lock:
             task = self.sessions.get(session_id)
             if task is None:
                 return False
+            activity = _read_activity(task)
+            needs_write = seen_at > self.read_markers.get(session_id, 0)
+
+        if needs_write:
+            rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
+            persisted = storage.save_read_marker(rm_dir, session_id, float(seen_at), extra_sources=rm_extra)
+        with self.lock:
             prev = self.read_markers.get(session_id, 0)
-            if seen_at > prev:
-                self.read_markers[session_id] = float(seen_at)
-                rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
-                storage.save_read_marker(rm_dir, session_id, float(seen_at), extra_sources=rm_extra)
-                changed = True
-            if isinstance(task, dict) and task.get('app_unread'):
-                latest = task.get('last_activity_at') or task.get('updated_at') or 0
-                if seen_at >= latest:
-                    task['app_unread'] = False
-                    cleared_unread = True
-                    changed = True
+            changed = needs_write and persisted > prev
+            if changed:
+                self.read_markers[session_id] = persisted
+            current = self.sessions.get(session_id)
+            cleared_unread = bool(current is task and task.get('app_unread')
+                                  and _read_activity(task) == activity
+                                  and seen_at >= (task.get('last_activity_at') or task.get('updated_at') or 0))
+            if cleared_unread:
+                task['app_unread'] = False
         if cleared_unread:
             persist_observed(self)
-        if changed:
+        if changed or cleared_unread:
             self.bump_event_seq()
-        return changed
+        return changed or cleared_unread
 
     def set_archived(self, session_id, archived):
-        """Hide a session in the board only; the host's own session is untouched.
-
-        New activity after the archive time brings the session back by itself.
-        """
+        """Hide a session in the board until newer activity brings it back."""
+        owns_lock = getattr(self.lock, '_is_owned', None)
+        if not archived and owns_lock and owns_lock():
+            # Follow-up handlers clear the archive during admission under board.lock.
+            # Publish visibility now and let the event watcher persist the removal.
+            if session_id not in self.sessions:
+                return False
+            marks = vars(self).setdefault('archived_sessions', {})
+            pending = vars(self).setdefault('_deferred_unarchives', {})
+            pending[session_id] = max(marks.pop(session_id, 0), pending.get(session_id, 0), time.time())
+            self.bump_event_seq()
+            return True
         with self.lock:
             if session_id not in self.sessions:
                 return False
-            marks = getattr(self, 'archived_sessions', None)
-            if marks is None:
-                marks = self.archived_sessions = {}
+            archive_lock = vars(self).setdefault('_archive_save_lock', threading.Lock())
+        with archive_lock:
+            with self.lock:
+                if session_id not in self.sessions:
+                    return False
             archived_at = time.time() if archived else None
             ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
             storage.set_archived_session(ar_dir, session_id, archived_at, extra_sources=ar_extra)
-            if archived:
-                marks[session_id] = archived_at
-            else:
-                marks.pop(session_id, None)
+            with self.lock:
+                marks = vars(self).setdefault('archived_sessions', {})
+                task = self.sessions.get(session_id)
+                unarchived_at = vars(self).get('_deferred_unarchives', {}).get(session_id, 0)
+                expired = archived and (archived_at <= unarchived_at
+                                        or task is not None and not board_archived(task, archived_at))
+                if archived and not expired:
+                    marks[session_id] = archived_at
+                else:
+                    marks.pop(session_id, None)
+            if expired:
+                _delete_expired_archive(session_id, archived_at)
         bump = getattr(self, 'bump_event_seq', None)
         if callable(bump):
             bump()
         return True
 
+    def flush_deferred_unarchives(self):
+        if not vars(self).get('_deferred_unarchives'):
+            return
+        archive_lock = vars(self).setdefault('_archive_save_lock', threading.Lock())
+        if not archive_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                pending = dict(self._deferred_unarchives)
+            if not pending:
+                return
+            directory, _ = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+            for sid, cutoff in pending.items():
+                try:
+                    with storage.open_db(directory) as conn, storage.write_transaction(conn):
+                        conn.execute('DELETE FROM archived_sessions WHERE session_id=? AND archived_at<=?', (sid, cutoff))
+                except (sqlite3.Error, OSError):
+                    _LOG.warning('Unable to clear expired archive for %s, will retry', sid, exc_info=True)
+                    continue
+                with self.lock:
+                    if self._deferred_unarchives.get(sid) == cutoff:
+                        self._deferred_unarchives.pop(sid)
+        finally:
+            archive_lock.release()
+
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
         completed_root = False
         ignored_removed = False
+        expired_archive = None
+        observe_prompt = False
+        continuation_root = cli_continuations.root_for_child(session_id, 'codex')
         with self.lock:
             if session_id in self.excluded_sessions:
                 return
-            if cli_continuations.root_for_child(session_id, 'codex') is not None:
+            if continuation_root is not None:
                 self.sessions.pop(session_id, None)
                 return
             current = self.sessions.get(session_id)
@@ -1350,7 +1492,7 @@ class Board(ThreadingHTTPServer):
                     current.pop('completed_at', None)
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
                     _clear_settled_followup(self, session_id)
-                    _clear_expired_archive_locked(self, session_id, current)
+                    expired_archive = _clear_expired_archive_locked(self, session_id, current)
             elif event == 'user_message' and current is not None:
                 if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=title):
                     self.excluded_sessions.add(session_id)
@@ -1361,8 +1503,7 @@ class Board(ThreadingHTTPServer):
                     if title and current.get('title') in {'未命名任务', 'Untitled task'}:
                         current['title'] = title
                     if when >= current.get('updated_at', 0):
-                        from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
-                        observe_conflict_guard_user_prompt(self, session_id, title, when)
+                        observe_prompt = True
                         _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
                 from tatai.core import team_orchestrator
@@ -1371,9 +1512,14 @@ class Board(ThreadingHTTPServer):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
-                        _clear_expired_archive_locked(self, session_id, current)
+                        expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
+        if observe_prompt:
+            from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
+            observe_conflict_guard_user_prompt(self, session_id, title, when)
+        if expired_archive is not None:
+            _delete_expired_archive(session_id, expired_archive)
         persist_observed(self)
         if ignored_removed:
             return
@@ -1387,7 +1533,10 @@ class Board(ThreadingHTTPServer):
 
     def update_followup(self, session_id, **values):
         stats_provider = None
+        stats_native_hint = None
         stats_path = None
+        expired_archive = None
+        restatement_turn = None
         cleaned_model = None
         dispatch_queued_next = False
         preserve_task_status = bool(values.pop('_preserve_task_status', False))
@@ -1415,11 +1564,11 @@ class Board(ThreadingHTTPServer):
                 task.update(observed_by_board=True, status_pending=False, status='running', updated_at=now, last_activity_at=now, last_event='browser_followup', prompt_at=next_prompt)
                 task.pop('completed_at', None)
                 task.pop('last_error', None)
-                _clear_expired_archive_locked(self, session_id, task)
+                expired_archive = _clear_expired_archive_locked(self, session_id, task)
                 if values.get('turn_id'):
                     task['turn_id'] = values['turn_id']
                     if state.get('confirmation_stage') == 'restating':
-                        bind_board_turn(session_id, values['turn_id'])
+                        restatement_turn = values['turn_id']
             elif task and values.get('status') in {'completed', 'failed'}:
                 from tatai.core import team_orchestrator
                 team_root_busy = team_orchestrator.is_team_run_active(session_id)
@@ -1442,7 +1591,7 @@ class Board(ThreadingHTTPServer):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
                     task.update(observed_by_board=True, status_pending=False, status='completed',
                                 app_unread=(values.get('status') == 'completed'))
-                    _clear_expired_archive_locked(self, session_id, task)
+                    expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                     if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
@@ -1451,14 +1600,7 @@ class Board(ThreadingHTTPServer):
                         task.pop('last_error', None)
                 if not preserve_task_status:
                     stats_provider = task.get('provider')
-                    try:
-                        active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
-                    except (sqlite3.Error, OSError):
-                        active_native = task.get('native_session_id')
-                    if stats_provider == 'claude' and active_native:
-                        stats_path = claude_sessions.find_transcript(active_native)
-                    elif stats_provider == 'antigravity' and active_native:
-                        stats_path = antigravity_sessions.find_transcript(active_native)
+                    stats_native_hint = task.get('native_session_id')
                     if not team_root_busy and (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
                         dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
@@ -1471,6 +1613,18 @@ class Board(ThreadingHTTPServer):
                 (getattr(bridge_obj, 'stop_requested', None) and bridge_obj.stop_requested.is_set())
                 or (getattr(bridge_obj, 'interrupt_requested', None) and bridge_obj.interrupt_requested.is_set())
             )
+        if expired_archive is not None:
+            _delete_expired_archive(session_id, expired_archive)
+        if restatement_turn:
+            bind_board_turn(session_id, restatement_turn)
+        if stats_provider in {'claude', 'antigravity'}:
+            try:
+                active_native = cli_continuations.active_native_id(session_id, stats_native_hint)
+            except (sqlite3.Error, OSError):
+                active_native = stats_native_hint
+            if active_native:
+                host_sessions = claude_sessions if stats_provider == 'claude' else antigravity_sessions
+                stats_path = host_sessions.find_transcript(active_native)
         if outbox_req_id and not (stop_pending and outbox_status in {'starting', 'running'}):
             try:
                 followup_outbox.sync_from_followup(
@@ -1499,11 +1653,12 @@ class Board(ThreadingHTTPServer):
             if confirmation_stage == 'restating':
                 pending_now = pending_board_request(session_id) or {}
                 awaiting = True if pending_now.get('phase') == 'awaiting' else finish_board_restatement(session_id)
+                prompt = editable_prompt((pending_board_request(session_id) or {}).get('prompt')) if awaiting else None
                 with self.lock:
                     state = self.followups.get(session_id)
                     if state:
                         state['confirmation_pending'] = awaiting
-                        state['original_prompt'] = editable_prompt((pending_board_request(session_id) or {}).get('prompt')) if awaiting else None
+                        state['original_prompt'] = prompt
             elif confirmation_stage == 'executing':
                 finish_board_execution(session_id)
         elif values.get('status') == 'failed' and confirmation_stage in {'restating', 'executing'}:
@@ -2046,6 +2201,8 @@ class Board(ThreadingHTTPServer):
             stop_resume = getattr(self, '_team_native_resume_stop', None)
             if stop_resume is not None:
                 stop_resume.set()
+            dispatch_lock = self.worktree_dispatch_lock
+            self.worktree_dispatch_lock = None
         approvals = getattr(self, 'approvals', None)
         if approvals is not None and hasattr(approvals, 'close'):
             try:
@@ -2068,6 +2225,12 @@ class Board(ThreadingHTTPServer):
             self.stop_hook_post_executor()
         except Exception:
             pass
+        if dispatch_lock is not None:
+            # Let a queue dispatch already in flight finish before closing storage.
+            if dispatch_lock.acquire(timeout=5.0):
+                dispatch_lock.release()
+            else:
+                _LOG.warning('Timed out waiting for the Worktree queue to stop')
         try:
             self.stop_async_persistence()
         except Exception:
@@ -2084,6 +2247,12 @@ def _notify_feishu(board):
     fn = getattr(board, 'notify_feishu_activity', None)
     if callable(fn):
         fn()
+
+
+def _read_activity(task):
+    return tuple(task.get(key) for key in (
+        'turn_id', 'prompt_at', 'turn_started_at', 'last_activity_at', 'updated_at', 'completed_at', 'status',
+    ))
 
 
 def board_archived(task, archived_at):
@@ -2109,14 +2278,20 @@ def board_archived(task, archived_at):
 def _clear_expired_archive_locked(board, session_id, task):
     """Drop an archived_sessions entry once newer activity has already unarchived it."""
     marks = getattr(board, 'archived_sessions', None)
-    if not isinstance(marks, dict) or session_id not in marks or not isinstance(task, dict):
-        return False
-    if board_archived(task, marks.get(session_id)):
-        return False
-    marks.pop(session_id, None)
-    ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+    if not isinstance(marks, dict) or not isinstance(task, dict):
+        return None
+    archived_at = marks.get(session_id)
+    if archived_at is None or board_archived(task, archived_at):
+        return None
+    return marks.pop(session_id)
+
+
+def _delete_expired_archive(session_id, archived_at):
+    directory, _ = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
     try:
-        storage.set_archived_session(ar_dir, session_id, None, extra_sources=ar_extra)
+        with storage.open_db(directory) as conn, storage.write_transaction(conn):
+            # A new archive request may have committed while the lock was released.
+            conn.execute('DELETE FROM archived_sessions WHERE session_id=? AND archived_at=?',
+                         (session_id, archived_at))
     except (sqlite3.Error, OSError):
         pass
-    return True

@@ -89,57 +89,59 @@ def build_service_activity(board):
         pending_cli_map = getattr(board, 'pending_cli_followups', None)
         pending_cli_sids = set(pending_cli_map.keys()) if isinstance(pending_cli_map, dict) else set()
         followups = getattr(board, 'followups', None)
-        followup_items = list(followups.items()) if isinstance(followups, dict) else []
-        launches = getattr(board, 'antigravity_launches', None)
-        launch_items = list(launches.values()) if isinstance(launches, dict) else []
-
-        for sid, state in followup_items:
-            if not isinstance(state, dict):
-                continue
-            status = state.get('status')
-            bridge = state.get('bridge')
-            job_id = state.get('sidecar_job_id')
-            in_sidecar_queue = bool(job_id and job_id in sidecar_job_ids)
-
-            runner_active = False
-            if _is_turn_runner(bridge) and not bool(getattr(bridge, 'completed', False)):
-                if status in TERMINAL_FOLLOWUP_STATUSES:
-                    runner_active = _runner_process_alive(bridge)
-                elif status in PENDING_FOLLOWUP_STATUSES:
-                    runner_active = _runner_process_alive(bridge)
-                else:
-                    runner_active = True
-            elif (bridge is not None and getattr(bridge, 'completed', None) is False
-                  and status not in TERMINAL_FOLLOWUP_STATUSES
-                  and status not in PENDING_FOLLOWUP_STATUSES):
-                runner_active = True
-
-            status_active = (status in ACTIVE_FOLLOWUP_STATUSES) and not in_sidecar_queue
-
-            if runner_active or status_active:
-                active_cli_turns += 1
-                counted_session_ids.add(sid)
-                if bridge is not None:
-                    counted_runner_ids.add(id(bridge))
-            elif status in PENDING_FOLLOWUP_STATUSES and sid not in pending_cli_sids and not in_sidecar_queue:
-                extra_waiting_followups += 1
-
-        for info in launch_items:
-            if not isinstance(info, dict):
-                continue
-            runner = info.get('runner')
-            if (runner is not None and id(runner) not in counted_runner_ids
-                    and _is_turn_runner(runner) and not bool(getattr(runner, 'completed', False))):
-                active_cli_turns += 1
-                counted_runner_ids.add(id(runner))
-                counted_session_ids.add(info.get('session_id'))
-
-        # An active batch also holds the checkout while its host is being bound
-        # and while deployment verification or the final commit is being written.
-        active_batches = sum(
-            not row['active_run_session_id'] or row['active_run_session_id'] not in counted_session_ids
-            for row in worktree_store(board).list_repo_integrators(status='deploying')
+        followup_items = (
+            [(sid, dict(state)) for sid, state in followups.items() if isinstance(state, dict)]
+            if isinstance(followups, dict) else []
         )
+        launches = getattr(board, 'antigravity_launches', None)
+        launch_items = (
+            [dict(info) for info in launches.values() if isinstance(info, dict)]
+            if isinstance(launches, dict) else []
+        )
+
+    for sid, state in followup_items:
+        status = state.get('status')
+        bridge = state.get('bridge')
+        job_id = state.get('sidecar_job_id')
+        in_sidecar_queue = bool(job_id and job_id in sidecar_job_ids)
+
+        runner_active = False
+        if _is_turn_runner(bridge) and not bool(getattr(bridge, 'completed', False)):
+            if status in TERMINAL_FOLLOWUP_STATUSES:
+                runner_active = _runner_process_alive(bridge)
+            elif status in PENDING_FOLLOWUP_STATUSES:
+                runner_active = _runner_process_alive(bridge)
+            else:
+                runner_active = True
+        elif (bridge is not None and getattr(bridge, 'completed', None) is False
+              and status not in TERMINAL_FOLLOWUP_STATUSES
+              and status not in PENDING_FOLLOWUP_STATUSES):
+            runner_active = True
+
+        status_active = (status in ACTIVE_FOLLOWUP_STATUSES) and not in_sidecar_queue
+
+        if runner_active or status_active:
+            active_cli_turns += 1
+            counted_session_ids.add(sid)
+            if bridge is not None:
+                counted_runner_ids.add(id(bridge))
+        elif status in PENDING_FOLLOWUP_STATUSES and sid not in pending_cli_sids and not in_sidecar_queue:
+            extra_waiting_followups += 1
+
+    for info in launch_items:
+        runner = info.get('runner')
+        if (runner is not None and id(runner) not in counted_runner_ids
+                and _is_turn_runner(runner) and not bool(getattr(runner, 'completed', False))):
+            active_cli_turns += 1
+            counted_runner_ids.add(id(runner))
+            counted_session_ids.add(info.get('session_id'))
+
+    # An active batch also holds the checkout while its host is being bound
+    # and while deployment verification or the final commit is being written.
+    active_batches = sum(
+        not row['active_run_session_id'] or row['active_run_session_id'] not in counted_session_ids
+        for row in worktree_store(board).list_repo_integrators(status='deploying')
+    )
 
     inflight_receipts = _count_inflight_receipts()
     pending_followups = len(pending_cli_sids) + len(sidecar_job_ids) + inflight_receipts + extra_waiting_followups
@@ -181,127 +183,128 @@ def build_summary(board):
     )
 
     import observed_sessions
-    from tatai.core import teams, worktree_integrator
+    from tatai.core import teams
+    from tatai.core.events import worktree_view_inputs
     from tatai.web.handlers import worktree
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     team_ids, _, _ = teams.runtime_flags()
+    _, deployments, children, integrators, conflicts = worktree_view_inputs(board)
     with board.lock:
-        records = worktree.worktree_store(board).list_worktrees()
-        deployments = worktree.deployment_records(board, records=records)
-        conflicts = worktree.conflict_records(board, records=records)
-        hidden_deploys = worktree.hidden_deploy_session_ids(board, records=deployments)
-        rollout_paths = getattr(board, 'rollout_paths', {})
-        read_markers = getattr(board, 'read_markers', {})
-        archived_map = getattr(board, 'archived_sessions', {})
-        followups = getattr(board, 'followups', {})
+        launches = worktree._deployment_launches_locked(board)
+        rollout_paths = set(getattr(board, 'rollout_paths', {}))
+        read_markers = dict(getattr(board, 'read_markers', {}))
+        archived_map = dict(getattr(board, 'archived_sessions', {}))
+        followups = {sid: dict(state) for sid, state in getattr(board, 'followups', {}).items()
+                     if isinstance(state, dict)}
         c_waits = getattr(board, 'claude_waits', None)
         a_waits = getattr(board, 'antigravity_waits', None)
         sidecar = getattr(board, 'antigravity_sidecar', None)
         booted_at = getattr(board, 'booted_at', 0)
+        items = [dict(item) for item in getattr(board, 'sessions', {}).values() if isinstance(item, dict)]
+    hidden_deploys = worktree.hidden_deploy_session_ids(
+        board, records=deployments, integrator_children=children, launches=launches,
+    )
+    items.extend(integrators)
+    for item in items:
+        sid = item.get('session_id')
+        if (
+            not sid
+            or sid in child_ids
+            or sid in hidden_team_workers
+            or sid in hidden_deploys
+            or item.get('launch_id') in hidden_deploys
+            or item.get('worktree_deploy_source')
+            or item.get('is_team_worker')
+            or observed_sessions.is_ignored_background_session(item)
+        ):
+            continue
+        provider = item.get('provider') or 'codex'
+        visible = (
+            item.get('observed_by_board')
+            or item.get('created_by_board')
+            or provider == 'trae'
+            or sid in rollout_paths
+        )
+        if not visible:
+            continue
 
-        items = [*getattr(board, 'sessions', {}).values(), *worktree_integrator.integrator_session_views(board)]
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            sid = item.get('session_id')
-            if (
-                not sid
-                or sid in child_ids
-                or sid in hidden_team_workers
-                or sid in hidden_deploys
-                or item.get('launch_id') in hidden_deploys
-                or item.get('worktree_deploy_source')
-                or item.get('is_team_worker')
-                or observed_sessions.is_ignored_background_session(item)
-            ):
-                continue
-            provider = item.get('provider') or 'codex'
-            visible = (
-                item.get('observed_by_board')
-                or item.get('created_by_board')
-                or provider == 'trae'
-                or sid in rollout_paths
-            )
-            if not visible:
-                continue
-
-            if record := conflicts.get(sid):
-                item = worktree.apply_conflict_activity_guard(board, item, record)
-            if record := deployments.get(sid):
-                item = dict(item)
-                worktree.project_deploy_activity(board, item, record)
-            status = item.get('status')
-            is_running = status in RUNNING_SESSION_STATUSES
-            if provider in host_sessions:
-                host_sessions[provider] += 1
-                if is_running:
-                    host_running[provider] += 1
-
-            if board_archived(item, archived_map.get(sid)):
-                continue
-
-            total_count += 1
+        if record := conflicts.get(sid):
+            item = worktree.apply_conflict_activity_guard(board, item, record)
+        if record := deployments.get(sid):
+            item = dict(item)
+            worktree.project_deploy_activity(board, item, record)
+        status = item.get('status')
+        is_running = status in RUNNING_SESSION_STATUSES
+        if provider in host_sessions:
+            host_sessions[provider] += 1
             if is_running:
-                running_count += 1
+                host_running[provider] += 1
 
-            has_q = False
-            if provider == 'claude':
-                has_q = bool(c_waits and c_waits.pending(sid, 'question'))
-                needs_input = bool(item.get('needs_input')) or has_q
-                needs_approval = bool(item.get('needs_approval'))
-            elif provider == 'antigravity':
-                has_q = bool(a_waits and a_waits.pending(sid, 'question'))
-                needs_input = (
-                    has_q
-                    or bool(item.get('needs_input'))
-                    or bool(status == 'running' and item.get('desktop_awaiting_question'))
-                )
-                needs_approval = bool(item.get('needs_approval'))
-            elif provider == 'codex':
-                fstate = followups.get(sid)
-                bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
-                bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
-                needs_approval = (
-                    bool(item.get('needs_approval'))
-                    or bool(isinstance(fstate, dict) and fstate.get('status') == 'needs_approval')
-                )
-                has_q = bool(bridge_qs)
-                needs_input = bool(item.get('needs_input')) or has_q
-            else:
-                needs_input = bool(item.get('needs_input'))
-                needs_approval = bool(item.get('needs_approval'))
+        if board_archived(item, archived_map.get(sid)):
+            continue
 
-            if sid in pending_approval_sids:
-                needs_approval = True
-            if needs_input or needs_approval:
-                needs_action_count += 1
+        total_count += 1
+        if is_running:
+            running_count += 1
 
-            team = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') if sid in team_ids else None
-            needs_ruling = False
-            if team and team.get('enabled', True):
-                if team.get('status') != 'running':
-                    if status == 'running':
-                        status = 'completed'
-                    needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-                needs_input = needs_input or bool(team.get('checkpoint'))
-
-            is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
-            if is_unread:
-                unread_count += 1
-
-            awaiting = item.get('awaiting')
-            needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
-            is_pending = (
-                needs_ruling or needs_approval or has_q or awaiting == 'question'
-                or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
-                or (status == 'running' and needs_input)
+        has_q = False
+        if provider == 'claude':
+            has_q = bool(c_waits and c_waits.pending(sid, 'question'))
+            needs_input = bool(item.get('needs_input')) or has_q
+            needs_approval = bool(item.get('needs_approval'))
+        elif provider == 'antigravity':
+            has_q = bool(a_waits and a_waits.pending(sid, 'question'))
+            needs_input = (
+                has_q
+                or bool(item.get('needs_input'))
+                or bool(status == 'running' and item.get('desktop_awaiting_question'))
             )
-            if is_pending:
-                pending_count += 1
-            elif status in ('running', 'launching') or item.get('is_draft_creating'):
-                active_running_count += 1
-            if is_unread or is_pending or awaiting or needs_input:
-                attention_count += 1
+            needs_approval = bool(item.get('needs_approval'))
+        elif provider == 'codex':
+            fstate = followups.get(sid)
+            bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
+            bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
+            needs_approval = (
+                bool(item.get('needs_approval'))
+                or bool(isinstance(fstate, dict) and fstate.get('status') == 'needs_approval')
+            )
+            has_q = bool(bridge_qs)
+            needs_input = bool(item.get('needs_input')) or has_q
+        else:
+            needs_input = bool(item.get('needs_input'))
+            needs_approval = bool(item.get('needs_approval'))
+
+        if sid in pending_approval_sids:
+            needs_approval = True
+        if needs_input or needs_approval:
+            needs_action_count += 1
+
+        team = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') if sid in team_ids else None
+        needs_ruling = False
+        if team and team.get('enabled', True):
+            if team.get('status') != 'running':
+                if status == 'running':
+                    status = 'completed'
+                needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+            needs_input = needs_input or bool(team.get('checkpoint'))
+
+        is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
+        if is_unread:
+            unread_count += 1
+
+        awaiting = item.get('awaiting')
+        needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
+        is_pending = (
+            needs_ruling or needs_approval or has_q or awaiting == 'question'
+            or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
+            or (status == 'running' and needs_input)
+        )
+        if is_pending:
+            pending_count += 1
+        elif status in ('running', 'launching') or item.get('is_draft_creating'):
+            active_running_count += 1
+        if is_unread or is_pending or awaiting or needs_input:
+            attention_count += 1
 
     events_cond = getattr(board, 'events', None)
     if events_cond is not None:
