@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import threading
 import time
@@ -21,7 +22,7 @@ import observed_sessions
 import session_hosts
 
 from tatai.core import archive_bridge, goal_anchor, hook_bridge, review_guard, teams as _teams
-from tatai import identity, paths
+from tatai import identity, paths, storage
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.dispatch import (
     dispatch_ready_cli_followups, launch_cli_followup_spec, mark_awaiting_confirmation, resolve_board_session,
@@ -49,6 +50,7 @@ from tatai.hosts.antigravity.app import (
 )
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, set_antigravity_transport_mode
+from tatai.hosts.antigravity.state import get_team_aiden_gemini_status, set_team_aiden_gemini_enabled
 from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravity_followup
 from tatai.hosts.antigravity.watch import COMPLETION_GRACE_SECONDS
 from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
@@ -338,6 +340,40 @@ class AntigravityHandlers:
             self.server.event_seq += 1
             self.server.events.notify_all()
         self.send_json(200, {'ok': True, 'mode': mode, 'antigravity': antigravity_status(self.server)})
+
+    def handle_get_team_aiden_gemini(self):
+        self.send_json(200, get_team_aiden_gemini_status())
+
+    def handle_set_team_aiden_gemini(self):
+        try:
+            payload = self.read_browser_json(1024)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        perms = board_permissions(self.server)
+        allow_remote = perms.allow_remote_settings or bool(getattr(self.server, 'allow_remote_settings', False))
+        if not self.from_local_browser() and not allow_remote:
+            self.send_json(403, {'error': 'forbidden', 'message': '远程设备默认不能修改全局通道设置'})
+            return
+        enabled = payload.get('enabled') if isinstance(payload, dict) else None
+        if not isinstance(enabled, bool):
+            self.send_json(400, {'error': 'enabled 必须是布尔值'})
+            return
+        if enabled:
+            status = get_team_aiden_gemini_status()
+            if not status['available']:
+                self.send_json(400, {'error': '无法启用编队 Gemini 网关', 'message': status['reason']})
+                return
+        try:
+            set_team_aiden_gemini_enabled(enabled)
+        except (OSError, sqlite3.Error, storage.StorageError):
+            self.send_json(503, {'error': '暂时无法保存编队 Gemini 设置'})
+            return
+        self.server.bump_event_seq()
+        self.send_json(200, {'ok': True, **get_team_aiden_gemini_status()})
 
     def handle_antigravity_sidecar_poll(self):
         try:

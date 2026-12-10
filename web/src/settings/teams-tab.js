@@ -2,6 +2,7 @@
 // Strict CSP compliant: zero innerHTML, zero inline style attributes.
 // Silent diff-guarded refresh: never flickers or clobbers unsaved edits during SSE pushes.
 
+import {createTeamAidenGeminiSection} from './aiden-gemini-card.js';
 import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
 import {clear, el, noticeBox} from './dom.js';
 import {defaultFinalGate, renderFinalGateEditor} from './final-gate.js';
@@ -190,6 +191,7 @@ function makeSelect(doc, options, currentVal, onChange, className = 'cn-select',
 }
 
 export function createTeamsTab({net, doc, onNotify}) {
+  const aidenGemini = createTeamAidenGeminiSection({net, doc, onNotify});
   let rootEl = null;
   let initialized = false;
   let loading = false;
@@ -764,6 +766,8 @@ export function createTeamsTab({net, doc, onNotify}) {
       rootEl.append(noticeBox(doc, banner.text, banner.tone || 'info'));
     }
 
+    rootEl.append(aidenGemini.element);
+
     if (loading && !initialized) {
       rootEl.append(el(doc, 'div', {className: 'cn-empty'}, '正在读取多 Agent 编队配置…'));
       return;
@@ -1165,12 +1169,13 @@ export function createTeamsTab({net, doc, onNotify}) {
       rootEl = container;
       initialized = false;
       dirty = false;
-      return load({silent: false});
+      return Promise.all([load({silent: false}), aidenGemini.mount()]);
     },
     refresh() {
-      return load({silent: true});
+      return Promise.all([load({silent: true}), aidenGemini.refresh()]);
     },
     destroy() {
+      aidenGemini.destroy();
       rootEl = null;
     },
   };
