@@ -1846,6 +1846,29 @@ def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, i
     return 'read_only'
 
 
+def supports_interactive_archive_binding(host, harness):
+    """Return True when the coordinator channel can show an interactive board question card.
+
+    Codex `cli` runs through `codex app-server` with `request_user_input` enabled,
+    so it is interactive on Tower; only `claude -p` and `agy -p` (`cli`) are non-interactive.
+    """
+    norm_host = str(host or '').strip().lower()
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    return norm_harness != 'cli' or norm_host == 'codex'
+
+
+def archive_policy_harness(host, harness, *, archive_mode='read_only'):
+    """Return the harness reported to Problem Archive for interactivity gating."""
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    if (
+        archive_mode == 'coordinator_write'
+        and norm_harness == 'cli'
+        and supports_interactive_archive_binding(host, norm_harness)
+    ):
+        return 'app'
+    return norm_harness
+
+
 def active_roles(team_config):
     """Return roles currently enabled for execution in `team_config` (falling back to all if none enabled)."""
     roles = (team_config or {}).get('roles') or []
@@ -5524,6 +5547,11 @@ def build_worker_prompt_with_delta(
         is_coordinator=is_coordinator,
         is_root_worker=is_root_worker,
     )
+    policy_harness = archive_policy_harness(
+        role_spec.get('host'),
+        effective_harness,
+        archive_mode=archive_mode,
+    )
     policy_payload = {
         'v': 1,
         'root_session_id': str(root_session_id or ''),
@@ -5532,7 +5560,7 @@ def build_worker_prompt_with_delta(
         'role_name': str(role_spec.get('name') or ''),
         'team_mode': str((team_config or {}).get('mode') or 'dynamic'),
         'is_coordinator': bool(is_coordinator),
-        'harness': effective_harness,
+        'harness': policy_harness,
         'host': str(role_spec.get('host') or ''),
         'model': str(role_spec.get('model') or ''),
         'archive_mode': archive_mode,
@@ -5690,7 +5718,7 @@ def build_worker_prompt_with_delta(
             parts.append(_LOG_TO_FILE_BATCH_RULE)
         if action == 'code' and norm_verify != 'full':
             parts.append(_CODE_TARGETED_VERIFY_RULE)
-    if archive_mode == 'coordinator_write' and effective_harness != 'cli':
+    if archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness):
         workflow_note = (
             "用户未明确要求进入研发工作流时，按独立直通执行（direct / 不进入外部多阶段交付工作流），"
             "不要发起无关的开场问卷或调用 sleep 阻塞等待。"

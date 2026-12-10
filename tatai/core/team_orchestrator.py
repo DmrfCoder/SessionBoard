@@ -4797,6 +4797,9 @@ def _notify_role_delegation(
     if not worker_sid or not _should_call_archive_bridge(worker_executor):
         return None
     eff_harness = actual_harness or role.get('harness') or 'auto'
+    policy_harness = teams.archive_policy_harness(
+        role.get('host'), eff_harness, archive_mode=archive_mode,
+    )
     try:
         resp = archive_bridge.notify_worker_delegation(
             worker_sid,
@@ -4805,7 +4808,7 @@ def _notify_role_delegation(
             archive_mode=archive_mode,
             host=role.get('host') or '',
             model=role.get('model') or '',
-            harness=eff_harness,
+            harness=policy_harness,
             team_mode=(team_cfg or {}).get('mode') or 'dynamic',
             workspace=cwd or '',
         )
@@ -8603,9 +8606,9 @@ def _workflow_result_already_submitted(turn_prompt, draft, entries):
 def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt, role=None):
     reply_meta = result['reply_meta']
     host = reply_meta.get('host') or (role or {}).get('host')
-    # Claude's CLI routes AskUserQuestion through the host hook.
+    # Claude's CLI routes AskUserQuestion through the host hook; Codex CLI runs app-server with request_user_input.
     harness = result.get('actual_harness')
-    interactive = bool(harness) and (harness != 'cli' or host == 'claude')
+    interactive = bool(harness) and (harness != 'cli' or host in {'claude', 'codex'})
     if (
         not has_budget or not audit or audit['gate_verdict'] != 'PASS' or not audit.get('advisory_only')
         or (audit.get('eval_snapshot') or {}).get('worktree_deploy_deferred')
@@ -10849,7 +10852,7 @@ def _run_dynamic_flow(
                 not archive_preflight_retried
                 and not initial_state.get('turn_read_only')
                 and res.get('archive_mode') == 'coordinator_write'
-                and res.get('actual_harness') != 'cli'
+                and teams.supports_interactive_archive_binding(current_role.get('host'), res.get('actual_harness'))
                 and res.get('worker_sid')
                 and _should_call_archive_bridge(worker_executor)
             ):

@@ -1248,6 +1248,65 @@ class TeamArchivePolicyTests(unittest.TestCase):
         )
         self.assertEqual(resolved_explicit_qa['archive_mode'], 'skip_context')
 
+    def test_codex_cli_aiden_coordinator_keeps_interactive_archive_binding(self):
+        """Codex app-server coordinators (including Aiden Gemini routed @2-2) remain interactive for archive binding."""
+        sid = '00fdbee9-bd4c-41e3-b096-9ca543b3b1ef'
+        cfg = teams.tiered_dev_preset()
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        by_id = {r['id']: dict(r) for r in cfg['roles']}
+
+        # Coordinator @2-2 routed to Codex app-server (aiden_gw/gemini-4-neon, harness='cli')
+        routed_coord = {
+            **by_id['2-2'],
+            'host': 'codex',
+            'harness': 'cli',
+            'model': 'aiden_gw/gemini-4-neon',
+            'aiden_gemini_origin_host': 'antigravity',
+        }
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, routed_coord, '为啥前端一直加载不出来任务报告',
+            harness='cli', is_coordinator=True, data_dir=self.data,
+        )
+        policy = _extract_archive_policy(prompt)
+        self.assertEqual(policy['archive_mode'], 'coordinator_write')
+        self.assertEqual(policy['host'], 'codex')
+        self.assertEqual(policy['harness'], 'app')
+        self.assertIn('一次性绑定确认', prompt)
+        self.assertNotIn('非交互 CLI 通道', prompt)
+        self.assertNotIn('严禁弹窗或调用 request_user_input_async', prompt)
+
+        # Subordinate Codex CLI worker (read_only) still reports harness='cli'
+        sub_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, by_id['1-2'], '只读排查接口',
+            harness='cli', is_coordinator=False, data_dir=self.data,
+        )
+        sub_policy = _extract_archive_policy(sub_prompt)
+        self.assertEqual(sub_policy['archive_mode'], 'read_only')
+        self.assertEqual(sub_policy['harness'], 'cli')
+
+        # Non-interactive Antigravity/Claude CLI coordinators still report harness='cli'
+        for host in ('antigravity', 'claude'):
+            non_interactive = {**by_id['2-2'], 'host': host, 'harness': 'cli'}
+            ni_prompt, _ = teams.build_worker_prompt_with_delta(
+                sid, cfg, non_interactive, '排查问题',
+                harness='cli', is_coordinator=True, data_dir=self.data,
+            )
+            self.assertEqual(_extract_archive_policy(ni_prompt)['harness'], 'cli')
+            self.assertIn('非交互 CLI 通道', ni_prompt)
+
+        # Delegation notification also reports harness='app' for Codex CLI coordinator_write
+        captured = {}
+        with patch.object(
+            team_orchestrator.archive_bridge,
+            'notify_worker_delegation',
+            side_effect=lambda *args, **kwargs: captured.update(kwargs) or {'ok': True},
+        ):
+            team_orchestrator._notify_role_delegation(
+                self.board, sid, cfg, routed_coord, '01a25f21-dff3-7351-8a7c-8e6c761636ab',
+                archive_mode='coordinator_write', actual_harness='cli', cwd=str(self.workspace),
+            )
+        self.assertEqual(captured.get('harness'), 'app')
+
 
 if __name__ == '__main__':
     unittest.main()
