@@ -291,7 +291,8 @@ class FollowupHandlers:
                         (q for q in pending_bridge_qs if isinstance(q, dict) and q.get('id') == req_qid),
                         pending_bridge_qs[0] if isinstance(pending_bridge_qs[0], dict) else None,
                     )
-                    result = bridge.answer_question(payload)
+                    from tatai.core import hook_bridge
+                    result = hook_bridge.answer_codex_bridge_question(self.server, session_id, bridge, payload)
                     try:
                         teams.record_user_question_confirmation(
                             session_id,
@@ -1649,7 +1650,8 @@ class FollowupHandlers:
                 }
                 try:
                     if codex_bridge_ref is not None:
-                        codex_bridge_ref.answer_question(ans_payload)
+                        from tatai.core import hook_bridge
+                        hook_bridge.answer_codex_bridge_question(self.server, session_id, codex_bridge_ref, ans_payload)
                         ans_ok = True
                     else:
                         ans_res = self.server.questions.answer(session_id, ans_payload)

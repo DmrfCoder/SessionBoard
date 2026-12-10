@@ -6,6 +6,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 import os
 import re
 import shlex
@@ -733,6 +734,69 @@ def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id,
         'is_coordinator': bool(is_coordinator), 'archive_mode': archive_mode,
         'cwd': cwd, 'prompt': prompt, 'model': model,
     })
+
+
+def notify_codex_sync_question_answer(board, session_id, question_group, cleaned_answers) -> dict:
+    """Forward a synchronous Codex `request_user_input` answer to prompt-entry hooks before resuming the tool call."""
+    if not session_id or not isinstance(question_group, dict) or not isinstance(cleaned_answers, dict):
+        return {}
+    if question_group.get('kind') == 'async':
+        return {}
+    questions = question_group.get('questions') or []
+    replies = []
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        qid = item.get('id')
+        if qid not in cleaned_answers:
+            continue
+        raw_val = cleaned_answers[qid]
+        ans_text = ', '.join(str(x) for x in raw_val) if isinstance(raw_val, list) else str(raw_val)
+        replies.append({
+            'questionItemId': qid,
+            'question': item.get('question') or '',
+            'answer': ans_text,
+        })
+    if not replies:
+        return {}
+    reply_prompt = (
+        '<send_user_message_question_reply>\n'
+        + json.dumps(replies, ensure_ascii=False)
+        + '\n</send_user_message_question_reply>'
+    )
+    with board.lock:
+        task = dict(board.sessions.get(session_id) or {})
+    event = {
+        'hook_event_name': 'UserPromptSubmit',
+        'provider': 'codex',
+        'session_id': session_id,
+        'native_session_id': task.get('native_session_id') or session_id,
+        'prompt': reply_prompt,
+        'cwd': task.get('cwd'),
+        'turn_id': question_group.get('turn_id'),
+    }
+    try:
+        return request_policy(board, event)
+    except Exception:
+        return {}
+
+
+def answer_codex_bridge_question(board, session_id, bridge, payload):
+    """Answer a Codex AppServerBridge question and sync blocking answers to prompt-entry hooks first."""
+    fn = bridge.answer_question
+    try:
+        import inspect
+        accepts_cb = 'before_sync_reply' in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        accepts_cb = False
+    if accepts_cb:
+        return fn(
+            payload,
+            before_sync_reply=lambda group, cleaned: notify_codex_sync_question_answer(
+                board, session_id, group, cleaned,
+            ),
+        )
+    return fn(payload)
 
 
 def _dictionary(value):

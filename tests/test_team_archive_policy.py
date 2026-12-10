@@ -1307,6 +1307,55 @@ class TeamArchivePolicyTests(unittest.TestCase):
             )
         self.assertEqual(captured.get('harness'), 'app')
 
+    def test_codex_sync_question_answer_notifies_prompt_entry_hook_before_resuming_tool(self):
+        """Blocking request_user_input answers forward <send_user_message_question_reply> before waking Codex."""
+        import app_server_bridge
+        from tatai.core import hook_bridge
+
+        sid = '01a25f21-dff3-7351-8a7c-8e6c761636ab'
+        self.board.sessions[sid] = {
+            'session_id': sid, 'native_session_id': sid, 'provider': 'codex', 'cwd': str(self.workspace),
+        }
+        bridge = app_server_bridge.AppServerBridge.__new__(app_server_bridge.AppServerBridge)
+        bridge._question_lock = threading.Lock()
+        bridge._expired_question_ids = set()
+        bridge.question_reply = app_server_bridge.queue.Queue(maxsize=1)
+        bridge._pending_question = {
+            'id': 'q-group-1',
+            'kind': 'blocking',
+            'turn_id': 'turn-1',
+            'questions': [{'id': 'q1', 'question': '这次会话要绑定哪份问题档案？'}],
+        }
+        events = []
+
+        def fake_request_policy(board, event):
+            # Must run BEFORE question_reply queue is populated so PreToolUse is unblocked first.
+            self.assertTrue(bridge.question_reply.empty())
+            events.append(event)
+            return {'context': '已绑定问题档案'}
+
+        with patch.object(hook_bridge, 'request_policy', side_effect=fake_request_policy):
+            res = hook_bridge.answer_codex_bridge_question(
+                self.board, sid, bridge,
+                {'question_id': 'q-group-1', 'answers': {'q1': '绑定 4 · GrowthGT逆向系统建设'}},
+            )
+        self.assertTrue(res['ok'])
+        self.assertEqual(bridge.question_reply.get_nowait(), {'q1': ['绑定 4 · GrowthGT逆向系统建设']})
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['hook_event_name'], 'UserPromptSubmit')
+        self.assertEqual(events[0]['provider'], 'codex')
+        self.assertEqual(events[0]['session_id'], sid)
+        self.assertIn('<send_user_message_question_reply>', events[0]['prompt'])
+        self.assertIn('绑定 4 · GrowthGT逆向系统建设', events[0]['prompt'])
+
+        # Async questions use turn/steer (which triggers native UserPromptSubmit) and must not double-notify.
+        with patch.object(hook_bridge, 'request_policy') as mock_req:
+            hook_bridge.notify_codex_sync_question_answer(
+                self.board, sid, {'id': 'q-async', 'kind': 'async', 'questions': [{'id': 'q1', 'question': 'Q'}]},
+                {'q1': ['A']},
+            )
+        mock_req.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
