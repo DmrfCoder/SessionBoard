@@ -111,11 +111,13 @@ def _ensure_aiden_gateway_running(base_url):
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
 AIDEN_NEON_MODEL = "gemini-4-neon"
 AIDEN_GW_PROVIDER = "aiden_gw"
+AIDEN_GEMINI_MODEL = f"{AIDEN_GW_PROVIDER}/{AIDEN_NEON_MODEL}"
 AIDEN_61_PRIMARY_MODEL = "aiden_gw/gpt-6.1-sol"
 AIDEN_61_FALLBACK_MODEL = "aiden_gw/team-gpt-6.1"
 AIDEN_61_MIN_QUOTA_PERCENT = 2.0
 AIDEN_61_COOLDOWN_SECS = 600.0
 _AIDEN_ROUTE_LOCK = threading.Lock()
+_AIDEN_GEMINI_START_LOCK = threading.Lock()
 _AIDEN_RAW_IDS_CACHE = {"ts": 0.0, "ids": frozenset(), "ttl": 0.0}
 _AIDEN_QUOTA_PCT_CACHE = {}
 _AIDEN_MODEL_COOLDOWNS = {}
@@ -548,6 +550,49 @@ def is_aiden_queue_or_quota_error(error_text):
     if not text.strip():
         return False
     return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(text))
+
+
+def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
+    """Check the Gemini route without selecting a replacement model."""
+    route = {
+        "model": AIDEN_GEMINI_MODEL,
+        "wire_model": AIDEN_NEON_MODEL,
+        "provider": AIDEN_GW_PROVIDER,
+        "tier": "aiden_gemini",
+        "available": False,
+    }
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return dict(route, reason="no_aiden_gw")
+    names = (AIDEN_GEMINI_MODEL, AIDEN_NEON_MODEL)
+    excluded = {str(model).strip().lower() for model in (exclude_models or ())}
+    if excluded.intersection(names):
+        return dict(route, reason="excluded")
+    if any(is_aiden_model_in_cooldown(model) for model in names):
+        return dict(route, reason="cooldown")
+
+    refresh_models = False
+    try:
+        if _is_loopback_base_url(base_url) and not _loopback_listening(base_url):
+            if not ensure_running:
+                return dict(route, reason="aiden_gw_unavailable")
+            # Parallel role steps share one startup. The helper rechecks the listener under the lock.
+            with _AIDEN_GEMINI_START_LOCK:
+                if not _ensure_aiden_gateway_running(base_url):
+                    return dict(route, reason="aiden_gw_unavailable")
+            refresh_models = True
+    except (OSError, ValueError):
+        return dict(route, reason="aiden_gw_unavailable")
+
+    model_ids = aiden_gateway_raw_model_ids(force=refresh_models)
+    if not model_ids:
+        return dict(route, reason="aiden_gw_unavailable")
+    if AIDEN_NEON_MODEL not in model_ids:
+        return dict(route, reason="model_missing")
+    quota = _aiden_model_quota_available_percent(base_url, AIDEN_NEON_MODEL)
+    if quota is not None and quota < AIDEN_61_MIN_QUOTA_PERCENT:
+        return dict(route, reason="low_quota")
+    return dict(route, available=True, reason="available")
 
 
 def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):

@@ -981,6 +981,10 @@ def get_antigravity_transport(self, path, match):
                          'antigravity': antigravity_status(self.server)})
 
 
+def get_team_aiden_gemini(self, path, match):
+    self.handle_get_team_aiden_gemini()
+
+
 def get_antigravity_usage_limits(self, path, match):
     force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
     installed = _host_installed(self.server, 'antigravity')
@@ -1523,6 +1527,10 @@ def post_antigravity_sidecar_complete(self, path, match):
 
 def post_antigravity_transport(self, path, match):
     self.handle_set_antigravity_transport()
+
+
+def post_team_aiden_gemini(self, path, match):
+    self.handle_set_team_aiden_gemini()
 
 
 def post_threads(self, path, match):
@@ -2070,6 +2078,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/feishu/status', get_feishu_status),
     (lambda path: path == '/api/feishu/settings', get_feishu_settings),
     (lambda path: path == '/api/teams/catalog', get_teams_catalog),
+    (lambda path: path == '/api/teams/aiden-gemini', get_team_aiden_gemini),
     (lambda path: path == '/api/admin/health', get_admin_health),
     (lambda path: path == '/api/admin/storage', get_admin_storage),
     (lambda path: path == '/api/admin/app-prefs', get_admin_app_prefs),
@@ -2093,6 +2102,7 @@ POST_ROUTES = [
     (lambda path: path == '/internal/antigravity-sidecar/poll', post_antigravity_sidecar_poll),
     (lambda path: path == '/internal/antigravity-sidecar/complete', post_antigravity_sidecar_complete),
     (lambda path: path == '/api/antigravity-transport', post_antigravity_transport),
+    (lambda path: path == '/api/teams/aiden-gemini', post_team_aiden_gemini),
     (lambda path: path == '/api/threads', post_threads),
     (lambda path: UPLOAD_PATH_RE.fullmatch(path), post_upload),
     (lambda path: DRAFT_UPLOAD_PATH_RE.fullmatch(path), post_draft_upload),

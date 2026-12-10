@@ -911,6 +911,17 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('GET', '/api/antigravity-transport'), 200)
         self.assertNoQuery('GET', '/api/antigravity-transport')
 
+    def test_row_team_aiden_gemini(self):
+        target = '/api/teams/aiden-gemini'
+        self.assertEqual(decide('GET', target), 200)
+        self.assertNoQuery('GET', target)
+        self.assertEqual(decide('POST', target, 'application/json', 15), 403)
+        self.assertEqual(decide('POST', target, 'application/json', 1024, settings=True), 200)
+        self.assertEqual(decide('POST', target, 'application/json', 1025, settings=True), 413)
+        self.assertEqual(decide('POST', target, 'text/plain', 15, settings=True), 415)
+        self.assertEqual(decide('PUT', target, 'application/json', 15, settings=True), 403)
+        self.assertEqual(decide('POST', target + '?x=1', 'application/json', 15, settings=True), 400)
+
     def test_row_get_antigravity_launch(self):
         self.assertOnly('GET', '/api/antigravity-launch/' + SID)
         self.assertEqual(decide('GET', '/api/antigravity-launch/' + SID.upper()), 403)
@@ -1231,6 +1242,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/feishu/status', (), None, 0, None),
             ('GET', '/api/feishu/settings', (), None, 0, None),
             ('GET', '/api/teams/catalog', (), None, 0, None),
+            ('GET', '/api/teams/aiden-gemini', (), None, 0, None),
             ('GET', '/api/ui-preferences', (), None, 0, None),
             ('GET', '/api/worktrees', (), None, 0, None),
             ('GET', s + '/worktree/status', (), None, 0, None),
@@ -1262,6 +1274,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
             ('POST', s + '/worktree/settings', (), j, k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
+            ('POST', '/api/teams/aiden-gemini', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
@@ -1601,11 +1614,16 @@ class ConnectorFlowTest(unittest.TestCase):
         self.h.service.set_capabilities(allow_folder_browse=False)
         self.assertEqual(device.request('GET', '/api/folders?path=%2FUsers')[0], 403)
         transport = ('POST', '/api/antigravity-transport', [('content-type', 'application/json')], b'{"mode":1}')
+        gemini = ('POST', '/api/teams/aiden-gemini', [('content-type', 'application/json')], b'{"enabled":true}')
         self.assertEqual(device.request(*transport)[0], 403)
+        self.assertEqual(device.request(*gemini)[0], 403)
+        self.assertEqual(device.request('GET', gemini[1])[0], 200)
         self.assertEqual(self.h.service.set_capabilities(allow_global_settings=True),
                          {routes.FOLDER_BROWSE: False, routes.GLOBAL_SETTINGS: True})
         self.assertEqual(device.request(*transport)[0], 200)
         self.assertEqual(self.h.local.last()['path'], '/api/antigravity-transport')
+        self.assertEqual(device.request(*gemini)[0], 200)
+        self.assertEqual(self.h.local.last()['path'], '/api/teams/aiden-gemini')
 
     def test_timeouts_and_local_errors(self):
         self.assertEqual(ForwardTimeouts().header_for('GET', '/api/models'), 30.0)

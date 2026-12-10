@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import threading
 import time
 
 import antigravity_followups as antigravity_queue
 import antigravity_launch
 import antigravity_sessions
+import app_server_bridge
 import cli_continuations
 from confirmation_gate import pending_board_request
 
@@ -17,6 +19,7 @@ from tatai import identity, paths, storage
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
 from tatai.hosts.origins import antigravity_transport_for_origin, resolve_session_origin
+from tatai.storage.stores import _read_kv
 from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
 
 _DESKTOP_DISPATCH_LOCKS = tuple(threading.Lock() for _ in range(64))
@@ -77,6 +80,9 @@ ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})
 _TRANSPORT_CACHE_LOCK = threading.Lock()
 _TRANSPORT_WRITE_GEN = 0
 _TRANSPORT_CACHE = {'fp': None, 'mode': 'app'}
+TEAM_AIDEN_GEMINI_KV_KEY = 'team_aiden_gemini'
+_TEAM_AIDEN_GEMINI_CACHE_LOCK = threading.Lock()
+_TEAM_AIDEN_GEMINI_CACHE = {'fp': None, 'enabled': False}
 
 
 def _transport_fingerprint(base):
@@ -139,6 +145,64 @@ def set_antigravity_transport_mode(mode, data_dir=None):
         _TRANSPORT_WRITE_GEN += 1
         _TRANSPORT_CACHE['fp'] = None
     return mode
+
+
+def get_team_aiden_gemini_enabled(data_dir=None):
+    """Read the per-device team switch without triggering legacy storage migration."""
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    db = storage.db_path(base)
+    with _TEAM_AIDEN_GEMINI_CACHE_LOCK:
+        fingerprint = (db, db_and_wal_signature(db))
+        if _TEAM_AIDEN_GEMINI_CACHE['fp'] == fingerprint:
+            return _TEAM_AIDEN_GEMINI_CACHE['enabled']
+    enabled = False
+    if fingerprint[1][0] is not None:
+        try:
+            with storage.open_db(base, readonly=True) as conn:
+                raw = _read_kv(conn, TEAM_AIDEN_GEMINI_KV_KEY)
+            enabled = isinstance(raw, dict) and raw.get('enabled') is True
+        except (OSError, sqlite3.Error, storage.StorageError):
+            return False
+    with _TEAM_AIDEN_GEMINI_CACHE_LOCK:
+        if db_and_wal_signature(db) == fingerprint[1]:
+            _TEAM_AIDEN_GEMINI_CACHE.update(fp=fingerprint, enabled=enabled)
+    return enabled
+
+
+def set_team_aiden_gemini_enabled(enabled, data_dir=None):
+    if not isinstance(enabled, bool):
+        raise ValueError('enabled 必须是布尔值')
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    storage.set_kv(base, TEAM_AIDEN_GEMINI_KV_KEY, {'enabled': enabled, 'updated_at': time.time()})
+    with _TEAM_AIDEN_GEMINI_CACHE_LOCK:
+        _TEAM_AIDEN_GEMINI_CACHE['fp'] = None
+    return enabled
+
+
+def get_team_aiden_gemini_status(data_dir=None):
+    """Report local prerequisites without starting a process or probing the gateway."""
+    enabled = get_team_aiden_gemini_enabled(data_dir)
+    gateway_configured = bool(app_server_bridge._read_aiden_gw_config())
+    try:
+        codex_cli_available = bool(app_server_bridge.resolve_codex_cli())
+    except (app_server_bridge.BridgeError, OSError):
+        codex_cli_available = False
+    available = gateway_configured and codex_cli_available
+    reason = ''
+    if not gateway_configured:
+        reason = '本机未配置 Aiden 网关。'
+    elif not codex_cli_available:
+        reason = '本机找不到 Codex CLI。'
+    return {
+        'enabled': enabled,
+        'available': available,
+        'active': enabled and available,
+        'gateway_configured': gateway_configured,
+        'codex_cli_available': codex_cli_available,
+        'model': app_server_bridge.AIDEN_GEMINI_MODEL,
+        'wire_model': app_server_bridge.AIDEN_NEON_MODEL,
+        'reason': reason,
+    }
 
 
 def _antigravity_sidecar_configured(gemini_home=None):
