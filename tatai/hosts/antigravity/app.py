@@ -1103,6 +1103,13 @@ _ARCHIVING_BG_INFLIGHT = {}
 _UNARCHIVING_BG_INFLIGHT = set()
 _UNARCHIVE_BG_ATTEMPTED_AT = {}
 _MAX_ARCHIVED_BG_CACHE = 512
+_ARCHIVE_RPC_PATHS = (
+    '/product.v1.ConversationService/UpdateConversation',
+    '/jetski.product.v1.ConversationService/UpdateConversation',
+)
+_ARCHIVE_RPC_PATH_BY_PORT = {}
+_ARCHIVE_WARN_LAST_AT = {}
+_ARCHIVE_WARN_INTERVAL = 60.0
 
 
 def _discover_all_daemon_hubs(*, gemini_home=None, home=None, preferred_port=None):
@@ -1216,31 +1223,95 @@ def cancel_antigravity_invocation(
     return False
 
 
+def _ordered_archive_paths(http_port):
+    with _bg_archive_lock:
+        cached = _ARCHIVE_RPC_PATH_BY_PORT.get(http_port)
+    if cached in _ARCHIVE_RPC_PATHS:
+        return (cached, *(p for p in _ARCHIVE_RPC_PATHS if p != cached))
+    return _ARCHIVE_RPC_PATHS
+
+
+def _remember_archive_path(http_port, rpc_path):
+    with _bg_archive_lock:
+        if http_port not in _ARCHIVE_RPC_PATH_BY_PORT and len(_ARCHIVE_RPC_PATH_BY_PORT) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_RPC_PATH_BY_PORT.pop(next(iter(_ARCHIVE_RPC_PATH_BY_PORT)), None)
+        _ARCHIVE_RPC_PATH_BY_PORT[http_port] = rpc_path
+
+
+def _warn_archive_failure(native_id, archived, hub_count, detail):
+    now = time.monotonic()
+    key = (native_id, bool(archived))
+    with _bg_archive_lock:
+        last_at = _ARCHIVE_WARN_LAST_AT.get(key)
+        if last_at is not None and now - last_at < _ARCHIVE_WARN_INTERVAL:
+            return
+        if key not in _ARCHIVE_WARN_LAST_AT and len(_ARCHIVE_WARN_LAST_AT) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_WARN_LAST_AT.pop(next(iter(_ARCHIVE_WARN_LAST_AT)), None)
+        _ARCHIVE_WARN_LAST_AT[key] = now
+    logging.getLogger(__name__).warning(
+        'UpdateConversation(archived=%s) failed for %s across %d hub(s): %s',
+        bool(archived),
+        native_id,
+        hub_count,
+        detail,
+    )
+
+
 def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_home, timeout):
+    import socket
+    from urllib import error as urllib_error
     from urllib import request as urllib_request
 
     hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
+    if not hubs:
+        return False
     body = json.dumps({
         'conversationId': native_id,
         'annotations': {'archived': archived},
     }).encode('utf-8')
+    attempted_hubs = 0
+    last_error = None
     for hub in hubs:
-        req = urllib_request.Request(
-            f"http://127.0.0.1:{hub['http_port']}/product.v1.ConversationService/UpdateConversation",
-            data=body,
-            headers={
-                'Content-Type': 'application/json',
-                'Connect-Protocol-Version': '1',
-                'x-antigravity-csrf-token': hub['csrf_token'],
-            },
-            method='POST',
-        )
-        try:
-            with urllib_request.urlopen(req, timeout=timeout) as resp:
-                if 200 <= resp.status < 300:
-                    return True
-        except Exception:
+        http_port = hub.get('http_port')
+        csrf_token = (hub.get('csrf_token') or '').strip()
+        if not http_port or not csrf_token:
             continue
+        attempted_hubs += 1
+        headers = {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-codeium-csrf-token': csrf_token,
+            'x-antigravity-csrf-token': csrf_token,
+        }
+        for rpc_path in _ordered_archive_paths(http_port):
+            req = urllib_request.Request(
+                f'http://127.0.0.1:{http_port}{rpc_path}',
+                data=body,
+                headers=headers,
+                method='POST',
+            )
+            try:
+                with urllib_request.urlopen(req, timeout=timeout) as resp:
+                    status = getattr(resp, 'status', 200)
+                    if 200 <= status < 300:
+                        _remember_archive_path(http_port, rpc_path)
+                        return True
+                    last_error = f'port={http_port} path={rpc_path} status={status}'
+            except Exception as exc:
+                if isinstance(exc, urllib_error.HTTPError):
+                    last_error = f'port={http_port} path={rpc_path} status={exc.code} error={exc}'
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                else:
+                    last_error = f'port={http_port} path={rpc_path} error={exc}'
+                reason = getattr(exc, 'reason', None)
+                if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)):
+                    break
+                continue
+    if attempted_hubs > 0:
+        _warn_archive_failure(native_id, archived, attempted_hubs, last_error or 'unknown error')
     return False
 
 
