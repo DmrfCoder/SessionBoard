@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -22,7 +23,14 @@ MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60
 POLL_INTERVAL = 1.0
 UNREACHABLE_GRACE = 60
+BOARD_QUESTION_UNREACHABLE_GRACE = 15 * 60
 REREGISTER_EVENTS = {'PreToolUse'}
+AUTH_REJECTIONS = ('HTTP 401', 'HTTP 403')
+BOARD_TRANSCRIPT_MARKERS = (
+    b'<session-board-request>', b'<session-board-followup>',
+    b'<session-board-interaction>', b'<tower-team-context>',
+    '【看板追问】'.encode(), '【看板新会话】'.encode(),
+)
 LONG_EVENTS = {'PreToolUse'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 LONG_TIMEOUT = 62 * 60
@@ -80,8 +88,7 @@ def budget(event_name, raw):
     if event_name == 'PreToolUse':
         try:
             parsed = json.loads(raw)
-            tool = ((parsed.get('toolCall') or {}).get('name') or '') if isinstance(parsed, dict) else ''
-            if tool == 'ask_question':
+            if _is_blocking_question_hook(event_name, parsed):
                 return LONG_TIMEOUT
         except ValueError:
             pass
@@ -99,6 +106,56 @@ def _is_blocking_question_hook(event_name, payload):
         or ''
     )
     return tool_name == 'ask_question'
+
+
+def _open_nonblocking(path, flags):
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
+def _is_board_session_payload(payload):
+    if not isinstance(payload, dict):
+        return False
+    if any(payload.get(key) for key in ('cliRunner', 'launchId', 'rootSessionId')):
+        return True
+    transcript = payload.get('transcriptPath')
+    if not isinstance(transcript, str) or not transcript:
+        return False
+    try:
+        # A hook payload can carry a stale path or refer to a non-regular file.
+        with open(transcript, 'rb', opener=_open_nonblocking) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            head = stream.read(64 * 1024)
+            if any(marker in head for marker in BOARD_TRANSCRIPT_MARKERS):
+                return True
+            if info.st_size <= len(head):
+                return False
+            stream.seek(max(0, info.st_size - 256 * 1024))
+            tail = stream.read(256 * 1024)
+            return any(marker in tail for marker in BOARD_TRANSCRIPT_MARKERS)
+    except (OSError, ValueError):
+        return False
+
+
+def _read_token(data_dir):
+    try:
+        return (data_dir / 'token').read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
+def _post_with_token_refresh(path, payload, token, data_dir, timeout, parent):
+    try:
+        return _post(path, payload, token, timeout=timeout), token
+    except Exception as exc:
+        if not str(exc).endswith(AUTH_REJECTIONS):
+            raise
+        fresh = _read_token(data_dir)
+        if (not fresh or fresh == token or os.getppid() != parent
+                or (data_dir / 'service-disabled.json').is_file()):
+            raise
+        return _post(path, payload, fresh, timeout=timeout), fresh
 
 
 def _enrich_payload(raw, explicit):
@@ -149,10 +206,10 @@ def _post(path, payload, token, timeout=3.0):
         client.close()
 
 
-def _sleep_watch(seconds, parent, deadline):
+def _sleep_watch(seconds, parent, deadline, data_dir):
     until = min(deadline, time.monotonic() + seconds)
     while True:
-        if os.getppid() != parent:
+        if os.getppid() != parent or (data_dir / 'service-disabled.json').is_file():
             return False
         remaining = until - time.monotonic()
         if remaining <= 0:
@@ -165,60 +222,49 @@ def _wait_for(ticket, token, parent, data_dir, payload=None, deadline=None):
         deadline = time.monotonic() + MAX_WAIT
     last_ok = time.monotonic()
     event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
-    while time.monotonic() < deadline:
-        if os.getppid() != parent:
+    board_question = _is_blocking_question_hook(event_name, payload) and _is_board_session_payload(payload)
+    grace = BOARD_QUESTION_UNREACHABLE_GRACE if board_question else UNREACHABLE_GRACE
+    disabled = data_dir / 'service-disabled.json'
+    request = {'ticket': ticket}
+    if event_name in REREGISTER_EVENTS:
+        request['replay'] = True
+    while time.monotonic() < min(deadline, last_ok + grace):
+        if os.getppid() != parent or disabled.is_file():
             return None
+        timeout = min(5.0, max(0.01, deadline - time.monotonic()))
         try:
-            req = {'ticket': ticket}
-            if event_name in REREGISTER_EVENTS:
-                req['replay'] = True
-            value = _post(
-                '/internal/antigravity-hooks/wait',
-                req,
-                token,
-                timeout=min(5.0, max(0.5, deadline - time.monotonic())),
+            value, token = _post_with_token_refresh(
+                '/internal/antigravity-hooks/wait', request, token, data_dir, timeout, parent,
             )
-            last_ok = time.monotonic()
-        except Exception as exc:
-            if str(exc).endswith(('HTTP 400', 'HTTP 403')):
-                return None
-            if time.monotonic() - last_ok > UNREACHABLE_GRACE:
-                return None
-            try:
-                token = (data_dir / 'token').read_text().strip() or token
-            except (OSError, UnicodeError):
-                pass
-            if not _sleep_watch(POLL_INTERVAL, parent, deadline):
-                return None
-            continue
-        if value.get('lost') and event_name in REREGISTER_EVENTS and isinstance(payload, dict):
-            try:
-                again = _post(
-                    '/internal/antigravity-hooks',
-                    payload,
-                    token,
-                    timeout=min(5.0, max(0.5, deadline - time.monotonic())),
-                )
-            except Exception:
-                if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+            if value.get('lost'):
+                if event_name not in REREGISTER_EVENTS:
                     return None
-                continue
-            if isinstance(again.get('output'), dict):
-                return again['output']
-            wait = again.get('wait')
-            if not (isinstance(wait, dict) and isinstance(wait.get('ticket'), str)):
+                if os.getppid() != parent or disabled.is_file() or time.monotonic() >= deadline:
+                    return None
+                again, token = _post_with_token_refresh(
+                    '/internal/antigravity-hooks', payload, token, data_dir,
+                    min(5.0, max(0.01, deadline - time.monotonic())), parent,
+                )
+                if isinstance(again.get('output'), dict):
+                    return again['output']
+                wait = again.get('wait')
+                if isinstance(wait, dict) and isinstance(wait.get('ticket'), str) and wait['ticket']:
+                    request['ticket'] = wait['ticket']
+                    last_ok = time.monotonic()
+                elif not board_question:
+                    return None
+                # A lost ticket is still unavailable until registration succeeds.
+            else:
+                last_ok = time.monotonic()
+                if value.get('done'):
+                    return value.get('output') if isinstance(value.get('output'), dict) else None
+                if isinstance(value.get('ticket'), str):
+                    request['ticket'] = value['ticket']
+        except Exception as exc:
+            if str(exc).endswith(('HTTP 400',) + AUTH_REJECTIONS):
                 return None
-            ticket = wait['ticket']
-            if not _sleep_watch(POLL_INTERVAL, parent, deadline):
-                return None
-            continue
-        if value.get('lost'):
-            return None
-        if not value.get('done') and isinstance(value.get('ticket'), str):
-            ticket = value['ticket']
-        if value.get('done'):
-            return value.get('output') if isinstance(value.get('output'), dict) else None
-        if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+            token = _read_token(data_dir) or token
+        if not _sleep_watch(POLL_INTERVAL, parent, deadline, data_dir):
             return None
     return None
 
@@ -230,10 +276,7 @@ def _try_fast_path(raw, explicit, event_name, parent, data_dir):
       - `handled=False`: token missing, payload skipped, or server unreachable; fall back to subprocess.
       - `handled=True`: fast-path completed (emit `output_bytes` or default pass-through).
     """
-    try:
-        token = (data_dir / 'token').read_text().strip()
-    except (OSError, UnicodeError):
-        return False, None, None
+    token = _read_token(data_dir)
     if not token:
         return False, None, None
     payload = _enrich_payload(raw, explicit)
@@ -245,12 +288,14 @@ def _try_fast_path(raw, explicit, event_name, parent, data_dir):
     else:
         timeout = BLOCKING_POST_TIMEOUT if effective_event in DECISION_EVENTS else DEFAULT_POST_TIMEOUT
     try:
-        value = _post('/internal/antigravity-hooks', payload, token, timeout=timeout)
+        value, token = _post_with_token_refresh(
+            '/internal/antigravity-hooks', payload, token, data_dir, timeout, parent,
+        )
     except Exception as exc:
         # Ordinary timed-out POSTs must not replay; blocking questions need the
         # runtime's retry loop to keep waiting for the user's answer.
         if (isinstance(exc, (TimeoutError, socket.timeout))
-                and not _is_blocking_question_hook(effective_event, payload)) or str(exc).endswith(('HTTP 400', 'HTTP 403')):
+                and not _is_blocking_question_hook(effective_event, payload)) or str(exc).endswith(('HTTP 400',) + AUTH_REJECTIONS):
             return True, None, type(exc).__name__
         return False, None, None
     if not isinstance(value, dict):
@@ -335,7 +380,8 @@ def main():
         pending_input = raw
         while True:
             remaining = deadline - time.monotonic()
-            if os.getppid() != parent or remaining <= 0:
+            if (os.getppid() != parent or remaining <= 0
+                    or (data_dir / 'service-disabled.json').is_file()):
                 child.kill()
                 child.communicate()
                 emit(default_bytes(event_name))

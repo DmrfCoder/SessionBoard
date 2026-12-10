@@ -38,7 +38,7 @@ from tatai.storage.wal_keeper import db_and_wal_signature
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
-BOARD_REQUEST_RE = re.compile(r'\n<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>\n')
+BOARD_REQUEST_RE = re.compile(r'<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>')
 BOARD_INTERACTION_RE = re.compile(r'^\s*<session-board-interaction>.*?</session-board-interaction>\n?', re.DOTALL)
 AUTO_NUDGE_TAG = '<session-board-auto-nudge>'
 BOARD_QUESTION_ANSWER_MARKER = '用户在会话看板已回答你的提问'
@@ -455,6 +455,20 @@ def _record_board_followup(record, request_id=None):
         if cleaned:
             return extract_board_followup(cleaned, request_id=request_id)
     return None, None
+
+
+def _record_has_board_initiation(record):
+    if not isinstance(record, dict) or record.get('type') not in {'USER_INPUT', 'SYSTEM_MESSAGE'}:
+        return False
+    content = record.get('content')
+    if isinstance(content, str):
+        if content.lstrip().startswith('【看板新会话】') or BOARD_REQUEST_RE.search(content):
+            return True
+        _, opening, team_context = content.partition('<tower-team-context>')
+        if opening and ('</tower-team-context>' in team_context or '<tower-archive-policy>' in team_context):
+            return True
+    followup, request_id = _record_board_followup(record)
+    return followup is not None or bool(request_id)
 
 
 def _clean_board_title(text):
@@ -2569,9 +2583,11 @@ def _compute_transcript_meta(chosen, st):
             if (
                 record.get('step_index') == 0
                 and record.get('source') != 'USER_EXPLICIT'
-                and _record_board_followup(record)[0] is None
+                and not _record_has_board_initiation(record)
             ):
                 is_subagent = True
+        elif idx < 10 and is_subagent and _record_has_board_initiation(record):
+            is_subagent = False
         if found_title is None and idx < 30:
             followup, _ = _record_board_followup(record)
             if followup is not None:
@@ -3467,9 +3483,9 @@ def is_subagent_transcript(path):
                 isinstance(record, dict)
                 and record.get('step_index') == 0
                 and record.get('source') != 'USER_EXPLICIT'
-                and _record_board_followup(record)[0] is None
+                and not _record_has_board_initiation(record)
             ):
-                result = True
+                result = not is_board_initiated_transcript(chosen)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if stamp is not None:
@@ -3914,6 +3930,40 @@ def pending_desktop_question(path):
 
 _board_turn_cache = OrderedDict()
 _BOARD_TURN_CACHE_MAX = 4096
+
+
+@lru_cache(maxsize=4096)
+def _board_initiated_transcript(path, stamp):
+    try:
+        with open(path, 'rb') as stream:
+            for _ in range(10):
+                line = stream.readline()
+                if not line:
+                    break
+                try:
+                    record = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if _record_has_board_initiation(record):
+                    return True
+                if (isinstance(record, dict) and record.get('type') == 'USER_INPUT'
+                        and record.get('source') in ('USER_EXPLICIT', None)):
+                    return False
+    except OSError:
+        return False
+    return False
+
+
+def is_board_initiated_transcript(path):
+    """Recover board ownership using the first ten records of the conversation."""
+    try:
+        chosen = preferred_transcript(path)
+        if chosen is None:
+            return False
+        st = chosen.stat()
+    except OSError:
+        return False
+    return _board_initiated_transcript(chosen, (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 
 
 def last_turn_is_board_followup(path):

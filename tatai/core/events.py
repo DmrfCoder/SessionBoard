@@ -22,6 +22,7 @@ from tatai.core.hook_spool import replay_pending_spool
 from tatai.core.permissions import PermissionSettings
 from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
+from tatai.hosts.antigravity.state import get_team_aiden_gemini_enabled
 from tatai.hosts.claude.state import claude_waits
 from tatai.storage import db, db_path, wal_keeper
 
@@ -353,7 +354,7 @@ def board_signature(board, *, transcript_snapshot=None):
         )
         if outbox_stamps else ''
     )
-    agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
+    agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected(), get_team_aiden_gemini_enabled()]
     approvals = getattr(board, 'approvals', None)
     approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
     perms = getattr(board, 'permissions', None)

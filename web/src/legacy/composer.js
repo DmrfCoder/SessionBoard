@@ -292,6 +292,7 @@ function nudgeMissingQuestionCard(){
 function antigravityStateText(task){
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length&&typeof isQuestionDismissed==='function'&&isQuestionDismissed())return '已收起待回答问题卡片，可点击右侧重新展开作答。';
+  if(questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board===true))return 'Antigravity 正在等待回答，可直接在看板的问题框中选择或填写。';
   if(questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true)))return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
   if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Antigravity'});
   if((task?.desktop_awaiting_question||questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true))&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
@@ -1111,8 +1112,10 @@ function renderComposer(task){
     renderClaudeComposer(task,action);
   }
   const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
+  const canContinueFromDesktop=questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board===true);
   const questionTitleHost=allDesktopOnly?(questionGroups[0]?.kind==='antigravity'?'Antigravity':questionGroups[0]?.kind==='claude'?'Claude App':'App'):providerName(task?.provider);
-  $('question-title').textContent=questionTitleHost+(allDesktopOnly?' 正在桌面端等待你的回答':' 正在等待你的回答');
+  if(canContinueFromDesktop)$('question-title').textContent='可直接在看板回答';
+  else $('question-title').textContent=questionTitleHost+(allDesktopOnly?' 正在桌面端等待你的回答':' 正在等待你的回答');
   const confirmation=confirmationBySession.get(selected);
   $('confirm-before').checked=!!confirmation?.enabled;
   $('confirm-before').disabled=!task||!!confirmation?.loading;

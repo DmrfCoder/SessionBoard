@@ -14,7 +14,7 @@ from tatai.core.approvals.store import ApprovalStore
 from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
 from tatai.hosts.antigravity.app import direct_bridge_available
-from tatai.hosts.antigravity.state import _antigravity_sidecar_configured, get_antigravity_transport_mode
+from tatai.hosts.antigravity.state import _antigravity_sidecar_configured, get_antigravity_transport_mode, get_team_aiden_gemini_status
 from tatai.hosts.codex import app as codex_app
 from tatai.web.handlers.admin import read_app_prefs_readonly
 from tatai.web.handlers.codex import _is_app_bridge
@@ -363,6 +363,7 @@ def build_summary(board):
             'antigravity': {
                 'status': 'hooks_observed' if host_sessions['antigravity'] else ('plugin_enabled' if agy_plugin_enabled else 'not_connected'),
                 'transport_mode': agy_mode,
+                'team_aiden_gemini': get_team_aiden_gemini_status(),
                 'plugin_enabled': agy_plugin_enabled,
                 'sidecar_connected': agy_sidecar_connected,
                 'sidecar_configured': agy_sidecar_configured,

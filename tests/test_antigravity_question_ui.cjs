@@ -135,6 +135,7 @@ test('renderQuestions renders desktop_only question cards read-only with notice 
   assert.equal(nodes1.filter((n) => n.tag === 'button').length, 0);
   const notices1 = nodes1.filter((n) => n.className === 'question-notice').map((n) => n.textContent);
   assert.ok(notices1.includes('该提问已进入 Antigravity 桌面端原窗口等待点击确认；在桌面端选择后看板会自动同步继续。'));
+  assert.equal(nodes1.some((n) => n.className.includes('question-app-location')), false);
 
   const fVisible = createQuestionFixture({openAppHidden: false, groups: desktopGroups});
   fVisible.scope.renderQuestions();
@@ -144,6 +145,34 @@ test('renderQuestions renders desktop_only question cards read-only with notice 
   assert.equal(openButtons[0].textContent, '在 Antigravity 中打开并作答');
   openButtons[0].click();
   assert.equal(fVisible.$('open-app').clicked, 1);
+});
+
+test('read-only desktop question renders App location as plain text', () => {
+  const title = '<img src=x onerror=alert(1)>';
+  const nativeId = '<b>native-id</b>';
+  const f = createQuestionFixture({groups: [{
+    kind: 'antigravity',
+    id: 'desktop-699',
+    desktop_only: true,
+    can_continue_from_board: false,
+    app_title: title,
+    native_session_id: nativeId,
+    app_archived: true,
+    questions: [{id: 'q0', question: '继续？', options: [{label: '确认'}]}],
+  }]});
+  f.scope.renderQuestions();
+
+  const nodes = walk(f.$('question-forms'));
+  const location = nodes.find((n) => n.className.includes('question-app-location'));
+  assert.ok(location);
+  assert.deepEqual(walk(location).slice(1).map((n) => n.textContent), [
+    `App 内标题：${title}`,
+    `底层会话 ID：${nativeId}`,
+    '该子会话此前已自动归档；若侧边栏未显示请先查看已归档列表，App 恢复在线后将自动取消隐藏。',
+  ]);
+  assert.ok(nodes.every((n) => n.innerHTML === undefined && n.tag !== 'img' && n.tag !== 'b'));
+  assert.equal(nodes.find((n) => n.tag === 'input').disabled, true);
+  assert.equal(nodes.some((n) => n.type === 'submit'), false);
 });
 
 test('renderComposer preserves desktop-only question title instead of overwriting it', () => {
@@ -433,7 +462,7 @@ test('question panel markup and CSS provide sticky header, close button, scrolli
   assert.match(html, /<div class="composer-toolbar" id="composer-toolbar">[\s\S]*?<div class="followup-state" id="followup-state" role="status"><\/div><button class="retry-turn-btn" id="retry-turn-btn" type="button" hidden>重试<\/button><button class="reopen-question-btn" id="reopen-question-btn" type="button" hidden>展开待回答问题<\/button>/);
 });
 
-test('renderQuestions renders desktop_only question cards interactively when can_continue_from_board is true', async () => {
+test('desktop App takeover card supports single and multiple choices, custom answers, and submission', async () => {
   const posted = [];
   const reconciliations = [];
   const groups = [{
@@ -442,7 +471,10 @@ test('renderQuestions renders desktop_only question cards interactively when can
     turn_id: 'desktop-699',
     desktop_only: true,
     can_continue_from_board: true,
-    questions: [{id: 'q0', question: '选择哪个方案？', multi: false, options: [{label: '方案 A'}, {label: '方案 B'}]}],
+    questions: [
+      {id: 'q0', question: '选择哪个方案？', multi: false, options: [{label: '方案 A'}, {label: '方案 B'}]},
+      {id: 'q1', question: '包含哪些产物？', multi: true, options: [{label: '安装包'}, {label: '校验和'}]},
+    ],
   }];
   const f = createInteractiveQuestionFixture({
     provider: 'antigravity',
@@ -454,22 +486,47 @@ test('renderQuestions renders desktop_only question cards interactively when can
     posted.push({url, body: JSON.parse(opts.body)});
     return {ok: true, text: async () => JSON.stringify({ok: true, resolved: true, notice: '答案已提交，已自动继承上下文继续执行'})};
   };
-  f.scope.renderQuestions();
+  const takeoverNotice = '提交后看板会自动取消原桌面弹窗并在当前会话继续执行';
+  for (const [mode, expectedNotice] of [
+    ['cli', '提交后看板会自动继承上下文在当前会话继续执行'],
+    ['app_sidecar', takeoverNotice],
+    ['app_direct', takeoverNotice],
+  ]) {
+    groups[0].desktop_continue_mode = mode;
+    f.scope.renderQuestions();
+    const notice = walk(f.$('question-forms')).find((n) => n.className === 'question-notice');
+    assert.equal(notice.textContent, expectedNotice);
+  }
 
-  assert.equal(f.$('question-title').textContent, 'Antigravity 正在等待你的回答');
+  assert.equal(f.$('question-title').textContent, '可直接在看板回答');
+  f.scope.renderComposer(f.task);
+  assert.equal(f.$('question-title').textContent, '可直接在看板回答');
+  assert.equal(f.$('followup-state').textContent, 'Antigravity 正在等待回答，可直接在看板的问题框中选择或填写。');
   const nodes = walk(f.$('question-forms'));
   const radios = nodes.filter((n) => n.tag === 'input' && n.type === 'radio');
+  const checkboxes = nodes.filter((n) => n.tag === 'input' && n.type === 'checkbox');
+  const textareas = nodes.filter((n) => n.tag === 'textarea');
   assert.equal(radios.length, 2);
-  for (const r of radios) assert.equal(r.disabled, false);
+  assert.equal(checkboxes.length, 2);
+  assert.equal(textareas.length, 2);
+  const submit = nodes.find((n) => n.tag === 'button' && n.type === 'submit');
+  assert.equal(submit.textContent, '提交答案并继续');
+  for (const control of [...radios, ...checkboxes, ...textareas, submit]) assert.equal(control.disabled, false);
 
   radios[0].checked = true;
   radios[0].listeners.get('change')();
+  for (const checkbox of checkboxes) {
+    checkbox.checked = true;
+    checkbox.listeners.get('change')();
+  }
+  textareas[1].value = '更新日志';
+  textareas[1].listeners.get('input')();
   const form = nodes.find((n) => n.tag === 'form');
   await form.listeners.get('submit')({preventDefault() {}});
   assert.equal(posted.length, 1);
   assert.equal(posted[0].url, `/api/sessions/${f.task.session_id}/questions`);
   assert.equal(posted[0].body.question_id, 'desktop-699');
-  assert.deepEqual(posted[0].body.answers, {q0: '方案 A'});
+  assert.deepEqual(posted[0].body.answers, {q0: '方案 A', q1: '安装包、校验和、更新日志'});
   assert.deepEqual(reconciliations, [true]);
   assert.equal(f.scope.isDesktopQuestionAnswered(f.task.session_id, 'desktop-699'), true);
   assert.equal(f.scope.isQuestionAnsweredLocally(f.task.session_id, 'desktop-699'), true);

@@ -1085,9 +1085,11 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             ],
         )
         with patch.object(team_orchestrator, 'mark_claude_stopped') as claude_stop, \
-             patch.object(team_orchestrator, 'interrupt_app_turn') as codex_stop:
+             patch.object(team_orchestrator, 'interrupt_app_turn') as codex_stop, \
+             patch('tatai.core.dispatch.wake_worktree_waiters') as wake_waiters:
             res = team_orchestrator.interrupt_team_session(self.board, sid)
         self.assertTrue(res['ok'])
+        wake_waiters.assert_called_once_with(self.board)
         b1.interrupt.assert_called_once_with()
         b2.interrupt.assert_called_once_with()
         b3.interrupt.assert_called_once_with()

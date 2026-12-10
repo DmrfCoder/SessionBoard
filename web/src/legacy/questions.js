@@ -139,6 +139,7 @@ function renderQuestions({preserveDismissal=false}={}){
     const firstKind=questionGroups[0]?.kind;
     const titleHost=firstKind==='antigravity'?'Antigravity':firstKind==='claude'?'Claude App':'App';
     if(allDesktopOnly)titleEl.textContent=titleHost+' 正在桌面端等待你的回答';
+    else if(questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board===true))titleEl.textContent='可直接在看板回答';
     else if(typeof providerName==='function')titleEl.textContent=providerName(tasks.find(task=>task.session_id===selected)?.provider)+' 正在等待你的回答'
   }
   for(const group of questionGroups){
@@ -253,6 +254,20 @@ function renderQuestions({preserveDismissal=false}={}){
       notice.className='question-notice';
       notice.textContent='该提问已进入 '+hostLabel+' 桌面端原窗口等待点击确认；在桌面端选择后看板会自动同步继续。';
       form.append(notice);
+      const locationLines=[];
+      if(group.app_title)locationLines.push('App 内标题：'+group.app_title);
+      if(group.native_session_id)locationLines.push('底层会话 ID：'+group.native_session_id);
+      if(group.app_archived===true)locationLines.push('该子会话此前已自动归档；若侧边栏未显示请先查看已归档列表，App 恢复在线后将自动取消隐藏。');
+      if(locationLines.length){
+        const locationInfo=document.createElement('div');
+        locationInfo.className='question-notice question-app-location';
+        for(const line of locationLines){
+          const detail=document.createElement('div');
+          detail.textContent=line;
+          locationInfo.append(detail)
+        }
+        form.append(locationInfo)
+      }
       if(!$('open-app')?.hidden){
         const openBtn=document.createElement('button');
         openBtn.type='button';
@@ -269,7 +284,9 @@ function renderQuestions({preserveDismissal=false}={}){
       submit.textContent=retry?'重试提交答案':sending?.state==='sending'?'提交中…':sending?('已提交 · 等待 '+hostLabel+' 同步'):'提交答案并继续';
       const notice=document.createElement('div');
       notice.className='question-notice';
-      notice.textContent=sending?.notice||(continueFromDesktop?'提交后看板会自动继承上下文在当前会话继续执行':'');
+      const continueViaApp=group.desktop_continue_mode==='app_direct'||group.desktop_continue_mode==='app_sidecar';
+      if(sending?.notice)notice.textContent=sending.notice;
+      else if(continueFromDesktop)notice.textContent=continueViaApp?'提交后看板会自动取消原桌面弹窗并在当前会话继续执行':'提交后看板会自动继承上下文在当前会话继续执行';
       form.append(submit,notice);
       form.addEventListener('submit',async event=>{
         event.preventDefault();

@@ -78,11 +78,15 @@ from tatai.hosts.antigravity.app import (
     wake_antigravity_app,
 )
 from tatai.hosts.antigravity.state import (
+    active_antigravity_desktop_takeover,
+    antigravity_desktop_dispatch_lock,
+    antigravity_desktop_takeovers,
     antigravity_launches,
     antigravity_sidecar,
     antigravity_stops,
     antigravity_waits,
     get_antigravity_transport_mode,
+    get_team_aiden_gemini_enabled,
 )
 from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravity_followup
 from tatai.hosts.claude.hooks import mark_claude_stopped
@@ -545,7 +549,7 @@ def _is_auto_resumable(state, now):
     return False
 
 
-def _required_native_hosts_for_checkpoint(cfg, cp):
+def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
     """Return native desktop hosts that must be connected before auto-resuming `cp`."""
     if not isinstance(cfg, dict) or not isinstance(cp, dict):
         return []
@@ -574,6 +578,13 @@ def _required_native_hosts_for_checkpoint(cfg, cp):
             if host not in required:
                 required.append(host)
         elif host == 'antigravity' and (harness == 'app' or (harness == 'auto' and agy_mode == 'app')):
+            workflow_actor = bool(
+                str(root_req_id or cp.get('workflow_turn_id') or '').startswith('workflow_')
+                and cfg.get('mode') == 'dynamic'
+                and rid in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
+            )
+            if _apply_aiden_gemini_override(role, workflow_actor=workflow_actor).get('host') == 'codex':
+                continue
             if host not in required:
                 required.append(host)
     return required
@@ -1007,7 +1018,7 @@ def reconcile_interrupted_team_sessions(board):
 
         if can_auto_resume:
             attempt_no = len(recent_attempts) + 1
-            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight)
+            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id)
             roles_by_id = {r['id']: r for r in teams.active_roles(cfg)}
             resume_rid = inflight.get('dynamic_resume_role_id')
             if not resume_rid and isinstance(inflight.get('pending_stage_plan'), list):
@@ -3234,6 +3245,48 @@ def compose_agy_model_effort(model, effort, orig_effort=None):
     return model, orig_effort if orig_effort is not None else original_level
 
 
+def _is_antigravity_gemini_role(role):
+    model = str(role.get('model') or '').strip().lower()
+    return role.get('host') == 'antigravity' and model.startswith('gemini-')
+
+
+def _extract_antigravity_effort(model, effort):
+    suffix = str(model or '').rsplit('-', 1)[-1]
+    effort = teams.normalize_delegate_effort(effort) or teams.normalize_delegate_effort(suffix)
+    return {'minimal': 'low', 'max': 'xhigh'}.get(effort, effort or 'medium')
+
+
+def _apply_aiden_gemini_override(role, *, effort_override=None, workflow_actor=False, ensure_running=True):
+    if (
+        workflow_actor or not _is_antigravity_gemini_role(role)
+        or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
+        or not get_team_aiden_gemini_enabled()
+    ):
+        return role
+
+    if not _is_codex_cli_available():
+        if app_server_bridge._read_aiden_gw_config() and not app_server_bridge.is_aiden_model_in_cooldown(
+            app_server_bridge.AIDEN_GEMINI_MODEL,
+        ):
+            return dict(role, aiden_gemini_unavailable_reason='codex_cli_unavailable')
+        return role
+    route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
+    if not route['available']:
+        reason = route['reason']
+        if reason in {'no_aiden_gw', 'cooldown', 'excluded'}:
+            return role
+        return dict(role, aiden_gemini_unavailable_reason=reason)
+
+    effort = teams.normalize_delegate_effort(effort_override) or role.get('aiden_gemini_review_effort') or role.get('effort')
+    return dict(
+        role, host='codex', harness='cli', model=route['model'],
+        effort=_extract_antigravity_effort(role.get('model'), effort),
+        aiden_gemini_origin_host=role['host'], aiden_gemini_origin_harness=role.get('harness'),
+        aiden_gemini_origin_model=role['model'], aiden_gemini_origin_effort=role.get('effort'),
+        aiden_route_tier=route['tier'],
+    )
+
+
 def apply_step_effort_override(role, effort_override):
     """Resolve the role specification for this order without editing the catalog role."""
     effective = dict(role)
@@ -4120,6 +4173,7 @@ def _await_worker_completion(
                 f_stopped = fstate.get('stopped')
                 w_provider = wtask.get('provider')
                 desktop_question = bool(wtask.get('desktop_awaiting_question'))
+                desktop_takeover = active_antigravity_desktop_takeover(board, worker_sid)
                 w_native_id = str(wtask.get('native_session_id') or '').strip()
                 activity_marker = (
                     wtask.get('last_activity_at'),
@@ -4130,7 +4184,8 @@ def _await_worker_completion(
             if activity_marker != last_activity_marker:
                 last_activity_marker = activity_marker
                 idle_elapsed = 0.0
-            if waiting_human and desktop_question and not _has_active_human_wait(board, worker_sid):
+            if (waiting_human and desktop_question and not desktop_takeover
+                    and not _has_active_human_wait(board, worker_sid)):
                 passive_human_wait_secs += dt
                 if w_provider == 'antigravity' and passive_human_wait_secs >= next_passive_probe_secs:
                     next_passive_probe_secs = passive_human_wait_secs + PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
@@ -4165,7 +4220,13 @@ def _await_worker_completion(
                 raise RuntimeError('当前角色长时间无响应（已超时）')
             if active_elapsed > WORKER_STEP_TIMEOUT or (deadline is not None and now_m >= deadline):
                 raise RuntimeError('当前角色执行超时')
-            if f_status == 'failed':
+            if desktop_takeover:
+                (cancel_event or stop_event).wait(0.35)
+                continue
+            restored_ag_desktop_q = (
+                w_provider == 'antigravity' and waiting_human and desktop_question and not f_stopped
+            )
+            if f_status == 'failed' and not restored_ag_desktop_q:
                 if f_stopped or stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
                 raise RuntimeError(f_err or '子角色执行失败')
@@ -4180,9 +4241,11 @@ def _await_worker_completion(
                 waiting_relay_since = None
             f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
             if is_root_worker:
-                still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
+                still_busy = f_busy or restored_ag_desktop_q or (
+                    w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'}
+                )
             else:
-                still_busy = (t_status == 'running') or f_busy
+                still_busy = (t_status == 'running') or f_busy or restored_ag_desktop_q
             if not still_busy:
                 if after_settle is None:
                     return
@@ -4223,6 +4286,8 @@ def _role_routing_metadata(role, phase_label=''):
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'aiden_route_tier': role['aiden_route_tier']} if role.get('aiden_route_tier') else {}),
         **({'aiden_fallback_from': role['aiden_fallback_from']} if role.get('aiden_fallback_from') else {}),
+        **({'aiden_gemini_origin_host': role['aiden_gemini_origin_host']} if role.get('aiden_gemini_origin_host') else {}),
+        **({'aiden_gemini_fallback_from': role['aiden_gemini_fallback_from']} if role.get('aiden_gemini_fallback_from') else {}),
         **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
@@ -4995,6 +5060,10 @@ def _try_attach_inflight_worker(
     dispatched_at = _timestamp_epoch(attach_info.get('dispatched_at'))
     if attach_host and role.get('host') and attach_host != role.get('host'):
         return None, None, 0, None, False
+    if attach_host == 'codex' and 'app_model' in attach_info and _codex_model_provider_switched(
+        attach_info['app_model'], effective_model or role.get('model'),
+    ):
+        return None, None, 0, None, False
     if dispatched_at > 0 and (time.time() - dispatched_at) > WORKER_STEP_TIMEOUT:
         return None, None, 0, None, False
     with board.lock:
@@ -5229,6 +5298,36 @@ def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
     return None
 
 
+def _fallback_aiden_gemini_role(board, root_sid, role, reason):
+    model = app_server_bridge.AIDEN_GEMINI_MODEL
+    detail = {
+        'aiden_gw_unavailable': 'Aiden 网关离线或启动失败',
+        'model_missing': '网关未提供 Gemini 4 Neon',
+        'low_quota': 'Aiden Gemini 的 24 小时剩余额度不足',
+        'codex_cli_unavailable': '本机找不到 Codex CLI',
+    }.get(reason, ' '.join(reason.split())[:160])
+    app_server_bridge.mark_aiden_model_cooldown(model, reason=detail)
+    local_role = dict(role, aiden_gemini_fallback_from=model)
+    local_role.pop('aiden_gemini_unavailable_reason', None)
+    if role.get('aiden_gemini_origin_host'):
+        for field in ('host', 'harness', 'model', 'effort'):
+            local_role[field] = local_role.pop(f'aiden_gemini_origin_{field}')
+        local_role.pop('aiden_route_tier', None)
+    note = f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），本步改用本地 Antigravity 继续执行。"
+    try:
+        teams.append_ledger_entry(
+            root_sid, 'system', note, role_id=role.get('id'),
+            meta={
+                'kind': 'aiden_gemini_fallback', 'from_model': model,
+                'to_host': local_role['host'], 'to_model': local_role['model'], 'reason': detail,
+            },
+        )
+        board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Unable to record the Aiden Gemini fallback note')
+    return local_role
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     workflow_actor = bool(
@@ -5236,7 +5335,25 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
     )
     attach = kwargs.get('resume_attach')
-    if not workflow_actor and not attach and host_quota_exhausted(role.get('host')):
+    bound_workflow_actor = (
+        workflow_actor and team_cfg.get('mode') == 'dynamic'
+        and (kwargs.get('dynamic_controller') or kwargs.get('allow_delegation'))
+    )
+    _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+    if not (isinstance(attach, dict) and attach.get('failover')):
+        role = _apply_aiden_gemini_override(
+            role, effort_override=kwargs.get('effort_override'), workflow_actor=bound_workflow_actor,
+        )
+    native_harness_override = kwargs.get('harness_override')
+    if role.get('aiden_gemini_origin_host'):
+        kwargs.update(harness_override=None, codex_options=None)
+    elif reason := role.get('aiden_gemini_unavailable_reason'):
+        _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+        role = _fallback_aiden_gemini_role(board, root_sid, role, reason)
+    if (
+        not workflow_actor and not attach and not role.get('aiden_gemini_origin_host')
+        and host_quota_exhausted(role.get('host'))
+    ):
         role = _quota_fallback_role(team_cfg, role)
         if role is None:
             raise RuntimeError('编队备用宿主的订阅额度均已耗尽')
@@ -5249,9 +5366,17 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
             return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
-        except RuntimeError as exc:
+        except (RuntimeError, BridgeError, OSError) as exc:
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
+            if isinstance(exc, InterruptedError):
+                raise
+            if role.get('aiden_gemini_origin_host'):
+                role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
+                kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
+                continue
+            if not isinstance(exc, RuntimeError):
+                raise
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
@@ -5585,6 +5710,7 @@ def _execute_role_attempt(
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
         and role['id'] in {coord_id, entry_id}
     )
+    is_workflow_actor = coordinated_workflow and is_coordinator
     defer_terminal_commit = bool(
         defer_terminal_commit and is_coordinator and (not turn_read_only or not allow_terminal_mermaid)
     )
@@ -5602,7 +5728,7 @@ def _execute_role_attempt(
         worker_binding_role_id = f"{role['id']}#research"
     binding_role_id = worker_binding_role_id or role['id']
     existing_worker = (info['workers'] if info else {}).get(binding_role_id if review_warm_reuse else role['id'])
-    if coordinated_workflow and is_coordinator:
+    if is_workflow_actor:
         actor_sid = state.get('workflow_actor_sid') or root_sid
         with board.lock:
             actor = dict(board.sessions.get(actor_sid) or {})
@@ -5654,8 +5780,16 @@ def _execute_role_attempt(
     if role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
         codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
     effective_model, effective_effort = codex_options or (role['model'], role['effort'])
-    if existing_worker and (existing_worker.get('provider') or '').strip().lower() != role.get('host'):
-        existing_worker = None
+    session_rotated = False
+    rotation_reason = None
+    if existing_worker and not is_workflow_actor:
+        previous_host = (existing_worker.get('provider') or '').strip().lower()
+        if previous_host != role.get('host'):
+            previous_model = existing_worker.get('app_model')
+            existing_worker = None
+            if role.get('aiden_gemini_origin_host') or previous_model == app_server_bridge.AIDEN_GEMINI_MODEL:
+                session_rotated = True
+                rotation_reason = 'model_provider_switch'
     if cancel_event is not None and existing_worker:
         run = _active_run(root_sid)
         if run is not None:
@@ -5671,20 +5805,23 @@ def _execute_role_attempt(
             is_coordinator=is_coordinator,
             is_root_worker=is_root_worker,
         )
-    session_rotated = False
-    rotation_reason = None
-    can_rotate = not (is_coordinator or is_root_worker or (coordinated_workflow and is_coordinator))
+    can_rotate = not (is_coordinator or is_root_worker)
+    if (
+        existing_worker is not None and not is_workflow_actor
+        and (not force_fresh or not can_rotate)
+        and role.get('host') == 'codex' and _codex_model_provider_switched(
+            existing_worker.get('app_model'), effective_model or role.get('model'),
+        )
+    ):
+        existing_worker = None
+        is_root_worker = False
+        session_rotated = True
+        rotation_reason = 'model_provider_switch'
     if can_rotate and existing_worker is not None:
         if force_fresh:
             existing_worker = None
             session_rotated = True
             rotation_reason = 'delegate_fresh'
-        elif role.get('host') == 'codex' and _codex_model_provider_switched(
-            existing_worker.get('app_model'), effective_model or role.get('model'),
-        ):
-            existing_worker = None
-            session_rotated = True
-            rotation_reason = 'model_provider_switch'
         elif session_policy == 'fresh' and not (
             direct_user_target and str(role.get('session_policy') or 'auto').strip().lower() != 'fresh'
         ):
@@ -6061,7 +6198,10 @@ def _execute_role_attempt(
                 baseline_count = att_base
                 actual_harness = att_harness or actual_harness
                 if worker_sid:
-                    teams.bind_worker_session(root_sid, binding_role_id, worker_sid, role['host'], worker_sid)
+                    teams.bind_worker_session(
+                        root_sid, binding_role_id, worker_sid, role['host'], worker_sid,
+                        app_model=resume_attach.get('app_model'),
+                    )
         if attached:
             pass
         elif callable(worker_executor):
@@ -6098,6 +6238,7 @@ def _execute_role_attempt(
                         'host': role['host'],
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
+                        **({'app_model': effective_model} if role['host'] == 'codex' else {}),
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -6163,6 +6304,7 @@ def _execute_role_attempt(
                         'host': host,
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
+                        **({'app_model': effective_model} if host == 'codex' else {}),
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -7724,7 +7866,8 @@ def _audit_closing_reply(
                 stripped_turn_text, user_goal, executed_delivery=True,
             )
 
-    coordinator_host = result['reply_meta'].get('host')
+    reply_meta = result['reply_meta']
+    coordinator_host = reply_meta.get('aiden_gemini_origin_host') or reply_meta.get('host')
     target = final_gate.resolve_gate_target(team_cfg, cwd, coordinator_host=coordinator_host, gate_mode=gate_mode)
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
@@ -8449,6 +8592,49 @@ _MUTATING_OPS_RE = re.compile(
 )
 
 
+_OPS_CLAUSE_SPLIT_RE = re.compile(r'[\n。；;，,（）()]')
+_OPS_LEADING_PROHIBITION_RE = re.compile(
+    r'^(?:(?:请|务必|严格|切记|并且|并|且)?'
+    r'(?:严禁|禁止|不得|不可(?:执行)?|不要|勿|切勿|不能|无需|不必|不用|不触发|不执行|不进行|'
+    r'不改|不写|不删|不做|不重启|不部署|不修改|无(?:任何)?写))'
+    r'|^(?:(?:please\s+)?(?:do\s+not|don[\'’]?t|must\s+not|never|avoid|without|no)\b)',
+    re.IGNORECASE,
+)
+_OPS_INLINE_PROHIBITION_TAIL_RE = re.compile(
+    r'(?:严禁|禁止|不得|不要|勿|切勿|不触发|不执行|不修改|不改|不写|不删|不重启|不部署|'
+    r'\b(?:do\s+not|don[\'’]?t|must\s+not|never|without\s+(?:modifying|editing|writing|restarting|deploying|changing))\b).*$',
+    re.IGNORECASE,
+)
+_OPS_PASSIVE_OBJECT_RE = re.compile(
+    r'(?:查看|核查|检查|读取|查询|排查|统计|确认|比对|对照|审计|观测|获取|拉取|列出)'
+    r'[^\n。；;，,]{0,18}'
+    r'(?:修改|更新|变更|部署|发布|重启|构建|提交|推送|合并|删除|写入)'
+    r'(?:记录|日志|历史|状态|时间|版本|配置|开关|结果|情况|差异|列表|信息|脚本|问题|原因|报错|异常|流程|步骤|命令|输出)'
+)
+_OPS_READONLY_GIT_RE = re.compile(
+    r'\bgit\s+(?:status|diff|log|show|rev-parse|ls-files|branch\s+-[a-z]*l)\b',
+    re.IGNORECASE,
+)
+
+
+def _ops_brief_requests_mutation(brief: str) -> bool:
+    """Return True only when an `ops` brief has an affirmative mutation directive outside prohibitions."""
+    if not isinstance(brief, str) or not brief.strip():
+        return False
+    for raw_clause in _OPS_CLAUSE_SPLIT_RE.split(brief):
+        clause = raw_clause.strip()
+        if not clause or _OPS_LEADING_PROHIBITION_RE.match(clause):
+            continue
+        clause = _OPS_INLINE_PROHIBITION_TAIL_RE.sub('', clause).strip()
+        if not clause:
+            continue
+        clause = _OPS_PASSIVE_OBJECT_RE.sub(' ', clause)
+        clause = _OPS_READONLY_GIT_RE.sub(' ', clause)
+        if _MUTATING_OPS_RE.search(clause):
+            return True
+    return False
+
+
 def _is_mutating_delegation(routed_role, routing_meta, brief):
     """Return True when a delegation is expected to modify files or mutate runtime state."""
     role = routed_role if isinstance(routed_role, dict) else {}
@@ -8461,10 +8647,10 @@ def _is_mutating_delegation(routed_role, routing_meta, brief):
         return True
     if perm == 'read_only':
         return False
+    if action == 'ops':
+        return _ops_brief_requests_mutation(brief or '')
     if perm == 'write':
         return True
-    if action == 'ops':
-        return bool(_MUTATING_OPS_RE.search(brief or ''))
     return False
 
 
@@ -9206,6 +9392,8 @@ def _prepare_review_step_context(
     effective_codex = codex_options
 
     if recommended_effort == 'medium' and not effort_override:
+        if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
+            effective_role['aiden_gemini_review_effort'] = 'medium'
         preserve_agy_warm_cache = False
         if warm_eligible and effective_role.get('host') == 'antigravity' and not callable(worker_executor):
             _, _, agy_detail = check_native_harness_ready(board, 'antigravity')
@@ -10191,62 +10379,7 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
-                if (
-                    res.get('design_confirm_requested')
-                    and not design_confirmed_by_checkpoint
-                    and not initial_state.get('turn_read_only')
-                ):
-                    res['reply_meta']['is_intermediate'] = False
-                    if res['seq'] is None:
-                        _commit_role_reply(
-                            board, root_sid, current_role, res,
-                            clear_active_worker=True, allow_mermaid=allow_mermaid,
-                        )
-                    explicit_summary = (res.get('design_confirm_summary') or '').strip()
-                    proposal_raw = (res.get('clean_reply') or explicit_summary or '').strip()
-                    design_proposal = proposal_raw[:7999].rstrip() + '…' if len(proposal_raw) > 8000 else proposal_raw
-                    pause_reason = explicit_summary or f"@{current_role['mention']} 已完成方案规划，等待你确认后再开始编码。"
-                    cp_summary = (explicit_summary or design_proposal)[:1200].strip()
-                    raw_feishu = design_proposal or cp_summary
-                    feishu_summary = raw_feishu[:1399].rstrip() + '…' if len(raw_feishu) > 1400 else raw_feishu
-                    checkpoint = _build_dynamic_guard_checkpoint(
-                        kind='design_confirm',
-                        target_role=current_role,
-                        reason=pause_reason,
-                        pending_instruction='用户已确认上述方案。请按确认后的方案输出 <tower-spec> 并派发编码、审查与验证工单直至交付。',
-                        coordinator_role_id=None,
-                        remaining_delegations=[],
-                        feedback_blocks=[],
-                        total_hops=total_hops,
-                        budget_hops=budget_hops,
-                        hop_budget=hop_budget,
-                        convergence_state=tracker.checkpoint_state(),
-                        escalated_to_coordinator=escalated_to_coordinator,
-                        user_goal=user_goal,
-                        role_mandates=role_mandates,
-                        stage_exec_secs=stage_exec_secs,
-                        stage_uncached_tokens=stage_uncached_tokens,
-                        stage_budget_bypassed=stage_budget_bypassed,
-                        dynamic_review_history=review_history,
-                        turn_start_head=turn_start_head,
-                        extra_fields={
-                            **checkpoint_progress(),
-                            'summary': cp_summary,
-                            'feishu_summary': feishu_summary,
-                            'design_proposal': design_proposal,
-                            'pending_wave_preview': [],
-                            'has_pending_wave': False,
-                            'design_coordinator_role_id': current_role['id'],
-                            'design_coordinator_mention': current_role['mention'],
-                            'design_coordinator_name': current_role['name'],
-                        },
-                    )
-                    return _record_dynamic_pause_checkpoint(
-                        board, root_sid, checkpoint,
-                        role_id=current_role['id'],
-                        ledger_text=pause_reason,
-                    )
-                if design_gate_active and not turn_written_files:
+                if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
                     if (
                         res['seq'] is None
                         and not allow_mermaid and mermaid_guard_bounces < 1
@@ -11772,9 +11905,16 @@ def start_team_turn(
             }
         else:
             tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
+            prior_offer = 'none'
+            if not is_internal and record_user_entry and tc_text:
+                prior_reply = teams.latest_visible_role_reply_text(
+                    root_session_id, before_seq=user_entry_seq,
+                )
+                prior_offer = teams.classify_prior_assistant_offer(prior_reply)
             tc = teams.classify_turn_commitment(
                 tc_text,
                 prior_turn_was_proposal=bool(state.get('last_turn_was_proposal')),
+                prior_assistant_offer=prior_offer,
                 is_internal_execution=is_internal,
             )
             if tc == teams.TURN_COMMITMENT_AUTHORIZED:
@@ -12506,7 +12646,7 @@ def _dispatch_next_team_followup(board, root_session_id):
 def _abort_single_worker(board, worker_sid, *, force=False):
     """Signal one host worker. Return whether an Antigravity desktop invocation was canceled."""
     now = time.time()
-    with board.lock:
+    with antigravity_desktop_dispatch_lock(worker_sid), board.lock:
         wtask = board.sessions.get(worker_sid) or {}
         fstate = board.followups.get(worker_sid) or {}
         bridge = fstate.get('bridge')
@@ -12515,6 +12655,13 @@ def _abort_single_worker(board, worker_sid, *, force=False):
         wnative_id = wtask.get('native_session_id') or worker_sid
         if force and isinstance(wtask, dict) and wtask.get('status') == 'running':
             wtask.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now, completed_at=now)
+        if wprovider == 'antigravity':
+            antigravity_desktop_takeovers(board).pop(worker_sid, None)
+            if force:
+                antigravity_stops(board).pop(worker_sid, None)
+                antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
+            else:
+                antigravity_stops(board)[worker_sid] = now
     for method_name in ('interrupt', 'stop', 'cancel'):
         fn = getattr(bridge, method_name, None)
         if callable(fn):
@@ -12524,11 +12671,6 @@ def _abort_single_worker(board, worker_sid, *, force=False):
             except Exception:
                 pass
     if wprovider == 'antigravity':
-        if force:
-            antigravity_stops(board).pop(worker_sid, None)
-            antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
-        else:
-            antigravity_stops(board)[worker_sid] = now
         try:
             if cancel_antigravity_invocation(wnative_id):
                 return True

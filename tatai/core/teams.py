@@ -2794,7 +2794,7 @@ _COLLOQUIAL_REPAIR_EDIT_RE = re.compile(
 )
 _PLAN_CHOICE_EXEC_RE = re.compile(
     r'按(?:方案|选项|计划|上述|这个|这套|[A-Za-z0-9一二三四五1-9]+)?[^\n，,。；;]{0,12}'
-    r'(?:开始|直接)?(?:实施|执行|实现|落地|改|做|推进|编码)'
+    r'(?:开始|直接)?(?:实施|执行|实现|落地|改(?:代码|掉|好|一下|下|完)?(?=(?:$|[\s，,。；;]|代码|掉|好|一下|下|完))(?![^\n，,。；;]{0,12}(?:方案|设计|思路))|做(?![^\n，,。；;]{0,12}(?:方案|设计|思路))|推进|编码)'
 )
 _EN_EXEC_IMPERATIVE_RE = re.compile(
     r'^(?:please\s+)?(?:go\s+ahead\s+and\s+)?'
@@ -2802,7 +2802,7 @@ _EN_EXEC_IMPERATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _DIRECT_IMPL_MANDATE_RE = re.compile(
-    r'(?:设计并)?实现(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,16}的?(?:方案|思路|可行性|复杂度|评估|对比|讨论|探讨))'
+    r'(?:设计并)?实现(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,16}的?(?:方案|思路|可行性|复杂度|评估|对比|讨论|探讨|原理|机制|细节|逻辑|流程|方式|路径|结构|成本|风险|影响))'
     r'|(?:核验|验收|测试|验证)[^\n，,。；;]{0,16}结单'
 )
 _DECLARATIVE_NEED_RE = re.compile(r'^(?:(?:我|我们|这(?:个|项)?需求|该需求|本需求|系统|方案|这里|目前|现在)(?:还|也)?需要)')
@@ -2817,10 +2817,49 @@ _EN_DIAGNOSTIC_LOOK_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAN_RECHECK_RE = re.compile(
-    r'(?:再|然后)?(?:给|发)?我?(?:看看|看下|看一眼|过一下|review|确认一下)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
-    r'|(?:看下|看看|确认)(?:修改后的)?(?:方案|设计)'
+    r'(?:再|然后)?(?:给|发|让)我(?:再)?(?:看看|看下|看一眼|过一下|review|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
+    r'|(?:给|发|让)我(?:看下|看看|过一下|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)'
+    r'|等我(?:确认|看完|review)(?:方案|设计|计划)?(?:再|后再|之后)'
     r'|修改后的方案',
     re.IGNORECASE,
+)
+_ANALYSIS_OR_PLANNING_LEAD_RE = re.compile(
+    r'^(?:请(?:你|你们)?|帮我|麻烦|先)?(?:(?:用|按|从)[^\n，,。；;]{1,16})?'
+    r'(?:评估|估算|分析|解释|说明|梳理|探讨|讨论|对比|比较|看看|看下|查看|排查|'
+    r'设计(?!并(?:实现|改造|重构|开发|编写|落地))|出|给)'
+)
+_BRIDGED_EXEC_MANDATE_RE = re.compile(
+    r'(?:^|(?:并(?:且)?|然后|就|再|没问题)\s*)'
+    r'(?:(?:请(?:你|你们)?|帮我|麻烦|(?<!不是)(?<!已经)(?<!之前)(?<!以前)(?<!线上是)直接|立刻|马上|现在(?:开始)?|需要你(?:们)?|请先)\s*)'
+    r'(?:(?:在[^\n，,。；;]{1,20}[里下中上]|用[^\n，,。；;]{1,16}|按[^\n，,。；;]{1,16}|从[^\n，,。；;]{1,16}|同时|一并|顺便|彻底|全面|自主|稳步|持续|全量|直接|开始|先)\s*){0,3}'
+    r'(?:打包|构建|编译|安装|覆盖安装|部署|发布|上线|重启|测试|实测|回测|测(?!试方案|试计划|试思路|什么|哪些|吗)|'
+    r'修复|修(?:掉|好|一下|下)|改(?:代码|掉|好|一下|下|完|$)|写(?:代码|单测|脚本|接口|功能)|'
+    r'实现|重构|改造|解决|根治|推进|执行|实施|交付|落地|提纯)'
+    r'(?!了?(?:哪些|多少|什么|几个|情况)|[^\n，,。；;]{0,8}的?(?:方案|思路|计划|规划|原理|风险|成本|影响|可行性|建议|文档|流程|历史|状态|原因|记录))',
+    re.IGNORECASE,
+)
+_AUTONOMOUS_EXEC_RE = re.compile(
+    r'(?:(?:自主|自行|稳步|持续|全量)(?:地)?(?:推进|执行|实施|交付|落地|提纯|完成)'
+    r'|(?:接手|负责)[^\n，,。；;]{0,28}(?:全量)?(?:交付|落地|实施|推进|重构|改造|开发)(?:任务)?'
+    r'|(?:从第一性原理|彻底|根源(?:上)?)(?:解决|修复|根治|重构|改造)'
+    r'|(?:解决|修复|根治)(?:此|这个|该|上述)(?:问题|缺陷|bug|报错|异常|卡点))'
+    r'(?![^\n，,。；;]{0,12}的(?:方案|思路|计划|成本|风险|影响|可行性|路径|设计))',
+    re.IGNORECASE,
+)
+_CONFIRM_LEAD_RE = re.compile(
+    r'^(?:确认|同意|好的?|可以|行|没问题|批准|放行|ok|okay|yes|lgtm|approved?|confirmed?)(?:[，,、\s！!。:：]|$)',
+    re.IGNORECASE,
+)
+_CONFIRM_ADVERSATIVE_LEAD_RE = re.compile(
+    r'^(?:但是?|不过|可是|只是|就是|问题在于|不对|不行|等等|先别|先不)'
+)
+_PRIOR_OFFER_PLAN_FIRST_RE = re.compile(
+    r'(?:我来|我可以|帮你|给你|先)(?:出|给|拟|整理|设计)(?:一?个|一?套|一?版)?(?:详细|完整|具体|可行)?(?:方案|设计|计划|改造方案)'
+)
+_PRIOR_OFFER_EXEC_READY_RE = re.compile(
+    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,20}(?:我(?:就|来|这边)|安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|改))'
+    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|写入|改))'
+    r'|(?:是否(?:需要|要)(?:我)?(?:直接|现在|马上)?(?:开始|安排)?(?:修复|修改|实施|执行|实测|测试|落地))'
 )
 _EXPLICIT_DESIGN_DEFER_RE = re.compile(
     _DEFER_CODING_RE.pattern
@@ -2853,15 +2892,13 @@ def has_execution_mandate(text):
     cleaned = strip_team_envelopes(text)
     if not cleaned:
         return False
-    if _PLAN_RECHECK_RE.search(cleaned):
-        return False
-    if _has_imperative_execution_clause(cleaned):
-        return True
     for sentence in _split_query_sentences(cleaned):
         sentence_is_feasibility = bool(
             _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
         )
         for clause in _split_query_clauses(sentence):
+            if _PLAN_RECHECK_RE.search(clause):
+                continue
             if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
                 if not (re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause)):
                     continue
@@ -2877,11 +2914,22 @@ def has_execution_mandate(text):
                 continue
             if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) and not _DIAGNOSTIC_LOOK_INLINE_EXEC_RE.search(clause):
                 continue
+            allow_new_exec = (
+                not _DECLARATIVE_NEED_RE.match(clause)
+                and not _ANALYSIS_OR_PLANNING_LEAD_RE.match(clause)
+            )
             if (
-                _COLLOQUIAL_REPAIR_EDIT_RE.search(clause)
+                _is_imperative_execution_clause(
+                    clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+                )
+                or _COLLOQUIAL_REPAIR_EDIT_RE.search(clause)
                 or _PLAN_CHOICE_EXEC_RE.search(clause)
                 or _EN_EXEC_IMPERATIVE_RE.match(clause)
-                or (_DIRECT_IMPL_MANDATE_RE.search(clause) and not _DECLARATIVE_NEED_RE.match(clause))
+                or (allow_new_exec and (
+                    _BRIDGED_EXEC_MANDATE_RE.search(clause)
+                    or _AUTONOMOUS_EXEC_RE.search(clause)
+                    or _DIRECT_IMPL_MANDATE_RE.search(clause)
+                ))
             ):
                 return True
     return False
@@ -2899,11 +2947,25 @@ def has_diagnostic_look_clause(text):
     return False
 
 
+def classify_prior_assistant_offer(text) -> str:
+    """Classify the prior visible assistant reply's offer polarity (`plan_first`, `execution_ready`, or `none`)."""
+    cleaned = clean_display_reply(text or '')
+    if not cleaned:
+        return 'none'
+    tail = cleaned[-500:]
+    if _PRIOR_OFFER_PLAN_FIRST_RE.search(tail):
+        return 'plan_first'
+    if _PRIOR_OFFER_EXEC_READY_RE.search(tail):
+        return 'execution_ready'
+    return 'none'
+
+
 def classify_turn_commitment(
     text,
     *,
     prior_turn_was_proposal=False,
     pending_design_confirm=False,
+    prior_assistant_offer='none',
     is_internal_execution=False,
 ):
     """Classify user speech-act commitment into `authorized`, `plan_only`, or `uncommitted`."""
@@ -2912,8 +2974,13 @@ def classify_turn_commitment(
     cleaned = strip_team_envelopes(text)
     if not cleaned:
         return TURN_COMMITMENT_UNCOMMITTED
-    if _PLAN_RECHECK_RE.search(cleaned):
-        return TURN_COMMITMENT_PLAN_ONLY
+    recheck_match = None
+    for match in _PLAN_RECHECK_RE.finditer(cleaned):
+        recheck_match = match
+    if recheck_match is not None:
+        tail = cleaned[recheck_match.end():].strip()
+        if not tail or not has_execution_mandate(tail):
+            return TURN_COMMITMENT_PLAN_ONLY
     defer_match = None
     for match in _EXPLICIT_DESIGN_DEFER_RE.finditer(cleaned):
         defer_match = match
@@ -2922,9 +2989,38 @@ def classify_turn_commitment(
         if not tail or not has_execution_mandate(tail):
             return TURN_COMMITMENT_PLAN_ONLY
     from tatai.core import goal_anchor
-    if pending_design_confirm or prior_turn_was_proposal:
-        if not goal_anchor.is_substantive_goal(cleaned) or goal_anchor.is_short_choice_approval(cleaned):
+    allow_offer_confirm = (
+        prior_assistant_offer == 'execution_ready'
+        or pending_design_confirm
+        or (prior_turn_was_proposal and prior_assistant_offer != 'plan_first')
+    )
+    if allow_offer_confirm:
+        if (
+            not goal_anchor.is_substantive_goal(cleaned)
+            or goal_anchor.is_short_choice_approval(cleaned)
+        ):
             return TURN_COMMITMENT_AUTHORIZED
+        confirm_match = _CONFIRM_LEAD_RE.match(cleaned)
+        if confirm_match:
+            rest = cleaned[confirm_match.end():].strip()
+            if not rest:
+                return TURN_COMMITMENT_AUTHORIZED
+            blocked_rest = (
+                bool(_CONFIRM_ADVERSATIVE_LEAD_RE.match(rest))
+                or is_planning_or_discussion_prompt(rest)
+                or is_acceptance_query(rest)
+                or has_diagnostic_look_clause(rest)
+            )
+            if not blocked_rest and (
+                has_execution_mandate(rest)
+                or goal_anchor.is_short_choice_approval(rest)
+                or (
+                    (prior_assistant_offer == 'execution_ready' or pending_design_confirm)
+                    and not _DECLARATIVE_NEED_RE.match(rest)
+                    and not _is_question_clause(rest)
+                )
+            ):
+                return TURN_COMMITMENT_AUTHORIZED
     if has_execution_mandate(cleaned):
         return TURN_COMMITMENT_AUTHORIZED
     if (
@@ -4121,6 +4217,37 @@ def list_ledger_entries(root_session_id, *, after_seq=0, data_dir=None):
             return out
         finally:
             conn.close()
+
+
+def latest_visible_role_reply_text(root_session_id, *, before_seq=None, data_dir=None) -> str:
+    """Return the latest user-visible `role_reply` text before `before_seq`, or `''`."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return ''
+    with _lock:
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return ''
+        with closing(conn):
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_ledger'"
+            ).fetchone():
+                return ''
+            sql = "SELECT text, meta_json FROM team_ledger WHERE root_session_id=? AND entry_kind='role_reply'"
+            params = [root_session_id]
+            if isinstance(before_seq, int) and not isinstance(before_seq, bool) and before_seq > 0:
+                sql += ' AND seq<?'
+                params.append(before_seq)
+            sql += ' ORDER BY seq DESC LIMIT 8'
+            for row in conn.execute(sql, params):
+                try:
+                    meta = json.loads(row['meta_json'] or '{}')
+                except json.JSONDecodeError:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                if not meta.get('is_intermediate') and not meta.get('delegated_to'):
+                    return (row['text'] or '').strip()
+            return ''
 
 
 def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
@@ -5438,8 +5565,8 @@ def build_worker_prompt_with_delta(
     if is_coordinator and design_confirm_mode:
         parts.append(
             "【方案确认门禁 · 本步只读规划】本步允许自由委派只读调研或规划（mode=\"research\" / mode=\"plan\"），严禁修改源码或直接启动编码波次。\n"
-            "请先面向用户呈现精简方案（已核实事实、协议/Schema 契约变更、关键取舍与影响文件边界）：\n"
-            "• 纯方案探讨可附 <tower-design-confirm/> 暂停等待用户拍板；或直接输出 <tower-spec> 与首波编码 <tower-delegate>（编排器会在执行首个写入工单前自动暂停并呈报方案，待确认后再放行编码）。"
+            "• 若本轮是问答、复盘、诊断或纯方案探讨，直接清晰回答并结束本轮即可（无需附带任何确认标签）；\n"
+            "• 若已定稿并准备进入编码，先呈现精简方案（事实对照、契约变更、取舍与文件边界），再输出 <tower-spec> 与首波编码 <tower-delegate>——编排器会在执行首个写入工单前自动暂停呈报方案，待用户确认后放行。"
         )
     is_review_step = (
         action == 'review'
