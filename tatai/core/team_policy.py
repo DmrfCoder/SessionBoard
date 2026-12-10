@@ -57,10 +57,6 @@ _ABUNDANT_BARE_MODEL_PREFIXES = ('team-gpt-', 'doubao-', 'ark-', 'dycoder', 'aiu
 _CODEX_OFFICIAL_MODEL_PREFIXES = ('gpt-', 'o1', 'o3', 'o4', 'codex-')
 _CODEX_FAMILY_MODEL_PREFIXES = ('gpt-', 'team-gpt-', 'codex-', 'o1', 'o3', 'o4')
 _CLAUDE_FAMILY_MODEL_PREFIXES = ('opus', 'sonnet', 'haiku')
-_KNOWN_PROVIDER_PREFIXES = tuple(
-    f'{provider.lower()}/'
-    for provider in (*ABUNDANT_POOL_PROVIDERS, 'openai', 'anthropic', 'google', 'codex', 'claude')
-)
 _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
 
@@ -69,10 +65,8 @@ def model_family(model: Any, host: Any = '') -> str:
     """Classify a `(model, host)` pair into `'codex' | 'gemini' | 'claude' | 'other'`."""
     m = str(model or '').strip().lower()
     h = str(host or '').strip().lower()
-    for prefix in _KNOWN_PROVIDER_PREFIXES:
-        if m.startswith(prefix):
-            m = m[len(prefix):].strip()
-            break
+    if '/' in m:
+        m = m.rsplit('/', 1)[-1].strip()
     if 'gemini' in m or 'neon' in m:
         return 'gemini'
     if 'claude' in m or m.startswith(_CLAUDE_FAMILY_MODEL_PREFIXES):

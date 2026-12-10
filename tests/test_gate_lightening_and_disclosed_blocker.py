@@ -736,6 +736,78 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
         self.assertIn('B级跨族快道跳过门禁 (`fast_track_b_tier_verified`) 1 次', md)
         self.assertIn('已披露卡点放行 (`disclosed_blocker_pass`) 1 次', md)
 
+    def test_sharded_heterogeneous_coverage_and_commit_inheritance_guardrails(self) -> None:
+        from tatai.core import team_policy
+
+        roles = {r['id']: r for r in teams.active_roles(teams.tiered_dev_preset())}
+        # Arbitrary custom gateway prefixes resolve cleanly to their underlying model family.
+        self.assertEqual(team_policy.model_family('coco/gpt-6.1-sol', 'codex'), 'codex')
+        self.assertEqual(team_policy.model_family('custom_gw/gemini-4-neon-medium', 'codex'), 'gemini')
+        self.assertFalse(team_policy.is_heterogeneous_pair('gpt-6.2-sol', 'codex', 'coco/gpt-6.1-sol', 'codex'))
+
+        # Two production files written by Codex:
+        multi_prod_write = {
+            'seq': 1,
+            'role_id': '2-1',
+            'text': '已修改 src/a.py、src/b.py、tests/test_a.py',
+            'meta': {
+                'permission_mode': 'write',
+                'action_mode': 'code',
+                'changed_files': ['src/a.py', 'src/b.py', 'tests/test_a.py'],
+                'effective_model': 'gpt-6.2-sol',
+                'to_host': 'codex',
+            },
+        }
+        # Partial cross-family coverage (src/a.py by Gemini, src/b.py only by same-family Codex) -> False
+        rev_a_gemini = {
+            'seq': 2, 'role_id': '2-2', 'text': 'PASS',
+            'meta': {
+                'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+                'scope_paths': ['src/a.py'], 'effective_model': 'gemini-4-neon-medium', 'to_host': 'antigravity',
+            },
+        }
+        rev_b_codex = {
+            'seq': 3, 'role_id': '1-2', 'text': 'PASS',
+            'meta': {
+                'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+                'scope_paths': ['src/b.py'], 'effective_model': 'aiden_gw/gpt-6.1-sol', 'to_host': 'codex',
+            },
+        }
+        self.assertFalse(team_orchestrator._receipts_have_clean_heterogeneous_review(
+            [multi_prod_write, rev_a_gemini, rev_b_codex], roles,
+        ))
+
+        # Full prod coverage by Gemini + test-only shard offloaded to Aiden GPT -> True
+        rev_prod_gemini = {
+            'seq': 2, 'role_id': '2-2', 'text': 'PASS',
+            'meta': {
+                'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+                'scope_paths': ['src/a.py', 'src/b.py'], 'effective_model': 'gemini-4-neon-medium', 'to_host': 'antigravity',
+            },
+        }
+        rev_tests_aiden = {
+            'seq': 3, 'role_id': '2-2', 'text': 'PASS',
+            'meta': {
+                'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS',
+                'scope_paths': ['tests/test_a.py'], 'effective_model': 'aiden_gw/gpt-6.1-sol', 'to_host': 'codex',
+                'review_aiden_offloaded': True,
+            },
+        }
+        self.assertTrue(team_orchestrator._receipts_have_clean_heterogeneous_review(
+            [multi_prod_write, rev_prod_gemini, rev_tests_aiden], roles,
+        ))
+
+        # Short approval inherits commit request from effective_turn_goal, while explicit negation overrides it.
+        self.assertTrue(team_orchestrator._turn_requests_uncommitted_commit(
+            '确认', False, effective_turn_goal='修复后提交代码',
+        ))
+        self.assertFalse(team_orchestrator._turn_requests_uncommitted_commit(
+            '先别提交，只修复问题', False, effective_turn_goal='修复后提交代码',
+        ))
+        self.assertFalse(team_orchestrator._turn_requests_uncommitted_commit(
+            '确认', True, effective_turn_goal='修复后提交代码',
+        ))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1118,7 +1118,8 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
                     turn_start_seq=start_u, write_role_ids={'2-1'},
                 ))
 
-        # Safety guardrail: test-only write with ZERO prior PASS review still requires independent review
+        # A-tier pure low-risk exemption: verified test-only write with zero failures skips AI review bounce,
+        # while an unverified test-only write still requires independent review.
         sid_no_rev = 'test-only-no-review'
         cfg_nr, roles_nr = self._init_tiered_session(sid_no_rev)
         start_nr = teams.append_ledger_entry(sid_no_rev, 'user', '补单测')
@@ -1127,9 +1128,22 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
         })
         entries_nr = teams.list_ledger_entries(sid_no_rev, after_seq=start_nr)
         self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_nr, roles_nr))
-        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+        self.assertIsNone(team_orchestrator._entry_coordinator_missing_review_bounce(
             sid_no_rev, cfg_nr, roles_nr['2-2'], entry_id='2-2', coord_id='3-1',
             turn_start_seq=start_nr, write_role_ids={'1-2'},
+        ))
+
+        sid_unverified = 'test-only-unverified-no-review'
+        cfg_uv, roles_uv = self._init_tiered_session(sid_unverified)
+        start_uv = teams.append_ledger_entry(sid_unverified, 'user', '补单测')
+        teams.append_ledger_entry(sid_unverified, 'role_reply', '已新增单测文件，尚未运行验证', role_id='1-2', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['tests/test_core.py'],
+        })
+        entries_uv = teams.list_ledger_entries(sid_unverified, after_seq=start_uv)
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_uv, roles_uv))
+        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid_unverified, cfg_uv, roles_uv['2-2'], entry_id='2-2', coord_id='3-1',
+            turn_start_seq=start_uv, write_role_ids={'1-2'},
         ))
 
 
