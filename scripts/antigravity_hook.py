@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import sys
 import time
 
@@ -36,13 +37,22 @@ MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60
 POLL_INTERVAL = 1.0
 UNREACHABLE_GRACE = 60
+BOARD_QUESTION_UNREACHABLE_GRACE = 15 * 60
 INITIAL_QUESTION_RETRY_GRACE = 20
+BOARD_QUESTION_INITIAL_RETRY_GRACE = 15 * 60
+BOARD_ENSURE_INTERVAL = 5.0
 ENTRY_POST_TIMEOUT = 8.0
 BLOCKING_POST_TIMEOUT = 5.0
 DEFAULT_POST_TIMEOUT = 4.0
 ENTRY_TIMEOUT_EVENTS = {'PreInvocation', 'UserPromptSubmit'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 REREGISTER_EVENTS = {'PreToolUse'}
+AUTH_REJECTIONS = ('HTTP 401', 'HTTP 403')
+BOARD_TRANSCRIPT_MARKERS = (
+    b'<session-board-request>', b'<session-board-followup>',
+    b'<session-board-interaction>', b'<tower-team-context>',
+    '【看板追问】'.encode(), '【看板新会话】'.encode(),
+)
 
 
 def _is_blocking_question_hook(event_name, payload):
@@ -55,6 +65,56 @@ def _is_blocking_question_hook(event_name, payload):
         or ''
     )
     return tool_name == 'ask_question'
+
+
+def _open_nonblocking(path, flags):
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
+def _is_board_session_payload(payload):
+    if not isinstance(payload, dict):
+        return False
+    if any(payload.get(key) for key in ('cliRunner', 'launchId', 'rootSessionId')):
+        return True
+    transcript = payload.get('transcriptPath')
+    if not isinstance(transcript, str) or not transcript:
+        return False
+    try:
+        # A hook payload can carry a stale path or refer to a non-regular file.
+        with open(transcript, 'rb', opener=_open_nonblocking) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            head = stream.read(64 * 1024)
+            if any(marker in head for marker in BOARD_TRANSCRIPT_MARKERS):
+                return True
+            if info.st_size <= len(head):
+                return False
+            stream.seek(max(0, info.st_size - 256 * 1024))
+            tail = stream.read(256 * 1024)
+            return any(marker in tail for marker in BOARD_TRANSCRIPT_MARKERS)
+    except (OSError, ValueError):
+        return False
+
+
+def _read_token(data_dir):
+    try:
+        return (data_dir / 'token').read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
+def _post_with_token_refresh(path, payload, token, data_dir, timeout, parent):
+    try:
+        return post(path, payload, token, timeout=timeout), token
+    except Exception as exc:
+        if not str(exc).endswith(AUTH_REJECTIONS):
+            raise
+        fresh = _read_token(data_dir)
+        if (not fresh or fresh == token or os.getppid() != parent
+                or (data_dir / 'service-disabled.json').is_file()):
+            raise
+        return post(path, payload, fresh, timeout=timeout), fresh
 
 
 def arg_event(argv):
@@ -87,30 +147,31 @@ def _fast_post_timeout(payload):
     return BLOCKING_POST_TIMEOUT if event_name in DECISION_EVENTS else DEFAULT_POST_TIMEOUT
 
 
-def _try_fast_post(payload, data_dir=None):
+def _try_fast_post(payload, data_dir=None, parent=None):
     """Attempt an authenticated loopback POST before importing service_control.
 
     Returns `(response_dict, token)` on HTTP 200, or `(None, None)` when disabled,
     unconfigured, or unreachable so the caller falls back to `ensure_server`.
-    HTTP 400/403 and non-question timeouts propagate without replay or spooling.
+    HTTP 400, unchanged auth rejections and ordinary timeouts are not replayed.
     """
     base_dir = DATA_DIR if data_dir is None else Path(data_dir)
+    if parent is None:
+        parent = os.getppid()
     if (base_dir / 'service-disabled.json').is_file():
         return None, None
-    try:
-        token = (base_dir / 'token').read_text().strip()
-    except (OSError, UnicodeError):
-        return None, None
+    token = _read_token(base_dir)
     if not token:
         return None, None
     try:
-        value = post('/internal/antigravity-hooks', payload, token, timeout=_fast_post_timeout(payload))
+        value, token = _post_with_token_refresh(
+            '/internal/antigravity-hooks', payload, token, base_dir, _fast_post_timeout(payload), parent,
+        )
     except Exception as exc:
         # The server may have accepted this POST; do not replay or spool it.
         if (isinstance(exc, (TimeoutError, socket.timeout))
                 and not _is_blocking_question_hook(payload.get('hookEventName'), payload)):
             raise
-        if str(exc).endswith(('HTTP 400', 'HTTP 403')):
+        if str(exc).endswith(('HTTP 400',) + AUTH_REJECTIONS):
             raise
         return None, None
     if not isinstance(value, dict):
@@ -137,44 +198,48 @@ def wait_for(ticket, token, parent, payload=None):
     deadline = time.monotonic() + MAX_WAIT
     last_ok = time.monotonic()
     event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
-    while time.monotonic() < deadline:
-        if os.getppid() != parent:
+    board_question = _is_blocking_question_hook(event_name, payload) and _is_board_session_payload(payload)
+    grace = BOARD_QUESTION_UNREACHABLE_GRACE if board_question else UNREACHABLE_GRACE
+    disabled = DATA_DIR / 'service-disabled.json'
+    request = {'ticket': ticket}
+    if event_name in REREGISTER_EVENTS:
+        request['replay'] = True
+    while time.monotonic() < min(deadline, last_ok + grace):
+        if os.getppid() != parent or disabled.is_file():
             return None
+        timeout = min(5.0, max(0.01, deadline - time.monotonic()))
         try:
-            request = {'ticket': ticket}
-            if event_name in REREGISTER_EVENTS:
-                request['replay'] = True
-            value = post('/internal/antigravity-hooks/wait', request, token)
-            last_ok = time.monotonic()
-        except Exception:
-            if time.monotonic() - last_ok > UNREACHABLE_GRACE:
+            value, token = _post_with_token_refresh(
+                '/internal/antigravity-hooks/wait', request, token, DATA_DIR, timeout, parent,
+            )
+            if value.get('lost'):
+                if event_name not in REREGISTER_EVENTS:
+                    return None
+                if os.getppid() != parent or disabled.is_file() or time.monotonic() >= deadline:
+                    return None
+                again, token = _post_with_token_refresh(
+                    '/internal/antigravity-hooks', payload, token, DATA_DIR,
+                    min(5.0, max(0.01, deadline - time.monotonic())), parent,
+                )
+                if isinstance(again.get('output'), dict):
+                    return again['output']
+                wait = again.get('wait')
+                if isinstance(wait, dict) and isinstance(wait.get('ticket'), str) and wait['ticket']:
+                    request['ticket'] = wait['ticket']
+                    last_ok = time.monotonic()
+                elif not board_question:
+                    return None
+                # A lost ticket is still unavailable until registration succeeds.
+            else:
+                last_ok = time.monotonic()
+                if value.get('done'):
+                    return value.get('output') if isinstance(value.get('output'), dict) else None
+                if isinstance(value.get('ticket'), str):
+                    request['ticket'] = value['ticket']
+        except Exception as exc:
+            if str(exc).endswith(AUTH_REJECTIONS):
                 return None
-            try:
-                token = (DATA_DIR / 'token').read_text().strip() or token
-            except (OSError, UnicodeError):
-                pass
-            time.sleep(POLL_INTERVAL)
-            continue
-        if value.get('lost') and event_name in REREGISTER_EVENTS and isinstance(payload, dict):
-            try:
-                again = post('/internal/antigravity-hooks', payload, token)
-            except Exception:
-                time.sleep(POLL_INTERVAL)
-                continue
-            if isinstance(again.get('output'), dict):
-                return again['output']
-            wait = again.get('wait')
-            if not (isinstance(wait, dict) and isinstance(wait.get('ticket'), str)):
-                return None
-            ticket = wait['ticket']
-            time.sleep(POLL_INTERVAL)
-            continue
-        if value.get('lost'):
-            return None
-        if not value.get('done') and isinstance(value.get('ticket'), str):
-            ticket = value['ticket']
-        if value.get('done'):
-            return value.get('output') if isinstance(value.get('output'), dict) else None
+            token = _read_token(DATA_DIR) or token
         time.sleep(POLL_INTERVAL)
     return None
 
@@ -243,54 +308,61 @@ def main():
                 pass
         if os.getppid() != parent:
             return 0
-        fast_value, fast_token = _try_fast_post(payload, data_dir=DATA_DIR)
+        fast_value, fast_token = _try_fast_post(payload, data_dir=DATA_DIR, parent=parent)
         if fast_value is not None:
             posted = True
             output = _resolve_response(fast_value, fast_token, parent, payload)
         else:
             from service_control import ensure_server
-            retry_deadline = (
-                time.monotonic() + INITIAL_QUESTION_RETRY_GRACE
-                if _is_blocking_question_hook(event_name, payload)
-                else 0.0
-            )
+            question = _is_blocking_question_hook(event_name, payload)
+            board_question = question and _is_board_session_payload(payload)
+            grace = BOARD_QUESTION_INITIAL_RETRY_GRACE if board_question else INITIAL_QUESTION_RETRY_GRACE
+            retry_deadline = time.monotonic() + grace if question else 0.0
+            next_ensure = 0.0
             while True:
                 if os.getppid() != parent:
                     return 0
-                try:
-                    if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
-                        token = (DATA_DIR / 'token').read_text().strip()
-                        value = post(
-                            '/internal/antigravity-hooks',
-                            payload,
-                            token,
-                            timeout=_fast_post_timeout(payload),
-                        )
-                        posted = True
-                        output = _resolve_response(value, token, parent, payload)
-                        break
-                    if retry_deadline and time.monotonic() < retry_deadline:
-                        time.sleep(0.5)
-                        continue
+                if (DATA_DIR / 'service-disabled.json').is_file():
+                    break
+                if question and time.monotonic() >= retry_deadline:
                     _spool_observation(payload)
                     break
+                try:
+                    ready = False
+                    if not board_question or time.monotonic() >= next_ensure:
+                        next_ensure = time.monotonic() + BOARD_ENSURE_INTERVAL
+                        ready = ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1)
+                    if os.getppid() != parent:
+                        return 0
+                    if (DATA_DIR / 'service-disabled.json').is_file():
+                        break
+                    if ready or board_question:
+                        token = _read_token(DATA_DIR)
+                        if token:
+                            value, token = _post_with_token_refresh(
+                                '/internal/antigravity-hooks', payload, token, DATA_DIR,
+                                _fast_post_timeout(payload), parent,
+                            )
+                            if isinstance(value, dict):
+                                posted = True
+                                output = _resolve_response(value, token, parent, payload)
+                                break
                 except Exception as exc:
-                    if (
-                        retry_deadline
-                        and not posted
-                        and time.monotonic() < retry_deadline
-                        and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
-                    ):
-                        time.sleep(0.5)
-                        continue
-                    raise
+                    if (posted or time.monotonic() >= retry_deadline
+                            or str(exc).endswith(('HTTP 400',) + AUTH_REJECTIONS)):
+                        raise
+                remaining = retry_deadline - time.monotonic()
+                if remaining <= 0:
+                    _spool_observation(payload)
+                    break
+                time.sleep(min(0.5, remaining))
     except Exception as exc:
         if (
             not posted
             and isinstance(payload, dict)
             and not (isinstance(exc, (TimeoutError, socket.timeout))
                      and not _is_blocking_question_hook(event_name, payload))
-            and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
+            and not str(exc).endswith(('HTTP 400',) + AUTH_REJECTIONS)
         ):
             _spool_observation(payload)
         print(f'SessionBoard Antigravity observation unavailable: {type(exc).__name__}', file=sys.stderr)

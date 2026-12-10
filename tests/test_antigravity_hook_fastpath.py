@@ -51,6 +51,16 @@ def _closed_ephemeral_port():
         return probe.getsockname()[1]
 
 
+class _FakeClock:
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 def _start_fake_board(handler_fn):
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -299,6 +309,63 @@ class AntigravityHookFastPathTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         ensure.assert_called_once()
 
+    def test_initial_question_retry_uses_session_grace_and_throttles_board_startup(self):
+        output = {'decision': 'deny', 'reason': 'answered'}
+        for board_owned in (True, False):
+            with self.subTest(board_owned=board_owned):
+                clock = _FakeClock()
+                ensure_times = []
+                payload = {'hookEventName': 'PreToolUse', 'toolCall': {'name': 'ask_question'}}
+                if board_owned:
+                    payload['launchId'] = 'board-launch'
+
+                def ensure(**_kwargs):
+                    ensure_times.append(clock.now)
+                    return clock.now >= 24
+
+                def post(path, request, token, **_kwargs):
+                    if clock.now < 24:
+                        raise ConnectionRefusedError
+                    self.assertEqual(token, 'rotated-token')
+                    if path.endswith('/wait'):
+                        self.assertEqual(request['ticket'], 'recovered')
+                        return {'done': True, 'output': output}
+                    return {'wait': {'ticket': 'recovered'}}
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    if clock.now >= 24:
+                        (self.data / 'token').write_text('rotated-token')
+
+                clock_api = SimpleNamespace(monotonic=clock.monotonic, sleep=sleep)
+                with patch.object(antigravity_hook, 'time', clock_api), \
+                        patch.object(antigravity_hook, 'post', side_effect=post), \
+                        patch.object(service_control, 'ensure_server', side_effect=ensure):
+                    rc, out, err = self._run_hook(json.dumps(payload).encode())
+                self.assertEqual((rc, err), (0, ''))
+                self.assertEqual(json.loads(out), output if board_owned else {'decision': 'allow'})
+                self.assertEqual(clock.now, 24 if board_owned else 20)
+                if board_owned:
+                    self.assertEqual(ensure_times, [0, 5, 10, 15, 20])
+
+    def test_initial_question_retry_stops_when_service_is_disabled(self):
+        clock = _FakeClock()
+        disabled = self.data / 'service-disabled.json'
+
+        def disable(seconds):
+            clock.sleep(seconds)
+            disabled.touch()
+
+        with patch.object(antigravity_hook, 'time', SimpleNamespace(monotonic=clock.monotonic, sleep=disable)), \
+                patch.object(antigravity_hook, 'post', side_effect=ConnectionRefusedError) as post, \
+                patch.object(service_control, 'ensure_server', return_value=False) as ensure:
+            rc, out, _ = self._run_hook(
+                b'{"hookEventName":"PreToolUse","cliRunner":true,"toolCall":{"name":"ask_question"}}',
+            )
+        self.assertEqual((rc, json.loads(out), clock.now), (0, {'decision': 'allow'}, 0.5))
+        self.assertEqual(post.call_count, 2)
+        ensure.assert_called_once()
+
     def test_fast_post_http_400_and_403_skip_ensure_server_and_spool(self):
         for status in (400, 403):
             def handle(path, tok, body, code=status):
@@ -318,6 +385,116 @@ class AntigravityHookFastPathTests(unittest.TestCase):
             self.assertIn('unavailable: RuntimeError', err)
             self.assertEqual(hook_spool.pending_count(self.data), 0)
             thread.join(timeout=1)
+
+
+class AntigravityQuestionReconnectTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.token_file = self.data / 'token'
+        self.token_file.write_text('old-token')
+        self.question = {'hookEventName': 'PreToolUse', 'toolCall': {'name': 'ask_question'}}
+
+    def _wait(self, module, clock, post, payload):
+        parent = os.getppid()
+        if module is hook_client:
+            with patch.object(module, 'time', clock), patch.object(module, '_post', side_effect=post):
+                return module._wait_for('old-ticket', 'old-token', parent, self.data, payload=payload)
+        with patch.object(module, 'time', clock), patch.object(module, 'post', side_effect=post), \
+                patch.object(module, 'DATA_DIR', self.data):
+            return module.wait_for('old-ticket', 'old-token', parent, payload=payload)
+
+    def test_board_markers_are_recognized_only_in_bounded_transcript_windows(self):
+        transcript = self.data / 'transcript.jsonl'
+        for module in (antigravity_hook, hook_client):
+            for marker in module.BOARD_TRANSCRIPT_MARKERS:
+                with self.subTest(module=module.__name__, marker=marker):
+                    payload = {'transcriptPath': str(transcript)}
+                    padding = b'x' * (300 * 1024)
+                    for contents, expected in ((marker + padding, True), (padding + marker, True),
+                                               (padding + marker + padding, False)):
+                        transcript.write_bytes(contents)
+                        self.assertIs(module._is_board_session_payload(payload), expected)
+
+    def test_question_reconnects_after_long_restart_and_reregistration_failures(self):
+        answer = {'decision': 'deny', 'reason': 'answered'}
+        for module in (antigravity_hook, hook_client):
+            for status in (401, 403):
+                with self.subTest(module=module.__name__, status=status):
+                    self.token_file.write_text('old-token')
+                    clock = _FakeClock()
+                    auth_rejections = []
+                    registrations = []
+
+                    def post(path, request, token, **_kwargs):
+                        if clock.now < 65:
+                            raise ConnectionRefusedError
+                        if token == 'old-token':
+                            self.token_file.write_text('new-token')
+                            auth_rejections.append(path)
+                            raise RuntimeError(f'board answered HTTP {status}')
+                        self.assertEqual(token, 'new-token')
+                        if not path.endswith('/wait'):
+                            registrations.append(clock.now)
+                            if len(registrations) == 1:
+                                raise ConnectionResetError
+                            if len(registrations) == 2:
+                                return {}
+                            return {'wait': {'ticket': 'new-ticket'}}
+                        if request['ticket'] == 'old-ticket':
+                            self.assertTrue(request['replay'])
+                            return {'done': True, 'lost': True}
+                        self.assertEqual(request['ticket'], 'new-ticket')
+                        return {'done': True, 'output': answer}
+
+                    payload = dict(self.question, rootSessionId='board-root')
+                    self.assertEqual(self._wait(module, clock, post, payload), answer)
+                    self.assertEqual(auth_rejections, ['/internal/antigravity-hooks/wait'])
+                    self.assertEqual(len(registrations), 3)
+
+    def test_desktop_question_wait_expires_after_sixty_seconds(self):
+        for module in (antigravity_hook, hook_client):
+            with self.subTest(module=module.__name__):
+                clock = _FakeClock()
+                post = Mock(side_effect=ConnectionRefusedError)
+                self.assertIsNone(self._wait(module, clock, post, self.question))
+                self.assertAlmostEqual(clock.now, 60)
+                self.assertEqual(post.call_count, 60)
+
+    def test_lost_ticket_without_replacement_expires_at_board_grace(self):
+        for module in (antigravity_hook, hook_client):
+            with self.subTest(module=module.__name__):
+                clock = _FakeClock()
+
+                def post(path, *_args, **_kwargs):
+                    return {'lost': True} if path.endswith('/wait') else {}
+
+                self.assertIsNone(self._wait(module, clock, post, dict(self.question, cliRunner=True)))
+                self.assertAlmostEqual(clock.now, 900)
+
+    def test_wait_stops_when_service_is_disabled_between_polls(self):
+        disabled = self.data / 'service-disabled.json'
+        for module in (antigravity_hook, hook_client):
+            with self.subTest(module=module.__name__):
+                clock = _FakeClock()
+
+                def disable(*_args, **_kwargs):
+                    disabled.touch()
+                    raise ConnectionRefusedError
+
+                post = Mock(side_effect=disable)
+                self.assertIsNone(self._wait(module, clock, post, dict(self.question, cliRunner=True)))
+                post.assert_called_once()
+                self.assertLessEqual(clock.now, 1.0)
+                disabled.unlink()
+
+    def test_wait_exits_on_unchanged_rejected_token(self):
+        for module in (antigravity_hook, hook_client):
+            with self.subTest(module=module.__name__):
+                post = Mock(side_effect=RuntimeError('board answered HTTP 403'))
+                self.assertIsNone(self._wait(module, _FakeClock(), post, dict(self.question, cliRunner=True)))
+                post.assert_called_once()
 
 
 class AntigravityHookClientFastPathTests(unittest.TestCase):

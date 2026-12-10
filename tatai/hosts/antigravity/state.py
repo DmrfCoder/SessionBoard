@@ -19,6 +19,13 @@ from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
 from tatai.hosts.origins import antigravity_transport_for_origin, resolve_session_origin
 from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
 
+_DESKTOP_DISPATCH_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def antigravity_desktop_dispatch_lock(session_id):
+    """Serialize dispatch and explicit stop without holding the board lock across dispatch."""
+    return _DESKTOP_DISPATCH_LOCKS[hash(session_id) % len(_DESKTOP_DISPATCH_LOCKS)]
+
 
 def antigravity_waits(board):
     waits = getattr(board, 'antigravity_waits', None)
@@ -32,6 +39,24 @@ def antigravity_stops(board):
     if stops is None:
         stops = board.antigravity_stop_requests = {}
     return stops
+
+
+def antigravity_desktop_takeovers(board):
+    """Track desktop question handoffs under board.lock independently of persisted sessions."""
+    takeovers = getattr(board, '_antigravity_desktop_takeovers', None)
+    if takeovers is None:
+        takeovers = board._antigravity_desktop_takeovers = {}
+    return takeovers
+
+
+def active_antigravity_desktop_takeover(board, session_id):
+    """Return an unexpired handoff under board.lock, pruning expired entries."""
+    takeovers = antigravity_desktop_takeovers(board)
+    takeover = takeovers.get(session_id)
+    if takeover is not None and takeover['expires_at'] <= time.time():
+        takeovers.pop(session_id)
+        return None
+    return takeover
 
 
 def antigravity_prefs(board):

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import antigravity_followups as antigravity_queue
+import antigravity_hook_dispatch
 import antigravity_launch
 import antigravity_sessions
 import antigravity_statusline
@@ -49,7 +50,9 @@ from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready, direct_bridge_available
+from tatai.hosts.antigravity.app import (
+    antigravity_desktop_bridge_ready, antigravity_mid_turn_bridge_ready, schedule_unhide_background_conversation,
+)
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
@@ -379,9 +382,14 @@ def _pending_bridge_questions(bridge):
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
-def _team_question_sids(root_sid, primary_sid, worker_pairs):
+def _team_question_sids(root_sid, primary_sid, worker_pairs, workers=None):
     # Match teams.question_session_id first, then look at the other active slots.
-    return [primary_sid] + [sid for _, sid in worker_pairs if sid not in (root_sid, primary_sid)]
+    sids = [primary_sid] + [sid for _, sid in worker_pairs if sid != root_sid]
+    for worker in (workers or {}).values():
+        sid = worker.get('worker_session_id') if isinstance(worker, dict) else None
+        if sid and sid != root_sid:
+            sids.append(sid)
+    return list(dict.fromkeys(sids))
 
 
 def _sync_team_worker_activity(server, task, worker_sids):
@@ -600,7 +608,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                         task['needs_input'] = True
                     wsid = tpub.get('active_worker_sid')
                     active_worker_pairs = _team_active_worker_pairs(tpub)
-                    question_sids = _team_question_sids(sid, wsid or sid, active_worker_pairs)
+                    question_sids = _team_question_sids(sid, wsid or sid, active_worker_pairs, team_info.get('workers'))
                     external_worker_sids = [
                         worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
                     ]
@@ -655,7 +663,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             server, {sid for _, sids in question_views for sid in sids}
         )
     for task, question_sids in question_views:
-        _, data, deadline = _find_session_questions(server, question_sids, question_sources)
+        _, data, deadline = _find_session_questions(
+            server, question_sids, question_sources, routing_sid=task['session_id'],
+        )
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
         if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
             task['supports_mid_turn_followup'] = False
@@ -1288,9 +1298,9 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
     return pending_q
 
 
-def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):
-    # Continuing past a blocked native desktop `ask_question` requires CLI/ACP handoff (`agy`),
-    # because `agentapi send-message` only queues behind the unanswered native tool call.
+def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None, *, probe_app=True):
+    if probe_app and antigravity_desktop_bridge_ready(server, task.get('native_session_id')):
+        return True
     try:
         return bool(antigravity_launch.resolve_agy())
     except Exception:
@@ -1328,9 +1338,20 @@ def _build_session_questions_for_sid(server, sid, task_snap, bridge, tpath_hint,
                 if pending:
                     qid = f"desktop-{pending['step_index']}"
                     group = antigravity_queue.question_group({'id': qid, 'detail': pending})
-                    group.update(desktop_only=True, can_continue_from_board=(
-                        _can_continue_antigravity_desktop_question(server, task_snap, tpath_hint)
-                    ))
+                    native_id = task_snap.get('native_session_id')
+                    title, archived = antigravity_hook_dispatch.annotation_info(native_id)
+                    mode = None
+                    if antigravity_desktop_bridge_ready(server, native_id):
+                        mode = 'app_direct'
+                    elif _can_continue_antigravity_desktop_question(server, task_snap, probe_app=False):
+                        mode = 'cli'
+                    group.update(
+                        desktop_only=True, can_continue_from_board=mode is not None,
+                        desktop_continue_mode=mode, native_session_id=native_id,
+                        app_title=title, app_archived=archived,
+                    )
+                    if mode is None and archived:
+                        schedule_unhide_background_conversation(native_id)
                     groups = [group]
         return {'connected': True, 'pending': groups}, tickets[0]['deadline'] if tickets else None
 
@@ -1355,13 +1376,20 @@ def _build_session_questions_for_sid(server, sid, task_snap, bridge, tpath_hint,
     return None, None
 
 
-def _find_session_questions(server, sids, sources):
+def _find_session_questions(server, sids, sources, *, routing_sid=None):
     primary_sid = sids[0]
     primary_data = None
     for sid in sids:
         if sid in sources:
             data, deadline = _build_session_questions_for_sid(server, sid, *sources[sid])
             if data and data.get('pending'):
+                if routing_sid is not None and sid != routing_sid:
+                    # Desktop step indices are local to a transcript. Bind the
+                    # card to its Worker so a slot change cannot submit to a sibling.
+                    for group in data['pending']:
+                        if group.get('desktop_only'):
+                            group['id'] = f"{group['id']}:{sid}"
+                            group['turn_id'] = group['id']
                 return sid, data, deadline
             if sid == primary_sid:
                 primary_data = data
@@ -1394,9 +1422,10 @@ def _question_sids_for_session(session_id, *, team_ids=None, single_targets=None
     from tatai.core import teams
     is_team = (session_id in team_ids) if team_ids is not None else teams.is_team_session(session_id)
     if is_team:
-        state = (teams.get_team_session(session_id) or {}).get('state') or {}
+        info = teams.get_team_session(session_id) or {}
+        state = info.get('state') or {}
         primary_sid = state.get('active_worker_sid') or session_id
-        return _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state))
+        return _team_question_sids(session_id, primary_sid, _team_active_worker_pairs(state), info.get('workers'))
     if single_targets is not None:
         return [single_targets.get(session_id) or session_id]
     return [teams.question_session_id(session_id)]
@@ -1432,7 +1461,7 @@ def _session_questions(self, session_id):
         if _integrator_row_for_questions(self, session_id) is not None:
             return {'connected': True, 'pending': []}
         return None
-    sid, data, _ = _find_session_questions(self.server, sids, sources)
+    sid, data, _ = _find_session_questions(self.server, sids, sources, routing_sid=session_id)
     if data is None and sid in sources:
         data, _ = _build_session_questions_for_sid(self.server, sid, *sources[sid], probe_native=True)
     if data is None and _integrator_row_for_questions(self, session_id) is not None:
@@ -1605,11 +1634,13 @@ def post_questions(self, path, match):
     sid = match.group(1)
     target = teams.resolve_single_model_target(sid)
     answer_sid = sid
+    self._routed_antigravity_desktop_question = False
     integrator = _integrator_row_for_questions(self, sid)
     if self.current_principal().kind != 'share_guest' and (integrator is not None or teams.is_team_session(sid)):
         sids, sources = _session_question_sources(self, sid)
         if sids:
             answer_sid, _, _ = _find_session_questions(self.server, sids, sources)
+            self._routed_antigravity_desktop_question = answer_sid != sid
         elif integrator is not None:
             self.send_json(409, {'error': '当前没有待回答的问题'})
             return

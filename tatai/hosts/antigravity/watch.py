@@ -24,6 +24,7 @@ from tatai.hosts.antigravity.app import (
 )
 from tatai.hosts.antigravity.state import (
     _latest_antigravity_assistant_text,
+    active_antigravity_desktop_takeover,
     antigravity_launches,
     antigravity_sidecar,
     antigravity_stops,
@@ -315,6 +316,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
         for item, native_id, sid in registered:
             tpath = item.get('transcript_path')
             cur_is_none, cur_status, has_launch_id, answered_step, active_hook, fstate, existing_tpath = pre_snap[sid]
+            archive_worker_launch = False
             if has_pending_app_launches and tpath and (cur_is_none or not has_launch_id):
                 req_id = antigravity_sessions.first_board_request_id(tpath)
                 matched_launch = sidecar.lookup_launch_request(req_id) if req_id else None
@@ -334,8 +336,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     provider='antigravity',
                                     native_session_id=native_id,
                                 )
-                            if not item.get('archived'):
-                                schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
+                            archive_worker_launch = True
             root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
             team_root = teams.root_for_worker_session(sid)
             if not team_root and not teams.has_team_history(sid) and tpath:
@@ -349,8 +350,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         sid, 'antigravity', tpath, native_session_id=native_id,
                     )
             is_team_worker = bool(team_root and team_root != sid)
-            if is_team_worker and not item.get('archived'):
-                schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
             precomputed_meta[sid] = (root_sid, is_team_worker)
 
             is_sidecar_f = fstate.get('transport') == 'app_sidecar'
@@ -367,6 +366,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 )
                 if needs_pq:
                     precomputed_pq[sid] = antigravity_sessions.pending_desktop_question(tpath)
+            if (is_team_worker or archive_worker_launch) and not item.get('archived'):
+                with board.lock:
+                    current = board.sessions.get(sid) or {}
+                    if (not current.get('desktop_awaiting_question') and not precomputed_pq.get(sid)
+                            and not active_antigravity_desktop_takeover(board, sid)):
+                        schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
             if cur_status == 'completed' and (item.get('running') or active_cli_bridge) and 'tail_is_final_answer' not in item:
                 tail_path = tpath or existing_tpath
                 precomputed_tail_final[sid] = (
@@ -573,10 +578,17 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current['updated_at'] = max(current.get('updated_at', 0), item['updated_at'])
                     changed = True
                 streaks = _idle_streaks(board)
+                pending_question = precomputed_pq.get(sid)
+                unanswered_question = (
+                    pending_question and pending_question['step_index'] != current.get('answered_desktop_question_step')
+                    and sid not in antigravity_stops(board)
+                )
                 idle_verified = bool(
                     item.get('idle')
                     and not item.get('status_unknown')
                     and not item.get('running')
+                    and not active_antigravity_desktop_takeover(board, sid)
+                    and not unanswered_question
                 )
                 mid_turn_sent_at = fstate.get('mid_turn_sent_at') or current.get('mid_turn_sent_at')
                 mid_turn_grace = bool(

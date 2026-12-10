@@ -78,6 +78,9 @@ from tatai.hosts.antigravity.app import (
     wake_antigravity_app,
 )
 from tatai.hosts.antigravity.state import (
+    active_antigravity_desktop_takeover,
+    antigravity_desktop_dispatch_lock,
+    antigravity_desktop_takeovers,
     antigravity_launches,
     antigravity_sidecar,
     antigravity_stops,
@@ -4120,6 +4123,7 @@ def _await_worker_completion(
                 f_stopped = fstate.get('stopped')
                 w_provider = wtask.get('provider')
                 desktop_question = bool(wtask.get('desktop_awaiting_question'))
+                desktop_takeover = active_antigravity_desktop_takeover(board, worker_sid)
                 w_native_id = str(wtask.get('native_session_id') or '').strip()
                 activity_marker = (
                     wtask.get('last_activity_at'),
@@ -4130,7 +4134,8 @@ def _await_worker_completion(
             if activity_marker != last_activity_marker:
                 last_activity_marker = activity_marker
                 idle_elapsed = 0.0
-            if waiting_human and desktop_question and not _has_active_human_wait(board, worker_sid):
+            if (waiting_human and desktop_question and not desktop_takeover
+                    and not _has_active_human_wait(board, worker_sid)):
                 passive_human_wait_secs += dt
                 if w_provider == 'antigravity' and passive_human_wait_secs >= next_passive_probe_secs:
                     next_passive_probe_secs = passive_human_wait_secs + PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
@@ -4165,7 +4170,13 @@ def _await_worker_completion(
                 raise RuntimeError('当前角色长时间无响应（已超时）')
             if active_elapsed > WORKER_STEP_TIMEOUT or (deadline is not None and now_m >= deadline):
                 raise RuntimeError('当前角色执行超时')
-            if f_status == 'failed':
+            if desktop_takeover:
+                (cancel_event or stop_event).wait(0.35)
+                continue
+            restored_ag_desktop_q = (
+                w_provider == 'antigravity' and waiting_human and desktop_question and not f_stopped
+            )
+            if f_status == 'failed' and not restored_ag_desktop_q:
                 if f_stopped or stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
                 raise RuntimeError(f_err or '子角色执行失败')
@@ -4180,9 +4191,11 @@ def _await_worker_completion(
                 waiting_relay_since = None
             f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
             if is_root_worker:
-                still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
+                still_busy = f_busy or restored_ag_desktop_q or (
+                    w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'}
+                )
             else:
-                still_busy = (t_status == 'running') or f_busy
+                still_busy = (t_status == 'running') or f_busy or restored_ag_desktop_q
             if not still_busy:
                 if after_settle is None:
                     return
@@ -12501,7 +12514,7 @@ def _dispatch_next_team_followup(board, root_session_id):
 def _abort_single_worker(board, worker_sid, *, force=False):
     """Signal one host worker. Return whether an Antigravity desktop invocation was canceled."""
     now = time.time()
-    with board.lock:
+    with antigravity_desktop_dispatch_lock(worker_sid), board.lock:
         wtask = board.sessions.get(worker_sid) or {}
         fstate = board.followups.get(worker_sid) or {}
         bridge = fstate.get('bridge')
@@ -12510,6 +12523,13 @@ def _abort_single_worker(board, worker_sid, *, force=False):
         wnative_id = wtask.get('native_session_id') or worker_sid
         if force and isinstance(wtask, dict) and wtask.get('status') == 'running':
             wtask.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now, completed_at=now)
+        if wprovider == 'antigravity':
+            antigravity_desktop_takeovers(board).pop(worker_sid, None)
+            if force:
+                antigravity_stops(board).pop(worker_sid, None)
+                antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
+            else:
+                antigravity_stops(board)[worker_sid] = now
     for method_name in ('interrupt', 'stop', 'cancel'):
         fn = getattr(bridge, method_name, None)
         if callable(fn):
@@ -12519,11 +12539,6 @@ def _abort_single_worker(board, worker_sid, *, force=False):
             except Exception:
                 pass
     if wprovider == 'antigravity':
-        if force:
-            antigravity_stops(board).pop(worker_sid, None)
-            antigravity_waits(board).drop_session(worker_sid, {'permission', 'question', 'standby'})
-        else:
-            antigravity_stops(board)[worker_sid] = now
         try:
             if cancel_antigravity_invocation(wnative_id):
                 return True
