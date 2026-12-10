@@ -2043,7 +2043,7 @@ def start_named_thread(start_params, name):
         process.stdout.close()
 
 
-def query_app_server(requests, experimental=False):
+def query_app_server(requests, experimental=False, timeout=15):
     """Run short App Server requests in one temporary connection."""
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
@@ -2055,12 +2055,12 @@ def query_app_server(requests, experimental=False):
     client.process = process
     try:
         capabilities = {"experimentalApi": True} if experimental else {}
-        client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=15)
+        client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=timeout)
         client.send({"method": "initialized", "params": {}})
         results = []
         for method, params in requests:
             try:
-                results.append(client.request(method, params, timeout=15))
+                results.append(client.request(method, params, timeout=timeout))
             except BridgeError as exc:
                 results.append({"error": str(exc)})
         return results

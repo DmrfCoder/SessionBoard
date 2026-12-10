@@ -834,8 +834,8 @@ class TeamLevelTests(unittest.TestCase):
         light, dev, reviewer = (self.roles[key] for key in ('1-2', '2-1', '2-2'))
         research = route(light, action_mode='research', team_cfg=self.cfg)
         self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
-                                        permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
-                                        phase_label='只读调研', worker_binding_role_id='1-2#research'))
+                                        permission_mode='read_only', archive_mode='read_only',
+                                        session_policy='reuse_within_turn', phase_label='只读调研'))
         custom_cfg = dict(self.cfg, research_route={
             'mode': 'custom', 'host': 'antigravity', 'harness': 'auto',
             'model': 'gemini-4-neon-medium', 'effort': 'medium',
@@ -843,14 +843,15 @@ class TeamLevelTests(unittest.TestCase):
         custom_research = route(light, action_mode='research', team_cfg=custom_cfg)
         self.assertEqual(custom_research, dict(light, effective_level='1-2', action_mode='research', host='antigravity',
                                                harness='auto', model='gemini-4-neon-medium', effort='medium',
-                                               permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+                                               permission_mode='read_only', archive_mode='read_only',
+                                               session_policy='reuse_within_turn',
                                                phase_label='只读调研', worker_binding_role_id='1-2#research',
                                                research_route_applied=custom_cfg['research_route']))
         research = route(light, action_mode='research')
-        # Research keeps the configured host/model/effort; only read-only/fresh constraints are applied.
+        # Research keeps the configured host/model/effort and reuses the persistent role slot unless custom routing changes host/model.
         self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
-                                        permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
-                                        phase_label='只读调研', worker_binding_role_id='1-2#research'))
+                                        permission_mode='read_only', archive_mode='read_only',
+                                        session_policy='reuse_within_turn', phase_label='只读调研'))
         self.assertEqual((research['host'], research['model']), (light['host'], light['model']))
         reviewer_research = route(reviewer, action_mode='research')
         self.assertEqual((reviewer_research['host'], reviewer_research['model']), (reviewer['host'], reviewer['model']))
@@ -868,7 +869,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(route(dict(reviewer, permission_mode='read_only'), action_mode='code')['permission_mode'], 'read_only')
         review = route(dev, action_mode='review')
         self.assertEqual((review['permission_mode'], review['session_policy'], review['review_gate'], review['phase_label']),
-                         ('read_only', 'fresh', True, '代码审查'))
+                         ('read_only', 'reuse_within_turn', True, '代码审查'))
 
     def test_level_override_resolves_effort_in_both_directions(self):
         route = orchestrator._apply_level_and_mode_routing
@@ -1503,7 +1504,7 @@ class TeamLevelTests(unittest.TestCase):
                 return '完成', None
             self.assertEqual((role['host'], role['effective_level'], role['action_mode']),
                              ('codex', '2-1', 'research'))
-            self.assertEqual(role['worker_binding_role_id'], '1-2#research')
+            self.assertNotIn('worker_binding_role_id', role)
             return '完成调研', 'research-worker'
 
         remaining_item = remaining[0]

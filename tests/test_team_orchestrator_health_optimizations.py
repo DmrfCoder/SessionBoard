@@ -102,8 +102,8 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         return cfg, coord_role
 
     def test_ttl_constant_calibrated_to_540_seconds(self):
-        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 540.0)
-        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 600.0)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 200_000)
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_HARD_TOKENS, 280_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_UNCACHED, 180_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
@@ -113,8 +113,8 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         cfg, coord_role = self._setup_coord(
             root_sid,
             cursor_seq=0,
-            ctx_tokens=190_000,
-            idle_age=600.0,
+            ctx_tokens=210_000,
+            idle_age=660.0,
         )
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '大工程需求')
         spec_seq = teams.append_ledger_entry(

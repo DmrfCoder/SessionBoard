@@ -92,6 +92,7 @@ from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravit
 from tatai.hosts.claude.hooks import mark_claude_stopped
 from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.turns import launch_claude_followup
+from tatai.hosts.codex.app import schedule_archive_codex_background_thread
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.codex.turns import launch_codex_followup
 
@@ -176,11 +177,14 @@ MAX_PARALLEL_WRITE_BATCH = 3
 AUTO_REVIEW_SHARD_MAX_FILES = 12
 AUTO_REVIEW_SHARD_MAX_LINES = 800
 AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
-INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
+INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
-COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
-COORDINATOR_COLD_CACHE_TTL_SECS = 540.0  # 9m KV cache expiry threshold
-COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 180_000
+WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
+WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
+WORKER_MAX_COMPACTIONS = 2
+COORDINATOR_COLD_ROTATE_MIN_TOKENS = 200_000
+COORDINATOR_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold
+COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 200_000
 COORDINATOR_INTRA_TURN_HARD_TOKENS = 280_000
 COORDINATOR_COLD_MISS_MIN_UNCACHED = 180_000
 COORDINATOR_COLD_MISS_MAX_CACHE_RATIO = 0.25
@@ -193,7 +197,7 @@ PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
 STAGE_SOFT_GATE_DURATION_SECS = teams.DEFAULT_STAGE_BUDGET_MINUTES * 60
 STAGE_SOFT_GATE_UNCACHED_TOKENS = teams.DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS
-OPS_QA_ROTATE_CONTEXT_TOKENS = 90_000
+OPS_QA_ROTATE_CONTEXT_TOKENS = 180_000
 OPS_QA_ROTATE_TOTAL_TOKENS = 3_000_000
 DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
 
@@ -5702,6 +5706,40 @@ def _codex_model_provider_switched(prev_app_model, next_app_model):
     return prev_prov != next_prov or (next_prov == app_server_bridge.AIDEN_GW_PROVIDER and prev_model != next_model)
 
 
+def _retire_replaced_codex_worker(
+    board,
+    root_sid,
+    previous_worker,
+    *,
+    new_worker_sid=None,
+    workflow_actor_sid=None,
+):
+    """Archive a rotated/replaced Codex background worker thread once a new worker owns its slot.
+
+    Never archives active reused threads, the team root session, or a workflow actor session,
+    because `thread/archive` makes a Codex thread non-resumable.
+    """
+    if not isinstance(previous_worker, dict):
+        return False
+    if (previous_worker.get('provider') or '').strip().lower() != 'codex':
+        return False
+    old_wsid = str(previous_worker.get('worker_session_id') or '').strip()
+    if not old_wsid or old_wsid == new_worker_sid:
+        return False
+    if old_wsid == root_sid or (workflow_actor_sid and old_wsid == workflow_actor_sid):
+        return False
+    native_id = str(previous_worker.get('native_session_id') or '').strip()
+    if not native_id and board is not None:
+        with board.lock:
+            native_id = str((board.sessions.get(old_wsid) or {}).get('native_session_id') or '').strip()
+    native_id = native_id or old_wsid
+    try:
+        return bool(schedule_archive_codex_background_thread(native_id))
+    except Exception:
+        _LOG.debug('Failed to schedule archive for retired Codex worker %s', native_id, exc_info=True)
+        return False
+
+
 def _execute_role_attempt(
     board,
     root_sid,
@@ -5790,7 +5828,8 @@ def _execute_role_attempt(
         # Keep the coordinator's persistent conversation when its role is delegated a fresh research step.
         worker_binding_role_id = f"{role['id']}#research"
     binding_role_id = worker_binding_role_id or role['id']
-    existing_worker = (info['workers'] if info else {}).get(binding_role_id if review_warm_reuse else role['id'])
+    existing_worker = (info['workers'] if info else {}).get(binding_role_id)
+    initial_existing_worker = dict(existing_worker) if isinstance(existing_worker, dict) else None
     if is_workflow_actor:
         actor_sid = state.get('workflow_actor_sid') or root_sid
         with board.lock:
@@ -5824,8 +5863,6 @@ def _execute_role_attempt(
             if restore_cleaned_worktree_cwd(board, root_sid, record=checkout):
                 cwd = checkout['repo_root']
             checkout = None
-    if worker_binding_role_id and not review_warm_reuse:
-        existing_worker = None
     if turn_read_only:
         role = dict(role, permission_mode='read_only')
         if root_req_id and root_req_id.startswith('workflow_'):
@@ -5892,55 +5929,35 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'role_fresh_policy'
         elif session_policy == 'reuse_within_turn':
-            prev_cursor = _safe_nonneg_int(existing_worker.get('cursor_seq'))
             with board.lock:
                 wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
             ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
             ctx_window = _safe_nonneg_int(wsession.get('context_window'))
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
-            total_tokens = _safe_nonneg_int(wsession.get('total_tokens'))
+            last_active = max(
+                _timestamp_epoch(wsession.get('last_activity_at')),
+                _timestamp_epoch(wsession.get('updated_at')),
+                _timestamp_epoch(existing_worker.get('updated_at')),
+            )
+            idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
             is_log_heavy_worker = (
                 teams.base_role_id(role.get('id') or '') in {'qa', 'ops', 'operator'}
                 or teams.normalize_action_mode(role.get('action_mode')) == 'ops'
             )
-            if is_log_heavy_worker and (
-                ctx_tokens >= OPS_QA_ROTATE_CONTEXT_TOKENS
-                or total_tokens >= OPS_QA_ROTATE_TOTAL_TOKENS
-                or compaction_cnt >= 1
+            if idle_age >= WORKER_COLD_CACHE_TTL_SECS and (
+                ctx_tokens >= WORKER_COLD_ROTATE_MIN_TOKENS or compaction_cnt >= 1
             ):
                 existing_worker = None
                 session_rotated = True
-                rotation_reason = 'ops_qa_lean_context_rotate'
-            elif (
-                isinstance(turn_start_seq, int)
-                and not isinstance(turn_start_seq, bool)
-                and turn_start_seq > 0
-                and prev_cursor < turn_start_seq
-            ):
-                if ctx_tokens >= 120_000 or compaction_cnt >= 1 or total_tokens >= 2_000_000:
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'new_turn_high_context'
+                rotation_reason = 'ops_qa_cold_cache_rotate' if is_log_heavy_worker else 'worker_cold_cache_expired'
             elif (
                 (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
                 or (ctx_window == 0 and ctx_tokens >= INTRA_TURN_ROTATE_FALLBACK_TOKENS)
-                or compaction_cnt >= 1
+                or compaction_cnt >= WORKER_MAX_COMPACTIONS
             ):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'intra_turn_high_context'
-            if (
-                not session_rotated
-                and not is_log_heavy_worker
-                and teams.normalize_action_mode(role.get('action_mode')) == 'code'
-                and ctx_tokens >= DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS
-            ):
-                incoming_scope = set(teams.normalize_delegate_scope(scope_paths))
-                prev_scope = _previous_worker_code_scope_files(root_sid, role['id'], turn_start_seq)
-                if _scopes_disjoint(incoming_scope, prev_scope):
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'disjoint_code_slice_fresh'
     elif (
         is_coordinator
         and not is_root_worker
@@ -6413,6 +6430,14 @@ def _execute_role_attempt(
                 )
             board.bump_event_seq()
 
+        if initial_existing_worker and worker_sid:
+            _retire_replaced_codex_worker(
+                board,
+                root_sid,
+                initial_existing_worker,
+                new_worker_sid=worker_sid,
+                workflow_actor_sid=state.get('workflow_actor_sid'),
+            )
         eff_archive_mode = archive_mode
         if worker_sid == root_sid and not is_root_worker:
             eff_archive_mode = teams.resolve_role_archive_mode(
@@ -9037,12 +9062,11 @@ def _apply_level_and_mode_routing(
 
     if action == 'research':
         # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
-        # only the mode-specific constraints apply. A writable role gets a separate binding so the read-only
-        # research session never replaces its normal worker session.
-        if role.get('permission_mode') != 'read_only':
-            role['worker_binding_role_id'] = f"{role['id']}#research"
+        # per-turn read-only sandbox/hooks isolate the research turn without polluting subsequent write turns,
+        # so non-coordinator roles reuse their persistent slot (and KV cache) unless custom routing changes
+        # host or model. Coordinator self-research is still isolated to `<id>#research` in `_run_team_role_step`.
         role.update(permission_mode='read_only', archive_mode='read_only',
-                    session_policy='fresh', phase_label='只读调研')
+                    session_policy='reuse_within_turn', phase_label='只读调研')
         route = _normalize_research_route((team_cfg or {}).get('research_route'))
         if route['mode'] == 'custom':
             if route['host'] != role['host'] or route['model'] != (role.get('model') or ''):
@@ -9052,7 +9076,8 @@ def _apply_level_and_mode_routing(
     elif action == 'plan':
         role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
     elif action == 'review':
-        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+        role.setdefault('worker_binding_role_id', f"{role['id']}#review")
+        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='reuse_within_turn',
                     review_gate=True, phase_label='代码审查')
     elif action == 'ops':
         if role.get('permission_mode') == 'write':
@@ -11798,7 +11823,13 @@ def _run_dynamic_flow(
             for s_role, _ in prepared:
                 rid = s_role['id']
                 batch_role_totals[rid] = batch_role_totals.get(rid, 0) + 1
+            reserved_bindings = {
+                batch_review_ctx[i]['warm_binding_id']
+                for i in range(len(batch))
+                if batch_review_ctx[i]['warm_binding_id'] is not None
+            }
             role_ordinals_seen = {}
+            binding_ordinals_seen = {}
             batch_slot_infos = []
             for b_idx, item in enumerate(batch):
                 b_pmeta = item[6]
@@ -11806,14 +11837,22 @@ def _run_dynamic_flow(
                 rid = s_role['id']
                 warm_binding = batch_review_ctx[b_idx]['warm_binding_id']
                 binding_id = s_role.get('worker_binding_role_id')
+                base_binding = binding_id or rid
                 role_ordinals_seen[rid] = role_ordinals_seen.get(rid, 0) + 1
                 ordinal = role_ordinals_seen[rid]
                 needs_clone_slot = batch_role_totals[rid] > 1 or is_parallel_write_batch
-                resolved_binding_id = (
-                    warm_binding
-                    if warm_binding is not None
-                    else (f"{binding_id or rid}#{batch_id}:{b_idx + 1}" if needs_clone_slot else binding_id)
-                )
+                if warm_binding is not None:
+                    resolved_binding_id = warm_binding
+                else:
+                    cand_ord = binding_ordinals_seen.get(base_binding, 0) + 1
+                    while True:
+                        cand = base_binding if cand_ord == 1 else f"{base_binding}#slot{cand_ord}"
+                        if cand not in reserved_bindings:
+                            binding_ordinals_seen[base_binding] = cand_ord
+                            reserved_bindings.add(cand)
+                            resolved_binding_id = cand
+                            break
+                        cand_ord += 1
                 batch_slot_infos.append({
                     'slot_id': f"{rid}#{b_idx + 1}" if needs_clone_slot else None,
                     'instance_index': ordinal if needs_clone_slot else None,

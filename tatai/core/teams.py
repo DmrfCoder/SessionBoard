@@ -311,7 +311,7 @@ _DAILY_DEV_V4_FACTORY_LEAD_PROMPT = (
     'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -345,7 +345,7 @@ _DAILY_DEV_V6_FACTORY_LEAD_PROMPT = (
     '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -381,7 +381,7 @@ _DAILY_DEV_V7_FACTORY_LEAD_PROMPT = (
     '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '同角色默认持续复用原会话共享上下文与热缓存。\n'
     '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
@@ -1850,15 +1850,6 @@ def resolve_role_session_policy(team_config, role_spec, *, is_coordinator=False,
     explicit = str(role.get('session_policy') or '').strip().lower()
     if explicit in ('fresh', 'reuse'):
         return explicit
-    role_id = str(role.get('id') or '').strip().lower()
-    mention = str(role.get('mention') or '').strip().lstrip('@').lower()
-    if (
-        role.get('permission_mode') == 'read_only'
-        or bool(role.get('review_gate'))
-        or role_id in _FRESH_ROLE_IDS
-        or mention in _FRESH_ROLE_IDS
-    ):
-        return 'fresh'
     return 'reuse_within_turn'
 
 
@@ -5986,10 +5977,10 @@ def build_worker_prompt_with_delta(
         parts.append(
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
             f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" fresh="true" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
+            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。多文件编码先出 <tower-spec> 按里程碑推进。'
-            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；新阶段加 fresh="true"，返修省略复用热缓存。'
+            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
             + extra_hints
         )

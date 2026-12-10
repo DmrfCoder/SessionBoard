@@ -3066,10 +3066,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual(outcome, 'completed')
         self.assertEqual(len(review_calls), 3)
 
-        # 1st review (standard B-tier small prod diff): cold fresh @ medium with full turn diff
+        # 1st review (standard B-tier small prod diff): isolated #review slot with reuse_within_turn @ medium
         r1, r2, r3 = review_calls
         self.assertEqual(r1['effort'], 'medium')
-        self.assertEqual(r1['session_policy'], 'fresh')
+        self.assertEqual(r1['session_policy'], 'reuse_within_turn')
         self.assertIn('本单精准代码差异包', r1['prompt'])
         self.assertIn('def compute(x):', r1['prompt'])
         self.assertNotIn('同轮热复审纪律', r1['prompt'])

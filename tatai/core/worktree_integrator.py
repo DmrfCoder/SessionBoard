@@ -284,9 +284,62 @@ def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
         )
 
 
+def _archive_settled_antigravity_deploy(board, batch):
+    """Archive completed Antigravity deployment run session(s) from the Gemini App sidebar.
+
+    Never archives running, blocked, or input-awaiting sessions; Tower board records stay intact.
+    """
+    from tatai.core.ids import UUID_TEXT
+    from tatai.hosts.antigravity.app import schedule_hide_background_conversation
+    from tatai.hosts.antigravity.state import active_antigravity_desktop_takeover, antigravity_waits
+
+    if not isinstance(batch, dict) or batch.get('state') != 'settled':
+        return
+    sids = list(dict.fromkeys(
+        sid for sid in (batch.get('run_session_id'), *(batch.get('run_session_ids') or ()))
+        if isinstance(sid, str) and sid
+    ))
+    if not sids:
+        return
+    to_archive = []
+    with board.lock:
+        sessions = getattr(board, 'sessions', None) or {}
+        followups = getattr(board, 'followups', None) or {}
+        waits = antigravity_waits(board)
+        for sid in sids:
+            task = sessions.get(sid)
+            if not isinstance(task, dict):
+                continue
+            if task.get('provider') != 'antigravity' or task.get('is_team_root'):
+                continue
+            if task.get('status') != 'completed' or task.get('status_pending'):
+                continue
+            fstate = followups.get(sid) or {}
+            if fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+                continue
+            if (task.get('desktop_awaiting_question')
+                    or waits.pending(sid, 'question')
+                    or waits.pending(sid, 'permission')
+                    or active_antigravity_desktop_takeover(board, sid)):
+                continue
+            native_id = task.get('native_session_id')
+            if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+                if sid.startswith('antigravity:'):
+                    tail = sid.split(':', 1)[1]
+                    if UUID_TEXT.fullmatch(tail):
+                        native_id = tail
+                elif UUID_TEXT.fullmatch(sid):
+                    native_id = sid
+            if isinstance(native_id, str) and UUID_TEXT.fullmatch(native_id):
+                to_archive.append(native_id)
+    for native_id in dict.fromkeys(to_archive):
+        schedule_hide_background_conversation(native_id, force=True)
+
+
 def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=None, pre_deploy_sync=None, deployed_commit=None,
             restart_lost=False, deferred_install=None):
     store = _store(board)
+    settled_batch = None
     with store._write() as conn:
         row = _read_integrator(store, conn, root)
         batch = _active_batch(row) if row else None
@@ -313,8 +366,12 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
         if deferred_install is not None:
             settled['deferred_install'] = deferred_install
         _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
+        if settled['state'] == 'settled':
+            settled_batch = settled
     with board.lock:
         _runtime(board).pop(batch_id, None)
+    if settled_batch is not None:
+        _archive_settled_antigravity_deploy(board, settled_batch)
     board.bump_event_seq()
     return True
 
@@ -1214,6 +1271,23 @@ def inactive_deploy_children(board, *, rows=None):
     return inactive_ids - active_ids
 
 
+def settled_deploy_children(board, *, rows=None):
+    """Return run session IDs of integrator batches that completed cleanly (state == 'settled')."""
+    active_or_blocked = set()
+    settled = set()
+    for row in _store(board).list_repo_integrators() if rows is None else rows:
+        active_batch_id = row.get('active_batch_id')
+        for batch in _batches(row):
+            sids = [sid for sid in (batch.get('run_session_id'), *batch.get('run_session_ids', [])) if sid]
+            if active_batch_id and batch.get('batch_id') == active_batch_id:
+                active_or_blocked.update(sids)
+            elif batch.get('state') == 'settled':
+                settled.update(sids)
+            else:
+                active_or_blocked.update(sids)
+    return settled - active_or_blocked
+
+
 def reconcile_deployments(board, *, restarting=False):
     """Renew running leases and close completed, stopped or lost batches."""
     from tatai.core import teams
@@ -1290,6 +1364,7 @@ def reconcile_deployments(board, *, restarting=False):
 
 def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, exited_dead=False):
     bumped = False
+    settled_batch = None
     with store._write() as conn:
         current_row = _read_integrator(store, conn, root)
         if not current_row:
@@ -1355,6 +1430,7 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                         fields['last_deployed_commit'] = current_batch['target_commit']
                 _save_integrator(store, conn, current_row, **fields)
                 _update_sources(store, conn, updated_row, updated_batch)
+                settled_batch = updated_batch
                 bumped = True
             elif status in {'blocked', 'failed'} and current_deferred.get('status') != status:
                 updated_deferred = {**current_deferred, **pending}
@@ -1369,6 +1445,8 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                 _save_integrator(store, conn, current_row, meta=new_meta)
                 _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
                 bumped = True
+    if settled_batch is not None:
+        _archive_settled_antigravity_deploy(board, settled_batch)
     if bumped:
         board.bump_event_seq()
 
