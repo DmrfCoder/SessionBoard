@@ -11,6 +11,8 @@ DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc', '.mdx')
 STYLE_FILE_EXTENSIONS = ('.css', '.scss', '.less')
 ASSET_EXTRA_EXTENSIONS = ('.svg',)
 ABUNDANT_POOL_PROVIDERS = tuple(getattr(app_server_bridge, 'ABUNDANT_POOL_PROVIDERS', ('aiden_gw',)))
+B_TIER_GATE_BYPASS_MAX_FILES = 10
+B_TIER_GATE_BYPASS_MAX_LINES = 500
 
 LEGACY_TIERED_RESEARCH_ROUTE = {
     'mode': 'custom',
@@ -53,8 +55,80 @@ _LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 
 _ABUNDANT_BARE_MODEL_PREFIXES = ('team-gpt-', 'doubao-', 'ark-', 'dycoder', 'aiu-')
 _CODEX_OFFICIAL_MODEL_PREFIXES = ('gpt-', 'o1', 'o3', 'o4', 'codex-')
+_CODEX_FAMILY_MODEL_PREFIXES = ('gpt-', 'team-gpt-', 'codex-', 'o1', 'o3', 'o4')
+_CLAUDE_FAMILY_MODEL_PREFIXES = ('opus', 'sonnet', 'haiku')
+_KNOWN_PROVIDER_PREFIXES = tuple(
+    f'{provider.lower()}/'
+    for provider in (*ABUNDANT_POOL_PROVIDERS, 'openai', 'anthropic', 'google', 'codex', 'claude')
+)
 _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
+
+
+def model_family(model: Any, host: Any = '') -> str:
+    """Classify a `(model, host)` pair into `'codex' | 'gemini' | 'claude' | 'other'`."""
+    m = str(model or '').strip().lower()
+    h = str(host or '').strip().lower()
+    for prefix in _KNOWN_PROVIDER_PREFIXES:
+        if m.startswith(prefix):
+            m = m[len(prefix):].strip()
+            break
+    if 'gemini' in m or 'neon' in m:
+        return 'gemini'
+    if 'claude' in m or m.startswith(_CLAUDE_FAMILY_MODEL_PREFIXES):
+        return 'claude'
+    if m.startswith(_CODEX_FAMILY_MODEL_PREFIXES):
+        return 'codex'
+    if h == 'antigravity':
+        return 'gemini'
+    if h == 'codex':
+        return 'codex'
+    if h == 'claude':
+        return 'claude'
+    return 'other'
+
+
+def is_heterogeneous_pair(writer_model: Any, writer_host: Any, reviewer_model: Any, reviewer_host: Any) -> bool:
+    """Return True iff writer and reviewer resolve to distinct known model families."""
+    wf = model_family(writer_model, writer_host)
+    rf = model_family(reviewer_model, reviewer_host)
+    return wf != 'other' and rf != 'other' and wf != rf
+
+
+def can_bypass_b_tier_final_gate(
+    *,
+    changed_files: Any,
+    changed_file_count: int | None,
+    changed_lines: int | None,
+    has_independent_review: bool,
+    has_heterogeneous_review: bool,
+    has_passing_verification: bool,
+    unmet_required_count: int = 0,
+    explicit_closing_request: bool = False,
+    commit_requested_uncommitted: bool = False,
+) -> tuple[bool, str]:
+    """Allow B-tier delivery to skip the external final gate when independently reviewed by another model family."""
+    if (
+        not isinstance(changed_file_count, int)
+        or isinstance(changed_file_count, bool)
+        or not (0 < changed_file_count <= B_TIER_GATE_BYPASS_MAX_FILES)
+    ):
+        return (False, '')
+    if (
+        not isinstance(changed_lines, int)
+        or isinstance(changed_lines, bool)
+        or not (0 <= changed_lines <= B_TIER_GATE_BYPASS_MAX_LINES)
+    ):
+        return (False, '')
+    if not changed_files:
+        return (False, '')
+    if has_high_risk_changed_files(changed_files) or has_sensitive_changes(changed_files):
+        return (False, '')
+    if unmet_required_count != 0 or explicit_closing_request or commit_requested_uncommitted:
+        return (False, '')
+    if not (has_independent_review and has_heterogeneous_review and has_passing_verification):
+        return (False, '')
+    return (True, 'fast_track_b_tier_verified')
 
 
 def normalize_changed_path(path: Any) -> str:

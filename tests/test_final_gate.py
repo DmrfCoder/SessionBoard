@@ -1557,3 +1557,163 @@ class FinalGateTests(unittest.TestCase):
         self.assertIn('【同代码快照跨轮零改码收口规则】', seen_prompts[0])
         eval_evidence = json.loads(seen_prompts[0].split('\n\n')[-1])
         self.assertEqual(eval_evidence['prior_verified_tree_snapshot'], trimmed)
+
+    def test_b_tier_heterogeneous_review_bypass_and_precedence(self):
+        base_ctx = {
+            'executed_roles': ['2-1', '2-2'],
+            'changed_files': ['tatai/core/engine.py', 'tatai/core/board.py', 'tests/test_engine.py'],
+            'changed_file_count': 4,
+            'changed_lines': 120,
+            'has_independent_review': True,
+            'has_heterogeneous_review': True,
+            'has_passing_verification': True,
+        }
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, base_ctx),
+            ('skip', 'fast_track_b_tier_verified'),
+        )
+        # Homogeneous review stays on light reviewed_and_verified
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'has_heterogeneous_review': False}),
+            ('light', 'reviewed_and_verified'),
+        )
+        # Explicit closeout / uncommitted commit request / unmet criteria must NOT bypass
+        for blocker in (
+            {'explicit_closing_request': True},
+            {'commit_requested_uncommitted': True},
+            {'acceptance_items': [{'item_key': 'k1', 'required': True, 'status': 'pending'}]},
+        ):
+            with self.subTest(blocker=blocker):
+                tier, reason = final_gate.explain_gate_mode(self.cfg, {**base_ctx, **blocker})
+                self.assertNotEqual((tier, reason), ('skip', 'fast_track_b_tier_verified'))
+                self.assertEqual((tier, reason), ('light', 'reviewed_and_verified'))
+        # High-risk and sensitive paths never bypass B-tier gate
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'changed_files': ['tatai/core/final_gate.py']}),
+            ('light', 'reviewed_and_verified'),
+        )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'changed_files': ['authn/identity.py']}),
+            ('light', 'reviewed_and_verified'),
+        )
+        # Fail-up signals must take precedence over B-tier bypass
+        for flag, expected_reason in (
+            ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
+            ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
+            ('has_failure_signal', 'fail_up_failure'),
+            ('previous_rejection', 'fail_up_previous_rejection'),
+            ('explicit_full_verification', 'fail_up_explicit_full_verification'),
+            ('heavy_delivery_request', 'fail_up_heavy_delivery'),
+            ('has_evidenced_heavy_delivery', 'fail_up_heavy_delivery'),
+            ('heavy_delivery', 'fail_up_heavy_delivery'),
+        ):
+            with self.subTest(flag=flag):
+                self.assertEqual(
+                    final_gate.explain_gate_mode(self.cfg, {**base_ctx, flag: True}),
+                    ('full', expected_reason),
+                )
+
+    def test_disclosed_blocker_separation_normalization_and_guards(self):
+        self.assertIn('disclosed_blocker', final_gate.ISSUE_ACTIONS)
+        self.assertIn('disclosed_blocker', final_gate.ADVISORY_ACTIONS)
+
+        unmet_blocker = {
+            'category': 'unmet_criterion',
+            'item_key': 'exp1',
+            'reason': '已实测但实验指标未达标，结单已诚实披露缺口并交由用户决策',
+            'action_required': 'disclosed_blocker',
+        }
+        scope_blocker = {
+            'category': 'scope_shrinkage',
+            'item_key': 'env1',
+            'reason': '外部来源全部失败已按约回滚并完整披露',
+            'action_required': 'disclosed_blocker',
+        }
+        hidden_blocker = {
+            'category': 'hidden_failure',
+            'item_key': 'h1',
+            'reason': '终态存在失败但未如实披露',
+            'action_required': 'disclosed_blocker',
+        }
+
+        # Legitimate disclosed_blocker goes to advisory without mutation
+        blocking, advisory = final_gate.partition_gate_issues([unmet_blocker, scope_blocker])
+        self.assertEqual(blocking, [])
+        self.assertEqual(advisory, [unmet_blocker, scope_blocker])
+
+        # hidden_failure + disclosed_blocker is forced to blocking needs_execution without mutating input
+        orig_hidden = dict(hidden_blocker)
+        blocking_h, advisory_h = final_gate.partition_gate_issues([unmet_blocker, hidden_blocker])
+        self.assertEqual(hidden_blocker, orig_hidden)
+        self.assertEqual(advisory_h, [unmet_blocker])
+        self.assertEqual(blocking_h, [{**hidden_blocker, 'action_required': 'needs_execution'}])
+
+        # forbid_disclosed_blocker=True forces all disclosed_blocker items to needs_execution
+        orig_unmet = dict(unmet_blocker)
+        blocking_f, advisory_f = final_gate.partition_gate_issues(
+            [unmet_blocker], forbid_disclosed_blocker=True,
+        )
+        self.assertEqual(unmet_blocker, orig_unmet)
+        self.assertEqual(advisory_f, [])
+        self.assertEqual(blocking_f, [{**unmet_blocker, 'action_required': 'needs_execution'}])
+
+        # apply_non_blocking_separation: pure disclosed_blocker -> PASS + advisory_only
+        for raw_verdict in ('PASS', 'REJECT'):
+            with self.subTest(raw_verdict=raw_verdict):
+                res = final_gate.apply_non_blocking_separation({
+                    **passing_verdict(),
+                    'verdict': raw_verdict,
+                    'hard_issues': [unmet_blocker],
+                })
+                self.assertEqual(res['verdict'], 'PASS')
+                self.assertTrue(res['advisory_only'])
+                self.assertEqual(res['hard_issues'], [])
+                self.assertEqual(res['advisory_notes'], [unmet_blocker])
+
+        # apply_non_blocking_separation: forbidden disclosed_blocker (hidden_failure or forbid flag) -> REJECT
+        for audit_in, forbid in (
+            ({**passing_verdict(), 'verdict': 'PASS', 'advisory_only': True, 'hard_issues': [hidden_blocker]}, False),
+            ({**passing_verdict(), 'verdict': 'REJECT', 'hard_issues': [hidden_blocker]}, False),
+            ({**passing_verdict(), 'verdict': 'PASS', 'advisory_only': True, 'hard_issues': [unmet_blocker]}, True),
+            ({**passing_verdict(), 'verdict': 'REJECT', 'hard_issues': [unmet_blocker]}, True),
+        ):
+            with self.subTest(audit_in=audit_in, forbid=forbid):
+                res = final_gate.apply_non_blocking_separation(audit_in, forbid_disclosed_blocker=forbid)
+                self.assertEqual(res['verdict'], 'REJECT')
+                self.assertNotIn('advisory_only', res)
+                self.assertEqual(len(res['hard_issues']), 1)
+                self.assertEqual(res['hard_issues'][0]['action_required'], 'needs_execution')
+
+        # _normalize_result: hidden_failure + disclosed_blocker on PASS flips to REJECT;
+        # unmet_criterion + disclosed_blocker on PASS stays PASS.
+        norm_hidden = final_gate._normalize_result({
+            **passing_verdict(),
+            'verdict': 'PASS',
+            'hard_issues': [hidden_blocker],
+        }, [])
+        self.assertEqual(norm_hidden['verdict'], 'REJECT')
+
+        norm_legit = final_gate._normalize_result({
+            **passing_verdict(),
+            'verdict': 'PASS',
+            'hard_issues': [unmet_blocker],
+        }, [])
+        self.assertEqual(norm_legit['verdict'], 'PASS')
+
+    def test_disclosed_blocker_guidance_and_rework_prompt_sanitization(self):
+        for tier in ('full', 'light'):
+            with self.subTest(tier=tier):
+                prompt = final_gate._build_prompt(
+                    '安装新版并运行回归', [], [], [], '已完成安装并回滚异常分支',
+                    gate_tier=tier,
+                )
+                self.assertIn('disclosed_blocker', prompt)
+                self.assertIn('hidden_failure', prompt)
+                self.assertIn('严禁降级为 needs_report_fix 或 needs_user_waiver 或 disclosed_blocker', prompt)
+
+        rework = teams.build_gate_rework_prompt({
+            'summary': 'disclosed_blocker unmet_criterion 仍待处理',
+            'hard_issues': [{'item_text': '指标检查', 'reason': 'disclosed_blocker 外部依赖超时'}],
+        })
+        self.assertNotIn('disclosed_blocker', rework)
+        self.assertIn('外部依赖超时', rework)
