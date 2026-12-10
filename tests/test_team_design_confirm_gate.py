@@ -1136,6 +1136,28 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             teams.TURN_COMMITMENT_AUTHORIZED,
         )
 
+    def test_numbered_approval_reply_to_execution_ready_offer_authorizes_without_extra_pause(self):
+        prior_offer_reply = (
+            '如果你认可上面这套「M0 取数 → M1 共享底座」方案，请确认这两点，我立刻按节奏起盘推进：\n\n'
+            '1. **是否立即启动 M0**：回收预发结果并调整配额？\n'
+            '2. **鸿蒙 ABC 24.0.0.0 工具链来源**：团队内部是否已有现成包？如果没有，我会同步派只读调研确认。'
+        )
+        self.assertEqual(teams.classify_prior_assistant_offer(prior_offer_reply), 'execution_ready')
+        self.assertEqual(
+            teams.classify_turn_commitment(
+                '1. 启动\n2. 没有，需要你调研',
+                prior_assistant_offer='execution_ready',
+            ),
+            teams.TURN_COMMITMENT_AUTHORIZED,
+        )
+        self.assertEqual(
+            teams.classify_turn_commitment(
+                '1. 同意大方向\n2. 先别改代码，给我看下修改后的方案',
+                prior_assistant_offer='execution_ready',
+            ),
+            teams.TURN_COMMITMENT_PLAN_ONLY,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

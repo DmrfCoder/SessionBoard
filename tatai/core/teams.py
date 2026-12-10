@@ -1846,6 +1846,29 @@ def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, i
     return 'read_only'
 
 
+def supports_interactive_archive_binding(host, harness):
+    """Return True when the coordinator channel can show an interactive board question card.
+
+    Codex `cli` runs through `codex app-server` with `request_user_input` enabled,
+    so it is interactive on Tower; only `claude -p` and `agy -p` (`cli`) are non-interactive.
+    """
+    norm_host = str(host or '').strip().lower()
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    return norm_harness != 'cli' or norm_host == 'codex'
+
+
+def archive_policy_harness(host, harness, *, archive_mode='read_only'):
+    """Return the harness reported to Problem Archive for interactivity gating."""
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    if (
+        archive_mode == 'coordinator_write'
+        and norm_harness == 'cli'
+        and supports_interactive_archive_binding(host, norm_harness)
+    ):
+        return 'app'
+    return norm_harness
+
+
 def active_roles(team_config):
     """Return roles currently enabled for execution in `team_config` (falling back to all if none enabled)."""
     roles = (team_config or {}).get('roles') or []
@@ -2888,9 +2911,10 @@ _AUTONOMOUS_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFIRM_LEAD_RE = re.compile(
-    r'^(?:确认|同意|好的?|可以|行|没问题|批准|放行|ok|okay|yes|lgtm|approved?|confirmed?)(?:[，,、\s！!。:：]|$)',
+    r'^(?:确认|同意|认可|好的?|可以|行|没问题|批准|放行|启动|开始|继续|ok|okay|yes|lgtm|approved?|confirmed?|start|go|proceed)(?:[，,、\s！!。:：]|$)',
     re.IGNORECASE,
 )
+_NUMBERED_ITEM_LEAD_RE = re.compile(r'^\s*(?:1\s*[.)、:：]|（\s*1\s*）|\(\s*1\s*\)|①)\s*')
 _CONFIRM_ADVERSATIVE_LEAD_RE = re.compile(
     r'^(?:但是?|不过|可是|只是|就是|问题在于|不对|不行|等等|先别|先不)'
 )
@@ -2898,9 +2922,9 @@ _PRIOR_OFFER_PLAN_FIRST_RE = re.compile(
     r'(?:我来|我可以|帮你|给你|先)(?:出|给|拟|整理|设计)(?:一?个|一?套|一?版)?(?:详细|完整|具体|可行)?(?:方案|设计|计划|改造方案)'
 )
 _PRIOR_OFFER_EXEC_READY_RE = re.compile(
-    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,20}(?:我(?:就|来|这边)|安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|改))'
-    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|执行|修复|修改|实测|测试|实施|落地|写入|改))'
-    r'|(?:是否(?:需要|要)(?:我)?(?:直接|现在|马上)?(?:开始|安排)?(?:修复|修改|实施|执行|实测|测试|落地))'
+    r'(?:(?:你|您)?(?:可以)?(?:直接)?(?:确认|同意|拍板|回复确认)[^\n。；;]{0,28}(?:我(?:就|来|这边|立刻|马上)?|安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|改))'
+    r'|(?:(?:确认|同意|拍板)(?:后|之后|即可)[^\n。；;]{0,24}(?:安排|开始|启动|起盘|推进|执行|修复|修改|实测|测试|实施|落地|写入|改))'
+    r'|(?:是否(?:需要|要)?(?:我)?(?:立即|直接|现在|马上)?(?:开始|安排|启动)?(?:修复|修改|实施|执行|实测|测试|落地|推进|启动))'
 )
 _EXPLICIT_DESIGN_DEFER_RE = re.compile(
     _DEFER_CODING_RE.pattern
@@ -3062,6 +3086,14 @@ def classify_turn_commitment(
                 )
             ):
                 return TURN_COMMITMENT_AUTHORIZED
+        numbered_lead = _NUMBERED_ITEM_LEAD_RE.match(cleaned)
+        if numbered_lead:
+            first_line, _, trailing = cleaned[numbered_lead.end():].partition('\n')
+            first_item = first_line.strip()
+            first_confirm = _CONFIRM_LEAD_RE.match(first_item)
+            if first_confirm and not _CONFIRM_ADVERSATIVE_LEAD_RE.match(first_item[first_confirm.end():].strip()):
+                if not trailing.strip() or not _DESIGN_CANCEL_RE.search(trailing):
+                    return TURN_COMMITMENT_AUTHORIZED
     if has_execution_mandate(cleaned):
         return TURN_COMMITMENT_AUTHORIZED
     if (
@@ -5526,6 +5558,11 @@ def build_worker_prompt_with_delta(
         is_coordinator=is_coordinator,
         is_root_worker=is_root_worker,
     )
+    policy_harness = archive_policy_harness(
+        role_spec.get('host'),
+        effective_harness,
+        archive_mode=archive_mode,
+    )
     policy_payload = {
         'v': 1,
         'root_session_id': str(root_session_id or ''),
@@ -5534,7 +5571,7 @@ def build_worker_prompt_with_delta(
         'role_name': str(role_spec.get('name') or ''),
         'team_mode': str((team_config or {}).get('mode') or 'dynamic'),
         'is_coordinator': bool(is_coordinator),
-        'harness': effective_harness,
+        'harness': policy_harness,
         'host': str(role_spec.get('host') or ''),
         'model': str(role_spec.get('model') or ''),
         'archive_mode': archive_mode,
@@ -5692,7 +5729,7 @@ def build_worker_prompt_with_delta(
             parts.append(_LOG_TO_FILE_BATCH_RULE)
         if action == 'code' and norm_verify != 'full':
             parts.append(_CODE_TARGETED_VERIFY_RULE)
-    if archive_mode == 'coordinator_write' and effective_harness != 'cli':
+    if archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness):
         workflow_note = (
             "用户未明确要求进入研发工作流时，按独立直通执行（direct / 不进入外部多阶段交付工作流），"
             "不要发起无关的开场问卷或调用 sleep 阻塞等待。"
