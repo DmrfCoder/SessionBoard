@@ -187,6 +187,64 @@ for (const Connection of [RelayConnection, ShareRelayConnection]) {
   });
 }
 
+test('a WebSocket that never opens closes at the deadline and schedules a retry', async (t) => {
+  const {connection, timers, sockets, accept} = await fixture(RelayConnection);
+  t.after(() => connection.stop());
+  assert.equal(connection.status.state, 'connecting');
+  const stalled = sockets[0];
+  stalled.close = () => { stalled.closed = true; };
+
+  timers.runTimeout(15000);
+  await turn();
+  assert.equal(stalled.closed, true);
+  assert.equal(connection.status.state, 'waiting');
+  assert.equal(connection.status.reason, 'unreachable');
+  assert.equal(timers.hasTimeout(2000), true);
+
+  timers.runTimeout(2000);
+  await turn();
+  assert.equal(sockets.length, 2);
+  stalled.open();
+  await accept();
+  assert.equal(connection.status.state, 'connected');
+  assert.equal(connection.status.session, 1);
+  assert.equal(timers.hasTimeout(15000), false);
+});
+
+test('nudge restarts stalled initial connects and respects the recovery grace period', async (t) => {
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const {connection, timers, sockets, accept} = await fixture(RelayConnection);
+  t.after(() => connection.stop());
+
+  now += 1999;
+  connection.nudge();
+  await turn();
+  assert.equal(sockets.length, 1);
+  now += 1;
+  connection.nudge();
+  await turn();
+  assert.equal(sockets[0].closed, true);
+  assert.equal(sockets.length, 2);
+  assert.equal(connection.status.state, 'connecting');
+  assert.equal(connection.status.attempt, 1);
+  assert.equal(connection.status.recoveryUntil, now + RECOVERY_GRACE_MS);
+
+  now += RECOVERY_GRACE_MS - 1;
+  connection.nudge();
+  await turn();
+  assert.equal(sockets.length, 2);
+  now += 1;
+  connection.nudge();
+  await turn();
+  assert.equal(sockets[1].closed, true);
+  assert.equal(sockets.length, 3);
+  await accept();
+  assert.equal(connection.status.state, 'connected');
+  assert.equal(connection.status.recovering, false);
+  assert.equal(timers.hasTimeout(15000), false);
+});
+
 test('pagehide and hidden changes share a clock and four wake events coalesce', (t) => {
   let now = 100000;
   t.mock.method(Date, 'now', () => now);

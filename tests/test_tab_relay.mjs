@@ -16,11 +16,11 @@ class FakeBroadcastChannel {
   }
 
   postMessage(message) {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     for (const peer of this.bus) {
       if (peer === this || peer.name !== this.name) continue;
       const data = structuredClone(message);
-      queueMicrotask(() => { if (!peer.closed) peer.onmessage?.({data}); });
+      queueMicrotask(() => { if (!peer.closed && !peer.paused) peer.onmessage?.({data}); });
     }
   }
 
@@ -113,6 +113,7 @@ function makeFixture(t, rpcTimeoutMs = 30000) {
   const requests = [];
   const events = [];
   const timers = fakeTimers();
+  const frozen = new Set();
 
   function makeConnection(owner) {
     const listeners = new Set();
@@ -179,26 +180,39 @@ function makeFixture(t, rpcTimeoutMs = 30000) {
     return physical;
   }
 
-  function tab(owner, keys) {
+  function tab(owner, keys, {navigatorLocks = locks.forTab(owner), ...options} = {}) {
     const win = new EventTarget();
+    const doc = new EventTarget();
     Object.assign(win, {
-      navigator: {locks: locks.forTab(owner)},
+      navigator: {locks: navigatorLocks},
       AbortController,
       BroadcastChannel: class extends FakeBroadcastChannel {
         constructor(name) { super(name, bus, owner); }
       },
     });
-    const relay = createTabRelay({endpoint, keys, win, timers, rpcTimeoutMs, createConnection: () => makeConnection(owner)});
+    const tabTimers = {
+      ...timers,
+      setTimeout: (fn, delay) => timers.setTimeout(() => { if (!frozen.has(owner)) fn(); }, delay),
+    };
+    const relay = createTabRelay({
+      endpoint, keys, win, doc, timers: tabTimers, rpcTimeoutMs, createConnection: () => makeConnection(owner), ...options,
+    });
     t.after(() => relay.dispose());
-    return {relay, win, ...relay.createManagedRelay()};
+    return {relay, win, doc, ...relay.createManagedRelay()};
+  }
+
+  function freeze(owner) {
+    frozen.add(owner);
+    for (const channel of bus) if (channel.owner === owner) channel.paused = true;
   }
 
   function crash(owner) {
+    freeze(owner);
     for (const channel of bus) if (channel.owner === owner) channel.close();
     locks.crash(owner);
   }
 
-  return {tab, crash, opened, requests, events, bus, locks, timers};
+  return {tab, crash, freeze, opened, requests, events, bus, locks, timers};
 }
 
 async function until(predicate, description) {
@@ -372,6 +386,173 @@ test('pagehide hands off leadership and a restored tab joins as follower', async
   await until(() => a.connection.status.state === 'connected', 'restored tab never rejoined');
   assert.equal(a.connection.client, null);
   assert.equal(opened.length, 2);
+});
+
+test('a zombie lock cannot prevent a new tab from opening a direct connection', async (t) => {
+  const {tab, freeze, opened, locks, timers} = makeFixture(t);
+  const a = tab('A');
+  a.connection.start('one');
+  await until(() => a.connection.client, 'initial lock owner did not connect');
+  freeze('A');
+  const b = tab('B');
+  b.connection.start('one');
+  const response = b.transport.request('/api/sessions');
+  await turn();
+  await timers.advance(2499);
+  assert.equal(b.connection.status.state, 'connecting');
+  assert.equal(opened.length, 1);
+  await timers.advance(1);
+  assert.equal(b.connection.status.state, 'connected');
+  assert.deepEqual(opened.map(({owner}) => owner), ['A', 'B']);
+  assert.deepEqual(await (await response).json(), {agentId: 'one'});
+  assert.equal(locks.names().length, 1);
+});
+
+test('the election watchdog works even when locks.request never calls back', async (t) => {
+  const {tab, bus, opened, timers} = makeFixture(t);
+  let lateGrant;
+  const navigatorLocks = {
+    request(_name, _options, callback) {
+      lateGrant = callback;
+      return new Promise(() => {});
+    },
+  };
+  const a = tab('A', undefined, {navigatorLocks, leaderWaitMs: 10});
+  a.connection.start('one');
+  await timers.advance(9);
+  assert.equal(opened.length, 0);
+  await timers.advance(1);
+  assert.equal(a.connection.status.state, 'connected');
+  assert.equal(bus.size, 0);
+  await lateGrant({});
+  assert.equal(opened.length, 1);
+});
+
+test('a follower reconnects directly when its leader stops sending heartbeats and keeps the lock', async (t) => {
+  const {tab, freeze, opened, timers} = makeFixture(t);
+  const a = tab('A');
+  const b = tab('B');
+  for (const item of [a, b]) item.connection.start('one');
+  await until(() => b.connection.status.state === 'connected', 'initial leader did not connect');
+
+  freeze('A');
+  await timers.advance(44999);
+  assert.equal(b.connection.status.state, 'connected');
+  await timers.advance(251);
+  assert.equal(b.connection.status.state, 'connecting');
+  await timers.advance(2499);
+  assert.equal(opened.length, 1);
+  await timers.advance(1);
+  assert.equal(b.connection.status.state, 'connected');
+  assert.deepEqual(opened.map(({owner}) => owner), ['A', 'B']);
+});
+
+test('leader-bye starts a fresh election watchdog if the queued lock never arrives', async (t) => {
+  const {tab, locks, timers, opened} = makeFixture(t);
+  const a = tab('A');
+  const b = tab('B', undefined, {navigatorLocks: {
+    request(name, options, callback) {
+      if (options.ifAvailable) return locks.forTab('B').request(name, options, callback);
+      return new Promise(() => {});
+    },
+  }});
+  for (const item of [a, b]) item.connection.start('one');
+  await until(() => b.connection.status.state === 'connected', 'initial leader did not connect');
+  await timers.advance(2000);
+  a.doc.dispatchEvent(new Event('freeze'));
+  await turn();
+  assert.equal(b.connection.status.state, 'connecting');
+  await timers.advance(2499);
+  assert.equal(opened.length, 1);
+  await timers.advance(1);
+  assert.equal(b.connection.status.state, 'connected');
+  assert.deepEqual(opened.map(({owner}) => owner), ['A', 'B']);
+});
+
+for (const [action, timeoutMs] of [['nudge', 2500], ['resume', 4000]]) {
+  test(`${action} bypasses a frozen leader before the heartbeat deadline`, async (t) => {
+    const {tab, freeze, opened, timers} = makeFixture(t);
+    const a = tab('A');
+    const b = tab('B');
+    for (const item of [a, b]) item.connection.start('one');
+    await until(() => b.connection.status.state === 'connected', 'initial leader did not connect');
+    const options = {hiddenMs: 5000};
+
+    // A healthy leader responds even when the test clock has not advanced.
+    const alive = b.connection[action](options);
+    if (action === 'resume') assert.equal(await alive, true);
+    else await until(() => opened[0].nudged, 'nudge did not reach the owner');
+    await timers.advance(timeoutMs);
+    assert.equal(opened.length, 1);
+
+    freeze('A');
+    const recovered = b.connection[action](options);
+    await timers.advance(timeoutMs - 1);
+    assert.equal(opened.length, 1);
+    await timers.advance(1);
+    assert.equal(b.connection.status.state, 'connected');
+    assert.deepEqual(opened.map(({owner}) => owner), ['A', 'B']);
+    if (action === 'resume') {
+      assert.equal(await recovered, true);
+      assert.equal(opened[1].resumed, options);
+    }
+  });
+
+  test(`${action} opens a direct connection immediately while the election is stalled`, async (t) => {
+    const {tab, opened, timers} = makeFixture(t);
+    const navigatorLocks = {request: () => new Promise(() => {})};
+    const a = tab('A', undefined, {navigatorLocks});
+    a.connection.start('one');
+    const options = {hiddenMs: 5000};
+    const recovered = a.connection[action](options);
+    assert.equal(opened.length, 1);
+    assert.equal(a.connection.status.state, 'connected');
+    if (action === 'resume') {
+      assert.equal(await recovered, true);
+      assert.equal(opened[0].resumed, options);
+    }
+    await timers.advance(2500);
+    assert.equal(opened.length, 1);
+  });
+}
+
+test('freeze releases the Web Lock and resume rejoins the shared connection', async (t) => {
+  const {tab, opened, locks, bus, timers} = makeFixture(t);
+  const a = tab('A');
+  a.connection.start('one');
+  await until(() => a.connection.client, 'initial owner did not connect');
+  a.doc.dispatchEvent(new Event('freeze'));
+  await until(() => !locks.names().length, 'freeze did not release the lock');
+  assert.equal(bus.size, 0);
+  assert.equal(opened[0].status.terminal, true);
+
+  const b = tab('B');
+  b.connection.start('one');
+  await until(() => b.connection.client, 'another tab did not acquire the released lock');
+  a.doc.dispatchEvent(new Event('resume'));
+  await until(() => a.connection.status.state === 'connected', 'resumed tab did not rejoin');
+  await timers.advance(2500);
+  assert.equal(a.connection.client, null);
+  assert.deepEqual(opened.map(({owner}) => owner), ['A', 'B']);
+  a.relay.dispose();
+  a.doc.dispatchEvent(new Event('resume'));
+  assert.equal(bus.size, 1);
+});
+
+test('a live leader can acknowledge a resume without completing it before the short timeout', async (t) => {
+  const {tab, opened, timers} = makeFixture(t);
+  const a = tab('A');
+  const b = tab('B');
+  for (const item of [a, b]) item.connection.start('one');
+  await until(() => b.connection.status.state === 'connected', 'initial leader did not connect');
+  opened[0].resume = () => new Promise(() => {});
+  const result = b.connection.resume({hiddenMs: 5000});
+  await turn();
+  await timers.advance(4000);
+  assert.equal(await result, false);
+  assert.equal(b.connection.status.state, 'connected');
+  assert.equal(b.connection.client, null);
+  assert.equal(opened.length, 1);
 });
 
 test('RPC timeout, relay interruption, strong stop and follower expiry release work', async (t) => {

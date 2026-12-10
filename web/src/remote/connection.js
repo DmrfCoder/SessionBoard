@@ -133,9 +133,12 @@ export class RelayConnection {
       this.#timers.clearTimeout(this.#retryTimer);
       this.#retryTimer = null;
       this.#connect();
-    } else if (state === 'connecting' && recoveryUntil && recoveryUntil <= Date.now()) {
+    } else if (state === 'connecting') {
+      const now = Date.now();
+      const stalled = recoveryUntil ? now >= recoveryUntil : this.#connectingSince > 0 && now - this.#connectingSince >= 2000;
+      if (!stalled) return;
       this.#wake.startRetries();
-      this.#restart(Date.now() + RECOVERY_GRACE_MS);
+      this.#restart(now + RECOVERY_GRACE_MS);
     }
   }
 
@@ -228,6 +231,7 @@ export class RelayConnection {
     try {
       ({client} = await openLink({
         url: this.#url, store: this.#store, WebSocket: this.#WebSocket, makeClient: this.#makeClient,
+        timers: this.#timers,
         onClient: (made, socket) => {
           this.#client = made;
           this.#socket = socket;

@@ -1,7 +1,7 @@
 // One client link: a WebSocket to wss://<relay>/v1/client wired to a RelayClient (web/src/relay/client.js).
 // Resolves once the socket is open (the client may send from then on); rejects with LinkUnreachable when it
-// closes before opening. Afterwards a closing socket is reported to the client (relay close codes are
-// 4000 + protocol code, specification 12), and text frames end the link as a protocol error.
+// closes before opening or takes too long to open. Afterwards a closing socket is reported to the client
+// (relay close codes are 4000 + protocol code, specification 12), and text frames end the link as a protocol error.
 
 import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
@@ -76,7 +76,10 @@ export function relayEndpoint(location = globalThis.location, explicitBase = nul
   return `${location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}${base}/v1/client`;
 }
 
-export function openLink({url, store, WebSocket = globalThis.WebSocket, makeClient = (options) => new RelayClient(options), onClient = null}) {
+export function openLink({
+  url, store, WebSocket = globalThis.WebSocket, makeClient = (options) => new RelayClient(options),
+  onClient = null, connectTimeoutMs = 15000, timers = globalThis,
+}) {
   return new Promise((resolve, reject) => {
     let socket;
     try {
@@ -87,17 +90,26 @@ export function openLink({url, store, WebSocket = globalThis.WebSocket, makeClie
       return;
     }
     let opened = false;
+    let closed = false;
     const link = {
       send: (bytes) => { try { socket.send(bytes); } catch { /* closing */ } },
       close: (code) => { try { socket.close(code); } catch { /* closed */ } },
     };
     const client = makeClient({link, store});
     onClient?.(client, socket);
+    const connectTimer = timers.setTimeout(() => {
+      closed = true;
+      reject(new LinkUnreachable());
+      try { socket.close(); } catch { /* already closed */ }
+    }, connectTimeoutMs);
     socket.onopen = () => {
+      if (closed) return;
+      timers.clearTimeout(connectTimer);
       opened = true;
       resolve({client, socket});
     };
     socket.onmessage = (event) => {
+      if (closed) return;
       if (typeof event.data === 'string') {
         client.close(ErrorCode.PROTOCOL_ERROR).catch(() => {});
         return;
@@ -106,6 +118,9 @@ export function openLink({url, store, WebSocket = globalThis.WebSocket, makeClie
     };
     socket.onerror = () => {};
     socket.onclose = (event) => {
+      if (closed) return;
+      closed = true;
+      timers.clearTimeout(connectTimer);
       if (!opened) reject(new LinkUnreachable(event.code));
       else client.linkClosed(closeCodeToError(event.code));
     };
