@@ -275,6 +275,7 @@ class _MidTurnInjectionGuard:
     pending: bool = False
     closed: bool = False
     baseline: int | None = None
+    injected_prompts: list[str] = field(default_factory=list)
 
     def accepts(self, cursor):
         return not self.pending and (self.baseline is None or cursor > self.baseline)
@@ -476,6 +477,7 @@ def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
             with guard.lock:
                 if baseline is not None:
                     guard.baseline = max(baseline, guard.baseline or 0)
+                    guard.injected_prompts.append((spec.get('clean_prompt') or spec.get('prompt') or '').strip())
                 guard.pending = False
     board.bump_event_seq()
     return dict(result)
@@ -7795,6 +7797,44 @@ _COMPLETION_CLAIM_RE = re.compile(
 )
 _UNFINISHED_CLAIM_RE = re.compile(r'(?:尚未|未|还没|没有|待)完成|(?:尚未|还没|没有)通过')
 _CLOSING_REQUEST_RE = re.compile(r'结单|验收|终验|按已有回执|交付汇报|收口')
+_MID_TURN_PROGRESS_QUERY_RE = re.compile(
+    r'进度|进展|状态|咋样了|怎么样了|卡住|(?:做|跑|执行|处理|推进|走)到(?:了)?哪'
+    r'|(?:还在|仍在|正在|正常)(?:运行|执行|推进|处理|跑)|(?:跑完|做完|完成|结束)(?:了|吗|没|[?？])'
+    r"|\b(?:status|progress|still running|how(?: is|'s) it going|(?:done|finished) yet)\b",
+    re.IGNORECASE,
+)
+_MID_TURN_CONTROL_RE = re.compile(
+    r'取消|停止|终止|停掉|(?:别|不用|不要)(?:再)?跑(?:了)?'
+    r'|(?:按照?|照)(?:方案|计划)[^\n，,。；;！？?]{0,20}(?:改|执行|重跑)'
+    r'|\b(?:cancel|stop|abort)\b',
+    re.IGNORECASE,
+)
+_INTERIM_PROGRESS_REPLY_RE = re.compile(
+    r'正在(?:运行|执行|编译|测试|审查|处理|构建|打包|推进|跑)'
+    r'|仍在(?:后台)?(?:运行|执行|跑|继续)|在正常跑|后台继续(?:运行|执行|跑|推进)'
+    r'|尚未(?:完成|执行|结束|收口|验证)|还没(?:跑完|完成|结束)|未完成|进行中|后半段|稍等'
+    r'|预计(?:还需|过)?\s*\d|等待[^\n。；;]*?(?:结果|输出|完成)'
+    r'|\b(?:still running|in progress|not (?:yet )?(?:done|finished|complete))\b',
+    re.IGNORECASE,
+)
+
+
+def _is_mid_turn_progress_query(prompts, role_list):
+    stripped_prompts = [teams.parse_user_mention(prompt.strip(), role_list)[1] for prompt in prompts if prompt.strip()]
+    return bool(stripped_prompts) and all(
+        _MID_TURN_PROGRESS_QUERY_RE.search(prompt)
+        and teams.is_acceptance_query(prompt)
+        and not teams._has_imperative_execution_clause(prompt)
+        and not _CLOSING_REQUEST_RE.search(prompt)
+        and not _MID_TURN_CONTROL_RE.search(prompt)
+        for prompt in stripped_prompts
+    )
+
+
+def _is_interim_progress_reply(draft):
+    return bool(_INTERIM_PROGRESS_REPLY_RE.search(draft or ''))
+
+
 _REVIEW_VERDICT_REVISE_RE = re.compile(
     r'<tower-verdict\b[^>]*\bstatus\s*=\s*["\']?(?:REVISE|FAIL|REJECT)["\']?',
     re.IGNORECASE,
@@ -9181,17 +9221,20 @@ def _waiver_question_guidance_instruction(audit, role):
     return '\n'.join(lines)
 
 
-def _gate_rework_instruction(audit, role):
+def _gate_rework_instruction(audit, role, *, mid_turn_reply_published=False):
     actions = {
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
         'needs_user_waiver': f'确需豁免时通过 {_coordinator_question_tool_name(role)} 解释原因并请用户明确裁决',
         'disclosed_blocker': '若属客观无法继续的外部卡点或未达标实验，请在回复中完整如实披露并交由用户决策',
     }
-    lines = [
-        '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。',
-        audit.get('summary') or '',
-    ]
+    opening = '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。'
+    if mid_turn_reply_published:
+        opening = (
+            '终验门禁驳回单。刚才针对运行中追问的阶段回复已展示给用户。'
+            '请继续完成原定目标，解决以下问题后再申请结单。'
+        )
+    lines = [opening, audit.get('summary') or '']
     for index, issue in enumerate(audit.get('hard_issues') or [], 1):
         key = issue.get('item_key') or '覆盖或披露要求'
         action = actions.get(issue.get('action_required'), '核查原始回执后修复')
@@ -10773,6 +10816,7 @@ def _run_dynamic_flow(
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
     unanswered_followups = []
     probe_followup_images = []
+    probe_mid_turn_prompts = []
     probe_rejections = 0
     res = None
 
@@ -10803,6 +10847,8 @@ def _run_dynamic_flow(
         finally:
             with ctx.lock, guard.lock:
                 guard.closed = True
+                if result is not None:
+                    result['mid_turn_injected_prompts'] = list(guard.injected_prompts)
                 ctx.coordinator_worker_sid = None
                 ctx.coordinator_busy = False
                 ctx.mid_turn_inject_guard = None
@@ -10906,10 +10952,17 @@ def _run_dynamic_flow(
             for spec in questions:
                 paths = spec.get('image_paths') or []
                 probe_followup_images.extend(paths)
+                probe_mid_turn_prompts.append((spec.get('clean_prompt') or spec.get('prompt') or '').strip())
                 question = spec.get('prompt') or spec.get('clean_prompt') or '请查看上传的图片。'
                 question_text.append(image_prompt(question, paths))
             detail += '\n\n用户最新中途追问（请优先处理）：\n' + '\n\n'.join(question_text)
         return result, detail + '\n\n请结合探针结果和本轮目标继续决策。'
+
+    def publish_mid_turn_progress(role, result):
+        result['reply_meta'].update(is_intermediate=False, is_mid_turn_reply=True)
+        _commit_role_reply(
+            board, root_sid, role, result, clear_active_worker=True, allow_mermaid=allow_mermaid,
+        )
 
     def respond_mid_turn(spec, delegations, feedback_blocks):
         coordinator = current_role if current_role['id'] in {coord_id, entry_id} else roles_by_id[coord_id]
@@ -11154,6 +11207,7 @@ def _run_dynamic_flow(
             coord_attach = _pop_resume_worker_attach(resume_worker_attaches, current_role['id'])
             coordinator_images = image_paths if first_step else probe_followup_images or None
             probe_followup_images = []
+            consumed_probe_mid_turn_prompts, probe_mid_turn_prompts = probe_mid_turn_prompts, []
             existing_coord_worker = (
                 ((teams.get_team_session(root_sid) or {}).get('workers') or {})
                 .get(current_role['id'], {})
@@ -11214,6 +11268,7 @@ def _run_dynamic_flow(
                     user_goal=user_goal,
                     role_mandates=role_mandates,
                 )
+            step_mid_turn_prompts = [*consumed_probe_mid_turn_prompts, *(res.get('mid_turn_injected_prompts') or ())]
             _accumulate_stage_usage([res], coord_t0)
             pending_escalation_takeover = False
             first_step = False
@@ -11336,6 +11391,21 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
+                answers_progress_query = (
+                    res['seq'] is None
+                    and bool(step_mid_turn_prompts)
+                    and bool((res.get('clean_reply') or '').strip())
+                    and _is_mid_turn_progress_query(step_mid_turn_prompts, list(roles_by_id.values()))
+                )
+                # A progress update leaves the turn open, so closing preflight still applies to the eventual final reply.
+                if answers_progress_query and _is_interim_progress_reply(res['clean_reply']):
+                    publish_mid_turn_progress(current_role, res)
+                    pending_coordinator_summary = True
+                    current_prompt = (
+                        '刚才针对运行中追问的阶段进度回复已展示给用户。原定目标尚未最终结单，'
+                        '请继续推进剩余工作，完成验收后再结单。'
+                    )
+                    continue
                 archive_retry_prompt = _maybe_archive_entry_preflight(res, closing=True)
                 if archive_retry_prompt:
                     current_prompt = archive_retry_prompt
@@ -11422,6 +11492,8 @@ def _run_dynamic_flow(
                         clear_active_worker=True, allow_mermaid=allow_mermaid,
                     )
                     return 'completed'
+                if answers_progress_query:
+                    publish_mid_turn_progress(current_role, res)
                 gate_rejects += 1
                 pre_gate_budget_baseline = _ConvergenceTracker(
                     role_cycle_limit, resume_state=tracker.checkpoint_state(),
@@ -11433,6 +11505,7 @@ def _run_dynamic_flow(
                 pending_coordinator_summary = True
                 current_prompt = _gate_rework_instruction(
                     audit, dict(current_role, host=res['reply_meta'].get('host') or current_role['host']),
+                    mid_turn_reply_published=answers_progress_query,
                 )
                 continue
             probe_rejections = 0

@@ -555,6 +555,56 @@ class DynamicProbeTests(unittest.TestCase):
         self.assertEqual(self.ledger('probe_wait_done')[0]['meta']['status'], 'interrupted')
         self.assertEqual((state['hop_count'], state['budget_hop_count']), (0, 0))
 
+    def test_progress_followup_during_probe_publishes_reply_and_resumes_goal(self):
+        self.cfg['final_gate']['enabled'] = True
+        draft = 'Phase 1 已完成，Phase 2 正在运行中。'
+        final = '任务已全部完成并验收通过。'
+        resumed = threading.Event()
+        allow_completion = threading.Event()
+        self.addCleanup(allow_completion.set)
+
+        def executor(_role, _prompt, instruction):
+            if instruction == '执行现有任务':
+                return PROBE, SID
+            if '用户最新中途追问' in instruction:
+                self.assertIn('任务跑完了吗', instruction)
+                return draft, SID
+            self.assertIn('阶段进度回复已展示给用户', instruction)
+            resumed.set()
+            if not allow_completion.wait(5):
+                raise RuntimeError('测试没有释放续跑后的最终结单')
+            return final, SID
+
+        real_run = probe_wait.run_probe_wait
+
+        def run(**options):
+            return real_run(
+                **options, command_runner=lambda *_, **__: subprocess.CompletedProcess([], 1, 'running 42'),
+            )
+
+        with (
+            patch.object(probe_wait, 'run_probe_wait', side_effect=run),
+            patch.object(orchestrator, '_audit_closing_reply', return_value={'gate_verdict': 'PASS'}) as audit,
+        ):
+            self.start(executor)
+            self.wait_for(lambda: (teams.public_session_info(SID)['active_probe'] or {}).get('ticks') == 1)
+            sent = orchestrator.send_team_mid_turn_followup(
+                self.board, SID, {'request_id': 'probe-progress', 'prompt': '任务跑完了吗'},
+            )
+            self.assertEqual(sent['mode'], 'wake_coordinator')
+            self.assertTrue(resumed.wait(5))
+            entry, = [entry for entry in teams.list_ledger_entries(SID) if entry['meta'].get('is_mid_turn_reply')]
+            self.assertEqual(entry['text'], draft)
+            self.assertFalse(entry['meta']['is_intermediate'])
+            self.assertTrue(orchestrator.is_team_run_active(SID))
+            audit.assert_not_called()
+            allow_completion.set()
+            state = self.settled()
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.args[4]['clean_reply'], final)
+        self.assertEqual(self.ledger('probe_wait_done')[0]['meta']['status'], 'interrupted')
+        self.assertEqual((state['hop_count'], state['budget_hop_count']), (0, 0))
+
     def test_stop_clears_active_probe_and_leaves_no_coordinator_followup(self):
         worker = Mock(return_value=(PROBE, SID))
         real_run = probe_wait.run_probe_wait
