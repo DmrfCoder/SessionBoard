@@ -593,6 +593,7 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
     review_test_ms = 0.0
     redundant_ops_retry_blocked = 0
     consecutive_unchanged_ops_retries = 0
+    auto_chained_steps = 0
 
     parallel_wave_ratios: list[float] = []
     current_wave: list[tuple[dict[str, Any], float, str | None]] = []
@@ -612,6 +613,8 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
         if ek == 'handoff':
             if meta.get('redundant_ops_retry_blocked'):
                 redundant_ops_retry_blocked += 1
+            if meta.get('auto_chained_from'):
+                auto_chained_steps += 1
             if any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or [])):
                 prev_ops_unchanged = False
             continue
@@ -740,6 +743,7 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
         'parallel_wave_ratios': parallel_wave_ratios,
         'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked,
         'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+        'auto_chained_steps': auto_chained_steps,
         'review_test_ms': review_test_ms,
     }
 
@@ -782,6 +786,8 @@ def evaluate_window(
     auto_review_sharded_count = 0
     missing_review_guard_count = 0
     missing_verification_guard_count = 0
+    b_tier_gate_bypass_count = 0
+    disclosed_blocker_pass_count = 0
     non_coord_reply_count = 0
     non_coord_with_model_count = 0
 
@@ -890,6 +896,7 @@ def evaluate_window(
     parallel_wave_ratios: list[float] = []
     redundant_ops_retry_blocked_count = 0
     consecutive_unchanged_ops_retries = 0
+    auto_chained_steps = 0
 
     for turn in selected:
         info = _analyze_turn(turn)
@@ -903,6 +910,7 @@ def evaluate_window(
         parallel_wave_ratios.extend(sp['parallel_wave_ratios'])
         redundant_ops_retry_blocked_count += sp['redundant_ops_retry_blocked_count']
         consecutive_unchanged_ops_retries += sp['consecutive_unchanged_ops_retries']
+        auto_chained_steps += sp['auto_chained_steps']
 
         turn_coder_family = info['primary_coder_family']
         turn_total_uncached_with_gates = 0.0
@@ -999,6 +1007,14 @@ def evaluate_window(
                             b_stat['light_gate_reject'] += 1
                         elif g_verdict == 'ERROR':
                             b_stat['light_gate_error'] += 1
+                if g_verdict == 'PASS' and (
+                    bool(meta.get('disclosed_blocker_pass'))
+                    or any(
+                        isinstance(note, dict) and note.get('action_required') == 'disclosed_blocker'
+                        for note in (meta.get('advisory_notes') or ())
+                    )
+                ):
+                    disclosed_blocker_pass_count += 1
                 if g_verdict == 'REJECT':
                     in_rework = True
                 continue
@@ -1021,6 +1037,8 @@ def evaluate_window(
             is_coord = _is_coordinator_reply(rid, meta)
             if is_coord:
                 coordinator_calls += 1
+                if str(meta.get('final_gate_skip_reason') or '').strip() == 'fast_track_b_tier_verified':
+                    b_tier_gate_bypass_count += 1
             else:
                 non_coord_reply_count += 1
                 if _has_model_metadata(meta):
@@ -1242,6 +1260,8 @@ def evaluate_window(
         'auto_review_sharded_count': auto_review_sharded_count,
         'missing_review_guard_count': missing_review_guard_count,
         'missing_verification_guard_count': missing_verification_guard_count,
+        'b_tier_gate_bypass_count': b_tier_gate_bypass_count,
+        'disclosed_blocker_pass_count': disclosed_blocker_pass_count,
         'receipt_model_metadata_rate': _safe_div(non_coord_with_model_count, non_coord_reply_count),
         'review_function_context_rate': _safe_div(review_function_context_count, review_total_count),
         'review_light_tier_share': _safe_div(review_light_tier_count, review_total_count),
@@ -1404,6 +1424,7 @@ def evaluate_window(
         ),
         'redundant_ops_retry_blocked_count': redundant_ops_retry_blocked_count,
         'consecutive_unchanged_ops_retries': consecutive_unchanged_ops_retries,
+        'auto_chained_steps': auto_chained_steps,
     }
 
     return {
@@ -1781,6 +1802,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
         f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
         f"缺终端验证拦截 (`missing_terminal_verification_guard`) {l2['missing_verification_guard_count']} 次 | "
+        f"B级跨族快道跳过门禁 (`fast_track_b_tier_verified`) {l2.get('b_tier_gate_bypass_count', 0)} 次 | "
+        f"已披露卡点放行 (`disclosed_blocker_pass`) {l2.get('disclosed_blocker_pass_count', 0)} 次 | "
         f"非主控回执模型覆盖率 (`effective_model`/`model`) {_fmt_val(l2['receipt_model_metadata_rate'], 'pct')}"
     )
 
@@ -2000,6 +2023,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ('straggler_ratio_median', '并行编码拖尾比中位数', 'ratio_x', '<= 2.00x', 2.0, 3.0),
             ('consecutive_unchanged_ops_retries', '连续无变更空转运维重试', 'int', '0', 0.0, 2.0),
             ('redundant_ops_retry_blocked_count', '冗余运维重试拦截', 'int', '参考观测', None, None),
+            ('auto_chained_steps', '自动串联步数 / 省去主控唤醒 (`auto_chained`)', 'int', '参考观测', None, None),
         ]
         for key, label, fmt, target_desc, target, warn in sh_rows:
             c_val = cur_sh.get(key)
@@ -2027,7 +2051,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"\n> ℹ️ 关键路径细节: 主控活跃 {cur_sh.get('coordinator_active_min', 0.0):.1f}m / "
             f"总活跃 {cur_sh.get('total_active_min', 0.0):.1f}m | "
             f"含升级开销轮次 {cur_sh.get('escalated_turns_with_overhead', 0)} | "
-            f"并行编码波次 {cur_sh.get('parallel_coding_waves', 0)}"
+            f"并行编码波次 {cur_sh.get('parallel_coding_waves', 0)} | "
+            f"自动串联省去唤醒 {cur_sh.get('auto_chained_steps', 0)} 次"
         )
 
     return '\n'.join(lines) + '\n'

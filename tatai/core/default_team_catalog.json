@@ -201,8 +201,8 @@
         "host": "auto",
         "harness": "cli",
         "model": "",
-        "effort": "medium",
-        "max_rejections": 2
+        "effort": "low",
+        "max_rejections": 1
       },
       "research_route": {
         "mode": "role",

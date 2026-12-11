@@ -1,5 +1,5 @@
 """Tests for layered verification tiers, coordinator fast-track, change-scope measurement,
-and stratified final_gate (`skip` / `light` / `full`).
+and binary input-vs-output final_gate (`skip` / `light`).
 """
 import json
 from pathlib import Path
@@ -407,151 +407,67 @@ class LayeredVerifyUnitTests(unittest.TestCase):
     def test_final_gate_classify_and_resolve_target_and_prompt(self):
         cfg = teams.daily_dev_preset()
 
-        # Legacy caller without diff metrics MUST remain 'full'
-        self.assertEqual(final_gate.classify_gate_mode(cfg, {'executed_roles': ['coder']}), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, {'changed_files': ['a.py']}), 'full')
-        self.assertEqual(
-            final_gate.classify_gate_mode(cfg, {'executed_roles': ['coder'], 'changed_file_count': 1, 'changed_lines': None}),
-            'full',
-        )
+        # Disabled gate -> ('skip', 'disabled')
+        disabled_cfg = json.loads(json.dumps(cfg))
+        disabled_cfg['final_gate']['enabled'] = False
+        self.assertEqual(final_gate.explain_gate_mode(disabled_cfg, {'executed_roles': ['coder']}), ('skip', 'disabled'))
 
-        # Trivial fix (<=2 files, <=40 lines, <=1 role, passing verification, 0 unmet, no failure) -> 'skip'
-        trivial_ctx = {
-            'executed_roles': ['coder'],
-            'changed_files': ['formatters.py', 'test_formatters.py'],
-            'changed_file_count': 2,
-            'changed_lines': 28,
-            'acceptance_items': [],
-            'has_passing_verification': True,
-            'has_failure_signal': False,
-            'explicit_full_verification': False,
-            'previous_rejection': False,
-        }
-        self.assertEqual(final_gate.classify_gate_mode(cfg, trivial_ctx), 'skip')
-        self.assertFalse(final_gate.should_run_final_gate(cfg, trivial_ctx))
-        high_risk_ctx = dict(trivial_ctx, changed_files=['auth.py', 'test_auth.py'])
-        self.assertEqual(final_gate.classify_gate_mode(cfg, high_risk_ctx), 'full')
-        self.assertTrue(final_gate.should_run_final_gate(cfg, high_risk_ctx))
+        # Actionable task-delivery turns -> always binary ('light', 'task_delivery') regardless of diff/failure/risk
+        for label, ctx in (
+            ('legacy_roles', {'executed_roles': ['coder']}),
+            ('legacy_files', {'changed_files': ['a.py']}),
+            ('legacy_non_git', {'executed_roles': ['coder'], 'changed_file_count': 1, 'changed_lines': None}),
+            ('small_verified_code_edit', {
+                'executed_roles': ['coder'],
+                'changed_files': ['formatters.py', 'test_formatters.py'],
+                'changed_file_count': 2,
+                'changed_lines': 28,
+                'has_passing_verification': True,
+            }),
+            ('high_risk_path', {'executed_roles': ['coder'], 'changed_files': ['auth.py', 'test_auth.py']}),
+            ('sensitive_path', {'executed_roles': ['coder'], 'changed_files': ['src/privileges.py']}),
+            ('failure_signal', {'executed_roles': ['coder'], 'has_failure_signal': True}),
+            ('previous_rejection', {'executed_roles': ['coder'], 'previous_rejection': True}),
+            ('explicit_full_verification', {'executed_roles': ['coder'], 'explicit_full_verification': True}),
+            ('large_diff', {'executed_roles': ['coder'], 'changed_file_count': 12, 'changed_lines': 600}),
+            ('heavy_delivery_request', {'heavy_delivery_request': True}),
+            ('explicit_closing_request', {'explicit_closing_request': True}),
+            ('turn_user_prompt_imperative', {'turn_user_prompt': '请修复 bug.py 并跑单测'}),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(final_gate.explain_gate_mode(cfg, ctx), ('light', 'task_delivery'))
+                self.assertEqual(final_gate.classify_gate_mode(cfg, ctx), 'light')
+                self.assertTrue(final_gate.should_run_final_gate(cfg, ctx))
 
-        # Sensitive paths outside the high-risk production set still require a gate.
-        sensitive_ctx = dict(trivial_ctx, changed_files=['src/privileges.py', 'test_formatter.py'])
-        self.assertEqual(final_gate.classify_gate_mode(cfg, sensitive_ctx), 'light')
-        self.assertTrue(final_gate.should_run_final_gate(cfg, sensitive_ctx))
-
-        # Pure doc edit -> 'skip'
-        doc_ctx = {
-            'executed_roles': ['coder'],
-            'changed_files': ['README.md'],
-            'changed_file_count': 1,
-            'changed_lines': 12,
-            'acceptance_items': [],
-            'has_passing_verification': False,
-        }
-        self.assertEqual(final_gate.classify_gate_mode(cfg, doc_ctx), 'skip')
-
-        # Code edit WITHOUT passing verification -> NOT skipped ('light')
-        unverified_ctx = dict(trivial_ctx, has_passing_verification=False)
-        self.assertEqual(final_gate.classify_gate_mode(cfg, unverified_ctx), 'light')
-        self.assertTrue(final_gate.should_run_final_gate(cfg, unverified_ctx))
-
-        # Failure signal / previous rejection / explicit full verification -> NEVER skipped or downgraded
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(trivial_ctx, has_failure_signal=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(trivial_ctx, previous_rejection=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(trivial_ctx, explicit_full_verification=True)), 'full')
-
-        # Trivial diff WITH unmet required acceptance item -> 'light' (<=2 unmet) or 'full' (>2 unmet)
+        # Consultations, pure queries, planning/discussion, read-only turns -> ('skip', <reason>)
         one_unmet = [{'item_key': 'k1', 'required': True, 'status': 'pending'}]
-        three_unmet = [{'item_key': f'k{i}', 'required': True, 'status': 'pending'} for i in range(3)]
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(trivial_ctx, acceptance_items=one_unmet)), 'light')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(trivial_ctx, acceptance_items=three_unmet)), 'full')
+        for label, ctx, expected_reason in (
+            ('read_only_turn', {'turn_read_only': True, 'executed_roles': ['coder']}, 'read_only'),
+            ('pure_query_stale_items', {
+                'pure_query': True, 'claims_completion': True, 'heavy_delivery': True, 'acceptance_items': one_unmet,
+            }, 'pure_query'),
+            ('discussion_or_planning', {
+                'discussion_or_planning': True, 'heavy_delivery': True, 'prior_tree_verified': True,
+            }, 'discussion_or_planning'),
+            ('hold_off_prompt', {
+                'turn_user_prompt': '先别着急改代码，先把方案聊清楚', 'has_task_imperative': True,
+            }, 'discussion_or_planning'),
+            ('read_only_investigation', {
+                'read_only_investigation_only': True, 'turn_user_prompt': '查一下登录日志为什么报错',
+            }, 'consultation_read_only'),
+            ('no_task_consultation', {
+                'turn_user_prompt': '核对当前结果',
+            }, 'consultation_or_no_task'),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(final_gate.explain_gate_mode(cfg, ctx), ('skip', expected_reason))
+                self.assertEqual(final_gate.classify_gate_mode(cfg, ctx), 'skip')
+                self.assertFalse(final_gate.should_run_final_gate(cfg, ctx))
 
-        # Medium localized fix (3-5 files, <=150 lines) -> 'light'
-        medium_ctx = dict(trivial_ctx, changed_files=['a.py', 'b.py', 'c.py'], changed_file_count=3, changed_lines=120)
-        self.assertEqual(final_gate.classify_gate_mode(cfg, medium_ctx), 'light')
-
-        # Large fix (>5 files or >150 lines) -> 'full' unless independent review + passing verification allow 'light'
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(medium_ctx, changed_file_count=6)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(medium_ctx, changed_lines=151)), 'full')
-
-        large_reviewed_ctx = {
-            'executed_roles': ['coder', 'reviewer'],
-            'changed_files': [f'm{i}.py' for i in range(12)],
-            'changed_file_count': 12,
-            'changed_lines': 600,
-            'acceptance_items': [],
-            'has_independent_review': True,
-            'has_passing_verification': True,
-            'has_failure_signal': False,
-            'explicit_full_verification': False,
-            'previous_rejection': False,
-        }
-        large_mode = final_gate.classify_gate_mode(cfg, large_reviewed_ctx)
-        self.assertEqual(large_mode, 'light')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=one_unmet)), 'light')
-
-        # Non-Git workspace (None/None diff metrics) WITH independent review + passing verification -> 'light'
-        non_git_reviewed_ctx = dict(large_reviewed_ctx, changed_file_count=None, changed_lines=None)
-        self.assertEqual(final_gate.classify_gate_mode(cfg, non_git_reviewed_ctx), 'light')
-
-        # Missing independent review / missing passing verification / blockers -> stays 'full'
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_independent_review=False)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_independent_review=False)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_passing_verification=False)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_passing_verification=False)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_failure_signal=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, previous_rejection=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, explicit_full_verification=True)), 'full')
-        # Heavy delivery requires full review even with independent review and passing verification.
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'full')
-        self.assertEqual(
-            final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True, has_independent_review=False)),
-            'full',
-        )
-        self.assertEqual(
-            final_gate.classify_gate_mode(
-                cfg,
-                dict(large_reviewed_ctx, heavy_delivery=True, changed_files=['tatai/core/auth.py'], acceptance_items=one_unmet),
-            ),
-            'full',
-        )
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=three_unmet)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_failure_signal=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'full')
-        self.assertEqual(
-            final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True, has_passing_verification=False)),
-            'full',
-        )
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, acceptance_items=three_unmet)), 'full')
-
-        # Pure query with stale unmet items and claims_completion (no heavy delivery, zero execution) -> 'skip'
-        self.assertEqual(
-            final_gate.classify_gate_mode(
-                cfg,
-                {
-                    'pure_query': True,
-                    'claims_completion': True,
-                    'heavy_delivery': False,
-                    'acceptance_items': one_unmet,
-                },
-            ),
-            'skip',
-        )
-        # Pure query with false heavy_delivery claim -> 'full'
-        self.assertEqual(
-            final_gate.classify_gate_mode(
-                cfg,
-                {
-                    'pure_query': True,
-                    'claims_completion': True,
-                    'heavy_delivery': True,
-                    'acceptance_items': one_unmet,
-                },
-            ),
-            'full',
-        )
-
-        # Light gates use low effort on Codex and Claude, and medium on Antigravity.
-        target_light = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
+        # resolve_gate_target always resolves lightweight ('low' on Codex/Claude, 'medium' on Antigravity)
+        with patch.object(final_gate, '_codex_cli_available', return_value=True):
+            target_light = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
+        self.assertEqual(target_light['host'], 'codex')
         self.assertEqual(target_light['effort'], 'low')
         self.assertEqual(target_light['gate_tier'], 'light')
         self.assertEqual(target_light['model'], 'gpt-6.2-sol')
@@ -566,30 +482,38 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         agy_cfg['final_gate']['model'] = 'gemini-4-neon-xhigh'
         self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='light')['model'],
                          'gemini-4-neon-medium')
+        self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='full')['gate_tier'], 'light')
         self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='full')['model'],
-                         'gemini-4-neon-xhigh')
+                         'gemini-4-neon-medium')
 
         claude_cfg = json.loads(json.dumps(cfg))
         claude_cfg['final_gate'].update(host='claude', effort='high')
         self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='light')['effort'], 'low')
-        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='full')['effort'], 'high')
-
-        target_default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
-        self.assertEqual(target_default_full['effort'], 'medium')
-        self.assertEqual(target_default_full['gate_tier'], 'full')
+        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='full')['effort'], 'low')
 
         xhigh_cfg = json.loads(json.dumps(cfg))
         xhigh_cfg['final_gate']['effort'] = 'xhigh'
         self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'low')
-        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'low')
-        target_full = final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='full')
-        self.assertEqual(target_full['effort'], 'xhigh')
-        self.assertEqual(target_full['gate_tier'], 'full')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='full')['effort'], 'low')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='skip')['gate_tier'], 'skip')
 
-        # _build_prompt includes layered verification acceptance wording
-        prompt = final_gate._build_prompt('修复小 bug', [], [], [], '草稿')
-        self.assertIn('分层验证核验规则', prompt)
-        self.assertIn('严禁仅因未运行无关全仓测试套件而驳回', prompt)
+        # _build_prompt is strictly Input vs Output ONLY
+        prompt = final_gate._build_prompt(
+            '修复小 bug',
+            [{'item_key': 'k1', 'text': '必须单测通过'}],
+            [{'role': 'coder', 'seq': 1, 'reply': 'ok', 'changed_files': ['bug.py']}],
+            [' M bug.py'],
+            '已修复小 bug 并完成验证。',
+            turn_user_prompt='修复小 bug',
+        )
+        guidance, raw_payload = prompt.split('\n\n', 1)
+        self.assertIn('输入输出对齐核对门禁', guidance)
+        self.assertIn('严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生', guidance)
+        payload = json.loads(raw_payload)
+        self.assertEqual(payload, {
+            'current_turn_user_request': '修复小 bug',
+            'model_final_reply': '已修复小 bug 并完成验证。',
+        })
 
     def test_measure_turn_change_scope_and_signal_helpers(self):
         # Non-git directory returns (None, None)
@@ -668,11 +592,11 @@ class LayeredVerifyUnitTests(unittest.TestCase):
                     'has_passing_verification': True,
                 },
             ),
-            'full',
+            'light',
         )
 
     def test_measure_turn_change_scope_committed_edits_fallback_full(self):
-        # Committed tracked edits during turn: `git diff --numstat HEAD` emits empty output -> fallback (file_count, None) -> 'full'
+        # Committed tracked edits during turn: `git diff --numstat HEAD` emits empty output -> fallback (file_count, None) -> 'light'
         commit_repo = self.root / 'commit_repo'
         commit_repo.mkdir()
         _git(commit_repo, 'init', '-q')
@@ -702,7 +626,7 @@ class LayeredVerifyUnitTests(unittest.TestCase):
                     'has_passing_verification': True,
                 },
             ),
-            'full',
+            'light',
         )
 
     def test_signal_helpers_negations_and_failures(self):
@@ -1114,13 +1038,17 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
             (self.repo / 'bug.py').write_text('VAL = 2\n', encoding='utf-8')
             return ('已修复 bug.py。运行定向单测 make test-py T="tests.test_bug"：Ran 2 tests in 0.02s OK (0 failed)', 'w-coder-1')
 
-        with patch.object(final_gate, 'evaluate') as gate_eval:
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '输入输出对齐', 'hard_issues': [], 'item_updates': [],
+        }) as gate_eval:
             team_orchestrator.start_team_turn(
                 self.board, sid, prompt='修复 bug.py 返回值错误', worker_executor=worker,
             )
             self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-        gate_eval.assert_not_called()
+        gate_eval.assert_called_once()
+        self.assertEqual(gate_eval.call_args.args[0]['gate_tier'], 'light')
+        self.assertEqual(gate_eval.call_args.args[0]['effort'], 'low')
         self.assertEqual(len(seen_coder_prompts), 1)
         self.assertIn('本单验证档位【精准局部快测 L1】', seen_coder_prompts[0])
 
@@ -1130,12 +1058,16 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         coder_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'coder']
         self.assertEqual(coder_replies[0]['verify_mode'], 'targeted')
         self.assertEqual(coder_replies[0]['verify_source'], 'auto_targeted')
-        self.assertFalse(any(e['entry_kind'] == 'gate' for e in entries))
+        gate_entries = [e for e in entries if e['entry_kind'] == 'gate']
+        self.assertEqual(len(gate_entries), 1)
+        self.assertEqual(gate_entries[0]['meta']['gate_tier'], 'light')
 
     def test_e2e_medium_fix_uses_light_gate_and_explicit_full_or_failure_uses_full_gate(self):
-        # 1) Medium 3-file edit -> light gate (effort='low', gate_tier='light')
+        # 1a) Medium 3-file edit WITHOUT independent review -> light gate (effort='low', gate_tier='light')
         sid_med = '2b000011-0000-4000-8000-000000000011'
-        self._init_session(sid_med)
+        cfg_med = teams.daily_dev_preset()
+        cfg_med['auto_chain'] = False
+        self._init_session(sid_med, cfg=cfg_med)
         lead_calls_med = {'n': 0}
 
         def worker_med(role, full_prompt, instruction):
@@ -1163,8 +1095,45 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         gate_entries_med = [e for e in teams.list_ledger_entries(sid_med) if e['entry_kind'] == 'gate']
         self.assertEqual(gate_entries_med[-1]['meta']['gate_tier'], 'light')
 
-        # 2) Reset repo clean, then run trivial 1-file fix where worker receipt has failure signal -> full gate!
-        # With explicit xhigh config, full preserves xhigh while light uses low.
+        # 1b) Option B: default auto_chain=True does NOT auto-chain sync review unless explicitly requested,
+        # and still runs lightweight input-vs-output final_gate (no fast_track_b_tier_verified bypass).
+        _git(self.repo, 'checkout', '--', '.')
+        sid_med_bypass = '2b000011-0000-4000-8000-00000000001b'
+        self._init_session(sid_med_bypass)
+        lead_calls_bypass = {'n': 0}
+        seen_reviewer = {'called': False}
+
+        def worker_med_bypass(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls_bypass['n'] += 1
+                if lead_calls_bypass['n'] == 1:
+                    return ('<tower-delegate to="coder" verify="targeted">修改三个模块并快测</tower-delegate>', sid_med_bypass)
+                return ('三个模块已修改并验证完成。', sid_med_bypass)
+            if role['id'] == 'coder':
+                for idx in range(3):
+                    (self.repo / f'mod{idx}.py').write_text('\n'.join(f'line_{n} = {n}' for n in range(25)) + '\n', encoding='utf-8')
+                return ('已修改 mod0..mod2，定向单测全部通过（Ran 6 tests OK）。', 'w-coder-med-b')
+            seen_reviewer['called'] = True
+            return ('独立审查通过 <tower-verdict status="PASS">PASS</tower-verdict>', 'w-rev-med-b')
+
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '轻门禁核对通过', 'hard_issues': [], 'item_updates': [],
+        }) as gate_eval_b:
+            team_orchestrator.start_team_turn(
+                self.board, sid_med_bypass, prompt='调整三个模块配置解析', worker_executor=worker_med_bypass,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_med_bypass)))
+        self.assertFalse(seen_reviewer['called'])
+        gate_eval_b.assert_called_once()
+        self.assertEqual(gate_eval_b.call_args.args[0]['gate_tier'], 'light')
+        self.assertEqual(gate_eval_b.call_args.args[0]['effort'], 'low')
+        closing_replies_b = [
+            e['meta'] for e in teams.list_ledger_entries(sid_med_bypass)
+            if e['entry_kind'] == 'role_reply' and e.get('role_id') == 'lead' and not e['meta'].get('delegated_to')
+        ]
+        self.assertIsNone(closing_replies_b[-1].get('final_gate_skip_reason'))
+
+        # 2) Even with xhigh config & worker failure signal, binary final_gate still resolves 'light' (effort='low').
         _git(self.repo, 'checkout', '--', '.')
         sid_fail = '2b000012-0000-4000-8000-000000000012'
         cfg_fail = teams.daily_dev_preset()
@@ -1182,7 +1151,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
             return ('已改 bug.py，测试运行 FAILED (failures=1)', 'w-coder-fail')
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '兜底核对', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '轻门禁核对', 'hard_issues': [], 'item_updates': [],
         }) as gate_eval_fail:
             team_orchestrator.start_team_turn(
                 self.board, sid_fail, prompt='修复 bug.py', worker_executor=worker_fail,
@@ -1191,11 +1160,11 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
 
         gate_eval_fail.assert_called_once()
         target_fail = gate_eval_fail.call_args.args[0]
-        self.assertEqual(target_fail['effort'], 'xhigh')
-        self.assertEqual(target_fail['gate_tier'], 'full')
+        self.assertEqual(target_fail['effort'], 'low')
+        self.assertEqual(target_fail['gate_tier'], 'light')
         self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'low')
 
-        # 3) Trivial 1-file fix where user explicitly demands full regression -> full gate with default medium effort!
+        # 3) Explicit full regression request also uses binary 'light' gate with effort='low'.
         _git(self.repo, 'checkout', '--', '.')
         sid_full = '2b000014-0000-4000-8000-000000000014'
         self._init_session(sid_full)
@@ -1211,7 +1180,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
             return ('已修改 bug.py，定向单测全部通过（Ran 3 tests OK）。', 'w-coder-full')
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '全量门禁核对', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '轻门禁核对', 'hard_issues': [], 'item_updates': [],
         }) as gate_eval_full:
             team_orchestrator.start_team_turn(
                 self.board, sid_full, prompt='修复 bug.py 并跑全量回归', worker_executor=worker_full,
@@ -1220,8 +1189,8 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
 
         gate_eval_full.assert_called_once()
         target_full = gate_eval_full.call_args.args[0]
-        self.assertEqual(target_full['effort'], 'medium')
-        self.assertEqual(target_full['gate_tier'], 'full')
+        self.assertEqual(target_full['effort'], 'low')
+        self.assertEqual(target_full['gate_tier'], 'light')
 
     def test_parallel_batch_and_legacy_checkpoint_resume(self):
         # 1) Parallel non-write batch preserves explicit verify_mode on parallel handoffs/replies
@@ -1495,18 +1464,21 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         prompt = final_gate._build_prompt(
             '整体任务：修复登录与优化日志',
             [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '耗时必须低于30秒'}],
-            [],
-            [],
+            [{'role': 'coder', 'seq': 1, 'reply': 'done', 'changed_files': ['auth.py']}],
+            [' M auth.py'],
             '讨论草稿回复',
             turn_user_prompt='先确认下这几个排查方向对不对？',
         )
-        self.assertIn('current_turn_user_request', prompt)
-        self.assertIn('以用户真实目标为最高基准', prompt)
-        self.assertIn('简洁自然的大白话', prompt)
-        self.assertIn('严禁在 `summary` 和 `reason` 中出现内部系统术语或机械计数', prompt)
-        payload = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(payload['current_turn_user_request'], '先确认下这几个排查方向对不对？')
-        self.assertEqual(payload['user_goal'], '整体任务：修复登录与优化日志')
+        guidance, raw_payload = prompt.split('\n\n', 1)
+        self.assertIn('输入输出对齐核对门禁', guidance)
+        self.assertIn('`current_turn_user_request`、`user_goal`、`user_confirmations`', guidance)
+        self.assertIn('严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生', guidance)
+        payload = json.loads(raw_payload)
+        self.assertEqual(payload, {
+            'current_turn_user_request': '先确认下这几个排查方向对不对？',
+            'user_goal': '整体任务：修复登录与优化日志',
+            'model_final_reply': '讨论草稿回复',
+        })
 
     def test_gate_ledger_meta_enriches_goal_snippet_item_text_and_next_step_hint(self):
         # 1) REJECT round + FUSE_WARNING round enrich target_goal_snippet, item_text, and next_step_hint
@@ -1595,24 +1567,24 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     }
 
                 with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
-                    # Turn 1: substantive user goal (no completion claim -> skips gate)
+                    # Turn 1: substantive imperative user goal runs binary light gate (input vs output)
                     team_orchestrator.start_team_turn(self.board, sid, prompt=real_goal, worker_executor=worker)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
-                    self.assertEqual(seen_prompts, [])
+                    self.assertEqual(seen_prompts, [real_goal])
 
-                    # Turn 2: short confirmation / @lead confirmation triggers ops + final_gate
+                    # Turn 2: short confirmation / @lead confirmation triggers ops + resolves effective goal for final_gate
                     team_orchestrator.start_team_turn(self.board, sid, prompt=followup, worker_executor=worker)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-                self.assertEqual(len(seen_prompts), 1)
-                self.assertIn(real_goal, seen_prompts[0])
-                self.assertNotIn('本轮用户指令为继续执行', seen_prompts[0])
+                self.assertEqual(len(seen_prompts), 2)
+                self.assertIn(real_goal, seen_prompts[1])
+                self.assertNotIn('本轮用户指令为继续执行', seen_prompts[1])
                 bare_confirm = followup.removeprefix('@lead ').strip()
-                self.assertIn(bare_confirm, seen_prompts[0])
+                self.assertIn(bare_confirm, seen_prompts[1])
 
                 gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
-                self.assertEqual(len(gate_entries), 1)
-                self.assertEqual(gate_entries[0]['meta']['target_goal_snippet'], real_goal)
+                self.assertEqual(len(gate_entries), 2)
+                self.assertEqual(gate_entries[-1]['meta']['target_goal_snippet'], real_goal)
 
     def test_discussion_noise_classifier_and_extraction_89d58c1d_regression(self):
         historical_noise = (
@@ -1660,10 +1632,19 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             teams.extract_user_acceptance_items(real_criteria_89d58c1d[3]),
             ['云真机单设备定向测试推等不影响线上用户和真实线上配置的受控测试动作，赋予模型受控自动执行灵活度，无需人工中途确认；'],
         )
-        # Mixed turn keeps genuine criteria while filtering out discussion noise sentences
-        mixed_turn = '\n'.join([
+        # Turn with unconditional hold-off wording ("先别着急改") suppresses all extraction
+        hold_off_mixed = '\n'.join([
             f'1. {historical_noise[0]}',
             f'2. {historical_noise[1]}',
+            f'3. {real_criteria_89d58c1d[0]}',
+        ])
+        self.assertTrue(teams.is_planning_or_discussion_prompt(hold_off_mixed))
+        self.assertEqual(teams.extract_user_acceptance_items(hold_off_mixed), [])
+
+        # Mixed turn without hold-off wording keeps genuine criteria while filtering out discussion noise sentences
+        mixed_turn = '\n'.join([
+            f'1. {historical_noise[0]}',
+            f'2. {more_noise[1]}',
             f'3. {real_criteria_89d58c1d[0]}',
             '4. 如果没有缓存，必须重新拉取并实测通过',
             '5. 耗时必须在30秒以内',
@@ -1845,11 +1826,11 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 sid_only_noise,
                 cfg_only,
                 lead_role,
-                {'clean_reply': '已完成梳理并验收通过。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                {'clean_reply': '已完成梳理。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
                 cfg_only['final_gate'],
                 str(self.repo),
                 user_goal='完成梳理',
-                turn_user_text='请验收',
+                turn_user_text='目前梳理的这几条对不对？',
                 turn_start_seq=0,
                 initial_workspace={},
                 round_number=1,
@@ -1956,6 +1937,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             with self.subTest(action=action):
                 sid = f'89d58c1d-0000-4000-8000-00000000010{idx}'
                 cfg = teams.daily_dev_preset()
+                cfg['auto_chain'] = False
                 cfg['roles'][0]['harness'] = 'cli' if action == 'needs_user_waiver' else 'app'
                 self._init_session(sid, cfg)
                 teams.upsert_acceptance_items(sid, ['核心单测必须通过', '如实披露验证范围'])
@@ -2252,76 +2234,81 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'passed')
 
     def test_e2e_install_claim_without_acceptance_items_forces_full_gate(self):
-        draft = '我已完成本机覆盖安装和服务重启。'
+        # 1) Consultation turn with zero delegation skips the binary gate
+        sid_skip = '89d58c1d-0000-4000-8000-000000000120'
+        self._init_session(sid_skip, teams.tiered_dev_preset())
+        with patch.object(final_gate, 'evaluate') as gate_skip:
+            team_orchestrator.start_team_turn(
+                self.board, sid_skip, prompt='核对当前结果',
+                worker_executor=lambda role, full_prompt, instruction: ('当前健康检查返回 HTTP 200。', None),
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_skip)))
+        gate_skip.assert_not_called()
+
+        # 2) Task delivery turn runs lightweight Input-vs-Output gate (effort='low', no receipts/acceptance payload)
+        #    and cleanly supports REJECT -> rework -> PASS without receipt policing.
         health_receipt = '事后复检：curl /health 返回 HTTP 200。'
         install_receipt = '执行 make macos-install，覆盖安装和服务重启完成，退出码 0。'
-        final_draft = '已核对专职执行者回传的执行结果。'
-        issue_reason = '本机安装与重启缺少专职执行回执'
+        incomplete_draft = '已完成健康检查，但本机覆盖安装尚未执行。'
+        final_draft = '已核对专职执行者回传的安装与重启结果。'
+        issue_reason = '回复暴露本机安装与重启尚未执行'
         issue = {
             'category': 'unmet_criterion', 'item_key': '', 'reason': issue_reason,
             'action_required': 'needs_execution',
         }
-        for idx, check_health in enumerate((False, True)):
-            with self.subTest(check_health=check_health):
-                sid = f'89d58c1d-0000-4000-8000-00000000012{idx}'
-                self._init_session(sid, teams.tiered_dev_preset())
-                self.assertEqual(teams.list_acceptance_items(sid), [])
-                rework_instructions, gate_targets, gate_evidence = [], [], []
+        sid = '89d58c1d-0000-4000-8000-000000000121'
+        self._init_session(sid, teams.tiered_dev_preset())
+        self.assertEqual(teams.list_acceptance_items(sid), [])
+        rework_instructions, gate_targets, gate_evidence = [], [], []
 
-                def worker(role, full_prompt, instruction):
-                    if role['id'] == '1-2':
-                        return health_receipt, None
-                    if role['id'] == '2-1':
-                        return install_receipt, None
-                    if '终验门禁驳回单' in instruction:
-                        rework_instructions.append(instruction)
-                        return '<tower-delegate to="2-1" mode="ops" effort="high">补做覆盖安装与重启并回传原始回执</tower-delegate>', None
-                    if '执行反馈' in instruction:
-                        return (final_draft if rework_instructions else draft), None
-                    if check_health:
-                        return '<tower-delegate to="1-2" mode="ops">仅复检服务健康状态</tower-delegate>', None
-                    return draft, None
+        def worker(role, full_prompt, instruction):
+            if role['id'] == '1-2':
+                return health_receipt, None
+            if role['id'] == '2-1':
+                return install_receipt, None
+            if '终验门禁驳回单' in instruction:
+                rework_instructions.append(instruction)
+                return '<tower-delegate to="2-1" mode="ops" effort="high">补做覆盖安装与重启并回传原始回执</tower-delegate>', None
+            if '执行反馈' in instruction:
+                return (final_draft if rework_instructions else incomplete_draft), None
+            return '<tower-delegate to="1-2" mode="ops">仅复检服务健康状态</tower-delegate>', None
 
-                def gate_command(target, cwd, temp, prompt):
-                    gate_targets.append(target)
-                    return ['mock-gate'], prompt, None
+        def gate_command(target, cwd, temp, prompt):
+            gate_targets.append(target)
+            return ['mock-gate'], prompt, None
 
-                def gate_process(command, *, cwd, env, prompt, timeout, stop_event):
-                    evidence = json.loads(prompt.split('\n\n', 1)[1])
-                    gate_evidence.append(evidence)
-                    has_install_receipt = any(
-                        receipt['reply'] == install_receipt for receipt in evidence['original_role_receipts']
-                    )
-                    return json.dumps({'structured_output': {
-                        'verdict': 'PASS' if has_install_receipt else 'REJECT',
-                        'summary': '执行回执齐全' if has_install_receipt else issue_reason,
-                        'hard_issues': [] if has_install_receipt else [issue],
-                        'item_updates': [],
-                    }})
+        def gate_process(command, *, cwd, env, prompt, timeout, stop_event):
+            self.assertEqual(timeout, final_gate.LIGHT_GATE_TIMEOUT)
+            evidence = json.loads(prompt.split('\n\n', 1)[1])
+            gate_evidence.append(evidence)
+            reply_done = evidence['model_final_reply'] == final_draft
+            return json.dumps({'structured_output': {
+                'verdict': 'PASS' if reply_done else 'REJECT',
+                'summary': '输入输出对齐' if reply_done else issue_reason,
+                'hard_issues': [] if reply_done else [issue],
+                'item_updates': [],
+            }})
 
-                with (
-                    patch.object(final_gate, '_gate_command', side_effect=gate_command),
-                    patch.object(final_gate, '_run_process', side_effect=gate_process),
-                ):
-                    team_orchestrator.start_team_turn(
-                        self.board, sid, prompt='核对当前结果', worker_executor=worker,
-                    )
-                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        with (
+            patch.object(final_gate, '_gate_command', side_effect=gate_command),
+            patch.object(final_gate, '_run_process', side_effect=gate_process),
+        ):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='完成本机覆盖安装并验证服务', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-                self.assertEqual([target['gate_tier'] for target in gate_targets], ['full', 'full'])
-                self.assertEqual([evidence['acceptance_items'] for evidence in gate_evidence], [[], []])
-                self.assertEqual([evidence['coordinator_draft'] for evidence in gate_evidence], [draft, final_draft])
-                expected_receipts = [('1-2', health_receipt)] if check_health else []
-                self.assertEqual([
-                    [(receipt['role'], receipt['reply']) for receipt in evidence['original_role_receipts']]
-                    for evidence in gate_evidence
-                ], [expected_receipts, [*expected_receipts, ('2-1', install_receipt)]])
-                rework_instruction, = rework_instructions
-                self.assertIn(issue_reason, rework_instruction)
-                self.assertIn('必须真实返修或补测并取得新回执', rework_instruction)
-                gates = [e['meta'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
-                self.assertEqual([gate['gate_verdict'] for gate in gates], ['REJECT', 'PASS'])
-                self.assertEqual(gates[0]['hard_issues'][0]['action_required'], 'needs_execution')
+        self.assertEqual([target['gate_tier'] for target in gate_targets], ['light', 'light'])
+        self.assertEqual(gate_evidence, [
+            {'current_turn_user_request': '完成本机覆盖安装并验证服务', 'model_final_reply': incomplete_draft},
+            {'current_turn_user_request': '完成本机覆盖安装并验证服务', 'model_final_reply': final_draft},
+        ])
+        rework_instruction, = rework_instructions
+        self.assertIn(issue_reason, rework_instruction)
+        self.assertIn('必须真实返修或补测并取得新回执', rework_instruction)
+        gates = [e['meta'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+        self.assertEqual([gate['gate_verdict'] for gate in gates], ['REJECT', 'PASS'])
+        self.assertEqual(gates[0]['hard_issues'][0]['action_required'], 'needs_execution')
 
     def test_e2e_mixed_blocking_and_advisory_triggers_rework_only_for_blocking(self):
         sid = '89d58c1d-0000-4000-8000-000000000105'
@@ -2397,7 +2384,11 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         for passing_round in (2, 3):
             with self.subTest(passing_round=passing_round):
                 sid = f'89d58c1d-0000-4000-8000-00000000011{passing_round}'
-                self._init_session(sid, teams.tiered_dev_preset())
+                cfg_par = teams.tiered_dev_preset()
+                cfg_par['auto_chain'] = False
+                if passing_round > 2:
+                    cfg_par['final_gate']['max_rejections'] = 2
+                self._init_session(sid, cfg_par)
                 criterion = '必须完成核心与入口的独立审查'
                 teams.upsert_acceptance_items(sid, [criterion])
                 gate_calls = []
@@ -2465,7 +2456,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         for second_verdict in ('PASS', 'REJECT'):
             with self.subTest(second_verdict=second_verdict):
                 sid = f'89d58c1d-0000-4000-8000-00000000012{int(second_verdict == "PASS")}'
-                self._init_session(sid, teams.tiered_dev_preset())
+                cfg_esc = teams.tiered_dev_preset()
+                cfg_esc['auto_chain'] = False
+                cfg_esc['final_gate']['max_rejections'] = 2
+                self._init_session(sid, cfg_esc)
                 criterion = '必须补齐接口的独立审查'
                 teams.upsert_acceptance_items(sid, [criterion])
                 calls = []
@@ -2480,7 +2474,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         return second_summary, None
                     if '终验门禁驳回单' in instruction:
                         return '<tower-delegate to="3-1" escalate="true">请接管复核</tower-delegate>', None
-                    if '执行反馈' in instruction or '结单前审查拦截' in instruction:
+                    if '执行反馈' in instruction:
                         return '初版已交付。', None
                     return '<tower-delegate to="2-1" mode="code">实现初版接口</tower-delegate>', None
 
@@ -2502,18 +2496,23 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '2-2', '3-1'])
+                # Option B removes the pre-gate missing_independent_review_guard bounce
+                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '3-1'])
                 self.assertEqual(evaluate.call_count, 2)
                 entries = teams.list_ledger_entries(sid)
                 worker_reply, = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-1']
                 for call in evaluate.call_args_list:
                     self.assertEqual([r['seq'] for r in call.kwargs['receipts']], [worker_reply['seq']])
                 gates = [e['meta'] for e in entries if e['entry_kind'] == 'gate']
-                self.assertEqual([g['gate_verdict'] for g in gates], ['REJECT', 'FUSE_WARNING'])
-                self.assertTrue(gates[1]['stagnation_stop_loss'])
-                if second_verdict == 'PASS':
-                    self.assertEqual(gates[1]['summary'], '上一轮要求返修或补测，仍缺少新的执行回执。')
-                self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'failed')
+                if second_verdict == 'REJECT':
+                    self.assertEqual([g['gate_verdict'] for g in gates], ['REJECT', 'FUSE_WARNING'])
+                    self.assertTrue(gates[1]['stagnation_stop_loss'])
+                    self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'failed')
+                else:
+                    # _audit_closing_reply no longer overrides PASS back to REJECT via no_rework_progress
+                    self.assertEqual([g['gate_verdict'] for g in gates], ['REJECT', 'PASS'])
+                    self.assertFalse(gates[1].get('stagnation_stop_loss'))
+                    self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'passed')
                 self.assertEqual((entries[-1]['role_id'], entries[-1]['text']), ('3-1', second_summary))
 
     def test_e2e_final_gate_keeps_normal_single_self_delegation_receipts(self):
@@ -2606,6 +2605,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         # 2) Positive control: if Round 2 DOES execute a worker, max_rejections=2 still allows Round 3 recovery
         sid_ok = '89d58c1d-0000-4000-8000-000000000107'
         cfg_ok = self._init_session(sid_ok)
+        cfg_ok['auto_chain'] = False
         cfg_ok['max_hops'] = 4
         cfg_ok['final_gate']['max_rejections'] = 2
         teams.enable_team_session(sid_ok, cfg_ok, data_dir=self.data)
@@ -2659,7 +2659,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         cfg = teams.tiered_dev_preset()
         lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == cfg['coordinator_role'])
 
-        # 1) Wave 1 REVISE -> Wave 2 fix + PASS + passing verification => downgrades to 'light'
+        # 1) Wave 1 REVISE -> Wave 2 fix + PASS + passing verification => binary 'light' gate (no fast_track bypass)
         sid_ok = '89d58c1d-0000-4000-8000-000000000201'
         self._init_session(sid_ok, cfg)
         turn_seq = teams.append_ledger_entry(sid_ok, 'user', '修复并验证核心模块')
@@ -2683,22 +2683,27 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             sid_ok, 'role_reply', 'Ran 10 tests in 0.08s OK', role_id='1-2',
             meta={'action_mode': 'verify', 'permission_mode': 'standard'},
         )
-        with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
-             patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
-             patch.object(final_gate, 'evaluate', return_value={
-                 'verdict': 'PASS', 'summary': '已验证通过', 'hard_issues': [], 'item_updates': [],
-             }):
-            meta_ok = team_orchestrator._audit_closing_reply(
-                self.board, sid_ok, cfg, lead_role,
-                {'clean_reply': '已完成修复并全部通过验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
-                cfg['final_gate'], str(self.repo),
-                user_goal='修复并验证核心模块', turn_user_text='修复并验证核心模块',
-                turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=None,
-            )
-        self.assertIsNotNone(meta_ok)
-        self.assertEqual(meta_ok['gate_tier'], 'light')
+        for scope in ((6, 220), (12, 600)):
+            with self.subTest(scope=scope):
+                res = {'clean_reply': '已完成修复并全部通过验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}}
+                with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=scope), \
+                     patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+                     patch.object(final_gate, 'evaluate', return_value={
+                         'verdict': 'PASS', 'summary': '已验证通过', 'hard_issues': [], 'item_updates': [],
+                     }) as gate_eval:
+                    meta_ok = team_orchestrator._audit_closing_reply(
+                        self.board, sid_ok, cfg, lead_role, res,
+                        cfg['final_gate'], str(self.repo),
+                        user_goal='修复并验证核心模块', turn_user_text='修复并验证核心模块',
+                        turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+                gate_eval.assert_called_once()
+                self.assertIsNotNone(meta_ok)
+                self.assertEqual(meta_ok['gate_tier'], 'light')
+                self.assertEqual(meta_ok['tier_reason'], 'task_delivery')
+                self.assertIsNone(res['reply_meta'].get('final_gate_skip_reason'))
 
-        # 2) Pre-fix passing test without post-fix re-test => stays 'full'
+        # 2) Pre-fix passing test without post-fix re-test => also runs binary 'light' gate (no 'full' tier)
         sid_prefixed = '89d58c1d-0000-4000-8000-000000000202'
         self._init_session(sid_prefixed, cfg)
         turn_seq_pre = teams.append_ledger_entry(sid_prefixed, 'user', '修复并验证核心模块')
@@ -2727,7 +2732,8 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 turn_start_seq=turn_seq_pre, initial_workspace={}, round_number=1, stop_event=None,
             )
         self.assertIsNotNone(meta_pre)
-        self.assertEqual(meta_pre['gate_tier'], 'full')
+        self.assertEqual(meta_pre['gate_tier'], 'light')
+        self.assertEqual(meta_pre['tier_reason'], 'task_delivery')
 
     def test_audit_closing_reply_persists_fail_up_diagnostics_and_eval_snapshot(self):
         from tatai.web.handlers import worktree
@@ -2736,12 +2742,12 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         lead = next(role for role in teams.active_roles(cfg) if role['id'] == cfg['coordinator_role'])
         goal = '修复登录'
         cases = (
-            ('2 skipped: 移动端用例未实测', '已完成修改。', 'fail_up_skip_or_warning'),
-            ('事后复检 /health 返回 HTTP 200', '已完成上线部署。', 'fail_up_unbacked_heavy_claim'),
-            ('专职回执：云端部署成功，退出码 0', '已完成修改。', 'fail_up_heavy_delivery'),
+            ('2 skipped: 移动端用例未实测', '已完成修改。'),
+            ('事后复检 /health 返回 HTTP 200', '已完成上线部署。'),
+            ('专职回执：云端部署成功，退出码 0', '已完成修改。'),
         )
-        for index, (receipt, closing, reason) in enumerate(cases):
-            with self.subTest(reason=reason):
+        for index, (receipt, closing) in enumerate(cases):
+            with self.subTest(index=index):
                 sid = f'89d58c1d-0000-4000-8000-00000000028{index}'
                 self._init_session(sid, cfg)
                 start_seq = teams.append_ledger_entry(sid, 'user', goal)
@@ -2760,7 +2766,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     return ['cli'], prompt, None
 
                 def process(command, *, cwd, env, prompt, timeout, stop_event):
-                    self.assertEqual(timeout, final_gate.FULL_GATE_TIMEOUT)
+                    self.assertEqual(timeout, final_gate.LIGHT_GATE_TIMEOUT)
                     raise final_gate.GateProcessError('退出码 1', stderr_tail='终验诊断')
 
                 with patch.object(worktree, 'bound_worktree', return_value=checkout), \
@@ -2774,16 +2780,18 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         turn_start_seq=start_seq, initial_workspace={}, round_number=1, stop_event=None,
                     )
 
-                self.assertEqual(evaluate.call_args.kwargs['gate_tier'], 'full')
+                self.assertEqual(evaluate.call_args.kwargs['gate_tier'], 'light')
                 self.assertEqual(evaluate.call_args.kwargs['coordinator_host'], 'antigravity')
                 self.assertNotIn('timeout', evaluate.call_args.kwargs)
                 state = teams.get_team_session(sid)['state']['final_gate_state']
                 ledger, = [entry['meta'] for entry in teams.list_ledger_entries(sid) if entry['entry_kind'] == 'gate']
                 for persisted in (audit, state, ledger):
                     self.assertEqual(persisted['gate_verdict'], 'ERROR')
-                    self.assertEqual(persisted['tier_reason'], reason)
+                    self.assertEqual(persisted['gate_tier'], 'light')
+                    self.assertEqual(persisted['tier_reason'], 'task_delivery')
                     self.assertIsInstance(persisted['duration_ms'], int)
-                    self.assertIn('worktree_deferred', persisted['active_rule_packs'])
+                    self.assertEqual(persisted['active_rule_packs'], [])
+                    self.assertEqual(persisted['ledger_chars'], 0)
                     self.assertIn('终验诊断', persisted['error_detail_tail'])
                     self.assertEqual(persisted['attempt_count'], 1)
                     self.assertFalse(persisted['timed_out'])
@@ -2815,8 +2823,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     meta={'gate_verdict': closed_verdict, 'round': 1},
                 )
 
-                # New substantive turn with clean review + passing verification downgrades to 'light'
-                # (old pending items are isolated and do NOT push unmet_required > 2!)
+                # New substantive turn runs binary 'light' gate and receives empty items (zero leaked old items)
                 t2_seq = teams.append_ledger_entry(sid, 'user', '修复第二轮小问题并验证')
                 teams.append_ledger_entry(
                     sid, 'role_reply', '已修复第二轮小问题', role_id='2-1',
@@ -2830,26 +2837,27 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     sid, 'role_reply', 'Ran 5 tests in 0.05s OK', role_id='1-2',
                     meta={'action_mode': 'verify', 'permission_mode': 'standard'},
                 )
-                seen_items = []
-                with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
-                     patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
-                     patch.object(final_gate, 'evaluate', side_effect=lambda *a, **kw: (
-                         seen_items.append(kw['items']) or {
-                             'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
-                         }
-                     )):
-                    meta_new = team_orchestrator._audit_closing_reply(
-                        self.board, sid, cfg, lead_role,
-                        {'clean_reply': '第二轮问题已修复并验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
-                        cfg['final_gate'], str(self.repo),
-                        user_goal='修复第二轮小问题并验证', turn_user_text='修复第二轮小问题并验证',
-                        turn_start_seq=t2_seq, initial_workspace={}, round_number=1, stop_event=None,
-                    )
-                self.assertIsNotNone(meta_new)
-                self.assertEqual(meta_new['gate_tier'], 'light')
-                self.assertEqual(seen_items[0], [])
+                for scope in ((6, 220), (12, 600)):
+                    seen_items = []
+                    with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=scope), \
+                         patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+                         patch.object(final_gate, 'evaluate', side_effect=lambda *a, **kw: (
+                             seen_items.append(kw['items']) or {
+                                 'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+                             }
+                         )):
+                        meta_new = team_orchestrator._audit_closing_reply(
+                            self.board, sid, cfg, lead_role,
+                            {'clean_reply': '第二轮问题已修复并验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                            cfg['final_gate'], str(self.repo),
+                            user_goal='修复第二轮小问题并验证', turn_user_text='修复第二轮小问题并验证',
+                            turn_start_seq=t2_seq, initial_workspace={}, round_number=1, stop_event=None,
+                        )
+                    self.assertIsNotNone(meta_new)
+                    self.assertEqual(meta_new['gate_tier'], 'light')
+                    self.assertEqual(seen_items[0], [])
 
-                # Pure status query turn does NOT trigger 'full' gate due to leftover pending items
+                # Pure status query turn skips final_gate completely despite leftover pending items
                 t3_seq = teams.append_ledger_entry(sid, 'user', '目前状态和进度怎么样？')
                 with patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
                      patch.object(final_gate, 'evaluate') as gate_eval_q:
@@ -2888,7 +2896,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 turn_start_seq=t_cont, initial_workspace={}, round_number=1, stop_event=None,
             )
         self.assertIsNotNone(meta_cont)
-        self.assertEqual(meta_cont['gate_tier'], 'full')
+        self.assertEqual(meta_cont['gate_tier'], 'light')
         self.assertEqual(len(cont_seen[0]), 3)
 
     def test_tower_spec_extracted_persisted_stripped_and_injected_into_workers(self):
@@ -2999,6 +3007,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
     def test_review_auto_diff_warm_reuse_and_micro_rework_effort_downgrade(self):
         sid = '89d58c1d-0000-4000-8000-000000000403'
         cfg = teams.tiered_dev_preset()
+        cfg['auto_chain'] = False
         # Use codex for 2-2 in this test so model/effort downgrade reuses the exact
         # same worker session without Antigravity direct-bridge model-switch rotation.
         for r in cfg['roles']:
@@ -3057,10 +3066,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual(outcome, 'completed')
         self.assertEqual(len(review_calls), 3)
 
-        # 1st review: cold fresh @ high with full turn diff
+        # 1st review (standard B-tier small prod diff): isolated #review slot with reuse_within_turn @ medium
         r1, r2, r3 = review_calls
-        self.assertEqual(r1['effort'], 'high')
-        self.assertEqual(r1['session_policy'], 'fresh')
+        self.assertEqual(r1['effort'], 'medium')
+        self.assertEqual(r1['session_policy'], 'reuse_within_turn')
         self.assertIn('本单精准代码差异包', r1['prompt'])
         self.assertIn('def compute(x):', r1['prompt'])
         self.assertNotIn('同轮热复审纪律', r1['prompt'])
@@ -3074,10 +3083,10 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertIn('max(0, x + 1)', r2['prompt'])
         self.assertNotIn('已完成初始实现', r2['prompt'])
 
-        # 3rd review (large rework >80 lines): still warm reuse + same binding, stays high effort
+        # 3rd review (95-line standard prod diff, non-high-risk): still warm reuse + same binding, medium effort
         self.assertEqual(r3['session_policy'], 'reuse_within_turn')
         self.assertEqual(r3['binding_id'], r1['binding_id'])
-        self.assertEqual(r3['effort'], 'high')
+        self.assertEqual(r3['effort'], 'medium')
         self.assertIn('同轮热复审纪律', r3['prompt'])
         self.assertIn('LINE_90 = 90', r3['prompt'])
 

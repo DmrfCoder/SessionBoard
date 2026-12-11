@@ -230,6 +230,7 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
         self._init_git_repo()
         root_sid = 'parallel-batch-recheck-root'
         cfg, roles = self._init_tiered_session(root_sid, gate_enabled=True)
+        cfg['auto_chain'] = False
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '并行审查 backfetch 和 maintainer 并在修复后复审')
         (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(limit + 1))\n', encoding='utf-8')
         (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')
@@ -1279,8 +1280,9 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             self.assertEqual(unavail_ctx['step_role'].get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
             self.assertFalse(unavail_ctx['step_role'].get('review_aiden_offloaded'))
 
-        # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 even when aiden_gemini switch is ON,
+        # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 on a fresh session even when aiden_gemini switch is ON,
         # while prod standard/deep reviews stay on Antigravity Gemini!
+        teams.update_team_state(root_sid, aiden_degraded_channels=[], aiden_degraded_models=[])
         with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=True), \
              patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
              patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):

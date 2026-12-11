@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
@@ -710,7 +711,7 @@ def _prune_runtime_directory(parent_dir, keep_names):
 
 
 def _write_app_runtime_locator(data_dir, release_root, version, content_hash, *, python_path,
-                               python_hash, installed_by):
+                               python_hash, installed_by, extra_fields=None):
     """Atomically write schema-2 runtime-location.json (with schema_version & python_hash) and runtime/interpreter."""
     data = Path(data_dir).resolve()
     py = install.validate_runtime_python(str(python_path), data_dir=data, app_mode=True)
@@ -724,10 +725,71 @@ def _write_app_runtime_locator(data_dir, release_root, version, content_hash, *,
         'python_hash': str(python_hash),
         'installed_by': str(installed_by),
     }
+    if isinstance(extra_fields, dict):
+        for k, v in extra_fields.items():
+            if k not in locator_value and v is not None:
+                locator_value[k] = v
     interp_path = install.interpreter_path(data)
     install.atomic_bytes(interp_path, (py + '\n').encode('utf-8'), 0o600)
     install.atomic_json(data / 'runtime-location.json', locator_value)
     return locator_value
+
+
+_SEMVER_RE = re.compile(r'^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$')
+
+
+def parse_semver_tuple(raw):
+    """Parse a dotted semantic version such as `'1.1.38'` into a comparable 3-int tuple; rejects hex hashes."""
+    m = _SEMVER_RE.fullmatch(str(raw or '').strip())
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _preserved_newer_ota_runtime(data_dir, *, bundle_version, expected_python_bin, expected_python_hash,
+                                 bundle_id, clear_disabled):
+    """Preserve an intact, compatible OTA runtime that is newer than the `.app` bundle on restart."""
+    if clear_disabled and (data_dir / 'service-disabled.json').exists():
+        return None
+    locator = _read_json_regular(data_dir / 'runtime-location.json')
+    if not locator or locator.get('source') != 'ota':
+        return None
+    if (locator.get('schema') != RUNTIME_LOCATOR_SCHEMA
+            or locator.get('schema_version') != RUNTIME_LOCATOR_SCHEMA
+            or locator.get('python_hash') != expected_python_hash):
+        return None
+    ota_root_str = locator.get('root')
+    ota_hash = locator.get('content_hash')
+    ota_version = locator.get('version')
+    if not isinstance(ota_root_str, str) or not isinstance(ota_hash, str) or len(ota_hash) != 64:
+        return None
+    if parse_semver_tuple(ota_version) < parse_semver_tuple(bundle_version):
+        return None
+    ota_root = Path(ota_root_str)
+    releases_root = (data_dir / 'runtime' / 'releases').resolve()
+    try:
+        ota_resolved = ota_root.resolve()
+    except OSError:
+        return None
+    if ota_root.is_symlink() or releases_root not in ota_resolved.parents:
+        return None
+    if not (ota_resolved / 'scripts' / 'server.py').is_file():
+        return None
+    python_dir = data_dir / 'runtime' / 'python' / expected_python_hash
+    if python_dir.is_symlink() or not python_dir.is_dir():
+        return None
+    if locator.get('python') != str(expected_python_bin):
+        return None
+    try:
+        install.validate_runtime_python(str(expected_python_bin), data_dir=data_dir, app_mode=True)
+    except install.InstallError:
+        return None
+    owner = _read_json_regular(data_dir / control.SERVICE_OWNER_FILE)
+    if (not owner or owner.get('owner') != 'app'
+            or owner.get('bundle_id') != bundle_id
+            or not isinstance(owner.get('paused'), bool)):
+        return None
+    return {'locator': locator, 'owner': owner, 'release_root': ota_resolved}
 
 
 def _is_fresh_install(data_dir):
@@ -846,6 +908,38 @@ def install_or_upgrade_from_bundle(
             'report_dir': None,
             'pruned': {'releases': [], 'python': []},
             'plugins_synced': sorted((plugins_info or {}).get('plugins', {})),
+            'auth_enforce_initialized': False,
+        }, guards.list_active_team_runs(data))
+
+    # Do not downgrade a newer, intact OTA runtime when relaunching the same `.app` shell.
+    preserved_ota = _preserved_newer_ota_runtime(
+        data,
+        bundle_version=payload_info.get('app_version') or version,
+        expected_python_bin=target_python_bin,
+        expected_python_hash=python_hash,
+        bundle_id=bundle_id,
+        clear_disabled=clear_disabled,
+    )
+    if preserved_ota is not None:
+        loc = preserved_ota['locator']
+        return _attach_active_team_guard({
+            'ok': True,
+            'changed': False,
+            'skipped': True,
+            'upgraded': False,
+            'preserved_ota': True,
+            'release_root': str(preserved_ota['release_root']),
+            'version': str(loc.get('version') or version),
+            'content_hash': str(loc.get('content_hash') or content_hash),
+            'python': str(target_python_bin),
+            'python_hash': python_hash,
+            'installed_by': loc.get('installed_by', 'ota'),
+            'paused': bool(preserved_ota['owner'].get('paused', False)),
+            'previous_release_root': None,
+            'previous_python': None,
+            'report_dir': None,
+            'pruned': {'releases': [], 'python': []},
+            'plugins_synced': [],
             'auth_enforce_initialized': False,
         }, guards.list_active_team_runs(data))
 
@@ -1077,6 +1171,155 @@ def rollback_app_runtime(data_dir, report_dir=None, *, locked=False):
         }
         install.atomic_json(target_report / 'app-rollback.json', rollback_record)
         return rollback_record
+
+
+def stage_and_activate_ota_runtime(
+    staging_root,
+    data_dir,
+    *,
+    expected_content_hash,
+    release_version,
+    ota_build=0,
+    published_at='',
+    bundle_id=control.DEFAULT_APP_BUNDLE_ID,
+    block_if_active_teams=True,
+    prune_stale=True,
+    locked=False,
+):
+    """Stage a verified OTA payload+plugins tree and atomically switch `runtime-location.json`.
+
+    Writes a standard `-app-install` backup report so `rollback_app_runtime()` and the macOS
+    menu bar `ServiceSupervisor` automatic rollback work identically for OTA upgrades.
+    """
+    stage_dir = Path(staging_root).resolve()
+    payload_dir = stage_dir / 'payload'
+    payload_manifest_path = payload_dir / 'manifest.json'
+    if payload_manifest_path.is_symlink() or not payload_manifest_path.is_file():
+        raise AppInstallError('OTA staging payload is missing manifest.json')
+    try:
+        payload_manifest = json.loads(payload_manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise AppInstallError('Invalid OTA payload manifest.json: ' + str(exc)) from exc
+    files = payload_manifest.get('files') if isinstance(payload_manifest, dict) else None
+    content_hash = payload_manifest.get('content_hash') or payload_manifest.get('manifest_hash') if isinstance(payload_manifest, dict) else None
+    if (not isinstance(files, dict) or not files
+            or not isinstance(content_hash, str) or len(content_hash) != 64
+            or content_hash != expected_content_hash):
+        raise AppInstallError('OTA payload manifest hash does not match signed release metadata')
+    for required in REQUIRED_PAYLOAD_SCRIPTS:
+        if required not in files:
+            raise AppInstallError('OTA payload manifest is missing required script: ' + required)
+    if install.manifest_hash(files) != content_hash:
+        raise AppInstallError('OTA payload manifest content_hash does not match its file list')
+
+    plugins_dir = stage_dir / 'plugins'
+    checked_plugins = None
+    if plugins_dir.exists():
+        if plugins_dir.is_symlink() or not plugins_dir.is_dir():
+            raise AppInstallError('OTA plugins entry must be a regular directory')
+        pm_path = plugins_dir / 'plugins-manifest.json'
+        if pm_path.is_file() and not pm_path.is_symlink():
+            checked_plugins = validate_plugins_manifest(json.loads(pm_path.read_text(encoding='utf-8')))
+
+    data = Path(data_dir).resolve()
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target_release = data / 'runtime' / 'releases' / content_hash
+    lock_ctx = install.nullcontext() if locked else control.startup_lock(data, timeout=5)
+    with lock_ctx:
+        active_runs = guards.list_active_team_runs(data)
+        if block_if_active_teams and active_runs:
+            raise ActiveTeamRunsError(guards.format_active_team_warning(active_runs), runs=active_runs)
+
+        prev_locator = _read_json_regular(data / 'runtime-location.json') or {}
+        prev_owner = _read_json_regular(data / control.SERVICE_OWNER_FILE) or {}
+        python_path = prev_locator.get('python') or _read_single_line_regular(install.interpreter_path(data))
+        if not python_path:
+            raise AppInstallError('Cannot activate OTA update without an existing app Python runtime')
+        python_hash = (
+            prev_locator.get('python_hash')
+            or _extract_dir_name_under(python_path, data / 'runtime' / 'python')
+            or 'app-python'
+        )
+        prev_release_root = prev_locator.get('root')
+        prev_content_hash = (
+            prev_locator.get('content_hash')
+            or _extract_dir_name_under(prev_release_root, data / 'runtime' / 'releases')
+        )
+
+        install.stage_tree(payload_dir, target_release, files)
+        plugins_synced = []
+        if checked_plugins is not None:
+            plugins_synced = stage_bundle_plugins(plugins_dir, data / 'runtime' / 'plugins', checked_plugins)
+
+        report_name = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8] + '-app-install'
+        report_dir = data / 'install-reports' / report_name
+        report_dir.mkdir(mode=0o700, parents=True)
+        install._backup(data / 'runtime-location.json', report_dir, 'runtime-location-before.json')
+        install._backup(install.interpreter_path(data), report_dir, 'interpreter-before')
+        install._backup(data / control.SERVICE_OWNER_FILE, report_dir, 'service-owner-before.json')
+
+        _write_app_runtime_locator(
+            data,
+            target_release,
+            str(release_version),
+            content_hash,
+            python_path=python_path,
+            python_hash=python_hash,
+            installed_by=f'ota-{release_version}',
+            extra_fields={
+                'source': 'ota',
+                'ota_build': int(ota_build or 0),
+                'ota_published_at': str(published_at or ''),
+            },
+        )
+        if prev_owner.get('owner') == 'app':
+            control.write_service_owner(
+                data,
+                owner='app',
+                bundle_id=prev_owner.get('bundle_id') or bundle_id,
+                paused=bool(prev_owner.get('paused', False)),
+            )
+
+        pruned_releases = []
+        if prune_stale:
+            keep = {content_hash}
+            if prev_content_hash:
+                keep.add(prev_content_hash)
+            prev_dir = _extract_dir_name_under(prev_release_root, data / 'runtime' / 'releases')
+            if prev_dir:
+                keep.add(prev_dir)
+            pruned_releases = _prune_runtime_directory(data / 'runtime' / 'releases', keep)
+
+        pending_switch = {
+            'release_root': str(target_release),
+            'python': str(python_path),
+            'version': str(release_version),
+            'content_hash': content_hash,
+            'report_dir': str(report_dir),
+            'previous_release_root': prev_release_root,
+            'requested_at': time.time(),
+        }
+        install.atomic_json(data / 'runtime' / 'pending-ota-switch.json', pending_switch)
+
+        result = _attach_active_team_guard({
+            'ok': True,
+            'action': 'ota-install',
+            'changed': prev_release_root != str(target_release),
+            'upgraded': True,
+            'release_root': str(target_release),
+            'version': str(release_version),
+            'content_hash': content_hash,
+            'python': str(python_path),
+            'python_hash': python_hash,
+            'previous_release_root': prev_release_root,
+            'report_dir': str(report_dir),
+            'pruned': {'releases': pruned_releases},
+            'plugins_synced': plugins_synced,
+            'pending_switch': pending_switch,
+            'installed_at': time.time(),
+        }, active_runs)
+        install.atomic_json(report_dir / 'report.json', result)
+        return result
 
 
 def read_runtime_status(data_dir):

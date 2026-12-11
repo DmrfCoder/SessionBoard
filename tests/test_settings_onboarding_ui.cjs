@@ -1464,20 +1464,21 @@ test('Remote settings tab never resets unsaved enable toggle/slug/PIN on SSE ref
   settings.close();
 });
 
-test('Final Gate editor defaults effort to medium with 3 effort options and concise hint', async () => {
+test('Final Gate editor defaults effort to low with 4 effort options and concise hint', async () => {
   const {defaultFinalGate, renderFinalGateEditor} = await importWebModule('settings/final-gate.js');
   const {doc} = createMockDocument();
-  assert.equal(defaultFinalGate().effort, 'medium');
+  assert.equal(defaultFinalGate().effort, 'low');
+  assert.equal(defaultFinalGate().max_rejections, 1);
 
   const team = {final_gate: {}};
   let changed = 0;
   const editor = renderFinalGateEditor(doc, team, () => { changed += 1; });
   const effortSelect = editor.querySelectorAll('select').find((el) => el.name === 'final-gate-effort');
   assert.ok(effortSelect);
-  assert.equal(effortSelect.value, 'medium');
+  assert.equal(effortSelect.value, 'low');
   assert.deepEqual(
     effortSelect.options.map((opt) => [opt.value, opt.textContent]),
-    [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']],
+    [['low', '低（推荐）'], ['medium', '中'], ['high', '高'], ['xhigh', '超高']],
   );
   assert.equal(
     editor.querySelector('.tm-static-hint').textContent,
@@ -1521,4 +1522,90 @@ test('Research route editor enables custom fields and retains persisted options'
   assert.equal(changed, 3);
   assert.deepEqual(normalizeResearchRoute({mode: 'invalid', harness: 'invalid', model: 42, effort: 'invalid'}), defaultResearchRoute());
   assert.equal(normalizeResearchRoute({model: 'a'.repeat(121)}).model.length, 120);
+});
+
+test('About tab renders signed OTA auto-update controls, toggle, check, apply, and HTTPS-only shell installer link', async () => {
+  const {createAboutTab} = await importWebModule('settings/about-tab.js');
+  const {doc} = createMockDocument();
+  let updateState = {
+    ok: true,
+    channel: 'stable',
+    state: 'up_to_date',
+    auto_update_enabled: true,
+    current_version: '1.0.0',
+    latest_version: '1.0.0',
+    ready_to_apply: false,
+    shell_upgrade_required: false,
+    dmg_url: '',
+    latest_notes: '',
+    busy_reason: null,
+    error: null,
+  };
+  const net = makeFakeNet({
+    'GET /api/admin/app-prefs': () => ({auto_open_at_login: true}),
+    'GET /api/admin/health': () => ({runtime: {version: '1.0.0', content_hash: 'abcdef1234567890', license: 'Apache-2.0'}}),
+    'GET /api/admin/update': () => updateState,
+    'PUT /api/admin/update/settings': (req) => {
+      updateState = {...updateState, auto_update_enabled: req.body.auto_update_enabled};
+      return updateState;
+    },
+    'POST /api/admin/update/check': () => {
+      updateState = {
+        ...updateState,
+        state: 'ready_to_apply',
+        latest_version: '1.2.0',
+        latest_notes: '修复多设备协同同步',
+        ready_to_apply: true,
+      };
+      return updateState;
+    },
+    'POST /api/admin/update/apply': () => {
+      updateState = {...updateState, state: 'restarting', ready_to_apply: false};
+      return updateState;
+    },
+  });
+
+  const container = doc.createElement('div');
+  doc.body.append(container);
+  const tab = createAboutTab({net, doc, isRelay: false});
+  await tab.mount(container);
+
+  assert.match(container.textContent, /自动更新（stable）/);
+  assert.match(container.textContent, /已是最新/);
+
+  // Toggle auto-update OFF
+  const toggle = container.querySelector('[data-field="auto-update-enabled"]');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  toggle.dispatchEvent({type: 'change', target: toggle});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/update/settings' && c.body.auto_update_enabled === false));
+
+  // Trigger manual check -> shows ready_to_apply and apply button
+  container.querySelector('[data-action="check-runtime-update"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(container.textContent, /修复多设备协同同步/);
+  const applyBtn = container.querySelector('[data-action="apply-runtime-update"]');
+  assert.ok(applyBtn);
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/update/apply'));
+  assert.match(container.textContent, /正在重启生效/);
+
+  // Shell upgrade required renders HTTPS link only (rejects javascript: URLs)
+  updateState = {
+    ...updateState,
+    state: 'shell_upgrade_required',
+    shell_upgrade_required: true,
+    shell_version: '1.0.0',
+    min_shell_version: '2.0.0',
+    dmg_url: 'javascript:alert(1)',
+  };
+  await tab.refresh();
+  assert.equal(container.querySelector('[data-action="download-shell-installer"]'), null);
+  updateState = {...updateState, dmg_url: 'https://jofun.net/tower/releases/Tower-2.0.0.dmg'};
+  await tab.refresh();
+  const link = container.querySelector('[data-action="download-shell-installer"]');
+  assert.ok(link);
+  assert.equal(link.getAttribute('href'), 'https://jofun.net/tower/releases/Tower-2.0.0.dmg');
 });

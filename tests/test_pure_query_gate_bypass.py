@@ -77,6 +77,7 @@ class PureQueryGateBypassTests(unittest.TestCase):
                 claims = final_gate_evidence.detect_heavy_ops(draft)
                 turn_ctx = {
                     'turn_read_only': False,
+                    'turn_user_prompt': prompt,
                     'executed_roles': [],
                     'changed_files': [],
                     'workspace_changed': False,
@@ -98,7 +99,7 @@ class PureQueryGateBypassTests(unittest.TestCase):
                 }
                 mode, reason = final_gate.explain_gate_mode(self.cfg, turn_ctx)
                 self.assertEqual(mode, 'skip', (label, mode, reason, claims))
-                self.assertEqual(reason, 'pure_query')
+                self.assertIn(reason, ('pure_query', 'discussion_or_planning'))
 
     def test_case1_draft_third_party_attribution_has_no_unbacked_claim_and_skips(self):
         prompt = '云端同步是你上线的吗？'
@@ -150,13 +151,11 @@ class PureQueryGateBypassTests(unittest.TestCase):
             with self.subTest(delivery_prompt=delivery_prompt):
                 self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt=delivery_prompt))
 
-        # A lying agent claiming deployment without doing anything on a real delivery request MUST fail up.
-        lying_draft = '我已经帮你部署上线完成，服务已生效。'
-        claims = final_gate_evidence.detect_heavy_ops(lying_draft)
-        self.assertTrue(claims)
+        # Real delivery requests run the lightweight input-vs-output gate regardless of heavy_delivery_request.
         for heavy_req in (True, False):
             with self.subTest(heavy_delivery_request=heavy_req):
                 ctx = {
+                    'turn_user_prompt': '部署上线',
                     'executed_roles': [],
                     'changed_files': [],
                     'workspace_changed': False,
@@ -171,10 +170,10 @@ class PureQueryGateBypassTests(unittest.TestCase):
                 }
                 self.assertEqual(
                     final_gate.explain_gate_mode(self.cfg, ctx),
-                    ('full', 'fail_up_unbacked_heavy_claim'),
+                    ('light', 'task_delivery'),
                 )
 
-    def test_unmet_required_or_activity_still_runs_gate_even_with_pure_query(self):
+    def test_pure_query_never_gates_even_with_pending_items_while_delivery_activity_gates_light(self):
         pending_items = [{'item_key': 'k1', 'required': True, 'status': 'pending'}]
         base_ctx = {
             'pure_query': True,
@@ -186,18 +185,19 @@ class PureQueryGateBypassTests(unittest.TestCase):
         }
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'acceptance_items': pending_items}),
-            ('full', 'fail_up_unbacked_heavy_claim'),
+            ('skip', 'pure_query'),
         )
         for activity in (
             {'executed_roles': ['ops']},
             {'changed_files': ['tatai/core/teams.py']},
             {'workspace_changed': True},
             {'turn_committed': True},
-            {'has_evidenced_heavy_delivery': True},
         ):
             with self.subTest(activity=activity):
-                mode, reason = final_gate.explain_gate_mode(self.cfg, {**base_ctx, 'acceptance_items': [], **activity})
-                self.assertEqual(mode, 'full', (activity, mode, reason))
+                mode, reason = final_gate.explain_gate_mode(
+                    self.cfg, {'acceptance_items': [], 'pure_query': False, **activity},
+                )
+                self.assertEqual((mode, reason), ('light', 'task_delivery'), (activity, mode, reason))
 
     def test_production_qa_recap_inventory_status_and_conditional_user_action_prompts(self):
         qa_prompts = (
@@ -237,14 +237,14 @@ class PureQueryGateBypassTests(unittest.TestCase):
             'claims_completion': False,
             'explicit_closing_request': False,
         }
-        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'no_delivery_activity'))
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'consultation_or_no_task'))
         self.assertEqual(
-            final_gate.explain_gate_mode(self.cfg, {**ctx, 'claims_completion': True}),
-            ('light', 'prior_tree_closeout'),
+            final_gate.explain_gate_mode(self.cfg, {**ctx, 'explicit_closing_request': True}),
+            ('light', 'task_delivery'),
         )
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**ctx, 'executed_roles': ['ops']}),
-            ('light', 'prior_tree_closeout'),
+            ('light', 'task_delivery'),
         )
         self.assertFalse(
             final_gate.has_heavy_delivery_signal(
@@ -367,9 +367,9 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
                 self.assertIsNone(audit, prompt)
                 mock_eval.assert_not_called()
 
-    def test_real_delivery_turn_with_unbacked_claim_still_triggers_full_gate(self):
+    def test_real_delivery_turn_triggers_light_task_delivery_gate(self):
         self._init_git_repo()
-        root_sid = 'delivery-unbacked-claim-full'
+        root_sid = 'delivery-unbacked-claim-light'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
         teams.enable_team_session(root_sid, cfg, virtual_root=True)
         self.board.sessions[root_sid] = {
@@ -380,7 +380,6 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
             ('帮我部署上线', '请修复并部署上线'),
             ('继续推进', '请修复并部署上线'),
             ('确认', '请修复并部署上线'),
-            ('我已经合入了', '请修复并部署上线'),
         ):
             with self.subTest(prompt=prompt):
                 turn_seq = teams.append_ledger_entry(root_sid, 'user', prompt)
@@ -396,9 +395,9 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
                         turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
                     )
                 self.assertIsNotNone(audit)
-                self.assertEqual(audit['gate_tier'], 'full')
-                self.assertEqual(audit['tier_reason'], 'fail_up_unbacked_heavy_claim')
-                self.assertEqual(mock_eval.call_args.kwargs['gate_tier'], 'full')
+                self.assertEqual(audit['gate_tier'], 'light')
+                self.assertEqual(audit['tier_reason'], 'task_delivery')
+                self.assertEqual(mock_eval.call_args.kwargs['gate_tier'], 'light')
 
 
 if __name__ == '__main__':

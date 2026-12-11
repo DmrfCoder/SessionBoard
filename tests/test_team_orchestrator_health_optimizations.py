@@ -102,19 +102,22 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         return cfg, coord_role
 
     def test_ttl_constant_calibrated_to_540_seconds(self):
-        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 540.0)
-        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 600.0)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 200_000)
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_HARD_TOKENS, 280_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_UNCACHED, 180_000)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
 
     def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
+        # P3: Waiting >10m at 210k (< 280k hard ceiling) MUST NOT rotate on idle time alone;
+        # crossing hard ceiling (>= 280k) rotates and preserves turn_spec.
         root_sid = 'intra-cold-cache'
         cfg, coord_role = self._setup_coord(
             root_sid,
+            worker_sid='coord-w-intra-cold-cache',
             cursor_seq=0,
-            ctx_tokens=190_000,
-            idle_age=600.0,
+            ctx_tokens=210_000,
+            idle_age=660.0,
         )
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '大工程需求')
         spec_seq = teams.append_ledger_entry(
@@ -122,6 +125,18 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         )
         teams.advance_worker_cursor(root_sid, '3-1', spec_seq)
 
+        res_idle = team_orchestrator._execute_role_attempt(
+            self.board, root_sid, cfg, coord_role, '长等待后继续汇总',
+            allow_delegation=True,
+            dynamic_controller=True,
+            turn_start_seq=turn_start_seq,
+            worker_executor=lambda _r, _p, _i: ('继续沿用主控', 'coord-w-intra-cold-cache'),
+            stop_event=Event(),
+        )
+        self.assertFalse(res_idle['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_idle['reply_meta'].get('rotation_reason'))
+
+        self.board.sessions['coord-w-intra-cold-cache']['context_tokens'] = 290_000
         captured_turn_specs = []
         orig_builder = teams.build_worker_prompt_with_delta
 
@@ -141,11 +156,11 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
 
         self.assertEqual(res['worker_sid'], 'coord-fresh-1')
         self.assertTrue(res['reply_meta'].get('session_rotated'))
-        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
         self.assertEqual(captured_turn_specs, ['1. 必须保持向后兼容\n2. 只改核心模块'])
         latest_coord = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'role_reply'][-1]
         self.assertTrue(latest_coord['meta'].get('session_rotated'))
-        self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+        self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
 
     def test_intra_turn_rotates_on_hard_context_and_empirical_cold_miss(self):
         # 1. Hard context (>= 280K) even when warm (idle_age = 30s)
@@ -513,7 +528,7 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
             sid_waive, cfg_w, roles_w['3-1'], turn_start_seq=start_w,
         ))
 
-    def test_run_dynamic_flow_bounces_for_verification_and_caps_at_once_per_write(self):
+    def test_run_dynamic_flow_proceeds_directly_to_gate_without_verification_bounce(self):
         sid = 'verify-guard-e2e'
         cfg, roles = self._init_session(sid)
         turn_seq = teams.append_ledger_entry(sid, 'user', '修改 core.py 并收口')
@@ -527,22 +542,15 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
                 if len(coord_calls) == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="core.py,api.py,util.py">改代码</tower-delegate>', 'coord-1'
                 if len(coord_calls) == 2:
-                    return '<tower-delegate to="2-2" mode="review" scope="core.py,api.py,util.py">审查</tower-delegate>', 'coord-1'
-                if len(coord_calls) == 3:
-                    return '准备直接结单。', 'coord-1'
-                if len(coord_calls) == 4:
-                    self.assertIn('结单前终端验证拦截', instr)
-                    return '<tower-delegate to="1-2" mode="ops">执行单测</tower-delegate>', 'coord-1'
-                return '单测已通过，全部完成。', 'coord-1'
+                    self.assertNotIn('结单前终端验证拦截', instr)
+                    self.assertNotIn('结单前审查拦截', instr)
+                    return '修改与单测已通过，全部完成。', 'coord-1'
+                raise AssertionError(f'unexpected coordinator bounce turn {len(coord_calls)}: {instr}')
             if rid == '2-1':
                 (self.workspace / 'core.py').write_text('OK = True\n', encoding='utf-8')
                 (self.workspace / 'api.py').write_text('API = True\n', encoding='utf-8')
                 (self.workspace / 'util.py').write_text('UTIL = True\n', encoding='utf-8')
-                return '已更新 core.py, api.py, util.py。', 'coder-1'
-            if rid == '2-2' and mode == 'review':
-                return '<tower-verdict status="PASS">PASS</tower-verdict>', 'rev-1'
-            if rid == '1-2' and mode == 'ops':
-                return 'Ran 4 tests in 0.1s\nOK', 'ops-1'
+                return '已更新 core.py, api.py, util.py，Ran 4 tests in 0.1s\nOK', 'coder-1'
             raise AssertionError(f'unexpected call: {rid} {mode}')
 
         with patch.object(final_gate, 'evaluate', return_value={
@@ -556,13 +564,19 @@ class MissingTerminalVerificationBounceTests(_IsolatedHealthTestCase):
 
         self.assertEqual(outcome, 'completed')
         mock_gate.assert_called_once()
-        self.assertEqual(len(coord_calls), 5)
+        self.assertEqual(len(coord_calls), 2)
+        entries = teams.list_ledger_entries(sid)
         sys_guards = [
-            e for e in teams.list_ledger_entries(sid)
-            if e['entry_kind'] == 'system' and (e.get('meta') or {}).get('missing_terminal_verification_guard')
+            e for e in entries
+            if e['entry_kind'] == 'system' and (
+                (e.get('meta') or {}).get('missing_terminal_verification_guard')
+                or (e.get('meta') or {}).get('missing_independent_review_guard')
+            )
         ]
-        self.assertEqual(len(sys_guards), 1)
-        self.assertEqual(sys_guards[0]['meta']['reason'], 'missing_terminal_verification')
+        self.assertEqual(sys_guards, [])
+        gate_entries = [e for e in entries if e['entry_kind'] == 'gate']
+        self.assertEqual(len(gate_entries), 1)
+        self.assertEqual(gate_entries[0]['meta'].get('gate_tier'), 'light')
 
 
 class MermaidClosingGuardTests(_IsolatedHealthTestCase):
@@ -1118,7 +1132,8 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
                     turn_start_seq=start_u, write_role_ids={'2-1'},
                 ))
 
-        # Safety guardrail: test-only write with ZERO prior PASS review still requires independent review
+        # A-tier pure low-risk exemption: verified test-only write with zero failures skips AI review bounce,
+        # while an unverified test-only write still requires independent review.
         sid_no_rev = 'test-only-no-review'
         cfg_nr, roles_nr = self._init_tiered_session(sid_no_rev)
         start_nr = teams.append_ledger_entry(sid_no_rev, 'user', '补单测')
@@ -1127,9 +1142,22 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
         })
         entries_nr = teams.list_ledger_entries(sid_no_rev, after_seq=start_nr)
         self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_nr, roles_nr))
-        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+        self.assertIsNone(team_orchestrator._entry_coordinator_missing_review_bounce(
             sid_no_rev, cfg_nr, roles_nr['2-2'], entry_id='2-2', coord_id='3-1',
             turn_start_seq=start_nr, write_role_ids={'1-2'},
+        ))
+
+        sid_unverified = 'test-only-unverified-no-review'
+        cfg_uv, roles_uv = self._init_tiered_session(sid_unverified)
+        start_uv = teams.append_ledger_entry(sid_unverified, 'user', '补单测')
+        teams.append_ledger_entry(sid_unverified, 'role_reply', '已新增单测文件，尚未运行验证', role_id='1-2', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['tests/test_core.py'],
+        })
+        entries_uv = teams.list_ledger_entries(sid_unverified, after_seq=start_uv)
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(entries_uv, roles_uv))
+        self.assertIsNotNone(team_orchestrator._entry_coordinator_missing_review_bounce(
+            sid_unverified, cfg_uv, roles_uv['2-2'], entry_id='2-2', coord_id='3-1',
+            turn_start_seq=start_uv, write_role_ids={'1-2'},
         ))
 
 

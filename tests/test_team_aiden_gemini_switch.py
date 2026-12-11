@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -283,14 +284,22 @@ class OrchestratorTests(fixtures._IsolatedAidenTestCase):
 
     def test_gateway_attempt_errors_restore_native_role_and_cool_down_only_gemini(self):
         role = self.roles['3-1']
-        for failure in (RuntimeError('HTTP 429: quota exceeded'), RuntimeError('网关排队超时'),
-                        bridge.BridgeError('找不到 Codex CLI'), OSError('Connection refused')):
+        for idx, failure in enumerate((RuntimeError('HTTP 429: quota exceeded'), RuntimeError('网关排队超时'),
+                                       bridge.BridgeError('找不到 Codex CLI'), OSError('Connection refused'))):
+            sid = f'{self.root_sid}-err-{idx}'
+            self.board.sessions[sid] = {
+                'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+            }
+            teams.enable_team_session(sid, self.cfg, virtual_root=True)
             with self.subTest(failure=failure), \
-                 patch.object(orchestrator, '_execute_role_step_once', side_effect=(failure, 'native', 'cooldown')) as run, \
+                 patch.object(orchestrator, '_execute_role_step_once', side_effect=(failure, 'native', 'sticky')) as run, \
                  patch.object(bridge, 'resolve_aiden_61_route') as gpt, \
                  patch.object(orchestrator, 'mark_host_quota_exhausted') as mark_host:
                 bridge.clear_aiden_model_cooldowns()
-                result = self.execute(role, dynamic_controller=True, effort_override='medium', harness_override='app')
+                result = orchestrator._execute_role_step(
+                    self.board, sid, self.cfg, role, '执行编队工单',
+                    dynamic_controller=True, effort_override='medium', harness_override='app',
+                )
                 self.assertEqual(result, 'native')
                 routed, restored = [call.args[3] for call in run.call_args_list]
                 self.assertEqual((routed['model'], routed['effort']), (MODEL, 'medium'))
@@ -299,18 +308,31 @@ class OrchestratorTests(fixtures._IsolatedAidenTestCase):
                 self.assertEqual(run.call_args.kwargs['harness_override'], 'app')
                 self.assertTrue(bridge.is_aiden_model_in_cooldown(MODEL))
                 self.assertFalse(bridge.is_aiden_model_in_cooldown(bridge.AIDEN_61_PRIMARY_MODEL))
-                self.assertEqual(self.execute(role), 'cooldown')
+                # Even after global cooldown clears, THIS session NEVER switches back to Aiden Gemini (P6).
+                bridge.clear_aiden_model_cooldowns()
+                self.assertEqual(
+                    orchestrator._execute_role_step(self.board, sid, self.cfg, role, '后续步骤'),
+                    'sticky',
+                )
                 self.assertIs(run.call_args.args[3], role)
                 gpt.assert_not_called()
                 mark_host.assert_not_called()
-                entry = teams.list_ledger_entries(self.root_sid)[-1]
+                entry = teams.list_ledger_entries(sid)[-1]
                 self.assertEqual(entry['meta']['kind'], 'aiden_gemini_fallback')
+                self.assertTrue(entry['meta'].get('session_sticky_degraded'))
                 self.assertEqual((entry['meta']['from_model'], entry['meta']['to_model']), (MODEL, role['model']))
 
     def test_preflight_unavailable_routes_run_native_and_record_cooldown(self):
         role = self.roles['2-2']
-        for missing_cli, unavailable in ((False, 'low_quota'), (False, 'aiden_gw_unavailable'),
-                                         (False, 'model_missing'), (True, 'codex_cli_unavailable')):
+        for idx, (missing_cli, unavailable) in enumerate((
+            (False, 'low_quota'), (False, 'aiden_gw_unavailable'),
+            (False, 'model_missing'), (True, 'codex_cli_unavailable'),
+        )):
+            sid = f'{self.root_sid}-pre-{idx}'
+            self.board.sessions[sid] = {
+                'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+            }
+            teams.enable_team_session(sid, self.cfg, virtual_root=True)
             with self.subTest(unavailable=unavailable), \
                  patch.object(orchestrator, '_is_codex_cli_available', return_value=not missing_cli), \
                  patch.object(bridge, 'resolve_aiden_gemini_route', return_value={'available': False, 'reason': unavailable}), \
@@ -318,13 +340,104 @@ class OrchestratorTests(fixtures._IsolatedAidenTestCase):
                  patch.object(bridge, 'resolve_aiden_61_route') as gpt, \
                  patch.object(orchestrator, 'mark_host_quota_exhausted') as mark_host:
                 bridge.clear_aiden_model_cooldowns()
-                self.assertEqual(self.execute(role), 'local')
+                self.assertEqual(orchestrator._execute_role_step(self.board, sid, self.cfg, role, '执行编队工单'), 'local')
                 run.assert_called_once()
                 self.assertEqual(run.call_args.args[3], dict(role, aiden_gemini_fallback_from=MODEL))
                 self.assertTrue(bridge.is_aiden_model_in_cooldown(MODEL))
-                self.assertEqual(teams.list_ledger_entries(self.root_sid)[-1]['meta']['kind'], 'aiden_gemini_fallback')
+                self.assertEqual(teams.list_ledger_entries(sid)[-1]['meta']['kind'], 'aiden_gemini_fallback')
                 gpt.assert_not_called()
                 mark_host.assert_not_called()
+
+    def test_session_sticky_aiden_gemini_locks_only_degraded_session_not_new_sessions(self):
+        role = self.roles['3-1']
+        fresh_sid = 'team-aiden-gemini-fresh'
+        self.board.sessions[fresh_sid] = {
+            'session_id': fresh_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        teams.enable_team_session(fresh_sid, self.cfg, virtual_root=True)
+        with patch.object(orchestrator, '_execute_role_step_once', side_effect=(RuntimeError('HTTP 429'), 'native', 'stay-native', 'new-session-aiden')) as run:
+            self.assertEqual(self.execute(role, dynamic_controller=True), 'native')
+            # Clear global cooldown (simulating arbitrarily long elapsed time / recovery).
+            bridge.clear_aiden_model_cooldowns()
+            # Same degraded session MUST stay on local Antigravity and require native app on checkpoint.
+            self.assertEqual(self.execute(role, dynamic_controller=True), 'stay-native')
+            self.assertEqual(run.call_args.args[3]['host'], 'antigravity')
+            state.set_antigravity_transport_mode('app', self.data)
+            self.assertEqual(
+                orchestrator._required_native_hosts_for_checkpoint(
+                    self.cfg, {'dynamic_resume_role_id': '3-1'}, root_sid=self.root_sid,
+                ),
+                ['antigravity'],
+            )
+            # Brand-new session still uses Aiden Gemini normally.
+            self.assertEqual(
+                orchestrator._execute_role_step(self.board, fresh_sid, self.cfg, role, '新会话首步', dynamic_controller=True),
+                'new-session-aiden',
+            )
+            self.assertEqual(run.call_args.args[3]['model'], MODEL)
+
+    def test_degraded_aiden_gemini_returns_on_next_turn_after_passive_recovery_and_isolates_channels(self):
+        role = self.roles['3-1']
+        fresh_sid = 'team-aiden-gemini-peer-ok'
+        self.board.sessions[fresh_sid] = {
+            'session_id': fresh_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        teams.enable_team_session(fresh_sid, self.cfg, virtual_root=True)
+        with patch.object(
+            orchestrator, '_execute_role_step_once',
+            side_effect=(RuntimeError('HTTP 429'), 'native-1', 'peer-ok', 'mid-turn-stay-native', 'next-turn-aiden'),
+        ) as run:
+            # 1. Degrade root_sid to local Antigravity.
+            self.assertEqual(self.execute(role, dynamic_controller=True), 'native-1')
+            # 2. Aiden Codex recovery MUST NOT unlock Aiden Gemini!
+            bridge.record_aiden_recovery(channel='aiden_codex', model='aiden_gw/gpt-6.1-sol', reason='success', at=time.time() + 10)
+            self.assertEqual(
+                orchestrator._reconcile_session_aiden_recovery_for_new_turn(self.root_sid),
+                {'unlocked_channels': [], 'unlocked_models': []},
+            )
+            # 3. Another session succeeds on Aiden Gemini (passive signal 1).
+            bridge.clear_aiden_model_cooldowns()
+            self.assertEqual(
+                orchestrator._execute_role_step(self.board, fresh_sid, self.cfg, role, '新会话成功', dynamic_controller=True),
+                'peer-ok',
+            )
+            self.assertEqual(run.call_args.args[3]['model'], MODEL)
+            # 4. Within the SAME turn (before turn-boundary reconcile), degraded root_sid STILL stays on local Antigravity.
+            self.assertEqual(self.execute(role, dynamic_controller=True), 'mid-turn-stay-native')
+            self.assertEqual(run.call_args.args[3]['host'], 'antigravity')
+            # 5. At the start of a NEW user turn, passive recovery unlocks root_sid -> returns to Aiden Gemini!
+            unlocked = orchestrator._reconcile_session_aiden_recovery_for_new_turn(self.root_sid)
+            self.assertEqual(unlocked['unlocked_channels'], ['aiden_gemini'])
+            self.assertEqual(self.execute(role, dynamic_controller=True), 'next-turn-aiden')
+            self.assertEqual(run.call_args.args[3]['model'], MODEL)
+
+    def test_aiden_gemini_24h_quota_threshold_gates_passive_recovery(self):
+        orchestrator._mark_session_aiden_degraded(
+            self.root_sid, channel='aiden_gemini', model=MODEL, at=1000.0,
+        )
+        # Stale recovery timestamp (before degradation) must not unlock.
+        bridge.record_aiden_recovery(channel='aiden_gemini', model=MODEL, reason='success', at=900.0)
+        self.assertEqual(
+            orchestrator._reconcile_session_aiden_recovery_for_new_turn(self.root_sid)['unlocked_channels'], [],
+        )
+        # Low 24h quota (10% < 15% safe threshold) must not record recovery.
+        with patch.object(bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(bridge, '_is_loopback_base_url', return_value=False), \
+             patch.object(bridge, '_fetch_aiden_json', return_value={'data': [{'model': 'gemini-4-neon', 'quota_available_percent': 10.0}]}):
+            res_low = bridge.aiden_model_usage_limits('gemini-4-neon')
+        self.assertEqual(res_low['windows'][0]['remainingPercent'], 10.0)
+        self.assertEqual(
+            orchestrator._reconcile_session_aiden_recovery_for_new_turn(self.root_sid)['unlocked_channels'], [],
+        )
+        # Recovered 24h quota (80% >= 15% safe threshold) records passive recovery -> unlocks on next turn!
+        with patch.object(bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(bridge, '_is_loopback_base_url', return_value=False), \
+             patch.object(bridge, '_fetch_aiden_json', return_value={'data': [{'model': 'gemini-4-neon', 'quota_available_percent': 80.0}]}):
+            res_ok = bridge.aiden_model_usage_limits('gemini-4-neon')
+        self.assertEqual(res_ok['windows'][0]['remainingPercent'], 80.0)
+        unlocked = orchestrator._reconcile_session_aiden_recovery_for_new_turn(self.root_sid)
+        self.assertEqual(unlocked['unlocked_channels'], ['aiden_gemini'])
+        self.assertEqual(orchestrator._get_session_aiden_degradation(self.root_sid), (set(), set()))
 
     def test_checkpoint_requires_native_app_only_when_the_selected_route_needs_it(self):
         state.set_antigravity_transport_mode('app', self.data)

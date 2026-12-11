@@ -411,7 +411,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
         self.assertEqual(rev_ctx['step_role']['effort'], 'medium')
         self.assertIn('+export const fixed = true;', rev_ctx['diff_context'])
 
-        # force_fresh=True must NEVER trigger warm reuse even with intersection
+        # P4: routine model-emitted force_fresh=True is ignored so warm re-review reuse is preserved
         fresh_ctx = team_orchestrator._prepare_review_step_context(
             self.board, sid, cwd, turn_start_seq, reviewer, None,
             force_fresh=True,
@@ -420,7 +420,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
             review_history=review_history,
             turn_start_head=turn_start_head,
         )
-        self.assertFalse(fresh_ctx['warm_reuse'])
+        self.assertTrue(fresh_ctx['warm_reuse'])
 
         # PASS entry must NEVER trigger warm reuse even with exact slice or file intersection
         pass_ctx = team_orchestrator._prepare_review_step_context(

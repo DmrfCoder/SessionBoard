@@ -1302,11 +1302,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
     .find(button => button.textContent === '退出多 Agent 模式'), 'an idle container can leave team mode');
   const editor = findElement(sandbox.document.body.children.at(-1), (element) => element.className === 'tm-final-gate-editor');
   assert.ok(editor);
-  assert.equal(sandbox.defaultFinalGate().effort, 'medium');
+  assert.equal(sandbox.defaultFinalGate().effort, 'low');
+  assert.equal(sandbox.defaultFinalGate().max_rejections, 1);
   const effortField = findElement(editor, (element) => element.name === 'final-gate-effort');
   assert.deepEqual(
     effortField.children.map((opt) => [opt.value, opt.textContent]),
-    [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']],
+    [['low', '低（推荐）'], ['medium', '中'], ['high', '高'], ['xhigh', '超高']],
   );
   const gateHint = findElement(editor, (element) => element.className === 'tm-static-hint');
   assert.equal(

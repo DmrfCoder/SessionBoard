@@ -10,6 +10,7 @@ import cli_continuations
 import cli_turn_runner
 
 from tatai import identity, paths
+from tatai.core import runtime_updater
 from tatai.core.approvals.store import ApprovalStore
 from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
@@ -379,6 +380,7 @@ def build_summary(board):
         },
         'remote': remote_info,
         'feishu': feishu_info,
+        'update': runtime_updater.board_runtime_updater(board).summary_block(),
         'app_prefs': read_app_prefs_readonly(paths.DATA_DIR),
         'booted_at': booted_at,
         'event_seq': event_seq,
@@ -390,6 +392,14 @@ def get_service_activity(self, path, match):
         self.send_json(403, {'error': 'local plugin authentication required'})
         return
     self.send_json(200, build_service_activity(self.server))
+
+
+def post_internal_update_check(self, path, match):
+    if not _authorized_internal(self):
+        self.send_json(403, {'error': 'local plugin authentication required'})
+        return
+    result = runtime_updater.board_runtime_updater(self.server).check_now(auto_apply_if_idle=True)
+    self.send_json(200, result)
 
 
 def get_summary(self, path, match):

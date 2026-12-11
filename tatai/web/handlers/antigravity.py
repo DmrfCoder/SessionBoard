@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+import antigravity_app_sidecar
 import antigravity_followups as antigravity_queue
 import antigravity_launch
 import antigravity_sessions
@@ -718,6 +719,7 @@ class AntigravityHandlers:
                         launch_entry['model'] = model
                     antigravity_launches(self.server)[launch_id] = launch_entry
                 sidecar.register_launch_request(launch_req_id, launch_id)
+                safe_app_title = antigravity_app_sidecar.sanitize_title(title)
                 if direct:
                     result = run_direct_agentapi_job(
                         {
@@ -725,6 +727,7 @@ class AntigravityHandlers:
                             'kind': 'new_conversation',
                             'prompt': envelope,
                             'model': model,
+                            **({'title': safe_app_title} if safe_app_title else {}),
                             'cwd': record['repo_root'] if record else root,
                             **({'project_id': project_id} if project_id else {}),
                             'launch_id': launch_id,
@@ -739,6 +742,7 @@ class AntigravityHandlers:
                         'new_conversation',
                         prompt=envelope,
                         model=model,
+                        title=safe_app_title,
                         launch_id=launch_id,
                         launch_req_id=launch_req_id,
                         exclude_ids=sorted(excluded_conv_ids),

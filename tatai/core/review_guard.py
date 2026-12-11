@@ -12,6 +12,7 @@ import tempfile
 import time
 from typing import Any, Callable
 
+from tatai.core import team_policy
 from tatai.core.write_attribution import _DELETION_SUFFIX, _external_path, _relative_path
 
 _REASON_SKILL_MANUAL_BLOCKED = (
@@ -74,11 +75,6 @@ _SHELL_BLOCKED_REF_RE = re.compile(
     r'|(?:^|[\s/"\'\\=])skill\.md(?=$|[\s"\'`;|&>])',
     re.IGNORECASE,
 )
-
-_LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
-_LOW_RISK_STYLE_EXTS = ('.css', '.scss', '.less')
-_LOW_RISK_TEST_SUFFIXES = ('_test.py', '_test.go', '_test.rs')
-_LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 
 _REVIEW_DEEP_RISK_RE = re.compile(
     r'(?<![a-z0-9])(?:'
@@ -1154,55 +1150,12 @@ def build_function_context_diff_packet(
 
 
 def _is_test_or_doc_path(path: str) -> bool:
-    clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
-    lower = clean.lower()
-    parts = lower.split('/')
-    base = parts[-1]
-    in_test_dir = 'tests' in parts[:-1] or '__tests__' in parts[:-1]
-    if in_test_dir:
-        return True
-    if (base.startswith('test_') and base.endswith('.py')) or base.endswith(_LOW_RISK_TEST_SUFFIXES):
-        return True
-    if '.test.' in base or '.spec.' in base:
-        return True
-    if clean.rsplit('/', 1)[-1].endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
-        return True
-    return base.endswith(_LOW_RISK_DOC_EXTS)
+    return team_policy.is_doc_or_test_path(path)
 
 
 def _default_is_low_risk_path(path: str) -> bool:
     """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
-    clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
-    if not clean or clean.endswith('/'):
-        return False
-    lower = clean.lower()
-    basename = clean.rsplit('/', 1)[-1]
-    lower_base = basename.lower()
-    in_test_dir = (
-        lower.startswith('tests/')
-        or '/tests/' in lower
-        or lower.startswith('__tests__/')
-        or '/__tests__/' in lower
-    )
-    if '.' not in basename and not in_test_dir:
-        return False
-    from tatai.core import final_gate
-
-    if final_gate.is_high_risk_path(clean) or final_gate.has_sensitive_changes([clean]):
-        return False
-    if in_test_dir:
-        return True
-    if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
-        return True
-    if '.test.' in lower_base or '.spec.' in lower_base:
-        return True
-    if basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
-        return True
-    if lower_base.endswith(_LOW_RISK_DOC_EXTS) or lower_base.endswith(_LOW_RISK_STYLE_EXTS):
-        return True
-    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
-        return True
-    return False
+    return team_policy.is_low_risk_asset_path(path, allow_svg_and_readme=True)
 
 
 _COMMENT_LINE_PREFIXES = ('#', '//', '/*', '*', '"""', "'''")
@@ -1264,8 +1217,6 @@ def classify_review_tier(
     is_low_risk_path_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Classify review rigor tier ('light' | 'standard' | 'deep') and optional effort override."""
-    from tatai.core import final_gate
-
     clean_files = _clean_unique_paths(changed_files)
     eff_file_count = (
         file_count
@@ -1283,8 +1234,8 @@ def classify_review_tier(
     has_explicit_effort = bool(str(explicit_effort or '').strip())
     low_risk_fn = is_low_risk_path_fn or _default_is_low_risk_path
     is_all_low_risk = bool(clean_files and all(low_risk_fn(p) for p in clean_files))
-    has_high_risk_path = bool(clean_files and final_gate.has_high_risk_changed_files(clean_files))
-    has_sensitive_path = bool(clean_files and final_gate.has_sensitive_changes(clean_files))
+    has_high_risk_path = bool(clean_files and team_policy.has_high_risk_changed_files(clean_files))
+    has_sensitive_path = bool(clean_files and team_policy.has_sensitive_changes(clean_files))
     has_high_risk_or_sensitive_path = has_high_risk_path or has_sensitive_path
 
     if is_all_low_risk and not has_high_risk_or_sensitive_path and eff_lines <= 800:

@@ -43,6 +43,38 @@ def _resolve_team_workspace_root(payload):
     raise ValueError('请选择有效的项目或工作区文件夹')
 
 
+def _build_async_review_fix_prompt(alert):
+    """Build a concise rework prompt from an async code review alert's P0/P1 findings."""
+    meta = (alert.get('meta') or {}) if isinstance(alert, dict) else {}
+    try:
+        from tatai.core import async_code_review
+        builder = getattr(async_code_review, 'build_async_review_fix_prompt', None)
+        if callable(builder):
+            return builder(meta)
+    except ImportError:
+        pass
+    findings = meta.get('findings') or []
+    lines = ['请针对后台异步代码审查发现的高危 P0/P1 缺陷进行排查并修复，完成后运行定向测试验证：']
+    for idx, item in enumerate(findings, 1):
+        if isinstance(item, dict):
+            sev = str(item.get('severity') or 'P1').strip()
+            loc = str(item.get('file') or item.get('location') or '').strip()
+            title = str(item.get('title') or item.get('summary') or item.get('issue') or item.get('reason') or '').strip()
+            detail = str(item.get('reason') or item.get('detail') or item.get('description') or item.get('fix_hint') or '').strip()
+            head = f'[{sev}] {loc}'.strip()
+            body = '：'.join(part for part in (title, detail) if part)
+            text = f'{head} {body}'.strip() if body else head
+        else:
+            text = str(item or '').strip()
+        if text:
+            lines.append(f'{idx}. {text}')
+    if len(lines) == 1:
+        summary = str(meta.get('summary') or (alert.get('text') if isinstance(alert, dict) else '') or '').strip()
+        if summary:
+            lines.append(f'1. {summary}')
+    return '\n'.join(lines)
+
+
 def _capture_accepted_snapshot(server, session_id, *, note=''):
     """Resolve active checkout cwd and capture a git tree snapshot outside `server.lock`."""
     capture_fn = getattr(team_orchestrator, 'capture_accepted_tree_snapshot', None)
@@ -322,6 +354,10 @@ class TeamHandlers:
                 self.handle_team_gate_ruling(session_id, action, payload)
                 return
 
+            if action in {'async_review_dismiss', 'async_review_fix'}:
+                self.handle_async_review_action(session_id, action, payload)
+                return
+
             if action in {'acceptance_add', 'acceptance_waive', 'acceptance_reopen', 'acceptance_delete'}:
                 if not teams.is_team_session(session_id):
                     self.send_json(404, {'error': '当前会话尚未开启多 Agent 协作'})
@@ -540,3 +576,47 @@ class TeamHandlers:
                 )
                 status, result = 202, {'client_request_id': req_id, 'team': teams.public_session_info(session_id)}
         self.send_json(status, {'ok': True, **result})
+
+    def handle_async_review_action(self, session_id, action, payload):
+        alert_id = payload.get('alert_id')
+        if not isinstance(alert_id, str) or not alert_id.strip() or len(alert_id) > 128:
+            raise ValueError('缺少审查提醒标识')
+        alert_id = alert_id.strip()
+
+        if action == 'async_review_dismiss':
+            if not teams.is_team_session(session_id):
+                self.send_json(404, {'error': '当前会话尚未开启多 Agent 协作'})
+                return
+            info, changed = teams.resolve_async_review_alert(session_id, alert_id, status='dismissed')
+            if info is None:
+                self.send_json(404, {'error': '会话不存在'})
+                return
+            self.server.bump_event_seq()
+            self.send_json(200, {'ok': True, 'dismissed': changed, 'team': info})
+            return
+
+        with self.server.lock:
+            if not teams.is_team_session(session_id):
+                self.send_json(404, {'error': '当前会话尚未开启多 Agent 协作'})
+                return
+            state = (teams.get_team_session(session_id) or {}).get('state') or {}
+            if team_orchestrator.is_team_run_active(session_id) or state.get('status') == 'running':
+                raise RuntimeError('当前协同任务正在运行，请等待结束后再派发修复')
+            alert = teams.get_async_review_alert(session_id, alert_id)
+            if not alert:
+                self.send_json(404, {'error': '未找到对应的后台审查提醒'})
+                return
+            if (alert.get('meta') or {}).get('status') == 'fix_dispatched':
+                raise RuntimeError('该高危审查提醒已派发修复')
+            fix_prompt = _build_async_review_fix_prompt(alert)
+            req_id = team_orchestrator.start_team_turn(
+                self.server,
+                session_id,
+                prompt=fix_prompt,
+                record_user_entry=True,
+                user_meta={'async_review_fix': True, 'alert_id': alert_id},
+            )
+            teams.resolve_async_review_alert(session_id, alert_id, status='fix_dispatched')
+            self.server.bump_event_seq()
+            info = teams.public_session_info(session_id)
+        self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': info})

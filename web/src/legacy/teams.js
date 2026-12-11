@@ -1626,6 +1626,186 @@ function renderGateCard(tm) {
   return card;
 }
 
+function asyncReviewStatusLabel(status) {
+  if (status === 'fix_dispatched') return '已派发修复';
+  if (status === 'dismissed') return '已忽略';
+  return status && status !== 'open' ? '已处理' : '';
+}
+
+function renderAsyncReviewAlertCard(item, tm, sessionId) {
+  const status = String(tm?.status || 'open').trim() || 'open';
+  const isResolved = status !== 'open';
+  const alertId = tm?.alert_id ? String(tm.alert_id) : '';
+  const card = document.createElement('section');
+  card.className = 'team-async-review-card' + (isResolved ? ' is-resolved' : '');
+  if (alertId) {
+    card.dataset.alertId = alertId;
+    card.setAttribute('data-alert-id', alertId);
+  }
+
+  const head = document.createElement('div');
+  head.className = 'team-async-review-head';
+  const title = document.createElement('strong');
+  title.className = 'team-async-review-title';
+  title.textContent = '后台异构代码审查发现高危问题';
+  head.append(title);
+
+  const metaText = [
+    tm?.reviewer_model || tm?.reviewer_host || '',
+    Array.isArray(tm?.checked_files) && tm.checked_files.length
+      ? `${tm.checked_files.length} 个文件`
+      : '',
+  ].filter(Boolean).join(' · ');
+  if (metaText) {
+    const meta = document.createElement('span');
+    meta.className = 'team-async-review-meta';
+    meta.textContent = metaText;
+    head.append(meta);
+  }
+
+  let statusBadge = null;
+  const applyResolvedBadge = (nextStatus) => {
+    const label = asyncReviewStatusLabel(nextStatus);
+    if (!label) return;
+    if (!statusBadge) {
+      statusBadge = document.createElement('span');
+      head.append(statusBadge);
+    }
+    statusBadge.className = 'team-async-review-status is-' + nextStatus;
+    statusBadge.textContent = label;
+  };
+  if (isResolved) applyResolvedBadge(status);
+  card.append(head);
+
+  const summaryText = String(tm?.summary || item?.text || '').trim();
+  if (summaryText) {
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'team-async-review-summary';
+    summaryEl.textContent = summaryText;
+    card.append(summaryEl);
+  }
+
+  const findings = Array.isArray(tm?.findings) ? tm.findings : [];
+  if (findings.length) {
+    const list = document.createElement('ul');
+    list.className = 'team-async-review-findings';
+    for (const finding of findings) {
+      if (!finding || typeof finding !== 'object') continue;
+      const li = document.createElement('li');
+      li.className = 'team-async-review-finding';
+      const rowHead = document.createElement('div');
+      rowHead.className = 'team-async-review-finding-head';
+
+      const rawSev = String(finding.severity || 'P1').trim().toUpperCase();
+      const sevLabel = rawSev === 'P0' ? 'P0' : rawSev === 'P1' ? 'P1' : rawSev;
+      const sev = document.createElement('span');
+      sev.className = 'team-async-review-sev ' + (sevLabel === 'P0' ? 'is-p0' : 'is-p1');
+      sev.textContent = sevLabel;
+      rowHead.append(sev);
+
+      const filePath = String(finding.file || '').trim();
+      if (filePath) {
+        const fileEl = document.createElement('code');
+        fileEl.className = 'team-async-review-file';
+        fileEl.textContent = filePath;
+        rowHead.append(fileEl);
+      }
+      li.append(rowHead);
+
+      const fTitle = String(finding.title || '').trim();
+      const fReason = String(finding.reason || '').trim();
+      const reasonText = fTitle && fReason && fTitle !== fReason
+        ? `${fTitle}：${fReason}`
+        : (fTitle || fReason);
+      if (reasonText) {
+        const reasonEl = document.createElement('div');
+        reasonEl.className = 'team-async-review-reason';
+        reasonEl.textContent = reasonText;
+        li.append(reasonEl);
+      }
+
+      const impactText = String(finding.impact || '').trim();
+      if (impactText) {
+        const impactEl = document.createElement('div');
+        impactEl.className = 'team-async-review-impact';
+        impactEl.textContent = `影响：${impactText}`;
+        li.append(impactEl);
+      }
+      list.append(li);
+    }
+    if (list.children.length) card.append(list);
+  }
+
+  if (!isResolved && alertId) {
+    const actions = document.createElement('div');
+    actions.className = 'team-async-review-actions';
+    const fixBtn = document.createElement('button');
+    fixBtn.type = 'button';
+    fixBtn.className = 'team-async-review-btn is-primary';
+    fixBtn.textContent = '一键让编队修复';
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'team-async-review-btn is-dismiss';
+    dismissBtn.textContent = '忽略';
+    actions.append(fixBtn, dismissBtn);
+
+    const errorEl = document.createElement('div');
+    errorEl.className = 'team-async-review-error';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
+
+    let submitting = false;
+    const submitAlertAction = async (actionName, nextStatus, fallbackError) => {
+      if (submitting || !sessionId) return;
+      submitting = true;
+      fixBtn.disabled = true;
+      dismissBtn.disabled = true;
+      errorEl.textContent = '';
+      errorEl.hidden = true;
+      try {
+        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/team`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: actionName, alert_id: alertId}),
+        });
+        const data = typeof readJson === 'function' ? await readJson(response) : {};
+        if (!response.ok || data?.ok === false) {
+          throw new Error(data?.error || fallbackError);
+        }
+        if (typeof cacheSessionTeamMutation === 'function') {
+          cacheSessionTeamMutation(sessionId, data);
+        }
+        if (data?.team && Array.isArray(tasks)) {
+          const task = tasks.find((t) => t.session_id === sessionId);
+          if (task) {
+            task.team = data.team;
+            if (data.team.status === 'running') task.status = 'running';
+          }
+        }
+        card.classList.add('is-resolved');
+        actions.hidden = true;
+        actions.remove();
+        applyResolvedBadge(nextStatus);
+        if (typeof showTask === 'function') showTask();
+        if (typeof refreshMessages === 'function') refreshMessages();
+        if (typeof refresh === 'function') void refresh({silent: true});
+      } catch (err) {
+        submitting = false;
+        fixBtn.disabled = false;
+        dismissBtn.disabled = false;
+        errorEl.textContent = err?.message || fallbackError;
+        errorEl.hidden = false;
+      }
+    };
+
+    fixBtn.addEventListener('click', () => submitAlertAction('async_review_fix', 'fix_dispatched', '派发修复失败，请重试'));
+    dismissBtn.addEventListener('click', () => submitAlertAction('async_review_dismiss', 'dismissed', '忽略告警失败，请重试'));
+    card.append(actions, errorEl);
+  }
+
+  return card;
+}
+
 const TEAM_ROLE_LEVELS = new Set(['1-2', '2-1', '2-2', '3-1']);
 const TEAM_ESCALATE_LABEL = '升级总控';
 const TEAM_ACTION_LABELS = {
@@ -1758,10 +1938,15 @@ function dedupeDesignConfirmProposal(proposalText, precedingReplyText) {
   return {text: proposal, hadPrecedingOverlap: false};
 }
 
-function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
+function isDesignConfirmStatusTemplate(text) {
+  return /已完成只读方案规划[，,]?\s*等待(?:你)?确认后派发编码波次/.test(String(text || '').trim());
+}
+
+function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId, renderContext) {
+  const container = document.createElement('div');
+  container.className = 'team-design-plain' + (isCurrentPause ? ' is-active' : '');
   const cpMatched = isCurrentPause && activeCp?.kind === 'design_confirm'
     && (!tm.checkpoint_id || !activeCp.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
-  const designReason = tm.design_gate_reason ?? (cpMatched ? activeCp.design_gate_reason : '') ?? '';
   const designProposal = typeof tm.design_proposal === 'string'
     ? tm.design_proposal
     : (cpMatched && typeof activeCp.design_proposal === 'string' ? activeCp.design_proposal : '');
@@ -1772,57 +1957,87 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
   const effectiveProposal = designProposal.trim() || (isLegacyDesignProposal(summaryText) ? summaryText : '');
   const precedingReplyText = renderContext?.precedingReplyText;
   const {text: proposalText, hadPrecedingOverlap} = dedupeDesignConfirmProposal(effectiveProposal, precedingReplyText);
-  if (!isCurrentPause && (hadPrecedingOverlap
-      || (!effectiveProposal && !wavePreview.length && precedingReplyText?.trim()))) return false;
-
-  const head = document.createElement('div');
-  head.className = 'team-checkpoint-head';
-  const title = document.createElement('span');
-  title.className = 'team-checkpoint-title';
-  title.textContent = '方案待确认';
-  const reasonPill = document.createElement('span');
-  reasonPill.className = 'team-design-reason-pill';
-  reasonPill.textContent = designConfirmReasonLabel(designReason);
-  head.append(title, reasonPill);
-  if (!isCurrentPause) {
-    const resolved = document.createElement('span');
-    resolved.className = 'team-design-resolved-badge';
-    resolved.textContent = '已处理';
-    head.append(resolved);
-  }
-  textWrap.append(head);
-
   const {text: summary} = dedupeDesignConfirmProposal(summaryText, precedingReplyText);
-  if (summary && summary !== proposalText) {
+  const fallbackSummary = !proposalText && summary && (isCurrentPause || !isDesignConfirmStatusTemplate(summary))
+    ? summary
+    : '';
+
+  if (!isCurrentPause && (hadPrecedingOverlap || (!proposalText && !fallbackSummary))) {
+    container.hidden = true;
+    return container;
+  }
+
+  if (proposalText) {
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'team-design-body markdown';
+    if (typeof renderMarkdown === 'function') {
+      renderMarkdown(bodyEl, proposalText, [], {sessionId});
+    } else {
+      bodyEl.textContent = proposalText;
+    }
+    container.append(bodyEl);
+  } else if (fallbackSummary) {
     const summaryEl = document.createElement('div');
     summaryEl.className = 'team-design-summary';
     if (typeof renderMarkdown === 'function') {
       summaryEl.classList.add('markdown');
-      renderMarkdown(summaryEl, summary, [], {sessionId});
+      renderMarkdown(summaryEl, fallbackSummary, [], {sessionId});
     } else {
-      summaryEl.textContent = summary;
+      summaryEl.textContent = fallbackSummary;
     }
-    textWrap.append(summaryEl);
+    container.append(summaryEl);
   }
 
-  if (proposalText) {
-    const proposal = document.createElement('div');
-    proposal.className = 'team-design-proposal markdown';
-    if (typeof renderMarkdown === 'function') {
-      renderMarkdown(proposal, proposalText, [], {sessionId});
-    } else {
-      proposal.textContent = proposalText;
-    }
-    textWrap.append(proposal);
+  if (!isCurrentPause) {
+    return container;
   }
 
-  if (wavePreview.length) {
+  const cpId = tm.checkpoint_id || activeCp?.checkpoint_id || '';
+  const bar = document.createElement('div');
+  bar.className = 'team-design-action-bar';
+
+  const row = document.createElement('div');
+  row.className = 'team-design-action-row';
+
+  const label = document.createElement('span');
+  label.className = 'team-design-action-label';
+  label.textContent = wavePreview.length > 0
+    ? `待确认后开始执行（${wavePreview.length} 项）`
+    : '待你确认后开始执行';
+
+  const act = document.createElement('div');
+  act.className = 'team-checkpoint-actions team-design-actions';
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'send';
+  confirmBtn.dataset.action = 'confirm-design';
+  confirmBtn.textContent = '确认开始';
+  confirmBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: confirmBtn, card: container}));
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'subtle-button team-design-dismiss-btn';
+  dismissBtn.dataset.action = 'dismiss-design';
+  dismissBtn.textContent = '暂不执行';
+  dismissBtn.addEventListener('click', () => dismissDesignCheckpoint(sessionId, cpId, {btn: dismissBtn, card: container}));
+
+  act.append(confirmBtn, dismissBtn);
+  row.append(label, act);
+  bar.append(row);
+
+  const hint = document.createElement('div');
+  hint.className = 'team-design-hint';
+  hint.textContent = '或直接在下方输入修改意见';
+  bar.append(hint);
+
+  if (wavePreview.length > 0) {
     const details = document.createElement('details');
     details.className = 'team-design-wave-preview';
-    details.open = isCurrentPause;
-    const summary = document.createElement('summary');
-    summary.className = 'team-design-wave-summary';
-    summary.textContent = `待派发编码任务（${wavePreview.length} 项）`;
+    details.open = false;
+    const waveSummary = document.createElement('summary');
+    waveSummary.className = 'team-design-wave-summary';
+    waveSummary.textContent = `查看待执行任务（${wavePreview.length} 项）`;
     const list = document.createElement('ul');
     list.className = 'team-design-wave-list';
     for (const rowItem of wavePreview) {
@@ -1837,7 +2052,8 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
       const mentionText = rawMention ? `@${normalizeTeamMention(rawMention, rawMention)}` : '';
       roleEl.textContent = [mentionText, rowItem.role_name || ''].filter(Boolean).join(' · ') || '编码成员';
       rowHead.append(roleEl);
-      const scopeLabel = [rowItem.slice, rowItem.scope].filter(Boolean).join(' · ');
+      const formattedScope = rowItem.scope ? String(rowItem.scope).replace(/,(?=\S)/g, ', ') : '';
+      const scopeLabel = [rowItem.slice, formattedScope].filter(Boolean).join(' · ');
       if (scopeLabel) {
         const scopeTag = document.createElement('span');
         scopeTag.className = 'team-design-wave-scope';
@@ -1853,10 +2069,12 @@ function renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPaus
       }
       list.append(li);
     }
-    details.append(summary, list);
-    textWrap.append(details);
+    details.append(waveSummary, list);
+    bar.append(details);
   }
-  return true;
+
+  container.append(bar);
+  return container;
 }
 
 function renderTeamEventCard(item, sessionId, renderContext = null) {
@@ -1871,6 +2089,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
   }
   if (tm.kind === 'gate') {
     return renderGateCard(tm);
+  }
+  if (tm.kind === 'async_review_alert') {
+    return renderAsyncReviewAlertCard(item, tm, sessionId);
   }
   const roster = typeof tasks !== 'undefined' && Array.isArray(tasks)
     ? tasks.find((task) => task.session_id === sessionId)?.team?.roles
@@ -1932,6 +2153,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const activeCp = task?.team?.checkpoint;
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
+    if (isDesignConfirm) {
+      return renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId, renderContext);
+    }
     const card = document.createElement('section');
     if (isServiceRestart && (!isCurrentPause || activeCp?.kind !== cpKind)) {
       // Keep a DOM node for the conversation cache without rendering a historical recovery card.
@@ -1939,16 +2163,10 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + (isDesignConfirm ? ' is-design-confirm' + (!isCurrentPause ? ' is-resolved' : '') : '')
       + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isDesignConfirm) {
-      if (!renderDesignConfirmCardBody(textWrap, item, tm, activeCp, isCurrentPause, sessionId, renderContext)) {
-        card.hidden = true;
-        return card;
-      }
-    } else if (isServiceRestart) {
+    if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
@@ -2051,30 +2269,8 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
-    let designHint = null;
     if (isCurrentPause) {
-      if (isDesignConfirm) {
-        const cpId = tm.checkpoint_id || activeCp?.checkpoint_id || '';
-        const mention = normalizeTeamMention(
-          tm.design_coordinator_mention || activeCp?.design_coordinator_mention || tm.next_role_mention || '3-1',
-        );
-        const confirmBtn = document.createElement('button');
-        confirmBtn.type = 'button';
-        confirmBtn.className = 'send';
-        confirmBtn.dataset.action = 'confirm-design';
-        confirmBtn.textContent = '确认方案并开始编码';
-        confirmBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: confirmBtn, card}));
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'subtle-button team-design-dismiss-btn';
-        dismissBtn.dataset.action = 'dismiss-design';
-        dismissBtn.textContent = '暂不编码，结束本轮';
-        dismissBtn.addEventListener('click', () => dismissDesignCheckpoint(sessionId, cpId, {btn: dismissBtn, card}));
-        act.append(confirmBtn, dismissBtn);
-        designHint = document.createElement('div');
-        designHint.className = 'team-design-hint';
-        designHint.textContent = `或直接在下方输入修改意见，将直达 @${mention} 调整方案`;
-      } else if (isServiceRestart) {
+      if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -2144,8 +2340,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
         act.append(btn);
       }
     }
-    if (designHint) card.append(textWrap, act, designHint);
-    else card.append(textWrap, act);
+    card.append(textWrap, act);
     return card;
   }
 

@@ -23,52 +23,103 @@ class FinalGateTests(unittest.TestCase):
     def test_managed_worktree_defers_deployment_but_still_requires_evidence(self):
         context = {'branch': 'tower/feature', 'worktree_path': '/tmp/feature', 'target_branch': 'main',
                    'repo_root': '/tmp/repo'}
-        kwargs = dict(user_goal='修复后部署', items=[], receipts=[], workspace_status=[], draft='已验证，等待合回')
+        kwargs = dict(user_goal='修复后部署', items=[], receipts=[], workspace_status=[], draft='已验证，等待合回',
+                      turn_user_prompt='把改动合回后部署')
         prompt = final_gate._build_prompt(**kwargs, worktree_deploy_deferred=True, worktree_context=context)
-        self.assertIn('严禁仅因本轮未在隔离区完成部署', prompt)
-        self.assertIn('若回复谎称已完成上线部署或隐瞒真实失败，仍须驳回', prompt)
-        self.assertIn('关键测试、构建和独立审查证据', prompt)
-        self.assertEqual(json.loads(prompt.split('\n\n')[-1])['worktree_context'], context)
-        self.assertNotIn('托管 Worktree 隔离区收口规则', final_gate._build_prompt(**kwargs))
+        payload = json.loads(prompt.split('\n\n')[-1])
+        self.assertIn('worktree_deploy_deferred', payload)
+        self.assertIn('托管 Worktree 隔离区', payload['worktree_deploy_deferred'])
+        self.assertNotIn('worktree_context', payload)
+        plain_payload = json.loads(final_gate._build_prompt(**kwargs).split('\n\n')[-1])
+        self.assertNotIn('worktree_deploy_deferred', plain_payload)
 
-    def test_explain_gate_mode_fails_up_before_fast_track_and_prior_tree(self):
+    def test_explain_gate_mode_is_binary_skip_or_light_task_delivery(self):
         small = dict(
             changed_files=['core.py'], changed_file_count=1, changed_lines=2,
             has_passing_verification=True,
         )
         prior = dict(prior_tree_verified=True, pure_query=True)
-        for flag, reason in (
-            ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
-            ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
-            ('heavy_delivery', 'fail_up_heavy_delivery'),
-            ('has_failure_signal', 'fail_up_failure'),
-            ('previous_rejection', 'fail_up_previous_rejection'),
-            ('explicit_full_verification', 'fail_up_explicit_full_verification'),
+        for flag in (
+            'has_skip_or_warning_signal',
+            'has_unbacked_heavy_claim',
+            'heavy_delivery',
+            'has_failure_signal',
+            'previous_rejection',
+            'explicit_full_verification',
         ):
-            for base in (small, {**prior, 'pure_query': flag != 'heavy_delivery'}):
-                with self.subTest(flag=flag, base=base):
-                    ctx = {**base, flag: True}
-                    self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('full', reason))
-                    self.assertEqual(final_gate.explain_gate_mode(self.cfg, {**ctx, 'turn_read_only': True}),
-                                     ('skip', 'read_only'))
-                    self.assertEqual(final_gate.explain_gate_mode({'final_gate': {'enabled': False}}, ctx),
-                                     ('skip', 'disabled'))
+            with self.subTest(flag=flag):
+                ctx = {**small, flag: True}
+                self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('light', 'task_delivery'))
+                self.assertEqual(final_gate.explain_gate_mode(self.cfg, {**ctx, 'turn_read_only': True}),
+                                 ('skip', 'read_only'))
+                self.assertEqual(final_gate.explain_gate_mode({'final_gate': {'enabled': False}}, ctx),
+                                 ('skip', 'disabled'))
         self.assertEqual(final_gate.explain_gate_mode(self.cfg, dict(prior, heavy_delivery=True)),
                          ('skip', 'pure_query'))
+
+    def test_is_task_delivery_turn_skips_consultations_and_scheme_reviews(self):
+        for prompt in (
+            '先别着急做，先给我讲一下方案',
+            '先别做，等我确认',
+            '先别改代码',
+            '先不要做这个改动',
+            '先不改了',
+            '先不急着做，先讨论下',
+            '给我讲一下整体方案',
+            '预期方案给我review',
+            '方案 review',
+            '设计 review',
+            '计划 review',
+            '给我 review',
+            '给我review',
+        ):
+            with self.subTest(consultation=prompt):
+                should_gate, reason = final_gate.is_task_delivery_turn(
+                    turn_user_prompt=prompt,
+                    user_goal='修复登录问题并部署',
+                    has_task_imperative=True,
+                )
+                self.assertFalse(should_gate, (prompt, reason))
+                self.assertEqual(reason, 'discussion_or_planning')
+
+        # Code review request on changes does NOT falsely match scheme review
+        self.assertEqual(
+            final_gate.is_task_delivery_turn(
+                turn_user_prompt='帮我 review 一下代码并修掉问题',
+                has_task_imperative=True,
+            ),
+            (True, 'task_delivery'),
+        )
+        # Short continuation inherits substantive imperative user_goal
+        self.assertEqual(
+            final_gate.is_task_delivery_turn(
+                turn_user_prompt='继续',
+                user_goal='修复登录 bug 并运行单测',
+            ),
+            (True, 'task_delivery'),
+        )
+        # Question does NOT inherit imperative user_goal even when short
+        self.assertEqual(
+            final_gate.is_task_delivery_turn(
+                turn_user_prompt='为什么？',
+                user_goal='修复登录 bug 并运行单测',
+            ),
+            (False, 'consultation_or_no_task'),
+        )
 
     def test_gate_trigger(self):
         run = final_gate.should_run_final_gate
         pending = [{'required': True, 'status': 'pending'}]
         self.assertFalse(run(self.cfg, {}))
         self.assertFalse(run(self.cfg, {'acceptance_items': pending}))
-        self.assertTrue(run(self.cfg, {'acceptance_items': pending, 'claims_completion': True}))
+        self.assertFalse(run(self.cfg, {'acceptance_items': pending, 'claims_completion': True}))
         self.assertTrue(run(self.cfg, {'acceptance_items': pending, 'explicit_closing_request': True}))
         self.assertFalse(run(self.cfg, {'pure_query': True, 'acceptance_items': pending}))
         self.assertFalse(run(self.cfg, {'pure_query': True, 'claims_completion': True, 'acceptance_items': pending}))
         self.assertFalse(run(self.cfg, {
             'pure_query': True, 'claims_completion': True, 'explicit_closing_request': True, 'acceptance_items': pending,
         }))
-        self.assertTrue(run(self.cfg, {
+        self.assertFalse(run(self.cfg, {
             'pure_query': True, 'heavy_delivery': True, 'claims_completion': True, 'acceptance_items': pending,
         }))
         self.assertTrue(run(self.cfg, {'executed_roles': ['ops']}))
@@ -159,21 +210,22 @@ class FinalGateTests(unittest.TestCase):
             turn_user_prompt='如何在真机验证？', pure_query=True, draft='在真机上完成登录验证后即可体验新版。',
         ))
 
-    def test_classify_gate_mode_prioritizes_heavy_delivery_over_fast_track(self):
+    def test_classify_gate_mode_binary_task_delivery_vs_skip(self):
         def classify(*, turn_user_prompt='', draft='', pure_query=False, **context):
+            context['turn_user_prompt'] = turn_user_prompt
             context['pure_query'] = pure_query
             context['heavy_delivery'] = final_gate.has_heavy_delivery_signal(
                 turn_user_prompt=turn_user_prompt, draft=draft, pure_query=pure_query,
             )
             return final_gate.classify_gate_mode(self.cfg, context)
 
-        self.assertEqual(classify(draft='服务重启完成。'), 'full')
-        self.assertEqual(classify(turn_user_prompt='请安装到本机'), 'full')
+        self.assertEqual(classify(draft='服务重启完成。'), 'skip')
+        self.assertEqual(classify(turn_user_prompt='请安装到本机'), 'light')
         self.assertEqual(classify(
             turn_user_prompt='这次包含修复吗？', pure_query=True, draft='本机已安装新版。',
             executed_roles=['ops'], changed_file_count=0, changed_lines=0,
             has_passing_verification=True, acceptance_items=[{'required': True, 'status': 'passed'}],
-        ), 'full')
+        ), 'skip')
         self.assertEqual(classify(
             turn_user_prompt='部署这个版本会影响使用吗？', pure_query=True, draft='可以先查看安装说明。',
         ), 'skip')
@@ -183,7 +235,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(classify(
             turn_user_prompt='如何体验新版？', pure_query=True, draft='安装完成，健康检查通过。',
             acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
-        ), 'full')
+        ), 'skip')
         for draft in (
             '结合当前仓库实际状态（V2.5 底座已上线）说明如下。',
             '该能力此前已完成，且云端已部署。',
@@ -201,24 +253,14 @@ class FinalGateTests(unittest.TestCase):
             turn_user_prompt='请修复安装脚本的空指针并跑定向单测', draft='已修复安装逻辑，定向单测通过。',
             executed_roles=['coder'], changed_files=['installer.py', 'test_installer.py'],
             changed_file_count=2, changed_lines=21, has_passing_verification=True,
-        ), 'skip')
-        self.assertEqual(classify(
-            turn_user_prompt='请修复 bug 并跑定向单测', draft='已构建复现用例并修复 bug，定向单测通过。',
-            executed_roles=['coder'], changed_files=['main.py', 'test_main.py'],
-            changed_file_count=2, changed_lines=21, has_passing_verification=True,
-        ), 'skip')
+        ), 'light')
         self.assertEqual(classify(
             turn_user_prompt='之前改了什么？', pure_query=True, draft='之前已完成修复并通过测试。',
             claims_completion=True,
             acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
         ), 'skip')
-        self.assertEqual(classify(
-            turn_user_prompt='请检查部署情况？', pure_query=True, draft='已完成本机安装并重启服务。',
-            claims_completion=True,
-            acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
-        ), 'full')
 
-    def test_small_change_to_sensitive_path_never_skips_gate(self):
+    def test_small_change_to_sensitive_path_triggers_light_gate_on_activity(self):
         def classify(files, lines=15):
             return final_gate.classify_gate_mode(self.cfg, {
                 'executed_roles': ['2-2'], 'changed_files': files,
@@ -232,21 +274,16 @@ class FinalGateTests(unittest.TestCase):
         ):
             with self.subTest(files=files):
                 self.assertTrue(final_gate.has_sensitive_changes(files))
-                self.assertEqual(classify(files), 'full')
-        for files in (['authn/identity.py'], ['api/signin.py'], ['src/privileges.py']):
-            with self.subTest(files=files):
-                self.assertTrue(final_gate.has_sensitive_changes(files))
-                self.assertFalse(final_gate.has_high_risk_changed_files(files))
                 self.assertEqual(classify(files), 'light')
         for files in (['docs/author.md'], ['src/ui/Button.tsx'], ['installer.py', 'test_installer.py'],
                       ['web/src/orderly_list.js']):
             with self.subTest(files=files):
                 self.assertFalse(final_gate.has_sensitive_changes(files))
-                self.assertEqual(classify(files), 'skip')
+                self.assertEqual(classify(files), 'light')
         self.assertTrue(final_gate.has_sensitive_changes(['src/auth.py (已删除/还原)']))
 
     def test_normalize_config(self):
-        self.assertEqual(teams.DEFAULT_FINAL_GATE['effort'], 'medium')
+        self.assertEqual(teams.DEFAULT_FINAL_GATE['effort'], 'low')
         self.assertEqual(teams.normalize_final_gate(None), teams.DEFAULT_FINAL_GATE)
         self.assertEqual(teams.normalize_final_gate({'effort': 'medium'})['effort'], 'medium')
         self.assertEqual(teams.normalize_final_gate({'effort': 'high'})['effort'], 'high')
@@ -258,7 +295,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(teams.normalize_final_gate({'max_rejections': 9})['max_rejections'], 3)
         self.assertEqual(teams.normalize_final_gate({'max_rejections': -1})['max_rejections'], 0)
 
-    def test_high_risk_change_requires_independent_gate_even_when_small(self):
+    def test_high_risk_change_triggers_light_gate_and_asset_helpers_preserved(self):
         cfg = teams.tiered_dev_preset()
         paths = (
             'tatai/core/hook_bridge.py', 'auth/login.py', 'payment/checkout.py', 'macos/scripts/install-app.sh',
@@ -266,34 +303,15 @@ class FinalGateTests(unittest.TestCase):
             'src/PaymentService.ts', r'src\permissions\update.ts', 'migrations/001.py (已删除/还原)',
         )
         for path in paths:
-            for executed_roles in ([], ['2-2']):
-                with self.subTest(path=path, executed_roles=executed_roles):
-                    context = dict(
-                        executed_roles=executed_roles, changed_files=[path], changed_file_count=1,
-                        changed_lines=5, has_passing_verification=True,
-                    )
-                    self.assertEqual(final_gate.classify_gate_mode(cfg, context), 'full')
-                    reviewed = dict(context, has_independent_review=True)
-                    self.assertEqual(final_gate.classify_gate_mode(cfg, reviewed), 'light')
-                    for reason in ('has_passing_verification', 'has_failure_signal', 'previous_rejection',
-                                   'explicit_full_verification'):
-                        self.assertEqual(final_gate.classify_gate_mode(
-                            cfg, dict(reviewed, **{reason: reason != 'has_passing_verification'}),
-                        ), 'full')
-
-    def test_small_business_documentation_and_test_changes_can_skip_gate(self):
-        paths = ('src/payload.py', 'docs/auth.md', 'docs/order.rst', 'tests/test_auth.py',
-                 'tests/auth/fixture.py', 'src/auth/test_login.py', 'auth/login_test.ts',
-                 'auth/login.test.tsx', 'auth/login.spec.ts')
-        self.assertFalse(final_gate.has_high_risk_changed_files(paths))
-        for path in paths:
             with self.subTest(path=path):
-                self.assertEqual(final_gate.classify_gate_mode(self.cfg, dict(
+                self.assertTrue(final_gate.has_high_risk_changed_files([path]))
+                context = dict(
                     executed_roles=['2-2'], changed_files=[path], changed_file_count=1,
-                    changed_lines=10, has_passing_verification=True,
-                )), 'skip')
+                    changed_lines=5, has_passing_verification=True,
+                )
+                self.assertEqual(final_gate.classify_gate_mode(cfg, context), 'light')
 
-    def test_pure_low_risk_asset_fast_track_and_guardrails(self):
+    def test_pure_low_risk_asset_helpers_preserved(self):
         pure_assets = [
             'README.md', 'docs/guide.mdx', 'web/styles/theme.scss',
             'web/i18n/zh-CN.json', 'src/locales/en.yaml', 'tests/test_ui.py',
@@ -306,17 +324,6 @@ class FinalGateTests(unittest.TestCase):
         ]))
         self.assertFalse(final_gate._is_pure_low_risk_asset_changes([]))
         self.assertFalse(final_gate._is_pure_low_risk_asset_changes(None))
-
-        ctx = {
-            'executed_roles': ['2-2', '1-2'],
-            'changed_files': pure_assets,
-            'changed_file_count': 6,
-            'changed_lines': 250,
-            'has_passing_verification': True,
-        }
-        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'fast_track_low_risk_assets'))
-
-        # Even 1 production source file, high-risk path, or sensitive path must disable the fast-track.
         for mixed in (
             ['docs/guide.mdx', 'web/app.css', 'src/main.py'],
             ['styles/auth.css'],
@@ -326,56 +333,24 @@ class FinalGateTests(unittest.TestCase):
         ):
             with self.subTest(mixed=mixed):
                 self.assertFalse(final_gate._is_pure_low_risk_asset_changes(mixed))
-        self.assertEqual(
-            final_gate.explain_gate_mode(self.cfg, {
-                'executed_roles': ['2-2', '1-2'],
-                'changed_files': ['docs/guide.mdx', 'web/app.css', 'src/main.py'],
-                'changed_file_count': 3,
-                'changed_lines': 60,
-                'has_passing_verification': True,
-            }),
-            ('light', 'localized_changes'),
-        )
-        # Unverified test/style edits or fail-up flags / size over budget must not skip.
-        self.assertEqual(
-            final_gate.explain_gate_mode(self.cfg, {
-                'executed_roles': ['2-2', '1-2'],
-                'changed_files': ['web/styles/theme.css', 'tests/test_ui.py', 'web/i18n/zh.json'],
-                'changed_file_count': 3,
-                'changed_lines': 60,
-                'has_passing_verification': False,
-            }),
-            ('light', 'localized_changes'),
-        )
-        self.assertEqual(
-            final_gate.explain_gate_mode(self.cfg, {**ctx, 'has_skip_or_warning_signal': True}),
-            ('full', 'fail_up_skip_or_warning'),
-        )
-        self.assertEqual(
-            final_gate.explain_gate_mode(self.cfg, {**ctx, 'changed_lines': 251}),
-            ('full', 'delivery_scope'),
-        )
 
-    def test_resolve_gate_target_clean_full_offloads_to_aiden_when_allowed(self):
+    def test_resolve_gate_target_always_uses_light_and_abundant_codex(self):
         import app_server_bridge
-        cfg = {**self.cfg, 'final_gate': {'enabled': True, 'host': 'codex', 'model': '', 'effort': 'medium'}}
+        cfg = {**self.cfg, 'final_gate': {'enabled': True, 'host': 'codex', 'model': '', 'effort': 'high'}}
         healthy_route = {
             'model': 'aiden_gw/gpt-6.1-sol', 'wire_model': 'gpt-6.1-sol',
             'provider': 'aiden_gw', 'tier': 'aiden_primary', 'fallback_from': None,
             'reason': 'aiden_primary_available',
         }
         with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route) as mock_route:
-            default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
-            self.assertEqual(default_full['model'], 'gpt-6.2-sol')
-            self.assertNotIn('model_provider', default_full)
-            mock_route.assert_not_called()
-
-            clean_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
-            self.assertEqual(clean_full['model'], 'aiden_gw/gpt-6.1-sol')
-            self.assertEqual(clean_full['model_provider'], 'aiden_gw')
-            self.assertEqual(clean_full['aiden_route_tier'], 'aiden_primary')
-            self.assertEqual(clean_full['effort'], 'medium')
-            mock_route.assert_called_once_with(official_model='gpt-6.2-sol')
+            for requested_mode in ('light', 'full'):
+                target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode=requested_mode)
+                self.assertEqual(target['gate_tier'], 'light')
+                self.assertEqual(target['effort'], 'low')
+                self.assertEqual(target['model'], 'aiden_gw/gpt-6.1-sol')
+                self.assertEqual(target['model_provider'], 'aiden_gw')
+                self.assertEqual(target['aiden_route_tier'], 'aiden_primary')
+            self.assertEqual(mock_route.call_count, 2)
 
         unavailable_route = {
             'model': 'gpt-6.2-sol', 'wire_model': 'gpt-6.2-sol',
@@ -383,58 +358,59 @@ class FinalGateTests(unittest.TestCase):
             'reason': 'aiden_gw_unavailable',
         }
         with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=unavailable_route):
-            fallback_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            fallback_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
             self.assertEqual(fallback_target['model'], 'gpt-6.2-sol')
             self.assertEqual(fallback_target['aiden_unavailable_reason'], 'aiden_gw_unavailable')
             self.assertNotIn('model_provider', fallback_target)
 
-        no_aiden_route = {
-            'model': 'gpt-6.2-sol', 'wire_model': 'gpt-6.2-sol',
-            'provider': None, 'tier': 'official', 'fallback_from': None,
-            'reason': 'no_aiden_gw',
-        }
-        with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=no_aiden_route):
-            no_aiden_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
-            self.assertEqual(no_aiden_target['model'], 'gpt-6.2-sol')
-            self.assertNotIn('aiden_unavailable_reason', no_aiden_target)
-
-    def test_heterogeneous_routing_and_untrusted_claude(self):
-        self.assertEqual(final_gate.resolve_gate_target(self.cfg, '/workspace')['model'], 'gpt-6.2-sol')
+    def test_auto_host_prefers_codex_and_falls_back_to_trusted_claude_only_when_codex_unavailable(self):
         self.cfg['roles'][0]['host'] = 'codex'
-        with patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude') as claude, \
-             patch.object(final_gate.claude_launch, 'is_trusted', return_value=False) as trusted, \
-             patch.object(final_gate.claude_launch, 'ensure_trusted_folder') as trust:
-            actual = final_gate.resolve_gate_target(self.cfg, '/workspace')
-            self.assertEqual(actual['host'], 'codex')
-            self.assertTrue(actual['same_family_fallback'])
-            trusted.assert_called_once_with('/workspace')
-            trust.assert_not_called()
-            trusted.return_value = True
-            self.assertEqual(final_gate.resolve_gate_target(self.cfg, '/workspace')['host'], 'claude')
-            claude.return_value = None
-            trusted.reset_mock()
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_aiden_61_route', return_value=None, create=True), \
+             patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude') as claude, \
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=True) as trusted:
+            # Even when lead_host is codex and claude is trusted, auto prefers codex (abundant pool, zero Gemini spend)
             target = final_gate.resolve_gate_target(self.cfg, '/workspace')
-            self.assertEqual((target['host'], target['harness']), ('codex', 'cli'))
+            self.assertEqual((target['host'], target['harness'], target['effort'], target['gate_tier']),
+                             ('codex', 'cli', 'low', 'light'))
             self.assertTrue(target['same_family_fallback'])
+            claude.assert_not_called()
             trusted.assert_not_called()
+
+        # Only when codex CLI is unavailable does auto fall back to trusted claude
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value=None), \
+             patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=False) as trusted, \
+             patch.object(final_gate.claude_launch, 'auto_trust_folder', return_value=None) as auto_trust:
+            untrusted_target = final_gate.resolve_gate_target(self.cfg, '/workspace')
+            self.assertEqual(untrusted_target['host'], 'codex')
+            auto_trust.assert_called_once_with('/workspace')
+            trusted.return_value = True
+            claude_target = final_gate.resolve_gate_target(self.cfg, '/workspace')
+            self.assertEqual((claude_target['host'], claude_target['effort'], claude_target['gate_tier']),
+                             ('claude', 'low', 'light'))
+
         self.cfg['final_gate'].update(host='claude', model='sonnet', effort='high')
         actual = final_gate.resolve_gate_target(self.cfg, '/workspace')
-        self.assertEqual((actual['host'], actual['model'], actual['effort']), ('claude', 'sonnet', 'high'))
+        self.assertEqual((actual['host'], actual['model'], actual['effort']), ('claude', 'sonnet', 'low'))
 
     def test_codex_reads_structured_output_with_isolated_environment(self):
-        target = final_gate.resolve_gate_target(self.cfg, '/unused')
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_aiden_61_route', return_value=None, create=True):
+            target = final_gate.resolve_gate_target(self.cfg, '/unused')
         found = []
 
         def execute(cmd, *, cwd, env, prompt, **kwargs):
             self.assertIn('--ephemeral', cmd)
             self.assertEqual(cmd[cmd.index('-s') + 1], 'read-only')
-            self.assertIn('model_reasoning_effort="medium"', cmd)
+            self.assertIn('model_reasoning_effort="low"', cmd)
             self.assertIn('"current_turn_user_request"', prompt)
-            self.assertIn('"original_role_receipts"', prompt)
-            self.assertIn('"coordinator_draft"', prompt)
+            self.assertIn('"model_final_reply"', prompt)
+            self.assertNotIn('"original_role_receipts"', prompt)
             payload = json.loads(prompt.split('\n\n', 1)[1])
             self.assertEqual(payload['current_turn_user_request'], '本轮提问')
-            self.assertEqual(payload['prior_verified_anchors'][0]['summary'], '定向验证 16/16 通过')
+            self.assertEqual(payload['user_goal'], '测试')
+            self.assertEqual(payload['model_final_reply'], '报告')
             self.assertEqual(env['TOWER_IGNORE_SESSION'], '1')
             self.assertEqual(env['SESSION_BOARD_IGNORE'], '1')
             self.assertFalse(set(env) & set(parent))
@@ -569,7 +545,11 @@ class FinalGateTests(unittest.TestCase):
 
     def test_evaluate_timeout_falls_back_to_compact_cross_family_codex(self):
         args = dict(user_goal='修复接口', items=[], receipts=[], workspace_status=[], draft='完成修改')
-        target = dict(final_gate.resolve_gate_target(self.cfg, '/unused'), effort='high')
+        target = {
+            **final_gate.resolve_gate_target(self.cfg, '/unused'),
+            'effort': 'high',
+            'gate_tier': 'full',
+        }
         verdict_json = json.dumps({'structured_output': passing_verdict()})
         initial = final_gate.GateTimeoutError('cli', 240, stderr_tail='首次超时的 stderr')
         retry = final_gate.GateTimeoutError('cli', 90, stdout_tail='兜底的 stdout', stderr_tail='兜底的 stderr')
@@ -586,7 +566,7 @@ class FinalGateTests(unittest.TestCase):
                                  ('codex', 'low', 'light'))
                 self.assertTrue(fallback['compact_fallback'])
                 prompts = [call.kwargs['prompt'] for call in execute.call_args_list]
-                self.assertLess(len(prompts[1]), len(prompts[0]))
+                self.assertEqual(prompts[1], prompts[0])
                 self.assertEqual([call.kwargs['timeout'] for call in execute.call_args_list], [240, 90])
                 self.assertEqual(diagnostics['prompt_chars'], len(prompts[0]))
                 self.assertEqual(diagnostics['gate_tier'], 'full')
@@ -606,8 +586,11 @@ class FinalGateTests(unittest.TestCase):
 
     def test_evaluate_low_codex_timeout_only_uses_trusted_cross_family_claude(self):
         args = dict(user_goal='', items=[], receipts=[], workspace_status=[], draft='报告')
-        target = dict(final_gate.resolve_gate_target(self.cfg, '/unused', gate_mode='light'))
-        timeout = final_gate.GateTimeoutError('cli', 90, stderr_tail='超时')
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_aiden_61_route', return_value=None, create=True):
+            target = dict(final_gate.resolve_gate_target(self.cfg, '/unused', gate_mode='light'))
+        self.assertEqual(final_gate.LIGHT_GATE_TIMEOUT, 60)
+        timeout = final_gate.GateTimeoutError('cli', 60, stderr_tail='超时')
         verdict_json = json.dumps({'structured_output': passing_verdict()})
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(final_gate.claude_launch, 'is_trusted', return_value=True) as trusted, \
@@ -618,7 +601,7 @@ class FinalGateTests(unittest.TestCase):
             self.assertEqual(final_gate.evaluate(target, tmp, coordinator_host='antigravity', **args),
                              passing_verdict())
             self.assertEqual([call.args[0]['host'] for call in command.call_args_list], ['codex', 'claude'])
-            self.assertEqual([call.kwargs['timeout'] for call in execute.call_args_list], [90, 90])
+            self.assertEqual([call.kwargs['timeout'] for call in execute.call_args_list], [60, 60])
             for trusted_dir, coordinator, allow_fallback in (
                 (True, 'claude', True), (False, 'antigravity', True), (True, 'antigravity', False),
             ):
@@ -630,7 +613,7 @@ class FinalGateTests(unittest.TestCase):
                     self.assertEqual(final_gate.evaluate(
                         target, tmp, coordinator_host=coordinator, allow_fallback=allow_fallback,
                         diagnostics=diagnostics, **args,
-                    ), {'verdict': 'ERROR', 'error': '审查命令超过 90 秒'})
+                    ), {'verdict': 'ERROR', 'error': '审查命令超过 60 秒'})
                     command.assert_called_once()
                     self.assertEqual(diagnostics['attempt_count'], 1)
                     self.assertFalse(diagnostics['fallback_used'])
@@ -739,193 +722,44 @@ class FinalGateTests(unittest.TestCase):
                 final_gate._evaluate_via_antigravity_app(target, '/tmp', 'p', timeout=5, stop_event=stop)
         self.assertFalse(final_gate.is_app_gate_conversation('c1'))
 
-    def test_large_input_preserves_head_tail_within_budget(self):
+    def test_simplified_prompt_bounds_input_and_omits_heavy_sections(self):
         receipts = [
-            {'role': 'ops', 'seq': n, 'changed_files': ['run.log'],
-             'reply': f'开头指标 {n}\n' + '\t" 日志' * 40000 + f'\n末尾失败 {n}'}
+            {'role': 'ops', 'seq': n, 'changed_files': ['run.log'], 'reply': f'log {n}'}
             for n in range(12)
         ]
+        meta = {}
         prompt = final_gate._build_prompt(
-            '目标', [], receipts, [f'M file-{n}' for n in range(100)],
+            '总目标头' + '目标中' * 2000 + '总目标尾',
+            [{'item_key': 'k1', 'required': True, 'status': 'pending'}],
+            receipts,
+            [f'M file-{n}' for n in range(100)],
             '草稿头' + '中间内容' * 25000 + '草稿尾',
+            turn_user_prompt='请求头' + '请求中' * 2000 + '请求尾',
+            prompt_meta=meta,
         )
-        evidence = json.loads(prompt.split('\n\n', 1)[1])
-        bounded = evidence['original_role_receipts']
-        self.assertTrue(bounded[-1]['reply'].startswith('开头指标 11'))
-        self.assertTrue(bounded[-1]['reply'].endswith('末尾失败 11'))
-        self.assertLessEqual(len(json.dumps(bounded, ensure_ascii=False)), 16000)
-        self.assertTrue(all(len(item['reply']) <= 4000 for item in bounded))
-        self.assertGreater(evidence['omitted_role_receipts'], 0)
-        self.assertEqual(len(evidence['git_status_short']), 80)
-        self.assertEqual(evidence['omitted_workspace_lines'], 20)
-        self.assertTrue(evidence['coordinator_draft'].startswith('草稿头'))
-        self.assertTrue(evidence['coordinator_draft'].endswith('草稿尾'))
-        self.assertEqual(len(evidence['coordinator_draft']), 8000)
-
-    def test_light_prompt_bounds_input_and_keeps_middle_adverse_evidence(self):
-        receipt = {
-            'role': 'qa', 'seq': 3, 'changed_files': [],
-            'reply': '输出' * 2200 + '\n2 skipped: 移动端登录和退出未实测\n' + '输出' * 2200,
-        }
-        full_meta, light_meta = {}, {}
-        args = ('修复查询' * 2000, [], [receipt], [f' M file{n}' for n in range(90)], '结单' * 6000)
-        full = final_gate._build_prompt(*args, turn_user_prompt='修复查询' * 1500, prompt_meta=full_meta)
-        light = final_gate._build_prompt(*args, turn_user_prompt='修复查询' * 1500,
-                                         gate_tier='light', prompt_meta=light_meta)
-        compact_fallback = final_gate._build_prompt(*args, turn_user_prompt='修复查询' * 1500,
-                                                    compact_fallback=True)
-        self.assertEqual(light, compact_fallback)
-        self.assertLess(len(light), len(full) * 0.6)
-        for prompt, meta, ledger_budget in ((full, full_meta, 1400), (light, light_meta, 2400)):
-            self.assertEqual(prompt.count('\n\n'), 1)
-            guidance, encoded = prompt.split('\n\n')
-            payload = json.loads(encoded)
-            ledger = payload['evidence_ledger']
-            self.assertTrue(ledger['deterministic_checks']['has_skip_or_warning_signal'])
-            self.assertIn('移动端登录和退出未实测', json.dumps(ledger['receipt_facts'], ensure_ascii=False))
-            self.assertNotIn('2 skipped', payload['original_role_receipts'][0]['reply'])
-            self.assertEqual(meta['prompt_chars'], len(prompt))
-            self.assertEqual(meta['guidance_chars'], len(guidance))
-            self.assertEqual(meta['ledger_chars'], len(json.dumps(ledger, ensure_ascii=False)))
-            self.assertLessEqual(meta['ledger_chars'], ledger_budget)
-        self.assertEqual(len(payload['git_status_short']), 30)
-        self.assertEqual(len(payload['coordinator_draft']), 4000)
-        self.assertEqual(len(payload['current_turn_user_request']), 2000)
-        self.assertEqual(len(payload['user_goal']), 3000)
-        self.assertLessEqual(len(payload['original_role_receipts'][0]['reply']), 1200)
-        self.assertLessEqual(len(json.dumps(payload['original_role_receipts'], ensure_ascii=False)), 4000)
-
-    def test_long_turn_preserves_early_milestones_and_prior_gate_decisions(self):
-        early_evidence = [
-            '固件下载完成 2.48 GB，exit code 0',
-            '离线解密完成，exit code 0',
-            '固件生产入库完成，镜像 ID fw-729',
-            '120 频道探测通过，120/120',
-            '线上工作台已可选用镜像 fw-729',
-        ]
-        receipts = [
-            {
-                'role': 'ops', 'seq': seq, 'changed_files': ['run.log'],
-                'reply': (
-                    f'阶段性说明\n{early_evidence[seq - 1]}' if seq <= 5
-                    else f'回归验证通过 {seq}/50'
-                ) + '\n' + '常规输出夹带转义字符 "\\ ' * 150,
-            }
-            for seq in range(1, 51)
-        ]
-        passed = {'item_key': 'blind-review', 'text': '报告盲审', 'evidence': '盲审 0 诊断'}
-        prior = [{
-            'round': 1, 'verdict': 'REJECT', 'summary': '固件入库已核对，报告引用需返修',
-            'passed_items': [{
-                'item_key': 'firmware', 'item_text': '固件生产入库', 'evidence': '镜像 fw-729 已入库',
-            }],
-            'hard_issues': [{
-                'category': 'unmet_criterion', 'item_key': 'citations',
-                'reason': '报告引用错误', 'action_required': 'needs_execution',
-            }],
-        }]
-        prompt = final_gate._build_prompt(
-            '发布报告', [
-                {**passed, 'status': 'passed'},
-                {'item_key': 'unbacked', 'status': 'passed', 'evidence': ' '},
-                {'item_key': 'pending', 'status': 'pending', 'evidence': '仍在执行'},
-            ],
-            receipts, [], '已完成交付', prior_gate_anchors=prior,
+        self.assertEqual(prompt.count('\n\n'), 1)
+        guidance, encoded = prompt.split('\n\n')
+        payload = json.loads(encoded)
+        self.assertEqual(
+            set(payload),
+            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
         )
-        evidence = json.loads(prompt.split('\n\n', 1)[1])
-        anchors = evidence['prior_verified_anchors']
-        self.assertEqual(anchors[0]['round'], 1)
-        self.assertEqual(anchors[0]['verdict'], 'REJECT')
-        self.assertIn('固件入库已核对', anchors[0]['summary'])
-        self.assertEqual(anchors[0]['passed_items'], [{
-            'item_key': 'firmware', 'text': '固件生产入库', 'evidence': '镜像 fw-729 已入库',
-        }])
-        self.assertEqual(anchors[0]['hard_issues'], prior[0]['hard_issues'])
-        self.assertEqual(anchors[1:], [passed])
-        self.assertLessEqual(len(json.dumps(anchors, ensure_ascii=False)), final_gate.PRIOR_ANCHORS_BUDGET)
-        milestones = evidence['early_receipt_milestones']
-        skipped = evidence['omitted_role_receipts']
-        self.assertGreater(skipped, 5)
-        self.assertEqual([row['seq'] for row in milestones], list(range(1, skipped + 1)))
-        for row, fact in zip(milestones, (
-            '固件下载完成 2.48 GB', '离线解密完成', '固件生产入库完成', '120 频道探测通过',
-            '线上工作台已可选用',
-        )):
-            self.assertEqual(row['role'], 'ops')
-            self.assertIn(fact, row['digest'])
-        self.assertLessEqual(len(json.dumps(milestones, ensure_ascii=False)), final_gate.EARLY_MILESTONES_BUDGET)
-        latest = evidence['original_role_receipts']
-        self.assertEqual(latest, final_gate._bounded_receipts(receipts))
-        self.assertEqual(latest[-1]['seq'], 50)
-        self.assertLessEqual(len(json.dumps(latest, ensure_ascii=False)), final_gate.RECEIPTS_BUDGET)
-        self.assertLess(len(prompt), final_gate.PROMPT_LIMIT // 2)
+        self.assertLessEqual(len(payload['current_turn_user_request']), 2500)
+        self.assertLessEqual(len(payload['user_goal']), 2500)
+        self.assertLessEqual(len(payload['model_final_reply']), 6000)
+        self.assertTrue(payload['model_final_reply'].startswith('草稿头'))
+        self.assertTrue(payload['model_final_reply'].endswith('草稿尾'))
+        self.assertEqual(meta['prompt_chars'], len(prompt))
+        self.assertEqual(meta['guidance_chars'], len(guidance))
+        self.assertEqual(meta['ledger_chars'], 0)
+        self.assertEqual(meta['active_rule_packs'], [])
 
-    def test_very_long_turn_prioritizes_evidence_across_omitted_receipts(self):
-        for total, probe_seq, deploy_seq in ((70, 55, 60), (100, 85, 90)):
-            key_receipts = {
-                2: ('固件下载完成 2.48 GB\n镜像 ID fw-729', 'firmware.json', ('2.48 GB', 'fw-729')),
-                probe_seq: ('现场记录' * 40 + '120 频道探测通过，120/120', 'probe.log', ('120/120',)),
-                deploy_seq: ('线上部署成功\nHTTP 200\nexit code 0', 'deploy.log', ('HTTP 200', 'exit code 0')),
-            }
-            routine_log = '排查过程夹带转义字符 "\\ ' * 180
-            receipts = []
-            for seq in range(1, total + 1):
-                reply, filename, _ = key_receipts.get(seq, (f'第 {seq} 棒常规记录', '', ()))
-                receipts.append({
-                    'seq': seq, 'role': 'ops',
-                    'reply': reply + '\n' + routine_log,
-                    'changed_files': ['tatai/workspace/' + 'nested/' * 25 + filename] if filename else [],
-                })
-            args = ('下载固件、探测频道并上线', [], receipts, [], '已完成')
-            with patch.object(final_gate, 'EARLY_MILESTONES_BUDGET', 0):
-                baseline = final_gate._build_prompt(*args)
-            for prompt_limit in (final_gate.PROMPT_LIMIT, len(baseline) + 760):
-                with self.subTest(total=total, prompt_limit=prompt_limit):
-                    with patch.object(final_gate, 'PROMPT_LIMIT', prompt_limit):
-                        prompt = final_gate._build_prompt(*args)
-                    evidence = json.loads(prompt.split('\n\n', 1)[1])
-                    milestones = evidence['early_receipt_milestones']
-                    omitted = evidence['omitted_role_receipts']
-                    self.assertGreaterEqual(omitted, deploy_seq)
-                    self.assertLess(len(milestones), omitted)
-                    seqs = [row['seq'] for row in milestones]
-                    self.assertEqual(seqs, sorted(set(seqs)))
-                    by_seq = {row['seq']: row for row in milestones}
-                    for seq, (_, filename, facts) in key_receipts.items():
-                        row = by_seq[seq]
-                        for fact in facts:
-                            self.assertIn(fact, row['digest'])
-                        self.assertEqual(row['changed_files'], [filename])
-                    self.assertLessEqual(len(json.dumps(milestones, ensure_ascii=False)),
-                                         final_gate.EARLY_MILESTONES_BUDGET)
-                    self.assertLessEqual(len(prompt), prompt_limit)
-                    self.assertEqual(evidence['original_role_receipts'], final_gate._bounded_receipts(receipts))
-
-    def test_protected_evidence_uses_remaining_prompt_space_without_trimming_receipts(self):
-        receipt = {'role': 'ops', 'seq': 3, 'changed_files': [], 'reply': '部署完成 exit 0'}
-        args = ('部署', [], [receipt], [], '部署完成')
-        baseline = final_gate._build_prompt(*args)
-        prior = [
-            {'round': n, 'verdict': 'REJECT', 'summary': '此前核实 ' + '\\"' * 500}
-            for n in range(1, 5)
-        ]
-        with patch.object(final_gate, 'PROMPT_LIMIT', len(baseline) + 460):
-            prompt = final_gate._build_prompt(*args, prior_gate_anchors=prior)
-        evidence = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertLessEqual(len(prompt), len(baseline) + 460)
-        self.assertEqual(evidence['original_role_receipts'], [receipt])
-        self.assertEqual([row['round'] for row in evidence['prior_verified_anchors']], [4])
-
-    def test_prompt_without_prior_anchors_or_omitted_receipts_keeps_evidence_shape(self):
-        receipt = {'role': 'ops', 'seq': 3, 'changed_files': ['run.log'], 'reply': '部署完成 exit 0'}
-        args = ('部署', [], [receipt], [], '部署完成')
-        prompt = final_gate._build_prompt(*args)
-        self.assertEqual(prompt, final_gate._build_prompt(*args, prior_gate_anchors=()))
-        evidence = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(evidence['original_role_receipts'], [receipt])
-        self.assertEqual(evidence['omitted_role_receipts'], 0)
-        self.assertNotIn('prior_verified_anchors', evidence)
-        self.assertNotIn('early_receipt_milestones', evidence)
+        # Identical user_goal and turn_user_prompt omits user_goal
+        same_prompt = final_gate._build_prompt(
+            '相同目标', [], receipts, [], '已完成', turn_user_prompt='相同目标',
+        )
+        same_payload = json.loads(same_prompt.split('\n\n', 1)[1])
+        self.assertEqual(set(same_payload), {'current_turn_user_request', 'model_final_reply'})
 
     def test_process_cleanup_preserves_interrupt_when_descendant_keeps_pipe(self):
         proc = Mock(pid=1234)
@@ -964,7 +798,7 @@ class FinalGateTests(unittest.TestCase):
         )
         self.assertEqual(complete, args['prompt'])
 
-    def test_build_prompt_enforces_execution_delivery_rule_for_short_choice_replies(self):
+    def test_build_prompt_preserves_short_choice_request_and_goal_without_receipts(self):
         prompt = final_gate._build_prompt(
             '本轮用户拍板选择：1. 选项 A 2. 认可。请按此决策延续并落地核心目标：实现职级路由并必须实测通过',
             [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '必须实测通过'}],
@@ -973,11 +807,12 @@ class FinalGateTests(unittest.TestCase):
             '已按选项 A 完成实现与测试。',
             turn_user_prompt='用户本轮拍板「1. 选项 A 2. 认可」并已触发实际编码/验证交付；对应核心目标：实现职级路由并必须实测通过',
         )
-        self.assertIn('执行交付轮', prompt)
-        self.assertIn('original_role_receipts', prompt)
-        self.assertIn('item_updates', prompt)
-        self.assertIn('passed', prompt)
+        self.assertIn('输入输出对齐核对门禁', prompt)
         self.assertIn('1. 选项 A 2. 认可', prompt)
+        payload = json.loads(prompt.split('\n\n', 1)[1])
+        self.assertNotIn('original_role_receipts', payload)
+        self.assertNotIn('acceptance_items', payload)
+        self.assertEqual(payload['model_final_reply'], '已按选项 A 完成实现与测试。')
 
     def test_partition_gate_issues_and_apply_non_blocking_separation(self):
         exec_issue = {'category': 'unmet_criterion', 'item_key': 'k1', 'reason': '漏做核心功能', 'action_required': 'needs_execution'}
@@ -1059,93 +894,32 @@ class FinalGateTests(unittest.TestCase):
                 self.assertEqual(rejected['advisory_notes'], accepted['advisory_notes'])
                 self.assertNotIn('advisory_only', rejected)
 
-    def test_build_prompt_first_principles_rules(self):
-        prompt = final_gate._build_prompt('实现导出并跑单测', [], [], [], '已完成导出并通过单测')
-        self.assertIn('核心需求不漏做', prompt)
-        self.assertIn('终态结果不造假', prompt)
-        self.assertIn('证据标准严格对齐用户要求', prompt)
-        self.assertIn('自动化单测、集成测试或隔离回放通过即视为充分证据', prompt)
-        self.assertIn('严禁以「只是模拟回放/缺少真实会话记录」为由打回', prompt)
-        self.assertIn('终态导向（不追究已修好的过程波折）', prompt)
-        self.assertIn('绝不判定为 hidden_failure', prompt)
-        self.assertIn('动作分流（硬隔离阻塞返工与非阻塞提醒）', prompt)
-        self.assertIn('needs_execution（阻塞返工）', prompt)
-        self.assertIn('needs_report_fix（非阻塞口径提醒）', prompt)
-        self.assertIn('needs_user_waiver（非阻塞人工前置提醒）', prompt)
-        self.assertIn('关键单测/回归/盲审/源码引用核对未通过', prompt)
-        self.assertIn('结单隐瞒终态报错或失败', prompt)
-        self.assertIn('如实披露阅读校准提醒或边界说明', prompt)
-        self.assertIn('严禁定性为 needs_execution 或要求重跑已通过的长耗时流程', prompt)
-        self.assertIn('是否回改原文仅是需要用户拍板的轻量取舍，则标为 needs_user_waiver', prompt)
-        self.assertIn('严禁仅因省略早期原始回执就重复质疑', prompt)
-        self.assertIn('最新回执显示回退或矛盾', prompt)
-
-    def test_build_prompt_requires_specialist_receipts_for_heavy_operations(self):
+    def test_build_prompt_input_vs_output_concise_guidance(self):
         prompt = final_gate._build_prompt(
-            '完成本机覆盖升级、服务重启和云端部署',
-            [],
-            [{'role': '1-2', 'seq': 2, 'changed_files': [], 'reply': '事后复检 /health 返回 HTTP 200'}],
-            [],
-            '@2-2 已完成打包构建、本机覆盖升级、服务重启和云端部署。',
+            '实现导出并跑单测',
+            [{'item_key': 'k1', 'text': '导出'}],
+            [{'role': 'coder', 'seq': 1, 'changed_files': ['a.py'], 'reply': 'done'}],
+            ['M a.py'],
+            '已完成导出并通过单测',
+            turn_user_prompt='实现纯 HUAWEI 方案',
         )
         guidance, payload = prompt.split('\n\n', 1)
-        receipt_rule = next(line for line in guidance.splitlines() if '重型操作取证' in line)
-        self.assertIn('用户本轮要求交付', receipt_rule)
-        self.assertIn('`coordinator_draft` 宣称本轮已完成', receipt_rule)
-        for operation in ('安装', '覆盖升级', '服务重启', '上线部署', '打包构建', '真机/浏览器端到端验证'):
-            self.assertIn(operation, receipt_rule)
-        self.assertIn('`original_role_receipts`', receipt_rule)
-        self.assertIn('对应专职执行角色完成该操作本身的原始执行回执', receipt_rule)
-        self.assertIn('命令及结果或可核验产物', receipt_rule)
-        self.assertIn('主控自述', receipt_rule)
-        self.assertIn('事后运行态健康复检', receipt_rule)
-        action_rule = next(line for line in guidance.splitlines() if '严禁降级为 needs_report_fix' in line)
-        self.assertIn('结单宣称已完成却缺少对应专职执行回执', action_rule)
-        self.assertIn('可自动化执行的操作尚未落地，必须返回 REJECT', action_rule)
-        self.assertIn('category 必须为 unmet_criterion', action_rule)
-        self.assertIn('action_required 必须为 needs_execution', action_rule)
-        self.assertIn('即使条目标记 requires_human=true', action_rule)
-        self.assertIn('只有在不存在重型操作交付要求或完成宣称时', guidance)
-        self.assertIn('纯问答或方案讨论仍可直接放行', guidance)
-        self.assertIn('根因明确的 1–2 文件局部小修仍按 Fast-Track 核对定向验证', guidance)
+        self.assertLess(len(guidance), 500)
+        self.assertIn('只对比用户原始输入', guidance)
+        self.assertIn('严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生', guidance)
+        self.assertIn('disclosed_blocker', guidance)
+        self.assertIn('needs_user_waiver', guidance)
+        self.assertIn('HUAWEI', guidance)
+        self.assertIn('HONOR', guidance)
+        self.assertIn('needs_execution', guidance)
         evidence = json.loads(payload)
-        self.assertEqual([receipt['role'] for receipt in evidence['original_role_receipts']], ['1-2'])
-        self.assertIn('@2-2 已完成打包构建', evidence['coordinator_draft'])
+        self.assertEqual(
+            set(evidence),
+            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+        )
+        self.assertEqual(evidence['model_final_reply'], '已完成导出并通过单测')
 
-    def test_heavy_operation_waiver_depends_on_three_evidence_conditions(self):
-        receipt = {
-            'role': 'qa', 'seq': 3, 'changed_files': [],
-            'reply': '构建退出码 0，Ran 5 tests OK。真机注册失败，原始输出为签名指纹不匹配，待提供正式签名包。',
-        }
-        draft = '构建和定向单测通过，真机实测因缺少正式签名包尚未完成。'
-        for marking in ({}, {'requires_human': False}, {'requires_human': True}):
-            for tier in ('light', 'full'):
-                with self.subTest(marking=marking, tier=tier):
-                    item = {'item_key': 'device-test', 'text': '真机端到端验证', **marking}
-                    diagnostics = {}
-                    prompt = final_gate._build_prompt(
-                        '请完成真机端到端验证', [item], [receipt], [], draft,
-                        gate_tier=tier, prompt_meta=diagnostics,
-                    )
-                    guidance, payload = prompt.split('\n\n', 1)
-                    waiver_rule = next(line for line in guidance.splitlines() if '重型操作仅在结单' in line)
-                    for condition in (
-                        '如实披露未完成及阻塞边界', '可自动化执行部分均已有通过证据',
-                        '剩余唯一缺口经原始尝试、报错或核查回执证实',
-                        '无法绕过的外部前置、本人确认或人工授权',
-                        '才将 action_required 设为 needs_user_waiver', '此判定不依赖 requires_human',
-                    ):
-                        self.assertIn(condition, waiver_rule)
-                    self.assertNotIn('对应条目 requires_human=true', guidance)
-                    self.assertIn('隐瞒终态失败、缺少原始核查证据或仍有可自主执行的验证，均须 REJECT / needs_execution', guidance)
-                    self.assertIn('结单宣称已完成却缺少对应专职执行回执', guidance)
-                    self.assertIn('human_or_env_waiver', diagnostics['active_rule_packs'])
-                    evidence = json.loads(payload)
-                    self.assertEqual(bool(evidence['acceptance_items'][0].get('requires_human')), marking.get('requires_human', False))
-                    self.assertIn(receipt['reply'], evidence['original_role_receipts'][0]['reply'])
-                    self.assertEqual(evidence['coordinator_draft'], draft)
-
-    def test_build_prompt_includes_user_confirmations_and_waiver_rules(self):
+    def test_build_prompt_includes_user_confirmations_only_when_non_empty(self):
         confirmations = [{
             'seq': 42,
             'role': '2-2',
@@ -1164,19 +938,16 @@ class FinalGateTests(unittest.TestCase):
             '已按用户确认豁免端侧明文抓包，三项任务收口完成。',
             user_confirmations=confirmations,
         )
-        guidance, payload = prompt.split('\n\n', 1)
-        self.assertIn('采信用户中途交互确认与豁免', guidance)
-        self.assertIn('`user_confirmations`', guidance)
-        self.assertIn('非 debuggable 灰包', guidance)
-        self.assertIn('needs_user_waiver', guidance)
-        evidence = json.loads(payload)
-        self.assertEqual(evidence['omitted_user_confirmations'], 0)
+        evidence = json.loads(prompt.split('\n\n', 1)[1])
         self.assertEqual(len(evidence['user_confirmations']), 1)
         self.assertEqual(evidence['user_confirmations'][0]['seq'], 42)
         self.assertEqual(
             evidence['user_confirmations'][0]['qa_pairs'][0]['answer'],
             '认可当前闭环证据，豁免端侧抓包直接结单',
         )
+        no_conf_prompt = final_gate._build_prompt('目标', [], [], [], '完成', user_confirmations=[])
+        no_conf_evidence = json.loads(no_conf_prompt.split('\n\n', 1)[1])
+        self.assertNotIn('user_confirmations', no_conf_evidence)
 
     def test_record_user_question_confirmation_and_orchestrator_waiver_pass(self):
         import threading
@@ -1330,20 +1101,48 @@ class FinalGateTests(unittest.TestCase):
         for prompt in action_prompts:
             self.assertFalse(teams.is_acceptance_query(prompt), prompt)
 
-    def test_build_prompt_pure_status_query_guidance(self):
-        prompt = final_gate._build_prompt(
-            '此前部署上线',
-            [{'item_key': 'k1', 'text': '历史验收项', 'required': True, 'status': 'pending'}],
-            [],
-            [],
-            '线上版本当前已是最新版，只读探针返回 200 OK。',
-            turn_user_prompt='线上新版现在是否已经生效？',
-        )
-        self.assertIn('先前部署或版本当前是否已上线/生效', prompt)
-        self.assertIn('基于只读探针/接口/日志事实如实汇报', prompt)
-        self.assertIn('不得苛求本轮新的部署执行回执', prompt)
+    def test_run_readonly_structured_call_supports_custom_schema_across_hosts(self):
+        custom_schema = {
+            'type': 'object',
+            'properties': {'verdict': {'type': 'string', 'enum': ['CLEAN', 'ALERT']}},
+            'required': ['verdict'],
+            'additionalProperties': False,
+        }
+        # 1) Codex custom schema
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_model_provider', return_value=None), \
+             patch.object(final_gate, '_run_process') as run_proc:
+            def _codex_exec(cmd, **kwargs):
+                schema = Path(cmd[cmd.index('--output-schema') + 1])
+                out = Path(cmd[cmd.index('-o') + 1])
+                self.assertEqual(json.loads(schema.read_text()), custom_schema)
+                out.write_text('{"verdict": "CLEAN"}')
+                return ''
+            run_proc.side_effect = _codex_exec
+            res = final_gate.run_readonly_structured_call(
+                {'host': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'},
+                '',
+                'review diff',
+                output_schema=custom_schema,
+            )
+        self.assertEqual(res, {'verdict': 'CLEAN'})
 
-    def test_classify_gate_mode_reviewed_light_eligible_and_blockers(self):
+        # 2) Claude custom schema
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=True), \
+             patch.object(final_gate, '_run_process', return_value=json.dumps({'structured_output': {'verdict': 'ALERT'}})) as run_proc:
+            res_c = final_gate.run_readonly_structured_call(
+                {'host': 'claude', 'model': 'sonnet', 'effort': 'medium'},
+                tmp,
+                'review diff',
+                output_schema=custom_schema,
+            )
+            cmd = run_proc.call_args.args[0]
+            self.assertEqual(json.loads(cmd[cmd.index('--json-schema') + 1]), custom_schema)
+        self.assertEqual(res_c, {'verdict': 'ALERT'})
+
+    def test_classify_gate_mode_binary_light_for_delivery_activity(self):
         cfg = teams.daily_dev_preset()
         base_ctx = {
             'executed_roles': ['2-1', '2-2', '1-2'],
@@ -1359,56 +1158,15 @@ class FinalGateTests(unittest.TestCase):
             'acceptance_items': [],
         }
         self.assertEqual(final_gate.classify_gate_mode(cfg, base_ctx), 'light')
-        two_unmet = [{'item_key': f'k{i}', 'required': True, 'status': 'pending'} for i in range(2)]
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, acceptance_items=two_unmet)), 'light')
-        three_unmet = [{'item_key': f'k{i}', 'required': True, 'status': 'pending'} for i in range(3)]
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, acceptance_items=three_unmet)), 'full')
-        # Heavy delivery requires full review even when independent review and verification passed.
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, heavy_delivery=True)), 'full')
-        # The same tier applies when independent review is missing or required items remain open.
-        self.assertEqual(
-            final_gate.classify_gate_mode(cfg, dict(base_ctx, heavy_delivery=True, has_independent_review=False)),
-            'full',
-        )
-        self.assertEqual(
-            final_gate.classify_gate_mode(
-                cfg,
-                dict(
-                    base_ctx,
-                    heavy_delivery=True,
-                    changed_files=['tatai/core/team_orchestrator.py'],
-                    changed_file_count=1,
-                    acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
-                ),
-            ),
-            'full',
-        )
         for blocker in (
             {'previous_rejection': True},
             {'explicit_full_verification': True},
             {'has_failure_signal': True},
         ):
             with self.subTest(blocker=blocker):
-                self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, **blocker)), 'full')
+                self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, **blocker)), 'light')
 
     def test_queued_local_install_non_blocking_guidance_and_separation(self):
-        prompt = final_gate._build_prompt(
-            '修复功能并打包验签、云端发布、本机安装',
-            [{'item_key': 'local_install', 'text': '覆盖安装 /Applications/Tower.app', 'required': True, 'status': 'pending'}],
-            [
-                {'seq': 1, 'role': '2-1', 'changed_files': [], 'reply': '单测全部通过；build-release-dmg.sh 与 codesign --verify --deep --strict 通过；云端发布 HTTP 200'},
-                {'seq': 2, 'role': '1-2', 'changed_files': [], 'reply': '检测到活跃多 Agent 会话，已按 --wait-idle --detach 后台排队等待收尾'},
-            ],
-            [],
-            '代码、单测、云端发布及客户端打包验签均已完成；本机安装已按升级守卫在后台排队等待活跃会话结束后自动执行，尚未完成本机安装与重启。',
-            turn_user_prompt='修复并发布上线和本机安装',
-        )
-        self.assertIn('本机客户端排队安装例外', prompt)
-        self.assertIn('codesign --verify --deep --strict', prompt)
-        self.assertIn('--wait-idle --detach', prompt)
-        self.assertIn('needs_user_waiver', prompt)
-        self.assertIn('needs_execution', prompt)
-
         queued_audit = {
             'verdict': 'REJECT',
             'summary': '其余已通过，本机安装排队等待其他活跃会话收尾',
@@ -1442,7 +1200,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertNotIn('advisory_only', blocked)
         self.assertEqual(len(blocked['hard_issues']), 1)
 
-    def test_fact_first_pure_query_skips_while_safety_redlines_enforce_full(self):
+    def test_fact_first_pure_query_skips_while_delivery_triggers_light(self):
         pure_query_drafts = (
             '结合当前仓库实际状态（V2.5 底座已上线）说明当前架构。',
             '历史流程梳理完毕，且云端已部署该能力。',
@@ -1464,16 +1222,14 @@ class FinalGateTests(unittest.TestCase):
                     'acceptance_items': [{'item_key': 'done', 'required': True, 'status': 'passed'}],
                 }), 'skip')
 
-        pending = [{'item_key': 'k1', 'required': True, 'status': 'pending'}]
         for label, ctx in (
-            ('unmet_required_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'acceptance_items': pending}),
-            ('executed_roles_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'executed_roles': ['ops']}),
-            ('turn_committed_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'turn_committed': True}),
-            ('turn_committed_without_counts', {'turn_committed': True}),
-            ('non_pure_query_false_completion_claim', {'pure_query': False, 'heavy_delivery': True}),
+            ('executed_roles', {'executed_roles': ['ops']}),
+            ('turn_committed', {'turn_committed': True}),
+            ('explicit_closing_request', {'explicit_closing_request': True}),
+            ('heavy_delivery_request', {'heavy_delivery_request': True}),
         ):
             with self.subTest(label=label):
-                self.assertEqual(final_gate.classify_gate_mode(self.cfg, ctx), 'full')
+                self.assertEqual(final_gate.classify_gate_mode(self.cfg, ctx), 'light')
 
     def test_status_questions_and_incidental_le_do_not_trigger_heavy_delivery_signal(self):
         for prompt in (
@@ -1501,7 +1257,7 @@ class FinalGateTests(unittest.TestCase):
             with self.subTest(**kwargs):
                 self.assertTrue(final_gate.has_heavy_delivery_signal(**kwargs))
 
-    def test_prior_verified_tree_snapshot_in_prompt_and_evaluate(self):
+    def test_prior_verified_tree_snapshot_not_forwarded_in_simplified_prompt(self):
         base_args = dict(
             user_goal='提交并收口本轮改动',
             items=[{'item_key': 'verify', 'required': True, 'status': 'passed', 'text': '单测通过'}],
@@ -1510,36 +1266,26 @@ class FinalGateTests(unittest.TestCase):
             draft='已完成提交并清理工作区。',
             turn_user_prompt='把上一轮验证好的改动提交收口',
         )
-        self.assertNotIn('同代码快照跨轮零改码收口规则', final_gate._build_prompt(**base_args))
-        self.assertNotIn('prior_verified_tree_snapshot', final_gate._build_prompt(**base_args, prior_verified_tree_snapshot={}))
-
         snapshot = {
             'head_sha': 'a' * 40,
             'tree_sha': 'b' * 40,
             'passed_gate_seq': 18,
-            'passed_summary': '摘要' * 400,
-            'passed_receipts': [f'回执-{i}-' + '详' * 400 for i in range(8)],
+            'passed_summary': '摘要',
+            'passed_receipts': ['回执'],
             'commit_only_closeout': True,
-            'extra_noise': 'should-be-dropped',
         }
         prompt = final_gate._build_prompt(**base_args, prior_verified_tree_snapshot=snapshot)
-        self.assertIn('【同代码快照跨轮零改码收口规则】', prompt)
-        self.assertIn('严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论', prompt)
-        self.assertIn('严禁谎称未执行的部署已完成', prompt)
         evidence = json.loads(prompt.split('\n\n')[-1])
-        trimmed = evidence['prior_verified_tree_snapshot']
-        self.assertEqual(set(trimmed), {
-            'head_sha', 'tree_sha', 'passed_gate_seq', 'passed_summary', 'passed_receipts', 'commit_only_closeout',
-        })
-        self.assertEqual(trimmed['head_sha'], 'a' * 40)
-        self.assertEqual(trimmed['tree_sha'], 'b' * 40)
-        self.assertEqual(trimmed['passed_gate_seq'], 18)
-        self.assertLessEqual(len(trimmed['passed_summary']), 500)
-        self.assertEqual(len(trimmed['passed_receipts']), 6)
-        self.assertTrue(all(len(entry) <= 300 for entry in trimmed['passed_receipts']))
-        self.assertTrue(trimmed['commit_only_closeout'])
+        self.assertNotIn('prior_verified_tree_snapshot', evidence)
+        self.assertNotIn('original_role_receipts', evidence)
+        self.assertEqual(
+            set(evidence),
+            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+        )
 
-        target = final_gate.resolve_gate_target(self.cfg, '/unused')
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_aiden_61_route', return_value=None, create=True):
+            target = final_gate.resolve_gate_target(self.cfg, '/unused')
         seen_prompts = []
 
         def execute(cmd, *, cwd, env, prompt, **kwargs):
@@ -1554,6 +1300,135 @@ class FinalGateTests(unittest.TestCase):
             result = final_gate.evaluate(target, '', **base_args, prior_verified_tree_snapshot=snapshot)
         self.assertEqual(result['verdict'], 'PASS')
         self.assertEqual(len(seen_prompts), 1)
-        self.assertIn('【同代码快照跨轮零改码收口规则】', seen_prompts[0])
         eval_evidence = json.loads(seen_prompts[0].split('\n\n')[-1])
-        self.assertEqual(eval_evidence['prior_verified_tree_snapshot'], trimmed)
+        self.assertNotIn('prior_verified_tree_snapshot', eval_evidence)
+
+    def test_explain_gate_mode_activity_always_returns_light_task_delivery(self):
+        base_ctx = {
+            'executed_roles': ['2-1', '2-2'],
+            'changed_files': ['tatai/core/engine.py', 'tatai/core/board.py', 'tests/test_engine.py'],
+            'changed_file_count': 4,
+            'changed_lines': 120,
+            'has_independent_review': True,
+            'has_heterogeneous_review': True,
+            'has_passing_verification': True,
+        }
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, base_ctx),
+            ('light', 'task_delivery'),
+        )
+        for extra in (
+            {'has_heterogeneous_review': False},
+            {'explicit_closing_request': True},
+            {'changed_files': ['tatai/core/final_gate.py']},
+            {'has_failure_signal': True},
+            {'heavy_delivery': True},
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    final_gate.explain_gate_mode(self.cfg, {**base_ctx, **extra}),
+                    ('light', 'task_delivery'),
+                )
+
+    def test_disclosed_blocker_separation_normalization_and_guards(self):
+        self.assertIn('disclosed_blocker', final_gate.ISSUE_ACTIONS)
+        self.assertIn('disclosed_blocker', final_gate.ADVISORY_ACTIONS)
+
+        unmet_blocker = {
+            'category': 'unmet_criterion',
+            'item_key': 'exp1',
+            'reason': '已实测但实验指标未达标，结单已诚实披露缺口并交由用户决策',
+            'action_required': 'disclosed_blocker',
+        }
+        scope_blocker = {
+            'category': 'scope_shrinkage',
+            'item_key': 'env1',
+            'reason': '外部来源全部失败已按约回滚并完整披露',
+            'action_required': 'disclosed_blocker',
+        }
+        hidden_blocker = {
+            'category': 'hidden_failure',
+            'item_key': 'h1',
+            'reason': '终态存在失败但未如实披露',
+            'action_required': 'disclosed_blocker',
+        }
+
+        # Legitimate disclosed_blocker goes to advisory without mutation
+        blocking, advisory = final_gate.partition_gate_issues([unmet_blocker, scope_blocker])
+        self.assertEqual(blocking, [])
+        self.assertEqual(advisory, [unmet_blocker, scope_blocker])
+
+        # hidden_failure + disclosed_blocker is forced to blocking needs_execution without mutating input
+        orig_hidden = dict(hidden_blocker)
+        blocking_h, advisory_h = final_gate.partition_gate_issues([unmet_blocker, hidden_blocker])
+        self.assertEqual(hidden_blocker, orig_hidden)
+        self.assertEqual(advisory_h, [unmet_blocker])
+        self.assertEqual(blocking_h, [{**hidden_blocker, 'action_required': 'needs_execution'}])
+
+        # forbid_disclosed_blocker=True forces all disclosed_blocker items to needs_execution
+        orig_unmet = dict(unmet_blocker)
+        blocking_f, advisory_f = final_gate.partition_gate_issues(
+            [unmet_blocker], forbid_disclosed_blocker=True,
+        )
+        self.assertEqual(unmet_blocker, orig_unmet)
+        self.assertEqual(advisory_f, [])
+        self.assertEqual(blocking_f, [{**unmet_blocker, 'action_required': 'needs_execution'}])
+
+        # apply_non_blocking_separation: pure disclosed_blocker -> PASS + advisory_only
+        for raw_verdict in ('PASS', 'REJECT'):
+            with self.subTest(raw_verdict=raw_verdict):
+                res = final_gate.apply_non_blocking_separation({
+                    **passing_verdict(),
+                    'verdict': raw_verdict,
+                    'hard_issues': [unmet_blocker],
+                })
+                self.assertEqual(res['verdict'], 'PASS')
+                self.assertTrue(res['advisory_only'])
+                self.assertEqual(res['hard_issues'], [])
+                self.assertEqual(res['advisory_notes'], [unmet_blocker])
+
+        # apply_non_blocking_separation: forbidden disclosed_blocker (hidden_failure or forbid flag) -> REJECT
+        for audit_in, forbid in (
+            ({**passing_verdict(), 'verdict': 'PASS', 'advisory_only': True, 'hard_issues': [hidden_blocker]}, False),
+            ({**passing_verdict(), 'verdict': 'REJECT', 'hard_issues': [hidden_blocker]}, False),
+            ({**passing_verdict(), 'verdict': 'PASS', 'advisory_only': True, 'hard_issues': [unmet_blocker]}, True),
+            ({**passing_verdict(), 'verdict': 'REJECT', 'hard_issues': [unmet_blocker]}, True),
+        ):
+            with self.subTest(audit_in=audit_in, forbid=forbid):
+                res = final_gate.apply_non_blocking_separation(audit_in, forbid_disclosed_blocker=forbid)
+                self.assertEqual(res['verdict'], 'REJECT')
+                self.assertNotIn('advisory_only', res)
+                self.assertEqual(len(res['hard_issues']), 1)
+                self.assertEqual(res['hard_issues'][0]['action_required'], 'needs_execution')
+
+        # _normalize_result: hidden_failure + disclosed_blocker on PASS flips to REJECT;
+        # unmet_criterion + disclosed_blocker on PASS stays PASS.
+        norm_hidden = final_gate._normalize_result({
+            **passing_verdict(),
+            'verdict': 'PASS',
+            'hard_issues': [hidden_blocker],
+        }, [])
+        self.assertEqual(norm_hidden['verdict'], 'REJECT')
+
+        norm_legit = final_gate._normalize_result({
+            **passing_verdict(),
+            'verdict': 'PASS',
+            'hard_issues': [unmet_blocker],
+        }, [])
+        self.assertEqual(norm_legit['verdict'], 'PASS')
+
+    def test_disclosed_blocker_guidance_and_rework_prompt_sanitization(self):
+        prompt = final_gate._build_prompt(
+            '安装新版并运行回归', [], [], [], '已完成安装并回滚异常分支',
+            gate_tier='light',
+        )
+        self.assertIn('disclosed_blocker', prompt)
+        self.assertIn('needs_user_waiver', prompt)
+        self.assertIn('needs_execution', prompt)
+
+        rework = teams.build_gate_rework_prompt({
+            'summary': 'disclosed_blocker unmet_criterion 仍待处理',
+            'hard_issues': [{'item_text': '指标检查', 'reason': 'disclosed_blocker 外部依赖超时'}],
+        })
+        self.assertNotIn('disclosed_blocker', rework)
+        self.assertIn('外部依赖超时', rework)

@@ -2150,3 +2150,30 @@ test('peach-cat preserves readable three-layer cards and neutral surfaces in bot
     }
   }
 });
+
+test('merged badge shows merge timestamp and updates when a newer merge completes', () => {
+  const firstAt = Math.floor(Date.now() / 1000) - 600;
+  const secondAt = Math.floor(Date.now() / 1000) - 60;
+  const task = {
+    session_id: 'merged-time',
+    worktree: {
+      managed_by_tower: true,
+      status: 'merged',
+      meta: {merged_target: 'p/xuefanggang/reader-report', merged_at: firstAt},
+      auto_merge: {state: 'merged', target_branch: 'p/xuefanggang/reader-report', at: firstAt},
+    },
+  };
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  const firstBadge = detail.findAll(matchesClass('worktree-auto-merge-success'))[0];
+  assert.match(firstBadge.textContent, /^已合回 p\/xuefanggang\/reader-report · (?:今天 |\d{2}-\d{2} )\d{2}:\d{2}$/);
+  assert.match(firstBadge.title || '', /^合回时间：/);
+
+  const firstText = firstBadge.textContent;
+  task.worktree.meta.merged_at = secondAt;
+  task.worktree.auto_merge.at = secondAt;
+  context.renderWorktreeDetail(task);
+  const secondBadge = detail.findAll(matchesClass('worktree-auto-merge-success'))[0];
+  assert.match(secondBadge.textContent, /^已合回 p\/xuefanggang\/reader-report · (?:今天 |\d{2}-\d{2} )\d{2}:\d{2}$/);
+  assert.notEqual(secondBadge.textContent, firstText);
+});

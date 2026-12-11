@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import threading
@@ -20,6 +21,10 @@ _VERIFIED = 'TOWER_DEPLOY_VERIFIED'
 _FAILED = 'TOWER_DEPLOY_FAILED'
 _DEFERRED = 'TOWER_DEPLOY_DEFERRED'
 _PENDING_INSTALL_FILE = 'pending-local-install.json'
+_LOCAL_INSTALL_RECEIPT_FILE = 'local-install-receipt.json'
+_RESTART_REATTACH_TIMEOUT = 120.0
+_RESTART_LOST_MESSAGE = '服务重启后部署失联，请核对后重试'
+_RESTART_INTERRUPTED_AFTER_INSTALL = '本机安装已完成并重启生效，但部署会话在重启后中断，请核对是否还有剩余发布步骤'
 _IMPLICIT_SOURCE = 'merged_since_deploy'
 _LOG = logging.getLogger(__name__)
 _HOSTS = {'codex', 'claude', 'antigravity', 'team'}
@@ -161,7 +166,7 @@ def _lease_keys(batch):
 
 
 def _runtime(board):
-    # Presence means that this process launched the turn and may authorize settlement.
+    # Presence means that this process launched or reattached the turn and may authorize settlement.
     return vars(board).setdefault('_worktree_deploy_batches', {})
 
 
@@ -284,9 +289,62 @@ def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
         )
 
 
+def _archive_settled_antigravity_deploy(board, batch):
+    """Archive completed Antigravity deployment run session(s) from the Gemini App sidebar.
+
+    Never archives running, blocked, or input-awaiting sessions; Tower board records stay intact.
+    """
+    from tatai.core.ids import UUID_TEXT
+    from tatai.hosts.antigravity.app import schedule_hide_background_conversation
+    from tatai.hosts.antigravity.state import active_antigravity_desktop_takeover, antigravity_waits
+
+    if not isinstance(batch, dict) or batch.get('state') != 'settled':
+        return
+    sids = list(dict.fromkeys(
+        sid for sid in (batch.get('run_session_id'), *(batch.get('run_session_ids') or ()))
+        if isinstance(sid, str) and sid
+    ))
+    if not sids:
+        return
+    to_archive = []
+    with board.lock:
+        sessions = getattr(board, 'sessions', None) or {}
+        followups = getattr(board, 'followups', None) or {}
+        waits = antigravity_waits(board)
+        for sid in sids:
+            task = sessions.get(sid)
+            if not isinstance(task, dict):
+                continue
+            if task.get('provider') != 'antigravity' or task.get('is_team_root'):
+                continue
+            if task.get('status') != 'completed' or task.get('status_pending'):
+                continue
+            fstate = followups.get(sid) or {}
+            if fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+                continue
+            if (task.get('desktop_awaiting_question')
+                    or waits.pending(sid, 'question')
+                    or waits.pending(sid, 'permission')
+                    or active_antigravity_desktop_takeover(board, sid)):
+                continue
+            native_id = task.get('native_session_id')
+            if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+                if sid.startswith('antigravity:'):
+                    tail = sid.split(':', 1)[1]
+                    if UUID_TEXT.fullmatch(tail):
+                        native_id = tail
+                elif UUID_TEXT.fullmatch(sid):
+                    native_id = sid
+            if isinstance(native_id, str) and UUID_TEXT.fullmatch(native_id):
+                to_archive.append(native_id)
+    for native_id in dict.fromkeys(to_archive):
+        schedule_hide_background_conversation(native_id, force=True)
+
+
 def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=None, pre_deploy_sync=None, deployed_commit=None,
             restart_lost=False, deferred_install=None):
     store = _store(board)
+    settled_batch = None
     with store._write() as conn:
         row = _read_integrator(store, conn, root)
         batch = _active_batch(row) if row else None
@@ -313,8 +371,12 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
         if deferred_install is not None:
             settled['deferred_install'] = deferred_install
         _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
+        if settled['state'] == 'settled':
+            settled_batch = settled
     with board.lock:
         _runtime(board).pop(batch_id, None)
+    if settled_batch is not None:
+        _archive_settled_antigravity_deploy(board, settled_batch)
     board.bump_event_seq()
     return True
 
@@ -1032,18 +1094,26 @@ def _same_repo_root(recorded, root):
         return recorded == str(root)
 
 
-def _read_pending_local_install(board, root):
+def _read_install_receipt(board, root, filename):
     data_dir = getattr(_store(board), 'data_dir', None)
     if not data_dir:
         return None
     try:
-        raw = (Path(data_dir) / _PENDING_INSTALL_FILE).read_text(encoding='utf-8')
+        raw = (Path(data_dir) / filename).read_text(encoding='utf-8')
         data = json.loads(raw)
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not _same_repo_root(data.get('repo_root'), root):
         return None
     return data
+
+
+def _read_pending_local_install(board, root):
+    return _read_install_receipt(board, root, _PENDING_INSTALL_FILE)
+
+
+def _read_local_install_receipt(board, root):
+    return _read_install_receipt(board, root, _LOCAL_INSTALL_RECEIPT_FILE)
 
 
 def _deferred_receipt(pending, *, status=None, source):
@@ -1070,6 +1140,76 @@ def _pending_matches_batch(pending, batch):
     except (ValueError, TypeError):
         return False
     return started_at >= floor_ts or completed_at >= floor_ts
+
+
+def _local_install_receipt_for_batch(board, root, batch):
+    receipt = _read_local_install_receipt(board, root)
+    return receipt if _pending_matches_batch(receipt, batch) else None
+
+
+def _install_receipt_pid_alive(receipt):
+    return receipt.get('status') == 'installing' and _pid_alive(receipt.get('pid'))
+
+
+def _is_tower_self_repo(root):
+    checkout = Path(root)
+    return (checkout / 'macos/scripts/install-app.sh').is_file() and (
+        checkout / 'tatai/core/worktree_integrator.py'
+    ).is_file()
+
+
+def _active_service_restart_checkpoint(state):
+    checkpoint = state.get('checkpoint')
+    if (state.get('status') != 'paused_checkpoint' or not isinstance(checkpoint, dict)
+            or checkpoint.get('kind') != 'service_restart'):
+        return False
+    until = checkpoint.get('auto_resume_until')
+    return type(until) in (int, float) and math.isfinite(until) and until > time.time()
+
+
+def _team_restart_resuming(sid):
+    from tatai.core import teams
+
+    if not teams.is_team_session(sid):
+        return False
+    state = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') or {}
+    return state.get('status') == 'running' or _active_service_restart_checkpoint(state)
+
+
+def _can_reattach_on_restart(board, root, batch, task):
+    from tatai.web.handlers import worktree as handlers
+
+    sid = batch.get('run_session_id')
+    if batch.get('state') != 'started' or not sid:
+        return False
+    receipt = _local_install_receipt_for_batch(board, root, batch) or {}
+    return (
+        receipt.get('status') == 'ok' or _install_receipt_pid_alive(receipt)
+        or _team_restart_resuming(sid)
+        or (bool(task) and handlers._deploy_turn_state(board, sid) == 'completed')
+        or _is_tower_self_repo(root)
+    )
+
+
+def _renew_or_reacquire_deploy_lease(store, root, batch):
+    if store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL):
+        return True
+    with store._write() as conn:
+        row = _read_integrator(store, conn, root)
+        current = _active_batch(row) if row else None
+        if (not current or current['batch_id'] != batch['batch_id'] or current['state'] != 'started'
+                or current['lease_acquired_at'] != batch['lease_acquired_at']):
+            return False
+        now = time.time()
+        store._cleanup_expired_leases_in_tx(conn, now, root)
+        lease = store._acquire_lease_in_tx(conn, root, 'deploy', batch['batch_id'], row['session_id'], now, _LEASE_TTL)
+        if lease is None:
+            return False
+        updated = {**current, 'lease_acquired_at': lease['acquired_at']}
+        meta = {**row['meta'], 'batches': [updated if item['batch_id'] == batch['batch_id'] else item
+                                          for item in _batches(row)]}
+        _save_integrator(store, conn, row, meta=meta)
+    return True
 
 
 def _detect_deferred_install(board, root, batch, final_answer):
@@ -1111,9 +1251,13 @@ def _settle_batch(board, row, batch):
         if handlers._native_codex_questions_pending(board, sid):
             raise worktree.WorktreeError('部署会话仍有待回答的问题')
         with board.lock:
-            submitted = (board.followups.get(sid) or {}).get('submitted_at')
+            followup = board.followups.get(sid) or {}
+            submitted = followup.get('submitted_at')
+            restart_resumed = followup.get('restart_resumed')
+            restart_recovered = (_runtime(board).get(batch_id) or {}).get('restart_recovered')
+            last_event = (board.sessions.get(sid) or {}).get('last_event')
         initial_submit = batch.get('deploy_submitted_at')
-        changed_turn = initial_submit and submitted and initial_submit != submitted
+        changed_turn = not restart_resumed and initial_submit and submitted and initial_submit != submitted
         if (handlers._deploy_turn_state(board, sid) != 'completed' or changed_turn
                 or not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)):
             raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
@@ -1125,6 +1269,12 @@ def _settle_batch(board, row, batch):
             detail = _deployment_final_answer(board, sid)
             raise worktree.WorktreeError('主干部署失败，请查看部署终答')
         final_answer = _deployment_final_answer(board, sid)
+        if (restart_recovered and not final_answer
+                and last_event in {'host_exited', 'host_idle_timeout', 'orphaned_cli_turn'}):
+            install = _local_install_receipt_for_batch(board, root, batch) or {}
+            raise worktree.WorktreeError(
+                _RESTART_INTERRUPTED_AFTER_INSTALL if install.get('status') == 'ok' else _RESTART_LOST_MESSAGE,
+            )
         deferred = _detect_deferred_install(board, root, batch, final_answer)
         if deferred is not None:
             if deferred.get('status') == 'waiting':
@@ -1214,6 +1364,23 @@ def inactive_deploy_children(board, *, rows=None):
     return inactive_ids - active_ids
 
 
+def settled_deploy_children(board, *, rows=None):
+    """Return run session IDs of integrator batches that completed cleanly (state == 'settled')."""
+    active_or_blocked = set()
+    settled = set()
+    for row in _store(board).list_repo_integrators() if rows is None else rows:
+        active_batch_id = row.get('active_batch_id')
+        for batch in _batches(row):
+            sids = [sid for sid in (batch.get('run_session_id'), *batch.get('run_session_ids', [])) if sid]
+            if active_batch_id and batch.get('batch_id') == active_batch_id:
+                active_or_blocked.update(sids)
+            elif batch.get('state') == 'settled':
+                settled.update(sids)
+            else:
+                active_or_blocked.update(sids)
+    return settled - active_or_blocked
+
+
 def reconcile_deployments(board, *, restarting=False):
     """Renew running leases and close completed, stopped or lost batches."""
     from tatai.core import teams
@@ -1232,17 +1399,33 @@ def reconcile_deployments(board, *, restarting=False):
                 sid = batch['run_session_id']
                 task = dict(board.sessions.get(sid) or {})
                 followup = dict((getattr(board, 'followups', {}) or {}).get(sid) or {})
-            if restarting or not runtime:
-                reason = '服务重启后部署失联，请核对后重试'
-                _finish(board, root, batch_id, error=reason, restart_lost=True)
+            if not runtime:
+                if (restarting and _can_reattach_on_restart(board, root, batch, task)
+                        and _renew_or_reacquire_deploy_lease(store, root, batch)):
+                    with board.lock:
+                        _runtime(board)[batch_id] = {
+                            'committing': False, 'launching': False, 'syncing': False,
+                            'restart_recovered': True, 'reattached_at': time.monotonic(),
+                        }
+                    continue
+                _finish(board, root, batch_id, error=_RESTART_LOST_MESSAGE, restart_lost=True)
                 if restarting:
-                    _settle_lost_team_turn(board, batch['run_session_id'], reason)
+                    _settle_lost_team_turn(board, sid, _RESTART_LOST_MESSAGE)
                 continue
             if not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL):
                 _finish(board, root, batch_id, error='发布租约已失效，请核对后重试')
                 continue
             if (runtime['committing'] or runtime.get('syncing') or runtime.get('stopping')
                     or runtime.get('check_after', 0) > time.monotonic()):
+                continue
+            if runtime.get('restart_recovered') and (not task or task.get('status_pending')):
+                if time.monotonic() - runtime['reattached_at'] > _RESTART_REATTACH_TIMEOUT:
+                    install = _local_install_receipt_for_batch(board, root, batch) or {}
+                    if not _install_receipt_pid_alive(install) and not _team_restart_resuming(sid):
+                        installed = install.get('status') == 'ok'
+                        reason = ('本机安装已完成并重启生效，但部署会话重启后未回报结束，请核对剩余发布步骤'
+                                  if installed else _RESTART_LOST_MESSAGE)
+                        _finish(board, root, batch_id, error=reason, restart_lost=not installed)
                 continue
             if not task:
                 if time.time() - (batch.get('synced_at') or batch['queued_at']) >= _LEASE_TTL:
@@ -1259,8 +1442,13 @@ def reconcile_deployments(board, *, restarting=False):
                 continue
             if turn_state != 'completed':
                 detail = task.get('error_detail') or task.get('error') or followup.get('error')
-                error = ('主仓排查失败或已停止，请查看批次结果' if _is_troubleshoot(batch)
-                         else '主干部署未通过验收或已停止，请查看批次结果')
+                if _is_troubleshoot(batch):
+                    error = '主仓排查失败或已停止，请查看批次结果'
+                elif (runtime.get('restart_recovered')
+                      and (_local_install_receipt_for_batch(board, root, batch) or {}).get('status') == 'ok'):
+                    error = _RESTART_INTERRUPTED_AFTER_INSTALL
+                else:
+                    error = '主干部署未通过验收或已停止，请查看批次结果'
                 _finish(board, root, batch_id, error=error, error_detail=detail)
                 continue
             with board.lock:
@@ -1290,6 +1478,7 @@ def reconcile_deployments(board, *, restarting=False):
 
 def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, exited_dead=False):
     bumped = False
+    settled_batch = None
     with store._write() as conn:
         current_row = _read_integrator(store, conn, root)
         if not current_row:
@@ -1355,6 +1544,7 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                         fields['last_deployed_commit'] = current_batch['target_commit']
                 _save_integrator(store, conn, current_row, **fields)
                 _update_sources(store, conn, updated_row, updated_batch)
+                settled_batch = updated_batch
                 bumped = True
             elif status in {'blocked', 'failed'} and current_deferred.get('status') != status:
                 updated_deferred = {**current_deferred, **pending}
@@ -1369,6 +1559,8 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                 _save_integrator(store, conn, current_row, meta=new_meta)
                 _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
                 bumped = True
+    if settled_batch is not None:
+        _archive_settled_antigravity_deploy(board, settled_batch)
     if bumped:
         board.bump_event_seq()
 

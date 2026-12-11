@@ -474,9 +474,9 @@ class AntigravityTranscriptAndArchiveTests(unittest.TestCase):
             urlopen.return_value.__enter__.return_value.status = 200
             self.assertTrue(app.unhide_background_conversation(OTHER_NATIVE))
         request = urlopen.call_args.args[0]
-        self.assertTrue(request.full_url.endswith('/product.v1.ConversationService/UpdateConversation'))
+        self.assertTrue(request.full_url.endswith(app._ARCHIVE_RPC_ANNOTATIONS_PATH))
         self.assertEqual(json.loads(request.data), {
-            'conversationId': OTHER_NATIVE, 'annotations': {'archived': False},
+            'cascadeId': OTHER_NATIVE, 'annotations': {'archived': False}, 'mergeAnnotations': True,
         })
         self.assertNotIn(OTHER_NATIVE, archived)
 

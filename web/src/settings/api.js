@@ -109,6 +109,22 @@ export function saveAppPrefs(net, payload) {
   return requestJson(net, '/api/admin/app-prefs', {method: 'PUT', body: payload});
 }
 
+export function fetchAdminUpdate(net, options = {}) {
+  return requestJson(net, '/api/admin/update', {...options, method: 'GET'});
+}
+
+export function checkAdminUpdate(net) {
+  return requestJson(net, '/api/admin/update/check', {method: 'POST', body: {}, timeoutMs: 35000});
+}
+
+export function applyAdminUpdate(net, payload = {}) {
+  return requestJson(net, '/api/admin/update/apply', {method: 'POST', body: payload, timeoutMs: 30000});
+}
+
+export function saveAdminUpdateSettings(net, payload) {
+  return requestJson(net, '/api/admin/update/settings', {method: 'PUT', body: payload});
+}
+
 // ----- Permissions & Antigravity Transport ---------------------------------------------------------------
 
 export function fetchPermissionsSettings(net) {

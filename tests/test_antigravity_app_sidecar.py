@@ -1351,6 +1351,15 @@ class NewConversationTitleTests(unittest.TestCase):
         self.assertNotIn('--title=bad; rm -rf /', seen[-1])
         self.assertFalse(any(arg.startswith('--title=') for arg in seen[-1]))
 
+        # Chinese / board-aligned titles with @mention and #slot are accepted cleanly.
+        aligned = '修复移动端断连重连问题 · @3-1#slot2'
+        sidecar_worker.execute_job(dict(job, title=aligned), ['agentapi'], True, run=run)
+        self.assertIn(f'--title={aligned}', seen[-1])
+        self.assertEqual(
+            sidecar_worker.sanitize_title('<tag>修复 a/b; 问题\n第二行'),
+            '修复 a b 问题 第二行',
+        )
+
 
 
 if __name__ == '__main__':

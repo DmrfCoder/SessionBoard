@@ -6,6 +6,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 import os
 import re
 import shlex
@@ -460,12 +461,15 @@ class _PolicyGuard:
     entry_turn: tuple | None = None
     entry_prompt: str | None = None
     entry_retry_prompt: str | None = None
+    unsettled_entry_prompt: str | None = None
+    unsettled_entry_turn: tuple | None = None
     consecutive_stop_blocks: int = 0
     same_reason_stop_blocks: int = 0
     last_stop_reason: str | None = None
     consecutive_pretool_denies: int = 0
     same_reason_pretool_denies: int = 0
     last_pretool_reason: str | None = None
+    last_pretool_deny_at: float | None = None
     pretool_fused: bool = False
     stop_blocked_after_tool_deny: bool = False
     had_tool_progress: bool = False
@@ -481,6 +485,7 @@ class _PolicyGuard:
         self.consecutive_pretool_denies = 0
         self.same_reason_pretool_denies = 0
         self.last_pretool_reason = None
+        self.last_pretool_deny_at = None
 
     def reset_blocks(self):
         self.reset_stop_blocks()
@@ -490,14 +495,28 @@ class _PolicyGuard:
         self.reset_blocks()
         self.had_tool_progress = True
 
-    def pretool_block_warning(self, reason, *, tightened):
+    def pretool_block_warning(self, reason, *, tightened, started_at=None):
         reason_key = _fingerprint(' '.join(reason.split()))
+        # Parallel tool calls from one model step (e.g. Promise.all in a single exec batch)
+        # can arrive concurrently before the model has seen the first denial. Keep denying
+        # those overlapping siblings without counting them as a retry streak or tripping the fuse.
+        if (
+            started_at is not None
+            and self.last_pretool_deny_at is not None
+            and started_at <= self.last_pretool_deny_at
+            and self.last_pretool_reason == reason_key
+            and self.consecutive_pretool_denies > 0
+        ):
+            self.had_tool_progress = False
+            self.context_injected_since_block = False
+            return None
         self.consecutive_pretool_denies += 1
         if self.last_pretool_reason == reason_key:
             self.same_reason_pretool_denies += 1
         else:
             self.last_pretool_reason = reason_key
             self.same_reason_pretool_denies = 1
+        self.last_pretool_deny_at = monotonic()
         self.had_tool_progress = False
         self.context_injected_since_block = False
         same_limit, total_limit = (2, 2) if tightened else (3, 4)
@@ -524,6 +543,8 @@ class _PolicyGuard:
     def start_turn(self):
         self.clear_entry_recovery()
         self.entry_degraded = False
+        self.unsettled_entry_prompt = None
+        self.unsettled_entry_turn = None
         self.awaiting_new_turn_after_stop = False
         self.pretool_fused = False
         self.had_tool_progress = False
@@ -565,6 +586,8 @@ class _PolicyGuard:
         self.entry_degraded = False
         self.entry_degraded_retryable = False
         self.entry_retry_prompt = None
+        self.unsettled_entry_prompt = None
+        self.unsettled_entry_turn = None
         self.initial_prompt_entry_settled = True
         self.awaiting_new_turn_after_stop = False
         if context or recovered:
@@ -726,13 +749,93 @@ def _prompt_entry_event(provider):
 def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id, cwd='', prompt='',
                        archive_mode='coordinator_write', is_coordinator=True, model='') -> dict:
     """Retry policy lookup through the worker's normal prompt-entry path."""
-    return request_policy(board, {
+    probe_event = {
         'hook_event_name': _prompt_entry_event(provider),
         'provider': provider, 'session_id': session_id, 'root_board_sid': session_id,
         'team_root_session_id': root_session_id, 'team_role_id': role_id,
         'is_coordinator': bool(is_coordinator), 'archive_mode': archive_mode,
         'cwd': cwd, 'prompt': prompt, 'model': model,
-    })
+    }
+    key = _session_key(probe_event)
+    with board.lock:
+        guards = getattr(board, '_hook_policy_guard', {})
+        for (guard_key, _ext_id), guard in guards.items():
+            if guard_key != key:
+                continue
+            if not (guard.entry_degraded or not guard.initial_prompt_entry_settled):
+                continue
+            if guard.unsettled_entry_prompt:
+                probe_event['prompt'] = guard.unsettled_entry_prompt
+            if guard.unsettled_entry_turn:
+                turn_field, turn_val = guard.unsettled_entry_turn
+                probe_event[turn_field] = turn_val
+            if guard.entry_degraded:
+                probe_event['entry_policy_degraded'] = True
+            break
+    return request_policy(board, probe_event)
+
+
+def notify_codex_sync_question_answer(board, session_id, question_group, cleaned_answers) -> dict:
+    """Forward a synchronous Codex `request_user_input` answer to prompt-entry hooks before resuming the tool call."""
+    if not session_id or not isinstance(question_group, dict) or not isinstance(cleaned_answers, dict):
+        return {}
+    if question_group.get('kind') == 'async':
+        return {}
+    questions = question_group.get('questions') or []
+    replies = []
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        qid = item.get('id')
+        if qid not in cleaned_answers:
+            continue
+        raw_val = cleaned_answers[qid]
+        ans_text = ', '.join(str(x) for x in raw_val) if isinstance(raw_val, list) else str(raw_val)
+        replies.append({
+            'questionItemId': qid,
+            'question': item.get('question') or '',
+            'answer': ans_text,
+        })
+    if not replies:
+        return {}
+    reply_prompt = (
+        '<send_user_message_question_reply>\n'
+        + json.dumps(replies, ensure_ascii=False)
+        + '\n</send_user_message_question_reply>'
+    )
+    with board.lock:
+        task = dict(board.sessions.get(session_id) or {})
+    event = {
+        'hook_event_name': 'UserPromptSubmit',
+        'provider': 'codex',
+        'session_id': session_id,
+        'native_session_id': task.get('native_session_id') or session_id,
+        'prompt': reply_prompt,
+        'cwd': task.get('cwd'),
+        'turn_id': question_group.get('turn_id'),
+    }
+    try:
+        return request_policy(board, event)
+    except Exception:
+        return {}
+
+
+def answer_codex_bridge_question(board, session_id, bridge, payload):
+    """Answer a Codex AppServerBridge question and sync blocking answers to prompt-entry hooks first."""
+    fn = bridge.answer_question
+    try:
+        import inspect
+        accepts_cb = 'before_sync_reply' in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        accepts_cb = False
+    if accepts_cb:
+        return fn(
+            payload,
+            before_sync_reply=lambda group, cleaned: notify_codex_sync_question_answer(
+                board, session_id, group, cleaned,
+            ),
+        )
+    return fn(payload)
 
 
 def _dictionary(value):
@@ -843,7 +946,7 @@ class _ExtensionResult:
     available: bool = False
 
 
-def _extension_result(response, payload, guard, *, legacy, enforce, local_block, fail_closed):
+def _extension_result(response, payload, guard, *, legacy, enforce, local_block, fail_closed, started_at=None):
     name = payload['hook_event_name']
     response = _dictionary(response)
     output = response.get('output', response)
@@ -908,7 +1011,7 @@ def _extension_result(response, payload, guard, *, legacy, enforce, local_block,
             elif name == 'PreToolUse':
                 if guard.pretool_fused:
                     return _ExtensionResult(contexts, receipt, reasons, available=available)
-                warning = guard.pretool_block_warning(reason, tightened=tightened)
+                warning = guard.pretool_block_warning(reason, tightened=tightened, started_at=started_at)
                 consecutive_denials = guard.consecutive_pretool_denies
                 fused = bool(warning)
             elif name == 'Stop':
@@ -921,7 +1024,7 @@ def _extension_result(response, payload, guard, *, legacy, enforce, local_block,
             reasons.extend(external_reasons)
     elif name == 'Stop' and available and not reasons:
         guard.reset_stop_blocks()
-    elif name == 'PreToolUse' and not enforce:
+    elif name == 'PreToolUse' and available and not enforce:
         guard.reset_pretool_denies()
     return _ExtensionResult(contexts, receipt, reasons, stop_reason, warning,
                             reason_summary, consecutive_denials, fused, available)
@@ -1065,6 +1168,8 @@ def request_policy(board, event, *, require_response=False):
                 calls.append((extension, guard, guard.entry_generation, timeout, subscribed, jit_request))
             turn_guards.append((guard, guard.entry_generation))
 
+    request_started_at = monotonic()
+
     def evaluate(call):
         extension, guard, generation, timeout, subscribed, jit_request = call
         recovered = _recover_entry(board, extension, jit_request, guard, generation) if jit_request else []
@@ -1074,8 +1179,13 @@ def request_policy(board, event, *, require_response=False):
         with board.lock:
             if enforce:
                 request['enforce'] = True
-            elif ((name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded
-                  and guard.entry_generation == generation):
+            elif (
+                event.get('entry_policy_degraded') is True
+                or (
+                    (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded
+                    and guard.entry_generation == generation
+                )
+            ):
                 request['entry_policy_degraded'] = True
         transport = _transport_result(_request_extension(extension, request))
         with board.lock:
@@ -1084,6 +1194,7 @@ def request_policy(board, event, *, require_response=False):
                 transport.data, payload, guard if same_turn else _PolicyGuard(),
                 legacy=extension.id is None, enforce=enforce,
                 local_block=local_block, fail_closed=fail_closed,
+                started_at=request_started_at,
             )
             failure = _entry_failure(transport) if name in _ENTRY_EVENTS and not reply.available else None
             if failure:
@@ -1097,6 +1208,11 @@ def request_policy(board, event, *, require_response=False):
                     guard.entry_degraded = True
                     guard.entry_degraded_retryable = failure.retryable
                     guard.awaiting_new_turn_after_stop = False
+                    retry_prompt = payload.get('prompt') or guard.entry_retry_prompt
+                    if isinstance(retry_prompt, str) and retry_prompt.strip():
+                        guard.unsettled_entry_prompt = retry_prompt
+                    if guard.entry_turn is not None:
+                        guard.unsettled_entry_turn = guard.entry_turn
             if reply.consecutive_denials >= 2 or reply.fused:
                 _record_policy_diagnostic(
                     board, extension.id, payload, kind='consecutive_block', reason=reply.reason_summary,
@@ -1112,10 +1228,15 @@ def request_policy(board, event, *, require_response=False):
         evaluated = [evaluate(call) for call in calls]
 
     results = []
+    guard_progress_ok = {}
     for call, (recovered, reply) in zip(calls, evaluated):
         if recovered:
             results.append(_ExtensionResult(recovered, None, []))
         results.append(reply)
+        guard_obj = call[1]
+        subscribed = call[4]
+        if name == 'PreToolUse' and subscribed and not reply.available:
+            guard_progress_ok[id(guard_obj)] = False
         if reply.warning:
             print(
                 f'[hook-policy] WARNING: {reply.warning} session_id={payload["session_id"]!r} '
@@ -1133,7 +1254,7 @@ def request_policy(board, event, *, require_response=False):
         for guard, generation in turn_guards:
             if guard.entry_generation != generation:
                 continue
-            if name == 'PreToolUse' and not blocked:
+            if name == 'PreToolUse' and not blocked and guard_progress_ok.get(id(guard), True):
                 guard.tool_progress()
             elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
                 guard.finish_turn()

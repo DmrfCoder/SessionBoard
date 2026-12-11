@@ -92,7 +92,7 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
                 })
                 self.assertEqual(mode, 'skip', prompt)
 
-    def test_discussion_bypasses_historical_wording_but_preserves_fail_up(self):
+    def test_discussion_bypasses_historical_wording_and_routes_binary_modes(self):
         context = {
             'discussion_or_planning': True,
             'heavy_delivery_request': False,
@@ -100,15 +100,28 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             'prior_tree_verified': True,
         }
         self.assertEqual(final_gate.explain_gate_mode(self.cfg, context), ('skip', 'discussion_or_planning'))
-        for signal, reason in (
-            ('heavy_delivery_request', 'fail_up_heavy_delivery'),
-            ('has_evidenced_heavy_delivery', 'fail_up_heavy_delivery'),
-            ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
-            ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
-            ('has_failure_signal', 'fail_up_failure'),
+        for signal in (
+            'has_evidenced_heavy_delivery',
+            'has_unbacked_heavy_claim',
+            'has_skip_or_warning_signal',
+            'has_failure_signal',
+            'has_delivery_activity',
         ):
             with self.subTest(signal=signal):
-                self.assertEqual(final_gate.explain_gate_mode(self.cfg, {**context, signal: True}), ('full', reason))
+                self.assertEqual(
+                    final_gate.explain_gate_mode(self.cfg, {**context, signal: True}),
+                    ('skip', 'discussion_or_planning'),
+                )
+        for signal in ('heavy_delivery_request', 'has_task_imperative', 'explicit_closing_request'):
+            with self.subTest(signal=signal):
+                self.assertEqual(
+                    final_gate.explain_gate_mode(self.cfg, {**context, signal: True}),
+                    ('light', 'task_delivery'),
+                )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, {'has_delivery_activity': True}),
+            ('light', 'task_delivery'),
+        )
 
     def test_real_delivery_and_execution_requests_remain_strict(self):
         execution_prompts = (
@@ -132,7 +145,7 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             ['必须完成全链路开发并验证'],
         )
 
-        # Heavy delivery request helper & zero-activity hallucinated-execution detection
+        # Heavy delivery request helper & binary light gate routing for actionable delivery requests
         self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt='请修复并部署'))
         self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt='把1到4大都落地并部署'))
         self.assertFalse(final_gate.has_heavy_delivery_request(turn_user_prompt='请修复并部署', pure_query=True))
@@ -141,7 +154,7 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             user_goal='本轮用户指令为继续执行，请延续此前的核心目标与验收要求：把1到4大都落地并部署',
         ))
         self.assertEqual(
-            final_gate.classify_gate_mode(self.cfg, {
+            final_gate.explain_gate_mode(self.cfg, {
                 'executed_roles': [],
                 'changed_files': [],
                 'workspace_changed': False,
@@ -152,7 +165,7 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
                 'heavy_delivery': True,
                 'acceptance_items': [],
             }),
-            'full',
+            ('light', 'task_delivery'),
         )
 
     def test_bounded_receipts_milestones_and_prompt_preserve_metadata_cleanly(self):
@@ -215,22 +228,28 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
         self.assertLessEqual(len(milestones[0]['model']), 40)
         self.assertNotIn('model', milestones[1])
 
-        for tier in ('light', 'full'):
-            with self.subTest(tier=tier):
-                prompt = final_gate._build_prompt(
-                    '使用 Claude Opus 执行重构',
-                    [],
-                    [enriched],
-                    [],
-                    '重构完成并已自检。',
-                    turn_user_prompt='请按指定模型完成实现',
-                    gate_tier=tier,
-                )
-                guidance, raw_evidence = prompt.split('\n\n', 1)
-                self.assertIn('不得仅因回执正文未重复写出模型名而驳回', guidance)
-                evidence = json.loads(raw_evidence)
-                self.assertEqual(evidence['original_role_receipts'][0]['host'], 'claude')
-                self.assertEqual(evidence['original_role_receipts'][0]['effective_level'], '2-1')
+        prompt_meta = {}
+        prompt = final_gate._build_prompt(
+            '使用 Claude Opus 执行重构',
+            [{'item_key': 'k1', 'text': '必须重构'}],
+            [enriched],
+            [' M tatai/core/teams.py'],
+            '重构完成并已自检。',
+            turn_user_prompt='请按指定模型完成实现',
+            gate_tier='light',
+            prompt_meta=prompt_meta,
+        )
+        guidance, raw_evidence = prompt.split('\n\n', 1)
+        self.assertIn('输入输出对齐核对门禁', guidance)
+        self.assertIn('严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生', guidance)
+        evidence = json.loads(raw_evidence)
+        self.assertEqual(evidence, {
+            'current_turn_user_request': '请按指定模型完成实现',
+            'user_goal': '使用 Claude Opus 执行重构',
+            'model_final_reply': '重构完成并已自检。',
+        })
+        self.assertEqual(prompt_meta['active_rule_packs'], [])
+        self.assertEqual(prompt_meta['ledger_chars'], 0)
 
     def test_superseded_goal_acceptance_isolation(self):
         items = [

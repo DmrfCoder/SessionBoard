@@ -341,7 +341,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             p_coord, _ = teams.build_worker_prompt_with_delta(
                 sid, cfg_obj, coord_role, '排查核心问题', allow_delegation=True, is_coordinator=True, data_dir=self.data,
             )
-            self.assertIn('派发只读调研或排障工单时，只写核心待证问题、明确停止条件与已知关键路径/档案锚点', p_coord)
+            self.assertIn('mode="research" 仅静态只读（待证问题/停止条件/锚点）', p_coord)
             self.assertNotIn('回执纪律（铁证即止 + 精简回传）', p_coord)
 
         # 2) ALL non-coordinator sub-workers (`1-2`, `2-1`, `2-2` as child, `researcher`, `ops`, `reviewer`, `operator`, `qa`, custom)
@@ -464,7 +464,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         p_coord_on, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, by_id['lead'], '安排回测', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        self.assertIn('排障与回测员（@ops）默认采用中等思考深度（medium）以加快部署与测试轮询；仅在极复杂多服务根因排障时按单临时指定 effort="high"。', p_coord_on)
+        self.assertIn('@ops 默认 effort="medium"，深层排障才用 "high"。', p_coord_on)
 
         # Disabled `ops` omits the hint cleanly
         cfg_ops_off = json.loads(json.dumps(cfg))
@@ -472,13 +472,13 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         p_coord_off, _ = teams.build_worker_prompt_with_delta(
             sid, cfg_ops_off, by_id['lead'], '安排回测', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        self.assertNotIn('排障与回测员（@ops）默认采用中等思考深度（medium）', p_coord_off)
+        self.assertNotIn('@ops 默认 effort="medium"', p_coord_off)
 
         # Non-coordinator role omits coordinator hint even if allow_delegation=True
         p_non_coord, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, by_id['coder'], '写代码', allow_delegation=True, is_coordinator=False, data_dir=self.data,
         )
-        self.assertNotIn('排障与回测员（@ops）默认采用中等思考深度（medium）', p_non_coord)
+        self.assertNotIn('@ops 默认 effort="medium"', p_non_coord)
         self.assertNotIn('禁止主控代跑终验取证', p_non_coord)
 
     def test_coordinator_anti_proxy_discipline_operator_fallback_and_v7_v3_migration(self):
@@ -588,13 +588,15 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(k_tiered['operator']['prompt'], custom_t_op_p)
 
     def test_final_gate_medium_v1_migration_preserves_customizations(self):
-        # 1) The new default and legacy daily-dev both use medium effort
+        # 1) The new default and legacy daily-dev both use low effort & max_rejections=1
         fresh = teams.load_catalog(self.data)
         self.assertEqual([p['id'] for p in fresh['presets']], ['tiered-dev'])
         self.assertEqual(len(fresh['roles']), 9)
-        self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'medium')
+        self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'low')
+        self.assertEqual(fresh['presets'][0]['final_gate']['max_rejections'], 1)
         daily = teams.validate_team_config(teams.daily_dev_preset())
-        self.assertEqual(daily['final_gate']['effort'], 'medium')
+        self.assertEqual(daily['final_gate']['effort'], 'low')
+        self.assertEqual(daily['final_gate']['max_rejections'], 1)
 
         restored = teams.reset_seed_catalog(self.data)
         self.assertEqual(restored['presets'], fresh['presets'])
@@ -602,11 +604,11 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         catalog = {'daily-dev': daily, 'tiered-dev': teams.validate_team_config(teams.tiered_dev_preset())}
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
             marker = db.execute(
-                "SELECT value FROM team_meta WHERE key='seed_final_gate_medium_v1'"
+                "SELECT value FROM team_meta WHERE key='seed_final_gate_low_v1'"
             ).fetchone()
         self.assertEqual(marker, ('1',))
 
-        # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' migrate to 'medium'
+        # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' / 'medium' migrate to 'low' & 1
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             for order, (pid, preset) in enumerate(catalog.items(), start=-1):
                 old_preset = dict(preset, final_gate={
@@ -615,11 +617,13 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                 })
                 db.execute("INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)",
                            (pid, json.dumps(old_preset), order))
-            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_final_gate_medium_v1', 'seed_final_gate_low_v1')")
 
         migrated = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
-        self.assertEqual(migrated['daily-dev']['final_gate']['effort'], 'medium')
-        self.assertEqual(migrated['tiered-dev']['final_gate']['effort'], 'medium')
+        self.assertEqual(migrated['daily-dev']['final_gate']['effort'], 'low')
+        self.assertEqual(migrated['daily-dev']['final_gate']['max_rejections'], 1)
+        self.assertEqual(migrated['tiered-dev']['final_gate']['effort'], 'low')
+        self.assertEqual(migrated['tiered-dev']['final_gate']['max_rejections'], 1)
 
         # 3) Customized built-ins (host/model/enabled changed) and custom presets MUST keep 'xhigh'
         custom_builtin = json.loads(json.dumps(catalog['daily-dev']))
@@ -632,7 +636,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         user_preset['final_gate'].update(host='auto', model='', enabled=True, effort='xhigh')
 
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
-            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_final_gate_medium_v1', 'seed_final_gate_low_v1')")
             db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(custom_builtin),))
             db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(custom_model_builtin),))
             db.execute(
@@ -784,14 +788,14 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         p_first, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, by_id['2-2'], '查看当前端口配置', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        self.assertIn('1–2 条轻量只读命令即可核清的状态/配置核查', p_first)
-        self.assertIn('并发拆多张 @1-2 mode="research" 分片', p_first)
+        self.assertIn('已知事实/1–2 条只读轻查直接答零派单', p_first)
+        self.assertIn('长日志/外部会话/跨仓查证派 @1-2（mode="research" 只读或 mode="ops" 取证，可并发）', p_first)
 
         p_arch, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, by_id['3-1'], '接管多模块重构', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        self.assertIn('将串行波次压平在 2–3 波', p_arch)
-        self.assertIn('与 @1-2 mode="ops" 回归验证在同一波并发派出', p_arch)
+        self.assertIn('均衡并发拆派 @2-1 编码分片', p_arch)
+        self.assertIn('测试适配/UI微调/单模块小改与常规 ops 交 @1-2', p_arch)
 
         # Custom entry/coordinator mentions resolve dynamically inside 架构总控协议.
         custom_cfg = {
@@ -810,7 +814,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         p_custom, _ = teams.build_worker_prompt_with_delta(
             sid, custom_cfg, custom_cfg['roles'][0], '统筹重构', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        self.assertIn('收到 @triage-lead 升级交棒后', p_custom)
+        self.assertIn('收到 @triage-lead 升级交棒或点名后', p_custom)
         self.assertIn('@senior-dev 编码分片', p_custom)
         self.assertIn('@scout mode="research" 分片调研', p_custom)
 
@@ -822,18 +826,18 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         sid = 'p-v8-rework-review-001'
         teams.enable_team_session(sid, tiered, data_dir=self.data)
 
-        # 1) Universal coordinator delegation rule item 6 + @3-1 architect policy enforce upfront evidence & merged rework
+        # 1) Universal coordinator delegation rule & @3-1 architect policy enforce upfront evidence & merged rework
         for cfg_obj, coord_role in ((daily, daily_by_id['lead']), (tiered, tiered_by_id['3-1'])):
             p_coord, _ = teams.build_worker_prompt_with_delta(
                 sid, cfg_obj, coord_role, '实现并部署', allow_delegation=True, is_coordinator=True, data_dir=self.data,
             )
-            self.assertIn('派发编码、部署或收口验证工单时，前置写明本单必交的测试命令与原始证据要求', p_coord)
-            self.assertIn('回答纯状态查询时如实区分历史已生效状态与本轮新执行动作', p_coord)
+            self.assertIn('前置验收命令', p_coord)
+            self.assertIn('集中返修', p_coord)
 
         p_arch, _ = teams.build_worker_prompt_with_delta(
             sid, tiered, tiered_by_id['3-1'], '统筹返修', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        for rule in ('必交验收命令与实测证据要求', '合并为一张返修工单一次性闭环'):
+        for rule in ('任务与必交验收命令', 'verify="targeted"（改码/集中返修默认）'):
             self.assertEqual(p_arch.count(rule), 1)
 
         # 2) Compact git diff / scoped review discipline & PASS/REVISE verdict budget
@@ -922,18 +926,15 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         )
         arch_proto = p_arch.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '<tower-spec>...</tower-spec>',
-            '文件/分片边界、核心接口与数据契约、3–5 条关键红线（并发/安全/兜底）及必交定向测试命令',
-            '测试适配、UI/CSS 微调、配置脚本、标准单模块实现、局部返修、常规部署/回归/回流（ops）',
-            '交 @1-2（medium）并发执行',
-            '严禁将常规 ops 派给 @2-1',
-            '按里程碑逐阶段推进，每阶段通过定向验证后再开启下一阶段',
+            '<tower-spec>（边界/接口/红线/必测命令）',
+            '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
+            '禁将常规 ops 派 @2-1',
+            '先验 Milestone 1 再开下阶段',
         ):
             self.assertIn(rule, arch_proto)
 
         delegate_proto = p_arch.split('主控拆解与委派协议', 1)[1].split('\n\n', 1)[0]
-        self.assertIn('7. 涉及多文件编码波次前，先输出精简 <tower-spec>...</tower-spec> 契约', delegate_proto)
-        self.assertIn('按里程碑逐阶段验收推进', delegate_proto)
+        self.assertIn('多文件编码先出 <tower-spec> 按里程碑推进', delegate_proto)
 
     def test_status_query_detection_and_research_vs_ops_boundary_prompt(self):
         positive_queries = (
@@ -967,9 +968,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             sid, tiered, by_id['3-1'], '核查线上接口状态', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
         self.assertIn(
-            '只读调研（mode="research"）仅做静态读代码、查文档或看日志；'
-            '凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，'
-            '直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。',
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）',
             p_arch,
         )
 
@@ -995,24 +994,23 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         )
 
         # Flat-first B-tier ownership without over-escalation contradiction
-        self.assertIn('【B 档·一线直推闭环】', p_first)
-        self.assertIn('仅因多文件修 Bug、跨 1–2 个模块或拆 2–3 路并行编码切片严禁升级', p_first)
+        self.assertIn('B 档不升级', p_first)
+        self.assertIn('多文件修 Bug 或拆并行编码禁升', p_first)
         self.assertNotIn('可拆 ≥2 路并行编码切片', p_first)
+        self.assertNotIn('四象限', p_first)
 
-        # All coordinators enforce balanced parallel slicing, smart effort="medium",
-        # pure-test re-review skip, and anti-blind-rerun (once in tiered-dev prompts without bloat)
-        pure_test_rule = '生产源码审查 PASS 后若仅微调纯测试/文档（零生产文件改动）且验证全绿，直接收口免再多绕审查。'
-        no_blind_rerun_rule = '禁止无改动盲目重跑：失败日志已定位明确代码/测试竞态缺陷时，严禁不改代码反复重跑同一只读测试赌运气，直接精准修复并复跑。'
+        # All coordinators enforce Option B + async review, pure-test re-review skip, and anti-blind-rerun (once without bloat)
+        pure_test_rule = '后续仅微调纯测试/文档且全绿直接收口'
+        no_blind_rerun_rule = '已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
         for prompt in (p_first, p_arch):
             self.assertEqual(prompt.count(pure_test_rule), 1)
             self.assertEqual(prompt.count(no_blind_rerun_rule), 1)
+            self.assertIn('单片禁塞 >2–3 大核源码', prompt)
+            self.assertIn('effort="medium"', prompt)
         for prompt in (p_first, p_arch, p_lead):
-            self.assertIn('严禁把 >2–3 个大核源码文件塞入单张切片拖慢，重核改动应拆为 2–3 路均衡切片', prompt)
-            self.assertIn('可设 effort="medium" 提速', prompt)
             self.assertIn(pure_test_rule, prompt)
             self.assertIn(no_blind_rerun_rule, prompt)
-
-        self.assertIn('严禁把 >2–3 个大核源码文件塞入单一分片拖慢，重核改动拆为 2–3 路均衡分片', p_arch)
+            self.assertIn('后台异构 diff 审查', prompt)
 
 
 if __name__ == '__main__':

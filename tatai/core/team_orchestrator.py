@@ -27,6 +27,7 @@ import time
 import unicodedata
 import uuid
 
+import antigravity_app_sidecar
 import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
@@ -40,7 +41,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, team_policy, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -92,6 +93,7 @@ from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravit
 from tatai.hosts.claude.hooks import mark_claude_stopped
 from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.turns import launch_claude_followup
+from tatai.hosts.codex.app import schedule_archive_codex_background_thread
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.codex.turns import launch_codex_followup
 
@@ -176,11 +178,14 @@ MAX_PARALLEL_WRITE_BATCH = 3
 AUTO_REVIEW_SHARD_MAX_FILES = 12
 AUTO_REVIEW_SHARD_MAX_LINES = 800
 AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
-INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
+INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
-COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
-COORDINATOR_COLD_CACHE_TTL_SECS = 540.0  # 9m KV cache expiry threshold
-COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 180_000
+WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
+WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
+WORKER_MAX_COMPACTIONS = 2
+COORDINATOR_COLD_ROTATE_MIN_TOKENS = 200_000
+COORDINATOR_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold
+COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 200_000
 COORDINATOR_INTRA_TURN_HARD_TOKENS = 280_000
 COORDINATOR_COLD_MISS_MIN_UNCACHED = 180_000
 COORDINATOR_COLD_MISS_MAX_CACHE_RATIO = 0.25
@@ -193,7 +198,7 @@ PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
 STAGE_SOFT_GATE_DURATION_SECS = teams.DEFAULT_STAGE_BUDGET_MINUTES * 60
 STAGE_SOFT_GATE_UNCACHED_TOKENS = teams.DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS
-OPS_QA_ROTATE_CONTEXT_TOKENS = 90_000
+OPS_QA_ROTATE_CONTEXT_TOKENS = 180_000
 OPS_QA_ROTATE_TOTAL_TOKENS = 3_000_000
 DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
 
@@ -549,7 +554,7 @@ def _is_auto_resumable(state, now):
     return False
 
 
-def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
+def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None, root_sid=None):
     """Return native desktop hosts that must be connected before auto-resuming `cp`."""
     if not isinstance(cfg, dict) or not isinstance(cp, dict):
         return []
@@ -583,7 +588,9 @@ def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
                 and cfg.get('mode') == 'dynamic'
                 and rid in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
             )
-            if _apply_aiden_gemini_override(role, workflow_actor=workflow_actor).get('host') == 'codex':
+            if _apply_aiden_gemini_override(
+                role, workflow_actor=workflow_actor, root_sid=root_sid,
+            ).get('host') == 'codex':
                 continue
             if host not in required:
                 required.append(host)
@@ -1018,7 +1025,7 @@ def reconcile_interrupted_team_sessions(board):
 
         if can_auto_resume:
             attempt_no = len(recent_attempts) + 1
-            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id)
+            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id, root_sid=root_sid)
             roles_by_id = {r['id']: r for r in teams.active_roles(cfg)}
             resume_rid = inflight.get('dynamic_resume_role_id')
             if not resume_rid and isinstance(inflight.get('pending_stage_plan'), list):
@@ -3311,24 +3318,261 @@ def _extract_antigravity_effort(model, effort):
     return {'minimal': 'low', 'max': 'xhigh'}.get(effort, effort or 'medium')
 
 
-def _apply_aiden_gemini_override(role, *, effort_override=None, workflow_actor=False, ensure_running=True):
+_PLACEHOLDER_BOARD_TITLES = frozenset({'未命名任务', '协同会话', '虚拟会话', 'Antigravity 任务', 'Tower 任务'})
+_TITLE_XML_TAG_RE = re.compile(r'<[^>]{1,160}>')
+
+
+def _get_session_aiden_degradation_details(root_sid):
+    """Return `(channels, models, channel_at, model_at)` persisted for `root_sid`."""
+    if not root_sid:
+        return set(), set(), {}, {}
+    try:
+        info = teams.get_team_session(root_sid, allow_migration=False)
+    except Exception:
+        info = None
+    state = (info or {}).get('state') or {}
+    channels = {
+        str(ch).strip().lower()
+        for ch in (state.get('aiden_degraded_channels') or ())
+        if isinstance(ch, str) and ch.strip()
+    }
+    models = {
+        str(m).strip().lower()
+        for m in (state.get('aiden_degraded_models') or ())
+        if isinstance(m, str) and m.strip()
+    }
+    raw_ch_at = state.get('aiden_degraded_channel_at')
+    channel_at = {}
+    if isinstance(raw_ch_at, dict):
+        for k, v in raw_ch_at.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)):
+                channel_at[k.strip().lower()] = float(v)
+    raw_m_at = state.get('aiden_degraded_model_at')
+    model_at = {}
+    if isinstance(raw_m_at, dict):
+        for k, v in raw_m_at.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)):
+                model_at[k.strip().lower()] = float(v)
+    return channels, models, channel_at, model_at
+
+
+def _get_session_aiden_degradation(root_sid):
+    """Return `(degraded_channels, degraded_models)` persisted for `root_sid`."""
+    channels, models, _, _ = _get_session_aiden_degradation_details(root_sid)
+    return channels, models
+
+
+def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, at=None):
+    """Record Aiden gateway degradation and timestamp for `root_sid` until passive recovery unlocks it on a new turn."""
+    if not root_sid or (not channel and not model):
+        return
+    clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+    clean_model = str(model).strip().lower() if isinstance(model, str) and model.strip() else None
+    if not clean_ch and not clean_model:
+        return
+    ts = float(time.time() if at is None else at)
+    try:
+        with _parallel_state_lock:
+            channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
+            updates = {}
+            if clean_ch:
+                if clean_ch not in channels:
+                    channels.add(clean_ch)
+                    updates['aiden_degraded_channels'] = sorted(channels)
+                if ts > channel_at.get(clean_ch, 0.0):
+                    channel_at[clean_ch] = ts
+                    updates['aiden_degraded_channel_at'] = dict(channel_at)
+            if clean_model:
+                if clean_model not in models:
+                    models.add(clean_model)
+                    updates['aiden_degraded_models'] = sorted(models)
+                if ts > model_at.get(clean_model, 0.0):
+                    model_at[clean_model] = ts
+                    updates['aiden_degraded_model_at'] = dict(model_at)
+            if updates:
+                teams.update_team_state(root_sid, **updates)
+    except Exception:
+        _LOG.debug('Unable to persist session-sticky Aiden degradation for %s', root_sid, exc_info=True)
+
+
+def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
+    """Passively unlock degraded Aiden channels/models at the start of a new user turn when newer recovery evidence exists."""
+    if not root_sid:
+        return {'unlocked_channels': [], 'unlocked_models': []}
+    try:
+        with _parallel_state_lock:
+            channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
+            if not channels and not models:
+                return {'unlocked_channels': [], 'unlocked_models': []}
+            unlocked_channels = []
+            for ch in sorted(channels):
+                deg_ts = float(channel_at.get(ch, 0.0))
+                rec_ts = app_server_bridge.get_aiden_last_recovery_at(channel=ch)
+                if rec_ts <= deg_ts:
+                    continue
+                if ch == 'aiden_gemini' and app_server_bridge.is_aiden_model_in_cooldown(
+                    app_server_bridge.AIDEN_GEMINI_MODEL
+                ):
+                    continue
+                unlocked_channels.append(ch)
+            unlocked_models = []
+            for m in sorted(models):
+                deg_ts = float(model_at.get(m, 0.0))
+                rec_ts = app_server_bridge.get_aiden_last_recovery_at(model=m)
+                ch = app_server_bridge.aiden_channel_for_model(m)
+                # Unlock an individual model when it recovered directly, or when its whole channel recovered with no distinct model cooldown.
+                model_recovered = rec_ts > deg_ts
+                channel_wide_recovered = bool(
+                    ch and ch in unlocked_channels and rec_ts == 0.0
+                    and app_server_bridge.get_aiden_last_recovery_at(channel=ch) > deg_ts
+                )
+                if (model_recovered or channel_wide_recovered) and not app_server_bridge.is_aiden_model_in_cooldown(m):
+                    unlocked_models.append(m)
+            if not unlocked_channels and not unlocked_models:
+                return {'unlocked_channels': [], 'unlocked_models': []}
+            for ch in unlocked_channels:
+                channels.discard(ch)
+                channel_at.pop(ch, None)
+            for m in unlocked_models:
+                models.discard(m)
+                model_at.pop(m, None)
+            teams.update_team_state(
+                root_sid,
+                aiden_degraded_channels=sorted(channels),
+                aiden_degraded_models=sorted(models),
+                aiden_degraded_channel_at=dict(channel_at),
+                aiden_degraded_model_at=dict(model_at),
+            )
+            _LOG.info(
+                'Unlocked recovered Aiden channels=%s models=%s for new turn on %s',
+                unlocked_channels, unlocked_models, root_sid,
+            )
+            return {'unlocked_channels': unlocked_channels, 'unlocked_models': unlocked_models}
+    except Exception:
+        _LOG.debug('Unable to reconcile Aiden recovery for %s', root_sid, exc_info=True)
+        return {'unlocked_channels': [], 'unlocked_models': []}
+
+
+def _clean_board_title_candidate(raw):
+    if not isinstance(raw, str):
+        return ''
+    text = _TITLE_XML_TAG_RE.sub(' ', raw)
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+    return ' '.join(first_line.split()).strip()
+
+
+def _resolve_board_session_title(board, root_sid, *, fallback_prompt='', board_title_override=None):
+    """Resolve the current Tower board display title for `root_sid` (preferring custom board title)."""
+    if isinstance(board_title_override, str) and board_title_override.strip():
+        cleaned = _clean_board_title_candidate(board_title_override)
+        if cleaned:
+            return cleaned
+    custom_title = ''
+    root_title = ''
+    if board is not None and root_sid:
+        try:
+            with board.lock:
+                custom_map = getattr(board, 'custom_titles', None)
+                if isinstance(custom_map, dict):
+                    custom_title = str(custom_map.get(root_sid) or '')
+                root_task = board.sessions.get(root_sid) or {}
+                root_title = str(root_task.get('custom_title') or root_task.get('title') or '')
+        except Exception:
+            pass
+    for cand in (custom_title, root_title):
+        cleaned = _clean_board_title_candidate(cand)
+        if cleaned and cleaned not in _PLACEHOLDER_BOARD_TITLES:
+            return cleaned
+    if root_sid:
+        try:
+            st = ((teams.get_team_session(root_sid, allow_migration=False) or {}).get('state') or {})
+            cleaned = _clean_board_title_candidate(st.get('last_user_prompt') or '')
+            if cleaned:
+                return cleaned
+        except Exception:
+            pass
+    cleaned_fallback = _clean_board_title_candidate(fallback_prompt)
+    return cleaned_fallback or 'Tower 会话'
+
+
+def _format_worker_app_title(
+    board,
+    root_sid,
+    role,
+    *,
+    binding_role_id=None,
+    fallback_prompt='',
+    board_title_override=None,
+    max_len=80,
+    sanitize_for_antigravity=False,
+):
+    """Align a native Gemini/Codex App worker title with its owning Tower board session title."""
+    board_title = _resolve_board_session_title(
+        board, root_sid, fallback_prompt=fallback_prompt, board_title_override=board_title_override,
+    )
+    mention = str((role or {}).get('mention') or (role or {}).get('id') or '').strip()
+    role_tag = f'@{mention}' if mention else str((role or {}).get('name') or 'worker').strip()
+    bind_str = str(binding_role_id or '').strip()
+    if '#' in bind_str:
+        suffix_parts = [
+            part for part in bind_str.split('#')[1:]
+            if part and part != 'aiden'
+        ]
+        if suffix_parts:
+            role_tag = f"{role_tag}#{'#'.join(suffix_parts)}"
+    suffix = f' · {role_tag}' if role_tag else ''
+    limit = max(16, int(max_len or 80))
+    if sanitize_for_antigravity:
+        limit = min(limit, 80)
+        clean_base = antigravity_app_sidecar.sanitize_title(board_title, max_len=limit) or 'Tower 会话'
+        clean_suffix = antigravity_app_sidecar.sanitize_title(role_tag, max_len=32)
+        suffix = f' · {clean_suffix}' if clean_suffix else ''
+    else:
+        clean_base = board_title
+    base_budget = max(8, limit - len(suffix))
+    if len(clean_base) > base_budget:
+        clean_base = clean_base[: max(1, base_budget - 1)].rstrip() + '…'
+    combined = f'{clean_base}{suffix}'
+    if sanitize_for_antigravity:
+        return antigravity_app_sidecar.sanitize_title(combined, max_len=limit)
+    return combined[:limit]
+
+
+def _apply_aiden_gemini_override(
+    role,
+    *,
+    effort_override=None,
+    workflow_actor=False,
+    ensure_running=True,
+    root_sid=None,
+):
     if (
         workflow_actor or not _is_antigravity_gemini_role(role)
         or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
         or not get_team_aiden_gemini_enabled()
     ):
         return role
+    if root_sid:
+        degraded_channels, _ = _get_session_aiden_degradation(root_sid)
+        if 'aiden_gemini' in degraded_channels:
+            return role
 
     if not _is_codex_cli_available():
         if app_server_bridge._read_aiden_gw_config() and not app_server_bridge.is_aiden_model_in_cooldown(
             app_server_bridge.AIDEN_GEMINI_MODEL,
         ):
             return dict(role, aiden_gemini_unavailable_reason='codex_cli_unavailable')
+        if root_sid and app_server_bridge._read_aiden_gw_config():
+            _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
         return role
     route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
     if not route['available']:
         reason = route['reason']
-        if reason in {'no_aiden_gw', 'cooldown', 'excluded'}:
+        if reason == 'cooldown':
+            if root_sid:
+                _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
+            return role
+        if reason in {'no_aiden_gw', 'excluded'}:
             return role
         return dict(role, aiden_gemini_unavailable_reason=reason)
 
@@ -3464,10 +3708,13 @@ def _launch_or_resume_codex_worker(
             start_params['projectId'] = project_id
         if model:
             start_params['model'] = model
+        codex_worker_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=120,
+        )
         if app_ready:
             # Name the thread right away: that persists its rollout so the desktop App can load and run it.
             try:
-                thread = start_named_thread(start_params, f"[{role['name']}] {clean_prompt[:60]}")
+                thread = start_named_thread(start_params, codex_worker_title)
             except BridgeError as exc:
                 raise RuntimeError(str(exc)) from exc
             worker_sid = thread.get('id')
@@ -3479,7 +3726,7 @@ def _launch_or_resume_codex_worker(
                 board.sessions[worker_sid] = {
                     'session_id': worker_sid,
                     'provider': 'codex',
-                    'title': f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': codex_worker_title,
                     'created_at': now,
                     'updated_at': now,
                     'last_activity_at': now,
@@ -3544,6 +3791,7 @@ def _launch_or_resume_codex_worker(
             endpoint='codex_cli',
             ticket_ttl=perms.ttl_for('codex_cli'),
             workspace_roots=[cwd] if cwd else (),
+            thread_name=codex_worker_title,
         )
         bridge.start()
         if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
@@ -3554,7 +3802,7 @@ def _launch_or_resume_codex_worker(
             board.sessions[worker_sid] = {
                 'session_id': worker_sid,
                 'provider': 'codex',
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': codex_worker_title,
                 'created_at': now,
                 'updated_at': now,
                 'last_activity_at': now,
@@ -3680,12 +3928,15 @@ def _launch_or_resume_claude_worker(
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
             return hook_bridge.runner_read_only_denial(board, sid, 'claude', native_id or native, tool_name, tool_input)
 
+        claude_worker_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=100,
+        )
         cmd = cli_turn_runner.build_claude_command(
             cwd,
             prompt_with_imgs,
             mode='new',
             target_native_id=native,
-            title=f"[{role['name']}] {clean_prompt[:50]}",
+            title=claude_worker_title,
             model=model,
             effort=effort,
             read_only=read_only,
@@ -3727,7 +3978,7 @@ def _launch_or_resume_claude_worker(
                 'session_id': worker_sid,
                 'provider': 'claude',
                 'native_session_id': native,
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': claude_worker_title,
                 'cwd': cwd,
                 'project_name': Path(cwd).name if cwd else '本地任务',
                 'created_at': now,
@@ -3861,6 +4112,13 @@ def _launch_or_resume_antigravity_worker(
 
     if not worker_sid:
         launch_id = str(uuid.uuid4())
+        agy_app_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id,
+            fallback_prompt=clean_prompt, max_len=80, sanitize_for_antigravity=True,
+        )
+        agy_display_title = agy_app_title or _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=80,
+        )
         if use_app:
             project_id = resolve_project_id_for_cwd(record['repo_root']) if record else None
             if record and not project_id:
@@ -3885,7 +4143,7 @@ def _launch_or_resume_antigravity_worker(
                     'cwd': cwd,
                     'images': [str(p) for p in (image_paths or [])],
                     'created_at': time.time(),
-                    'title': f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': agy_display_title,
                     'prompt': clean_prompt,
                     'launch_req_id': launch_req_id,
                     'transport': 'app_sidecar',
@@ -3911,6 +4169,7 @@ def _launch_or_resume_antigravity_worker(
                         'kind': 'new_conversation',
                         'prompt': envelope,
                         'model': model,
+                        **({'title': agy_app_title} if agy_app_title else {}),
                         'cwd': record['repo_root'] if record else cwd,
                         **({'project_id': project_id} if project_id else {}),
                         'launch_id': launch_id,
@@ -3926,6 +4185,7 @@ def _launch_or_resume_antigravity_worker(
                     'new_conversation',
                     prompt=envelope,
                     model=model,
+                    title=agy_app_title,
                     launch_id=launch_id,
                     launch_req_id=launch_req_id,
                     exclude_ids=sorted(excluded_conv_ids),
@@ -4014,7 +4274,7 @@ def _launch_or_resume_antigravity_worker(
                     'session_id': sid,
                     'provider': 'antigravity',
                     'native_session_id': native_id,
-                    'title': existing.get('title') or f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': existing.get('title') or agy_display_title,
                     'cwd': cwd,
                     'project_name': Path(cwd).name if cwd else '本地任务',
                     'created_at': existing.get('created_at') or now,
@@ -4079,7 +4339,7 @@ def _launch_or_resume_antigravity_worker(
                 'cwd': cwd,
                 'images': [str(p) for p in (image_paths or [])],
                 'created_at': time.time(),
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': agy_display_title,
                 'prompt': clean_prompt,
                 'transport': 'cli',
                 'is_team_worker': True,
@@ -4347,6 +4607,7 @@ def _role_routing_metadata(role, phase_label=''):
         **({'aiden_gemini_origin_host': role['aiden_gemini_origin_host']} if role.get('aiden_gemini_origin_host') else {}),
         **({'aiden_gemini_fallback_from': role['aiden_gemini_fallback_from']} if role.get('aiden_gemini_fallback_from') else {}),
         **({'aiden_61_rework_escalated': True} if role.get('aiden_61_rework_escalated') else {}),
+        **({'auto_chained_from': role['auto_chained_from']} if role.get('auto_chained_from') else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
         }} if failover_from else {}),
@@ -4797,6 +5058,9 @@ def _notify_role_delegation(
     if not worker_sid or not _should_call_archive_bridge(worker_executor):
         return None
     eff_harness = actual_harness or role.get('harness') or 'auto'
+    policy_harness = teams.archive_policy_harness(
+        role.get('host'), eff_harness, archive_mode=archive_mode,
+    )
     try:
         resp = archive_bridge.notify_worker_delegation(
             worker_sid,
@@ -4805,7 +5069,7 @@ def _notify_role_delegation(
             archive_mode=archive_mode,
             host=role.get('host') or '',
             model=role.get('model') or '',
-            harness=eff_harness,
+            harness=policy_harness,
             team_mode=(team_cfg or {}).get('mode') or 'dynamic',
             workspace=cwd or '',
         )
@@ -5369,19 +5633,24 @@ def _fallback_aiden_gemini_role(board, root_sid, role, reason):
         'codex_cli_unavailable': '本机找不到 Codex CLI',
     }.get(reason, ' '.join(reason.split())[:160])
     app_server_bridge.mark_aiden_model_cooldown(model, reason=detail)
+    _mark_session_aiden_degraded(root_sid, channel='aiden_gemini', model=model)
     local_role = dict(role, aiden_gemini_fallback_from=model)
     local_role.pop('aiden_gemini_unavailable_reason', None)
     if role.get('aiden_gemini_origin_host'):
         for field in ('host', 'harness', 'model', 'effort'):
             local_role[field] = local_role.pop(f'aiden_gemini_origin_{field}')
         local_role.pop('aiden_route_tier', None)
-    note = f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），本步改用本地 Antigravity 继续执行。"
+    note = (
+        f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），"
+        "本轮将继续在本地 Antigravity 执行，待探测到 Aiden 额度恢复后将于下轮新消息自动回切。"
+    )
     try:
         teams.append_ledger_entry(
             root_sid, 'system', note, role_id=role.get('id'),
             meta={
                 'kind': 'aiden_gemini_fallback', 'from_model': model,
                 'to_host': local_role['host'], 'to_model': local_role['model'], 'reason': detail,
+                'session_sticky_degraded': True,
             },
         )
         board.bump_event_seq()
@@ -5404,7 +5673,10 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
     if not (isinstance(attach, dict) and (attach.get('failover') or attach.get('live_in_process'))):
         role = _apply_aiden_gemini_override(
-            role, effort_override=kwargs.get('effort_override'), workflow_actor=bound_workflow_actor,
+            role,
+            effort_override=kwargs.get('effort_override'),
+            workflow_actor=bound_workflow_actor,
+            root_sid=root_sid,
         )
     native_harness_override = kwargs.get('harness_override')
     if role.get('aiden_gemini_origin_host'):
@@ -5422,12 +5694,25 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         kwargs.update(harness_override=None, codex_options=None)
     attempts = 0
     unavailable_hosts = set()
-    excluded_aiden_models = set()
+    _, session_degraded_models = _get_session_aiden_degradation(root_sid)
+    excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
-            return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+            result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+            if role.get('aiden_gemini_origin_host'):
+                app_server_bridge.record_aiden_recovery(
+                    channel='aiden_gemini', model=role.get('model'), reason='success',
+                )
+            elif (
+                role.get('host') == 'codex'
+                and app_server_bridge.parse_model_spec(role.get('model'))[0] == app_server_bridge.AIDEN_GW_PROVIDER
+            ):
+                app_server_bridge.record_aiden_recovery(
+                    channel='aiden_codex', model=role.get('model'), reason='success',
+                )
+            return result
         except (RuntimeError, BridgeError, OSError) as exc:
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
@@ -5454,6 +5739,12 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     exclude_models=excluded_aiden_models,
                     official_model='gpt-6.2-sol',
                 )
+                degraded_off_aiden = next_route.get('provider') != app_server_bridge.AIDEN_GW_PROVIDER
+                _mark_session_aiden_degraded(
+                    root_sid,
+                    channel='aiden_codex' if degraded_off_aiden else None,
+                    model=prev_model,
+                )
                 aiden_fallback_hops += 1
                 next_role = dict(
                     role,
@@ -5461,9 +5752,14 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     aiden_route_tier=next_route['tier'],
                     aiden_fallback_from=prev_model,
                 )
+                sticky_tail = (
+                    '，本轮将保持在官方通道，待探测到 Aiden 额度恢复后将于下轮新消息自动回切。'
+                    if degraded_off_aiden
+                    else '，本轮不再回切该网关模型，待额度恢复后将于下轮新消息自动回切。'
+                )
                 note = (
                     f"@{role['mention']} 所用网关模型 {prev_model} 暂不可用（{str(exc)[:120]}），"
-                    f"本步自动降级至 {next_route['model']} 继续执行。"
+                    f"本步自动降级至 {next_route['model']} 继续执行{sticky_tail}"
                 )
                 _LOG.warning(
                     'Aiden gateway model %s failed for role %s; falling back to %s (%s)',
@@ -5477,6 +5773,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             'from_model': prev_model,
                             'to_model': next_route['model'],
                             'to_tier': next_route['tier'],
+                            'session_sticky_degraded': True,
                         },
                     )
                     board.bump_event_seq()
@@ -5692,6 +5989,41 @@ def _scopes_disjoint(scope_a: set[str], scope_b: set[str]) -> bool:
     return True
 
 
+def _is_aiden_codex_model(app_model):
+    model = (app_model or '').strip()
+    if not model:
+        return False
+    prov = app_server_bridge.parse_model_spec(model)[0] or app_server_bridge.resolve_model_provider(model)
+    return prov == app_server_bridge.AIDEN_GW_PROVIDER
+
+
+def _resolve_codex_bucket_binding(base_binding, role, effective_model, workers, *, is_coordinator, is_workflow_actor):
+    """Keep up to 2 warm slots (official vs Aiden) for multi-model Codex workers like `@1-2`."""
+    if (
+        is_coordinator
+        or is_workflow_actor
+        or (role or {}).get('host') != 'codex'
+        or (role or {}).get('aiden_gemini_origin_host')
+    ):
+        return base_binding
+    if not _is_aiden_codex_model(effective_model):
+        return base_binding
+    if '#aiden' in str(base_binding or ''):
+        return base_binding
+    aiden_key = f'{base_binding}#aiden'
+    wmap = workers or {}
+    if aiden_key in wmap:
+        return aiden_key
+    legacy = wmap.get(base_binding)
+    if (
+        isinstance(legacy, dict)
+        and (legacy.get('provider') or '').strip().lower() == 'codex'
+        and _is_aiden_codex_model(legacy.get('app_model'))
+    ):
+        return base_binding
+    return aiden_key
+
+
 def _codex_model_provider_switched(prev_app_model, next_app_model):
     """Return True when Codex worker thread reuse must rotate due to provider/Aiden-model change."""
     prev_model = (prev_app_model or '').strip()
@@ -5699,6 +6031,40 @@ def _codex_model_provider_switched(prev_app_model, next_app_model):
     prev_prov = app_server_bridge.parse_model_spec(prev_model)[0] or app_server_bridge.resolve_model_provider(prev_model)
     next_prov = app_server_bridge.parse_model_spec(next_model)[0] or app_server_bridge.resolve_model_provider(next_model)
     return prev_prov != next_prov or (next_prov == app_server_bridge.AIDEN_GW_PROVIDER and prev_model != next_model)
+
+
+def _retire_replaced_codex_worker(
+    board,
+    root_sid,
+    previous_worker,
+    *,
+    new_worker_sid=None,
+    workflow_actor_sid=None,
+):
+    """Archive a rotated/replaced Codex background worker thread once a new worker owns its slot.
+
+    Never archives active reused threads, the team root session, or a workflow actor session,
+    because `thread/archive` makes a Codex thread non-resumable.
+    """
+    if not isinstance(previous_worker, dict):
+        return False
+    if (previous_worker.get('provider') or '').strip().lower() != 'codex':
+        return False
+    old_wsid = str(previous_worker.get('worker_session_id') or '').strip()
+    if not old_wsid or old_wsid == new_worker_sid:
+        return False
+    if old_wsid == root_sid or (workflow_actor_sid and old_wsid == workflow_actor_sid):
+        return False
+    native_id = str(previous_worker.get('native_session_id') or '').strip()
+    if not native_id and board is not None:
+        with board.lock:
+            native_id = str((board.sessions.get(old_wsid) or {}).get('native_session_id') or '').strip()
+    native_id = native_id or old_wsid
+    try:
+        return bool(schedule_archive_codex_background_thread(native_id))
+    except Exception:
+        _LOG.debug('Failed to schedule archive for retired Codex worker %s', native_id, exc_info=True)
+        return False
 
 
 def _execute_role_attempt(
@@ -5788,8 +6154,20 @@ def _execute_role_attempt(
     ):
         # Keep the coordinator's persistent conversation when its role is delegated a fresh research step.
         worker_binding_role_id = f"{role['id']}#research"
-    binding_role_id = worker_binding_role_id or role['id']
-    existing_worker = (info['workers'] if info else {}).get(binding_role_id if review_warm_reuse else role['id'])
+    if not is_workflow_actor and role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
+        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
+    planned_model = (codex_options[0] if codex_options else None) or role.get('model')
+    workers_map = (info['workers'] if info else {}) or {}
+    binding_role_id = _resolve_codex_bucket_binding(
+        worker_binding_role_id or role['id'],
+        role,
+        planned_model,
+        workers_map,
+        is_coordinator=is_coordinator,
+        is_workflow_actor=is_workflow_actor,
+    )
+    existing_worker = workers_map.get(binding_role_id)
+    initial_existing_worker = dict(existing_worker) if isinstance(existing_worker, dict) else None
     if is_workflow_actor:
         actor_sid = state.get('workflow_actor_sid') or root_sid
         with board.lock:
@@ -5823,8 +6201,6 @@ def _execute_role_attempt(
             if restore_cleaned_worktree_cwd(board, root_sid, record=checkout):
                 cwd = checkout['repo_root']
             checkout = None
-    if worker_binding_role_id and not review_warm_reuse:
-        existing_worker = None
     if turn_read_only:
         role = dict(role, permission_mode='read_only')
         if root_req_id and root_req_id.startswith('workflow_'):
@@ -5852,13 +6228,22 @@ def _execute_role_attempt(
             if role.get('aiden_gemini_origin_host') or previous_model == app_server_bridge.AIDEN_GEMINI_MODEL:
                 session_rotated = True
                 rotation_reason = 'model_provider_switch'
+    canceled_worker_reset = False
     if cancel_event is not None and existing_worker:
         run = _active_run(root_sid)
         if run is not None:
             with run.lock:
-                force_fresh = force_fresh or existing_worker.get('worker_session_id') in run.canceled_worker_sids
+                canceled_worker_reset = existing_worker.get('worker_session_id') in run.canceled_worker_sids
+    worker_unhealthy = False
+    if existing_worker and force_fresh and not is_coordinator:
+        with board.lock:
+            ws_status = str(
+                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('status') or ''
+            ).strip().lower()
+        worker_unhealthy = ws_status in {'failed', 'error'}
+    effective_force_fresh = bool(canceled_worker_reset or (force_fresh and worker_unhealthy))
     is_root_worker = bool(existing_worker and existing_worker.get('worker_session_id') == root_sid)
-    if review_warm_reuse and not force_fresh:
+    if review_warm_reuse and not effective_force_fresh:
         session_policy = 'reuse_within_turn'
     else:
         session_policy = teams.resolve_role_session_policy(
@@ -5870,7 +6255,7 @@ def _execute_role_attempt(
     can_rotate = not (is_coordinator or is_root_worker)
     if (
         existing_worker is not None and not is_workflow_actor
-        and (not force_fresh or not can_rotate)
+        and (not effective_force_fresh or not can_rotate)
         and role.get('host') == 'codex' and _codex_model_provider_switched(
             existing_worker.get('app_model'), effective_model or role.get('model'),
         )
@@ -5880,10 +6265,10 @@ def _execute_role_attempt(
         session_rotated = True
         rotation_reason = 'model_provider_switch'
     if can_rotate and existing_worker is not None:
-        if force_fresh:
+        if effective_force_fresh:
             existing_worker = None
             session_rotated = True
-            rotation_reason = 'delegate_fresh'
+            rotation_reason = 'canceled_worker_reset' if canceled_worker_reset else 'delegate_fresh'
         elif session_policy == 'fresh' and not (
             direct_user_target and str(role.get('session_policy') or 'auto').strip().lower() != 'fresh'
         ):
@@ -5891,55 +6276,19 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'role_fresh_policy'
         elif session_policy == 'reuse_within_turn':
-            prev_cursor = _safe_nonneg_int(existing_worker.get('cursor_seq'))
             with board.lock:
                 wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
             ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
             ctx_window = _safe_nonneg_int(wsession.get('context_window'))
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
-            total_tokens = _safe_nonneg_int(wsession.get('total_tokens'))
-            is_log_heavy_worker = (
-                teams.base_role_id(role.get('id') or '') in {'qa', 'ops', 'operator'}
-                or teams.normalize_action_mode(role.get('action_mode')) == 'ops'
-            )
-            if is_log_heavy_worker and (
-                ctx_tokens >= OPS_QA_ROTATE_CONTEXT_TOKENS
-                or total_tokens >= OPS_QA_ROTATE_TOTAL_TOKENS
-                or compaction_cnt >= 1
-            ):
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'ops_qa_lean_context_rotate'
-            elif (
-                isinstance(turn_start_seq, int)
-                and not isinstance(turn_start_seq, bool)
-                and turn_start_seq > 0
-                and prev_cursor < turn_start_seq
-            ):
-                if ctx_tokens >= 120_000 or compaction_cnt >= 1 or total_tokens >= 2_000_000:
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'new_turn_high_context'
-            elif (
+            if (
                 (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
                 or (ctx_window == 0 and ctx_tokens >= INTRA_TURN_ROTATE_FALLBACK_TOKENS)
-                or compaction_cnt >= 1
+                or compaction_cnt >= WORKER_MAX_COMPACTIONS
             ):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'intra_turn_high_context'
-            if (
-                not session_rotated
-                and not is_log_heavy_worker
-                and teams.normalize_action_mode(role.get('action_mode')) == 'code'
-                and ctx_tokens >= DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS
-            ):
-                incoming_scope = set(teams.normalize_delegate_scope(scope_paths))
-                prev_scope = _previous_worker_code_scope_files(root_sid, role['id'], turn_start_seq)
-                if _scopes_disjoint(incoming_scope, prev_scope):
-                    existing_worker = None
-                    session_rotated = True
-                    rotation_reason = 'disjoint_code_slice_fresh'
     elif (
         is_coordinator
         and not is_root_worker
@@ -5960,18 +6309,8 @@ def _execute_role_attempt(
             wsession, root_sid, role['id'], turn_start_seq,
         )
         eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
-        last_active = max(
-            _timestamp_epoch(wsession.get('last_activity_at')),
-            _timestamp_epoch(wsession.get('updated_at')),
-            _timestamp_epoch(existing_worker.get('updated_at')),
-        )
-        idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
         if is_new_turn:
-            if eff_ctx_tokens >= COORDINATOR_COLD_ROTATE_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'coordinator_cold_cache_expired'
-            elif eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
+            if eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_high_context'
@@ -5980,11 +6319,7 @@ def _execute_role_attempt(
                 session_rotated = True
                 rotation_reason = 'coordinator_compaction_limit'
         else:
-            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'coordinator_intra_turn_cold_cache'
-            elif eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
+            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_intra_turn_high_context'
@@ -6412,6 +6747,14 @@ def _execute_role_attempt(
                 )
             board.bump_event_seq()
 
+        if initial_existing_worker and worker_sid:
+            _retire_replaced_codex_worker(
+                board,
+                root_sid,
+                initial_existing_worker,
+                new_worker_sid=worker_sid,
+                workflow_actor_sid=state.get('workflow_actor_sid'),
+            )
         eff_archive_mode = archive_mode
         if worker_sid == root_sid and not is_root_worker:
             eff_archive_mode = teams.resolve_role_archive_mode(
@@ -7595,6 +7938,152 @@ def _receipts_have_clean_independent_review(receipt_entries, roles):
     )
 
 
+def _entry_model_and_host(entry, roles) -> tuple[str, str]:
+    """Resolve effective `(model, host)` for a ledger receipt, keeping Aiden offloaded GPT distinct from Gemini."""
+    role_map = roles or {}
+    rid = str((entry or {}).get('role_id') or '').strip()
+    meta = (entry or {}).get('meta') or {}
+    role_cfg = role_map.get(rid) or role_map.get(teams.base_role_id(rid)) or {}
+    model = str(meta.get('effective_model') or meta.get('model') or role_cfg.get('model') or '').strip()
+    host = str(meta.get('to_host') or meta.get('host') or role_cfg.get('host') or '').strip()
+    origin_host = str(meta.get('aiden_gemini_origin_host') or '').strip()
+    model_lower = model.lower()
+    if (
+        origin_host
+        and not meta.get('review_aiden_offloaded')
+        and (model_lower.startswith('aiden_gw/gemini') or model_lower.startswith('gemini'))
+    ):
+        host = origin_host
+    return model, host
+
+
+def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
+    """Return True when every production write file is covered by a cross-family clean independent review."""
+    role_map = roles or {}
+    entries_list = list(receipt_entries or ())
+    if not _receipts_have_clean_independent_review(entries_list, role_map):
+        return False
+    hetero_fn = getattr(team_policy, 'is_heterogeneous_pair', None)
+    if not callable(hetero_fn):
+        return False
+    prod_writes = []
+    latest_prod_write_seq = 0
+    for idx, entry in enumerate(entries_list, start=1):
+        seq = _receipt_seq(entry, idx)
+        is_write, is_prod, files = _write_receipt_files(entry, role_map)
+        if is_write and is_prod:
+            latest_prod_write_seq = max(latest_prod_write_seq, seq)
+            w_rid = str(entry.get('role_id') or '').strip()
+            w_base = teams.base_role_id(w_rid)
+            w_model, w_host = _entry_model_and_host(entry, role_map)
+            prod_files = [
+                team_policy.normalize_changed_path(f)
+                for f in (files or ())
+                if team_policy.normalize_changed_path(f)
+                and not team_policy.is_low_risk_asset_path(f, allow_svg_and_readme=False)
+            ]
+            prod_writes.append((w_rid, w_base, w_model, w_host, prod_files))
+    if latest_prod_write_seq <= 0 or not prod_writes:
+        return False
+    clean_reviews = []
+    for _, r_entry in _recent_independent_reviews(entries_list, role_map, latest_prod_write_seq):
+        if not _review_entry_is_clean(r_entry):
+            continue
+        r_rid = str(r_entry.get('role_id') or '').strip()
+        r_base = teams.base_role_id(r_rid)
+        r_model, r_host = _entry_model_and_host(r_entry, role_map)
+        r_scopes, _ = _review_entry_scope(r_entry)
+        clean_reviews.append((r_rid, r_base, r_model, r_host, r_scopes))
+    if not clean_reviews:
+        return False
+
+    def _scope_covers(scopes, target_path):
+        if not scopes:
+            return True
+        return any(
+            path == '.' or target_path == path or target_path.startswith(path + '/')
+            for path in scopes
+        )
+
+    for w_rid, w_base, w_model, w_host, prod_files in prod_writes:
+        matching_reviews = [
+            r_scopes
+            for r_rid, r_base, r_model, r_host, r_scopes in clean_reviews
+            if r_rid != w_rid and r_base != w_base and hetero_fn(w_model, w_host, r_model, r_host)
+        ]
+        if not matching_reviews:
+            return False
+        if prod_files:
+            for prod_path in prod_files:
+                if not any(_scope_covers(r_scopes, prod_path) for r_scopes in matching_reviews):
+                    return False
+    return True
+
+
+_COMMIT_REQUEST_RE = re.compile(
+    r'(?:'
+    r'\bgit\s+commit\b'
+    r'|提交(?:代码|改动|变更|收口|当前改动|本轮改动|到[^\n，,。；;？?]{1,16}分支)'
+    r'|(?:做(?:个|一次)|完成|执行|进行|帮我|顺手|顺便|并|改完|修完)\s*提交(?=(?:一下|下)?(?:$|[\s，,。；;！!]))'
+    r'|(?:please\s+|go\s+ahead\s+and\s+)?commit\s+(?:the\s+|these\s+|all\s+|your\s+)?(?:changes|code|files|edits)\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_NEGATION_RE = re.compile(
+    r'(?:'
+    r'(?:不要|别|勿|切勿|严禁|禁止|不得|不可|先不|先别|暂不|未|尚未|还没|没有|无需|不用|不必|不能|不需|不)\s*(?:执行|进行|做)?\s*(?:git\s+)?(?:提交|commit)'
+    r'|\b(?:do\s+not|don\'t|never|without|no)\s+(?:git\s+)?commit\b'
+    r')',
+    re.IGNORECASE,
+)
+_COMMIT_QUESTION_RE = re.compile(
+    r'(?:是否|要不要|需不需要|能不能|可不可以|吗\s*[？?]?$|呢\s*[？?]?$|[？?]$)',
+    re.IGNORECASE,
+)
+
+
+def _turn_requests_uncommitted_commit(
+    stripped_turn_text: str, turn_committed: bool, *, effective_turn_goal: str = '',
+) -> bool:
+    """Detect explicit affirmative commit requests when no commit has landed yet."""
+    if turn_committed:
+        return False
+    turn_text = str(stripped_turn_text or '').strip()
+    if turn_text and _COMMIT_NEGATION_RE.search(turn_text):
+        # Respect explicit user override declining commit in this turn.
+        has_affirmative_turn = any(
+            not (_COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece) or _COMMIT_NEGATION_RE.search(piece))
+            and _COMMIT_REQUEST_RE.search(piece)
+            for piece in (c.strip() for c in re.split(r'[\n。；;，,]+', turn_text))
+            if piece
+        )
+        if not has_affirmative_turn:
+            return False
+    candidate = turn_text
+    if (
+        effective_turn_goal
+        and (
+            not candidate
+            or not goal_anchor.is_substantive_goal(candidate)
+            or goal_anchor.is_short_choice_approval(candidate)
+        )
+    ):
+        candidate = str(effective_turn_goal).strip()
+    if not candidate or teams.is_acceptance_query(candidate):
+        return False
+    for clause in re.split(r'[\n。；;，,]+', candidate):
+        piece = clause.strip()
+        if not piece:
+            continue
+        if _COMMIT_QUESTION_RE.search(piece) or teams.is_acceptance_query(piece):
+            continue
+        if _COMMIT_NEGATION_RE.search(piece):
+            continue
+        if _COMMIT_REQUEST_RE.search(piece):
+            return True
+    return False
+
+
 def _resolve_turn_started_at(root_sid, turn_start_seq, entries):
     if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0:
         for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq - 1):
@@ -7913,6 +8402,10 @@ def _audit_closing_reply(
     explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
+        'turn_user_prompt': stripped_turn_text,
+        'user_goal': user_goal,
+        'has_task_imperative': has_turn_imperative,
+        'has_delivery_activity': bool(executed_roles or attributed_changed_files or turn_committed),
         'executed_roles': executed_roles,
         'changed_files': attributed_changed_files,
         'workspace_changed': workspace_changed,
@@ -7935,19 +8428,24 @@ def _audit_closing_reply(
         'explicit_full_verification': explicit_full_verification,
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
+        'has_heterogeneous_review': _receipts_have_clean_heterogeneous_review(receipt_entries, roles),
+        'commit_requested_uncommitted': _turn_requests_uncommitted_commit(
+            stripped_turn_text, turn_committed, effective_turn_goal=effective_turn_goal,
+        ),
         'turn_committed': turn_committed,
         'read_only_investigation_only': read_only_investigation_only,
         'prior_tree_verified': prior_snap_matches,
     }
     gate_mode = final_gate.classify_gate_mode(team_cfg, turn_ctx)
-    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
-        return None
-
     tier_reason = gate_mode
     if hasattr(final_gate, 'explain_gate_mode'):
         explained_mode, reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
-        if explained_mode == gate_mode:
+        if explained_mode == gate_mode and reason:
             tier_reason = reason
+    if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
+        if isinstance(result, dict) and isinstance(result.get('reply_meta'), dict) and tier_reason:
+            result['reply_meta']['final_gate_skip_reason'] = tier_reason
+        return None
 
     # A direct @role turn may have produced the evidence before the closing turn.
     # Recover it only after the current-turn trigger decision.
@@ -7976,13 +8474,24 @@ def _audit_closing_reply(
         or turn_ctx.get('has_unbacked_heavy_claim')
         or turn_ctx.get('has_skip_or_warning_signal')
     )
+    gate_degraded_channels, gate_degraded_models = _get_session_aiden_degradation(root_sid)
     gate_target_kwargs = {
         'coordinator_host': coordinator_host,
         'gate_mode': gate_mode,
     }
     if _accepts_kwarg(final_gate.resolve_gate_target, 'allow_aiden_full'):
         gate_target_kwargs['allow_aiden_full'] = allow_aiden_full
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'session_aiden_degraded'):
+        gate_target_kwargs['session_aiden_degraded'] = 'aiden_codex' in gate_degraded_channels
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'exclude_aiden_models'):
+        gate_target_kwargs['exclude_aiden_models'] = gate_degraded_models
     target = final_gate.resolve_gate_target(team_cfg, cwd, **gate_target_kwargs)
+    if target.get('aiden_unavailable_reason') or (
+        target.get('aiden_fallback_from') and target.get('aiden_route_tier') == 'official'
+    ):
+        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=target.get('aiden_fallback_from'))
+    elif target.get('aiden_fallback_from') and target.get('aiden_route_tier') == 'aiden_fallback':
+        _mark_session_aiden_degraded(root_sid, model=target.get('aiden_fallback_from'))
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
@@ -7997,7 +8506,7 @@ def _audit_closing_reply(
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
         active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
-        phase_label='终验门禁核对中', active_task_brief='正在以独立冷上下文核对验收清单与原始实测回执…',
+        phase_label='任务交付核对中', active_task_brief='正在对照任务目标与最终回复做轻量核对…',
         final_gate_state={'status': 'running', **audit_meta},
     )
     board.bump_event_seq()
@@ -8065,6 +8574,21 @@ def _audit_closing_reply(
                 audit_meta[key] = gate_diagnostics[key]
             else:
                 audit_meta.pop(key, None)
+    if gate_diagnostics.get('aiden_fallback_from'):
+        _mark_session_aiden_degraded(
+            root_sid,
+            channel='aiden_codex' if gate_diagnostics.get('aiden_route_tier') == 'official' else None,
+            model=gate_diagnostics.get('aiden_fallback_from'),
+        )
+    elif (
+        audit_meta.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER
+        and not gate_diagnostics.get('timed_out')
+        and isinstance(audit, dict)
+        and audit.get('verdict') in {'PASS', 'REJECT'}
+    ):
+        app_server_bridge.record_aiden_recovery(
+            channel='aiden_codex', model=audit_meta.get('model'), reason='success',
+        )
     audit_meta['eval_snapshot'] = {
         'draft_excerpt': final_gate._clip_head_tail(draft, 1200),
         'receipt_count': len(receipts),
@@ -8093,21 +8617,7 @@ def _audit_closing_reply(
             if item['required'] and item['status'] in ('pending', 'failed')
             and reviewed.get(item['item_key']) != (item['id'], item['updated_at'])
         ]
-        outstanding = []
-        if no_rework_progress:
-            for issue in last_rejection['meta'].get('hard_issues') or []:
-                key = issue.get('item_key') or ''
-                if issue['action_required'] == 'needs_execution' and (
-                    not key or (key in current_items and current_items[key]['status'] != 'waived')
-                ):
-                    outstanding.append(issue)
-        if outstanding:
-            audit = {
-                'verdict': 'REJECT',
-                'summary': '上一轮要求返修或补测，仍缺少新的执行回执。',
-                'hard_issues': outstanding,
-            }
-        elif changed_items:
+        if changed_items:
             audit = {
                 'verdict': 'REJECT',
                 'summary': '审查期间验收清单已更新，请按最新要求核对。',
@@ -8190,7 +8700,15 @@ def _audit_closing_reply(
             if stagnation_stop_loss else
             '已达到自动复核打回上限，上方已展示当前回复；你可直接采纳、继续追问，或在顶部验收清单中豁免/删除不适用项。'
         )
-    pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
+    has_disclosed_blocker = any(
+        isinstance(note, dict) and note.get('action_required') == 'disclosed_blocker'
+        for note in (audit_meta.get('advisory_notes') or ())
+    )
+    if verdict == 'PASS' and has_disclosed_blocker:
+        audit_meta['disclosed_blocker_pass'] = True
+        pass_title = '终验放行 · 附已披露卡点'
+    else:
+        pass_title = '终验通过 · 附透明提醒' if audit_meta.get('advisory_notes') else '终验门禁通过'
     title = {
         'PASS': pass_title,
         'REJECT': '终验门禁拦截打回',
@@ -8210,7 +8728,7 @@ def _audit_closing_reply(
     }
     if verdict == 'PASS':
         state_updates['recent_review_history'] = {}
-    if verdict == 'PASS' and (receipts or audit_meta.get('passed_items')):
+    if verdict == 'PASS' and not has_disclosed_blocker and (receipts or audit_meta.get('passed_items')):
         snap = _capture_verified_repo_snapshot(cwd)
         if snap is not None:
             current_receipts = [
@@ -8340,6 +8858,17 @@ def _entry_coordinator_missing_review_bounce(
     if last_user_confirm_seq > delegated_write_seq:
         return None
     if _receipts_have_clean_independent_review(receipt_entries, roles):
+        return None
+    if (
+        team_policy.is_pure_low_risk_asset_changes(delegated_changed_files, allow_svg_and_readme=False)
+        and not _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+        and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=delegated_changed_files,
+            changed_file_count=len(delegated_changed_files),
+            after_seq=delegated_write_seq,
+        )
+    ):
         return None
 
     writers = set(write_role_ids or ())
@@ -8603,9 +9132,9 @@ def _workflow_result_already_submitted(turn_prompt, draft, entries):
 def _should_bounce_for_user_waiver_question(audit, result, entries, *, has_budget, workflow_prompt, role=None):
     reply_meta = result['reply_meta']
     host = reply_meta.get('host') or (role or {}).get('host')
-    # Claude's CLI routes AskUserQuestion through the host hook.
+    # Claude's CLI routes AskUserQuestion through the host hook; Codex CLI runs app-server with request_user_input.
     harness = result.get('actual_harness')
-    interactive = bool(harness) and (harness != 'cli' or host == 'claude')
+    interactive = bool(harness) and (harness != 'cli' or host in {'claude', 'codex'})
     if (
         not has_budget or not audit or audit['gate_verdict'] != 'PASS' or not audit.get('advisory_only')
         or (audit.get('eval_snapshot') or {}).get('worktree_deploy_deferred')
@@ -8657,6 +9186,7 @@ def _gate_rework_instruction(audit, role):
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
         'needs_user_waiver': f'确需豁免时通过 {_coordinator_question_tool_name(role)} 解释原因并请用户明确裁决',
+        'disclosed_blocker': '若属客观无法继续的外部卡点或未达标实验，请在回复中完整如实披露并交由用户决策',
     }
     lines = [
         '终验门禁驳回单。刚才的草稿已暂扣，以下问题解决后才能再次申请结单。',
@@ -8691,6 +9221,7 @@ def _normalize_routing_meta(raw):
     action = teams.normalize_action_mode(raw.get('action_mode'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
     esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
+    auto_chained_from = ' '.join(str(raw.get('auto_chained_from') or '').split())[:64].strip()
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
@@ -8699,6 +9230,7 @@ def _normalize_routing_meta(raw):
         **({'escalation_reason': esc_reason} if esc_reason else {}),
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
+        **({'auto_chained_from': auto_chained_from} if auto_chained_from else {}),
     }
 
 
@@ -8753,20 +9285,39 @@ def _ops_brief_requests_mutation(brief: str) -> bool:
     return False
 
 
+_QA_OBSERVATION_ROLE_IDS = frozenset({'qa', 'browser-qa', 'device-qa'})
+_QA_OBSERVATION_OPS_RE = re.compile(
+    r'(?:真机|云真机|验机|测试机|设备|推送|通知栏|logcat|adb|hdc|截图|观测|观察|复现|强杀|杀掉|冷启|实机)',
+    re.IGNORECASE,
+)
+_REPO_OR_PROD_MUTATION_RE = re.compile(
+    r'(?:部署|发布|上线|覆盖安装|本机安装|修改源码|改代码|修改配置|重启服务|停服|下线|回滚|迁移|'
+    r'git\s+(?:commit|push|merge|reset|checkout)|'
+    r'\b(?:deploy|release|rollback|migrate|commit|push|merge)\b)',
+    re.IGNORECASE,
+)
+
+
 def _is_mutating_delegation(routed_role, routing_meta, brief):
-    """Return True when a delegation is expected to modify files or mutate runtime state."""
+    """Return True when a delegation is expected to modify repo code or mutate production/service state."""
     role = routed_role if isinstance(routed_role, dict) else {}
     routing = routing_meta if isinstance(routing_meta, dict) else {}
     action = teams.normalize_action_mode(routing.get('action_mode') or role.get('action_mode'))
     perm = str(role.get('permission_mode') or '').strip().lower()
+    role_id = teams.base_role_id(str(role.get('id') or '').strip())
     if action in {'research', 'plan', 'review'}:
         return False
     if action == 'code':
         return True
     if perm == 'read_only':
         return False
+    if role_id in _QA_OBSERVATION_ROLE_IDS and not _REPO_OR_PROD_MUTATION_RE.search(brief or ''):
+        return False
     if action == 'ops':
-        return _ops_brief_requests_mutation(brief or '')
+        brief_text = brief or ''
+        if _QA_OBSERVATION_OPS_RE.search(brief_text) and not _REPO_OR_PROD_MUTATION_RE.search(brief_text):
+            return False
+        return _ops_brief_requests_mutation(brief_text)
     if perm == 'write':
         return True
     return False
@@ -8854,12 +9405,11 @@ def _apply_level_and_mode_routing(
 
     if action == 'research':
         # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
-        # only the mode-specific constraints apply. A writable role gets a separate binding so the read-only
-        # research session never replaces its normal worker session.
-        if role.get('permission_mode') != 'read_only':
-            role['worker_binding_role_id'] = f"{role['id']}#research"
+        # per-turn read-only sandbox/hooks isolate the research turn without polluting subsequent write turns,
+        # so non-coordinator roles reuse their persistent slot (and KV cache) unless custom routing changes
+        # host or model. Coordinator self-research is still isolated to `<id>#research` in `_run_team_role_step`.
         role.update(permission_mode='read_only', archive_mode='read_only',
-                    session_policy='fresh', phase_label='只读调研')
+                    session_policy='reuse_within_turn', phase_label='只读调研')
         route = _normalize_research_route((team_cfg or {}).get('research_route'))
         if route['mode'] == 'custom':
             if route['host'] != role['host'] or route['model'] != (role.get('model') or ''):
@@ -8869,7 +9419,8 @@ def _apply_level_and_mode_routing(
     elif action == 'plan':
         role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
     elif action == 'review':
-        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+        role.setdefault('worker_binding_role_id', f"{role['id']}#review")
+        role.update(permission_mode='read_only', archive_mode='read_only', session_policy='reuse_within_turn',
                     review_gate=True, phase_label='代码审查')
     elif action == 'ops':
         if role.get('permission_mode') == 'write':
@@ -8902,42 +9453,7 @@ _MICRO_CODE_PATH_RE = re.compile(
 
 def _is_low_risk_asset_path(path):
     """Return True only for pure non-high-risk tests, docs, style sheets, or static locale dictionaries."""
-    clean = re.sub(r'^(?:\./)+', '', str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/'))
-    if not clean or clean.endswith('/'):
-        return False
-    lower = clean.lower()
-    basename = clean.rsplit('/', 1)[-1]
-    lower_base = basename.lower()
-    in_test_dir = (
-        lower.startswith('tests/')
-        or '/tests/' in lower
-        or lower.startswith('__tests__/')
-        or '/__tests__/' in lower
-    )
-    is_readme_or_changelog = lower_base.startswith(('readme', 'changelog'))
-    if '.' not in basename and not in_test_dir and not is_readme_or_changelog:
-        return False
-    if (
-        final_gate._HIGH_RISK_DIRECTORY.search(lower)
-        or final_gate.is_high_risk_path(clean)
-        or final_gate.has_sensitive_changes([clean])
-    ):
-        return False
-    if in_test_dir:
-        return True
-    if '.' not in basename and is_readme_or_changelog:
-        return True
-    if (lower_base.startswith('test_') and lower_base.endswith('.py')) or lower_base.endswith(_LOW_RISK_TEST_SUFFIXES):
-        return True
-    if '.test.' in lower_base or '.spec.' in lower_base:
-        return True
-    if basename.endswith(_LOW_RISK_TEST_CASE_SUFFIXES):
-        return True
-    if lower_base.endswith(_LOW_RISK_DOC_EXTS) or lower_base.endswith(_LOW_RISK_STYLE_EXTS):
-        return True
-    if lower.startswith(('i18n/', 'locales/')) or '/i18n/' in lower or '/locales/' in lower:
-        return True
-    return False
+    return team_policy.is_low_risk_asset_path(path, allow_svg_and_readme=True)
 
 
 def _is_low_risk_micro_code_path(path):
@@ -9036,71 +9552,37 @@ def _is_aiden_code_rework(
     return False
 
 
-_LEGACY_TIERED_RESEARCH_ROUTE = {
-    'mode': 'custom',
-    'host': 'antigravity',
-    'harness': 'auto',
-    'model': 'gemini-4-neon-medium',
-    'effort': 'medium',
-}
+_LEGACY_TIERED_RESEARCH_ROUTE = team_policy.LEGACY_TIERED_RESEARCH_ROUTE
 
 
-def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
+def _record_preflight_aiden_codex_degradation(root_sid, routed):
+    if not root_sid or not isinstance(routed, dict):
+        return
+    if routed.get('aiden_unavailable_reason') or (
+        routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'official'
+    ):
+        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=routed.get('aiden_fallback_from'))
+    elif routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'aiden_fallback':
+        _mark_session_aiden_degraded(root_sid, model=routed.get('aiden_fallback_from'))
+
+
+def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False, root_sid=None):
     """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
-    base_id = teams.base_role_id(routed.get('id') or '')
-    research_route_applied = routed.get('research_route_applied')
-    if action == 'research' and research_route_applied:
-        if base_id == '1-2' and research_route_applied == _LEGACY_TIERED_RESEARCH_ROUTE:
-            route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
-            if (
-                isinstance(route, dict)
-                and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
-                and route.get('model')
-                and _is_codex_cli_available()
-            ):
-                routed['host'] = 'codex'
-                routed['harness'] = 'cli'
-                routed['model'] = route['model']
-                routed['effort'] = 'medium'
-                routed['worker_binding_role_id'] = '1-2#research'
-                routed['research_aiden_offloaded'] = True
-                routed['aiden_route_tier'] = route.get('tier')
-                if route.get('fallback_from'):
-                    routed['aiden_fallback_from'] = route['fallback_from']
-            elif isinstance(route, dict) and (
-                route.get('reason') == 'aiden_gw_unavailable'
-                or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
-            ):
-                routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+    degraded_channels, degraded_models = _get_session_aiden_degradation(root_sid)
+    resolved = team_policy.resolve_step_route(
+        routed,
+        action_mode=action,
+        is_rework=is_rework,
+        codex_cli_available=_is_codex_cli_available(),
+        session_degraded='aiden_codex' in degraded_channels,
+        exclude_models=degraded_models,
+    )
+    _record_preflight_aiden_codex_degradation(root_sid, resolved)
+    if isinstance(routed, dict):
+        routed.clear()
+        routed.update(resolved)
         return routed
-
-    if routed.get('host') != 'codex':
-        return routed
-    if base_id not in {'1-2', 'qa'}:
-        return routed
-    current_model = (routed.get('model') or '').strip()
-    if current_model not in {'', 'gpt-6.2-sol'}:
-        return routed
-    if base_id == '1-2' and action == 'code' and bool(is_rework):
-        if app_server_bridge._read_aiden_gw_config():
-            routed['model'] = current_model or 'gpt-6.2-sol'
-            routed['aiden_61_rework_escalated'] = True
-        return routed
-    route = app_server_bridge.resolve_aiden_61_route(official_model=current_model or 'gpt-6.2-sol')
-    if isinstance(route, dict) and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER and route.get('model'):
-        routed['model'] = route['model']
-        routed['aiden_route_tier'] = route.get('tier')
-        if route.get('fallback_from'):
-            routed['aiden_fallback_from'] = route['fallback_from']
-        if base_id == '1-2' and action == 'research':
-            routed['research_aiden_offloaded'] = True
-    elif isinstance(route, dict):
-        if route.get('reason') == 'aiden_gw_unavailable' or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable':
-            routed['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
-        if route.get('fallback_from'):
-            routed['aiden_route_tier'] = 'official'
-            routed['aiden_fallback_from'] = route['fallback_from']
-    return routed
+    return resolved
 
 
 def _route_dynamic_delegation(
@@ -9114,6 +9596,7 @@ def _route_dynamic_delegation(
     is_rework=None,
     batch_review_role_ids=None,
     batch_write_role_ids=None,
+    root_sid=None,
 ):
     role, brief, _, effort_override, _, explicit_verify, parallel_meta, routing = item
     action = routing.get('action_mode')
@@ -9162,6 +9645,7 @@ def _route_dynamic_delegation(
         and role['id'] == '2-1'
         and explicit_effort not in {'high', 'xhigh', 'max'}
         and explicit_level != '2-1'
+        and routing.get('auto_chained_from') != 'review_revise'
         and team_cfg
     ):
         scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
@@ -9222,13 +9706,15 @@ def _route_dynamic_delegation(
     auto_shards = _safe_nonneg_int(routing.get('auto_review_shards'))
     if auto_shards > 0:
         routed['auto_review_shards'] = auto_shards
+    if routing.get('auto_chained_from'):
+        routed['auto_chained_from'] = routing['auto_chained_from']
     if review_routed_from:
         routed['worker_binding_role_id'] = '2-2#review'
         routed['review_routed_from'] = review_routed_from
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
     effective_rework = bool(is_revision) if is_rework is None else bool(is_rework)
-    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework)
+    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework, root_sid=root_sid)
     return routed
 
 
@@ -9306,9 +9792,7 @@ def _build_handoff_meta(
     if isinstance(instance_index, int) and not isinstance(instance_index, bool) and instance_index > 0:
         meta['instance_index'] = instance_index
     if force_fresh:
-        meta['force_fresh'] = True
-        meta['session_rotated'] = True
-        meta['rotation_reason'] = 'delegate_fresh'
+        meta['requested_fresh'] = True
     return meta
 
 
@@ -9386,7 +9870,7 @@ def _prepare_review_step_context(
         b_id = (entry or {}).get('binding_role_id') or default_binding
         return b_id not in used_warm_bindings
 
-    if not force_fresh and (
+    if (
         prev_rev is None
         or prev_rev.get('verdict') != 'REVISE'
         or not _binding_available(prev_rev)
@@ -9441,7 +9925,7 @@ def _prepare_review_step_context(
         review_round = 1
         prior_review_findings = ''
 
-    warm_eligible = bool(prev_rev is not None and not force_fresh and prev_rev.get('verdict') == 'REVISE')
+    warm_eligible = bool(prev_rev is not None and prev_rev.get('verdict') == 'REVISE')
     warm_skipped_reason = None
     candidate_binding = None
     if warm_eligible:
@@ -9556,50 +10040,30 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
-    aiden_light_offloaded = False
-    if (
-        review_tier == 'light'
-        and bool(tier_info.get('all_low_risk_assets'))
-        and review_round == 1
-        and not warm_eligible
-        and not effort_override
-        and _is_antigravity_gemini_role(effective_role)
-        and _is_codex_cli_available()
-    ):
-        route = app_server_bridge.resolve_aiden_61_route(official_model='gpt-6.2-sol')
-        if (
-            isinstance(route, dict)
-            and route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
-            and route.get('model')
-        ):
-            base_rid = teams.base_role_id(effective_role.get('id') or '')
-            effective_role.update(
-                host='codex',
-                harness='cli',
-                model=route['model'],
-                effort='medium',
-                permission_mode='read_only',
-                archive_mode='read_only',
-                session_policy='fresh',
-                worker_binding_role_id=f'{base_rid}#review#aiden-light',
-                review_aiden_offloaded=True,
-                aiden_route_tier=route.get('tier'),
-            )
-            if route.get('fallback_from'):
-                effective_role['aiden_fallback_from'] = route['fallback_from']
-            effective_codex = _normalize_codex_model_effort(
-                board, effective_role.get('model'), effective_role.get('effort'),
-            )
-            effective_role.update(
-                model=effective_codex[0] or route['model'],
-                effort=effective_codex[1] or 'medium',
-            )
-            aiden_light_offloaded = True
-        elif isinstance(route, dict) and (
-            route.get('reason') == 'aiden_gw_unavailable'
-            or route.get('aiden_unavailable_reason') == 'aiden_gw_unavailable'
-        ):
-            effective_role['aiden_unavailable_reason'] = 'aiden_gw_unavailable'
+    rev_degraded_channels, rev_degraded_models = _get_session_aiden_degradation(root_sid)
+    effective_role = team_policy.resolve_step_route(
+        effective_role,
+        action_mode='review',
+        review_tier=review_tier,
+        all_low_risk_assets=bool(tier_info.get('all_low_risk_assets')),
+        review_round=review_round,
+        warm_eligible=warm_eligible,
+        explicit_effort=effort_override,
+        codex_cli_available=_is_codex_cli_available(),
+        session_degraded='aiden_codex' in rev_degraded_channels,
+        exclude_models=rev_degraded_models,
+    )
+    _record_preflight_aiden_codex_degradation(root_sid, effective_role)
+    aiden_light_offloaded = bool(effective_role.get('review_aiden_offloaded'))
+    if aiden_light_offloaded:
+        resolved_model = effective_role.get('model')
+        effective_codex = _normalize_codex_model_effort(
+            board, resolved_model, effective_role.get('effort'),
+        )
+        effective_role.update(
+            model=effective_codex[0] or resolved_model,
+            effort=effective_codex[1] or 'medium',
+        )
 
     if not aiden_light_offloaded and recommended_effort == 'medium' and not effort_override:
         if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
@@ -9832,6 +10296,210 @@ def _run_team_subtasks(ctx, handles, run_worker, respond):
                 ctx.subtasks = []
 
 
+def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
+    """Collect specialist receipt entries from the current turn ledger."""
+    receipt_entries = []
+    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq):
+        if entry.get('entry_kind') != 'role_reply':
+            continue
+        rid = entry.get('role_id') or ''
+        meta = entry.get('meta') or {}
+        if meta.get('delegated_to'):
+            continue
+        is_coord_flag = meta.get('is_coordinator')
+        if is_coord_flag is True:
+            continue
+        if is_coord_flag is None:
+            is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
+            if rid == coordinator_role_id and not is_sub:
+                continue
+        receipt_entries.append(entry)
+    return receipt_entries
+
+
+def _build_auto_chain_wave_payload(wave_steps):
+    """Normalize completed wave steps into the schema expected by `team_policy.decide_auto_chain_next`."""
+    payload = []
+    for step_role, _brief, parallel_meta, sub_res, rev_ctx in wave_steps or ():
+        role = step_role or {}
+        p_meta = parallel_meta or {}
+        res = sub_res or {}
+        reply_meta = dict(res.get('reply_meta') or {})
+        raw_reply = str(res.get('raw_reply') or '')
+        clean_reply = str(res.get('clean_reply') or '')
+        step_status, _ = _step_status_and_progress(raw_reply or clean_reply, reply_meta)
+        has_wait_tag = bool(teams.parse_wait_directive(raw_reply or clean_reply))
+        worker_error = bool(reply_meta.get('worker_error'))
+        blocked_or_waiting = (step_status in {'blocked', 'waiting'}) or has_wait_tag
+        changed_files = _step_changed_files(res)
+        receipt = {
+            'role': role.get('id') or '',
+            'seq': res.get('seq') if isinstance(res.get('seq'), int) else 1,
+            'reply': raw_reply or clean_reply,
+            'changed_files': changed_files,
+            'meta': {
+                key: reply_meta[key]
+                for key in (
+                    'action_mode', 'permission_mode', 'review_gate',
+                    'worker_error', 'verdict', 'step_status',
+                )
+                if key in reply_meta
+            },
+        }
+        has_failure_signal = (
+            worker_error
+            or step_status == 'failed'
+            or bool(final_gate_evidence.extract_receipt_signals([receipt]).get('has_failure_signal'))
+        )
+        slice_label = (
+            teams.normalize_delegate_slice(p_meta.get('slice'))
+            or teams.normalize_delegate_slice(reply_meta.get('slice_label'))
+            or ''
+        )
+        scope_paths = list(
+            teams.normalize_delegate_scope(p_meta.get('scope'))
+            or teams.normalize_delegate_scope(reply_meta.get('scope_paths'))
+            or (rev_ctx or {}).get('reviewed_files')
+            or ()
+        )
+        payload.append({
+            'role_id': role.get('id') or '',
+            'mention': role.get('mention') or '',
+            'host': role.get('host') or reply_meta.get('host') or '',
+            'action_mode': reply_meta.get('action_mode') or role.get('action_mode') or '',
+            'permission_mode': reply_meta.get('permission_mode') or role.get('permission_mode') or '',
+            'review_gate': bool(role.get('review_gate') or reply_meta.get('review_gate')),
+            'changed_files': changed_files,
+            'slice_label': slice_label,
+            'scope_paths': scope_paths,
+            'verdict': res.get('verdict') or reply_meta.get('verdict'),
+            'verdict_reason': res.get('verdict_reason') or '',
+            'clean_reply': clean_reply,
+            'worker_error': worker_error,
+            'blocked_or_waiting': blocked_or_waiting,
+            'has_failure_signal': has_failure_signal,
+        })
+    return payload
+
+
+def _cancel_async_code_review(root_sid, *, reason='superseded'):
+    try:
+        from tatai.core import async_code_review
+        async_code_review.cancel_async_review(root_sid, reason=reason)
+    except Exception:
+        pass
+
+
+def _maybe_schedule_async_code_review(
+    board,
+    root_sid,
+    *,
+    team_cfg,
+    roles_by_id,
+    current_role,
+    closing_result,
+    cwd,
+    turn_start_seq,
+    turn_start_head,
+    user_goal,
+    turn_read_only=False,
+    prev_sig=None,
+):
+    """Fire-and-forget heterogeneous diff review for large tested code changes (never blocks closing)."""
+    if turn_read_only or not cwd:
+        return prev_sig
+    try:
+        from tatai.core import async_code_review
+    except Exception:
+        return prev_sig
+    if not hasattr(team_policy, 'should_trigger_async_code_review'):
+        return prev_sig
+    try:
+        receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+        closing_files = _step_changed_files(closing_result)
+        changed_files = list(closing_files)
+        for entry in receipt_entries:
+            changed_files.extend(_step_changed_files(entry.get('meta') or {}))
+        attributed_changed_files = list(dict.fromkeys(changed_files))
+        real_files = team_policy.real_code_files_for_async_review(attributed_changed_files)
+        if not real_files:
+            return prev_sig
+        real_file_set = set(real_files)
+        latest_code_write_seq = 0
+        writer_models = []
+        for idx, entry in enumerate(receipt_entries, start=1):
+            meta = entry.get('meta') or {}
+            step_real = team_policy.real_code_files_for_async_review(_step_changed_files(meta))
+            if not step_real:
+                continue
+            latest_code_write_seq = max(latest_code_write_seq, _receipt_seq(entry, idx))
+            role_cfg = roles_by_id.get(entry.get('role_id') or '', {})
+            model = meta.get('model') or role_cfg.get('model') or ''
+            host = meta.get('aiden_gemini_origin_host') or meta.get('host') or role_cfg.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        closing_real = [p for p in team_policy.real_code_files_for_async_review(closing_files) if p in real_file_set]
+        if closing_real:
+            rmeta = (closing_result or {}).get('reply_meta') or {}
+            model = rmeta.get('model') or current_role.get('model') or ''
+            host = rmeta.get('aiden_gemini_origin_host') or rmeta.get('host') or current_role.get('host') or ''
+            if model or host:
+                writer_models.append((model, host))
+        has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles_by_id)
+        tests_passed = (not has_failure_signal) and _receipts_have_passing_verification(
+            receipt_entries,
+            changed_files=real_files,
+            after_seq=latest_code_write_seq,
+        )
+        if not tests_passed and not has_failure_signal and closing_real:
+            cleaned_closing = _BENIGN_FAILURE_PHRASE_RE.sub(' ', str((closing_result or {}).get('clean_reply') or ''))
+            tests_passed = bool(_PASSING_VERIFICATION_RE.search(cleaned_closing))
+        sync_review_already_ran = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+        snapshot = async_code_review.capture_diff_snapshot(
+            cwd,
+            changed_files=attributed_changed_files,
+            turn_start_head=turn_start_head,
+        )
+        should_run, trigger_reason = team_policy.should_trigger_async_code_review(
+            changed_files=attributed_changed_files,
+            changed_lines=snapshot.get('changed_lines'),
+            tests_passed=tests_passed,
+            has_failure_signal=has_failure_signal,
+            sync_review_already_ran=sync_review_already_ran,
+            turn_read_only=turn_read_only,
+        )
+        if not should_run or not snapshot.get('diff_text'):
+            return prev_sig
+        sig = (
+            tuple(sorted(snapshot.get('real_code_files') or ())),
+            snapshot.get('head_sha') or '',
+            len(snapshot.get('diff_text') or ''),
+        )
+        if sig == prev_sig:
+            return prev_sig
+        async_degraded_channels, async_degraded_models = _get_session_aiden_degradation(root_sid)
+        async_kw = {}
+        if _accepts_kwarg(async_code_review.schedule_async_code_review, 'session_aiden_degraded'):
+            async_kw['session_aiden_degraded'] = 'aiden_codex' in async_degraded_channels
+        if _accepts_kwarg(async_code_review.schedule_async_code_review, 'exclude_aiden_models'):
+            async_kw['exclude_aiden_models'] = async_degraded_models
+        async_code_review.schedule_async_code_review(
+            board,
+            root_sid,
+            team_cfg=team_cfg,
+            cwd=cwd,
+            snapshot=snapshot,
+            user_goal=user_goal,
+            writer_models=writer_models,
+            trigger_reason=trigger_reason,
+            turn_seq=turn_start_seq,
+            **async_kw,
+        )
+        return sig
+    except Exception:
+        return prev_sig
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -9922,7 +10590,7 @@ def _run_dynamic_flow(
             if recorded_at > 0 and (now_ts - recorded_at) > RECENT_REVIEW_HISTORY_TTL_SECS:
                 continue
             review_history[str(k)] = dict(v)
-    archive_preflight_retried = False
+    archive_preflight_checked_workers = set()
     role_total_calls = {}
 
     def _accumulate_stage_usage(res_list, started_at=None, *, ended_at=None):
@@ -10012,15 +10680,19 @@ def _run_dynamic_flow(
         )
     )) else (design_gate_state if isinstance(design_gate_state, dict) else None)
     if raw_dg is not None:
-        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_UNCOMMITTED)
-        design_confirmation_required = bool(raw_dg.get('design_confirmation_required'))
+        turn_commitment = str(raw_dg.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED)
+        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+        raw_req = bool(raw_dg.get('design_confirmation_required'))
+        # Ignore legacy regex-guessed `plan_only` locks persisted before the first-principles cleanup.
+        design_confirmation_required = bool(raw_req and design_gate_reason not in {'', 'plan_only'})
         design_confirmed = bool(raw_dg.get('design_confirmed'))
         design_confirmed_by_checkpoint = bool(raw_dg.get('design_confirmed_by_checkpoint'))
-        design_gate_reason = str(raw_dg.get('design_gate_reason') or '')
+        if not design_confirmation_required and design_gate_reason == 'plan_only':
+            design_gate_reason = ''
     else:
         turn_commitment = teams.TURN_COMMITMENT_AUTHORIZED
         design_confirmation_required = False
-        design_confirmed = True
+        design_confirmed = False
         design_confirmed_by_checkpoint = False
         design_gate_reason = ''
 
@@ -10093,10 +10765,7 @@ def _run_dynamic_flow(
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
-    last_bounced_review_seq = None
-    last_bounced_write_seq = None
-    bounced_review_ledger_seq = 0
-    last_bounced_verify_write_seq = None
+    async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
     allow_mermaid = _mermaid_allowed_for_turn(user_goal, turn_user_text)
@@ -10358,6 +11027,66 @@ def _run_dynamic_flow(
             )
             _save_inflight_checkpoint(root_sid, updated, state_lock=state_lock)
 
+    _TRIVIAL_SESSION_ID_CONTEXT_RE = re.compile(
+        r'^当前\s+\S+\s+原对话的正式会话\s*ID[：:]\s*\S+[。.]?$'
+    )
+
+    def _maybe_archive_entry_preflight(step_res, *, deferred_orders='', closing=False):
+        if (
+            initial_state.get('turn_read_only')
+            or step_res.get('archive_mode') != 'coordinator_write'
+            or not step_res.get('worker_sid')
+            or not _should_call_archive_bridge(worker_executor)
+        ):
+            return None
+        actual_host = (step_res.get('reply_meta') or {}).get('host') or current_role.get('host')
+        if not teams.supports_interactive_archive_binding(actual_host, step_res.get('actual_harness')):
+            return None
+        worker_key = (str(actual_host or ''), str(step_res['worker_sid']))
+        if worker_key in archive_preflight_checked_workers:
+            return None
+        needs_preflight = getattr(hook_bridge, 'needs_entry_policy_preflight', None)
+        probe_policy = getattr(hook_bridge, 'probe_entry_policy', None)
+        probe = {}
+        try:
+            if not (callable(needs_preflight) and needs_preflight(
+                board, actual_host, step_res['worker_sid'], root_session_id=root_sid,
+            )):
+                archive_preflight_checked_workers.add(worker_key)
+                return None
+            archive_preflight_checked_workers.add(worker_key)
+            if callable(probe_policy):
+                actual_model = (step_res.get('reply_meta') or {}).get('model') or current_role.get('model') or ''
+                probe = probe_policy(
+                    board, provider=actual_host, session_id=step_res['worker_sid'],
+                    root_session_id=root_sid, role_id=current_role['id'], cwd=gate_cwd,
+                    prompt=turn_user_text or user_goal, archive_mode='coordinator_write',
+                    is_coordinator=True, model=actual_model,
+                )
+        except Exception:
+            archive_preflight_checked_workers.add(worker_key)
+            return None  # The optional archive bridge may be unavailable.
+        if not isinstance(probe, dict):
+            return None
+        archive_context = probe.get('context') or probe.get('block') or probe.get('stop_reason')
+        if not archive_context:
+            return None
+        if closing and not (probe.get('block') or probe.get('stop_reason')):
+            if _TRIVIAL_SESSION_ID_CONTEXT_RE.fullmatch(str(archive_context).strip()):
+                return None
+        if closing:
+            return (
+                '结单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
+                '不要在未确认前直接结束本轮。若无需确认，请结合档案上下文直接给出最终回复。\n\n'
+                f'问题档案上下文：\n{archive_context}'
+            )
+        return (
+            '派单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
+            '再重新发出委派。若无需确认，请结合档案上下文继续派单。\n\n'
+            f'问题档案上下文：\n{archive_context}\n\n'
+            f'本次暂缓的工单：\n{deferred_orders}'
+        )
+
     while budget_hops <= hop_budget or pending_coordinator_summary:
         allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
@@ -10401,7 +11130,6 @@ def _run_dynamic_flow(
                 and (
                     escalated_to_coordinator
                     or current_role['id'] == coord_id
-                    or turn_commitment == teams.TURN_COMMITMENT_PLAN_ONLY
                 )
             )
             exec_role = (
@@ -10426,6 +11154,23 @@ def _run_dynamic_flow(
             coord_attach = _pop_resume_worker_attach(resume_worker_attaches, current_role['id'])
             coordinator_images = image_paths if first_step else probe_followup_images or None
             probe_followup_images = []
+            existing_coord_worker = (
+                ((teams.get_team_session(root_sid) or {}).get('workers') or {})
+                .get(current_role['id'], {})
+                .get('worker_session_id')
+            )
+            archive_preflight_pending = bool(
+                not initial_state.get('turn_read_only')
+                and _should_call_archive_bridge(worker_executor)
+                and teams.supports_interactive_archive_binding(
+                    current_role.get('host'), active_override or current_role.get('harness'),
+                )
+                and (
+                    not existing_coord_worker
+                    or (str(current_role.get('host') or ''), str(existing_coord_worker))
+                    not in archive_preflight_checked_workers
+                )
+            )
             coord_t0 = time.monotonic()
             try:
                 res = execute_coordinator(
@@ -10444,7 +11189,9 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1 or design_gate_active),
+                    defer_terminal_commit=bool(
+                        gate_enabled or mermaid_guard_bounces < 1 or design_gate_active or archive_preflight_pending
+                    ),
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
@@ -10589,6 +11336,12 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
+                archive_retry_prompt = _maybe_archive_entry_preflight(res, closing=True)
+                if archive_retry_prompt:
+                    current_prompt = archive_retry_prompt
+                    pending_coordinator_summary = True
+                    step_harness_override = active_override
+                    continue
                 if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
                     if (
                         res['seq'] is None
@@ -10612,82 +11365,24 @@ def _run_dynamic_flow(
                         last_design_coordinator_role_id=current_role['id'],
                     )
                     return 'completed'
+                async_review_launched_sig = _maybe_schedule_async_code_review(
+                    board,
+                    root_sid,
+                    team_cfg=team_cfg,
+                    roles_by_id=roles_by_id,
+                    current_role=current_role,
+                    closing_result=res,
+                    cwd=gate_cwd,
+                    turn_start_seq=turn_start_seq,
+                    turn_start_head=turn_start_head,
+                    user_goal=user_goal or turn_user_text,
+                    turn_read_only=bool(initial_state.get('turn_read_only')),
+                    prev_sig=async_review_launched_sig,
+                )
                 if res['seq'] is not None:
                     return 'completed'
                 with ctx.lock:
                     ctx.phase = 'final_gate'
-                if gate_enabled and budget_hops < hop_budget and not _stage_budget_reached():
-                    missing_review = _entry_coordinator_missing_review_bounce(
-                        root_sid,
-                        team_cfg,
-                        current_role,
-                        entry_id=entry_id,
-                        coord_id=coord_id,
-                        turn_start_seq=turn_start_seq,
-                        write_role_ids=write_role_ids,
-                        last_bounced_review_seq=last_bounced_review_seq,
-                        last_bounced_write_seq=last_bounced_write_seq,
-                        allow_escalation=effective_allow_escalation,
-                    )
-                    if missing_review is not None:
-                        last_bounced_review_seq = missing_review['latest_review_seq']
-                        last_bounced_write_seq = missing_review['latest_write_seq']
-                        bounced_review_ledger_seq = teams.append_ledger_entry(
-                            root_sid,
-                            'system',
-                            '结单前检测到委派改码尚无独立只读审查回执，已退回主控先派发独立审查。',
-                            role_id=current_role['id'],
-                            meta={
-                                'missing_independent_review_guard': True,
-                                'latest_write_seq': missing_review['latest_write_seq'],
-                                'changed_files': missing_review['changed_files'][:12],
-                            },
-                        )
-                        board.bump_event_seq()
-                        pending_coordinator_summary = True
-                        current_prompt = missing_review['instruction']
-                        continue
-                    if gate_rejects == 0:
-                        ignored_review_bounce = False
-                        if bounced_review_ledger_seq > 0:
-                            post_bounce_worker = any(
-                                int(e.get('seq') or 0) > bounced_review_ledger_seq
-                                and e.get('entry_kind') == 'role_reply'
-                                and not (e.get('meta') or {}).get('delegated_to')
-                                and (e.get('meta') or {}).get('is_coordinator') is not True
-                                for e in teams.list_ledger_entries(root_sid, after_seq=bounced_review_ledger_seq)
-                            )
-                            ignored_review_bounce = not post_bounce_worker
-                        if not ignored_review_bounce:
-                            missing_verify = _coordinator_missing_verification_bounce(
-                                root_sid,
-                                team_cfg,
-                                current_role,
-                                turn_start_seq=turn_start_seq,
-                                last_bounced_verify_write_seq=last_bounced_verify_write_seq,
-                            )
-                            if missing_verify is not None:
-                                last_bounced_verify_write_seq = missing_verify['latest_write_seq']
-                                teams.append_ledger_entry(
-                                    root_sid,
-                                    'system',
-                                    (
-                                        '结单前检测到最新代码改动尚无通过验证回执，已退回主控先派发终端验证/回归。'
-                                        if missing_verify['reason'] == 'missing_terminal_verification'
-                                        else '结单前检测到未解决失败信号且缺少基线对照归因，已退回主控先修复或完成基线对照。'
-                                    ),
-                                    role_id=current_role['id'],
-                                    meta={
-                                        'missing_terminal_verification_guard': True,
-                                        'reason': missing_verify['reason'],
-                                        'latest_write_seq': missing_verify['latest_write_seq'],
-                                        'changed_files': missing_verify['changed_files'][:12],
-                                    },
-                                )
-                                board.bump_event_seq()
-                                pending_coordinator_summary = True
-                                current_prompt = missing_verify['instruction']
-                                continue
                 if (
                     not allow_mermaid and mermaid_guard_bounces < 1
                     and budget_hops < hop_budget and not _stage_budget_reached()
@@ -10761,18 +11456,9 @@ def _run_dynamic_flow(
             )
             target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
-                if turn_commitment != teams.TURN_COMMITMENT_AUTHORIZED:
-                    design_confirmation_required = True
-                    design_confirmed = False
-                    design_gate_reason = (
-                        design_gate_reason
-                        or routing.get('escalation_reason')
-                        or 'uncommitted_escalation'
-                    )
-                elif (
+                if (
                     routing.get('confirm_design') is True
                     and not design_confirmed_by_checkpoint
-                    and routing.get('escalation_reason') in {'premise_flip', 'cross_boundary_contract', 'plan_promised'}
                 ):
                     design_confirmation_required = True
                     design_confirmed = False
@@ -10845,45 +11531,16 @@ def _run_dynamic_flow(
                 escalated_to_coordinator = True
                 pending_escalation_takeover = True
                 continue
-            if (
-                not archive_preflight_retried
-                and not initial_state.get('turn_read_only')
-                and res.get('archive_mode') == 'coordinator_write'
-                and res.get('actual_harness') != 'cli'
-                and res.get('worker_sid')
-                and _should_call_archive_bridge(worker_executor)
-            ):
-                needs_preflight = getattr(hook_bridge, 'needs_entry_policy_preflight', None)
-                probe_policy = getattr(hook_bridge, 'probe_entry_policy', None)
-                probe = {}
-                try:
-                    if callable(needs_preflight) and needs_preflight(
-                        board, current_role['host'], res['worker_sid'], root_session_id=root_sid,
-                    ):
-                        archive_preflight_retried = True
-                        if callable(probe_policy):
-                            probe = probe_policy(
-                                board, provider=current_role['host'], session_id=res['worker_sid'],
-                                root_session_id=root_sid, role_id=current_role['id'], cwd=gate_cwd,
-                                prompt=turn_user_text or user_goal, archive_mode='coordinator_write',
-                                is_coordinator=True, model=current_role.get('model') or '',
-                            )
-                except Exception:
-                    pass  # The optional archive bridge may be unavailable.
-                if isinstance(probe, dict) and (archive_context := (
-                    probe.get('context') or probe.get('block') or probe.get('stop_reason')
-                )):
-                    deferred_orders = '\n'.join(
-                        f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
-                    )
-                    current_prompt = (
-                        '派单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
-                        '再重新发出委派。若无需确认，请结合档案上下文继续派单。\n\n'
-                        f'问题档案上下文：\n{archive_context}\n\n'
-                        f'本次暂缓的工单：\n{deferred_orders}'
-                    )
-                    step_harness_override = active_override
-                    continue
+            deferred_orders = '\n'.join(
+                f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
+            )
+            archive_retry_prompt = _maybe_archive_entry_preflight(
+                res, deferred_orders=deferred_orders, closing=False,
+            )
+            if archive_retry_prompt:
+                current_prompt = archive_retry_prompt
+                step_harness_override = active_override
+                continue
             feedback_blocks = []
             resumed_first_handoff_logged = False
             prelogged_indices = set()
@@ -10933,16 +11590,87 @@ def _run_dynamic_flow(
                 is_rework=explicit_rework,
                 batch_review_role_ids=batch_review_role_ids,
                 batch_write_role_ids=batch_write_role_ids,
+                root_sid=root_sid,
             )
 
         last_executed_role = None
+        auto_rework_count = 0
+        last_wave_steps = []
         design_gate_active = bool(
             design_confirmation_required
             and not design_confirmed
             and not initial_state.get('turn_read_only')
         )
+
+        def _maybe_append_auto_chain():
+            nonlocal auto_rework_count, last_wave_steps
+            if pos < len(delegations) or not last_wave_steps:
+                return
+            completed_wave = last_wave_steps
+            last_wave_steps = []
+            receipt_entries = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+            already_reviewed_clean = _receipts_have_clean_independent_review(receipt_entries, roles_by_id)
+            explicit_review_fn = getattr(team_policy, 'user_explicitly_requested_code_review', None)
+            explicit_review_requested = bool(
+                callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
+            )
+            chain_kwargs = {
+                'wave_steps': _build_auto_chain_wave_payload(completed_wave),
+                'team_cfg': team_cfg,
+                'current_role': current_role,
+                'write_role_ids': write_role_ids,
+                'roles': roles_by_id,
+                'auto_rework_count': auto_rework_count,
+                'max_auto_rework': 1,
+                'has_remaining_delegations': False,
+                'has_unanswered_followups': bool(unanswered_followups),
+                'budget_exhausted': (budget_hops >= hop_budget),
+                'stage_budget_reached': _stage_budget_reached(),
+                'gate_enabled': gate_enabled,
+                'already_reviewed_clean': already_reviewed_clean,
+            }
+            if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
+                chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
+            next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
+            if next_chain is None or not roles_by_id.get(next_chain['target_role_id']):
+                return
+            synth_item = (
+                roles_by_id[next_chain['target_role_id']],
+                next_chain['brief'],
+                False,
+                None,
+                False,
+                next_chain.get('verify_mode'),
+                {'scope': list(next_chain.get('scope_paths') or ())},
+                {
+                    'action_mode': next_chain['mode'],
+                    'auto_chained_from': next_chain['auto_chained_from'],
+                },
+            )
+            if next_chain['action'] == 'auto_review':
+                expanded_items = _expand_oversized_review_delegations(
+                    [synth_item],
+                    root_sid=root_sid,
+                    turn_start_seq=turn_start_seq,
+                    cwd=gate_cwd,
+                    turn_start_head=turn_start_head,
+                    review_history=review_history,
+                    write_role_ids=write_role_ids,
+                )
+                delegations.extend(expanded_items)
+                for exp_target, *_, exp_routing in expanded_items:
+                    if (exp_routing or {}).get('action_mode') == 'review':
+                        batch_review_role_ids.add(exp_target['id'])
+            else:
+                if next_chain['action'] == 'auto_rework':
+                    auto_rework_count += 1
+                delegations.append(synth_item)
+                if next_chain['mode'] in {'code', 'ops'}:
+                    batch_write_role_ids.add(next_chain['target_role_id'])
+
         pos = 0
         while pos < len(delegations):
+            last_wave_steps = []
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
             routed_role = _route_item(pos)
             skip_handoff_log = pos in prelogged_indices
@@ -11478,7 +12206,9 @@ def _run_dynamic_flow(
                 role_total_calls[step_role['id']] = prior_calls + 1
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
+                last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
                 pos = batch_end
+                _maybe_append_auto_chain()
                 continue
 
             batch_id = uuid.uuid4().hex[:10]
@@ -11512,7 +12242,13 @@ def _run_dynamic_flow(
             for s_role, _ in prepared:
                 rid = s_role['id']
                 batch_role_totals[rid] = batch_role_totals.get(rid, 0) + 1
+            reserved_bindings = {
+                batch_review_ctx[i]['warm_binding_id']
+                for i in range(len(batch))
+                if batch_review_ctx[i]['warm_binding_id'] is not None
+            }
             role_ordinals_seen = {}
+            binding_ordinals_seen = {}
             batch_slot_infos = []
             for b_idx, item in enumerate(batch):
                 b_pmeta = item[6]
@@ -11520,14 +12256,22 @@ def _run_dynamic_flow(
                 rid = s_role['id']
                 warm_binding = batch_review_ctx[b_idx]['warm_binding_id']
                 binding_id = s_role.get('worker_binding_role_id')
+                base_binding = binding_id or rid
                 role_ordinals_seen[rid] = role_ordinals_seen.get(rid, 0) + 1
                 ordinal = role_ordinals_seen[rid]
                 needs_clone_slot = batch_role_totals[rid] > 1 or is_parallel_write_batch
-                resolved_binding_id = (
-                    warm_binding
-                    if warm_binding is not None
-                    else (f"{binding_id or rid}#{batch_id}:{b_idx + 1}" if needs_clone_slot else binding_id)
-                )
+                if warm_binding is not None:
+                    resolved_binding_id = warm_binding
+                else:
+                    cand_ord = binding_ordinals_seen.get(base_binding, 0) + 1
+                    while True:
+                        cand = base_binding if cand_ord == 1 else f"{base_binding}#slot{cand_ord}"
+                        if cand not in reserved_bindings:
+                            binding_ordinals_seen[base_binding] = cand_ord
+                            reserved_bindings.add(cand)
+                            resolved_binding_id = cand
+                            break
+                        cand_ord += 1
                 batch_slot_infos.append({
                     'slot_id': f"{rid}#{b_idx + 1}" if needs_clone_slot else None,
                     'instance_index': ordinal if needs_clone_slot else None,
@@ -11882,7 +12626,9 @@ def _run_dynamic_flow(
                     role_mandates=role_mandates,
                 )
 
+            last_wave_steps = wave_steps
             pos = batch_end
+            _maybe_append_auto_chain()
 
         if unanswered_followups:
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
@@ -11914,31 +12660,10 @@ def _run_dynamic_flow(
                 "若仍需继续推进下一阶段或委派专职角色，请按 <tower-delegate> 发出委派，系统将自动暂停等待用户确认继续。）"
             )
         else:
-            pending_review = (
-                _entry_coordinator_missing_review_bounce(
-                    root_sid,
-                    team_cfg,
-                    current_role,
-                    entry_id=entry_id,
-                    coord_id=coord_id,
-                    turn_start_seq=turn_start_seq,
-                    write_role_ids=write_role_ids,
-                    allow_escalation=effective_allow_escalation,
-                )
-                if gate_enabled else None
+            closing_hint = (
+                "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
+                "若全部任务已达成，请直接输出给用户的最终总结。"
             )
-            if pending_review is not None:
-                closing_hint = (
-                    "\n\n请检查上述结果：本轮委派改码尚未经过独立只读代码审查，"
-                    "结单前请先派出独立只读审查（推荐：\n"
-                    f"{pending_review['delegate_tag']}\n"
-                    "），收到 PASS 后再输出给用户的最终总结；若还需继续修改或补测请按协议继续。"
-                )
-            else:
-                closing_hint = (
-                    "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
-                    "若全部任务已达成，请直接输出给用户的最终总结。"
-                )
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
@@ -12019,6 +12744,7 @@ def start_team_turn(
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
     checkpoint = checkpoint or {}
+    _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
@@ -12040,6 +12766,8 @@ def start_team_turn(
             clean_text, has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
+    if not resume_checkpoint and not is_design_cp_reply:
+        _reconcile_session_aiden_recovery_for_new_turn(root_session_id)
 
     try:
         enable_stage_bypass = False
@@ -12113,14 +12841,19 @@ def start_team_turn(
                     'design_gate_reason': '',
                 }
             else:
+                cp_reason = str(checkpoint.get('design_gate_reason') or '')
+                carry_explicit_confirm = bool(
+                    checkpoint.get('design_confirmation_required')
+                    and cp_reason not in {'', 'plan_only'}
+                )
                 fresh_design_state = {
-                    'turn_commitment': checkpoint.get('turn_commitment') or teams.TURN_COMMITMENT_AUTHORIZED,
-                    'design_confirmation_required': bool(checkpoint.get('design_confirmation_required')),
+                    'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                    'design_confirmation_required': carry_explicit_confirm,
                     'design_confirmed': bool(checkpoint.get('design_confirmed')),
                     'design_confirmed_by_checkpoint': bool(checkpoint.get('design_confirmed_by_checkpoint')),
-                    'design_gate_reason': str(checkpoint.get('design_gate_reason') or ''),
+                    'design_gate_reason': cp_reason if carry_explicit_confirm else '',
                 }
-        elif design_reply_intent in {'approve', 'approve_with_revision'}:
+        elif design_reply_intent == 'approve':
             fresh_design_state = {
                 'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
                 'design_confirmation_required': False,
@@ -12128,60 +12861,35 @@ def start_team_turn(
                 'design_confirmed_by_checkpoint': True,
                 'design_gate_reason': '',
             }
-        elif design_reply_intent in {'revise', 'cancel'}:
+        elif design_reply_intent == 'cancel':
             fresh_design_state = {
-                'turn_commitment': teams.TURN_COMMITMENT_PLAN_ONLY,
-                'design_confirmation_required': True,
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
                 'design_confirmed': False,
                 'design_confirmed_by_checkpoint': False,
-                'design_gate_reason': (
-                    'cancelled' if design_reply_intent == 'cancel'
-                    else (checkpoint.get('design_gate_reason') or 'design_revision')
-                ),
+                'design_gate_reason': 'cancelled',
+            }
+        elif design_reply_intent in {'approve_with_revision', 'revise'}:
+            # Hand any substantive follow-up directly back to the coordinator LLM without regex re-locking.
+            design_reply_intent = 'revise'
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
             }
         else:
-            tc_text = pre_stripped_text if pre_mentioned_role is not None else clean_text
-            prior_offer = 'none'
-            if not is_internal and record_user_entry and tc_text:
-                prior_reply = teams.latest_visible_role_reply_text(
-                    root_session_id, before_seq=user_entry_seq,
-                )
-                prior_offer = teams.classify_prior_assistant_offer(prior_reply)
-            tc = teams.classify_turn_commitment(
-                tc_text,
-                prior_turn_was_proposal=bool(state.get('last_turn_was_proposal')),
-                prior_assistant_offer=prior_offer,
-                is_internal_execution=is_internal,
-            )
-            if tc == teams.TURN_COMMITMENT_AUTHORIZED:
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': False,
-                    'design_confirmed': True,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': '',
-                }
-            elif tc == teams.TURN_COMMITMENT_PLAN_ONLY:
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': True,
-                    'design_confirmed': False,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': 'plan_only',
-                }
-            else:
-                direct_coord = (
-                    pre_mentioned_role is not None
-                    and pre_mentioned_role.get('id') == teams.coordinator_role_id(team_cfg)
-                    and pre_mentioned_role.get('id') != teams.entry_role_id(team_cfg)
-                )
-                fresh_design_state = {
-                    'turn_commitment': tc,
-                    'design_confirmation_required': direct_coord,
-                    'design_confirmed': False,
-                    'design_confirmed_by_checkpoint': False,
-                    'design_gate_reason': 'uncommitted_coordinator_direct' if direct_coord else '',
-                }
+            # First-principles boundary: never guess user intent with backend regexes to freeze coding.
+            # Pausing for design confirmation is driven solely by explicit structured signals
+            # (coordinator `<tower-design-confirm/>`, explicit frontline `confirm_design="true"`, or explicit read-only mode).
+            fresh_design_state = {
+                'turn_commitment': teams.TURN_COMMITMENT_AUTHORIZED,
+                'design_confirmation_required': False,
+                'design_confirmed': False,
+                'design_confirmed_by_checkpoint': False,
+                'design_gate_reason': '',
+            }
         initial_inflight = None
         if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
             initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
@@ -12273,6 +12981,8 @@ def start_team_turn(
                 'client_request_id': req_id,
                 'original_prompt': clean_text,
             }
+            if resume_checkpoint and checkpoint.get('kind') == 'service_restart':
+                board.followups[root_session_id]['restart_resumed'] = True
             board.record_followup_request(root_session_id, req_id)
         try:
             from tatai.web.handlers.worktree import arm_worktree_auto_merge
@@ -12382,7 +13092,9 @@ def start_team_turn(
                     )
                 elif design_reply_intent == 'revise':
                     design_instruction = (
-                        f"用户对当前方案提出以下修改或澄清意见，请保持只读核查并输出更新后的精简方案，等待用户确认后再编码：\n\n{clean_text}"
+                        f"用户针对上述待确认方案给出了以下回复，请结合完整上下文直接判断用户意图并推进"
+                        f"（若用户已同意执行或附带微调要求，请调整方案并直接派发执行；"
+                        f"若用户仅咨询澄清、要求暂缓或明确要先看更新方案，请直接回复且不要派发写入工单，仅在确需再次由用户拍板时附 <tower-design-confirm/>）：\n\n{clean_text}"
                     )
                 else:
                     design_instruction = (
@@ -13457,7 +14169,12 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
     formatting = (config.get('mode'), config.get('coordinator_role'), teams.coordinator_role_id(config))
-    prefix_key = (_team_ledger_content_stamp(ledger_stamp), include_question_cards, formatting)
+    prefix_key = (
+        _team_ledger_content_stamp(ledger_stamp),
+        include_question_cards,
+        formatting,
+        int(state.get('async_review_rev') or 0),
+    )
     key = None
     if ledger_only or (state.get('status') != 'running' and root_task.get('status') != 'running'):
         projection_stamp = raw_transcript_cache_stamp(board, root_task) if project_root else None
@@ -13539,6 +14256,11 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                 break
             if msg.get('kind') == 'compaction':
                 projected.append(msg)
+                continue
+            if msg.get('scheduled_turn'):
+                external_turn = False
+                if _timestamp_epoch(msg.get('timestamp')) >= prefix['baseline_at']:
+                    projected.append(msg)
                 continue
             if msg.get('role') == 'user':
                 external_turn = bool(

@@ -7,6 +7,7 @@ it never imports cross-host dispatchers such as `tatai.core.dispatch`; instead
 `dispatch_queued` is non-empty.
 """
 from pathlib import Path
+import threading
 import time
 
 import antigravity_sessions
@@ -19,6 +20,8 @@ from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch,
+    hide_background_conversation,
+    is_archive_auth_blocked,
     prune_phantom_antigravity_launches,
     schedule_hide_background_conversation,
 )
@@ -37,9 +40,180 @@ COMPLETION_GRACE_SECONDS = 20
 MID_TURN_IDLE_GRACE_SECONDS = 8.0
 SIDECAR_UNREPLIED_IDLE_SECONDS = 45.0
 SIDECAR_UNREPLIED_IDLE_POLLS = 3
+_DIRECT_ARCHIVE_THRESHOLD = 3
+BACKFILL_ARCHIVE_INTERVAL = 0.05
+BACKFILL_RETRY_INTERVAL = 60.0
+_BACKFILL_MAX_PENDING = 256
 _COMPLETION_EVENTS = frozenset({
     'Stop', 'team_turn_done', 'browser_followup', 'host_idle_verified', 'board_stopped', 'stopped_by_board',
 })
+
+
+def _archive_backfill_state(board):
+    state = getattr(board, '_agy_archive_backfill', None)
+    if not isinstance(state, dict):
+        state = {
+            'lock': threading.Lock(),
+            'queue': [],
+            'queued': set(),
+            'worker': None,
+            'retry': {},
+            'last_retry_at': time.monotonic(),
+        }
+        board._agy_archive_backfill = state
+    return state
+
+
+def _run_archive_backfill(board, state):
+    while True:
+        with state['lock']:
+            if not state['queue']:
+                state['worker'] = None
+                return
+            native_id, gemini_home, force = state['queue'].pop(0)
+        ok = False
+        try:
+            ok = bool(hide_background_conversation(native_id, gemini_home=gemini_home, force=force))
+        except Exception:
+            ok = False
+        auth_blocked = (not ok) and is_archive_auth_blocked(gemini_home=gemini_home)
+        with state['lock']:
+            state['queued'].discard(native_id)
+            if ok:
+                state['retry'].pop(native_id, None)
+            else:
+                if native_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                    state['retry'].pop(next(iter(state['retry'])), None)
+                state['retry'][native_id] = (gemini_home, force)
+                state['last_retry_at'] = time.monotonic()
+                if auth_blocked:
+                    while state['queue']:
+                        rem_id, rem_ghome, rem_force = state['queue'].pop(0)
+                        state['queued'].discard(rem_id)
+                        if rem_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                            state['retry'].pop(next(iter(state['retry'])), None)
+                        state['retry'][rem_id] = (rem_ghome, rem_force)
+                    state['worker'] = None
+                    return
+            has_more = bool(state['queue'])
+        if has_more and BACKFILL_ARCHIVE_INTERVAL > 0:
+            time.sleep(BACKFILL_ARCHIVE_INTERVAL)
+
+
+def _enqueue_archive_backfill(board, items, *, gemini_home=None):
+    state = _archive_backfill_state(board)
+    with state['lock']:
+        for native_id, force in items:
+            if not native_id or native_id in state['queued']:
+                continue
+            state['queued'].add(native_id)
+            state['queue'].append((native_id, gemini_home, force))
+        if not state['queue']:
+            return
+        worker = state['worker']
+        if worker is not None and worker.is_alive():
+            return
+        worker = threading.Thread(
+            target=_run_archive_backfill,
+            args=(board, state),
+            name='agy-archive-backfill',
+            daemon=True,
+        )
+        state['worker'] = worker
+    try:
+        worker.start()
+    except RuntimeError:
+        with state['lock']:
+            if state['worker'] is worker:
+                state['worker'] = None
+
+
+def _dispatch_archive_candidates(board, candidates, *, gemini_home=None):
+    merged = {}
+    for native_id, force in candidates:
+        if not native_id:
+            continue
+        merged[native_id] = bool(merged.get(native_id) or force)
+    if not merged:
+        return
+    items = list(merged.items())
+    if len(items) <= _DIRECT_ARCHIVE_THRESHOLD:
+        for native_id, force in items:
+            schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=force)
+        return
+    _enqueue_archive_backfill(board, items, gemini_home=gemini_home)
+
+
+def _maybe_retry_archive_backfill(board):
+    state = getattr(board, '_agy_archive_backfill', None)
+    if not isinstance(state, dict):
+        return
+    now = time.monotonic()
+    to_retry = []
+    with state['lock']:
+        if not state['retry'] or state['queue']:
+            return
+        worker = state['worker']
+        if worker is not None and worker.is_alive():
+            return
+        if now - state['last_retry_at'] < BACKFILL_RETRY_INTERVAL:
+            return
+        retry_homes = {g_home for _, (g_home, _force) in state['retry'].items()}
+        if retry_homes and all(is_archive_auth_blocked(gemini_home=gh) for gh in retry_homes):
+            state['last_retry_at'] = now
+            return
+        state['last_retry_at'] = now
+        for native_id, (g_home, force) in list(state['retry'].items()):
+            if native_id in state['queued']:
+                continue
+            state['queued'].add(native_id)
+            state['queue'].append((native_id, g_home, force))
+            to_retry.append(native_id)
+        if not to_retry:
+            return
+        worker = threading.Thread(
+            target=_run_archive_backfill,
+            args=(board, state),
+            name='agy-archive-backfill',
+            daemon=True,
+        )
+        state['worker'] = worker
+    try:
+        worker.start()
+    except RuntimeError:
+        with state['lock']:
+            if state['worker'] is worker:
+                state['worker'] = None
+
+
+def _should_archive_completed_deploy(
+    board, sid, item, current, fstate, waits, precomputed_pq,
+    settled_deploy_sids, all_integrator_children,
+):
+    if item.get('archived') or item.get('running'):
+        return False
+    if not isinstance(current, dict) or current.get('is_team_root'):
+        return False
+    is_integrator_settled = sid in settled_deploy_sids
+    is_legacy_deploy = bool(current.get('worktree_deploy_source')) and sid not in all_integrator_children
+    if not (is_integrator_settled or is_legacy_deploy):
+        return False
+    if current.get('status') != 'completed' or current.get('status_pending'):
+        return False
+    if isinstance(fstate, dict) and fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+        return False
+    if is_legacy_deploy and (
+        current.get('error') or current.get('error_detail')
+        or (isinstance(fstate, dict) and fstate.get('error'))
+    ):
+        return False
+    if (current.get('desktop_awaiting_question')
+            or precomputed_pq.get(sid)
+            or waits.pending(sid, 'question')
+            or waits.pending(sid, 'permission')
+            or active_antigravity_desktop_takeover(board, sid)):
+        return False
+    return True
 
 
 def _idle_streaks(board):
@@ -262,8 +436,10 @@ def sync_antigravity_sessions(board, gemini_home=None):
             if item.get('native_session_id')
         )
 
-    for bg_native in antigravity_sessions.drain_unarchived_background_ids():
-        schedule_hide_background_conversation(bg_native, gemini_home=gemini_home)
+    archive_candidates = [
+        (bg_native, False)
+        for bg_native in antigravity_sessions.drain_unarchived_background_ids()
+    ]
 
     changed = False
     now = time.time()
@@ -280,10 +456,17 @@ def sync_antigravity_sessions(board, gemini_home=None):
     sidecar_idle_completions = []
     dispatch_queued = []
     view_markers = []
-    bg_hide_later = []
 
     if sessions:
-        from tatai.core import teams
+        from tatai.core import teams, worktree_integrator
+        settled_deploy_sids = set()
+        all_integrator_children = set()
+        try:
+            integrator_rows = worktree_integrator._store(board).list_repo_integrators()
+            settled_deploy_sids = worktree_integrator.settled_deploy_children(board, rows=integrator_rows)
+            all_integrator_children = worktree_integrator.hidden_session_ids(board, rows=integrator_rows)
+        except Exception:
+            pass
         child_ids = cli_continuations.all_child_ids()
         sidecar = antigravity_sidecar(board)
         registered = []
@@ -369,9 +552,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
             if (is_team_worker or archive_worker_launch) and not item.get('archived'):
                 with board.lock:
                     current = board.sessions.get(sid) or {}
+                    waits_now = antigravity_waits(board)
                     if (not current.get('desktop_awaiting_question') and not precomputed_pq.get(sid)
+                            and not waits_now.pending(sid, 'question')
+                            and not waits_now.pending(sid, 'permission')
                             and not active_antigravity_desktop_takeover(board, sid)):
-                        schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
+                        archive_candidates.append((native_id, True))
             if cur_status == 'completed' and (item.get('running') or active_cli_bridge) and 'tail_is_final_answer' not in item:
                 tail_path = tpath or existing_tpath
                 precomputed_tail_final[sid] = (
@@ -397,9 +583,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         existing_row['is_team_worker'] = True
                         changed = True
                 elif existing_row is not None and existing_row.get('is_team_worker'):
-                    from tatai.core import worktree_integrator
-
-                    if existing_row.get('worktree_deploy_source') or worktree_integrator.integrator_parent(board, sid):
+                    if existing_row.get('worktree_deploy_source') or sid in all_integrator_children:
                         existing_row.pop('is_team_worker', None)
                         changed = True
                 if observed_sessions.is_ignored_background_session(
@@ -411,7 +595,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if board.sessions.pop(sid, None) is not None:
                         board.followups.pop(sid, None)
                         changed = True
-                    bg_hide_later.append(native_id)
+                    archive_candidates.append((native_id, False))
                     continue
                 read_markers = getattr(board, 'read_markers', None)
                 activity_at = item.get('activity_at', item.get('updated_at'))
@@ -758,9 +942,23 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     changed = True
                 if isinstance(tracked_phantoms, set) and current.get('launch_id') and not current.get('last_event') and not current.get('is_team_root'):
                     tracked_phantoms.add(sid)
+            waits_after = antigravity_waits(board)
+            for item, native_id, sid in registered:
+                if sid in board.excluded_sessions:
+                    continue
+                _root_sid, is_tw = precomputed_meta[sid]
+                if is_tw:
+                    continue
+                cur_row = board.sessions.get(sid)
+                fstate_after = board.followups.get(sid) or {}
+                if _should_archive_completed_deploy(
+                    board, sid, item, cur_row, fstate_after, waits_after, precomputed_pq,
+                    settled_deploy_sids, all_integrator_children,
+                ):
+                    archive_candidates.append((native_id, True))
 
-    for bg_native in bg_hide_later:
-        schedule_hide_background_conversation(bg_native)
+    _dispatch_archive_candidates(board, archive_candidates, gemini_home=gemini_home)
+    _maybe_retry_archive_backfill(board)
 
     # Seed/prune phantom launches with find_transcript() strictly OUTSIDE board.lock.
     phantom_candidates = getattr(board, '_agy_phantom_launch_sids', None)
