@@ -108,4 +108,46 @@ def apply(tasks, codex_roots=None):
             task['project_name'] = names.get(root) or Path(root).name or root
         elif not task.get('project_name'):
             task['project_name'] = FALLBACK_NAME
+    # Grouping uses real paths, but the root a new session starts in must stay the
+    # home-side path the person opened (e.g. ~/cdProjects/x linking to an external
+    # disk): sessions may only start inside the home folder.
+    preferred = _home_side_roots(tasks, codex_roots)
+    for task in tasks:
+        root = task['project_root']
+        if root in preferred:
+            task['project_root'] = preferred[root]
     return tasks
+
+
+def _home_side_roots(tasks, codex_roots):
+    """Map each real project root outside home to a symlinked path inside home that resolves to it."""
+    home = str(Path.home()).rstrip('/')
+    roots = {task['project_root'] for task in tasks if task.get('project_root')}
+    outside = {root for root in roots if not _inside(root, home)}
+    if not outside:
+        return {}
+    preferred = {}
+
+    def offer(path, from_codex):
+        if not isinstance(path, str) or not path.strip():
+            return
+        raw = path.rstrip('/') or '/'
+        if not _inside(raw, home):
+            return
+        current = Path(raw)
+        for folder in (current, *current.parents):
+            text = str(folder)
+            if not _inside(text, home) or text == home:
+                return
+            real = _canonical_path(text)
+            if real in outside:
+                rank = (not from_codex, len(text))
+                if real not in preferred or rank < preferred[real][0]:
+                    preferred[real] = (rank, text)
+                return
+
+    for root_path in (codex_roots or {}):
+        offer(root_path, True)
+    for task in tasks:
+        offer(task.get('cwd'), False)
+    return {real: text for real, (_, text) in preferred.items()}
