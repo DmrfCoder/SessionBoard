@@ -1189,7 +1189,7 @@ def _classify_auto_merge_turn(board, sid, *, inputs=None):
         state = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') or {}
         status = state.get('status')
         outcome = state.get('last_turn_outcome')
-        if status == 'running':
+        if status == 'running' or worktree_integrator._active_service_restart_checkpoint(state):
             return 'running', None
         is_fuse_warning = 'fuse_warning' in {status, outcome}
         team_err = state.get('last_error')

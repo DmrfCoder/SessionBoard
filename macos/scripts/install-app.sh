@@ -43,6 +43,7 @@ PROFILES = {
 PAYLOAD = Path('Contents/Resources/payload')
 HOME_PAGE = 'assets/dashboard.html'
 PENDING_INSTALL_STATE_FILE = 'pending-local-install.json'
+LOCAL_INSTALL_RECEIPT_FILE = 'local-install-receipt.json'
 LAUNCH_READY_TIMEOUT_SECONDS = 75
 VERIFY_FILES = (
     HOME_PAGE,
@@ -143,6 +144,18 @@ def write_install_state(data_dir, payload):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         target = directory / PENDING_INSTALL_STATE_FILE
         tmp = directory / f'.{PENDING_INSTALL_STATE_FILE}.{os.getpid()}.tmp'
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def write_local_install_receipt(data_dir, payload):
+    try:
+        directory = Path(data_dir)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = directory / LOCAL_INSTALL_RECEIPT_FILE
+        tmp = directory / f'.{LOCAL_INSTALL_RECEIPT_FILE}.{os.getpid()}.tmp'
         tmp.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding='utf-8')
         os.replace(tmp, target)
     except OSError:
@@ -326,6 +339,27 @@ class Installer:
         self.url = f'http://127.0.0.1:{port}'
         self.port = str(port)
         self.started_at = _wall_time()
+
+    def update_local_install_receipt(self, status, *, error=None):
+        if self.args.dry_run or self.args.detach:
+            return
+        now = _wall_time()
+        version = (_bundle_version(self.target) or _bundle_version(self.source)) if status == 'ok' else _bundle_version(self.source)
+        write_local_install_receipt(self.data, {
+            'status': status,
+            'phase': {'installing': 'stop', 'ok': 'done', 'blocked': 'blocked', 'failed': 'failed'}[status],
+            'pid': os.getpid(),
+            'log': str(self.args.log.expanduser().resolve()) if self.args.log else None,
+            'repo_root': str(ROOT),
+            'target': str(self.target),
+            'source': str(self.source),
+            'version': version,
+            'deferred': bool(self.args.wait_idle is not None),
+            'started_at': self.started_at,
+            'updated_at': now,
+            'completed_at': None if status == 'installing' else now,
+            'error': error,
+        })
 
     def should_write_install_state(self):
         if self.args.wait_idle is not None:
@@ -773,10 +807,12 @@ class Installer:
                     raise InstallError('暂存包的 .pyc 清单与源包不一致')
                 # Copying and signing take time; check again immediately before stopping anything.
                 self.guard(deadline)
+                self.update_local_install_receipt('installing')
                 self.replace(old_executable, new_executable, baseline, expected)
             finally:
                 clear_tree(self.staging)
         print('INSTALL_STATUS=OK')
+        self.update_local_install_receipt('ok')
         self.update_install_state('ok')
         if not (self.args.skip_relaunch or self.args.skip_http_verify):
             self.prime_volume_access()
@@ -838,11 +874,13 @@ try:
     main()
 except GuardBlocked as exc:
     if _ACTIVE_INSTALLER is not None:
+        _ACTIVE_INSTALLER.update_local_install_receipt('blocked', error=str(exc))
         _ACTIVE_INSTALLER.update_install_state('blocked', error=str(exc))
     print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
     sys.exit(exc.status)
 except (RuntimeError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
     if _ACTIVE_INSTALLER is not None:
+        _ACTIVE_INSTALLER.update_local_install_receipt('failed', error=str(exc))
         _ACTIVE_INSTALLER.update_install_state('failed', error=str(exc))
     print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
     sys.exit(1)

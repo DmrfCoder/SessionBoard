@@ -329,6 +329,55 @@ class InstallAppScriptTests(unittest.TestCase):
     def test_bash_syntax(self):
         subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
 
+    def test_foreground_install_writes_local_receipt_before_replace_and_on_success(self):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+        receipt_path = self.data / 'local-install-receipt.json'
+        info_path = self.source / 'Contents/Info.plist'
+        info = plistlib.loads(info_path.read_bytes())
+        info['CFBundleShortVersionString'] = '9.9.1'
+        info_path.write_bytes(plistlib.dumps(info))
+        argv = ['-', *self.args('--skip-relaunch')]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+            replace = installer.replace
+
+            def inspect_before_replace(*args):
+                initial = json.loads(receipt_path.read_text(encoding='utf-8'))
+                self.assertEqual(initial['status'], 'installing')
+                self.assertEqual(initial['phase'], 'stop')
+                self.assertEqual(initial['pid'], os.getpid())
+                self.assertGreater(initial['pid'], 0)
+                self.assertEqual(initial['repo_root'], str(ROOT.resolve()))
+                self.assertEqual(initial['source'], str(self.source))
+                self.assertEqual(initial['target'], str(self.target))
+                self.assertEqual(initial['version'], '9.9.1')
+                self.assertFalse(initial['deferred'])
+                self.assertIsNone(initial['log'])
+                self.assertIsNone(initial['completed_at'])
+                self.assertIsNone(initial['error'])
+                self.assertEqual(initial['started_at'], installer.started_at)
+                self.assertGreaterEqual(initial['updated_at'], initial['started_at'])
+                self.assertEqual((self.target / 'marker').read_text(), 'old')
+                replace(*args)
+                info['CFBundleShortVersionString'] = '9.9.2'
+                (self.target / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+
+            with patch.object(installer, 'replace', side_effect=inspect_before_replace) as replaced:
+                installer.run()
+                replaced.assert_called_once()
+        final = json.loads(receipt_path.read_text(encoding='utf-8'))
+        self.assertEqual(final['status'], 'ok')
+        self.assertEqual(final['phase'], 'done')
+        self.assertEqual(final['version'], '9.9.2')
+        self.assertIsNotNone(final['completed_at'])
+        self.assertEqual(final['completed_at'], final['updated_at'])
+        self.assertIsNone(final['error'])
+        self.assertFalse((self.data / 'pending-local-install.json').exists())
+        self.assertFalse(list(self.data.glob('.local-install-receipt.json.*.tmp')))
+
     def test_launch_timeout_reports_last_unmet_readiness_condition(self):
         source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
         namespace = {'__name__': __name__}
@@ -384,6 +433,12 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertIn('guard-session', result.stdout)
         self.assertEqual((self.target / 'marker').read_text(), 'old')
         self.assertFalse(self.staging.exists())
+        receipt = json.loads((self.data / 'local-install-receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'blocked')
+        self.assertEqual(receipt['phase'], 'blocked')
+        self.assertIsNotNone(receipt['completed_at'])
+        self.assertTrue(receipt['error'])
+        self.assertFalse((self.data / 'pending-local-install.json').exists())
         result = self.run_install('--force', '--skip-relaunch')
         self.assertIn('TEAM_GUARD=FORCED', result.stdout)
         self.assert_installed(result)
@@ -473,8 +528,21 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertEqual((self.target / 'marker').read_text(), 'old')
         self.assertFalse(self.staging.exists())
         self.assertFalse(self.target.with_name('.Tower.app.install.lock').exists())
+        self.assertFalse((self.data / 'local-install-receipt.json').exists())
         self.assertEqual((self.root / 'signatures').read_text().splitlines(),
                          [f'--verify|--deep|--strict|{self.source}'])
+
+    def test_blocked_dry_run_does_not_write_local_receipt(self):
+        self.set_status(self.data, 'running')
+        result = self.run_install('--dry-run')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertFalse((self.data / 'local-install-receipt.json').exists())
+
+    def test_failed_dry_run_does_not_write_local_receipt(self):
+        shutil.rmtree(self.source)
+        result = self.run_install('--dry-run')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse((self.data / 'local-install-receipt.json').exists())
 
     def test_detached_install_waits_then_finishes_in_own_session(self):
         self.set_status(self.data, 'running')
@@ -484,6 +552,7 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertIn('INSTALL_STATUS=DETACHED', result.stdout)
         self.wait_for(lambda: 'TEAM_RUNNING' in log.read_text())
         self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.assertFalse((self.data / 'local-install-receipt.json').exists())
         self.set_status(self.data, 'idle')
         self.wait_for(lambda: 'INSTALL_STATUS=OK' in log.read_text())
         self.assertEqual((self.target / 'marker').read_text(), 'new')
@@ -548,6 +617,22 @@ class InstallAppScriptTests(unittest.TestCase):
         result = self.run_install('--launch-cmd', self.launch_cmd)
         self.assert_rolled_back(result)
         self.assertEqual((self.data / 'launches').read_text(), 'old 8\n')
+        receipt = json.loads((self.data / 'local-install-receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['phase'], 'failed')
+        self.assertIsNotNone(receipt['completed_at'])
+        self.assertTrue(receipt['error'])
+        self.assertFalse((self.data / 'pending-local-install.json').exists())
+
+    def test_failure_before_replace_writes_failed_local_receipt(self):
+        shutil.rmtree(self.source)
+        result = self.run_install('--skip-relaunch')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        receipt = json.loads((self.data / 'local-install-receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'failed')
+        self.assertEqual(receipt['phase'], 'failed')
+        self.assertIsNotNone(receipt['completed_at'])
+        self.assertTrue(receipt['error'])
 
     def test_old_app_reacquiring_lock_before_replace_aborts_without_rollback(self):
         source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
