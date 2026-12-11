@@ -559,4 +559,133 @@ final class SupervisorTests: XCTestCase {
         XCTAssertEqual((1...8).map { policy.delay(forAttempt: $0) }, [1, 2, 4, 8, 16, 32, 60, 60])
         XCTAssertEqual(policy.delay(forAttempt: 0), 1)
     }
+
+    // MARK: Pending OTA runtime switch & automatic rollback
+
+    func testPendingRuntimeSwitchRelaunchesIntoNewReleaseAndRollsBackOnCrash() async {
+        let launcher = FakeLauncher()
+        let http = FakeHTTP()
+        let clock = FakeClock()
+        var policy = SupervisorPolicy()
+        policy.upgradeFailureThreshold = 2
+
+        let initialConfig = Fixtures.configuration()
+        let newRoot = initialConfig.dataDirectory
+            .appendingPathComponent("runtime/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", isDirectory: true)
+        let newPython = initialConfig.dataDirectory.appendingPathComponent("runtime/python/bin/python3")
+        let reportDir = initialConfig.dataDirectory.appendingPathComponent("install-reports/2026-ota")
+
+        var rollbackCalledWith: URL?
+        var switchedTo: RuntimeConfiguration?
+        let supervisor = ServiceSupervisor(
+            configuration: initialConfig,
+            launcher: launcher,
+            http: http,
+            clock: clock,
+            policy: policy,
+            makeCommand: { config in
+                ServiceCommand.make(configuration: config, inheritedEnvironment: ["PATH": "/usr/bin"], home: Fixtures.home)
+            },
+            upgradeRollbackHandler: { dir in
+                rollbackCalledWith = dir
+                return RollbackResult(
+                    pythonExecutable: initialConfig.pythonExecutable,
+                    runtimeRoot: initialConfig.runtimeRoot,
+                    version: "1.0.0",
+                    contentHash: String(repeating: "0", count: 64),
+                    pythonHash: String(repeating: "1", count: 64),
+                    reportDirectory: dir)
+            })
+        supervisor.onRuntimeSwitch = { switchedTo = $0 }
+
+        // Start initial process and reach `.running`
+        http.responder = { [unowned launcher] _ in
+            guard let p = launcher.processes.last, p.exitStatus == nil else { return nil }
+            return Fixtures.health(pid: p.pid)
+        }
+        supervisor.start()
+        await supervisor.tick()
+        await supervisor.tick()
+        let oldPID = launcher.last.pid
+        XCTAssertEqual(supervisor.phase, .running(pid: oldPID, adopted: false))
+
+        // Next health probe advertises a validated pending OTA switch under `<dataDir>/runtime/releases/`
+        http.responder = { _ in
+            let payload: [String: Any] = [
+                "service": AppIdentity.current.serviceName,
+                "pid": Int(oldPID),
+                "runtime": [
+                    "version": "1.0.0",
+                    "root": initialConfig.runtimeRoot.path,
+                    "pid": Int(oldPID),
+                    "data_dir": initialConfig.dataDirectory.path,
+                ],
+                "pending_runtime_switch": [
+                    "runtime_root": newRoot.path,
+                    "python": newPython.path,
+                    "version": "1.1.0",
+                    "content_hash": String(repeating: "a", count: 64),
+                    "report_dir": reportDir.path,
+                ],
+            ]
+            let body = try! JSONSerialization.data(withJSONObject: payload)
+            return HTTPResponse(status: 200, body: body)
+        }
+        await supervisor.tick()
+        XCTAssertEqual(switchedTo?.runtimeRoot.path, newRoot.path)
+        XCTAssertEqual(supervisor.configuration.runtimeRoot.path, newRoot.path)
+        XCTAssertTrue(supervisor.pendingUpgradeVerification)
+        XCTAssertEqual(supervisor.phase, .stopping(pid: oldPID))
+
+        // Old process exits -> relaunches on the new OTA runtimeRoot
+        http.responder = { _ in nil }
+        await supervisor.tick()  // finishStop -> probing
+        await supervisor.tick()  // probe unreachable -> launch new release
+        XCTAssertEqual(launcher.launched.last?.workingDirectory.path, newRoot.path)
+        XCTAssertEqual(launcher.launched.last?.executable.path, newPython.path)
+
+        // New OTA release crashes twice before becoming healthy -> automatic rollback restores initialConfig
+        launcher.last.exitStatus = 1
+        await supervisor.tick()  // failure 1 -> backingOff
+        guard case .backingOff(let until, _) = supervisor.phase else {
+            return XCTFail("expected backoff after first crash, got \(supervisor.phase)")
+        }
+        clock.advance(until - clock.now)
+        await supervisor.tick()  // -> probing
+        await supervisor.tick()  // -> launch attempt 2
+        launcher.last.exitStatus = 1
+        await supervisor.tick()  // failure 2 -> triggers rollback!
+
+        XCTAssertEqual(rollbackCalledWith?.path, reportDir.path)
+        XCTAssertTrue(supervisor.rolledBackFromUpgrade)
+        XCTAssertEqual(supervisor.configuration.runtimeRoot.path, initialConfig.runtimeRoot.path)
+        XCTAssertEqual(supervisor.phase, .probing)
+    }
+
+    func testRejectsPendingRuntimeSwitchOutsideReleasesDirectory() async {
+        let h = makeHarness()
+        await startToRunning(h)
+        let pid = h.launcher.last.pid
+        let initialRoot = h.supervisor.configuration.runtimeRoot.path
+        h.http.responder = { _ in
+            let payload: [String: Any] = [
+                "service": AppIdentity.current.serviceName,
+                "pid": Int(pid),
+                "runtime": [
+                    "version": "1.0.0",
+                    "root": initialRoot,
+                    "pid": Int(pid),
+                    "data_dir": h.supervisor.configuration.dataDirectory.path,
+                ],
+                "pending_runtime_switch": [
+                    "runtime_root": "/tmp/evil-outside-releases",
+                    "python": "/usr/bin/python3",
+                ],
+            ]
+            return HTTPResponse(status: 200, body: try! JSONSerialization.data(withJSONObject: payload))
+        }
+        await h.supervisor.tick()
+        XCTAssertEqual(h.supervisor.phase, .running(pid: pid, adopted: false))
+        XCTAssertEqual(h.supervisor.configuration.runtimeRoot.path, initialRoot)
+    }
 }

@@ -35,7 +35,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, worktree_integrator
+from tatai.core import archive_bridge, runtime_updater, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -72,7 +72,7 @@ from tatai.web.static import (
     APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
     VISUAL_SANDBOX_HTML,
 )
-from tatai.web.summary import get_service_activity, get_summary
+from tatai.web.summary import get_service_activity, get_summary, post_internal_update_check
 
 _LOG = logging.getLogger(__name__)
 
@@ -331,6 +331,12 @@ def get_health(self, path, match):
     status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
         'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
         'observed_since': self.server.observed_since}
+    pending_switch = runtime_updater.read_pending_runtime_switch(
+        paths.DATA_DIR,
+        current_root=RUNTIME.get('root') if isinstance(RUNTIME, dict) else None,
+    )
+    if pending_switch:
+        status['pending_runtime_switch'] = pending_switch
     if parse_qs(urlsplit(self.path).query).get('scope') != ['runtime']:
         status.update(native_relay=relay_health(),
             session_hosts={'codex': {'transport': 'native_relay'}, 'trae': session_hosts.status(),
@@ -2014,6 +2020,22 @@ def put_admin_app_prefs(self, path, match):
     self.handle_admin_app_prefs_put()
 
 
+def get_admin_update(self, path, match):
+    self.handle_admin_update_get()
+
+
+def post_admin_update_check(self, path, match):
+    self.handle_admin_update_check()
+
+
+def post_admin_update_apply(self, path, match):
+    self.handle_admin_update_apply()
+
+
+def put_admin_update_settings(self, path, match):
+    self.handle_admin_update_settings_put()
+
+
 def route(handler, routes, path):
     """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
 
@@ -2089,6 +2111,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/admin/health', get_admin_health),
     (lambda path: path == '/api/admin/storage', get_admin_storage),
     (lambda path: path == '/api/admin/app-prefs', get_admin_app_prefs),
+    (lambda path: path == '/api/admin/update', get_admin_update),
     (lambda path: path == '/auth/bootstrap', get_auth_bootstrap),
 ]
 
@@ -2151,6 +2174,9 @@ POST_ROUTES = [
     (lambda path: ADMIN_HOST_REPAIR_RE.fullmatch(path), post_admin_host_repair),
     (lambda path: path == '/api/admin/storage/prune', post_admin_storage_prune),
     (lambda path: path == '/api/admin/storage/clear', post_admin_storage_clear),
+    (lambda path: path == '/api/admin/update/check', post_admin_update_check),
+    (lambda path: path == '/api/admin/update/apply', post_admin_update_apply),
+    (lambda path: path == '/internal/update/check', post_internal_update_check),
     (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 
@@ -2163,5 +2189,6 @@ PUT_ROUTES = [
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),
     (lambda path: path == '/api/teams/catalog', put_teams_catalog),
     (lambda path: path == '/api/admin/app-prefs', put_admin_app_prefs),
+    (lambda path: path == '/api/admin/update/settings', put_admin_update_settings),
     (lambda path: PEER_PROXY_RE.fullmatch(path), put_peer_proxy),
 ]

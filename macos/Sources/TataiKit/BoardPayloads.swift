@@ -1,5 +1,23 @@
 import Foundation
 
+/// Pending signed OTA runtime release staged by the board service awaiting supervisor relaunch.
+public struct PendingRuntimeSwitch: Equatable, Sendable {
+    public var runtimeRoot: String
+    public var pythonExecutable: String
+    public var version: String?
+    public var contentHash: String?
+    public var reportDirectory: String?
+
+    public init(runtimeRoot: String, pythonExecutable: String, version: String? = nil,
+                contentHash: String? = nil, reportDirectory: String? = nil) {
+        self.runtimeRoot = runtimeRoot
+        self.pythonExecutable = pythonExecutable
+        self.version = version
+        self.contentHash = contentHash
+        self.reportDirectory = reportDirectory
+    }
+}
+
 /// `GET /health?scope=runtime`: who answers on the port.
 ///
 /// scripts/server.py answers `{"service", "pid", "runtime": {"version", "root",
@@ -12,14 +30,17 @@ public struct RuntimeHealth: Equatable, Sendable {
     public var dataDirectory: String?
     public var version: String?
     public var error: String?
+    public var pendingRuntimeSwitch: PendingRuntimeSwitch?
 
-    public init(service: String, pid: Int32?, root: String?, dataDirectory: String?, version: String?, error: String? = nil) {
+    public init(service: String, pid: Int32?, root: String?, dataDirectory: String?, version: String?,
+                error: String? = nil, pendingRuntimeSwitch: PendingRuntimeSwitch? = nil) {
         self.service = service
         self.pid = pid
         self.root = root
         self.dataDirectory = dataDirectory
         self.version = version
         self.error = error
+        self.pendingRuntimeSwitch = pendingRuntimeSwitch
     }
 
     /// nil when the body is not a board health answer at all.
@@ -28,13 +49,27 @@ public struct RuntimeHealth: Equatable, Sendable {
               let service = object["service"] as? String else { return nil }
         let runtime = object["runtime"] as? [String: Any] ?? [:]
         let pid = (object["pid"] as? Int) ?? (runtime["pid"] as? Int)
+        let pendingSwitch: PendingRuntimeSwitch?
+        if let rawSwitch = object["pending_runtime_switch"] as? [String: Any],
+           let targetRoot = rawSwitch["runtime_root"] as? String, !targetRoot.isEmpty,
+           let targetPython = rawSwitch["python"] as? String, !targetPython.isEmpty {
+            pendingSwitch = PendingRuntimeSwitch(
+                runtimeRoot: targetRoot,
+                pythonExecutable: targetPython,
+                version: rawSwitch["version"] as? String,
+                contentHash: rawSwitch["content_hash"] as? String,
+                reportDirectory: rawSwitch["report_dir"] as? String)
+        } else {
+            pendingSwitch = nil
+        }
         return RuntimeHealth(
             service: service,
             pid: pid.flatMap { Int32(exactly: $0) },
             root: runtime["root"] as? String,
             dataDirectory: runtime["data_dir"] as? String,
             version: runtime["version"] as? String,
-            error: object["error"] as? String)
+            error: object["error"] as? String,
+            pendingRuntimeSwitch: pendingSwitch)
     }
 }
 
@@ -52,21 +87,26 @@ public enum HealthVerdict: Equatable, Sendable {
 
 public enum HealthClassifier {
     public static func classify(status: Int, body: Data, configuration: RuntimeConfiguration) -> HealthVerdict {
+        classifyWithHealth(status: status, body: body, configuration: configuration).0
+    }
+
+    public static func classifyWithHealth(status: Int, body: Data,
+                                          configuration: RuntimeConfiguration) -> (HealthVerdict, RuntimeHealth?) {
         guard status == 200 || status == 503, let health = RuntimeHealth.decode(body) else {
-            return .foreign("HTTP \(status)")
+            return (.foreign("HTTP \(status)"), nil)
         }
         guard health.service == configuration.identity.serviceName else {
-            return .foreign("service " + health.service)
+            return (.foreign("service " + health.service), health)
         }
-        guard let pid = health.pid, pid > 0 else { return .foreign("no pid") }
+        guard let pid = health.pid, pid > 0 else { return (.foreign("no pid"), health) }
         guard let root = health.root, RuntimeConfiguration.samePath(root, configuration.runtimeRoot) else {
-            return .foreign("runtime root " + (health.root ?? "missing"))
+            return (.foreign("runtime root " + (health.root ?? "missing")), health)
         }
         guard let data = health.dataDirectory, RuntimeConfiguration.samePath(data, configuration.dataDirectory) else {
-            return .foreign("data directory " + (health.dataDirectory ?? "missing"))
+            return (.foreign("data directory " + (health.dataDirectory ?? "missing")), health)
         }
-        if status == 503 { return .unhealthy(pid: pid, detail: health.error ?? "HTTP 503") }
-        return .ours(pid: pid)
+        if status == 503 { return (.unhealthy(pid: pid, detail: health.error ?? "HTTP 503"), health) }
+        return (.ours(pid: pid), health)
     }
 }
 
@@ -259,6 +299,31 @@ public struct ServiceSummary: Equatable, Sendable {
         }
     }
 
+    public struct UpdateSummary: Equatable, Sendable {
+        public var state: String
+        public var autoUpdateEnabled: Bool
+        public var currentVersion: String?
+        public var latestVersion: String?
+        public var shellUpgradeRequired: Bool
+        public var readyToApply: Bool
+        public var dmgURL: String?
+        public var busyReason: String?
+
+        public init(state: String = "idle", autoUpdateEnabled: Bool = true,
+                    currentVersion: String? = nil, latestVersion: String? = nil,
+                    shellUpgradeRequired: Bool = false, readyToApply: Bool = false,
+                    dmgURL: String? = nil, busyReason: String? = nil) {
+            self.state = state
+            self.autoUpdateEnabled = autoUpdateEnabled
+            self.currentVersion = currentVersion
+            self.latestVersion = latestVersion
+            self.shellUpgradeRequired = shellUpgradeRequired
+            self.readyToApply = readyToApply
+            self.dmgURL = dmgURL
+            self.busyReason = busyReason
+        }
+    }
+
     public var runningCount: Int
     public var needsActionCount: Int
     public var unreadCount: Int
@@ -270,6 +335,7 @@ public struct ServiceSummary: Equatable, Sendable {
     public var antigravity: SessionsSnapshot.HostBlock?
     public var trae: SessionsSnapshot.HostBlock?
     public var remote: RemoteSummary?
+    public var update: UpdateSummary?
     public var bootedAt: Double?
     public var eventSeq: Int?
 
@@ -277,7 +343,7 @@ public struct ServiceSummary: Equatable, Sendable {
                 codexAppConnected: Bool? = nil, codexSessions: Int? = nil, codexRunning: Int? = nil,
                 claude: SessionsSnapshot.HostBlock? = nil, antigravity: SessionsSnapshot.HostBlock? = nil,
                 trae: SessionsSnapshot.HostBlock? = nil, remote: RemoteSummary? = nil,
-                bootedAt: Double? = nil, eventSeq: Int? = nil) {
+                update: UpdateSummary? = nil, bootedAt: Double? = nil, eventSeq: Int? = nil) {
         self.runningCount = runningCount
         self.needsActionCount = needsActionCount
         self.unreadCount = unreadCount
@@ -289,6 +355,7 @@ public struct ServiceSummary: Equatable, Sendable {
         self.antigravity = antigravity
         self.trae = trae
         self.remote = remote
+        self.update = update
         self.bootedAt = bootedAt
         self.eventSeq = eventSeq
     }
@@ -323,6 +390,20 @@ public struct ServiceSummary: Equatable, Sendable {
         } else {
             remoteBlock = nil
         }
+        let updateBlock: UpdateSummary?
+        if let rawUpdate = object["update"] as? [String: Any] {
+            updateBlock = UpdateSummary(
+                state: rawUpdate["state"] as? String ?? "idle",
+                autoUpdateEnabled: rawUpdate["auto_update_enabled"] as? Bool ?? true,
+                currentVersion: rawUpdate["current_version"] as? String,
+                latestVersion: rawUpdate["latest_version"] as? String,
+                shellUpgradeRequired: rawUpdate["shell_upgrade_required"] as? Bool ?? false,
+                readyToApply: rawUpdate["ready_to_apply"] as? Bool ?? false,
+                dmgURL: rawUpdate["dmg_url"] as? String,
+                busyReason: rawUpdate["busy_reason"] as? String)
+        } else {
+            updateBlock = nil
+        }
         let codex = hosts["codex"] as? [String: Any]
         let bootedAt = (object["booted_at"] as? Double) ?? (object["booted_at"] as? Int).map(Double.init)
         return ServiceSummary(
@@ -337,6 +418,7 @@ public struct ServiceSummary: Equatable, Sendable {
             antigravity: hostBlock("antigravity"),
             trae: hostBlock("trae"),
             remote: remoteBlock,
+            update: updateBlock,
             bootedAt: bootedAt,
             eventSeq: object["event_seq"] as? Int)
     }
