@@ -122,6 +122,7 @@ public final class ServiceSupervisor {
     }
     public var onPhaseChange: ((ServicePhase) -> Void)?
     public var onUpgradeRollback: ((RollbackResult) -> Void)?
+    public var onRuntimeSwitch: ((RuntimeConfiguration) -> Void)?
 
     public private(set) var configuration: RuntimeConfiguration
     public private(set) var rolledBackFromUpgrade = false
@@ -382,12 +383,15 @@ public final class ServiceSupervisor {
     private func checkRunning(pid: Int32, adopted: Bool) async {
         guard let current = process else { phase = .probing; return }
         if let status = current.exitStatus { handleExit(status: status); return }
-        let verdict = await probe()
+        let (verdict, health) = await probeWithHealth()
         guard phase == .running(pid: pid, adopted: adopted), process === current else { return }
         if let status = current.exitStatus { handleExit(status: status); return }
         if case .ours(let healthPID) = verdict, healthPID == pid {
             failedProbes = 0
             if healthySince == nil { healthySince = clock.now }
+            if let pending = health?.pendingRuntimeSwitch, isValidPendingRuntimeSwitch(pending) {
+                applyRuntimeSwitch(pending)
+            }
             return
         }
         failedProbes += 1
@@ -401,6 +405,26 @@ public final class ServiceSupervisor {
         if failedProbes >= policy.unhealthyThreshold {
             beginStop(then: .restart)
         }
+    }
+
+    private func isValidPendingRuntimeSwitch(_ pending: PendingRuntimeSwitch) -> Bool {
+        let targetURL = URL(fileURLWithPath: pending.runtimeRoot).standardizedFileURL
+        guard !RuntimeConfiguration.samePath(pending.runtimeRoot, configuration.runtimeRoot) else {
+            return false
+        }
+        let releasesDir = configuration.dataDirectory.appendingPathComponent("runtime/releases", isDirectory: true)
+        let releasesNorm = RuntimeConfiguration.normalized(releasesDir)
+        let targetNorm = RuntimeConfiguration.normalized(targetURL)
+        return targetNorm.count > releasesNorm.count && RuntimeConfiguration.contains(releasesNorm, targetNorm)
+    }
+
+    private func applyRuntimeSwitch(_ pending: PendingRuntimeSwitch) {
+        configuration = configuration.withPendingRuntimeSwitch(pending)
+        let reportURL = pending.reportDirectory.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        armUpgradeRollback(reportDirectory: reportURL)
+        onRuntimeSwitch?(configuration)
+        log("applying pending OTA runtime switch to \(configuration.runtimeRoot.path)")
+        beginStop(then: .relaunch)
     }
 
     private func checkStopping() {
@@ -537,11 +561,18 @@ public final class ServiceSupervisor {
     }
 
     private func probe() async -> HealthVerdict {
+        await probeWithHealth().0
+    }
+
+    private func probeWithHealth() async -> (HealthVerdict, RuntimeHealth?) {
         do {
             let response = try await http.get("/health?scope=runtime")
-            return HealthClassifier.classify(status: response.status, body: response.body, configuration: configuration)
+            return HealthClassifier.classifyWithHealth(
+                status: response.status,
+                body: response.body,
+                configuration: configuration)
         } catch {
-            return .unreachable
+            return (.unreachable, nil)
         }
     }
 }

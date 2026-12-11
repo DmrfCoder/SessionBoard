@@ -21,6 +21,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from tatai import identity, paths, storage
+from tatai.core import runtime_updater
 from tatai.hosts import registry as host_registry
 from tatai.hosts.adapter import STATUS_NOT_INSTALLED, STATUS_SUPPORTED, STATUS_UNVERIFIED
 from tatai.hosts.origins import PROVIDERS
@@ -1210,3 +1211,82 @@ class AdminHandlers:
         if callable(bump):
             bump()
         self.send_json(200, {'ok': True, 'prefs': prefs, **prefs})
+
+    # ----- 5. Signed OTA runtime auto-update (/api/admin/update*) -----------------------------------------
+
+    def handle_admin_update_get(self):
+        if not self._require_local_admin():
+            return
+        self.send_json(200, runtime_updater.board_runtime_updater(self.server).status())
+
+    def handle_admin_update_check(self):
+        if not self._require_local_admin():
+            return
+        try:
+            self._read_optional_admin_json(1024)
+        except PermissionError:
+            self.send_json(403, {'ok': False, 'error': 'origin', 'message': '请求来源不被允许'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'ok': False, 'error': 'invalid_request', 'message': _scrub_error(exc, 240)})
+            return
+        result = runtime_updater.board_runtime_updater(self.server).check_now(auto_apply_if_idle=True)
+        self.send_json(200, result)
+
+    def handle_admin_update_apply(self):
+        if not self._require_local_admin():
+            return
+        try:
+            payload = self._read_optional_admin_json(1024)
+            force = payload.get('force', False)
+            if not isinstance(force, bool):
+                raise ValueError('force 必须为布尔值')
+        except PermissionError:
+            self.send_json(403, {'ok': False, 'error': 'origin', 'message': '请求来源不被允许'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'ok': False, 'error': 'invalid_request', 'message': _scrub_error(exc, 240)})
+            return
+        updater = runtime_updater.board_runtime_updater(self.server)
+        try:
+            result = updater.try_apply_staged(force=force)
+        except runtime_updater.RuntimeUpdateError as exc:
+            self.send_json(400, {'ok': False, 'error': 'update_apply_failed', 'message': _scrub_error(exc, 240)})
+            return
+        except Exception as exc:
+            self.send_json(503, {'ok': False, 'error': 'update_apply_error', 'message': _scrub_error(exc, 240)})
+            return
+        if not force and result.get('state') == 'waiting_idle':
+            self.send_json(409, {
+                **result,
+                'ok': False,
+                'error': 'host_busy',
+                'message': result.get('busy_reason') or '当前有运行中的任务，等待空闲后自动升级',
+            })
+            return
+        self.send_json(200, result)
+
+    def handle_admin_update_settings_put(self):
+        if not self._require_local_admin():
+            return
+        try:
+            payload = self._read_required_admin_json(1024)
+            if not isinstance(payload.get('auto_update_enabled'), bool):
+                raise ValueError('auto_update_enabled 必须为布尔值')
+        except PermissionError:
+            self.send_json(403, {'ok': False, 'error': 'origin', 'message': '请求来源不被允许'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'ok': False, 'error': 'invalid_request', 'message': _scrub_error(exc, 240)})
+            return
+        try:
+            result = runtime_updater.board_runtime_updater(self.server).set_auto_update_enabled(
+                payload['auto_update_enabled']
+            )
+        except Exception as exc:
+            self.send_json(503, {'ok': False, 'error': 'persist_failed', 'message': _scrub_error(exc, 240)})
+            return
+        bump = getattr(self.server, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
+        self.send_json(200, result)

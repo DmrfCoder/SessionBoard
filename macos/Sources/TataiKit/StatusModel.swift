@@ -193,16 +193,19 @@ public enum StatusReducer {
     public static func reduce(phase: ServicePhase, summary: ServiceSummary?, environment: MenuEnvironment) -> MenuContent {
         let parsedCounts = summary.map(counts)
         let hostRows = hosts(summary: summary)
-        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows, environment: environment)
+        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows,
+                          update: summary?.update, environment: environment)
     }
 
     public static func reduce(phase: ServicePhase, snapshot: SessionsSnapshot?, environment: MenuEnvironment) -> MenuContent {
         let parsedCounts = snapshot.map(counts)
         let hostRows = hosts(snapshot)
-        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows, environment: environment)
+        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows,
+                          update: nil, environment: environment)
     }
 
     private static func reduceCore(phase: ServicePhase, counts: Counts?, hostRows: [HostConnection],
+                                   update: ServiceSummary.UpdateSummary?,
                                    environment: MenuEnvironment) -> MenuContent {
         let indicator: StatusIndicator
         var statusLine: String
@@ -270,6 +273,15 @@ public enum StatusReducer {
         if let locationWarning = environment.locationAssessment?.warningMessage {
             entries.append(.info(locationWarning))
         }
+        if serviceUp, let update {
+            if update.shellUpgradeRequired {
+                entries.append(.info(L10n.menuUpdateShellRequired(update.latestVersion ?? "")))
+            } else if update.state == "restarting" {
+                entries.append(.info(L10n.menuUpdateRestarting))
+            } else if update.readyToApply {
+                entries.append(.info(L10n.menuUpdateReady(update.latestVersion ?? "")))
+            }
+        }
         entries.append(.separator)
         entries.append(.action(.openBoard, L10n.menuOpenBoard, enabled: serviceUp))
         if !displayedHosts.isEmpty {
@@ -291,7 +303,9 @@ public enum StatusReducer {
         entries.append(.toggle(.toggleLaunchAtLogin, L10n.menuLaunchAtLogin,
                                isOn: environment.launchAtLoginEnabled, enabled: environment.launchAtLoginSupported))
         entries.append(.action(.settings, L10n.menuSettings, enabled: serviceUp))
-        entries.append(.action(.checkForUpdates, L10n.menuCheckForUpdates, enabled: environment.updatesAvailable))
+        let updateTitle = (serviceUp && update?.shellUpgradeRequired == true)
+            ? L10n.menuDownloadInstaller : L10n.menuCheckForUpdates
+        entries.append(.action(.checkForUpdates, updateTitle, enabled: environment.updatesAvailable))
         entries.append(.separator)
         entries.append(.action(.quit, L10n.menuQuit(environment.appName), enabled: true))
         return MenuContent(indicator: indicator, statusLine: statusLine, hosts: displayedHosts, entries: entries)

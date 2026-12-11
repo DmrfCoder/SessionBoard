@@ -13,12 +13,14 @@ import time
 import feishu_bridge
 
 from tatai import paths
+from tatai.core import runtime_updater
 from tatai.core.board import Board
 from tatai.core.dispatch import watch_waiting_followups
 from tatai.core.events import watch_board_events
 from tatai.core.watchers import refresh_antigravity_metadata
 from tatai.hosts.claude.metadata import refresh_claude_metadata
 from tatai.hosts.codex.watch import refresh_display_metadata, watch_observed_status, watch_rollouts
+from tatai.web import routes as web_routes
 from tatai.web.auth import write_private_text
 from tatai.web.handler import Handler
 
@@ -44,6 +46,10 @@ def serve():
             pass
     paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
     _ensure_spotlight_excluded(paths.DATA_DIR)
+    runtime_updater.clear_pending_switch_if_active(
+        paths.DATA_DIR,
+        current_root=(web_routes.RUNTIME or {}).get('root') if isinstance(web_routes.RUNTIME, dict) else None,
+    )
     with Board((paths.HOST, paths.PORT), Handler) as board:
         board.start_async_persistence()
         board.start_hook_post_executor()
@@ -139,13 +145,18 @@ def serve():
                 time.sleep(30)
         threading.Thread(target=listen_card_replies, daemon=True, name='feishu-card-replies').start()
         board.approvals.start_sweeper()
+        updater = runtime_updater.board_runtime_updater(board)
+        updater.start_background_loop()
         try:
             board.serve_forever(poll_interval=0.2)
         finally:
             try:
-                board.approvals.close()
+                updater.stop_background_loop()
             finally:
                 try:
-                    board.stop_feishu()
+                    board.approvals.close()
                 finally:
-                    board.stop_relay()
+                    try:
+                        board.stop_feishu()
+                    finally:
+                        board.stop_relay()
