@@ -1309,3 +1309,28 @@ test('running view retains recently finished sessions in 刚完成 until read an
   clearBtn.dispatch('click');
   assert.equal(listEl.querySelector('.recent-finished-group'), null, '清空 button must clear 刚完成 section');
 });
+
+test('renderMarkdown disables single-tilde strikethrough for numeric ranges while keeping double-tilde ~~del~~', () => {
+  const h = createHarness();
+  const rangeBox = makeEl('div');
+  const sample = '2. **已排除首启上报时机导致的瞬态误报**：拉取荣耀 Android 17 激活后 4~7 天留存数据，开关打开率几乎无回升（例如抖音激活当天 74.9% → 激活 4~7 天 75.0%，头条 56.7% → 61.0%，仍显著低于 Android 16 同口径的 ~86%+）；';
+  h.scope.renderMarkdown(rangeBox, sample);
+  assert.equal(rangeBox.querySelectorAll('del').length, 0, 'single tildes in numeric ranges must not produce <del>');
+  assert.ok(rangeBox.textContent.includes('4~7 天留存数据'), 'first 4~7 range must stay intact');
+  assert.ok(rangeBox.textContent.includes('激活 4~7 天 75.0%'), 'second 4~7 range must stay intact');
+  assert.ok(rangeBox.textContent.includes('~86%+'), 'approximate tilde must stay intact');
+
+  const mixedBox = makeEl('div');
+  h.scope.renderMarkdown(mixedBox, '范围 1~3 天与 4~7 天，仅 ~~旧口径（14~35%）~~ 应加删除线，~单波浪~ 不应加删除线。');
+  const dels = mixedBox.querySelectorAll('del');
+  assert.equal(dels.length, 1, 'only double-tilde ~~...~~ must render as <del>');
+  assert.equal(dels[0].textContent, '旧口径（14~35%）');
+  assert.ok(mixedBox.textContent.includes('~单波浪~'), 'single-tilde wrapped phrase must stay literal text');
+
+  const previewCarousel = makeEl('div');
+  h.scope.renderMarkdown(previewCarousel, '```carousel\n激活 4~7 天与 8~14 天，~~废弃项~~\n```', [], {inPreview: true});
+  const carouselDels = previewCarousel.querySelectorAll('del');
+  assert.equal(carouselDels.length, 1, 'preview carousel markdown must share double-tilde-only rule');
+  assert.equal(carouselDels[0].textContent, '废弃项');
+  assert.ok(previewCarousel.textContent.includes('4~7 天与 8~14 天'));
+});
