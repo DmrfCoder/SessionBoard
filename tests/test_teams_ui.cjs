@@ -3805,6 +3805,34 @@ test('service restart recovery appears only for the current paused checkpoint', 
     '编码工程师');
   sandbox.$ = originalDollar;
 
+  // Multi-badge step summary & handoff header wrapping/no-crush CSS contract + model tooltip.
+  const teamsCss = fs.readFileSync(path.join(__dirname, '..', 'web', 'src', 'styles', 'teams.css'), 'utf8');
+  assert.match(teamsCss, /\.team-action-badge\{[^}]*flex:none[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.msg-team-effort-tag\{[^}]*flex:none[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.team-handoff-head\{[^}]*flex-wrap:wrap/);
+  assert.match(teamsCss, /\.team-step-summary\{[^}]*flex-wrap:wrap/);
+  assert.match(teamsCss, /\.team-step-summary \.msg-team-model-tag\{[^}]*flex:0 0 auto[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.team-step-summary \.msg-team-slice-tag\{[^}]*white-space:nowrap[^}]*text-overflow:ellipsis/);
+  assert.match(teamsCss, /\.team-handoff-head \.msg-team-slice-tag\{[^}]*white-space:nowrap[^}]*text-overflow:ellipsis/);
+  const richSummary = sandbox.document.createElement('summary');
+  sandbox.decorateTeamStepSummary(richSummary, {
+    role: 'assistant',
+    text: '修复完成',
+    team_meta: {
+      role_id: 'coder',
+      role_name: '独立研发',
+      mention: '2-1',
+      host: 'codex',
+      harness: 'cli',
+      model: 'aiden_gw/gemini-4-neon',
+      phase_label: '核心实现',
+      slice_label: 'v31-m3-fix-ingest-url-compaction',
+    },
+  });
+  const modelTag = collectByClass(richSummary, 'msg-team-model-tag')[0];
+  assert.ok(modelTag);
+  assert.equal(modelTag.title, modelTag.textContent);
+
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {
   console.error(err);
