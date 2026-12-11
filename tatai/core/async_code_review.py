@@ -533,6 +533,10 @@ def schedule_async_code_review(
                         )
                     normalized = normalize_async_review_result(raw)
                     used_target = candidate
+                    if used_target.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER:
+                        app_server_bridge.record_aiden_recovery(
+                            channel='aiden_codex', model=used_target.get('model'), reason='success',
+                        )
                     break
                 except InterruptedError:
                     return
