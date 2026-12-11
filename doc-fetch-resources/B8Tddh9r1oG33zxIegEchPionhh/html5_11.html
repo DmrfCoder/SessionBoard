@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Kimi K3.1 Pro 断网小游戏原始作品预览；完整源码内嵌">
+
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>跳跳龙</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #eef1f3;
+      color: #333;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    main {
+      width: min(94vw, 900px);
+      text-align: center;
+    }
+
+    h1 {
+      margin: 0 0 16px;
+      font-size: 28px;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #fafafa;
+      border: 2px solid #444;
+      border-radius: 10px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    p {
+      margin: 14px 0 0;
+      color: #666;
+      font-size: 14px;
+      line-height: 1.8;
+    }
+
+    kbd {
+      padding: 2px 6px;
+      border: 1px solid #aaa;
+      border-radius: 4px;
+      background: white;
+      font-family: inherit;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>🦖 跳跳龙</h1>
+    <canvas
+      id="game"
+      width="900"
+      height="300"
+      aria-label="小恐龙跳跃游戏"
+    ></canvas>
+    <p>
+      <kbd>空格</kbd> / <kbd>↑</kbd> / 点击画面：跳跃
+     　<kbd>P</kbd>：暂停
+     　<kbd>R</kbd>：重新开始
+    </p>
+  </main>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      const WIDTH = canvas.width;
+      const HEIGHT = canvas.height;
+      const GROUND_Y = 238;
+
+      let state = "ready"; // ready、running、paused、over
+      let lastTime = 0;
+      let elapsed = 0;
+      let score = 0;
+      let best = 0;
+      let speed = 320;
+      let spawnTimer = 1;
+      let groundOffset = 0;
+      let obstacles = [];
+
+      try {
+        best = Number(localStorage.getItem("jump-dino-best")) || 0;
+      } catch (_) {}
+
+      const player = {
+        x: 70,
+        y: GROUND_Y - 44,
+        w: 46,
+        h: 44,
+        vy: 0,
+        onGround: true
+      };
+
+      const clouds = [
+        { x: 180, y: 55 },
+        { x: 500, y: 90 },
+        { x: 790, y: 45 }
+      ];
+
+      function reset() {
+        elapsed = 0;
+        score = 0;
+        speed = 320;
+        spawnTimer = 1;
+        groundOffset = 0;
+        obstacles = [];
+
+        player.y = GROUND_Y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      }
+
+      function jumpOrStart() {
+        if (state === "ready" || state === "over") {
+          reset();
+          state = "running";
+        }
+
+        if (state === "paused") {
+          state = "running";
+          return;
+        }
+
+        if (state === "running" && player.onGround) {
+          player.vy = -720;
+          player.onGround = false;
+        }
+      }
+
+      function spawnCactus() {
+        const random = Math.random();
+        const count = random < 0.55 ? 1 : random < 0.85 ? 2 : 3;
+        const height = Math.floor(36 + Math.random() * 30);
+
+        obstacles.push({
+          x: WIDTH + 20,
+          y: GROUND_Y - height,
+          w: count * 16,
+          h: height,
+          count
+        });
+      }
+
+      function collides(obstacle) {
+        // 稍微缩小碰撞区域，让游戏手感更宽容
+        const px = player.x + 8;
+        const py = player.y + 4;
+        const pw = player.w - 14;
+        const ph = player.h - 4;
+
+        return (
+          px < obstacle.x + obstacle.w - 3 &&
+          px + pw > obstacle.x + 3 &&
+          py < obstacle.y + obstacle.h &&
+          py + ph > obstacle.y + 3
+        );
+      }
+
+      function endGame() {
+        state = "over";
+
+        const finalScore = Math.floor(score);
+        if (finalScore > best) {
+          best = finalScore;
+          try {
+            localStorage.setItem("jump-dino-best", String(best));
+          } catch (_) {}
+        }
+      }
+
+      function update(dt) {
+        elapsed += dt;
+        speed = Math.min(650, 320 + elapsed * 6);
+        score += dt * 10 * (speed / 320);
+
+        // 跳跃物理
+        player.vy += 2000 * dt;
+        player.y += player.vy * dt;
+
+        if (player.y >= GROUND_Y - player.h) {
+          player.y = GROUND_Y - player.h;
+          player.vy = 0;
+          player.onGround = true;
+        }
+
+        // 生成障碍物
+        spawnTimer -= dt;
+        if (spawnTimer <= 0) {
+          spawnCactus();
+          spawnTimer = 0.9 + Math.random() * 0.75;
+        }
+
+        // 移动障碍物
+        for (const obstacle of obstacles) {
+          obstacle.x -= speed * dt;
+        }
+        obstacles = obstacles.filter(o => o.x + o.w > 0);
+
+        // 地面与云层滚动
+        groundOffset = (groundOffset + speed * dt) % 48;
+
+        for (const cloud of clouds) {
+          cloud.x -= speed * 0.08 * dt;
+          if (cloud.x < -70) {
+            cloud.x = WIDTH + Math.random() * 250;
+            cloud.y = 40 + Math.random() * 70;
+          }
+        }
+
+        if (obstacles.some(collides)) {
+          endGame();
+        }
+      }
+
+      function drawCloud(cloud) {
+        ctx.fillStyle = "#e0e4e7";
+        ctx.fillRect(cloud.x, cloud.y + 10, 54, 10);
+        ctx.fillRect(cloud.x + 10, cloud.y, 20, 20);
+        ctx.fillRect(cloud.x + 28, cloud.y + 5, 16, 15);
+      }
+
+      function drawGround() {
+        ctx.strokeStyle = "#4a4a4a";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, GROUND_Y + 1);
+        ctx.lineTo(WIDTH, GROUND_Y + 1);
+        ctx.stroke();
+
+        ctx.fillStyle = "#b8b8b8";
+        for (let x = -groundOffset; x < WIDTH; x += 48) {
+          ctx.fillRect(Math.round(x), GROUND_Y + 16, 18, 2);
+          ctx.fillRect(Math.round(x + 28), GROUND_Y + 30, 8, 2);
+        }
+      }
+
+      function drawDino() {
+        const x = Math.round(player.x);
+        const y = Math.round(player.y);
+
+        ctx.fillStyle = "#333";
+
+        // 尾巴、身体、头部和嘴巴
+        ctx.fillRect(x, y + 20, 12, 8);
+        ctx.fillRect(x + 6, y + 14, 14, 22);
+        ctx.fillRect(x + 14, y + 16, 20, 22);
+        ctx.fillRect(x + 23, y, 21, 20);
+        ctx.fillRect(x + 34, y + 12, 12, 8);
+        ctx.fillRect(x + 30, y + 20, 6, 8);
+
+        // 眼睛
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(x + 36, y + 5, 4, 4);
+
+        // 简单的奔跑动画
+        ctx.fillStyle = "#333";
+        const runningFrame = Math.floor(elapsed * 12) % 2;
+
+        if (!player.onGround) {
+          ctx.fillRect(x + 15, y + 36, 7, 8);
+          ctx.fillRect(x + 27, y + 36, 7, 6);
+        } else if (state === "running" && runningFrame === 0) {
+          ctx.fillRect(x + 14, y + 37, 7, 7);
+          ctx.fillRect(x + 28, y + 37, 10, 4);
+        } else {
+          ctx.fillRect(x + 14, y + 37, 10, 4);
+          ctx.fillRect(x + 28, y + 37, 7, 7);
+        }
+      }
+
+      function drawCactus(obstacle) {
+        ctx.fillStyle = "#356859";
+
+        for (let i = 0; i < obstacle.count; i++) {
+          const x = Math.round(obstacle.x + i * 16);
+          const y = Math.round(obstacle.y);
+          const h = obstacle.h;
+
+          // 主干
+          ctx.fillRect(x + 4, y, 7, h);
+
+          // 左臂
+          ctx.fillRect(x, y + Math.floor(h * 0.35), 5, 6);
+          ctx.fillRect(x, y + Math.floor(h * 0.35) - 6, 5, 12);
+
+          // 右臂
+          ctx.fillRect(x + 10, y + Math.floor(h * 0.55), 6, 5);
+          ctx.fillRect(x + 12, y + Math.floor(h * 0.55) - 8, 4, 12);
+        }
+      }
+
+      function drawOverlay() {
+        if (state === "running") return;
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#333";
+
+        if (state === "ready") {
+          ctx.font = "bold 28px system-ui";
+          ctx.fillText("准备开跑！", WIDTH / 2, 100);
+          ctx.font = "16px system-ui";
+          ctx.fillText(
+            "按空格、↑ 或点击画面，跳过仙人掌",
+            WIDTH / 2,
+            135
+          );
+        } else if (state === "paused") {
+          ctx.font = "bold 30px system-ui";
+          ctx.fillText("已暂停", WIDTH / 2, 105);
+          ctx.font = "16px system-ui";
+          ctx.fillText("按 P 或点击画面继续", WIDTH / 2, 138);
+        } else if (state === "over") {
+          ctx.font = "bold 30px system-ui";
+          ctx.fillText("游戏结束", WIDTH / 2, 95);
+          ctx.font = "18px system-ui";
+          ctx.fillText(
+            `得分：${Math.floor(score)}`,
+            WIDTH / 2,
+            126
+          );
+          ctx.font = "16px system-ui";
+          ctx.fillText(
+            "按空格或点击画面重新开始",
+            WIDTH / 2,
+            154
+          );
+        }
+      }
+
+      function draw() {
+        ctx.fillStyle = "#fafafa";
+        ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+        clouds.forEach(drawCloud);
+        drawGround();
+        obstacles.forEach(drawCactus);
+        drawDino();
+
+        // 分数
+        ctx.fillStyle = "#444";
+        ctx.font = "18px monospace";
+        ctx.textAlign = "right";
+        ctx.fillText(
+          `HI ${String(best).padStart(5, "0")}  ` +
+          `${String(Math.floor(score)).padStart(5, "0")}`,
+          WIDTH - 20,
+          30
+        );
+
+        drawOverlay();
+      }
+
+      function loop(time) {
+        // 防止切换标签页后，因时间差过大而直接穿墙
+        const dt = Math.min((time - lastTime) / 1000, 0.033);
+        lastTime = time;
+
+        if (state === "running") {
+          update(dt);
+        }
+
+        draw();
+        requestAnimationFrame(loop);
+      }
+
+      window.addEventListener("keydown", event => {
+        if (event.code === "Space" || event.code === "ArrowUp") {
+          event.preventDefault();
+          if (!event.repeat) jumpOrStart();
+        } else if (event.code === "KeyP") {
+          if (state === "running") state = "paused";
+          else if (state === "paused") state = "running";
+        } else if (event.code === "KeyR") {
+          reset();
+          state = "running";
+        }
+      });
+
+      canvas.addEventListener("pointerdown", event => {
+        event.preventDefault();
+        jumpOrStart();
+      });
+
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>

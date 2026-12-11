@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Seed Evolving 三维魔方原始作品预览；完整源码内嵌">
+
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D 魔方</title>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top, #182444 0%, #080d19 65%);
+      color: #fff;
+    }
+
+    #app {
+      position: fixed;
+      inset: 0;
+    }
+
+    .panel {
+      position: fixed;
+      top: 18px;
+      left: 18px;
+      z-index: 10;
+      width: min(340px, calc(100vw - 36px));
+      padding: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 18px;
+      background: rgba(10, 16, 32, 0.72);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 16px 50px rgba(0, 0, 0, 0.35);
+    }
+
+    .panel h1 {
+      margin: 0 0 12px;
+      font-size: 20px;
+      letter-spacing: 0.04em;
+    }
+
+    .btns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 12px;
+      padding: 10px 12px;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
+      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
+      transition: transform 0.15s ease, filter 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      transform: translateY(-1px);
+      filter: brightness(1.08);
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(0);
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.55;
+    }
+
+    #scrambleBtn {
+      background: linear-gradient(135deg, #f97316, #ea580c);
+      box-shadow: 0 8px 20px rgba(234, 88, 12, 0.25);
+    }
+
+    #solveBtn {
+      background: linear-gradient(135deg, #22c55e, #16a34a);
+      box-shadow: 0 8px 20px rgba(22, 163, 74, 0.25);
+    }
+
+    #resetBtn {
+      background: linear-gradient(135deg, #64748b, #475569);
+      box-shadow: 0 8px 20px rgba(71, 85, 105, 0.25);
+    }
+
+    #viewBtn {
+      background: linear-gradient(135deg, #8b5cf6, #7c3aed);
+      box-shadow: 0 8px 20px rgba(124, 58, 237, 0.25);
+    }
+
+    .tips {
+      margin: 12px 0 0;
+      color: rgba(255, 255, 255, 0.78);
+      font-size: 13px;
+      line-height: 1.7;
+    }
+
+    #status {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #dbeafe;
+      font-size: 13px;
+      min-height: 34px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 10px;
+      padding: 5px 9px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #bfdbfe;
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 10px #22c55e;
+    }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+
+<body>
+  <div id="app"></div>
+
+  <div class="panel">
+    <h1>3D 魔方</h1>
+
+    <div class="badge">
+      <span class="dot"></span>
+      <span id="stateText">已还原</span>
+    </div>
+
+    <div class="btns">
+      <button id="scrambleBtn">打乱魔方</button>
+      <button id="solveBtn">自动求解</button>
+      <button id="resetBtn">重置</button>
+      <button id="viewBtn">模式：转层</button>
+    </div>
+
+    <div id="status">准备就绪</div>
+
+    <p class="tips">
+      操作方式：<br />
+      • 鼠标左键拖动魔方表面：手动转动一层<br />
+      • 鼠标右键拖动：旋转视角，滚轮缩放<br />
+      • 触屏单指拖动：转层；双指拖动：旋转视角<br />
+      • 也可以点击“转层 / 视角”按钮切换左键功能
+    </p>
+  </div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+    const app = document.querySelector("#app");
+    const scrambleBtn = document.querySelector("#scrambleBtn");
+    const solveBtn = document.querySelector("#solveBtn");
+    const resetBtn = document.querySelector("#resetBtn");
+    const viewBtn = document.querySelector("#viewBtn");
+    const statusEl = document.querySelector("#status");
+    const stateText = document.querySelector("#stateText");
+
+    const scene = new THREE.Scene();
+
+    const camera = new THREE.PerspectiveCamera(
+      45,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100
+    );
+    camera.position.set(5.2, 5.2, 6.2);
+    camera.lookAt(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true
+    });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    app.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.enablePan = false;
+    controls.minDistance = 4.5;
+    controls.maxDistance = 12;
+    controls.enabled = false;
+
+    // 灯光
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x202838, 1.35));
+
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+    keyLight.position.set(6, 9, 6);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.8);
+    fillLight.position.set(-6, 3, -5);
+    scene.add(fillLight);
+
+    // 地面阴影
+    const shadowPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.ShadowMaterial({ opacity: 0.22 })
+    );
+    shadowPlane.rotation.x = -Math.PI / 2;
+    shadowPlane.position.y = -2.35;
+    shadowPlane.receiveShadow = true;
+    scene.add(shadowPlane);
+
+    const CUBIE_SIZE = 0.98;
+    const STICKER_SIZE = 0.72;
+    const LAYER_EPS = 0.12;
+
+    const cubeGroup = new THREE.Group();
+    scene.add(cubeGroup);
+
+    const COLORS = {
+      right: 0xef4444,  // 红
+      left: 0xf97316,   // 橙
+      up: 0xffffff,     // 白
+      down: 0xffeb3b,   // 黄
+      front: 0x22c55e,  // 绿
+      back: 0x3b82f6    // 蓝
+    };
+
+    const MOVES = [
+      { axis: "x", layer: -1, notation: "L" },
+      { axis: "x", layer: 1, notation: "R" },
+      { axis: "y", layer: -1, notation: "D" },
+      { axis: "y", layer: 1, notation: "U" },
+      { axis: "z", layer: -1, notation: "B" },
+      { axis: "z", layer: 1, notation: "F" }
+    ];
+
+    let cubies = [];
+    let moveHistory = [];
+    let busy = false;
+
+    let viewMode = false;
+    const pointers = new Map();
+    let drag = null;
+
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function updateState() {
+      if (moveHistory.length === 0) {
+        stateText.textContent = "已还原";
+      } else {
+        stateText.textContent = `已打乱 / 操作 ${moveHistory.length} 步`;
+      }
+    }
+
+    function setButtonsDisabled(disabled) {
+      scrambleBtn.disabled = disabled;
+      solveBtn.disabled = disabled;
+      resetBtn.disabled = disabled;
+    }
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function createCubie(x, y, z) {
+      const group = new THREE.Group();
+      group.position.set(x, y, z);
+
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(CUBIE_SIZE, CUBIE_SIZE, CUBIE_SIZE),
+        new THREE.MeshStandardMaterial({
+          color: 0x070b12,
+          roughness: 0.42,
+          metalness: 0.08
+        })
+      );
+      body.castShadow = true;
+      body.receiveShadow = true;
+      group.add(body);
+
+      const addSticker = (face, position, rotation) => {
+        const sticker = new THREE.Mesh(
+          new THREE.PlaneGeometry(STICKER_SIZE, STICKER_SIZE),
+          new THREE.MeshStandardMaterial({
+            color: COLORS[face],
+            roughness: 0.35,
+            metalness: 0,
+            side: THREE.DoubleSide
+          })
+        );
+
+        sticker.position.copy(position);
+        sticker.rotation.set(rotation.x, rotation.y, rotation.z);
+        sticker.userData.face = face;
+        group.add(sticker);
+      };
+
+      const half = CUBIE_SIZE / 2 + 0.008;
+
+      if (x === 1) {
+        addSticker(
+          "right",
+          new THREE.Vector3(half, 0, 0),
+          new THREE.Euler(0, Math.PI / 2, 0)
+        );
+      }
+
+      if (x === -1) {
+        addSticker(
+          "left",
+          new THREE.Vector3(-half, 0, 0),
+          new THREE.Euler(0, -Math.PI / 2, 0)
+        );
+      }
+
+      if (y === 1) {
+        addSticker(
+          "up",
+          new THREE.Vector3(0, half, 0),
+          new THREE.Euler(-Math.PI / 2, 0, 0)
+        );
+      }
+
+      if (y === -1) {
+        addSticker(
+          "down",
+          new THREE.Vector3(0, -half, 0),
+          new THREE.Euler(Math.PI / 2, 0, 0)
+        );
+      }
+
+      if (z === 1) {
+        addSticker(
+          "front",
+          new THREE.Vector3(0, 0, half),
+          new THREE.Euler(0, 0, 0)
+        );
+      }
+
+      if (z === -1) {
+        addSticker(
+          "back",
+          new THREE.Vector3(0, 0, -half),
+          new THREE.Euler(0, Math.PI, 0)
+        );
+      }
+
+      cubeGroup.add(group);
+      return group;
+    }
+
+    function buildCube() {
+      cubies.forEach((cubie) => cubeGroup.remove(cubie));
+      cubies = [];
+
+      for (let x = -1; x <= 1; x++) {
+        for (let y = -1; y <= 1; y++) {
+          for (let z = -1; z <= 1; z++) {
+            cubies.push(createCubie(x, y, z));
+          }
+        }
+      }
+    }
+
+    function getLayerCubies(axis, layer) {
+      return cubies.filter(
+        (cubie) => Math.abs(cubie.position[axis] - layer) < LAYER_EPS
+      );
+    }
+
+    function animateRotation(axis, angle, duration) {
+      return new Promise((resolve) => {
+        const pivot = new THREE.Group();
+        scene.add(pivot);
+
+        return resolve(
+          (async () => {
+            // 这里保留一层异步封装，方便后续动画统一等待
+          })()
+        );
+      });
+    }
+
+    // 上面的函数未使用，删除也可以；真正转层逻辑在这里。
+    function rotateLayerInstant(axis, layer, angle) {
+      const pivot = new THREE.Group();
+      scene.add(pivot);
+
+      const selected = getLayerCubies(axis, layer);
+      selected.forEach((cubie) => pivot.attach(cubie));
+
+      pivot.rotation[axis] = angle;
+      pivot.updateMatrixWorld(true);
+
+      selected.forEach((cubie) => {
+        cubeGroup.attach(cubie);
+        cubie.position.x = Math.round(cubie.position.x);
+        cubie.position.y = Math.round(cubie.position.y);
+        cubie.position.z = Math.round(cubie.position.z);
+      });
+
+      scene.remove(pivot);
+    }
+
+    function performMove(axis, layer, angle, options = {}) {
+      const {
+        duration = 220,
+        record = true,
+        status = ""
+      } = options;
+
+      if (busy) return Promise.resolve();
+      busy = true;
+      setButtonsDisabled(true);
+
+      if (status) setStatus(status);
+
+      const selected = getLayerCubies(axis, layer);
+      const pivot = new THREE.Group();
+      scene.add(pivot);
+
+      selected.forEach((cubie) => pivot.attach(cubie));
+
+      const startTime = performance.now();
+      const startAngle = 0;
+
+      return new Promise((resolve) => {
+        function step(now) {
+          const t = Math.min(1, (now - startTime) / duration);
+          const eased = 1 - Math.pow(1 - t, 3);
+
+          pivot.rotation[axis] = startAngle + angle * eased;
+
+          if (t < 1) {
+            requestAnimationFrame(step);
+          } else {
+            pivot.rotation[axis] = angle;
+            pivot.updateMatrixWorld(true);
+
+            selected.forEach((cubie) => {
+              cubeGroup.attach(cubie);
+              cubie.position.x = Math.round(cubie.position.x);
+              cubie.position.y = Math.round(cubie.position.y);
+              cubie.position.z = Math.round(cubie.position.z);
+            });
+
+            scene.remove(pivot);
+
+            if (record) {
+              moveHistory.push({ axis, layer, angle });
+            }
+
+            updateState();
+            busy = false;
+            setButtonsDisabled(false);
+            resolve();
+          }
+        }
+
+        requestAnimationFrame(step);
+      });
+    }
+
+    async function scrambleCube() {
+      if (busy) return;
+
+      let lastAxis = null;
+      const randomMoves = [];
+
+      for (let i = 0; i < 25; i++) {
+        let move;
+        do {
+          move = MOVES[Math.floor(Math.random() * MOVES.length)];
+        } while (move.axis === lastAxis);
+
+        lastAxis = move.axis;
+        const inverse = Math.random() < 0.5;
+
+        randomMoves.push({
+          ...move,
+          angle: inverse ? Math.PI / 2 : -Math.PI / 2
+        });
+      }
+
+      setStatus("正在打乱魔方...");
+
+      for (const move of randomMoves) {
+        await performMove(move.axis, move.layer, move.angle, {
+          duration: 65,
+          record: true
+        });
+        await sleep(12);
+      }
+
+      setStatus("魔方已打乱，可以尝试手动还原");
+    }
+
+    async function solveCube() {
+      if (busy) return;
+
+      if (moveHistory.length === 0) {
+        setStatus("当前已经是还原状态");
+        return;
+      }
+
+      const movesToUndo = [...moveHistory];
+      setStatus(`自动求解中，预计还原 ${movesToUndo.length} 步...`);
+
+      for (let i = movesToUndo.length - 1; i >= 0; i--) {
+        const move = movesToUndo[i];
+        const duration = movesToUndo.length > 35 ? 65 : 95;
+
+        await performMove(move.axis, move.layer, -move.angle, {
+          duration,
+          record: false,
+          status: `自动求解中：剩余 ${i} 步`
+        });
+
+        await sleep(8);
+      }
+
+      moveHistory = [];
+      updateState();
+      setStatus("魔方已自动还原");
+    }
+
+    function resetCube() {
+      if (busy) return;
+
+      buildCube();
+      moveHistory = [];
+      updateState();
+      setStatus("魔方已重置");
+    }
+
+    function getCubieFromObject(object) {
+      let current = object;
+      while (current) {
+        if (current.parent === cubeGroup) return current;
+        current = current.parent;
+      }
+      return null;
+    }
+
+    function getIntersection(event) {
+      const rect = renderer.domElement.getBoundingClientRect();
+
+      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(cubeGroup.children, true);
+
+      if (!hits.length) return null;
+
+      const hit = hits[0];
+      const cubie = getCubieFromObject(hit.object);
+
+      if (!cubie) return null;
+
+      const normal = hit.face.normal
+        .clone()
+        .transformDirection(hit.object.matrixWorld)
+        .round();
+
+      return {
+        cubie,
+        normal,
+        point: hit.point
+      };
+    }
+
+    function getDominantAxis(vector) {
+      const ax = Math.abs(vector.x);
+      const ay = Math.abs(vector.y);
+      const az = Math.abs(vector.z);
+
+      if (ax >= ay && ax >= az) return "x";
+      if (ay >= ax && ay >= az) return "y";
+      return "z";
+    }
+
+    function getCameraTangentDirection(horizontal, vertical) {
+      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+      const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+
+      const direction = right
+        .multiplyScalar(horizontal)
+        .add(up.multiplyScalar(vertical));
+
+      return direction.normalize();
+    }
+
+    function startLayerDrag(event) {
+      if (event.button !== 0) return;
+
+      const hit = getIntersection(event);
+      if (!hit) return;
+
+      drag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        normal: hit.normal,
+        cubie: hit.cubie,
+        started: false
+      };
+
+      controls.enabled = false;
+      renderer.domElement.setPointerCapture(event.pointerId);
+    }
+
+    async function handleLayerDragMove(event) {
+      if (!drag || drag.pointerId !== event.pointerId || busy) return;
+
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      const distance = Math.hypot(dx, dy);
+
+      // 防止轻微误触
+      if (distance < 13) return;
+
+      drag.started = true;
+
+      const horizontal = dx / Math.max(1, Math.abs(dx) + Math.abs(dy));
+      const vertical = -dy / Math.max(1, Math.abs(dx) + Math.abs(dy));
+
+      let swipe = getCameraTangentDirection(horizontal, vertical);
+
+      // 投影到被拖动贴纸所在的平面上
+      swipe.addScaledVector(
+        drag.normal,
+        -swipe.dot(drag.normal)
+      );
+
+      if (swipe.lengthSq() < 0.001) return;
+      swipe.normalize();
+
+      const swipeAxis = getDominantAxis(swipe);
+      const swipeSign = Math.round(swipe[swipeAxis]);
+
+      const rotationAxisVector = new THREE.Vector3()
+        .crossVectors(drag.normal, swipe)
+        .normalize();
+
+      const axis = getDominantAxis(rotationAxisVector);
+      const axisSign = Math.round(rotationAxisVector[axis]);
+
+      // 根据右手定则计算旋转角度
+      let angle;
+      if (swipeAxis === "x" && swipeSign !== 0) {
+        angle = axisSign * swipeSign * -Math.PI / 2;
+      } else {
+        angle = axisSign * swipeSign * Math.PI / 2;
+      }
+
+      const layer = drag.cubie.position[axis];
+
+      const currentDrag = drag;
+      drag = null;
+
+      renderer.domElement.style.cursor = "grabbing";
+      await performMove(axis, layer, angle, {
+        duration: 190,
+        status: "手动转动中..."
+      });
+
+      currentDrag.started = false;
+      setStatus("可以继续手动转动，或点击自动求解");
+      renderer.domElement.style.cursor = "grab";
+    }
+
+    function cancelDrag(event) {
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      drag = null;
+      controls.enabled = viewMode || pointers.size > 1;
+      renderer.domElement.style.cursor = viewMode ? "grab" : "crosshair";
+    }
+
+    renderer.domElement.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+    });
+
+    renderer.domElement.addEventListener("pointerdown", (event) => {
+      if (busy) return;
+
+      pointers.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+        pointerType: event.pointerType,
+        button: event.button
+      });
+
+      if (pointers.size === 2) {
+        drag = null;
+        controls.enabled = true;
+        return;
+      }
+
+      const isLeftMouse =
+        event.pointerType === "mouse" && event.button === 0;
+      const isTouch = event.pointerType !== "mouse";
+
+      if ((isLeftMouse || isTouch) && !viewMode) {
+        startLayerDrag(event);
+      } else {
+        controls.enabled = true;
+      }
+    });
+
+    renderer.domElement.addEventListener("pointermove", (event) => {
+      if (pointers.has(event.pointerId)) {
+        pointers.set(event.pointerId, {
+          ...pointers.get(event.pointerId),
+          x: event.clientX,
+          y: event.clientY
+        });
+      }
+
+      if (pointers.size === 1 && drag && drag.pointerId === event.pointerId) {
+        handleLayerDragMove(event);
+      }
+    });
+
+    renderer.domElement.addEventListener("pointerup", (event) => {
+      pointers.delete(event.pointerId);
+
+      if (drag && drag.pointerId === event.pointerId) {
+        cancelDrag(event);
+      }
+
+      if (pointers.size === 0) {
+        controls.enabled = viewMode;
+        renderer.domElement.style.cursor = viewMode ? "grab" : "crosshair";
+      }
+    });
+
+    renderer.domElement.addEventListener("pointercancel", (event) => {
+      pointers.delete(event.pointerId);
+      cancelDrag(event);
+    });
+
+    scrambleBtn.addEventListener("click", scrambleCube);
+    solveBtn.addEventListener("click", solveCube);
+    resetBtn.addEventListener("click", resetCube);
+
+    viewBtn.addEventListener("click", () => {
+      viewMode = !viewMode;
+      controls.enabled = viewMode;
+      viewBtn.textContent = viewMode ? "模式：视角" : "模式：转层";
+      renderer.domElement.style.cursor = viewMode ? "grab" : "crosshair";
+      setStatus(viewMode ? "当前：拖动可旋转视角" : "当前：拖动魔方表面可转层");
+    });
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    buildCube();
+    updateState();
+    renderer.domElement.style.cursor = "crosshair";
+    animate();
+  </script>
+</body>
+</html>

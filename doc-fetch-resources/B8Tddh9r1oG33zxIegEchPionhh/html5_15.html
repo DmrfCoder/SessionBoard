@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="GPT产物预览：Chrome断网小恐龙游戏">
+
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小恐龙快跑</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: #f4f2e9;
+      color: #293b32;
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+    }
+
+    main { width: min(940px, 100%); }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    h1 { margin: 0; font-size: clamp(22px, 4vw, 32px); }
+    .subtitle { margin: 6px 0 0; color: #758075; font-size: 14px; }
+
+    button {
+      border: 1px solid #ccd5c8;
+      border-radius: 12px;
+      padding: 10px 16px;
+      background: #fffdf6;
+      color: #365742;
+      cursor: pointer;
+      font: inherit;
+      white-space: nowrap;
+    }
+
+    button:hover { background: #e7eddf; }
+    button:focus-visible { outline: 3px solid #78a883; }
+
+    .game {
+      overflow: hidden;
+      border: 1px solid #d8ddcf;
+      border-radius: 20px;
+      background: #fffdf6;
+      box-shadow: 0 16px 45px #334c3210;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      touch-action: manipulation;
+      user-select: none;
+      -webkit-user-select: none;
+      cursor: pointer;
+    }
+
+    footer {
+      margin-top: 16px;
+      text-align: center;
+      color: #7c8578;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>小恐龙快跑 🦖</h1>
+        <p class="subtitle">轻轻一跃，继续向前。</p>
+      </div>
+      <button id="restart" type="button">重新开始</button>
+    </header>
+
+    <div class="game">
+      <canvas id="game" width="900" height="340"
+        tabindex="0"
+        aria-label="小恐龙跑酷游戏，按空格、上方向键或点击跳跃">
+        请使用支持 Canvas 的浏览器。
+      </canvas>
+    </div>
+
+    <footer>空格 / ↑ / 点击跳跃 · 避开仙人掌 · 挑战你的最高分</footer>
+  </main>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    const W = 900;
+    const H = 340;
+    const GROUND = 265;
+    const GRAVITY = 1900;
+    const JUMP_SPEED = -710;
+
+    // 使用高分屏分辨率，游戏内部坐标保持不变。
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.scale(dpr, dpr);
+
+    let best = 0;
+    try {
+      best = Number(localStorage.getItem("dino-best")) || 0;
+    } catch (_) {}
+
+    let state = "ready";
+    let score = 0;
+    let speed = 340;
+    let distance = 0;
+    let spawnTimer = 1.1;
+    let obstacles = [];
+    let lastTime = 0;
+
+    const player = {
+      x: 85,
+      y: GROUND - 48,
+      w: 44,
+      h: 48,
+      vy: 0,
+      grounded: true
+    };
+
+    const clouds = [
+      { x: 140, y: 64, scale: 1 },
+      { x: 440, y: 95, scale: 0.7 },
+      { x: 740, y: 52, scale: 1.2 }
+    ];
+
+    function reset() {
+      score = 0;
+      speed = 340;
+      distance = 0;
+      spawnTimer = 1.1;
+      obstacles = [];
+      player.y = GROUND - player.h;
+      player.vy = 0;
+      player.grounded = true;
+      state = "running";
+    }
+
+    function jump() {
+      if (state !== "running") reset();
+
+      if (player.grounded) {
+        player.vy = JUMP_SPEED;
+        player.grounded = false;
+      }
+    }
+
+    function gameOver() {
+      state = "over";
+      best = Math.max(best, Math.floor(score));
+      try {
+        localStorage.setItem("dino-best", String(best));
+      } catch (_) {}
+    }
+
+    function overlaps(a, b) {
+      return a.x < b.x + b.w &&
+             a.x + a.w > b.x &&
+             a.y < b.y + b.h &&
+             a.y + a.h > b.y;
+    }
+
+    function update(dt) {
+      if (state !== "running") return;
+
+      score += dt * 10;
+      speed = Math.min(600, 340 + score * 0.7);
+      distance += speed * dt;
+
+      player.vy += GRAVITY * dt;
+      player.y += player.vy * dt;
+
+      if (player.y + player.h >= GROUND) {
+        player.y = GROUND - player.h;
+        player.vy = 0;
+        player.grounded = true;
+      }
+
+      for (const cloud of clouds) {
+        cloud.x -= speed * dt * 0.12;
+        if (cloud.x < -100) cloud.x = W + 100;
+      }
+
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) {
+        const h = 38 + Math.random() * 24;
+        obstacles.push({
+          x: W + 30,
+          y: GROUND - h,
+          w: 28 + Math.random() * 16,
+          h
+        });
+        spawnTimer = 1.15 + Math.random() * 0.65;
+      }
+
+      for (const obstacle of obstacles) {
+        obstacle.x -= speed * dt;
+
+        // 略微缩小碰撞盒，让边缘擦过更宽容。
+        const playerBox = {
+          x: player.x + 8,
+          y: player.y + 5,
+          w: player.w - 14,
+          h: player.h - 8
+        };
+        const obstacleBox = {
+          x: obstacle.x + 5,
+          y: obstacle.y + 3,
+          w: obstacle.w - 10,
+          h: obstacle.h - 3
+        };
+
+        if (overlaps(playerBox, obstacleBox)) {
+          gameOver();
+          break;
+        }
+      }
+
+      obstacles = obstacles.filter(o => o.x + o.w > -20);
+    }
+
+    function drawCloud(cloud) {
+      ctx.save();
+      ctx.translate(cloud.x, cloud.y);
+      ctx.scale(cloud.scale, cloud.scale);
+      ctx.fillStyle = "#e9edde";
+      ctx.beginPath();
+      ctx.arc(0, 12, 14, 0, Math.PI * 2);
+      ctx.arc(20, 3, 21, 0, Math.PI * 2);
+      ctx.arc(42, 12, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(0, 10, 42, 16);
+      ctx.restore();
+    }
+
+    function drawDino() {
+      ctx.save();
+      ctx.translate(Math.round(player.x), Math.round(player.y));
+
+      ctx.fillStyle = state === "over" ? "#b56b52" : "#466d50";
+
+      // 像素风头、脖子、身体、尾巴和小手。
+      ctx.fillRect(20, 0, 24, 20);
+      ctx.fillRect(18, 14, 15, 19);
+      ctx.fillRect(8, 22, 24, 18);
+      ctx.fillRect(1, 17, 9, 15);
+      ctx.fillRect(-5, 12, 7, 12);
+      ctx.fillRect(30, 26, 10, 5);
+      ctx.fillRect(37, 28, 3, 6);
+
+      // 在地面奔跑时交替迈腿。
+      const step = state === "running" && player.grounded
+        ? Math.floor(distance / 55) % 2
+        : 0;
+
+      ctx.fillRect(11, 37, 7, step ? 7 : 11);
+      ctx.fillRect(24, 37, 7, step ? 11 : 7);
+      ctx.fillRect(11, step ? 41 : 45, 12, 3);
+      ctx.fillRect(24, step ? 45 : 41, 12, 3);
+
+      ctx.fillStyle = "#fffdf6";
+      ctx.fillRect(35, 5, 4, 4);
+      ctx.fillRect(34, 15, 10, 3);
+
+      if (state === "over") {
+        ctx.fillStyle = "#fffdf6";
+        ctx.fillRect(33, 5, 8, 2);
+        ctx.fillRect(36, 2, 2, 8);
+      }
+
+      ctx.restore();
+    }
+
+    function drawCactus(o) {
+      ctx.fillStyle = "#759166";
+      const stem = Math.max(10, o.w * 0.32);
+      const middle = o.x + (o.w - stem) / 2;
+
+      ctx.fillRect(middle, o.y, stem, o.h);
+      ctx.fillRect(o.x, o.y + 13, 7, o.h * 0.4);
+      ctx.fillRect(o.x, o.y + o.h * 0.5, o.w / 2, 7);
+      ctx.fillRect(o.x + o.w - 7, o.y + 8, 7, o.h * 0.4);
+      ctx.fillRect(middle, o.y + o.h * 0.42, o.w / 2, 7);
+
+      ctx.fillStyle = "#95ac80";
+      ctx.fillRect(middle + 3, o.y + 5, 2, o.h - 10);
+    }
+
+    function drawOverlay(title, subtitle) {
+      ctx.fillStyle = "#fffdf6df";
+      ctx.fillRect(230, 102, 440, 106);
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#354e3c";
+      ctx.font = "bold 30px system-ui, sans-serif";
+      ctx.fillText(title, W / 2, 144);
+
+      ctx.fillStyle = "#7c8578";
+      ctx.font = "16px system-ui, sans-serif";
+      ctx.fillText(subtitle, W / 2, 178);
+      ctx.textAlign = "left";
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#fffdf6";
+      ctx.fillRect(0, 0, W, H);
+
+      // 远处的太阳和缓慢移动的云。
+      ctx.fillStyle = "#f2df9d";
+      ctx.beginPath();
+      ctx.arc(795, 76, 25, 0, Math.PI * 2);
+      ctx.fill();
+      clouds.forEach(drawCloud);
+
+      ctx.fillStyle = "#f0f1e5";
+      ctx.fillRect(0, GROUND, W, H - GROUND);
+
+      ctx.strokeStyle = "#aab99d";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, GROUND + 1);
+      ctx.lineTo(W, GROUND + 1);
+      ctx.stroke();
+
+      // 滚动的地面纹理。
+      ctx.fillStyle = "#c5ceb8";
+      for (let i = 0; i < 24; i++) {
+        const x = i * 47 - distance % 47;
+        const y = GROUND + 14 + (i % 3) * 12;
+        ctx.fillRect(x, y, 5 + (i % 4) * 4, 2);
+      }
+
+      obstacles.forEach(drawCactus);
+      drawDino();
+
+      ctx.fillStyle = "#66775f";
+      ctx.font = "bold 17px monospace";
+      ctx.textAlign = "right";
+      const current = Math.floor(score);
+      ctx.fillText(
+        `HI ${String(Math.max(best, current)).padStart(5, "0")}   ${String(current).padStart(5, "0")}`,
+        W - 28, 36
+      );
+      ctx.textAlign = "left";
+
+      if (state === "ready") {
+        drawOverlay("准备好出发了吗？", "按空格、↑ 或点击画面开始");
+      } else if (state === "over") {
+        drawOverlay("哎呀，撞到了！", `本次得分 ${current} · 点击或按空格再跑一次`);
+      }
+    }
+
+    function frame(time) {
+      // 限制时间步长，避免切换标签页后角色突然飞走。
+      const dt = lastTime ? Math.min((time - lastTime) / 1000, 0.033) : 0;
+      lastTime = time;
+      update(dt);
+      draw();
+      requestAnimationFrame(frame);
+    }
+
+    window.addEventListener("keydown", event => {
+      if (event.target instanceof HTMLButtonElement) return;
+
+      if (event.code === "Space" || event.code === "ArrowUp") {
+        event.preventDefault();
+        if (!event.repeat) jump();
+      }
+    });
+
+    canvas.addEventListener("pointerdown", event => {
+      event.preventDefault();
+      canvas.focus({ preventScroll: true });
+      jump();
+    });
+
+    document.getElementById("restart").addEventListener("click", () => {
+      reset();
+      canvas.focus({ preventScroll: true });
+    });
+
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

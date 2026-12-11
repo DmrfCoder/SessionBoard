@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="Seed Evolving 鹈鹕骑自行车原始 SVG 动画；源码内嵌，无外链依赖">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<title>Seed Evolving｜鹈鹕骑自行车</title>
+<style>html,body{margin:0;padding:0;width:100%;max-width:100%;box-sizing:border-box;background:transparent}body>svg{display:block;width:100%;max-width:100%;height:auto}</style>
+</head><body>
+<svg viewBox="0 0 800 600" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <!-- Reusable wheel with spokes (centered at 0,0) -->
+    <g id="wheel">
+      <circle cx="0" cy="0" r="70" fill="none" stroke="#222" stroke-width="10"/>
+      <circle cx="0" cy="0" r="60" fill="none" stroke="#888" stroke-width="3"/>
+      <circle cx="0" cy="0" r="15" fill="#ddd" stroke="#333" stroke-width="3"/>
+      <line x1="0" y1="0" x2="0" y2="-60" stroke="#666" stroke-width="2"/>
+      <line x1="0" y1="0" x2="52" y2="-30" stroke="#666" stroke-width="2"/>
+      <line x1="0" y1="0" x2="52" y2="30" stroke="#666" stroke-width="2"/>
+      <line x1="0" y1="0" x2="0" y2="60" stroke="#666" stroke-width="2"/>
+      <line x1="0" y1="0" x2="-52" y2="30" stroke="#666" stroke-width="2"/>
+      <line x1="0" y1="0" x2="-52" y2="-30" stroke="#666" stroke-width="2"/>
+    </g>
+    <!-- Reusable webbed pelican foot (centered at 0,0) -->
+    <path id="webbedFoot" d="M -7 -5 L 7 -6 L 10 0 L 13 -3 L 16 3 L 11 6 L -6 6 Z" 
+          fill="#ff8833" stroke="#cc6622" stroke-width="2"/>
+  </defs>
+
+  <!-- Background -->
+  <rect width="800" height="600" fill="#e6f3ff"/>
+  <!-- Clouds -->
+  <g transform="translate(120,100)" opacity="0.9">
+    <ellipse cx="0" cy="0" rx="40" ry="25" fill="white"/>
+    <ellipse cx="30" cy="5" rx="35" ry="20" fill="white"/>
+    <ellipse cx="-30" cy="8" rx="30" ry="18" fill="white"/>
+  </g>
+  <g transform="translate(660,120)" opacity="0.9">
+    <ellipse cx="0" cy="0" rx="30" ry="20" fill="white"/>
+    <ellipse cx="22" cy="4" rx="25" ry="15" fill="white"/>
+    <ellipse cx="-22" cy="6" rx="22" ry="14" fill="white"/>
+  </g>
+  <!-- Ground -->
+  <line x1="100" y1="500" x2="700" y2="500" stroke="#667788" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="180" cy="495" r="3" fill="#8899aa"/>
+  <circle cx="350" cy="496" r="2" fill="#8899aa"/>
+  <circle cx="620" cy="494" r="3" fill="#8899aa"/>
+
+  <!-- Rotating rear wheel -->
+  <g>
+    <use href="#wheel" x="220" y="430"/>
+    <animateTransform attributeName="transform" type="rotate"
+                      from="0 220 430" to="360 220 430"
+                      dur="2s" repeatCount="indefinite" calcMode="linear"/>
+  </g>
+  <!-- Rotating front wheel -->
+  <g>
+    <use href="#wheel" x="580" y="430"/>
+    <animateTransform attributeName="transform" type="rotate"
+                      from="0 580 430" to="360 580 430"
+                      dur="2s" repeatCount="indefinite" calcMode="linear"/>
+  </g>
+
+  <!-- Bicycle chain -->
+  <line x1="220" y1="415" x2="400" y2="400" stroke="#333" stroke-width="3" stroke-dasharray="5 3"/>
+  <line x1="220" y1="445" x2="400" y2="440" stroke="#333" stroke-width="3" stroke-dasharray="5 3"/>
+
+  <!-- Bicycle frame -->
+  <line x1="270" y1="308" x2="400" y2="420" stroke="#445566" stroke-width="8" stroke-linecap="round"/>
+  <line x1="270" y1="308" x2="525" y2="295" stroke="#445566" stroke-width="8" stroke-linecap="round"/>
+  <line x1="525" y1="295" x2="400" y2="420" stroke="#445566" stroke-width="8" stroke-linecap="round"/>
+  <line x1="270" y1="308" x2="220" y2="430" stroke="#445566" stroke-width="7" stroke-linecap="round"/>
+  <line x1="220" y1="430" x2="400" y2="420" stroke="#445566" stroke-width="7" stroke-linecap="round"/>
+  <line x1="525" y1="295" x2="580" y2="430" stroke="#445566" stroke-width="8" stroke-linecap="round"/>
+  <!-- Seat & handlebars -->
+  <rect x="252" y="302" width="36" height="12" rx="6" fill="#333"/>
+  <line x1="510" y1="285" x2="540" y2="285" stroke="#222" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- Rotating crankset & pedals -->
+  <g>
+    <circle cx="400" cy="420" r="25" fill="#ddd" stroke="#333" stroke-width="4"/>
+    <line x1="400" y1="420" x2="440" y2="420" stroke="#444" stroke-width="6" stroke-linecap="round"/>
+    <rect x="432" y="414" width="16" height="12" rx="2" fill="#654321"/>
+    <line x1="400" y1="420" x2="360" y2="420" stroke="#444" stroke-width="6" stroke-linecap="round"/>
+    <rect x="352" y="414" width="16" height="12" rx="2" fill="#654321"/>
+    <animateTransform attributeName="transform" type="rotate"
+                      from="0 400 420" to="360 400 420"
+                      dur="2s" repeatCount="indefinite" calcMode="linear"/>
+  </g>
+
+  <!-- Animated pedaling legs -->
+  <path stroke="#ff8833" stroke-width="10" fill="none" stroke-linecap="round" stroke-linejoin="round"
+        d="M 290 322 L 365 370 L 440 420">
+    <animate attributeName="d" dur="2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.25;0.5;0.75;1"
+             values="M 290 322 L 365 370 L 440 420;
+                     M 290 322 L 345 385 L 400 460;
+                     M 290 322 L 325 370 L 360 420;
+                     M 290 322 L 340 335 L 400 380;
+                     M 290 322 L 365 370 L 440 420"/>
+  </path>
+  <path stroke="#ff8833" stroke-width="10" fill="none" stroke-linecap="round" stroke-linejoin="round"
+        d="M 302 327 L 330 375 L 360 420">
+    <animate attributeName="d" dur="2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.25;0.5;0.75;1"
+             values="M 302 327 L 330 375 L 360 420;
+                     M 302 327 L 345 340 L 400 380;
+                     M 302 327 L 368 372 L 440 420;
+                     M 302 327 L 348 388 L 400 460;
+                     M 302 327 L 330 375 L 360 420"/>
+  </path>
+
+  <!-- Animated feet locked to pedals -->
+  <g transform="translate(440,420)">
+    <use href="#webbedFoot"/>
+    <animateTransform attributeName="transform" type="translate" dur="2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.25;0.5;0.75;1"
+                      values="440,420;400,460;360,420;400,380;440,420"/>
+  </g>
+  <g transform="translate(360,420)">
+    <use href="#webbedFoot"/>
+    <animateTransform attributeName="transform" type="translate" dur="2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.25;0.5;0.75;1"
+                      values="360,420;400,380;440,420;400,460;360,420"/>
+  </g>
+
+  <!-- Pelican -->
+  <!-- Tail feathers -->
+  <path d="M 210 305 L 180 290 L 185 315 L 175 320 L 195 335 Z" fill="white" stroke="#8899aa" stroke-width="3"/>
+  <!-- Body -->
+  <ellipse cx="280" cy="330" rx="72" ry="68" fill="white" stroke="#8899aa" stroke-width="3"/>
+  <ellipse cx="285" cy="350" rx="55" ry="40" fill="#f2f6fa"/>
+  <!-- Wing arm holding handlebar -->
+  <path d="M 325 280 C 390 270, 470 280, 520 288" stroke="white" stroke-width="9" fill="none" stroke-linecap="round"/>
+  <path d="M 325 280 C 390 270, 470 280, 520 288" stroke="#8899aa" stroke-width="2" fill="none"/>
+  <!-- Folded wing -->
+  <path d="M 255 295 C 290 285, 335 305, 340 345 C 325 365, 270 360, 245 330 Z" fill="#e6ebf0" stroke="#8899aa" stroke-width="2.5"/>
+  <path d="M 260 345 C 270 355, 280 358, 285 352" stroke="#aab5c0" stroke-width="2" fill="none"/>
+  <path d="M 275 348 C 285 357, 295 359, 300 353" stroke="#aab5c0" stroke-width="2" fill="none"/>
+  <path d="M 290 345 C 298 353, 308 354, 312 348" stroke="#aab5c0" stroke-width="2" fill="none"/>
+  <!-- Neck & head -->
+  <path d="M 320 285 C 335 250, 340 220, 350 200 C 355 192, 365 188, 370 195 C 365 230, 345 265, 330 290 Z" fill="white" stroke="#8899aa" stroke-width="3"/>
+  <circle cx="358" cy="182" r="30" fill="white" stroke="#8899aa" stroke-width="3"/>
+  <!-- Pelican beak & throat pouch -->
+  <path d="M 378 175 C 430 178, 485 185, 508 198 C 506 205, 440 200, 378 192 Z" fill="#ff8833" stroke="#cc6622" stroke-width="2"/>
+  <path d="M 376 192 C 420 198, 480 202, 506 206 C 500 235, 450 255, 375 230 C 370 215, 372 198, 376 192 Z" fill="#ffaa66" stroke="#cc6622" stroke-width="2"/>
+  <path d="M 400 215 C 440 220, 480 218, 495 212" stroke="#dd8844" stroke-width="1.5" fill="none"/>
+  <path d="M 498 195 L 512 200 L 508 208 L 496 205 Z" fill="#ffdd55"/>
+  <!-- Eye -->
+  <circle cx="362" cy="174" r="5" fill="#222"/>
+  <circle cx="360" cy="172" r="1.8" fill="white"/>
+</svg>
+</body></html>
