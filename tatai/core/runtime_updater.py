@@ -39,7 +39,7 @@ from tatai.install import app_installer, guards as install_guards
 _LOG = logging.getLogger(__name__)
 
 # Replaced by `scripts/publish_runtime_update.py --init-key --write-pinned-key` on release setup.
-PINNED_UPDATE_PUBLIC_KEY_HEX = ''
+PINNED_UPDATE_PUBLIC_KEY_HEX = '77604d05fb42b4bdd5389dc1fb1a8f87ca8d8bbeb83c58316486bf3b3f36d054'
 
 DEFAULT_UPDATE_FEED_URL = 'https://jofun.net/tower/releases/latest.json'
 UPDATE_PREFS_KV_KEY = 'runtime_update_prefs'
