@@ -3322,10 +3322,10 @@ _PLACEHOLDER_BOARD_TITLES = frozenset({'未命名任务', '协同会话', '虚�
 _TITLE_XML_TAG_RE = re.compile(r'<[^>]{1,160}>')
 
 
-def _get_session_aiden_degradation(root_sid):
-    """Return `(degraded_channels, degraded_models)` persisted for `root_sid` (session-sticky, no TTL)."""
+def _get_session_aiden_degradation_details(root_sid):
+    """Return `(channels, models, channel_at, model_at)` persisted for `root_sid`."""
     if not root_sid:
-        return set(), set()
+        return set(), set(), {}, {}
     try:
         info = teams.get_team_session(root_sid, allow_migration=False)
     except Exception:
@@ -3341,31 +3341,116 @@ def _get_session_aiden_degradation(root_sid):
         for m in (state.get('aiden_degraded_models') or ())
         if isinstance(m, str) and m.strip()
     }
+    raw_ch_at = state.get('aiden_degraded_channel_at')
+    channel_at = {}
+    if isinstance(raw_ch_at, dict):
+        for k, v in raw_ch_at.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)):
+                channel_at[k.strip().lower()] = float(v)
+    raw_m_at = state.get('aiden_degraded_model_at')
+    model_at = {}
+    if isinstance(raw_m_at, dict):
+        for k, v in raw_m_at.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)):
+                model_at[k.strip().lower()] = float(v)
+    return channels, models, channel_at, model_at
+
+
+def _get_session_aiden_degradation(root_sid):
+    """Return `(degraded_channels, degraded_models)` persisted for `root_sid`."""
+    channels, models, _, _ = _get_session_aiden_degradation_details(root_sid)
     return channels, models
 
 
-def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None):
-    """Permanently lock Aiden gateway degradation for `root_sid` so this session never switches back."""
+def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, at=None):
+    """Record Aiden gateway degradation and timestamp for `root_sid` until passive recovery unlocks it on a new turn."""
     if not root_sid or (not channel and not model):
         return
     clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
     clean_model = str(model).strip().lower() if isinstance(model, str) and model.strip() else None
     if not clean_ch and not clean_model:
         return
+    ts = float(time.time() if at is None else at)
     try:
         with _parallel_state_lock:
-            channels, models = _get_session_aiden_degradation(root_sid)
+            channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
             updates = {}
-            if clean_ch and clean_ch not in channels:
-                channels.add(clean_ch)
-                updates['aiden_degraded_channels'] = sorted(channels)
-            if clean_model and clean_model not in models:
-                models.add(clean_model)
-                updates['aiden_degraded_models'] = sorted(models)
+            if clean_ch:
+                if clean_ch not in channels:
+                    channels.add(clean_ch)
+                    updates['aiden_degraded_channels'] = sorted(channels)
+                if ts > channel_at.get(clean_ch, 0.0):
+                    channel_at[clean_ch] = ts
+                    updates['aiden_degraded_channel_at'] = dict(channel_at)
+            if clean_model:
+                if clean_model not in models:
+                    models.add(clean_model)
+                    updates['aiden_degraded_models'] = sorted(models)
+                if ts > model_at.get(clean_model, 0.0):
+                    model_at[clean_model] = ts
+                    updates['aiden_degraded_model_at'] = dict(model_at)
             if updates:
                 teams.update_team_state(root_sid, **updates)
     except Exception:
         _LOG.debug('Unable to persist session-sticky Aiden degradation for %s', root_sid, exc_info=True)
+
+
+def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
+    """Passively unlock degraded Aiden channels/models at the start of a new user turn when newer recovery evidence exists."""
+    if not root_sid:
+        return {'unlocked_channels': [], 'unlocked_models': []}
+    try:
+        with _parallel_state_lock:
+            channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
+            if not channels and not models:
+                return {'unlocked_channels': [], 'unlocked_models': []}
+            unlocked_channels = []
+            for ch in sorted(channels):
+                deg_ts = float(channel_at.get(ch, 0.0))
+                rec_ts = app_server_bridge.get_aiden_last_recovery_at(channel=ch)
+                if rec_ts <= deg_ts:
+                    continue
+                if ch == 'aiden_gemini' and app_server_bridge.is_aiden_model_in_cooldown(
+                    app_server_bridge.AIDEN_GEMINI_MODEL
+                ):
+                    continue
+                unlocked_channels.append(ch)
+            unlocked_models = []
+            for m in sorted(models):
+                deg_ts = float(model_at.get(m, 0.0))
+                rec_ts = app_server_bridge.get_aiden_last_recovery_at(model=m)
+                ch = app_server_bridge.aiden_channel_for_model(m)
+                # Unlock an individual model when it recovered directly, or when its whole channel recovered with no distinct model cooldown.
+                model_recovered = rec_ts > deg_ts
+                channel_wide_recovered = bool(
+                    ch and ch in unlocked_channels and rec_ts == 0.0
+                    and app_server_bridge.get_aiden_last_recovery_at(channel=ch) > deg_ts
+                )
+                if (model_recovered or channel_wide_recovered) and not app_server_bridge.is_aiden_model_in_cooldown(m):
+                    unlocked_models.append(m)
+            if not unlocked_channels and not unlocked_models:
+                return {'unlocked_channels': [], 'unlocked_models': []}
+            for ch in unlocked_channels:
+                channels.discard(ch)
+                channel_at.pop(ch, None)
+            for m in unlocked_models:
+                models.discard(m)
+                model_at.pop(m, None)
+            teams.update_team_state(
+                root_sid,
+                aiden_degraded_channels=sorted(channels),
+                aiden_degraded_models=sorted(models),
+                aiden_degraded_channel_at=dict(channel_at),
+                aiden_degraded_model_at=dict(model_at),
+            )
+            _LOG.info(
+                'Unlocked recovered Aiden channels=%s models=%s for new turn on %s',
+                unlocked_channels, unlocked_models, root_sid,
+            )
+            return {'unlocked_channels': unlocked_channels, 'unlocked_models': unlocked_models}
+    except Exception:
+        _LOG.debug('Unable to reconcile Aiden recovery for %s', root_sid, exc_info=True)
+        return {'unlocked_channels': [], 'unlocked_models': []}
 
 
 def _clean_board_title_candidate(raw):
@@ -5557,7 +5642,7 @@ def _fallback_aiden_gemini_role(board, root_sid, role, reason):
         local_role.pop('aiden_route_tier', None)
     note = (
         f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），"
-        "本步及本会话后续步骤将保持在本地 Antigravity 继续执行，不再回切 Aiden 网关。"
+        "本轮将继续在本地 Antigravity 执行，待探测到 Aiden 额度恢复后将于下轮新消息自动回切。"
     )
     try:
         teams.append_ledger_entry(
@@ -5615,7 +5700,19 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
-            return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+            result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+            if role.get('aiden_gemini_origin_host'):
+                app_server_bridge.record_aiden_recovery(
+                    channel='aiden_gemini', model=role.get('model'), reason='success',
+                )
+            elif (
+                role.get('host') == 'codex'
+                and app_server_bridge.parse_model_spec(role.get('model'))[0] == app_server_bridge.AIDEN_GW_PROVIDER
+            ):
+                app_server_bridge.record_aiden_recovery(
+                    channel='aiden_codex', model=role.get('model'), reason='success',
+                )
+            return result
         except (RuntimeError, BridgeError, OSError) as exc:
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
@@ -5656,9 +5753,9 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     aiden_fallback_from=prev_model,
                 )
                 sticky_tail = (
-                    '，本会话后续将保持在官方通道，不再回切 Aiden 网关。'
+                    '，本轮将保持在官方通道，待探测到 Aiden 额度恢复后将于下轮新消息自动回切。'
                     if degraded_off_aiden
-                    else '，本会话后续不再回切该网关模型。'
+                    else '，本轮不再回切该网关模型，待额度恢复后将于下轮新消息自动回切。'
                 )
                 note = (
                     f"@{role['mention']} 所用网关模型 {prev_model} 暂不可用（{str(exc)[:120]}），"
@@ -8482,6 +8579,15 @@ def _audit_closing_reply(
             root_sid,
             channel='aiden_codex' if gate_diagnostics.get('aiden_route_tier') == 'official' else None,
             model=gate_diagnostics.get('aiden_fallback_from'),
+        )
+    elif (
+        audit_meta.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER
+        and not gate_diagnostics.get('timed_out')
+        and isinstance(audit, dict)
+        and audit.get('verdict') in {'PASS', 'REJECT'}
+    ):
+        app_server_bridge.record_aiden_recovery(
+            channel='aiden_codex', model=audit_meta.get('model'), reason='success',
         )
     audit_meta['eval_snapshot'] = {
         'draft_excerpt': final_gate._clip_head_tail(draft, 1200),
@@ -12604,6 +12710,8 @@ def start_team_turn(
             clean_text, has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
+    if not resume_checkpoint and not is_design_cp_reply:
+        _reconcile_session_aiden_recovery_for_new_turn(root_session_id)
 
     try:
         enable_stage_bypass = False

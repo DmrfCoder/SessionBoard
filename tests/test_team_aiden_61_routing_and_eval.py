@@ -20,8 +20,8 @@ import eval_team_health
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import board as core_board
-from tatai.core import team_orchestrator, teams
+from tatai.core import async_code_review, board as core_board
+from tatai.core import final_gate, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -397,6 +397,42 @@ class CodexSessionProviderRotationTests(_IsolatedAidenTestCase):
                 dict(role_12), action='ops', root_sid=fresh_sid,
             )
             self.assertEqual(routed_fresh['model'], 'aiden_gw/gpt-6.1-sol')
+
+            # Passive recovery on Aiden Codex (e.g. peer session succeeds on aiden_gw/gpt-6.1-sol)
+            # keeps degraded_sid stable mid-turn, then unlocks workers + final_gate + async review on next turn!
+            app_server_bridge.record_aiden_recovery(
+                channel='aiden_codex', model='aiden_gw/gpt-6.1-sol', reason='success', at=time.time() + 10,
+            )
+            # Still locked before turn-boundary reconcile:
+            routed_mid = team_orchestrator._apply_aiden_61_dynamic_route(
+                dict(role_12), action='ops', root_sid=degraded_sid,
+            )
+            self.assertEqual(routed_mid['model'], 'gpt-6.2-sol')
+
+            # Turn-boundary reconcile unlocks aiden_codex + aiden_gw/gpt-6.1-sol:
+            unlocked = team_orchestrator._reconcile_session_aiden_recovery_for_new_turn(degraded_sid)
+            self.assertIn('aiden_codex', unlocked['unlocked_channels'])
+            self.assertIn('aiden_gw/gpt-6.1-sol', unlocked['unlocked_models'])
+            routed_next = team_orchestrator._apply_aiden_61_dynamic_route(
+                dict(role_12), action='ops', root_sid=degraded_sid,
+            )
+            self.assertEqual(routed_next['model'], 'aiden_gw/gpt-6.1-sol')
+
+            # Final gate and async review also see session_aiden_degraded=False after unlock:
+            deg_ch, deg_models = team_orchestrator._get_session_aiden_degradation(degraded_sid)
+            self.assertNotIn('aiden_codex', deg_ch)
+            self.assertNotIn('aiden_gw/gpt-6.1-sol', deg_models)
+            gate_target = final_gate.resolve_gate_target(
+                cfg, str(self.workspace),
+                coordinator_host='antigravity', gate_mode='full', allow_aiden_full=True,
+                session_aiden_degraded='aiden_codex' in deg_ch, exclude_aiden_models=deg_models,
+            )
+            self.assertEqual(gate_target['model'], 'aiden_gw/gpt-6.1-sol')
+            review_target = async_code_review.resolve_async_review_target(
+                cfg, str(self.workspace), writer_models=['gemini-4-neon-high'],
+                session_aiden_degraded='aiden_codex' in deg_ch, exclude_aiden_models=deg_models,
+            )
+            self.assertEqual(review_target['model'], 'aiden_gw/gpt-6.1-sol')
 
 
 class EvalTeamHealthModelComparisonTests(unittest.TestCase):

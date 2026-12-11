@@ -314,6 +314,13 @@ def aiden_model_usage_limits(model_id=AIDEN_NEON_MODEL, force=False):
         result["windows"] = [window]
         result["gatewayOffline"] = False
         result["updatedAt"] = time.time()
+        rem = _finite_number(window.get("remainingPercent"))
+        if rem is None:
+            used = _finite_number(window.get("usedPercent"))
+            if used is not None:
+                rem = max(0.0, 100.0 - float(used))
+        if rem is not None and float(rem) >= AIDEN_RECOVERY_MIN_QUOTA_PERCENT:
+            record_aiden_recovery(model=target, reason="quota_window_recovered", at=result["updatedAt"])
         return result
 
     if last_error:
@@ -502,9 +509,88 @@ def _aiden_model_quota_available_percent(base_url, wire_model, *, force=False):
     except Exception:
         pct = None
 
+    fetched_at = time.time()
     with _AIDEN_ROUTE_LOCK:
-        _AIDEN_QUOTA_PCT_CACHE[cache_key] = {"ts": time.time(), "pct": pct}
+        _AIDEN_QUOTA_PCT_CACHE[cache_key] = {"ts": fetched_at, "pct": pct}
+    if pct is not None and pct >= AIDEN_RECOVERY_MIN_QUOTA_PERCENT:
+        record_aiden_recovery(model=wire, reason="quota_pct_recovered", at=fetched_at)
     return pct
+
+
+AIDEN_RECOVERY_MIN_QUOTA_PERCENT = 15.0
+_AIDEN_LAST_RECOVERY_AT = {"channels": {}, "models": {}}
+
+
+def aiden_channel_for_model(model_spec):
+    """Map an Aiden model spec or wire name to `'aiden_gemini'` or `'aiden_codex'`, else `None`."""
+    prov, wire = parse_model_spec(model_spec)
+    low = (wire or str(model_spec or "")).strip().lower()
+    if not low:
+        return None
+    if low in {AIDEN_NEON_MODEL, AIDEN_GEMINI_MODEL} or low.startswith("gemini-"):
+        return "aiden_gemini"
+    if prov == AIDEN_GW_PROVIDER or low in {"gpt-6.1-sol", "team-gpt-6.1"} or low.startswith("team-gpt-"):
+        return "aiden_codex"
+    return None
+
+
+def _aiden_model_recovery_keys(model_spec):
+    prov, wire = parse_model_spec(model_spec)
+    raw = str(model_spec or "").strip().lower()
+    keys = set()
+    if raw:
+        keys.add(raw)
+    w = (wire or "").strip().lower()
+    if w:
+        keys.add(w)
+        if prov == AIDEN_GW_PROVIDER or aiden_channel_for_model(w) is not None:
+            keys.add(f"{AIDEN_GW_PROVIDER}/{w}")
+    return keys
+
+
+def record_aiden_recovery(*, channel=None, model=None, reason="", at=None):
+    """Passively record that an Aiden channel/model succeeded or showed recovered 24h quota."""
+    ts = float(time.time() if at is None else at)
+    clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+    if clean_ch is None and model:
+        clean_ch = aiden_channel_for_model(model)
+    model_keys = _aiden_model_recovery_keys(model) if model else set()
+    if clean_ch == "aiden_gemini":
+        model_keys.update(_aiden_model_recovery_keys(AIDEN_GEMINI_MODEL))
+    if not clean_ch and not model_keys:
+        return ts
+    with _AIDEN_ROUTE_LOCK:
+        if clean_ch:
+            prev_ch = _AIDEN_LAST_RECOVERY_AT["channels"].get(clean_ch, 0.0)
+            if ts > prev_ch:
+                _AIDEN_LAST_RECOVERY_AT["channels"][clean_ch] = ts
+        for key in model_keys:
+            prev_m = _AIDEN_LAST_RECOVERY_AT["models"].get(key, 0.0)
+            if ts > prev_m:
+                _AIDEN_LAST_RECOVERY_AT["models"][key] = ts
+            if reason == "success":
+                _AIDEN_MODEL_COOLDOWNS.pop(key, None)
+    return ts
+
+
+def get_aiden_last_recovery_at(*, channel=None, model=None):
+    """Return the latest passive recovery epoch timestamp for `channel` or `model` (0.0 if none)."""
+    clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+    model_keys = _aiden_model_recovery_keys(model) if model else set()
+    best = 0.0
+    with _AIDEN_ROUTE_LOCK:
+        if clean_ch:
+            best = max(best, float(_AIDEN_LAST_RECOVERY_AT["channels"].get(clean_ch, 0.0)))
+        for key in model_keys:
+            best = max(best, float(_AIDEN_LAST_RECOVERY_AT["models"].get(key, 0.0)))
+    return best
+
+
+def clear_aiden_recovery_state():
+    """Reset in-memory passive Aiden recovery timestamps (primarily for isolated tests)."""
+    with _AIDEN_ROUTE_LOCK:
+        _AIDEN_LAST_RECOVERY_AT["channels"].clear()
+        _AIDEN_LAST_RECOVERY_AT["models"].clear()
 
 
 def mark_aiden_model_cooldown(model_spec, *, reason="", ttl_secs=AIDEN_61_COOLDOWN_SECS):
@@ -534,10 +620,13 @@ def is_aiden_model_in_cooldown(model_spec):
 
 
 def clear_aiden_model_cooldowns():
-    """Clear all Aiden model cooldowns and route discovery/quota caches."""
+    """Clear all Aiden model cooldowns, passive recovery state, and route discovery/quota caches."""
     with _AIDEN_ROUTE_LOCK:
         _AIDEN_MODEL_COOLDOWNS.clear()
+        _AIDEN_LAST_RECOVERY_AT["channels"].clear()
+        _AIDEN_LAST_RECOVERY_AT["models"].clear()
         _AIDEN_RAW_IDS_CACHE["ts"] = 0.0
+        _AIDEN_QUOTA_PCT_CACHE.clear()
         _AIDEN_RAW_IDS_CACHE["ids"] = frozenset()
         _AIDEN_RAW_IDS_CACHE["ttl"] = 0.0
         _AIDEN_QUOTA_PCT_CACHE.clear()
@@ -1677,6 +1766,8 @@ class AppServerBridge:
                             error=f"Codex 执行失败：{self.turn_error}"[:1000],
                         )
                 else:
+                    if parse_model_spec(self.model)[0] == AIDEN_GW_PROVIDER:
+                        record_aiden_recovery(model=self.model, reason="success")
                     self.changed(
                         status="completed",
                         approval=None,
