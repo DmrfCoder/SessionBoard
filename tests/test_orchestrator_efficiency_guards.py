@@ -86,31 +86,38 @@ class CoordinatorColdCacheRotationTests(_IsolatedTeamTestCase):
         return root_sid, cfg, coord_role
 
     def test_rotates_hidden_coordinator_at_new_turn_when_cold_cache_expired(self):
+        # P3: Idle time alone (even 40m at 220k < 300k hard ceiling) MUST NOT force coordinator rotation.
         root_sid, cfg, coord_role = self._setup_coordinator_session(
             worker_sid='coord-worker-old',
             cursor_seq=5,
             ctx_tokens=220_000,
             idle_age=2400.0,
         )
-        seen_worker_sids = []
-
-        def fake_exec(role, full_prompt, _instr):
-            seen_worker_sids.append(('coord-worker-fresh', full_prompt))
-            return '收到，重新开始统筹。', 'coord-worker-fresh'
-
         res = team_orchestrator._execute_role_attempt(
             self.board, root_sid, cfg, coord_role, '新一轮需求',
             allow_delegation=True,
             dynamic_controller=True,
             turn_start_seq=10,
-            worker_executor=fake_exec,
+            worker_executor=lambda _r, _p, _i: ('继续复用原主控会话。', 'coord-worker-old'),
             stop_event=Event(),
         )
+        self.assertEqual(res['worker_sid'], 'coord-worker-old')
+        self.assertFalse(res['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res['reply_meta'].get('rotation_reason'))
 
-        self.assertEqual(res['worker_sid'], 'coord-worker-fresh')
-        self.assertTrue(res['reply_meta'].get('session_rotated'))
-        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_cold_cache_expired')
-        self.assertEqual(len(seen_worker_sids), 1)
+        # Crossing the hard new-turn context ceiling (>= 300k) MUST rotate cleanly.
+        self.board.sessions['coord-worker-old']['context_tokens'] = 310_000
+        res_hard = team_orchestrator._execute_role_attempt(
+            self.board, root_sid, cfg, coord_role, '超硬上限新回合',
+            allow_delegation=True,
+            dynamic_controller=True,
+            turn_start_seq=99,
+            worker_executor=lambda _r, _p, _i: ('收到，重新开始统筹。', 'coord-worker-fresh'),
+            stop_event=Event(),
+        )
+        self.assertEqual(res_hard['worker_sid'], 'coord-worker-fresh')
+        self.assertTrue(res_hard['reply_meta'].get('session_rotated'))
+        self.assertEqual(res_hard['reply_meta'].get('rotation_reason'), 'coordinator_new_turn_high_context')
 
     def test_does_not_rotate_warm_mid_turn_or_root_worker_or_low_context(self):
         # 1. A warm continuation below the hard context limit stays in the existing worker.

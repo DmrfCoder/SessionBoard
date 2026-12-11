@@ -1280,8 +1280,9 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             self.assertEqual(unavail_ctx['step_role'].get('aiden_unavailable_reason'), 'aiden_gw_unavailable')
             self.assertFalse(unavail_ctx['step_role'].get('review_aiden_offloaded'))
 
-        # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 even when aiden_gemini switch is ON,
+        # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 on a fresh session even when aiden_gemini switch is ON,
         # while prod standard/deep reviews stay on Antigravity Gemini!
+        teams.update_team_state(root_sid, aiden_degraded_channels=[], aiden_degraded_models=[])
         with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=True), \
              patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
              patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):

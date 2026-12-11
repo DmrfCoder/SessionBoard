@@ -109,9 +109,12 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
 
     def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
+        # P3: Waiting >10m at 210k (< 280k hard ceiling) MUST NOT rotate on idle time alone;
+        # crossing hard ceiling (>= 280k) rotates and preserves turn_spec.
         root_sid = 'intra-cold-cache'
         cfg, coord_role = self._setup_coord(
             root_sid,
+            worker_sid='coord-w-intra-cold-cache',
             cursor_seq=0,
             ctx_tokens=210_000,
             idle_age=660.0,
@@ -122,6 +125,18 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         )
         teams.advance_worker_cursor(root_sid, '3-1', spec_seq)
 
+        res_idle = team_orchestrator._execute_role_attempt(
+            self.board, root_sid, cfg, coord_role, '长等待后继续汇总',
+            allow_delegation=True,
+            dynamic_controller=True,
+            turn_start_seq=turn_start_seq,
+            worker_executor=lambda _r, _p, _i: ('继续沿用主控', 'coord-w-intra-cold-cache'),
+            stop_event=Event(),
+        )
+        self.assertFalse(res_idle['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_idle['reply_meta'].get('rotation_reason'))
+
+        self.board.sessions['coord-w-intra-cold-cache']['context_tokens'] = 290_000
         captured_turn_specs = []
         orig_builder = teams.build_worker_prompt_with_delta
 
@@ -141,11 +156,11 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
 
         self.assertEqual(res['worker_sid'], 'coord-fresh-1')
         self.assertTrue(res['reply_meta'].get('session_rotated'))
-        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+        self.assertEqual(res['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
         self.assertEqual(captured_turn_specs, ['1. 必须保持向后兼容\n2. 只改核心模块'])
         latest_coord = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'role_reply'][-1]
         self.assertTrue(latest_coord['meta'].get('session_rotated'))
-        self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_cold_cache')
+        self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
 
     def test_intra_turn_rotates_on_hard_context_and_empirical_cold_miss(self):
         # 1. Hard context (>= 280K) even when warm (idle_age = 30s)

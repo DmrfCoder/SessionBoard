@@ -870,6 +870,7 @@ class AppServerBridge:
         endpoint="codex_cli",
         ticket_ttl=None,
         workspace_roots=(),
+        thread_name=None,
     ):
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
@@ -880,6 +881,7 @@ class AppServerBridge:
         self.on_fork = on_fork
         self.on_complete = on_complete
         self.clean_prompt = clean_prompt
+        self.thread_name = thread_name
         self.permission_tier = permission_tier if permission_tier in apolicy.TIERS else apolicy.TURBO
         self.approval_store = approval_store
         self.endpoint = endpoint or "codex_cli"
@@ -1760,6 +1762,13 @@ class AppServerBridge:
                     self.task_id = thread["id"]
                     if not self.root_session_id:
                         self.root_session_id = self.task_id
+                    if isinstance(self.thread_name, str) and self.thread_name.strip():
+                        clean_name = " ".join(self.thread_name.split())[:120]
+                        if clean_name:
+                            try:
+                                self.request("thread/name/set", {"threadId": self.task_id, "name": clean_name}, timeout=10)
+                            except BridgeError:
+                                pass
                     self.thread_ready.set()
                     if not self.proceed.wait(timeout=30) or not self.prompt:
                         return  # the board did not register the task; send nothing

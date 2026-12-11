@@ -338,8 +338,20 @@ def resolve_abundant_route(
     official_model: str = 'gpt-6.2-sol',
     route_resolver: Callable[..., dict[str, Any] | None] | None = None,
     codex_cli_available: bool = True,
+    session_degraded: bool = False,
+    exclude_models: Any = (),
 ) -> dict[str, Any]:
     """Resolve the active abundant-pool route (`aiden_gw` / future pools) with clean fallback metadata."""
+    if session_degraded:
+        return {
+            'use_abundant': False,
+            'model': official_model,
+            'provider': None,
+            'tier': 'official',
+            'fallback_from': None,
+            'unavailable_reason': None,
+            'reason': 'session_aiden_degraded',
+        }
     if not codex_cli_available:
         return {
             'use_abundant': False,
@@ -351,7 +363,17 @@ def resolve_abundant_route(
             'reason': 'codex_cli_unavailable',
         }
     resolver = route_resolver if callable(route_resolver) else getattr(app_server_bridge, 'resolve_aiden_61_route', None)
-    route = resolver(official_model=official_model) if callable(resolver) else None
+    excluded = tuple(str(m).strip() for m in (exclude_models or ()) if str(m or '').strip())
+    if callable(resolver):
+        if excluded:
+            try:
+                route = resolver(official_model=official_model, exclude_models=excluded)
+            except TypeError:
+                route = resolver(official_model=official_model)
+        else:
+            route = resolver(official_model=official_model)
+    else:
+        route = None
     if not isinstance(route, dict):
         return {
             'use_abundant': False,
@@ -425,6 +447,8 @@ def resolve_step_route(
     explicit_effort: str | None = None,
     codex_cli_available: bool = True,
     route_resolver: Callable[..., dict[str, Any] | None] | None = None,
+    session_degraded: bool = False,
+    exclude_models: Any = (),
 ) -> dict[str, Any]:
     """Pure unified 3-pool route resolver for research, review, ops, code, and rework steps."""
     routed = dict(role or {})
@@ -438,6 +462,8 @@ def resolve_step_route(
                     official_model='gpt-6.2-sol',
                     route_resolver=route_resolver,
                     codex_cli_available=codex_cli_available,
+                    session_degraded=session_degraded,
+                    exclude_models=exclude_models,
                 )
                 if route['use_abundant']:
                     routed['host'] = 'codex'
@@ -452,6 +478,9 @@ def resolve_step_route(
                         routed['aiden_fallback_from'] = route['fallback_from']
                 elif route.get('unavailable_reason'):
                     routed['aiden_unavailable_reason'] = route['unavailable_reason']
+                elif route.get('fallback_from'):
+                    routed['aiden_route_tier'] = 'official'
+                    routed['aiden_fallback_from'] = route['fallback_from']
             return routed
 
     if action_mode == 'review':
@@ -468,6 +497,8 @@ def resolve_step_route(
                 official_model='gpt-6.2-sol',
                 route_resolver=route_resolver,
                 codex_cli_available=codex_cli_available,
+                session_degraded=session_degraded,
+                exclude_models=exclude_models,
             )
             if route['use_abundant']:
                 routed.update(
@@ -487,6 +518,9 @@ def resolve_step_route(
                     routed['aiden_fallback_from'] = route['fallback_from']
             elif route.get('unavailable_reason'):
                 routed['aiden_unavailable_reason'] = route['unavailable_reason']
+            elif route.get('fallback_from'):
+                routed['aiden_route_tier'] = 'official'
+                routed['aiden_fallback_from'] = route['fallback_from']
         return routed
 
     if action_mode not in ('ops', 'code', 'research', None):
@@ -499,7 +533,7 @@ def resolve_step_route(
         return routed
 
     if base_id == '1-2' and action_mode == 'code' and bool(is_rework):
-        if _is_aiden_gw_configured(
+        if not session_degraded and _is_aiden_gw_configured(
             official_model=current_model or 'gpt-6.2-sol',
             route_resolver=route_resolver,
             codex_cli_available=codex_cli_available,
@@ -512,6 +546,8 @@ def resolve_step_route(
         official_model=current_model or 'gpt-6.2-sol',
         route_resolver=route_resolver,
         codex_cli_available=codex_cli_available,
+        session_degraded=session_degraded,
+        exclude_models=exclude_models,
     )
     if route['use_abundant']:
         routed['model'] = route['model']
@@ -538,12 +574,19 @@ def resolve_gate_abundant_override(
     default_model: str,
     allow_aiden_full: bool = False,
     route_resolver: Callable[..., dict[str, Any] | None] | None = None,
+    session_degraded: bool = False,
+    exclude_models: Any = (),
 ) -> tuple[str, dict[str, Any]]:
     """Resolve optional abundant-pool model override and telemetry metadata for final_gate."""
     selected_model = explicit_model or default_model
     extra: dict[str, Any] = {}
     if (tier == 'light' or (tier == 'full' and allow_aiden_full)) and host == 'codex' and not explicit_model:
-        route = resolve_abundant_route(official_model=default_model, route_resolver=route_resolver)
+        route = resolve_abundant_route(
+            official_model=default_model,
+            route_resolver=route_resolver,
+            session_degraded=session_degraded,
+            exclude_models=exclude_models,
+        )
         if route['use_abundant']:
             selected_model = route['model']
             extra['model_provider'] = route['provider']
@@ -551,7 +594,7 @@ def resolve_gate_abundant_override(
                 extra['aiden_route_tier'] = route['tier']
             if route.get('fallback_from'):
                 extra['aiden_fallback_from'] = route['fallback_from']
-        elif route.get('reason') not in ('no_aiden_gw', 'no_route_resolver'):
+        elif route.get('reason') not in ('no_aiden_gw', 'no_route_resolver', 'session_aiden_degraded'):
             if route.get('tier'):
                 extra['aiden_route_tier'] = route['tier']
             if route.get('fallback_from'):

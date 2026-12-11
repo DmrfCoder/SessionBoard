@@ -384,6 +384,7 @@ def launch_codex_main_readonly(launch):
                 None, '', board.update_followup, paths.DATA_DIR / 'companion.log',
                 model=model, effort=effort, read_only=True, start_params=start_params, cwd=root,
                 approval_store=board_approvals(board), endpoint='codex_cli', ticket_ttl=perms.ttl_for('codex_cli'),
+                thread_name=title,
             )
             bridge.start()
             if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:

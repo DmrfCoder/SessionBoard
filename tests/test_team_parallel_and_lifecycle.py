@@ -1275,18 +1275,19 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('第一轮任务', seen_prompts['reviewer'][1])
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
-            # Mark coder session as cold + heavy context before Turn 2 -> rotates coder!
+            # P3 & P4: Idle cold cache below hard ceiling AND routine fresh="true" on healthy worker both reuse;
+            # hitting hard context ceiling (>= 260k fallback) rotates coder!
             coder_wsid_1 = worker_sessions_used['coder'][0]
             stale_ts = time.time() - 660.0
             self.board.sessions[coder_wsid_1].update(
-                context_tokens=190_000,
+                context_tokens=270_000,
                 last_activity_at=stale_ts,
                 updated_at=stale_ts,
             )
 
             lead_script = [
-                '<tower-delegate to="coder">跨轮冷缓存高上下文任务</tower-delegate>',
-                '<tower-delegate to="coder" fresh="true">同轮强制新开阶段</tower-delegate>',
+                '<tower-delegate to="coder">跨轮超硬上下文上限任务</tower-delegate>',
+                '<tower-delegate to="coder" fresh="true">同轮误带 fresh 的常规任务</tower-delegate>',
                 'Turn 2 结束',
             ]
             team_orchestrator.start_team_turn(self.board, sid, prompt='第二轮任务', worker_executor=fake_exec)
@@ -1296,28 +1297,28 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         coder_wsid_2 = worker_sessions_used['coder'][2]
         coder_wsid_3 = worker_sessions_used['coder'][3]
         self.assertEqual(seen_cursors['coder'][2], 0)
-        self.assertEqual(seen_cursors['coder'][3], 0)
+        self.assertGreater(seen_cursors['coder'][3], 0)
         self.assertNotEqual(coder_wsid_2, coder_wsid_1)
-        self.assertNotEqual(coder_wsid_3, coder_wsid_2)
+        self.assertEqual(coder_wsid_3, coder_wsid_2)
 
         entries = teams.list_ledger_entries(sid)
         coder_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'coder']
         reviewer_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'reviewer']
         self.assertFalse(coder_replies[1].get('session_rotated'))
         self.assertTrue(coder_replies[2].get('session_rotated'))
-        self.assertEqual(coder_replies[2].get('rotation_reason'), 'worker_cold_cache_expired')
-        self.assertTrue(coder_replies[3].get('session_rotated'))
-        self.assertEqual(coder_replies[3].get('rotation_reason'), 'delegate_fresh')
+        self.assertEqual(coder_replies[2].get('rotation_reason'), 'intra_turn_high_context')
+        self.assertFalse(coder_replies[3].get('session_rotated'))
+        self.assertIsNone(coder_replies[3].get('rotation_reason'))
         self.assertTrue(reviewer_replies[1].get('session_rotated'))
         self.assertEqual(reviewer_replies[1].get('rotation_reason'), 'role_fresh_policy')
-        fresh_handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('force_fresh')]
+        fresh_handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('requested_fresh')]
         self.assertEqual(len(fresh_handoffs), 1)
-        self.assertEqual(fresh_handoffs[0]['rotation_reason'], 'delegate_fresh')
+        self.assertFalse(fresh_handoffs[0].get('session_rotated'))
         # Lead stayed on root_sid without rotation
         lead_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead']
         self.assertTrue(all(not m.get('session_rotated') for m in lead_replies))
 
-        # Also verify real-launcher path passes existing_worker=None on rotation and existing_worker!=None on reuse!
+        # Also verify real-launcher path passes existing_worker!=None on healthy reuse and existing_worker=None on failed+fresh!
         seen_existing_arg = []
 
         def fake_codex_launcher(board, root_sid, role, cwd, full_prompt, clean_prompt, image_paths, existing_worker, **kw):
@@ -1330,8 +1331,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         with patch.object(team_orchestrator, '_launch_or_resume_codex_worker', side_effect=fake_codex_launcher), \
              patch.object(team_orchestrator, '_await_worker_reply', return_value='codex 执行完成'):
             team_orchestrator._execute_role_step(self.board, sid, cfg, coder_role, '同轮续写', turn_start_seq=0)
+            self.board.sessions['real-codex-1'] = {'session_id': 'real-codex-1', 'provider': 'codex', 'status': 'failed'}
             team_orchestrator._execute_role_step(
-                self.board, sid, cfg, coder_role, '强制新开', turn_start_seq=0, force_fresh=True,
+                self.board, sid, cfg, coder_role, '异常会话重置', turn_start_seq=0, force_fresh=True,
             )
         self.assertIsNotNone(seen_existing_arg[0])
         self.assertIsNone(seen_existing_arg[1])

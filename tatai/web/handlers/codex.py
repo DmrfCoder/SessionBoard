@@ -172,6 +172,7 @@ class CodexHandlers:
                 perms = board_permissions(self.server)
                 approvals = board_approvals(self.server)
                 codex_tier = perms.effective_tier_for('codex_cli')
+                board_title = prompt[:120] or ('查看图片' if images else '未命名任务')
                 bridge = AppServerBridge(
                     None,
                     '',
@@ -186,6 +187,7 @@ class CodexHandlers:
                     endpoint='codex_cli',
                     ticket_ttl=perms.ttl_for('codex_cli'),
                     workspace_roots=[root] if root else (),
+                    thread_name=board_title,
                 )
                 bridge.start()
                 if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:

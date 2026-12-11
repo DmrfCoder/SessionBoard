@@ -212,6 +212,8 @@ def resolve_async_review_target(
     *,
     writer_models: Any = (),
     exclude_families: Any = (),
+    session_aiden_degraded: bool = False,
+    exclude_aiden_models: Any = (),
 ) -> dict[str, Any] | None:
     """Select a strictly heterogeneous reviewer target with ordered heterogeneous fallbacks."""
     del team_cfg
@@ -236,7 +238,11 @@ def resolve_async_review_target(
 
     candidates: list[dict[str, Any]] = []
     if 'codex' not in blocked_families and _codex_cli_available():
-        route = team_policy.resolve_abundant_route(official_model='gpt-6.2-sol')
+        route = team_policy.resolve_abundant_route(
+            official_model='gpt-6.2-sol',
+            session_degraded=session_aiden_degraded,
+            exclude_models=exclude_aiden_models,
+        )
         codex_target: dict[str, Any] = {
             'host': 'codex',
             'harness': 'cli',
@@ -436,11 +442,19 @@ def schedule_async_code_review(
     trigger_reason: str,
     turn_seq: int = 0,
     runner: Callable[..., dict[str, Any]] | None = None,
+    session_aiden_degraded: bool = False,
+    exclude_aiden_models: Any = (),
 ) -> str | None:
     """Schedule a non-blocking heterogeneous background code review for `root_session_id`."""
     cancel_async_review(root_session_id, reason='superseded')
 
-    target = resolve_async_review_target(team_cfg, cwd, writer_models=writer_models)
+    target = resolve_async_review_target(
+        team_cfg,
+        cwd,
+        writer_models=writer_models,
+        session_aiden_degraded=session_aiden_degraded,
+        exclude_aiden_models=exclude_aiden_models,
+    )
     if target is None:
         try:
             teams.update_team_state(

@@ -214,7 +214,7 @@ class TeamSessionReuseTests(unittest.TestCase):
         )
         self.assertFalse(res_ops_hot['reply_meta'].get('session_rotated'))
 
-        # Same Ops worker after 11 minutes idle (>= 600s) with 180k tokens -> MUST rotate with ops_qa_cold_cache_rotate.
+        # Same Ops worker after 11 minutes idle (>= 600s) with 180k tokens (< 78% of 272k) -> MUST NOT rotate on TTL (P3).
         self.board.sessions['ops-sid-1'].update(
             context_tokens=180_000,
             last_activity_at=now - 660,
@@ -226,10 +226,10 @@ class TeamSessionReuseTests(unittest.TestCase):
             cfg,
             ops_role,
             '冷缓存后再次部署',
-            worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', 'ops-sid-2'),
+            worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', 'ops-sid-1'),
         )
-        self.assertTrue(res_ops_cold['reply_meta'].get('session_rotated'))
-        self.assertEqual(res_ops_cold['reply_meta'].get('rotation_reason'), 'ops_qa_cold_cache_rotate')
+        self.assertFalse(res_ops_cold['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_ops_cold['reply_meta'].get('rotation_reason'))
 
         # Coder: hot cache across new turn with 150k tokens & disjoint scope -> MUST NOT rotate.
         teams.bind_worker_session(self.root_sid, 'coder', 'coder-sid-1', coder_role['host'], 'coder-sid-1')
@@ -255,51 +255,32 @@ class TeamSessionReuseTests(unittest.TestCase):
         )
         self.assertFalse(res_coder_hot['reply_meta'].get('session_rotated'))
 
-        # Coder: cold cache (>= 600s) but SMALL context (80k, 0 compactions) -> MUST NOT rotate.
-        self.board.sessions['coder-sid-1'].update(
-            context_tokens=80_000,
-            compaction_count=0,
-            last_activity_at=now - 700,
-            updated_at=now - 700,
-        )
-        res_coder_cold_small = team_orchestrator._execute_role_attempt(
-            self.board,
-            self.root_sid,
-            cfg,
-            coder_role,
-            '小上下文冷缓存续跑',
-            worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', 'coder-sid-1'),
-        )
-        self.assertFalse(res_coder_cold_small['reply_meta'].get('session_rotated'))
-
-        # Coder: cold cache (>= 600s) and large context (180k) -> MUST rotate with worker_cold_cache_expired.
+        # Coder: cold cache (>= 600s) with 80k or 180k (< 78% of 272k) -> MUST NOT rotate on idle time (P3).
         self.board.sessions['coder-sid-1'].update(
             context_tokens=180_000,
             compaction_count=0,
             last_activity_at=now - 700,
             updated_at=now - 700,
         )
-        res_coder_cold_large = team_orchestrator._execute_role_attempt(
+        res_coder_cold_idle = team_orchestrator._execute_role_attempt(
             self.board,
             self.root_sid,
             cfg,
             coder_role,
-            '大上下文冷缓存轮转',
-            worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', 'coder-sid-2'),
+            '长等待后继续复用',
+            worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', 'coder-sid-1'),
         )
-        self.assertTrue(res_coder_cold_large['reply_meta'].get('session_rotated'))
-        self.assertEqual(res_coder_cold_large['reply_meta'].get('rotation_reason'), 'worker_cold_cache_expired')
+        self.assertFalse(res_coder_cold_idle['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_coder_cold_idle['reply_meta'].get('rotation_reason'))
 
-        # Coder: hot cache but hitting hard window ceiling (>= 78% of 200k = 156k) -> MUST rotate.
-        self.board.sessions['coder-sid-2'] = {
-            'session_id': 'coder-sid-2',
-            'provider': coder_role['host'],
-            'context_tokens': 156_000,
-            'context_window': 200_000,
-            'compaction_count': 0,
-            'last_activity_at': now - 10,
-            'updated_at': now - 10,
-        }
+        # Coder: hitting hard window ceiling (>= 78% of 200k = 156k) -> MUST rotate with intra_turn_high_context.
+        self.board.sessions['coder-sid-1'].update(
+            context_tokens=156_000,
+            context_window=200_000,
+            compaction_count=0,
+            last_activity_at=now - 10,
+            updated_at=now - 10,
+        )
         res_coder_ceiling = team_orchestrator._execute_role_attempt(
             self.board,
             self.root_sid,
@@ -346,14 +327,14 @@ class TeamSessionReuseTests(unittest.TestCase):
             )
             mock_arch.assert_not_called()
 
-            # Rotated worker (force_fresh=True): old Codex thread MUST be archived once new worker binds.
+            # Rotated worker (hitting context ceiling): old Codex thread MUST be archived once new worker binds.
+            self.board.sessions[old_uuid]['context_tokens'] = 220_000
             team_orchestrator._execute_role_attempt(
                 self.board,
                 self.root_sid,
                 cfg,
                 coder_role,
                 '轮转退役归档旧线程',
-                force_fresh=True,
                 worker_executor=lambda r, fp, ins: ('ok\n<tower-step-status>ok</tower-step-status>', new_uuid),
             )
             mock_arch.assert_called_once_with(old_uuid)
@@ -435,6 +416,243 @@ class TeamSessionReuseTests(unittest.TestCase):
         workers = teams.get_team_session(self.root_sid)['workers']
         for key in ('1-2', '1-2#slot2', '1-2#slot3'):
             self.assertIn(key, workers)
+
+    def test_p4_routine_force_fresh_ignored_on_healthy_worker_but_resets_unhealthy_or_canceled(self):
+        cfg = self._make_daily_team()
+        coder_role = dict(self._role_by_id(cfg, 'coder'), action_mode='code')
+        now = time.time()
+        teams.bind_worker_session(self.root_sid, 'coder', 'coder-healthy-1', coder_role['host'], 'coder-healthy-1')
+        self.board.sessions['coder-healthy-1'] = {
+            'session_id': 'coder-healthy-1',
+            'provider': coder_role['host'],
+            'status': 'completed',
+            'context_tokens': 60_000,
+            'context_window': 272_000,
+            'compaction_count': 0,
+            'last_activity_at': now - 30,
+            'updated_at': now - 30,
+        }
+        # Routine model-emitted force_fresh on a healthy worker MUST reuse existing worker.
+        res_healthy = team_orchestrator._execute_role_attempt(
+            self.board,
+            self.root_sid,
+            cfg,
+            coder_role,
+            '常规委派误带 fresh',
+            force_fresh=True,
+            worker_executor=lambda r, fp, ins: ('ok', 'coder-healthy-1'),
+        )
+        self.assertFalse(res_healthy['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_healthy['reply_meta'].get('rotation_reason'))
+
+        # Unhealthy ('failed') worker with force_fresh=True MUST reset cleanly.
+        self.board.sessions['coder-healthy-1']['status'] = 'failed'
+        res_failed = team_orchestrator._execute_role_attempt(
+            self.board,
+            self.root_sid,
+            cfg,
+            coder_role,
+            '异常会话允许重置',
+            force_fresh=True,
+            worker_executor=lambda r, fp, ins: ('ok', 'coder-recovered-2'),
+        )
+        self.assertTrue(res_failed['reply_meta'].get('session_rotated'))
+        self.assertEqual(res_failed['reply_meta'].get('rotation_reason'), 'delegate_fresh')
+
+        # Explicitly canceled worker MUST reset even without force_fresh.
+        from threading import Event
+        fake_run = SimpleNamespace(lock=Lock(), canceled_worker_sids={'coder-recovered-2'})
+        with patch.object(team_orchestrator, '_active_run', return_value=fake_run):
+            res_canceled = team_orchestrator._execute_role_attempt(
+                self.board,
+                self.root_sid,
+                cfg,
+                coder_role,
+                '取消后重建',
+                cancel_event=Event(),
+                worker_executor=lambda r, fp, ins: ('ok', 'coder-after-cancel-3'),
+            )
+        self.assertTrue(res_canceled['reply_meta'].get('session_rotated'))
+        self.assertEqual(res_canceled['reply_meta'].get('rotation_reason'), 'canceled_worker_reset')
+
+    def test_p7_codex_multi_model_bucket_slots_reuse_both_official_and_aiden(self):
+        cfg = self._make_tiered_team()
+        base_role = self._role_by_id(cfg, '1-2')
+        ops_aiden = dict(base_role, host='codex', model='aiden_gw/gpt-6.1-sol', action_mode='ops')
+        code_official = dict(base_role, host='codex', model='gpt-6.2-sol', action_mode='code')
+        ops_fallback = dict(base_role, host='codex', model='aiden_gw/team-gpt-6.1', action_mode='ops')
+
+        with patch.object(team_orchestrator.app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(team_orchestrator, 'schedule_archive_codex_background_thread', return_value=True) as mock_arch:
+            # 1. Ops on Aiden -> binds 1-2#aiden
+            r1 = team_orchestrator._execute_role_attempt(
+                self.board, self.root_sid, cfg, ops_aiden, 'ops step 1',
+                worker_executor=lambda r, fp, ins: ('ok', 'w-aiden-1'),
+            )
+            self.assertEqual(r1['worker_binding_role_id'], '1-2#aiden')
+            self.assertFalse(r1['reply_meta'].get('session_rotated'))
+
+            # 2. Code rework on Official -> binds 1-2 without evicting or retiring 1-2#aiden
+            r2 = team_orchestrator._execute_role_attempt(
+                self.board, self.root_sid, cfg, code_official, 'code step 1',
+                worker_executor=lambda r, fp, ins: ('ok', 'w-official-1'),
+            )
+            self.assertEqual(r2['worker_binding_role_id'], '1-2')
+            self.assertFalse(r2['reply_meta'].get('session_rotated'))
+            mock_arch.assert_not_called()
+
+            # 3. Back to Ops on Aiden -> warm hit on 1-2#aiden (w-aiden-1)
+            r3 = team_orchestrator._execute_role_attempt(
+                self.board, self.root_sid, cfg, ops_aiden, 'ops step 2',
+                worker_executor=lambda r, fp, ins: ('ok', 'w-aiden-1'),
+            )
+            self.assertEqual(r3['worker_binding_role_id'], '1-2#aiden')
+            self.assertEqual(r3['worker_sid'], 'w-aiden-1')
+            self.assertFalse(r3['reply_meta'].get('session_rotated'))
+
+            # 4. Back to Code on Official -> warm hit on 1-2 (w-official-1)
+            r4 = team_orchestrator._execute_role_attempt(
+                self.board, self.root_sid, cfg, code_official, 'code step 2',
+                worker_executor=lambda r, fp, ins: ('ok', 'w-official-1'),
+            )
+            self.assertEqual(r4['worker_binding_role_id'], '1-2')
+            self.assertEqual(r4['worker_sid'], 'w-official-1')
+            self.assertFalse(r4['reply_meta'].get('session_rotated'))
+            mock_arch.assert_not_called()
+
+            # 5. Aiden fallback model within Aiden bucket -> rotates 1-2#aiden & retires w-aiden-1, keeps 1-2 intact
+            r5 = team_orchestrator._execute_role_attempt(
+                self.board, self.root_sid, cfg, ops_fallback, 'ops fallback',
+                worker_executor=lambda r, fp, ins: ('ok', 'w-aiden-fb'),
+            )
+            self.assertEqual(r5['worker_binding_role_id'], '1-2#aiden')
+            self.assertTrue(r5['reply_meta'].get('session_rotated'))
+            self.assertEqual(r5['reply_meta'].get('rotation_reason'), 'model_provider_switch')
+            mock_arch.assert_called_once_with('w-aiden-1')
+
+        workers = teams.get_team_session(self.root_sid)['workers']
+        self.assertEqual(workers['1-2']['worker_session_id'], 'w-official-1')
+        self.assertEqual(workers['1-2#aiden']['worker_session_id'], 'w-aiden-fb')
+
+    def test_worker_app_title_aligns_with_board_session_title_for_gemini_and_codex(self):
+        cfg = self._make_tiered_team()
+        self.board.custom_titles = {self.root_sid: '支付回调超时排查与修复'}
+        role_31 = self._role_by_id(cfg, '3-1')
+        role_12 = self._role_by_id(cfg, '1-2')
+
+        # Formatting prefers custom title, appends @mention / #slot2, strips internal #aiden.
+        t_coord = team_orchestrator._format_worker_app_title(
+            self.board, self.root_sid, role_31, binding_role_id='3-1', sanitize_for_antigravity=True,
+        )
+        self.assertEqual(t_coord, '支付回调超时排查与修复 · @3-1')
+        t_slot = team_orchestrator._format_worker_app_title(
+            self.board, self.root_sid, role_12, binding_role_id='1-2#slot2#aiden', max_len=120,
+        )
+        self.assertEqual(t_slot, '支付回调超时排查与修复 · @1-2#slot2')
+
+        # Gemini App direct launch passes aligned board title in new_conversation job.
+        captured_direct = []
+        fake_sidecar = SimpleNamespace(
+            is_connected=lambda: False,
+            register_launch_request=lambda *_a, **_kw: None,
+        )
+        conv_uuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+
+        def fake_direct(job, timeout=15.0):
+            captured_direct.append(dict(job))
+            return {'ok': True, 'returncode': 0, 'conversation_id': conv_uuid, 'stdout': '', 'stderr': ''}
+
+        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {'direct': True, 'sidecar': False})), \
+             patch.object(team_orchestrator, 'antigravity_sidecar', return_value=fake_sidecar), \
+             patch.object(team_orchestrator, 'run_direct_agentapi_job', side_effect=fake_direct), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation', return_value=True), \
+             patch.object(team_orchestrator, 'persist_observed', return_value=None):
+            team_orchestrator._launch_or_resume_antigravity_worker(
+                self.board, self.root_sid, role_31, str(self.repo_dir),
+                '完整提示词', '执行架构梳理', [], None, harness_override='app', binding_role_id='3-1',
+            )
+        self.assertEqual(len(captured_direct), 1)
+        self.assertEqual(captured_direct[0].get('title'), '支付回调超时排查与修复 · @3-1')
+
+        # Codex CLI (AppServerBridge) launch passes aligned board title as thread_name.
+        captured_bridge_kw = []
+
+        class FakeBridge:
+            def __init__(self, *args, **kwargs):
+                captured_bridge_kw.append(dict(kwargs))
+                self.task_id = '33333333-3333-4333-8333-333333333333'
+                self.start_error = None
+                from threading import Event
+                self.thread_ready = Event()
+                self.proceed = Event()
+
+            def start(self):
+                self.thread_ready.set()
+
+        with patch.object(team_orchestrator, 'AppServerBridge', FakeBridge), \
+             patch.object(team_orchestrator, 'codex_project_for', return_value=None), \
+             patch.object(team_orchestrator, 'board_permissions', return_value=SimpleNamespace(ttl_for=lambda _e: 0)), \
+             patch.object(team_orchestrator, 'board_approvals', return_value=None):
+            self.board.update_followup = lambda *_a, **_kw: None
+            team_orchestrator._launch_or_resume_codex_worker(
+                self.board, self.root_sid, role_12, str(self.repo_dir),
+                '完整提示词', '修复回调', [], None, harness_override='cli', binding_role_id='1-2#aiden',
+            )
+        self.assertEqual(len(captured_bridge_kw), 1)
+        self.assertEqual(captured_bridge_kw[0].get('thread_name'), '支付回调超时排查与修复 · @1-2')
+
+        # Codex App launch (start_named_thread) also receives aligned board title.
+        captured_named = []
+        with patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=True), \
+             patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {'app_connected': True})), \
+             patch.object(team_orchestrator, 'codex_project_for', return_value='proj-1'), \
+             patch.object(team_orchestrator, 'start_named_thread', side_effect=lambda params, name: (captured_named.append(name), {'id': '44444444-4444-4444-8444-444444444444'})[1]), \
+             patch.object(team_orchestrator, 'AppNativeBridge', return_value=SimpleNamespace(start=lambda: None)):
+            team_orchestrator._launch_or_resume_codex_worker(
+                self.board, self.root_sid, role_12, str(self.repo_dir),
+                '完整提示词', '桌面验证', [], None, harness_override='app', binding_role_id='1-2#slot2',
+            )
+        self.assertEqual(captured_named, ['支付回调超时排查与修复 · @1-2#slot2'])
+
+        # AppServerBridge itself calls thread/name/set right after thread/start when thread_name is supplied.
+        import app_server_bridge as asb
+        rpc_calls = []
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = SimpleNamespace(close=lambda: None)
+                self.stdout = SimpleNamespace(close=lambda: None)
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        bridge = asb.AppServerBridge(
+            None, '', lambda *_a, **_kw: None, self.data_dir / 'bridge.log',
+            start_params={'cwd': str(self.repo_dir)}, thread_name='支付回调超时排查与修复 · @1-2',
+        )
+        bridge.proceed.set()
+
+        def fake_request(method, params, timeout=15):
+            rpc_calls.append((method, params))
+            if method == 'thread/start':
+                return {'thread': {'id': '55555555-5555-4555-8555-555555555555'}}
+            return {}
+
+        with patch.object(asb, 'resolve_codex_cli', return_value='/fake/codex'), \
+             patch.object(asb.subprocess, 'Popen', return_value=FakeProc()), \
+             patch.object(bridge, 'request', side_effect=fake_request), \
+             patch.object(bridge, 'send', return_value=None):
+            bridge.run()
+        self.assertIn(
+            ('thread/name/set', {'threadId': '55555555-5555-4555-8555-555555555555', 'name': '支付回调超时排查与修复 · @1-2'}),
+            rpc_calls,
+        )
 
 
 if __name__ == '__main__':

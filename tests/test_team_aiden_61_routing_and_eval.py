@@ -337,20 +337,66 @@ class CodexSessionProviderRotationTests(_IsolatedAidenTestCase):
             )
 
     def test_rotates_on_official_to_aiden_and_aiden_primary_to_fallback_and_reuses_same_aiden(self):
+        # P7: Official (1-2) -> Aiden (1-2#aiden) uses an independent warm bucket without evicting 1-2.
         res1 = self._run_step_with_prev_model('rot-1', 'gpt-6.2-sol', 'aiden_gw/gpt-6.1-sol', 'new-w-1')
         self.assertEqual(res1['worker_sid'], 'new-w-1')
-        self.assertTrue(res1['reply_meta'].get('session_rotated'))
-        self.assertEqual(res1['reply_meta'].get('rotation_reason'), 'model_provider_switch')
+        self.assertEqual(res1['worker_binding_role_id'], '1-2#aiden')
+        self.assertFalse(res1['reply_meta'].get('session_rotated'))
+        workers_rot1 = teams.get_team_session('rot-1')['workers']
+        self.assertEqual(workers_rot1['1-2']['worker_session_id'], 'old-codex-w')
+        self.assertEqual(workers_rot1['1-2#aiden']['worker_session_id'], 'new-w-1')
 
+        # Within Aiden bucket: primary -> fallback rotates with model_provider_switch.
         res2 = self._run_step_with_prev_model('rot-2', 'aiden_gw/gpt-6.1-sol', 'aiden_gw/team-gpt-6.1', 'new-w-2')
         self.assertEqual(res2['worker_sid'], 'new-w-2')
         self.assertTrue(res2['reply_meta'].get('session_rotated'))
         self.assertEqual(res2['reply_meta'].get('rotation_reason'), 'model_provider_switch')
 
+        # Same Aiden model reuses existing worker seamlessly.
         res3 = self._run_step_with_prev_model('rot-3', 'aiden_gw/gpt-6.1-sol', 'aiden_gw/gpt-6.1-sol', 'old-codex-w')
         self.assertEqual(res3['worker_sid'], 'old-codex-w')
         self.assertFalse(res3['reply_meta'].get('session_rotated'))
         self.assertIsNone(res3['reply_meta'].get('rotation_reason'))
+
+    def test_session_sticky_aiden_codex_degradation_never_bounces_back(self):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        degraded_sid = 'sticky-aiden-codex-1'
+        fresh_sid = 'sticky-aiden-codex-2'
+        for sid in (degraded_sid, fresh_sid):
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            self.board.sessions[sid] = {
+                'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+            }
+        role_12 = next(r for r in teams.active_roles(cfg) if r['id'] == '1-2')
+        role_qa = dict(next(r for r in teams.active_roles(cfg) if r['id'] == 'qa'), model='aiden_gw/gpt-6.1-sol')
+
+        def fake_step_once(_board, _root, _cfg, step_role, _instr, **_kw):
+            if step_role['model'].startswith('aiden_gw/'):
+                raise RuntimeError('429 quota exceeded')
+            return {'clean_reply': 'ok', 'reply_meta': {'model': step_role['model']}, 'changed_files': []}
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value={'gpt-6.1-sol', 'team-gpt-6.1'}), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+             patch.object(team_orchestrator, '_execute_role_step_once', side_effect=fake_step_once):
+            res = team_orchestrator._execute_role_step(
+                self.board, degraded_sid, cfg, role_qa, '验收', stop_event=Event(),
+            )
+            self.assertEqual(res['reply_meta']['model'], 'gpt-6.2-sol')
+
+            # Clear global cooldowns (simulating recovery) -> degraded_sid MUST NOT bounce back to Aiden!
+            app_server_bridge.clear_aiden_model_cooldowns()
+            routed_same = team_orchestrator._apply_aiden_61_dynamic_route(
+                dict(role_12), action='ops', root_sid=degraded_sid,
+            )
+            self.assertEqual(routed_same['model'], 'gpt-6.2-sol')
+
+            # Brand-new session still routes to Aiden primary normally.
+            routed_fresh = team_orchestrator._apply_aiden_61_dynamic_route(
+                dict(role_12), action='ops', root_sid=fresh_sid,
+            )
+            self.assertEqual(routed_fresh['model'], 'aiden_gw/gpt-6.1-sol')
 
 
 class EvalTeamHealthModelComparisonTests(unittest.TestCase):

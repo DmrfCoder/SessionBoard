@@ -27,6 +27,7 @@ import time
 import unicodedata
 import uuid
 
+import antigravity_app_sidecar
 import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
@@ -553,7 +554,7 @@ def _is_auto_resumable(state, now):
     return False
 
 
-def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
+def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None, root_sid=None):
     """Return native desktop hosts that must be connected before auto-resuming `cp`."""
     if not isinstance(cfg, dict) or not isinstance(cp, dict):
         return []
@@ -587,7 +588,9 @@ def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None):
                 and cfg.get('mode') == 'dynamic'
                 and rid in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
             )
-            if _apply_aiden_gemini_override(role, workflow_actor=workflow_actor).get('host') == 'codex':
+            if _apply_aiden_gemini_override(
+                role, workflow_actor=workflow_actor, root_sid=root_sid,
+            ).get('host') == 'codex':
                 continue
             if host not in required:
                 required.append(host)
@@ -1022,7 +1025,7 @@ def reconcile_interrupted_team_sessions(board):
 
         if can_auto_resume:
             attempt_no = len(recent_attempts) + 1
-            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id)
+            req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id, root_sid=root_sid)
             roles_by_id = {r['id']: r for r in teams.active_roles(cfg)}
             resume_rid = inflight.get('dynamic_resume_role_id')
             if not resume_rid and isinstance(inflight.get('pending_stage_plan'), list):
@@ -3315,24 +3318,176 @@ def _extract_antigravity_effort(model, effort):
     return {'minimal': 'low', 'max': 'xhigh'}.get(effort, effort or 'medium')
 
 
-def _apply_aiden_gemini_override(role, *, effort_override=None, workflow_actor=False, ensure_running=True):
+_PLACEHOLDER_BOARD_TITLES = frozenset({'未命名任务', '协同会话', '虚拟会话', 'Antigravity 任务', 'Tower 任务'})
+_TITLE_XML_TAG_RE = re.compile(r'<[^>]{1,160}>')
+
+
+def _get_session_aiden_degradation(root_sid):
+    """Return `(degraded_channels, degraded_models)` persisted for `root_sid` (session-sticky, no TTL)."""
+    if not root_sid:
+        return set(), set()
+    try:
+        info = teams.get_team_session(root_sid, allow_migration=False)
+    except Exception:
+        info = None
+    state = (info or {}).get('state') or {}
+    channels = {
+        str(ch).strip().lower()
+        for ch in (state.get('aiden_degraded_channels') or ())
+        if isinstance(ch, str) and ch.strip()
+    }
+    models = {
+        str(m).strip().lower()
+        for m in (state.get('aiden_degraded_models') or ())
+        if isinstance(m, str) and m.strip()
+    }
+    return channels, models
+
+
+def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None):
+    """Permanently lock Aiden gateway degradation for `root_sid` so this session never switches back."""
+    if not root_sid or (not channel and not model):
+        return
+    clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+    clean_model = str(model).strip().lower() if isinstance(model, str) and model.strip() else None
+    if not clean_ch and not clean_model:
+        return
+    try:
+        with _parallel_state_lock:
+            channels, models = _get_session_aiden_degradation(root_sid)
+            updates = {}
+            if clean_ch and clean_ch not in channels:
+                channels.add(clean_ch)
+                updates['aiden_degraded_channels'] = sorted(channels)
+            if clean_model and clean_model not in models:
+                models.add(clean_model)
+                updates['aiden_degraded_models'] = sorted(models)
+            if updates:
+                teams.update_team_state(root_sid, **updates)
+    except Exception:
+        _LOG.debug('Unable to persist session-sticky Aiden degradation for %s', root_sid, exc_info=True)
+
+
+def _clean_board_title_candidate(raw):
+    if not isinstance(raw, str):
+        return ''
+    text = _TITLE_XML_TAG_RE.sub(' ', raw)
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+    return ' '.join(first_line.split()).strip()
+
+
+def _resolve_board_session_title(board, root_sid, *, fallback_prompt='', board_title_override=None):
+    """Resolve the current Tower board display title for `root_sid` (preferring custom board title)."""
+    if isinstance(board_title_override, str) and board_title_override.strip():
+        cleaned = _clean_board_title_candidate(board_title_override)
+        if cleaned:
+            return cleaned
+    custom_title = ''
+    root_title = ''
+    if board is not None and root_sid:
+        try:
+            with board.lock:
+                custom_map = getattr(board, 'custom_titles', None)
+                if isinstance(custom_map, dict):
+                    custom_title = str(custom_map.get(root_sid) or '')
+                root_task = board.sessions.get(root_sid) or {}
+                root_title = str(root_task.get('custom_title') or root_task.get('title') or '')
+        except Exception:
+            pass
+    for cand in (custom_title, root_title):
+        cleaned = _clean_board_title_candidate(cand)
+        if cleaned and cleaned not in _PLACEHOLDER_BOARD_TITLES:
+            return cleaned
+    if root_sid:
+        try:
+            st = ((teams.get_team_session(root_sid, allow_migration=False) or {}).get('state') or {})
+            cleaned = _clean_board_title_candidate(st.get('last_user_prompt') or '')
+            if cleaned:
+                return cleaned
+        except Exception:
+            pass
+    cleaned_fallback = _clean_board_title_candidate(fallback_prompt)
+    return cleaned_fallback or 'Tower 会话'
+
+
+def _format_worker_app_title(
+    board,
+    root_sid,
+    role,
+    *,
+    binding_role_id=None,
+    fallback_prompt='',
+    board_title_override=None,
+    max_len=80,
+    sanitize_for_antigravity=False,
+):
+    """Align a native Gemini/Codex App worker title with its owning Tower board session title."""
+    board_title = _resolve_board_session_title(
+        board, root_sid, fallback_prompt=fallback_prompt, board_title_override=board_title_override,
+    )
+    mention = str((role or {}).get('mention') or (role or {}).get('id') or '').strip()
+    role_tag = f'@{mention}' if mention else str((role or {}).get('name') or 'worker').strip()
+    bind_str = str(binding_role_id or '').strip()
+    if '#' in bind_str:
+        suffix_parts = [
+            part for part in bind_str.split('#')[1:]
+            if part and part != 'aiden'
+        ]
+        if suffix_parts:
+            role_tag = f"{role_tag}#{'#'.join(suffix_parts)}"
+    suffix = f' · {role_tag}' if role_tag else ''
+    limit = max(16, int(max_len or 80))
+    if sanitize_for_antigravity:
+        limit = min(limit, 80)
+        clean_base = antigravity_app_sidecar.sanitize_title(board_title, max_len=limit) or 'Tower 会话'
+        clean_suffix = antigravity_app_sidecar.sanitize_title(role_tag, max_len=32)
+        suffix = f' · {clean_suffix}' if clean_suffix else ''
+    else:
+        clean_base = board_title
+    base_budget = max(8, limit - len(suffix))
+    if len(clean_base) > base_budget:
+        clean_base = clean_base[: max(1, base_budget - 1)].rstrip() + '…'
+    combined = f'{clean_base}{suffix}'
+    if sanitize_for_antigravity:
+        return antigravity_app_sidecar.sanitize_title(combined, max_len=limit)
+    return combined[:limit]
+
+
+def _apply_aiden_gemini_override(
+    role,
+    *,
+    effort_override=None,
+    workflow_actor=False,
+    ensure_running=True,
+    root_sid=None,
+):
     if (
         workflow_actor or not _is_antigravity_gemini_role(role)
         or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
         or not get_team_aiden_gemini_enabled()
     ):
         return role
+    if root_sid:
+        degraded_channels, _ = _get_session_aiden_degradation(root_sid)
+        if 'aiden_gemini' in degraded_channels:
+            return role
 
     if not _is_codex_cli_available():
         if app_server_bridge._read_aiden_gw_config() and not app_server_bridge.is_aiden_model_in_cooldown(
             app_server_bridge.AIDEN_GEMINI_MODEL,
         ):
             return dict(role, aiden_gemini_unavailable_reason='codex_cli_unavailable')
+        if root_sid and app_server_bridge._read_aiden_gw_config():
+            _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
         return role
     route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
     if not route['available']:
         reason = route['reason']
-        if reason in {'no_aiden_gw', 'cooldown', 'excluded'}:
+        if reason == 'cooldown':
+            if root_sid:
+                _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
+            return role
+        if reason in {'no_aiden_gw', 'excluded'}:
             return role
         return dict(role, aiden_gemini_unavailable_reason=reason)
 
@@ -3468,10 +3623,13 @@ def _launch_or_resume_codex_worker(
             start_params['projectId'] = project_id
         if model:
             start_params['model'] = model
+        codex_worker_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=120,
+        )
         if app_ready:
             # Name the thread right away: that persists its rollout so the desktop App can load and run it.
             try:
-                thread = start_named_thread(start_params, f"[{role['name']}] {clean_prompt[:60]}")
+                thread = start_named_thread(start_params, codex_worker_title)
             except BridgeError as exc:
                 raise RuntimeError(str(exc)) from exc
             worker_sid = thread.get('id')
@@ -3483,7 +3641,7 @@ def _launch_or_resume_codex_worker(
                 board.sessions[worker_sid] = {
                     'session_id': worker_sid,
                     'provider': 'codex',
-                    'title': f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': codex_worker_title,
                     'created_at': now,
                     'updated_at': now,
                     'last_activity_at': now,
@@ -3548,6 +3706,7 @@ def _launch_or_resume_codex_worker(
             endpoint='codex_cli',
             ticket_ttl=perms.ttl_for('codex_cli'),
             workspace_roots=[cwd] if cwd else (),
+            thread_name=codex_worker_title,
         )
         bridge.start()
         if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
@@ -3558,7 +3717,7 @@ def _launch_or_resume_codex_worker(
             board.sessions[worker_sid] = {
                 'session_id': worker_sid,
                 'provider': 'codex',
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': codex_worker_title,
                 'created_at': now,
                 'updated_at': now,
                 'last_activity_at': now,
@@ -3684,12 +3843,15 @@ def _launch_or_resume_claude_worker(
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
             return hook_bridge.runner_read_only_denial(board, sid, 'claude', native_id or native, tool_name, tool_input)
 
+        claude_worker_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=100,
+        )
         cmd = cli_turn_runner.build_claude_command(
             cwd,
             prompt_with_imgs,
             mode='new',
             target_native_id=native,
-            title=f"[{role['name']}] {clean_prompt[:50]}",
+            title=claude_worker_title,
             model=model,
             effort=effort,
             read_only=read_only,
@@ -3731,7 +3893,7 @@ def _launch_or_resume_claude_worker(
                 'session_id': worker_sid,
                 'provider': 'claude',
                 'native_session_id': native,
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': claude_worker_title,
                 'cwd': cwd,
                 'project_name': Path(cwd).name if cwd else '本地任务',
                 'created_at': now,
@@ -3865,6 +4027,13 @@ def _launch_or_resume_antigravity_worker(
 
     if not worker_sid:
         launch_id = str(uuid.uuid4())
+        agy_app_title = _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id,
+            fallback_prompt=clean_prompt, max_len=80, sanitize_for_antigravity=True,
+        )
+        agy_display_title = agy_app_title or _format_worker_app_title(
+            board, root_sid, role, binding_role_id=bind_role_id, fallback_prompt=clean_prompt, max_len=80,
+        )
         if use_app:
             project_id = resolve_project_id_for_cwd(record['repo_root']) if record else None
             if record and not project_id:
@@ -3889,7 +4058,7 @@ def _launch_or_resume_antigravity_worker(
                     'cwd': cwd,
                     'images': [str(p) for p in (image_paths or [])],
                     'created_at': time.time(),
-                    'title': f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': agy_display_title,
                     'prompt': clean_prompt,
                     'launch_req_id': launch_req_id,
                     'transport': 'app_sidecar',
@@ -3915,6 +4084,7 @@ def _launch_or_resume_antigravity_worker(
                         'kind': 'new_conversation',
                         'prompt': envelope,
                         'model': model,
+                        **({'title': agy_app_title} if agy_app_title else {}),
                         'cwd': record['repo_root'] if record else cwd,
                         **({'project_id': project_id} if project_id else {}),
                         'launch_id': launch_id,
@@ -3930,6 +4100,7 @@ def _launch_or_resume_antigravity_worker(
                     'new_conversation',
                     prompt=envelope,
                     model=model,
+                    title=agy_app_title,
                     launch_id=launch_id,
                     launch_req_id=launch_req_id,
                     exclude_ids=sorted(excluded_conv_ids),
@@ -4018,7 +4189,7 @@ def _launch_or_resume_antigravity_worker(
                     'session_id': sid,
                     'provider': 'antigravity',
                     'native_session_id': native_id,
-                    'title': existing.get('title') or f"[{role['name']}] {clean_prompt[:60]}",
+                    'title': existing.get('title') or agy_display_title,
                     'cwd': cwd,
                     'project_name': Path(cwd).name if cwd else '本地任务',
                     'created_at': existing.get('created_at') or now,
@@ -4083,7 +4254,7 @@ def _launch_or_resume_antigravity_worker(
                 'cwd': cwd,
                 'images': [str(p) for p in (image_paths or [])],
                 'created_at': time.time(),
-                'title': f"[{role['name']}] {clean_prompt[:60]}",
+                'title': agy_display_title,
                 'prompt': clean_prompt,
                 'transport': 'cli',
                 'is_team_worker': True,
@@ -5377,19 +5548,24 @@ def _fallback_aiden_gemini_role(board, root_sid, role, reason):
         'codex_cli_unavailable': '本机找不到 Codex CLI',
     }.get(reason, ' '.join(reason.split())[:160])
     app_server_bridge.mark_aiden_model_cooldown(model, reason=detail)
+    _mark_session_aiden_degraded(root_sid, channel='aiden_gemini', model=model)
     local_role = dict(role, aiden_gemini_fallback_from=model)
     local_role.pop('aiden_gemini_unavailable_reason', None)
     if role.get('aiden_gemini_origin_host'):
         for field in ('host', 'harness', 'model', 'effort'):
             local_role[field] = local_role.pop(f'aiden_gemini_origin_{field}')
         local_role.pop('aiden_route_tier', None)
-    note = f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），本步改用本地 Antigravity 继续执行。"
+    note = (
+        f"@{role['mention']} 所用的 Aiden Gemini 暂不可用（{detail}），"
+        "本步及本会话后续步骤将保持在本地 Antigravity 继续执行，不再回切 Aiden 网关。"
+    )
     try:
         teams.append_ledger_entry(
             root_sid, 'system', note, role_id=role.get('id'),
             meta={
                 'kind': 'aiden_gemini_fallback', 'from_model': model,
                 'to_host': local_role['host'], 'to_model': local_role['model'], 'reason': detail,
+                'session_sticky_degraded': True,
             },
         )
         board.bump_event_seq()
@@ -5412,7 +5588,10 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
     if not (isinstance(attach, dict) and (attach.get('failover') or attach.get('live_in_process'))):
         role = _apply_aiden_gemini_override(
-            role, effort_override=kwargs.get('effort_override'), workflow_actor=bound_workflow_actor,
+            role,
+            effort_override=kwargs.get('effort_override'),
+            workflow_actor=bound_workflow_actor,
+            root_sid=root_sid,
         )
     native_harness_override = kwargs.get('harness_override')
     if role.get('aiden_gemini_origin_host'):
@@ -5430,7 +5609,8 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         kwargs.update(harness_override=None, codex_options=None)
     attempts = 0
     unavailable_hosts = set()
-    excluded_aiden_models = set()
+    _, session_degraded_models = _get_session_aiden_degradation(root_sid)
+    excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
@@ -5462,6 +5642,12 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     exclude_models=excluded_aiden_models,
                     official_model='gpt-6.2-sol',
                 )
+                degraded_off_aiden = next_route.get('provider') != app_server_bridge.AIDEN_GW_PROVIDER
+                _mark_session_aiden_degraded(
+                    root_sid,
+                    channel='aiden_codex' if degraded_off_aiden else None,
+                    model=prev_model,
+                )
                 aiden_fallback_hops += 1
                 next_role = dict(
                     role,
@@ -5469,9 +5655,14 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     aiden_route_tier=next_route['tier'],
                     aiden_fallback_from=prev_model,
                 )
+                sticky_tail = (
+                    '，本会话后续将保持在官方通道，不再回切 Aiden 网关。'
+                    if degraded_off_aiden
+                    else '，本会话后续不再回切该网关模型。'
+                )
                 note = (
                     f"@{role['mention']} 所用网关模型 {prev_model} 暂不可用（{str(exc)[:120]}），"
-                    f"本步自动降级至 {next_route['model']} 继续执行。"
+                    f"本步自动降级至 {next_route['model']} 继续执行{sticky_tail}"
                 )
                 _LOG.warning(
                     'Aiden gateway model %s failed for role %s; falling back to %s (%s)',
@@ -5485,6 +5676,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             'from_model': prev_model,
                             'to_model': next_route['model'],
                             'to_tier': next_route['tier'],
+                            'session_sticky_degraded': True,
                         },
                     )
                     board.bump_event_seq()
@@ -5700,6 +5892,41 @@ def _scopes_disjoint(scope_a: set[str], scope_b: set[str]) -> bool:
     return True
 
 
+def _is_aiden_codex_model(app_model):
+    model = (app_model or '').strip()
+    if not model:
+        return False
+    prov = app_server_bridge.parse_model_spec(model)[0] or app_server_bridge.resolve_model_provider(model)
+    return prov == app_server_bridge.AIDEN_GW_PROVIDER
+
+
+def _resolve_codex_bucket_binding(base_binding, role, effective_model, workers, *, is_coordinator, is_workflow_actor):
+    """Keep up to 2 warm slots (official vs Aiden) for multi-model Codex workers like `@1-2`."""
+    if (
+        is_coordinator
+        or is_workflow_actor
+        or (role or {}).get('host') != 'codex'
+        or (role or {}).get('aiden_gemini_origin_host')
+    ):
+        return base_binding
+    if not _is_aiden_codex_model(effective_model):
+        return base_binding
+    if '#aiden' in str(base_binding or ''):
+        return base_binding
+    aiden_key = f'{base_binding}#aiden'
+    wmap = workers or {}
+    if aiden_key in wmap:
+        return aiden_key
+    legacy = wmap.get(base_binding)
+    if (
+        isinstance(legacy, dict)
+        and (legacy.get('provider') or '').strip().lower() == 'codex'
+        and _is_aiden_codex_model(legacy.get('app_model'))
+    ):
+        return base_binding
+    return aiden_key
+
+
 def _codex_model_provider_switched(prev_app_model, next_app_model):
     """Return True when Codex worker thread reuse must rotate due to provider/Aiden-model change."""
     prev_model = (prev_app_model or '').strip()
@@ -5830,8 +6057,19 @@ def _execute_role_attempt(
     ):
         # Keep the coordinator's persistent conversation when its role is delegated a fresh research step.
         worker_binding_role_id = f"{role['id']}#research"
-    binding_role_id = worker_binding_role_id or role['id']
-    existing_worker = (info['workers'] if info else {}).get(binding_role_id)
+    if not is_workflow_actor and role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
+        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
+    planned_model = (codex_options[0] if codex_options else None) or role.get('model')
+    workers_map = (info['workers'] if info else {}) or {}
+    binding_role_id = _resolve_codex_bucket_binding(
+        worker_binding_role_id or role['id'],
+        role,
+        planned_model,
+        workers_map,
+        is_coordinator=is_coordinator,
+        is_workflow_actor=is_workflow_actor,
+    )
+    existing_worker = workers_map.get(binding_role_id)
     initial_existing_worker = dict(existing_worker) if isinstance(existing_worker, dict) else None
     if is_workflow_actor:
         actor_sid = state.get('workflow_actor_sid') or root_sid
@@ -5893,13 +6131,22 @@ def _execute_role_attempt(
             if role.get('aiden_gemini_origin_host') or previous_model == app_server_bridge.AIDEN_GEMINI_MODEL:
                 session_rotated = True
                 rotation_reason = 'model_provider_switch'
+    canceled_worker_reset = False
     if cancel_event is not None and existing_worker:
         run = _active_run(root_sid)
         if run is not None:
             with run.lock:
-                force_fresh = force_fresh or existing_worker.get('worker_session_id') in run.canceled_worker_sids
+                canceled_worker_reset = existing_worker.get('worker_session_id') in run.canceled_worker_sids
+    worker_unhealthy = False
+    if existing_worker and force_fresh and not is_coordinator:
+        with board.lock:
+            ws_status = str(
+                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('status') or ''
+            ).strip().lower()
+        worker_unhealthy = ws_status in {'failed', 'error'}
+    effective_force_fresh = bool(canceled_worker_reset or (force_fresh and worker_unhealthy))
     is_root_worker = bool(existing_worker and existing_worker.get('worker_session_id') == root_sid)
-    if review_warm_reuse and not force_fresh:
+    if review_warm_reuse and not effective_force_fresh:
         session_policy = 'reuse_within_turn'
     else:
         session_policy = teams.resolve_role_session_policy(
@@ -5911,7 +6158,7 @@ def _execute_role_attempt(
     can_rotate = not (is_coordinator or is_root_worker)
     if (
         existing_worker is not None and not is_workflow_actor
-        and (not force_fresh or not can_rotate)
+        and (not effective_force_fresh or not can_rotate)
         and role.get('host') == 'codex' and _codex_model_provider_switched(
             existing_worker.get('app_model'), effective_model or role.get('model'),
         )
@@ -5921,10 +6168,10 @@ def _execute_role_attempt(
         session_rotated = True
         rotation_reason = 'model_provider_switch'
     if can_rotate and existing_worker is not None:
-        if force_fresh:
+        if effective_force_fresh:
             existing_worker = None
             session_rotated = True
-            rotation_reason = 'delegate_fresh'
+            rotation_reason = 'canceled_worker_reset' if canceled_worker_reset else 'delegate_fresh'
         elif session_policy == 'fresh' and not (
             direct_user_target and str(role.get('session_policy') or 'auto').strip().lower() != 'fresh'
         ):
@@ -5937,23 +6184,7 @@ def _execute_role_attempt(
             ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
             ctx_window = _safe_nonneg_int(wsession.get('context_window'))
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
-            last_active = max(
-                _timestamp_epoch(wsession.get('last_activity_at')),
-                _timestamp_epoch(wsession.get('updated_at')),
-                _timestamp_epoch(existing_worker.get('updated_at')),
-            )
-            idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
-            is_log_heavy_worker = (
-                teams.base_role_id(role.get('id') or '') in {'qa', 'ops', 'operator'}
-                or teams.normalize_action_mode(role.get('action_mode')) == 'ops'
-            )
-            if idle_age >= WORKER_COLD_CACHE_TTL_SECS and (
-                ctx_tokens >= WORKER_COLD_ROTATE_MIN_TOKENS or compaction_cnt >= 1
-            ):
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'ops_qa_cold_cache_rotate' if is_log_heavy_worker else 'worker_cold_cache_expired'
-            elif (
+            if (
                 (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
                 or (ctx_window == 0 and ctx_tokens >= INTRA_TURN_ROTATE_FALLBACK_TOKENS)
                 or compaction_cnt >= WORKER_MAX_COMPACTIONS
@@ -5981,18 +6212,8 @@ def _execute_role_attempt(
             wsession, root_sid, role['id'], turn_start_seq,
         )
         eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
-        last_active = max(
-            _timestamp_epoch(wsession.get('last_activity_at')),
-            _timestamp_epoch(wsession.get('updated_at')),
-            _timestamp_epoch(existing_worker.get('updated_at')),
-        )
-        idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
         if is_new_turn:
-            if eff_ctx_tokens >= COORDINATOR_COLD_ROTATE_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'coordinator_cold_cache_expired'
-            elif eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
+            if eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_high_context'
@@ -6001,11 +6222,7 @@ def _execute_role_attempt(
                 session_rotated = True
                 rotation_reason = 'coordinator_compaction_limit'
         else:
-            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'coordinator_intra_turn_cold_cache'
-            elif eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
+            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_intra_turn_high_context'
@@ -8160,13 +8377,24 @@ def _audit_closing_reply(
         or turn_ctx.get('has_unbacked_heavy_claim')
         or turn_ctx.get('has_skip_or_warning_signal')
     )
+    gate_degraded_channels, gate_degraded_models = _get_session_aiden_degradation(root_sid)
     gate_target_kwargs = {
         'coordinator_host': coordinator_host,
         'gate_mode': gate_mode,
     }
     if _accepts_kwarg(final_gate.resolve_gate_target, 'allow_aiden_full'):
         gate_target_kwargs['allow_aiden_full'] = allow_aiden_full
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'session_aiden_degraded'):
+        gate_target_kwargs['session_aiden_degraded'] = 'aiden_codex' in gate_degraded_channels
+    if _accepts_kwarg(final_gate.resolve_gate_target, 'exclude_aiden_models'):
+        gate_target_kwargs['exclude_aiden_models'] = gate_degraded_models
     target = final_gate.resolve_gate_target(team_cfg, cwd, **gate_target_kwargs)
+    if target.get('aiden_unavailable_reason') or (
+        target.get('aiden_fallback_from') and target.get('aiden_route_tier') == 'official'
+    ):
+        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=target.get('aiden_fallback_from'))
+    elif target.get('aiden_fallback_from') and target.get('aiden_route_tier') == 'aiden_fallback':
+        _mark_session_aiden_degraded(root_sid, model=target.get('aiden_fallback_from'))
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
@@ -8249,6 +8477,12 @@ def _audit_closing_reply(
                 audit_meta[key] = gate_diagnostics[key]
             else:
                 audit_meta.pop(key, None)
+    if gate_diagnostics.get('aiden_fallback_from'):
+        _mark_session_aiden_degraded(
+            root_sid,
+            channel='aiden_codex' if gate_diagnostics.get('aiden_route_tier') == 'official' else None,
+            model=gate_diagnostics.get('aiden_fallback_from'),
+        )
     audit_meta['eval_snapshot'] = {
         'draft_excerpt': final_gate._clip_head_tail(draft, 1200),
         'receipt_count': len(receipts),
@@ -9215,14 +9449,29 @@ def _is_aiden_code_rework(
 _LEGACY_TIERED_RESEARCH_ROUTE = team_policy.LEGACY_TIERED_RESEARCH_ROUTE
 
 
-def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False):
+def _record_preflight_aiden_codex_degradation(root_sid, routed):
+    if not root_sid or not isinstance(routed, dict):
+        return
+    if routed.get('aiden_unavailable_reason') or (
+        routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'official'
+    ):
+        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=routed.get('aiden_fallback_from'))
+    elif routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'aiden_fallback':
+        _mark_session_aiden_degraded(root_sid, model=routed.get('aiden_fallback_from'))
+
+
+def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False, root_sid=None):
     """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
+    degraded_channels, degraded_models = _get_session_aiden_degradation(root_sid)
     resolved = team_policy.resolve_step_route(
         routed,
         action_mode=action,
         is_rework=is_rework,
         codex_cli_available=_is_codex_cli_available(),
+        session_degraded='aiden_codex' in degraded_channels,
+        exclude_models=degraded_models,
     )
+    _record_preflight_aiden_codex_degradation(root_sid, resolved)
     if isinstance(routed, dict):
         routed.clear()
         routed.update(resolved)
@@ -9241,6 +9490,7 @@ def _route_dynamic_delegation(
     is_rework=None,
     batch_review_role_ids=None,
     batch_write_role_ids=None,
+    root_sid=None,
 ):
     role, brief, _, effort_override, _, explicit_verify, parallel_meta, routing = item
     action = routing.get('action_mode')
@@ -9358,7 +9608,7 @@ def _route_dynamic_delegation(
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
     effective_rework = bool(is_revision) if is_rework is None else bool(is_rework)
-    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework)
+    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework, root_sid=root_sid)
     return routed
 
 
@@ -9436,9 +9686,7 @@ def _build_handoff_meta(
     if isinstance(instance_index, int) and not isinstance(instance_index, bool) and instance_index > 0:
         meta['instance_index'] = instance_index
     if force_fresh:
-        meta['force_fresh'] = True
-        meta['session_rotated'] = True
-        meta['rotation_reason'] = 'delegate_fresh'
+        meta['requested_fresh'] = True
     return meta
 
 
@@ -9516,7 +9764,7 @@ def _prepare_review_step_context(
         b_id = (entry or {}).get('binding_role_id') or default_binding
         return b_id not in used_warm_bindings
 
-    if not force_fresh and (
+    if (
         prev_rev is None
         or prev_rev.get('verdict') != 'REVISE'
         or not _binding_available(prev_rev)
@@ -9571,7 +9819,7 @@ def _prepare_review_step_context(
         review_round = 1
         prior_review_findings = ''
 
-    warm_eligible = bool(prev_rev is not None and not force_fresh and prev_rev.get('verdict') == 'REVISE')
+    warm_eligible = bool(prev_rev is not None and prev_rev.get('verdict') == 'REVISE')
     warm_skipped_reason = None
     candidate_binding = None
     if warm_eligible:
@@ -9686,6 +9934,7 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
+    rev_degraded_channels, rev_degraded_models = _get_session_aiden_degradation(root_sid)
     effective_role = team_policy.resolve_step_route(
         effective_role,
         action_mode='review',
@@ -9695,7 +9944,10 @@ def _prepare_review_step_context(
         warm_eligible=warm_eligible,
         explicit_effort=effort_override,
         codex_cli_available=_is_codex_cli_available(),
+        session_degraded='aiden_codex' in rev_degraded_channels,
+        exclude_models=rev_degraded_models,
     )
+    _record_preflight_aiden_codex_degradation(root_sid, effective_role)
     aiden_light_offloaded = bool(effective_role.get('review_aiden_offloaded'))
     if aiden_light_offloaded:
         resolved_model = effective_role.get('model')
@@ -10119,6 +10371,12 @@ def _maybe_schedule_async_code_review(
         )
         if sig == prev_sig:
             return prev_sig
+        async_degraded_channels, async_degraded_models = _get_session_aiden_degradation(root_sid)
+        async_kw = {}
+        if _accepts_kwarg(async_code_review.schedule_async_code_review, 'session_aiden_degraded'):
+            async_kw['session_aiden_degraded'] = 'aiden_codex' in async_degraded_channels
+        if _accepts_kwarg(async_code_review.schedule_async_code_review, 'exclude_aiden_models'):
+            async_kw['exclude_aiden_models'] = async_degraded_models
         async_code_review.schedule_async_code_review(
             board,
             root_sid,
@@ -10129,6 +10387,7 @@ def _maybe_schedule_async_code_review(
             writer_models=writer_models,
             trigger_reason=trigger_reason,
             turn_seq=turn_start_seq,
+            **async_kw,
         )
         return sig
     except Exception:
@@ -11169,6 +11428,7 @@ def _run_dynamic_flow(
                 is_rework=explicit_rework,
                 batch_review_role_ids=batch_review_role_ids,
                 batch_write_role_ids=batch_write_role_ids,
+                root_sid=root_sid,
             )
 
         last_executed_role = None

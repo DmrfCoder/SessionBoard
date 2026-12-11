@@ -242,7 +242,16 @@ def _codex_cli_available():
         return False
 
 
-def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='light', allow_aiden_full=False):
+def resolve_gate_target(
+    team_cfg,
+    cwd,
+    *,
+    coordinator_host=None,
+    gate_mode='light',
+    allow_aiden_full=False,
+    session_aiden_degraded=False,
+    exclude_aiden_models=(),
+):
     config = teams.normalize_final_gate((team_cfg or {}).get('final_gate'))
     coordinator = (team_cfg or {}).get('coordinator_role')
     lead = next(
@@ -279,6 +288,8 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='ligh
         default_model=default_model,
         allow_aiden_full=allow_aiden_full,
         route_resolver=getattr(app_server_bridge, 'resolve_aiden_61_route', None),
+        session_degraded=bool(session_aiden_degraded),
+        exclude_models=exclude_aiden_models,
     )
     return {
         'host': host,

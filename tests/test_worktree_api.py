@@ -2354,9 +2354,10 @@ class WorktreeAPITests(GitWorktreeFixture):
                 params = {'cwd': str(checkout), 'projectId': self.project_id}
                 if harness == 'app':
                     self.assertEqual(app.call_args.args[0], params)
-                    self.assertTrue(app.call_args.args[1].startswith('['))
+                    self.assertIn('@lead', app.call_args.args[1])
                 else:
                     self.assertEqual(cli_start.call_args.kwargs['start_params'], params)
+                    self.assertIn('@lead', cli_start.call_args.kwargs['thread_name'])
                 self.assertEqual(self.board.sessions[worker_sid]['cwd'], str(checkout))
 
     def test_team_codex_app_role_runs_on_cli_when_the_app_would_ask_for_approval(self):
