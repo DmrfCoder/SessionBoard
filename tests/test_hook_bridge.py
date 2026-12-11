@@ -1218,6 +1218,109 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertEqual(stderr.getvalue().count(f'{key}={value!r}'), 2)
                 self.assertTrue(all(row[key] == value for row in rows))
 
+    def test_parallel_overlapping_pretool_denials_do_not_fuse_tightened_guard(self):
+        self.register_extension('policy')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=5000, detail='Request timed out',
+        )
+        denial = {'decision': 'deny', 'reason': '请先让用户完成问题档案绑定选择，选择前不执行原始请求。'}
+        both_in = threading.Barrier(2)
+        first_done = threading.Event()
+        call_seq = []
+        seq_lock = threading.Lock()
+
+        def respond(extension, payload):
+            if payload['hook_event_name'] == 'UserPromptSubmit':
+                return timeout
+            with seq_lock:
+                idx = len(call_seq)
+                call_seq.append(payload)
+            if idx < 2:
+                both_in.wait(timeout=3)
+                if idx == 1:
+                    first_done.wait(timeout=3)
+                return denial
+            return denial
+
+        with patch.object(hook_bridge, '_request_extension', side_effect=respond), \
+                patch('sys.stderr', StringIO()) as stderr, \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            self.request('UserPromptSubmit', prompt='原始首条请求', turn_id='turn-1')
+            fut1 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            fut2 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            res1 = fut1.result(timeout=3)
+            first_done.set()
+            res2 = fut2.result(timeout=3)
+            self.assertEqual(res1, {'block': denial['reason'], 'enforced': False})
+            self.assertEqual(res2, {'block': denial['reason'], 'enforced': False})
+            guard = self.board._hook_policy_guard[(('codex', ROOT), 'policy')]
+            self.assertFalse(guard.pretool_fused)
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            self.assertEqual(guard.same_reason_pretool_denies, 1)
+            # A sequential retry after the model has observed Denial #1 still respects the tightened fuse.
+            res3 = self.request('PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            self.assertEqual(res3, {})
+            self.assertTrue(guard.pretool_fused)
+            self.assertIn('released PreToolUse after repeated external blocks without progress', stderr.getvalue())
+
+    def test_pretool_timeout_does_not_credit_tool_progress(self):
+        self.register_extension('policy')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=1500, detail='Request timed out',
+        )
+        with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()):
+            post.return_value = {'decision': 'deny', 'reason': '先完成档案绑定'}
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {'block': '先完成档案绑定', 'enforced': False})
+            guard = self.board._hook_policy_guard[(('codex', ROOT), 'policy')]
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            post.return_value = timeout
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertFalse(guard.had_tool_progress)
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            post.return_value = {'decision': 'allow'}
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertTrue(guard.had_tool_progress)
+            self.assertEqual(guard.consecutive_pretool_denies, 0)
+
+    def test_probe_entry_policy_replays_unsettled_prompt_and_turn_after_stop(self):
+        self._enable_tiered_team()
+        self.register_extension('ai-coding-doc')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=5000, detail='Request timed out',
+        )
+        wrapped_prompt = '<tower-archive-policy mode="coordinator_write" harness="app" />\n看下b1573cf2会话'
+        with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()):
+            post.return_value = timeout
+            self.assertEqual(
+                self.request('UserPromptSubmit', session_id=WORKER, team_root_session_id=ROOT,
+                             turn_id='turn-1', prompt=wrapped_prompt),
+                {},
+            )
+            post.return_value = {'ok': True, 'output': {}}
+            self.assertEqual(
+                self.request('Stop', session_id=WORKER, team_root_session_id=ROOT, turn_id='turn-1'),
+                {},
+            )
+            self.assertTrue(hook_bridge.needs_entry_policy_preflight(
+                self.board, 'codex', WORKER, root_session_id=ROOT,
+            ))
+            post.return_value = {'additionalContext': '这是新会话的首条消息，请让用户选择绑定档案。'}
+            result = hook_bridge.probe_entry_policy(
+                self.board, provider='codex', session_id=WORKER, root_session_id=ROOT,
+                role_id='2-2', cwd='/workspace', prompt='看下b1573cf2会话', model='aiden_gw/gemini-4-neon',
+            )
+        self.assertEqual(result, {'context': '这是新会话的首条消息，请让用户选择绑定档案。'})
+        probe_payload = post.call_args.args[1]
+        self.assertEqual(probe_payload['prompt'], wrapped_prompt)
+        self.assertEqual(probe_payload['turn_id'], 'turn-1')
+        self.assertTrue(probe_payload['entry_policy_degraded'])
+        self.assertEqual(probe_payload['client_timeout_ms'], 5000)
+        guard = self.board._hook_policy_guard[(('codex', WORKER), 'ai-coding-doc')]
+        self.assertTrue(guard.initial_prompt_entry_settled)
+        self.assertFalse(guard.entry_degraded)
+        self.assertIsNone(guard.unsettled_entry_prompt)
+        self.assertIsNone(guard.unsettled_entry_turn)
+
     def test_legacy_unconfigured_bridge_does_not_log_entry_failure(self):
         TransportResult = hook_bridge.archive_bridge.TransportResult
         with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()) as stderr:

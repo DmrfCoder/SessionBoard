@@ -10590,7 +10590,7 @@ def _run_dynamic_flow(
             if recorded_at > 0 and (now_ts - recorded_at) > RECENT_REVIEW_HISTORY_TTL_SECS:
                 continue
             review_history[str(k)] = dict(v)
-    archive_preflight_retried = False
+    archive_preflight_checked_workers = set()
     role_total_calls = {}
 
     def _accumulate_stage_usage(res_list, started_at=None, *, ended_at=None):
@@ -11027,6 +11027,66 @@ def _run_dynamic_flow(
             )
             _save_inflight_checkpoint(root_sid, updated, state_lock=state_lock)
 
+    _TRIVIAL_SESSION_ID_CONTEXT_RE = re.compile(
+        r'^当前\s+\S+\s+原对话的正式会话\s*ID[：:]\s*\S+[。.]?$'
+    )
+
+    def _maybe_archive_entry_preflight(step_res, *, deferred_orders='', closing=False):
+        if (
+            initial_state.get('turn_read_only')
+            or step_res.get('archive_mode') != 'coordinator_write'
+            or not step_res.get('worker_sid')
+            or not _should_call_archive_bridge(worker_executor)
+        ):
+            return None
+        actual_host = (step_res.get('reply_meta') or {}).get('host') or current_role.get('host')
+        if not teams.supports_interactive_archive_binding(actual_host, step_res.get('actual_harness')):
+            return None
+        worker_key = (str(actual_host or ''), str(step_res['worker_sid']))
+        if worker_key in archive_preflight_checked_workers:
+            return None
+        needs_preflight = getattr(hook_bridge, 'needs_entry_policy_preflight', None)
+        probe_policy = getattr(hook_bridge, 'probe_entry_policy', None)
+        probe = {}
+        try:
+            if not (callable(needs_preflight) and needs_preflight(
+                board, actual_host, step_res['worker_sid'], root_session_id=root_sid,
+            )):
+                archive_preflight_checked_workers.add(worker_key)
+                return None
+            archive_preflight_checked_workers.add(worker_key)
+            if callable(probe_policy):
+                actual_model = (step_res.get('reply_meta') or {}).get('model') or current_role.get('model') or ''
+                probe = probe_policy(
+                    board, provider=actual_host, session_id=step_res['worker_sid'],
+                    root_session_id=root_sid, role_id=current_role['id'], cwd=gate_cwd,
+                    prompt=turn_user_text or user_goal, archive_mode='coordinator_write',
+                    is_coordinator=True, model=actual_model,
+                )
+        except Exception:
+            archive_preflight_checked_workers.add(worker_key)
+            return None  # The optional archive bridge may be unavailable.
+        if not isinstance(probe, dict):
+            return None
+        archive_context = probe.get('context') or probe.get('block') or probe.get('stop_reason')
+        if not archive_context:
+            return None
+        if closing and not (probe.get('block') or probe.get('stop_reason')):
+            if _TRIVIAL_SESSION_ID_CONTEXT_RE.fullmatch(str(archive_context).strip()):
+                return None
+        if closing:
+            return (
+                '结单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
+                '不要在未确认前直接结束本轮。若无需确认，请结合档案上下文直接给出最终回复。\n\n'
+                f'问题档案上下文：\n{archive_context}'
+            )
+        return (
+            '派单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
+            '再重新发出委派。若无需确认，请结合档案上下文继续派单。\n\n'
+            f'问题档案上下文：\n{archive_context}\n\n'
+            f'本次暂缓的工单：\n{deferred_orders}'
+        )
+
     while budget_hops <= hop_budget or pending_coordinator_summary:
         allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
@@ -11094,6 +11154,23 @@ def _run_dynamic_flow(
             coord_attach = _pop_resume_worker_attach(resume_worker_attaches, current_role['id'])
             coordinator_images = image_paths if first_step else probe_followup_images or None
             probe_followup_images = []
+            existing_coord_worker = (
+                ((teams.get_team_session(root_sid) or {}).get('workers') or {})
+                .get(current_role['id'], {})
+                .get('worker_session_id')
+            )
+            archive_preflight_pending = bool(
+                not initial_state.get('turn_read_only')
+                and _should_call_archive_bridge(worker_executor)
+                and teams.supports_interactive_archive_binding(
+                    current_role.get('host'), active_override or current_role.get('harness'),
+                )
+                and (
+                    not existing_coord_worker
+                    or (str(current_role.get('host') or ''), str(existing_coord_worker))
+                    not in archive_preflight_checked_workers
+                )
+            )
             coord_t0 = time.monotonic()
             try:
                 res = execute_coordinator(
@@ -11112,7 +11189,9 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=bool(gate_enabled or mermaid_guard_bounces < 1 or design_gate_active),
+                    defer_terminal_commit=bool(
+                        gate_enabled or mermaid_guard_bounces < 1 or design_gate_active or archive_preflight_pending
+                    ),
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
@@ -11256,6 +11335,12 @@ def _run_dynamic_flow(
                         _check_step_cancellation(stop_event)
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
+                    continue
+                archive_retry_prompt = _maybe_archive_entry_preflight(res, closing=True)
+                if archive_retry_prompt:
+                    current_prompt = archive_retry_prompt
+                    pending_coordinator_summary = True
+                    step_harness_override = active_override
                     continue
                 if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
                     if (
@@ -11446,45 +11531,16 @@ def _run_dynamic_flow(
                 escalated_to_coordinator = True
                 pending_escalation_takeover = True
                 continue
-            if (
-                not archive_preflight_retried
-                and not initial_state.get('turn_read_only')
-                and res.get('archive_mode') == 'coordinator_write'
-                and teams.supports_interactive_archive_binding(current_role.get('host'), res.get('actual_harness'))
-                and res.get('worker_sid')
-                and _should_call_archive_bridge(worker_executor)
-            ):
-                needs_preflight = getattr(hook_bridge, 'needs_entry_policy_preflight', None)
-                probe_policy = getattr(hook_bridge, 'probe_entry_policy', None)
-                probe = {}
-                try:
-                    if callable(needs_preflight) and needs_preflight(
-                        board, current_role['host'], res['worker_sid'], root_session_id=root_sid,
-                    ):
-                        archive_preflight_retried = True
-                        if callable(probe_policy):
-                            probe = probe_policy(
-                                board, provider=current_role['host'], session_id=res['worker_sid'],
-                                root_session_id=root_sid, role_id=current_role['id'], cwd=gate_cwd,
-                                prompt=turn_user_text or user_goal, archive_mode='coordinator_write',
-                                is_coordinator=True, model=current_role.get('model') or '',
-                            )
-                except Exception:
-                    pass  # The optional archive bridge may be unavailable.
-                if isinstance(probe, dict) and (archive_context := (
-                    probe.get('context') or probe.get('block') or probe.get('stop_reason')
-                )):
-                    deferred_orders = '\n'.join(
-                        f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
-                    )
-                    current_prompt = (
-                        '派单前补取到以下问题档案上下文。若需要确认绑定，请先调用结构化提问工具完成确认，'
-                        '再重新发出委派。若无需确认，请结合档案上下文继续派单。\n\n'
-                        f'问题档案上下文：\n{archive_context}\n\n'
-                        f'本次暂缓的工单：\n{deferred_orders}'
-                    )
-                    step_harness_override = active_override
-                    continue
+            deferred_orders = '\n'.join(
+                f"- @{target['mention']}：{brief[:280]}" for target, brief, *_ in delegations
+            )
+            archive_retry_prompt = _maybe_archive_entry_preflight(
+                res, deferred_orders=deferred_orders, closing=False,
+            )
+            if archive_retry_prompt:
+                current_prompt = archive_retry_prompt
+                step_harness_override = active_override
+                continue
             feedback_blocks = []
             resumed_first_handoff_logged = False
             prelogged_indices = set()
