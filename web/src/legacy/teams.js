@@ -2343,6 +2343,7 @@ function decorateTeamStepSummary(summary, item) {
     const mtag = document.createElement('span');
     mtag.className = 'msg-team-model-tag';
     mtag.textContent = hostModelText;
+    mtag.title = hostModelText;
     summary.append(mtag);
   }
 
