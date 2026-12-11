@@ -160,7 +160,7 @@ def _sync_antigravity_file_entry(board, cache_key, path):
             entry.update(
                 offset=0, items=[], pending_questions=None,
                 daemon_task_ids=set(), last_step_ts=0.0, last_reply_tool_less=False,
-                pending_calls=[], generic_idx=0,
+                pending_calls=[], generic_idx=0, in_scheduled_turn=False,
             )
             entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
@@ -375,6 +375,8 @@ def read_antigravity_transcript(board, session_id):
                 msg['reply_source'] = 'cli' if is_cli else 'app'
             if item.get('workflow_trigger'):
                 msg['workflow_trigger'] = True
+            if item.get('scheduled_turn'):
+                msg['scheduled_turn'] = True
             if item.get('request_id'):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)

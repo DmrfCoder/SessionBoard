@@ -14201,6 +14201,11 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             if msg.get('kind') == 'compaction':
                 projected.append(msg)
                 continue
+            if msg.get('scheduled_turn'):
+                external_turn = False
+                if _timestamp_epoch(msg.get('timestamp')) >= prefix['baseline_at']:
+                    projected.append(msg)
+                continue
             if msg.get('role') == 'user':
                 external_turn = bool(
                     msg.get('workflow_trigger') and msg.get('request_id') not in known_requests

@@ -415,6 +415,37 @@ class WorkflowHTTPTests(TestCase):
             '2026-12-01T16:44:15+08:00', '2026-12-01T08:44:20Z',
         ])
 
+    def test_antigravity_scheduled_turns_are_projected_after_baseline(self):
+        self.board.sessions[SID]['provider'] = 'antigravity'
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
+        teams.enable_team_session(SID, cfg)
+        baseline = datetime(2026, 12, 4, 6, 4, tzinfo=timezone.utc).timestamp()
+        with patch.object(teams.time, 'time', return_value=baseline):
+            teams.append_ledger_entry(SID, 'role_reply', '已导入的旧日报', meta={
+                'imported_baseline': True,
+                'single_model_message': {'role': 'assistant', 'text': '已导入的旧日报', 'timestamp': baseline - 120},
+            })
+        with patch.object(teams.time, 'time', return_value=baseline + 100):
+            teams.append_ledger_entry(SID, 'role_reply', '编队账本答复')
+        raw = {'messages': [
+            {'role': 'assistant', 'text': '已导入的旧日报', 'timestamp': baseline - 120, 'scheduled_turn': True},
+            {'role': 'user', 'text': '外部节点触发', 'timestamp': baseline + 15, 'workflow_trigger': True},
+            {'role': 'assistant', 'text': '外部节点答复', 'timestamp': baseline + 30},
+            {'role': 'assistant', 'text': '定时任务进度', 'timestamp': baseline + 60,
+             'scheduled_turn': True, 'phase': 'commentary'},
+            {'role': 'assistant', 'text': '定时日报', 'timestamp': baseline + 120,
+             'scheduled_turn': True, 'phase': 'final_answer'},
+            {'role': 'assistant', 'text': '未标记的原生答复', 'timestamp': baseline + 130},
+            {'role': 'user', 'text': '普通消息', 'timestamp': baseline + 140},
+            {'role': 'assistant', 'text': '普通编队答复', 'timestamp': baseline + 150},
+        ]}
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=raw):
+            result = team_orchestrator.read_team_transcript(self.board, SID)['messages']
+        self.assertEqual([msg['text'] for msg in result], [
+            '已导入的旧日报', '外部节点触发', '外部节点答复', '定时任务进度', '编队账本答复', '定时日报',
+        ])
+        self.assertEqual(result[-1]['phase'], 'final_answer')
+
     def test_workflow_hook_policy_reaches_all_four_http_entrypoints(self):
         hooks = {
             'codex': ('/internal/board-hooks', {
