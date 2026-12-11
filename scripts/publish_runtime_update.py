@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -201,14 +202,23 @@ def build_signed_runtime_release(
     }
 
 
-def publish_to_remote(out_dir: Path, remote_target: str, *, archive_name: str) -> None:
-    """Upload archive first, then atomically replace `latest.json` on the remote release host."""
+def publish_to_remote(out_dir: Path, remote_target: str, *, archive_name: str, dmg_path: Path | None = None) -> None:
+    """Upload archive (and optional DMG) first, then atomically replace `latest.json` on the remote host."""
     remote = remote_target.rstrip('/')
     host, remote_dir = remote.split(':', 1)
-    subprocess.run(['ssh', host, f'mkdir -p {remote_dir}'], check=True)
-    subprocess.run(['rsync', '-az', str(out_dir / archive_name), f'{remote}/{archive_name}'], check=True)
-    subprocess.run(['rsync', '-az', str(out_dir / 'latest.json'), f'{remote}/.latest.json.tmp'], check=True)
-    subprocess.run(['ssh', host, f'mv -f {remote_dir}/.latest.json.tmp {remote_dir}/latest.json'], check=True)
+    q_dir = shlex.quote(remote_dir)
+    subprocess.run(['ssh', host, f'mkdir -p {q_dir} && chmod 0755 {q_dir}'], check=True)
+    rsync_base = ['rsync', '-az', '--chmod=F0644,D0755']
+    subprocess.run([*rsync_base, str(out_dir / archive_name), f'{remote}/{archive_name}'], check=True)
+    if dmg_path is not None:
+        dmg_file = Path(dmg_path).resolve()
+        if not dmg_file.is_file():
+            raise FileNotFoundError(f'DMG file not found: {dmg_file}')
+        q_name = shlex.quote(dmg_file.name)
+        subprocess.run([*rsync_base, str(dmg_file), f'{remote}/{dmg_file.name}'], check=True)
+        subprocess.run(['ssh', host, f'ln -sfn {q_name} {q_dir}/Tower-latest.dmg'], check=True)
+    subprocess.run([*rsync_base, str(out_dir / 'latest.json'), f'{remote}/.latest.json.tmp'], check=True)
+    subprocess.run(['ssh', host, f'mv -f {q_dir}/.latest.json.tmp {q_dir}/latest.json'], check=True)
 
 
 def main(argv=None) -> int:
@@ -223,6 +233,7 @@ def main(argv=None) -> int:
     parser.add_argument('--min-python-version', default='3.11')
     parser.add_argument('--cdn-base', default=DEFAULT_CDN_BASE)
     parser.add_argument('--dmg-url', default='')
+    parser.add_argument('--dmg', type=Path, default=None)
     parser.add_argument('--notes', default='')
     parser.add_argument('--out', type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument('--publish-remote', default='')
@@ -250,8 +261,15 @@ def main(argv=None) -> int:
             notes=args.notes,
         )
         if args.publish_remote:
-            publish_to_remote(args.out, args.publish_remote, archive_name=Path(res['archive_path']).name)
+            publish_to_remote(
+                args.out,
+                args.publish_remote,
+                archive_name=Path(res['archive_path']).name,
+                dmg_path=args.dmg,
+            )
             res['published_remote'] = args.publish_remote
+            if args.dmg is not None:
+                res['published_dmg'] = Path(args.dmg).name
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     parser.print_help()
