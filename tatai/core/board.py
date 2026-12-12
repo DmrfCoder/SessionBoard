@@ -2,6 +2,7 @@
 read/archive marks, restores them at start-up and persists them, plus the observation window."""
 from contextlib import nullcontext
 import copy
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 import json
 import logging
@@ -53,6 +54,7 @@ _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
 _INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
 _INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
 _LOG = logging.getLogger(__name__)
+CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 _PERSISTABLE_KEYS = (
     frozenset(observed_sessions.TEXT_FIELDS)
@@ -612,6 +614,8 @@ class Board(ThreadingHTTPServer):
 
     def __init__(self, address, handler):
         super().__init__(address, handler)
+        self._client_disconnect_count = 0
+        self._client_disconnect_lock = threading.Lock()
         self.booted_at = time.time()
         self.events = threading.Condition()
         self.event_seq = 0
@@ -2195,6 +2199,17 @@ class Board(ThreadingHTTPServer):
             self._peer_hub = None
         if hub is not None:
             hub.stop()
+
+    def record_client_disconnect(self):
+        with self._client_disconnect_lock:
+            self._client_disconnect_count += 1
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], CLIENT_DISCONNECT_ERRORS):
+            self.record_client_disconnect()
+            return
+        _LOG.exception('event=http_request_error at=%s client=%r',
+                       datetime.now(timezone.utc).isoformat(timespec='milliseconds'), client_address)
 
     def server_close(self):
         with self.lock:

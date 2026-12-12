@@ -22,7 +22,8 @@ Timeouts and error mapping (11.7): local service unreachable -> 502; no response
 ``body_idle_timeout`` (60 s), an event stream silent for ``stream_idle_timeout`` (60 s), or a local error mid-body
 -> CANCEL(timeout / internal_error). A non-event-stream body over 32 MiB -> CANCEL(message_too_large).
 
-Logs never contain the path, the query or any content: only method, status, byte counts and a device tag.
+Logs omit paths, queries and content. Request summaries use method, status, byte counts, elapsed time,
+response encoding, completion state and a device tag.
 """
 
 import http.client
@@ -36,7 +37,7 @@ import time
 
 from . import routes as routes_module
 from .constants import (
-    ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_HEADER_VALUE, MAX_RESPONSE_BODY, METHOD_NAMES,
+    ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_HEADER_VALUE, MAX_RESPONSE_BODY, METHODS, METHOD_NAMES,
     request_headers_for, response_headers_for,
 )
 from .session import BufferFull
@@ -45,6 +46,8 @@ from .wire import b64url_encode
 LOG = logging.getLogger('tatai.remote.forward')
 
 LOW_WATER = 64 * 1024
+_SLOW_REQUEST_MS = 1000
+_LARGE_RESPONSE_BYTES = 256 * 1024
 _ENCODING_TOKEN = r'(?:gzip|identity)(?: *; *q=(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?'
 _ACCEPT_ENCODING = re.compile(rf'{_ENCODING_TOKEN}(?: *, *{_ENCODING_TOKEN})*', re.IGNORECASE | re.ASCII)
 WRITE_METHODS = ('POST', 'PUT')
@@ -111,7 +114,7 @@ def response_headers(message, event_stream, version=1):
 class _Exchange:
     __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'share_scope', 'method', 'target', 'headers', 'body_length',
                  'body', 'queued', 'max_queued', 'writable', 'aborted', 'sock', 'lock', 'status', 'bytes_in',
-                 'bytes_out', 'event_stream', 'started', 'version')
+                 'bytes_out', 'event_stream', 'started', 'version', 'content_encoding', 'response_ended')
 
     def __init__(self, event):
         self.key = (event.conn_id, event.stream_id)
@@ -119,7 +122,7 @@ class _Exchange:
         self.stream_id = event.stream_id
         self.device_id = event.device_id
         self.share_scope = getattr(event, 'share_scope', None)
-        self.method = METHOD_NAMES.get(event.method, event.method) if isinstance(event.method, int) else event.method
+        self.method = method_name(event.method)
         self.target = event.path
         self.headers = list(event.headers)
         self.body_length = event.body_length
@@ -135,7 +138,10 @@ class _Exchange:
         self.status = None
         self.bytes_in = 0
         self.bytes_out = 0
-        self.event_stream = False
+        # A cancellation may arrive before the local service sends a Content-Type.
+        self.event_stream = self.method == 'GET' and self.target.partition('?')[0] == '/api/events'
+        self.content_encoding = 'identity'
+        self.response_ended = False  # END_STREAM accepted by the connector, on the connector thread
         self.started = time.monotonic()
 
     def abort(self):
@@ -212,12 +218,12 @@ class LocalForwarder:
                                                    self._capabilities(), self._routes)
         if not decision.allowed:
             self.refused += 1
-            LOG.info('remote request refused: method=%s status=%d reason=%s device=%s', method, decision.status,
-                     decision.reason, device_tag(event.device_id, share_scope))
+            LOG.info('remote request refused: method=%s status=%d reason=%s device=%s',
+                     method if method in METHODS else '-', decision.status, decision.reason,
+                     device_tag(event.device_id, share_scope))
             self._reply_error(event.conn_id, event.stream_id, decision.status)
             return
         exchange = _Exchange(event)
-        exchange.method = method
         self._exchanges[exchange.key] = exchange
         thread = threading.Thread(target=self._work, args=(exchange,), name='tatai-relay-forward', daemon=True)
         thread.start()
@@ -266,9 +272,10 @@ class LocalForwarder:
         connector = self._connector()
         try:
             if connector.respond(conn_id, stream_id, status, [('content-type', 'application/json; charset=utf-8')]):
-                connector.send_body(conn_id, stream_id, error_body(status), end_stream=True)
+                return connector.send_body(conn_id, stream_id, error_body(status), end_stream=True) is not False
         except (ValueError, BufferFull):
             pass
+        return False
 
     def _live(self, exchange):
         return not exchange.aborted.is_set() and self._exchanges.get(exchange.key) is exchange
@@ -287,7 +294,9 @@ class LocalForwarder:
             if not self._live(exchange):
                 return
             try:
-                self._connector().respond(exchange.conn_id, exchange.stream_id, status, headers, end_stream)
+                sent = self._connector().respond(exchange.conn_id, exchange.stream_id, status, headers, end_stream)
+                if end_stream and sent is not False:
+                    exchange.response_ended = True
             except ValueError:
                 exchange.abort()
         self._post(run)
@@ -295,7 +304,7 @@ class LocalForwarder:
     def _posted_error(self, exchange, status):
         def run():
             if self._live(exchange):
-                self._reply_error(exchange.conn_id, exchange.stream_id, status)
+                exchange.response_ended = self._reply_error(exchange.conn_id, exchange.stream_id, status)
         self._post(run)
 
     def _posted_body(self, exchange, data, end_stream):
@@ -306,7 +315,9 @@ class LocalForwarder:
                 return
             connector = self._connector()
             try:
-                connector.send_body(exchange.conn_id, exchange.stream_id, data, end_stream)
+                sent = connector.send_body(exchange.conn_id, exchange.stream_id, data, end_stream)
+                if end_stream and sent is not False:
+                    exchange.response_ended = True
             except (ValueError, BufferFull):
                 connector.cancel_stream(exchange.conn_id, exchange.stream_id, ErrorCode.INTERNAL_ERROR)
                 exchange.abort()
@@ -331,10 +342,17 @@ class LocalForwarder:
                 exchange.queued = 0
             exchange.aborted.set()
             self.completed += 1
-            LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s', exchange.method,
-                     exchange.status if exchange.status is not None else '-', exchange.bytes_in, exchange.bytes_out,
-                     int((time.monotonic() - exchange.started) * 1000),
-                     device_tag(exchange.device_id, exchange.share_scope))
+            elapsed_ms = int((time.monotonic() - exchange.started) * 1000)
+            status = exchange.status if exchange.status is not None else '-'
+            device = device_tag(exchange.device_id, exchange.share_scope)
+            aborted = not exchange.response_ended
+            LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s',
+                     exchange.method, status, exchange.bytes_in, exchange.bytes_out, elapsed_ms, device)
+            if not exchange.event_stream and (elapsed_ms >= _SLOW_REQUEST_MS
+                    or exchange.bytes_out >= _LARGE_RESPONSE_BYTES or (exchange.status or 0) >= 500 or aborted):
+                LOG.warning('remote request slow/large/aborted: method=%s status=%s in=%d out=%d ms=%d '
+                            'encoding=%s aborted=%s device=%s', exchange.method, status, exchange.bytes_in,
+                            exchange.bytes_out, elapsed_ms, exchange.content_encoding, str(aborted).lower(), device)
         self._post(run)
 
     # ----- worker thread --------------------------------------------------------------------------------------
@@ -380,8 +398,8 @@ class LocalForwarder:
             try:
                 connection.connect()
             except OSError:
-                exchange.status = 502
                 if not exchange.aborted.is_set():
+                    exchange.status = 502
                     self._posted_error(exchange, 502)
                 return
             with exchange.lock:
@@ -398,13 +416,13 @@ class LocalForwarder:
             try:
                 response = connection.getresponse()
             except socket.timeout:
-                exchange.status = 504
                 if not exchange.aborted.is_set():
+                    exchange.status = 504
                     self._posted_error(exchange, 504)
                 return
             except (OSError, http.client.HTTPException):
-                exchange.status = 502
                 if not exchange.aborted.is_set():
+                    exchange.status = 502
                     self._posted_error(exchange, 502)
                 return
             if exchange.aborted.is_set():
@@ -415,6 +433,7 @@ class LocalForwarder:
             exchange.status = status
             empty = response.length == 0 or status in (204, 304) or (100 <= status < 200)
             headers = response_headers(response.msg, exchange.event_stream, exchange.version)
+            exchange.content_encoding = next((value for name, value in headers if name == 'content-encoding'), 'identity')
             self._posted_respond(exchange, status, headers, empty)
             responded = True
             if not empty:
@@ -428,7 +447,8 @@ class LocalForwarder:
                     self._posted_error(exchange, 504)
         except Exception as exc:
             if not isinstance(exc, (OSError, http.client.HTTPException, ValueError)):
-                LOG.error('remote request failed: %s', type(exc).__name__)
+                LOG.error('remote request failed: method=%s aborted=unexpected_error device=%s', exchange.method,
+                          device_tag(exchange.device_id, exchange.share_scope))
             if not exchange.aborted.is_set():
                 if responded:
                     self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR)
@@ -481,7 +501,10 @@ class LocalForwarder:
             if exchange.aborted.is_set():
                 return
             if not data:
-                self._posted_body(exchange, b'', True)
+                if response.length:
+                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR)
+                else:
+                    self._posted_body(exchange, b'', True)
                 return
             total += len(data)
             exchange.bytes_out = total

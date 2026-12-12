@@ -1278,11 +1278,13 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 #messages .markdown .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img,#messages .process-content .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img,.preview-markdown .mermaid-preview-stage .mermaid-preview-trigger img.mermaid-preview-img{max-width:100%;max-height:none;width:auto;height:auto;border:0;background:transparent}
 
 .visual-html-stage{background:#fff}
-tower-visual-host{display:contents}
+tower-visual-host{display:block;width:100%}
+.visual-diagram-placeholder{min-height:220px}
 .visual-diagram-frame{display:block;width:100%;border:0;background:#fff}
 .visual-diagram-status{flex:1 0 100%;color:inherit}
 .lightbox.is-visual{padding:60px 0 0;touch-action:auto}
 .lightbox-visual{width:100%;height:100%;min-height:0}
+.lightbox-visual tower-visual-host{height:100%}
 .lightbox-visual .visual-diagram-frame{height:100%}
 
 .collapsible-output.is-collapsed{max-height:24em;overflow:hidden;position:relative}
@@ -10769,6 +10771,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   // web/src/visual/index.js
   var MIN_HEIGHT = 220;
   var MAX_HEIGHT = 720;
+  var SANDBOX_PATH = /^\/(?:[^?#]*\/)?visual-sandbox(?:-[0-9a-f]{16})?\.html$/;
+  var INVALID_SANDBOX_PATH = /\/\/|[\\\u0000-\u0020\u007f]|%(?:2f|5c|(?![0-9a-f]{2}))/i;
   var VISUAL_META_CSP = [
     "default-src 'none'",
     "script-src 'unsafe-inline'",
@@ -10783,7 +10787,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     "form-action 'none'",
     "base-uri 'none'"
   ].join("; ");
-  function visualFrameBridge(id, mode, minHeight, maxHeight) {
+  function visualFrameBridge(id, mode, minHeight, maxHeight, reportInitialHeight) {
     const send = window.parent.postMessage.bind(window.parent);
     if (mode === "lightbox") {
       window.addEventListener("keydown", (event) => {
@@ -10820,7 +10824,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const rootHeight = document.documentElement.scrollHeight;
       const rawHeight = Math.ceil(Math.max(bodyHeight, rootHeight > viewport ? rootHeight : 0));
       const height = Math.min(maxHeight, Math.max(minHeight, rawHeight));
-      if (height === lastSent) return;
+      if (height === lastSent) {
+        if (reportInitialHeight) send({ type: "tower-visual-height", id, height }, "*");
+        reportInitialHeight = false;
+        return;
+      }
+      reportInitialHeight = false;
       const viewportGrowth = previousReport ? viewport - previousReport.viewport : 0;
       const tracksViewport = viewportGrowth > 0 && rawHeight > previousReport.rawHeight && Math.abs(rawHeight - previousReport.rawHeight - viewportGrowth) <= 2;
       if (visited.has(height) || tracksViewport) {
@@ -10855,7 +10864,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       schedule();
     }, { once: true });
   }
-  function prepareVisualHtmlDocument(rawHtml, channelId, { mode = "chat", parser = new DOMParser() } = {}) {
+  function prepareVisualHtmlDocument(rawHtml, channelId, {
+    mode = "chat",
+    parser = new DOMParser(),
+    reportInitialHeight = false
+  } = {}) {
     const parsed = parser.parseFromString(rawHtml, "text/html");
     const roots = [parsed];
     while (roots.length) {
@@ -10875,7 +10888,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     referrer.content = "no-referrer";
     const bridge = parsed.createElement("script");
     const id = JSON.stringify(String(channelId)).replace(/</g, "\\u003c");
-    bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === "lightbox" ? "lightbox" : "chat")},${MIN_HEIGHT},${MAX_HEIGHT});`;
+    bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === "lightbox" ? "lightbox" : "chat")},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
     parsed.head.prepend(policy, referrer, bridge);
     return "<!doctype html>\n" + parsed.documentElement.outerHTML;
   }
@@ -11018,14 +11031,29 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       return invalid;
     }
   }
+  function resolveSandboxPath(doc2, basePath) {
+    const path = doc2?.querySelector?.('meta[name="board-visual-sandbox"]')?.content;
+    if (typeof path === "string" && SANDBOX_PATH.test(path) && !INVALID_SANDBOX_PATH.test(path)) {
+      const origin = "https://tower.invalid";
+      const url = new URL(path, origin);
+      if (url.origin === origin && url.pathname === path) return path;
+    }
+    const base2 = String(basePath).trim().replace(/^\/+|\/+$/g, "");
+    return `${base2 ? "/" + base2 : ""}/visual-sandbox.html`;
+  }
   function createVisualRenderer({
     window: win = globalThis,
     document: doc2 = win.document,
     basePath = pageBase(doc2),
-    initTimeoutMs = 1e4
+    sandboxUrl = resolveSandboxPath(doc2, basePath),
+    initTimeoutMs = 1e4,
+    maxActiveChatFrames = 8,
+    lazyRootMargin = "400px 0px"
   } = {}) {
     const frames = /* @__PURE__ */ new Map();
-    const base2 = String(basePath).trim().replace(/^\/+|\/+$/g, "");
+    const hosts = /* @__PURE__ */ new Map();
+    const activeChatFrames = /* @__PURE__ */ new Set();
+    let observer;
     let sequence = 0;
     let disposed = false;
     function receive(event) {
@@ -11044,10 +11072,19 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       } else if (state.sent && state.mode === "lightbox" && data.type === "tower-visual-escape") {
         state.onEscape?.();
       } else if (state.sent && state.mode === "chat" && data.type === "tower-visual-height" && Number.isFinite(data.height)) {
-        state.frame.height = String(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(data.height))));
+        const height = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(data.height)));
+        state.frame.height = String(height);
+        state.onHeight?.(height);
       }
     }
-    function attachFrame(container, rawHtml, { title, mode = "chat", onEscape, onError }) {
+    function attachFrame(container, rawHtml, {
+      title,
+      mode = "chat",
+      onEscape,
+      onError,
+      onHeight,
+      reportInitialHeight = false
+    }) {
       const id = win.crypto?.randomUUID?.() || `visual-${++sequence}-${Math.random().toString(36).slice(2)}`;
       const frame = doc2.createElement("iframe");
       frame.className = "visual-diagram-frame";
@@ -11058,6 +11095,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       function unmount() {
         if (!frames.delete(id)) return;
         win.clearTimeout(state.timer);
+        state.html = null;
         frame.remove();
         if (!frames.size) win.removeEventListener("message", receive);
       }
@@ -11067,23 +11105,71 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       let html;
       try {
-        html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser() });
+        html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser(), reportInitialHeight });
       } catch {
         onError?.();
-        return () => {
-        };
+        return null;
       }
-      const state = { frame, mode, html, onEscape, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
+      const state = { frame, mode, html, onEscape, onHeight, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
       if (!frames.size) win.addEventListener("message", receive);
       frames.set(id, state);
-      frame.src = `${base2 ? "/" + base2 : ""}/visual-sandbox.html#${id}`;
+      frame.src = `${sandboxUrl}#${id}`;
       container.append(frame);
       return unmount;
+    }
+    function showPlaceholder({ host, height }) {
+      host.classList.add("visual-diagram-placeholder");
+      if (height > MIN_HEIGHT) host.style.minHeight = `${height}px`;
+    }
+    function activate(state) {
+      const { host, rawHtml, options, lazy } = state;
+      state.unmount = attachFrame(host, rawHtml, {
+        ...options,
+        reportInitialHeight: state.height > MIN_HEIGHT,
+        onHeight(height) {
+          state.height = height;
+          if (host.style.minHeight) host.style.minHeight = "";
+        },
+        onError() {
+          host.remove();
+          options.onError?.();
+        }
+      });
+      if (!state.unmount || !lazy) return;
+      host.classList.remove("visual-diagram-placeholder");
+      activeChatFrames.add(state);
+    }
+    function releaseFrame(state) {
+      activeChatFrames.delete(state);
+      state.unmount?.();
+      state.unmount = null;
+    }
+    function updateVisibility(entries) {
+      if (disposed) return;
+      const entering = /* @__PURE__ */ new Set();
+      for (const entry of entries) {
+        const state = hosts.get(entry.target);
+        if (!state || !state.host.isConnected || entry.time < state.observedAt || state.intersecting === entry.isIntersecting) continue;
+        state.intersecting = entry.isIntersecting;
+        if (!state.intersecting) continue;
+        if (activeChatFrames.delete(state)) activeChatFrames.add(state);
+        else entering.add(state);
+      }
+      for (const state of entering) {
+        if (state.intersecting && hosts.has(state.host)) activate(state);
+      }
+      for (const state of activeChatFrames) {
+        if (activeChatFrames.size <= maxActiveChatFrames) break;
+        if (state.intersecting) continue;
+        showPlaceholder(state);
+        releaseFrame(state);
+      }
     }
     function mountHtml(container, rawHtml, options = {}) {
       if (disposed) return () => {
       };
-      if (!win.customElements || !win.HTMLElement) return attachFrame(container, rawHtml, options);
+      if (!win.customElements || !win.HTMLElement) return attachFrame(container, rawHtml, options) || (() => {
+      });
       const tag = "tower-visual-host";
       if (!win.customElements.get(tag)) {
         win.customElements.define(tag, class extends win.HTMLElement {
@@ -11096,17 +11182,25 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         });
       }
       const host = doc2.createElement(tag);
-      let unmount;
+      const lazy = (options.mode ?? "chat") === "chat" && typeof win.IntersectionObserver === "function";
+      const state = { host, rawHtml, options, lazy, height: MIN_HEIGHT };
       host.connectFrame = () => {
         if (disposed) return;
-        unmount = attachFrame(host, rawHtml, { ...options, onError() {
-          host.remove();
-          options.onError?.();
-        } });
+        hosts.set(host, state);
+        if (!lazy) {
+          activate(state);
+          return;
+        }
+        state.intersecting = false;
+        state.observedAt = win.performance?.now();
+        showPlaceholder(state);
+        observer ?? (observer = new win.IntersectionObserver(updateVisibility, { rootMargin: lazyRootMargin }));
+        observer.observe(host);
       };
       host.disconnectFrame = () => {
-        unmount?.();
-        unmount = void 0;
+        if (!hosts.delete(host)) return;
+        if (lazy) observer?.unobserve(host);
+        releaseFrame(state);
       };
       container.append(host);
       return () => host.remove();
@@ -11118,6 +11212,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       mountHtml,
       dispose() {
         disposed = true;
+        observer?.disconnect();
+        observer = void 0;
+        for (const state of hosts.values()) releaseFrame(state);
+        hosts.clear();
         for (const state of frames.values()) state.unmount();
       }
     };
@@ -33969,7 +34067,18 @@ const inflightPrefetches=new Map();
 const pendingCompletedPrefetches=new Set();
 const CONVERSATION_PREFETCH_LIMIT=32;
 const RECENT_HISTORY_PREFETCH_LIMIT=24;
+const REMOTE_PREFETCH_LIMIT=2;
+const REMOTE_PREFETCH_CONCURRENCY=1;
+const LOCAL_PREFETCH_CONCURRENCY=2;
 let prefetchEpoch=null,prefetchAgain=false;
+
+function isRemoteBoardTransport(){
+  return typeof Tatai!=='undefined'&&Boolean(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.())
+}
+
+function foregroundMessagesBusy(){
+  return typeof messagesBusy==='undefined'?null:messagesBusy
+}
 
 function prefetchComputerEpoch(){
   return typeof currentComputerEpoch==='function'?currentComputerEpoch():''
@@ -33984,12 +34093,18 @@ function findInflightPrefetch(id,stamp){
   return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
 }
 
-function prefetchSession(task,{scheduled=false}={}){
+function canPrefetchRemoteDelta(task,cached){
+  return !!messageCache.openedAt?.(task.session_id)&&cached?.revision>=0
+    &&!!cached.messages?.length&&cached.stamp!==task.content_stamp
+}
+
+function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true}={}){
   const id=task.session_id,stamp=task.content_stamp;
   const inflight=findInflightPrefetch(id,stamp);
   if(inflight)return inflight.promise;
   const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
+  if(incrementalOnly&&!canPrefetchRemoteDelta(task,peeked))return;
   if(peeked&&peeked.stamp===stamp&&peeked.revision>=0&&peeked.source===effectiveMessageCacheSource(peeked.source,source))return;
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
@@ -34002,12 +34117,13 @@ function prefetchSession(task,{scheduled=false}={}){
     try{
       const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
         :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),null,messageCacheWaitMs());
-      if(!isCurrent()||(cached?.stamp===stamp&&cached.revision>=0))return null;
+      if(!isCurrent()||!canRequest()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
       let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
       if(!isCurrent())return null;
       let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
+        if(incrementalOnly||!canRequest())return null;
         data=await fetchBoardJson(conversationMessagesPath(id,0));
         if(!isCurrent())return null;
         merged=mergeMessages([],data)
@@ -34065,14 +34181,24 @@ async function prefetchConversations(completedIds=[]){
   prefetching=true;
   try{
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
+    const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
+    const remote=isRemoteBoardTransport();
+    const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     do{
       prefetchAgain=false;
       await messageCache.syncSources?.(tasks);
+      // Desktop auto-selection starts its message request synchronously, without returning it.
+      while(canContinue()&&foregroundMessagesBusy())await foregroundMessagesBusy();
       if(!canContinue())break;
       if(prefetchAgain)continue;
       const byPriority=[[],[],[]];
       for(const task of tasks){
         if(!task?.session_id||task.session_id===selected||task.board_archived||!task.content_stamp)continue;
+        if(remote){
+          const cached=messageCache.peek?.(task.session_id);
+          if(canPrefetchRemoteDelta(task,cached))byPriority[0].push(task);
+          continue
+        }
         const priority=prefetchPriority(task);
         if(priority!==3||task.status==='completed')byPriority[priority-1].push(task);
       }
@@ -34085,23 +34211,25 @@ async function prefetchConversations(completedIds=[]){
       byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
       byPriority[2].splice(RECENT_HISTORY_PREFETCH_LIMIT);
       // Cap the window before checking freshness, so warm entries keep their slots across polls.
-      let remaining=CONVERSATION_PREFETCH_LIMIT;
+      let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
       for(const [priority,group] of byPriority.entries()){
         if(priority===1)remaining=Math.min(remaining,messageCache.prefetchSlots?.(activeConversationCacheScope())??remaining);
-        if(!remaining||!canContinue())break;
+        if(!remaining||!canRequest())break;
         const batch=group.slice(0,remaining);
         remaining-=batch.length;
         let next=0;
         async function worker(){
-          while(next<batch.length&&canContinue()){
+          while(next<batch.length&&canRequest()){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
-            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task,{scheduled:true})
+            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived){
+              await prefetchSession(task,{scheduled:true,incrementalOnly:remote,canRequest});
+            }
           }
         }
-        await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
+        await Promise.all(Array.from({length:Math.min(concurrency,batch.length)},worker));
       }
-    }while(canContinue()&&prefetchAgain)
+    }while(canRequest()&&prefetchAgain&&!remote)
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 
@@ -35392,7 +35520,6 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
     if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
       renderRelayConnectionStatus('online')
     }
-    prefetchConversations(completedChanges);
     const firstSession=!selected&&!draft&&(
       ordinary.find(task=>!task.is_draft_creating)||tasks.find(task=>!task.is_draft_creating)
     );
@@ -35430,6 +35557,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     }
+    if(!staleComputer()&&!paused())void prefetchConversations(completedChanges);
   }catch(e){
     showRefreshError()
   }

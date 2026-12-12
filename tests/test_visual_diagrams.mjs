@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -58,10 +59,18 @@ test('closes unclosed svg and html-visual fences when followed by trailing markd
   );
 });
 
-test('includes the exact launcher in the prefixed static shell', async () => {
-  const { files } = await buildShell({ basePath: '/tower' });
-  assert.equal(files.get('visual-sandbox.html').toString(), file('assets/visual-sandbox.html'));
-  assert.match(files.get('index.html').toString(), /name="board-base-path" content="\/tower"/);
+const visualLauncher = Buffer.from(file('assets/visual-sandbox.html'));
+const visualLauncherName = `visual-sandbox-${createHash('sha256').update(visualLauncher).digest('hex').slice(0, 16)}.html`;
+
+test('includes byte-identical legacy and hashed launchers and declares the hashed path', async () => {
+  for (const basePath of ['', '/tower']) {
+    const { files } = await buildShell({ basePath });
+    assert.deepEqual(files.get('visual-sandbox.html'), visualLauncher);
+    assert.deepEqual(files.get(visualLauncherName), visualLauncher);
+    const html = files.get('index.html').toString();
+    assert.ok(html.includes(`<meta name="board-visual-sandbox" content="${basePath}/${visualLauncherName}">\n  <title>Tower</title>`));
+    assert.equal(html.includes('name="board-base-path"'), Boolean(basePath));
+  }
 });
 
 test('renderer binds messages to the opaque frame and channel, sends once, and discards late messages', () => {
@@ -432,8 +441,10 @@ async function openChromium(t, executable) {
 
 const browser = cachedChromium();
 test('real opaque sandbox renders visual cards and prevents viewport feedback', { skip: !browser && 'No isolated Chromium binary' }, async t => {
-  const launcher = file('assets/visual-sandbox.html');
-  const sandboxPath = '/tower/visual-sandbox-c0ffee1234567890.html';
+  const { files: shellFiles } = await buildShell({ basePath: '/tower' });
+  const launcher = shellFiles.get(visualLauncherName).toString();
+  const sandboxMeta = shellFiles.get('index.html').toString().match(/<meta name="board-visual-sandbox" content="([^"]+)">/);
+  const sandboxPath = sandboxMeta[1];
   let sandboxRequests = 0;
   const lightbox = file('web/src/index.html').match(/<div class="lightbox" .*?<\/div><\/div>(?=<div class="file-preview-modal")/)[0];
   const css = file('web/src/styles/ui-polish.css') + `
@@ -468,7 +479,7 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
     }
     response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': "style-src 'self'" }).end(`<!doctype html>
       <link rel="stylesheet" href="/fixture.css">
-      <meta name="board-visual-sandbox" content="${sandboxPath}">
+      ${sandboxMeta[0]}
       <section id="card"></section>${lightbox}
       <script src="/marked.js"></script><script src="/purify.js"></script>
       <script>const $=id=>document.getElementById(id), draft=true, uiText=(key,fallback)=>fallback;
