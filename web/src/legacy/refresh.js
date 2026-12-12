@@ -165,7 +165,6 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
     if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
       renderRelayConnectionStatus('online')
     }
-    prefetchConversations(completedChanges);
     const firstSession=!selected&&!draft&&(
       ordinary.find(task=>!task.is_draft_creating)||tasks.find(task=>!task.is_draft_creating)
     );
@@ -203,6 +202,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     }
+    if(!staleComputer()&&!paused())void prefetchConversations(completedChanges);
   }catch(e){
     showRefreshError()
   }

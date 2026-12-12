@@ -228,7 +228,18 @@ const inflightPrefetches=new Map();
 const pendingCompletedPrefetches=new Set();
 const CONVERSATION_PREFETCH_LIMIT=32;
 const RECENT_HISTORY_PREFETCH_LIMIT=24;
+const REMOTE_PREFETCH_LIMIT=2;
+const REMOTE_PREFETCH_CONCURRENCY=1;
+const LOCAL_PREFETCH_CONCURRENCY=2;
 let prefetchEpoch=null,prefetchAgain=false;
+
+function isRemoteBoardTransport(){
+  return typeof Tatai!=='undefined'&&Boolean(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.())
+}
+
+function foregroundMessagesBusy(){
+  return typeof messagesBusy==='undefined'?null:messagesBusy
+}
 
 function prefetchComputerEpoch(){
   return typeof currentComputerEpoch==='function'?currentComputerEpoch():''
@@ -243,12 +254,18 @@ function findInflightPrefetch(id,stamp){
   return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
 }
 
-function prefetchSession(task,{scheduled=false}={}){
+function canPrefetchRemoteDelta(task,cached){
+  return !!messageCache.openedAt?.(task.session_id)&&cached?.revision>=0
+    &&!!cached.messages?.length&&cached.stamp!==task.content_stamp
+}
+
+function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true}={}){
   const id=task.session_id,stamp=task.content_stamp;
   const inflight=findInflightPrefetch(id,stamp);
   if(inflight)return inflight.promise;
   const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
+  if(incrementalOnly&&!canPrefetchRemoteDelta(task,peeked))return;
   if(peeked&&peeked.stamp===stamp&&peeked.revision>=0&&peeked.source===effectiveMessageCacheSource(peeked.source,source))return;
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
@@ -261,12 +278,13 @@ function prefetchSession(task,{scheduled=false}={}){
     try{
       const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
         :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),null,messageCacheWaitMs());
-      if(!isCurrent()||(cached?.stamp===stamp&&cached.revision>=0))return null;
+      if(!isCurrent()||!canRequest()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
       let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
       if(!isCurrent())return null;
       let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
+        if(incrementalOnly||!canRequest())return null;
         data=await fetchBoardJson(conversationMessagesPath(id,0));
         if(!isCurrent())return null;
         merged=mergeMessages([],data)
@@ -324,14 +342,24 @@ async function prefetchConversations(completedIds=[]){
   prefetching=true;
   try{
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
+    const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
+    const remote=isRemoteBoardTransport();
+    const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     do{
       prefetchAgain=false;
       await messageCache.syncSources?.(tasks);
+      // Desktop auto-selection starts its message request synchronously, without returning it.
+      while(canContinue()&&foregroundMessagesBusy())await foregroundMessagesBusy();
       if(!canContinue())break;
       if(prefetchAgain)continue;
       const byPriority=[[],[],[]];
       for(const task of tasks){
         if(!task?.session_id||task.session_id===selected||task.board_archived||!task.content_stamp)continue;
+        if(remote){
+          const cached=messageCache.peek?.(task.session_id);
+          if(canPrefetchRemoteDelta(task,cached))byPriority[0].push(task);
+          continue
+        }
         const priority=prefetchPriority(task);
         if(priority!==3||task.status==='completed')byPriority[priority-1].push(task);
       }
@@ -344,23 +372,25 @@ async function prefetchConversations(completedIds=[]){
       byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
       byPriority[2].splice(RECENT_HISTORY_PREFETCH_LIMIT);
       // Cap the window before checking freshness, so warm entries keep their slots across polls.
-      let remaining=CONVERSATION_PREFETCH_LIMIT;
+      let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
       for(const [priority,group] of byPriority.entries()){
         if(priority===1)remaining=Math.min(remaining,messageCache.prefetchSlots?.(activeConversationCacheScope())??remaining);
-        if(!remaining||!canContinue())break;
+        if(!remaining||!canRequest())break;
         const batch=group.slice(0,remaining);
         remaining-=batch.length;
         let next=0;
         async function worker(){
-          while(next<batch.length&&canContinue()){
+          while(next<batch.length&&canRequest()){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
-            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task,{scheduled:true})
+            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived){
+              await prefetchSession(task,{scheduled:true,incrementalOnly:remote,canRequest});
+            }
           }
         }
-        await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
+        await Promise.all(Array.from({length:Math.min(concurrency,batch.length)},worker));
       }
-    }while(canContinue()&&prefetchAgain)
+    }while(canRequest()&&prefetchAgain&&!remote)
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 
