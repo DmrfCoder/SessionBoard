@@ -5,7 +5,14 @@ Each route is one branch of the if/elif chain the do_* method had before (backen
 moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass, field
 import faulthandler
+import gzip
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import logging
@@ -39,7 +46,7 @@ from tatai.core import archive_bridge, runtime_updater, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
-from tatai.core.events import content_stamp, worktree_view_inputs
+from tatai.core.events import board_signature, content_stamp, worktree_view_snapshot
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
@@ -69,8 +76,8 @@ from tatai.web.handlers.sessions import load_custom_titles, load_ui_preferences,
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
-    APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
-    VISUAL_SANDBOX_HTML,
+    APPLE_TOUCH_ICON_PNG, FAVICON_ICO, LOCAL_PAGE_BYTES, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML,
+    MERMAID_FRAME_JS, VENDOR_SCRIPTS, VISUAL_SANDBOX_HASHED_NAME, VISUAL_SANDBOX_HTML,
 )
 from tatai.web.summary import get_service_activity, get_summary, post_internal_update_check
 
@@ -123,7 +130,7 @@ RUNTIME = None
 def get_page(self, path, match):
     self.send_bytes(
         200,
-        PAGE.encode('utf-8'),
+        LOCAL_PAGE_BYTES,
         'text/html; charset=utf-8',
         extra_headers={
             'X-Frame-Options': 'DENY',
@@ -250,11 +257,12 @@ def get_mermaid_frame(self, path, match):
 
 def get_visual_sandbox(self, path, match):
     origins = _frame_origins(self.server.server_port, self.headers.get('Host', ''))
+    versioned = path.rsplit('/', 1)[-1] == VISUAL_SANDBOX_HASHED_NAME
     self.send_bytes(
         200,
         VISUAL_SANDBOX_HTML,
         'text/html; charset=utf-8',
-        cache='no-cache',
+        cache='public, max-age=31536000, immutable' if versioned else 'no-cache',
         extra_headers={
             'Content-Security-Policy': VISUAL_SANDBOX_CSP.format(origins=origins),
             'X-Frame-Options': 'SAMEORIGIN',
@@ -460,7 +468,8 @@ def _notify_board_changed(server):
         bump()
 
 
-def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False, include_questions=False, slim=False):
+def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False,
+                          include_questions=False, slim=False, readonly=None, project_roots=None):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -478,9 +487,11 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
     agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
-    store = worktree.worktree_store(server)
-    readonly = storage.get_all_session_prefs(store.data_dir, 'worktree')
-    records, deployments, children, integrators, conflicts = worktree_view_inputs(server, session_id=session_id)
+    if readonly is None:
+        readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
+    records, deployments, children, integrators, conflicts, wt_snapshot = worktree_view_snapshot(
+        server, session_id=session_id,
+    )
     with server.lock:
         launches = worktree._deployment_launches_locked(server)
         if prune_children:
@@ -585,12 +596,12 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         if task['provider'] == 'claude':
             stop_ts = claude_stop_requests.get(native_sid)
             task['stop_requested'] = stop_ts is not None
-            task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+            task['stop_stalled'] = _stop_is_stalled(stop_ts, time.time())
             task['needs_approval'] = False
         elif task['provider'] == 'antigravity':
             stop_ts = antigravity_stop_requests.get(native_sid)
             task['stop_requested'] = stop_ts is not None
-            task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+            task['stop_stalled'] = _stop_is_stalled(stop_ts, time.time())
             task['needs_approval'] = False
         elif task['provider'] == 'codex':
             state = followups.get(native_sid)
@@ -601,12 +612,12 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             task['needs_approval'] = True
         team_info = tpub = None
         if sid in team_ids or sid in history_ids:
-            team_info = teams.get_team_session(sid)
+            team_info = teams.get_team_session(sid, copy_result=False)
             tpub = teams.serialize_team_session(team_info, slim=slim)
             if team_info and tpub is None:
                 task['has_team_resume_config'] = True
                 if not slim:
-                    task['team_resume_config'] = team_info['config']
+                    task['team_resume_config'] = deepcopy(team_info['config'])
             if tpub:
                 task['team'] = tpub
                 if tpub.get('status') != 'running' and task.get('status') == 'running':
@@ -681,7 +692,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
         if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
             task['supports_mid_turn_followup'] = False
-    worktree.annotate_sessions(server, sessions, records=records, readonly=readonly)
+    worktree.annotate_sessions(server, sessions, records=records, readonly=readonly, snapshot=wt_snapshot)
     for task in summaries:
         sid = task['session_id']
         if task.get('worktree_conflict_running'):
@@ -697,7 +708,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         dict(task, cwd=task['worktree']['repo_root']) if task['worktree'] else task
         for task in sessions
     ]
-    project_groups.apply(grouping, codex_project_roots())
+    project_groups.apply(grouping, codex_project_roots() if project_roots is None else project_roots)
     for task, grouped in zip(sessions, grouping):
         task.update(project_root=grouped['project_root'], project_name=grouped['project_name'])
     return summaries
@@ -737,18 +748,172 @@ def _with_session_summary(handler, body, *, server=None):
     return body
 
 
-def get_sessions(self, path, match):
-    backfill_claude_effort(self.server)
-    principal = self.current_principal()
-    include_questions = principal.authenticated and principal.kind != 'share_guest'
-    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
-    sessions = _session_summary_rows(
-        self.server, is_local=self.from_local_browser(), prune_children=True,
-        include_questions=include_questions, slim='full' not in query.get('detail', ()),
+_SESSIONS_CACHE_LIMIT = 16
+
+
+@dataclass
+class _SessionsResponse:
+    fingerprint: bytes
+    encoded: bytes
+    etag: str
+    compressed: bytes | None = None
+    compression_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+
+def _stop_is_stalled(timestamp, now):
+    return type(timestamp) in (int, float) and now - timestamp >= 8.0
+
+
+def _session_question_cache_state(server, followups, tasks, antigravity_transcripts):
+    bridges = []
+    for sid, state in followups.items():
+        bridge = state.get('bridge')
+        if _is_app_bridge(bridge):
+            bridges.append((sid, _pending_bridge_questions(bridge), bool(bridge.can_steer()),
+                            bool(getattr(bridge, 'waiting_on_approval', False)),
+                            bool(getattr(bridge, '_open_approvals', None))))
+    cache = getattr(getattr(server, 'questions', None), 'cache', None)
+    cached = cache.copy() if isinstance(cache, dict) else {}
+    deadline = time.monotonic() - 2
+    expired = False
+    results = {}
+    for sid, (checked_at, result) in cached.items():
+        task = tasks.get(sid, {})
+        # A cache hit must never suppress QuestionService's next desktop IPC poll.
+        if result.get('pending') or task.get('needs_input') or task.get('awaiting_question') or task.get('awaiting') == 'question':
+            expired |= checked_at <= deadline
+            results[sid] = result
+    waits = []
+    for queue in (claude_waits(server), antigravity_waits(server)):
+        waits.append([
+            (sid, [(t['id'], t['kind'], t['deadline'], t['detail']) for t in queue.pending(sid)])
+            for sid in sorted(queue.pending_session_ids())
+        ])
+    desktop_questions = [
+        (sid, _build_session_questions_for_sid(server, sid, task, None, antigravity_transcripts.get(sid)))
+        for sid, task in tasks.items()
+        if task.get('provider') == 'antigravity'
+        and (task.get('status') == 'running' or task.get('desktop_awaiting_question'))
+    ]
+    return (bridges, results, waits, desktop_questions), expired
+
+
+def _session_list_inputs(server, include_known_computers):
+    from tatai.core import teams
+
+    # Prune even on conditional requests. A continuation can reappear in a host scan.
+    child_ids = cli_continuations.all_child_ids()
+    with server.lock:
+        pruned_children = child_ids.intersection(server.sessions)
+        for sid in pruned_children:
+            server.sessions.pop(sid, None)
+        state = _board_state(server)
+        tasks = {sid: dict(task) for sid, task in server.sessions.items()}
+        followups = {sid: dict(row) for sid, row in _board_dict(state, 'followups').items()
+                     if isinstance(row, dict)}
+        extra_state = {name: dict(_board_dict(state, name)) for name in (
+            'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
+            'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
+        )}
+        _, deploy_results, _ = worktree._main_deploy_state(server)
+        deploy_results = dict(deploy_results)
+    now = time.time()
+    stalled = tuple(
+        sorted(sid for sid, ts in extra_state[name].items() if _stop_is_stalled(ts, now))
+        for name in ('claude_stop_requests', 'antigravity_stop_requests')
     )
-    installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
-    ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
-    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts, 'ui_preferences': ui_prefs})
+    questions, expired_questions = _session_question_cache_state(
+        server, followups, tasks, extra_state['antigravity_transcripts'],
+    )
+    signature = board_signature(server)
+    wt_cache = getattr(server, '_worktree_snapshot_cache', None)
+    wt_generation = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
+    readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
+    project_roots = codex_project_roots()
+    payload = {
+        'booted_at': server.booted_at, 'relay_connected': relay_connected(), 'trae': session_hosts.status(),
+        'claude': claude_status(server), 'antigravity': antigravity_status(server),
+        'installed_hosts': _installed_hosts_map(server, sessions=[]),
+        'ui_preferences': load_ui_preferences(server, include_known_computers=include_known_computers),
+    }
+    # The SSE signature covers transcript/ledger changes. The list also exposes
+    # metadata and runtime controls that may change without changing a transcript.
+    fingerprint = sha256(repr((
+        signature, tasks, followups, extra_state, stalled, deploy_results, cli_continuations.all_continuations(),
+        questions, readonly, wt_generation, teams._db_fingerprint(teams._db_file()),
+        project_roots, antigravity_mid_turn_bridge_ready(server, probe_direct=False), payload,
+    )).encode('utf-8')).digest()
+    return fingerprint, readonly, project_roots, payload, not (pruned_children or expired_questions)
+
+
+def _encode_sessions(fingerprint, payload):
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    return _SessionsResponse(fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"')
+
+
+def _send_sessions_response(handler, entry):
+    # Import lazily because Handler imports the route table.
+    from tatai.web.handler import GZIP_MIN_BYTES, _accepts_gzip, _etag_matches
+
+    headers = {'Vary': 'Accept-Encoding'}
+    if _etag_matches(handler.headers.get('If-None-Match'), entry.etag):
+        handler._send_not_modified(entry.etag, 'no-store', headers)
+        return
+    headers['ETag'] = entry.etag
+    encoded = entry.encoded
+    if len(encoded) >= GZIP_MIN_BYTES and _accepts_gzip(handler.headers):
+        with entry.compression_lock:
+            if entry.compressed is None:
+                entry.compressed = gzip.compress(encoded, compresslevel=5, mtime=0)
+            encoded = entry.compressed
+        headers['Content-Encoding'] = 'gzip'
+    handler.send_bytes(200, encoded, 'application/json; charset=utf-8', extra_headers=headers)
+
+
+def get_sessions(self, path, match):
+    server = self.server
+    backfill_claude_effort(server)
+    principal = self.current_principal()
+    is_local = self.from_local_browser()
+    include_questions = principal.authenticated and principal.kind != 'share_guest'
+    include_known_computers = _can_sync_known_computers(self)
+    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
+    slim = 'full' not in query.get('detail', ())
+    partition = (is_local, include_questions, include_known_computers, slim, principal.kind, principal.authenticated)
+    cache_lock = vars(server).setdefault('_sessions_cache_lock', threading.Lock())
+    cache = vars(server).setdefault('_sessions_cache', OrderedDict())
+    fingerprint, readonly, roots, payload, cacheable = _session_list_inputs(server, include_known_computers)
+    with cache_lock:
+        previous = cache.get(partition)
+        hit = cacheable and previous is not None and previous.fingerprint == fingerprint
+        if hit:
+            cache.move_to_end(partition)
+    if hit:
+        _send_sessions_response(self, previous)
+        return
+
+    sessions = _session_summary_rows(
+        server, is_local=is_local, include_questions=include_questions, slim=slim,
+        readonly=readonly, project_roots=roots,
+    )
+    observed_hosts = {task.get('provider') or 'codex' for task in sessions}
+    installed_hosts = {host: available or host in observed_hosts for host, available in payload['installed_hosts'].items()}
+    # Retain the send_json field order so existing ETags correspond to the same bytes.
+    payload = {'booted_at': payload.pop('booted_at'), 'sessions': sessions, **payload, 'installed_hosts': installed_hosts}
+    if getattr(self, 'headers', None) is None:
+        self.send_json(200, payload)
+        return
+    entry = _encode_sessions(fingerprint, payload)
+    if cacheable:
+        latest, _, _, _, still_cacheable = _session_list_inputs(server, include_known_computers)
+        if still_cacheable and latest == fingerprint:
+            with cache_lock:
+                if cache.get(partition) is previous:
+                    cache[partition] = entry
+                    cache.move_to_end(partition)
+                    if len(cache) > _SESSIONS_CACHE_LIMIT:
+                        cache.popitem(last=False)
+    _send_sessions_response(self, entry)
 
 
 def get_session_search(self, path, match):
