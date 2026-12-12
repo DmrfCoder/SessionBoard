@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import threading
 import time
+from types import MappingProxyType
 import unicodedata
 import uuid
 
@@ -940,6 +941,8 @@ _team_session_cache = {
     'seeded_fp': None,
     'entries': {},
 }
+_EMPTY_STAMP_META = MappingProxyType({})
+_session_stamp_cache = (None, _EMPTY_STAMP_META)
 _EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
 
 
@@ -1001,12 +1004,13 @@ def _open_db(data_dir=None, *, write=False):
 
 
 def _invalidate_cache():
-    global _write_rev
+    global _write_rev, _session_stamp_cache
     with _lock:
         _write_rev += 1
         _runtime_cache['fingerprint'] = None
         _ledger_stamp_cache['fingerprint'] = None
         _ledger_stamp_cache['stamps'] = {}
+        _session_stamp_cache = (None, _EMPTY_STAMP_META)
         _team_session_cache.update(
             db_path=None,
             fingerprint=None,
@@ -2184,9 +2188,9 @@ def _legacy_session_overrides(config, baseline, snapshot):
     return overrides
 
 
-def _resolve_session_config(conn, snapshot):
+def _resolve_session_config(conn, snapshot, *, presets=None):
     config = validate_team_config(snapshot)
-    baseline = _session_preset(conn, config['id'])
+    baseline = _session_preset(conn, config['id']) if presets is None else presets.get(config['id'])
     if baseline is None:
         return config
     try:
@@ -2425,7 +2429,61 @@ def _reset_team_session_cache(db_path_str, fp):
     )
 
 
-def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
+def all_session_stamp_meta(data_dir=None):
+    """Read immutable state and effective formatting fields in one DB snapshot."""
+    global _session_stamp_cache
+    db_path = _db_file(data_dir)
+    with _lock:
+        fingerprint = _db_fingerprint(db_path)
+        if fingerprint is None:
+            return _EMPTY_STAMP_META
+        if _session_stamp_cache[0] == fingerprint:
+            return _session_stamp_cache[1]
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return _EMPTY_STAMP_META
+        try:
+            conn.execute('BEGIN')
+            presets = {}
+            for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
+                try:
+                    presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
+                except ValueError:
+                    continue
+            meta = {}
+            for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
+                try:
+                    state = json.loads(row['state_json'])
+                    if not isinstance(state, dict):
+                        continue
+                    config = _resolve_session_config(conn, json.loads(row['config_json']), presets=presets)
+                except ValueError:
+                    continue
+                status = state.get('status')
+                worker = state.get('active_worker_sid')
+                meta[row['root_session_id']] = (
+                    state.get('enabled', True) is True,
+                    status if isinstance(status, str) else None,
+                    worker if isinstance(worker, str) else None,
+                    config['mode'], config['coordinator_role'], coordinator_role_id(config),
+                )
+        except sqlite3.Error:
+            return _EMPTY_STAMP_META
+        finally:
+            conn.close()
+        result = MappingProxyType(meta)
+        if _db_fingerprint(db_path) == fingerprint:
+            _session_stamp_cache = (fingerprint, result)
+        return result
+
+
+def session_stamp_meta(root_session_id, data_dir=None):
+    """Return the six signature fields for one team session, or None."""
+    return all_session_stamp_meta(data_dir).get(root_session_id)
+
+
+def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, copy_result=True):
+    """Return a caller-owned copy, or a shared reference for read-only consumers."""
     if not isinstance(root_session_id, str) or not root_session_id:
         return None
     db_path = _db_file(data_dir)
@@ -2441,7 +2499,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
                 if cached is None:
                     return None
                 if not allow_migration or _team_session_cache['seeded_fp'] == (db_path_str, fp):
-                    return copy.deepcopy(cached)
+                    return copy.deepcopy(cached) if copy_result else cached
         conn = _open_db(data_dir, write=False)
         if conn is None:
             return None
@@ -2510,7 +2568,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
             if seeded:
                 _team_session_cache['seeded_fp'] = (db_path_str, fp)
             _team_session_cache['entries'][root_session_id] = entry
-            return copy.deepcopy(entry)
+            return copy.deepcopy(entry) if copy_result else entry
         return entry
 
 

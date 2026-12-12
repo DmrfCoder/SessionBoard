@@ -1,6 +1,6 @@
 """The board's per-process transcript cache: its lock and revision numbers, shared by every host reader."""
 from collections import OrderedDict
-from pathlib import Path
+import os
 import threading
 from weakref import WeakValueDictionary
 
@@ -34,7 +34,7 @@ def _session_transcript_lock(board, session_id, *, team=False):
 
 def transcript_file_stamp(path):
     """File identity as well as size, so same-size edits invalidate the cache."""
-    stat = Path(path).stat()
+    stat = os.stat(path)
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 

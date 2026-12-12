@@ -7,7 +7,7 @@ let each host contribute its part instead.
 from contextlib import nullcontext
 import hashlib
 import json
-from pathlib import Path
+import os
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -49,7 +49,7 @@ def _raw_host_sources(board, task, *, discover_children=False, continuations=Non
         if path is None:
             return None
         try:
-            return (str(Path(path)), transcript_file_stamp(path))
+            return (os.fspath(path), transcript_file_stamp(path))
         except OSError:
             return None
 
@@ -97,7 +97,8 @@ def _outbox_stamp(session_id, outbox_stamps, include_outbox):
     return followup_outbox.session_stamp(session_id)
 
 
-def _session_content_stamp(board, task, *, include_outbox, continuations, outbox_stamps, team_flags):
+def _session_content_stamp(board, task, *, include_outbox, continuations, outbox_stamps, team_flags,
+                           team_stamp_meta=None):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     sessions = vars(board).get('sessions', {})
@@ -114,9 +115,9 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
         target = teams.resolve_single_model_target(session_id) if session_id and not is_team else None
     if is_team:
         tstamp = teams.ledger_stamp(session_id)
-        tinfo = teams.get_team_session(session_id, allow_migration=False)
-        state = (tinfo or {}).get('state') or {}
-        wsid = state.get('active_worker_sid')
+        meta = (teams.session_stamp_meta(session_id) if team_stamp_meta is None else team_stamp_meta.get(session_id))
+        format_fields = meta if meta is not None else (True, None, None, None, None, 'lead')
+        wsid = format_fields[2]
         wpart = ''
         if task.get('provider') == 'antigravity' and wsid != session_id:
             wpart = ':' + _raw_host_stamp(board, task, continuations=continuations)
@@ -130,10 +131,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
             if isinstance(wtask, dict):
                 wpart += ':' + _raw_host_stamp(board, wtask, continuations=continuations)
         outbox_part = _outbox_stamp(session_id, outbox_stamps, include_outbox)
-        config = (tinfo or {}).get('config') or {}
-        format_stamp = _stamp_digest((state.get('enabled', True), state.get('status'), wsid,
-                                      config.get('mode'), config.get('coordinator_role'),
-                                      teams.coordinator_role_id(config)))
+        format_stamp = _stamp_digest(format_fields)
         return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     if target and target != session_id:
         with lock:
@@ -156,7 +154,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
 
 
 def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None,
-                  deploy_records=None, conflict_records=None, _visited=frozenset()):
+                  team_stamp_meta=None, deploy_records=None, conflict_records=None, _visited=frozenset()):
     from tatai.web.handlers import worktree
 
     if task.get('is_repo_integrator'):
@@ -166,7 +164,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
                         if (sid := batch['run_session_id'])]
         child_stamps = [
             (_session_content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
-                                    outbox_stamps=outbox_stamps, team_flags=team_flags),
+                                    outbox_stamps=outbox_stamps, team_flags=team_flags,
+                                    team_stamp_meta=team_stamp_meta),
              transcript_metrics_version(child))
             for child in children
         ]
@@ -177,7 +176,7 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
 
     stamp = _session_content_stamp(
         board, task, include_outbox=include_outbox, continuations=continuations,
-        outbox_stamps=outbox_stamps, team_flags=team_flags,
+        outbox_stamps=outbox_stamps, team_flags=team_flags, team_stamp_meta=team_stamp_meta,
     )
     sid = task.get('session_id')
     if not sid or sid in _visited:
@@ -206,7 +205,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     )
     child_stamps = [
         (content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
-                       outbox_stamps=outbox_stamps, team_flags=team_flags, deploy_records=deploy_records,
+                       outbox_stamps=outbox_stamps, team_flags=team_flags, team_stamp_meta=team_stamp_meta,
+                       deploy_records=deploy_records,
                        conflict_records=conflict_records, _visited=_visited | {sid}),
          transcript_metrics_version(child), child.get('current_turn_usage'), child.get('current_turn_tokens'))
         for child in child_tasks
@@ -248,7 +248,8 @@ def _worktree_snapshot(board, store):
     return snapshot
 
 
-def _worktree_signature_inputs(board, *, session_id=None):
+def worktree_view_snapshot(board, *, session_id=None):
+    """Return Worktree views together with the read-only snapshot used to build them."""
     from tatai.core import worktree_integrator
     from tatai.web.handlers import worktree
 
@@ -262,21 +263,26 @@ def _worktree_signature_inputs(board, *, session_id=None):
         worktree_integrator.hidden_session_ids(board, rows=rows),
         worktree_integrator.integrator_session_views(board, session_id=session_id, snapshot=snapshot),
         worktree.conflict_records(board, records=records),
+        snapshot,
     )
 
 
 def worktree_view_inputs(board, *, session_id=None):
     """Return cached Worktree views for read-only consumers."""
-    return _worktree_signature_inputs(board, session_id=session_id)
+    return worktree_view_snapshot(board, session_id=session_id)[:5]
 
 
 def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
     from tatai.core import teams
+    from tatai.core.session_search import is_visible_session
     from tatai.web.handlers import worktree
     continuations = cli_continuations.all_continuations()
     outbox_stamps = followup_outbox.unlanded_stamps()
     team_flags = teams.runtime_flags()
+    team_stamp_meta = teams.all_session_stamp_meta()
+    continuation_ids = cli_continuations.all_child_ids()
+    hidden_workers = teams.all_hidden_worker_session_ids()
     _, deployments, integrator_children, integrators, conflicts = worktree_view_inputs(board)
     with board.lock:
         launches = worktree._deployment_launches_locked(board)
@@ -288,6 +294,7 @@ def board_signature(board, *, transcript_snapshot=None):
         claude_stops = dict(getattr(board, 'claude_stop_requests', None) or {})
         antigravity_stops = dict(getattr(board, 'antigravity_stop_requests', None) or {})
         tasks = {sid: dict(task) for sid, task in board.sessions.items()}
+        visibility = SimpleNamespace(rollout_paths=dict(getattr(board, 'rollout_paths', None) or {}))
     hidden_deploys = worktree.hidden_deploy_session_ids(
         board, records=deployments, integrator_children=integrator_children, launches=launches,
     )
@@ -323,20 +330,27 @@ def board_signature(board, *, transcript_snapshot=None):
     if transcript_snapshot is not None:
         from tatai.core.board import board_archived
         from tatai.core.followup_state import single_model_task_view
-        from tatai.core.session_search import is_visible_session
         session_view = SimpleNamespace(sessions=tasks)
-        continuation_ids = cli_continuations.all_child_ids()
-        hidden_workers = teams.all_hidden_worker_session_ids()
     for row in rows:
         sid = row[0]
         task = tasks[sid]
-        stamp = content_stamp(
-            board, task, continuations=continuations, outbox_stamps=outbox_stamps, team_flags=team_flags,
-            deploy_records=deployments, conflict_records=conflicts,
-        )
-        row.append(stamp)
-        if (transcript_snapshot is not None and task.get('session_id')
-                and is_visible_session(board, task, continuation_ids, hidden_workers, hidden_deploys)):
+        visible = bool(task.get('session_id') and is_visible_session(
+            visibility, task, continuation_ids, hidden_workers, hidden_deploys,
+        ))
+        pending = bool(task.get('status_pending'))
+        followup = followups.get(sid, {})
+        active = (task.get('status') in {'running', 'launching'} or pending or sid in outbox_stamps
+                  or followup.get('confirmation_pending') or followup.get('status') in {
+                      'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval',
+                  })
+        stamp = None
+        if visible or sid in hidden_deploys or active:
+            stamp = content_stamp(
+                board, task, continuations=continuations, outbox_stamps=outbox_stamps, team_flags=team_flags,
+                team_stamp_meta=team_stamp_meta, deploy_records=deployments, conflict_records=conflicts,
+            )
+        row.extend((visible, pending, task.get('updated_at') if stamp is None else stamp))
+        if transcript_snapshot is not None and visible:
             _, view = single_model_task_view(session_view, task, single_targets=team_flags[2])
             if record := conflicts.get(sid):
                 view = worktree.apply_conflict_activity_guard(board, view, record)
