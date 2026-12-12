@@ -15,11 +15,12 @@ from pathlib import Path
 FALLBACK_NAME = '本地任务'
 
 
-def _canonical_path(path):
+@lru_cache(maxsize=2048)
+def _canonical_path(path, *, cwd=None):
     """Resolve symlinks so symlinked checkouts merge with their real path."""
     cleaned = path.rstrip('/') or '/'
     try:
-        resolved = os.path.realpath(cleaned)
+        resolved = os.path.realpath(cleaned if cwd is None else os.path.join(cwd, cleaned))
         return resolved.rstrip('/') or '/'
     except (OSError, ValueError):
         return cleaned
@@ -60,6 +61,7 @@ def _git_root(cwd):
 def invalidate_git_root_cache(path=None):
     """Invalidate both positive and negative lookups after checkout changes."""
     _git_root.cache_clear()
+    _canonical_path.cache_clear()
 
 
 def _inside(path, root):
@@ -71,16 +73,25 @@ def project_root(cwd, known_roots=()):
     enclosing known project folder (Codex App projects need not be git repos)."""
     if not isinstance(cwd, str) or not cwd.strip():
         return ''
-    canonical_cwd = _canonical_path(cwd)
+    return _project_root(cwd, (_resolve_path(known) for known in known_roots
+                               if isinstance(known, str) and known.strip()))
+
+
+def _resolve_path(path):
+    if os.path.isabs(path):
+        return _canonical_path(path)
+    # Include the working directory in the cache key for relative paths.
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return path.rstrip('/') or '/'
+    return _canonical_path(path, cwd=cwd)
+
+
+def _project_root(cwd, canonical_roots):
+    canonical_cwd = _resolve_path(cwd)
     root = _git_root(canonical_cwd) or canonical_cwd
-    enclosing = []
-    for known in known_roots:
-        if not isinstance(known, str) or not known.strip():
-            continue
-        canonical_known = _canonical_path(known)
-        if _inside(root, canonical_known):
-            enclosing.append(canonical_known)
-    return max(enclosing, key=len) if enclosing else root
+    return max((known for known in canonical_roots if _inside(root, known)), key=len, default=root)
 
 
 def apply(tasks, codex_roots=None):
@@ -93,9 +104,17 @@ def apply(tasks, codex_roots=None):
         root = project_root(root_path)
         if root and isinstance(name, str) and name.strip():
             names.setdefault(root, name.strip())
+    # The naming keys are already canonical project roots, with aliases deduplicated.
     known = tuple(names)
+    roots_by_cwd = {}
     for task in tasks:
-        task['project_root'] = project_root(task.get('cwd'), known)
+        cwd = task.get('cwd')
+        if not isinstance(cwd, str) or not cwd.strip():
+            task['project_root'] = ''
+            continue
+        if cwd not in roots_by_cwd:
+            roots_by_cwd[cwd] = _project_root(cwd, known)
+        task['project_root'] = roots_by_cwd[cwd]
     # A Codex session's own project assignment wins over a folder name.
     for task in tasks:
         root, name = task['project_root'], task.get('project_name')

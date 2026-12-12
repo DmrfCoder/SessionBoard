@@ -135,6 +135,210 @@ test('renderer binds messages to the opaque frame and channel, sends once, and d
   visual.dispose();
 });
 
+function visualFixture({ intersectionObserver = true, sandboxMeta, ...options } = {}) {
+  const listeners = new Map();
+  const timers = new Map();
+  const tags = new Map();
+  const observed = new Set();
+  const observers = [];
+  let parsed = 0;
+  let createdFrames = 0;
+  let nextTimer = 0;
+
+  class Element {
+    children = [];
+    #classes = new Set();
+    classList = {
+      add: name => this.#classes.add(name),
+      remove: name => this.#classes.delete(name),
+      contains: name => this.#classes.has(name),
+    };
+    style = {};
+    isConnected = false;
+    setAttribute(name, value) { this[name] = value; }
+    append(child) {
+      this.children.push(child);
+      child.parent = this;
+      child.isConnected = this.isConnected;
+      if (child.isConnected) child.connectedCallback?.();
+    }
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter(child => child !== this);
+      this.parent = null;
+      this.isConnected = false;
+      this.disconnectedCallback?.();
+    }
+  }
+  const window = {
+    HTMLElement: Element,
+    customElements: { get: tag => tags.get(tag), define: (tag, ctor) => tags.set(tag, ctor) },
+    DOMParser: class {
+      constructor() { parsed++; }
+      parseFromString() {
+        return { querySelectorAll: () => [], head: { prepend() {} }, documentElement: { outerHTML: '<html></html>' }, createElement: () => ({}) };
+      }
+    },
+    crypto: { randomUUID: () => `channel-${createdFrames + 1}` },
+    setTimeout(callback, ms) { timers.set(++nextTimer, { callback, ms }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener(type, listener) { listeners.set(type, listener); },
+    removeEventListener(type, listener) {
+      assert.equal(listeners.get(type), listener);
+      listeners.delete(type);
+    },
+  };
+  if (intersectionObserver) {
+    window.IntersectionObserver = class {
+      constructor(callback, options) { observers.push({ callback, options }); }
+      observe(host) { observed.add(host); }
+      unobserve(host) { observed.delete(host); }
+      disconnect() { observed.clear(); }
+    };
+  }
+  const document = {
+    querySelector: selector => selector === 'meta[name="board-visual-sandbox"]' && sandboxMeta !== undefined ? { content: sandboxMeta } : null,
+    createElement(tag) {
+      const node = new (tags.get(tag) || Element)();
+      if (tag === 'iframe') {
+        createdFrames++;
+        node.contentWindow = { postMessage() {} };
+      }
+      return node;
+    },
+  };
+  const visual = createVisualRenderer({ window, document, ...options });
+  const container = new Element();
+  container.isConnected = true;
+  return {
+    visual, container, observed, observers, listeners, timers,
+    get createdFrames() { return createdFrames; },
+    get parsed() { return parsed; },
+    add(options) {
+      const unmount = visual.mountHtml(container, '<button>Graph</button>', options);
+      return { host: container.children.at(-1), unmount };
+    },
+    visibility(...changes) {
+      observers[0].callback(changes.map(([target, isIntersecting]) => ({ target, isIntersecting })));
+    },
+    receive(frame, type, height) {
+      listeners.get('message')({
+        data: { id: frame.src.split('#')[1], type: 'tower-visual-' + type, height },
+        origin: 'null', source: frame.contentWindow,
+      });
+    },
+  };
+}
+
+test('chat frames use one observer and do no frame, parse or timeout work before entering', () => {
+  const fixture = visualFixture();
+  const { host } = fixture.add();
+  const removed = fixture.add();
+  fixture.visibility([host, false]);
+  assert.equal(fixture.observers.length, 1);
+  assert.equal(fixture.observers[0].options.rootMargin, '400px 0px');
+  assert.deepEqual([...fixture.observed], [host, removed.host]);
+  assert.equal(host.classList.contains('visual-diagram-placeholder'), true);
+  assert.deepEqual([fixture.createdFrames, fixture.parsed, fixture.timers.size, fixture.listeners.size], [0, 0, 0, 0]);
+
+  removed.unmount();
+  assert.equal(fixture.observed.has(removed.host), false);
+  fixture.visibility([removed.host, true]);
+  assert.equal(fixture.createdFrames, 0);
+  fixture.visibility([host, true], [host, true]);
+  fixture.visibility([host, true]);
+  assert.deepEqual([fixture.createdFrames, fixture.parsed, fixture.timers.size, fixture.listeners.size], [1, 1, 1, 1]);
+  assert.equal(host.classList.contains('visual-diagram-placeholder'), false);
+
+  const pending = fixture.add().host;
+  fixture.visual.dispose();
+  fixture.visibility([pending, true], [host, true]);
+  assert.deepEqual([fixture.createdFrames, fixture.observed.size, fixture.timers.size, fixture.listeners.size], [1, 0, 0, 0]);
+  assert.equal(host.children.length, 0);
+});
+
+test('lightbox and browsers without an intersection observer mount immediately', () => {
+  for (const [intersectionObserver, mode] of [[true, 'lightbox'], [false, 'chat']]) {
+    const fixture = visualFixture({ intersectionObserver });
+    const { host, unmount } = fixture.add({ mode });
+    assert.equal(host.children.length, 1);
+    assert.equal(fixture.observers.length, 0);
+    assert.deepEqual([fixture.parsed, fixture.timers.size, fixture.listeners.size], [1, 1, 1]);
+    unmount();
+    assert.deepEqual([host.children.length, fixture.timers.size, fixture.listeners.size], [0, 0, 0]);
+  }
+});
+
+test('the chat pool evicts the least recently visible offscreen frame and preserves its height', () => {
+  const fixture = visualFixture({ maxActiveChatFrames: 3, lazyRootMargin: '40px 0px' });
+  const [first, second, third, fourth] = Array.from({ length: 4 }, () => fixture.add().host);
+  const lightbox = fixture.add({ mode: 'lightbox' }).host;
+  assert.equal(fixture.observers[0].options.rootMargin, '40px 0px');
+  fixture.visibility([first, true], [second, true], [third, true]);
+  const [oldSecond] = second.children;
+  fixture.receive(oldSecond, 'ready');
+  fixture.receive(oldSecond, 'height', 410.1);
+  fixture.visibility([first, false], [second, false]);
+  fixture.visibility([first, true]);
+  fixture.visibility([first, false], [fourth, true]);
+  assert.deepEqual([first, second, third, fourth, lightbox].map(host => host.children.length), [1, 0, 1, 1, 1]);
+  assert.equal(second.classList.contains('visual-diagram-placeholder'), true);
+  assert.equal(second.style.minHeight, '411px');
+  assert.equal(fixture.observed.has(second), true);
+
+  fixture.visibility([second, true], [first, true]);
+  assert.deepEqual([first, second, third, fourth, lightbox].map(host => host.children.length), [1, 1, 1, 1, 1]);
+  const [newSecond] = second.children;
+  assert.notEqual(newSecond.src, oldSecond.src);
+  assert.equal(second.style.minHeight, '411px');
+  assert.equal(newSecond.height, '220');
+  fixture.receive(newSecond, 'ready');
+  fixture.receive(newSecond, 'height', 220);
+  assert.equal(second.style.minHeight, '');
+  fixture.visibility([third, false]);
+  assert.equal(third.children.length, 0);
+  assert.equal(fixture.timers.size, 3);
+  fixture.visual.dispose();
+  assert.deepEqual([fixture.observed.size, fixture.timers.size, fixture.listeners.size], [0, 0, 0]);
+});
+
+test('sandbox meta accepts canonical same-origin launchers and falls back to the board base', () => {
+  const hashed = '/tower/visual-sandbox-c0ffee1234567890.html';
+  for (const [sandboxMeta, basePath, expected, sandboxUrl] of [
+    [hashed, '/custom', hashed],
+    ['/tasks/session/visual-sandbox.html', undefined, '/tasks/session/visual-sandbox.html'],
+    [undefined, '/custom/', '/custom/visual-sandbox.html'],
+    [undefined, undefined, '/visual-sandbox.html'],
+    [hashed, '/custom', '/explicit/visual-sandbox.html', '/explicit/visual-sandbox.html'],
+    ...[
+      'https://evil.test/visual-sandbox.html', '//evil.test/visual-sandbox.html', '/\\evil.test/visual-sandbox.html',
+      '/\\[invalid]/visual-sandbox.html', '/\t/[invalid]/visual-sandbox.html', '/tower/%xx/visual-sandbox.html',
+      '/tower//visual-sandbox.html', '/tower/%2f/visual-sandbox.html', '/tower/../visual-sandbox.html',
+      '/tower/%2e%2e/visual-sandbox.html', '/tower/visual-sandbox.html\n', '/tower/other.html',
+      hashed + '?query', hashed + '#fragment', 'visual-sandbox.html', '/visual-sandbox-C0FFEE1234567890.html',
+    ].map(path => [path, '/tower', '/tower/visual-sandbox.html']),
+  ]) {
+    const fixture = visualFixture({ sandboxMeta, basePath, sandboxUrl });
+    const { host } = fixture.add({ mode: 'lightbox' });
+    assert.equal(host.children[0].src, `${expected}#channel-1`, sandboxMeta);
+    fixture.visual.dispose();
+  }
+});
+
+test('initialization timeout detaches the host, observer, frame, message listener and timer', () => {
+  const fixture = visualFixture({ initTimeoutMs: 750 });
+  let errors = 0;
+  const { host } = fixture.add({ onError: () => errors++ });
+  fixture.visibility([host, true]);
+  const [{ callback, ms }] = fixture.timers.values();
+  assert.equal(ms, 750);
+  callback();
+  assert.equal(errors, 1);
+  assert.equal(host.isConnected, false);
+  fixture.visibility([host, true]);
+  assert.deepEqual([fixture.createdFrames, host.children.length, fixture.observed.size, fixture.timers.size, fixture.listeners.size], [1, 0, 0, 0, 0]);
+});
+
 function cachedChromium() {
   if (process.env.TOWER_UI_BROWSER) return process.env.TOWER_UI_BROWSER;
   for (const cache of [
@@ -229,7 +433,12 @@ async function openChromium(t, executable) {
 const browser = cachedChromium();
 test('real opaque sandbox renders visual cards and prevents viewport feedback', { skip: !browser && 'No isolated Chromium binary' }, async t => {
   const launcher = file('assets/visual-sandbox.html');
+  const sandboxPath = '/tower/visual-sandbox-c0ffee1234567890.html';
+  let sandboxRequests = 0;
   const lightbox = file('web/src/index.html').match(/<div class="lightbox" .*?<\/div><\/div>(?=<div class="file-preview-modal")/)[0];
+  const css = file('web/src/styles/ui-polish.css') + `
+    [hidden]{display:none!important}.lightbox.is-visual{position:fixed;inset:0;padding-top:48px;background:white}
+    .lightbox-visual{height:600px}.fixture-gap{height:1800px}`;
   const probes = [];
   const files = new Map([
     ['/visual/index.js', file('web/src/visual/index.js')], ['/visual/detect.js', file('web/src/visual/detect.js')],
@@ -246,16 +455,20 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
     if (files.has(url.pathname)) {
       return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(files.get(url.pathname));
     }
-    if (url.pathname === '/tower/visual-sandbox.html') {
+    if (url.pathname === '/fixture.css') {
+      return response.writeHead(200, { 'Content-Type': 'text/css' }).end(css);
+    }
+    if (url.pathname === sandboxPath) {
+      sandboxRequests++;
       return response.writeHead(200, {
         'Content-Type': 'text/html',
         'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
         'X-Frame-Options': 'SAMEORIGIN',
       }).end(launcher);
     }
-    response.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html>
-      <style>[hidden]{display:none!important}.lightbox.is-visual{position:fixed;inset:0;padding-top:48px;background:white}
-      tower-visual-host{display:contents}.lightbox-visual,.lightbox-visual iframe{width:100%;height:600px}.visual-diagram-frame{display:block;width:100%;border:0}</style>
+    response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': "style-src 'self'" }).end(`<!doctype html>
+      <link rel="stylesheet" href="/fixture.css">
+      <meta name="board-visual-sandbox" content="${sandboxPath}">
       <section id="card"></section>${lightbox}
       <script src="/marked.js"></script><script src="/purify.js"></script>
       <script>const $=id=>document.getElementById(id), draft=true, uiText=(key,fallback)=>fallback;
@@ -268,6 +481,7 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
       <script type="module">
       import {createVisualRenderer,prepareVisualHtmlDocument,sanitizeVisualSvg} from '/visual/index.js';
       window.Tatai={visual:createVisualRenderer({basePath:'/tower'})};
+      window.createVisualRenderer=createVisualRenderer;
       window.prepare=prepareVisualHtmlDocument;window.sanitize=sanitizeVisualSvg;
       window.render=(lang,raw)=>{
         const card=$('card');const pre=document.createElement('pre');const code=document.createElement('code');
@@ -387,7 +601,7 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   await waitFor("document.querySelector('#card iframe')?.height === '300'");
   assert.deepEqual(await run(`(() => {
     const frame=document.querySelector('#card iframe');
-    return [frame.getAttribute('sandbox'),frame.referrerPolicy,frame.src.includes('/tower/visual-sandbox.html#'),
+    return [frame.getAttribute('sandbox'),frame.referrerPolicy,frame.src.includes('${sandboxPath}#'),
       frame.contentDocument===null,events.some(event=>event.type==='tower-visual-ready'&&event.origin==='null')];
   })()`), ['allow-scripts', 'no-referrer', true, true, true]);
 
@@ -404,6 +618,7 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   assert.equal(await run('copied'), interactive);
   await run("press('.mermaid-view-btn:first-child');press('.mermaid-zoom-btn')");
   await waitFor("events.filter(event=>event.type==='tower-visual-ready').length === 2 && !$('lightbox').hidden");
+  assert.equal(await run("$('lightbox-visual').querySelector('iframe').getBoundingClientRect().height"), 600);
   await run(`(() => {
     const frame=document.querySelector('#lightbox iframe');
     frame.contentWindow.postMessage({type:'tower-visual-render',id:frame.src.split('#')[1],
@@ -428,5 +643,33 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   assert.equal(await run("$('card').querySelector('iframe').src !== firstFrameUrl"), true);
   await run("Tatai.visual.dispose()");
   assert.equal(await run("listeners.size===0 && !document.querySelector('#card iframe')"), true);
+
+  const requestsBeforeScrolling = sandboxRequests;
+  await run(`(() => {
+    const first = document.createElement('section');
+    const gap = document.createElement('div');
+    gap.className = 'fixture-gap';
+    const second = document.createElement('section');
+    first.id = 'first-visual';
+    second.id = 'second-visual';
+    $('card').replaceChildren(first, gap, second);
+    window.scrollTo(0, 0);
+    window.pool = createVisualRenderer({ maxActiveChatFrames: 1 });
+    pool.mountHtml(first, ${JSON.stringify(interactive)});
+    pool.mountHtml(second, ${JSON.stringify(interactive)});
+  })()`);
+  await waitFor("$('first-visual').querySelector('iframe')?.height === '300'");
+  assert.equal(await run("$('second-visual').querySelector('tower-visual-host').getBoundingClientRect().height"), 220);
+  assert.equal(await run("$('second-visual').querySelector('iframe') === null"), true);
+  assert.equal(sandboxRequests - requestsBeforeScrolling, 1);
+
+  await run("window.firstPoolFrame = $('first-visual').querySelector('iframe').src; $('second-visual').scrollIntoView()");
+  await waitFor("$('second-visual').querySelector('iframe')?.height === '300' && !$('first-visual').querySelector('iframe')");
+  assert.equal(await run("$('first-visual').querySelector('tower-visual-host').getBoundingClientRect().height"), 300);
+  await run("window.scrollTo(0, 0)");
+  await waitFor("$('first-visual').querySelector('iframe')?.height === '300' && !$('second-visual').querySelector('iframe')");
+  assert.equal(await run("$('first-visual').querySelector('iframe').src !== firstPoolFrame"), true);
+  await run('pool.dispose()');
+  assert.equal(await run("listeners.size === 0 && !$('card').querySelector('iframe')"), true);
   assert.deepEqual(probes, [], 'preparing and rendering cannot request remote resources');
 });

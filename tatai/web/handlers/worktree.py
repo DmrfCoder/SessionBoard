@@ -43,6 +43,7 @@ _TURN_BLOCK_MESSAGES = {
 _GC_INTERVAL = 300
 _DIRTY_PROBE_INTERVAL = 5
 _DEPLOY_PENDING_TIMEOUT = 120
+_DEFAULT_AUTO_MERGE = object()
 _SETTING_KEYS = {'auto_merge_on_complete', 'auto_commit_main_after_deploy', 'enforce_isolated_writes',
                  'sync_remote_before_deploy'}
 _MAIN_READONLY_HOSTS = {'codex', 'claude', 'antigravity'}
@@ -242,6 +243,9 @@ def _patch_worktree_meta_if_current(store, record, updates, *, check):
 
 
 def _deployment_launches(board):
+    owns_lock = getattr(board.lock, '_is_owned', None)
+    if owns_lock is not None and owns_lock():
+        return _deployment_launches_locked(board)
     with board.lock:
         return _deployment_launches_locked(board)
 
@@ -373,9 +377,12 @@ def _deploy_status(board, handoff, active_sid):
     return 'completed' if state == 'settled' else state
 
 
-def public_worktree(record, *, default_auto_merge=True, board=None, deploy_state=None, store=None):
+def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, board=None, deploy_state=None, store=None,
+                    snapshot=None, integration_index=None):
     if record is None:
         return None
+    if default_auto_merge is _DEFAULT_AUTO_MERGE:
+        default_auto_merge = snapshot['settings']['auto_merge_on_complete'] if snapshot is not None else True
     meta = record.get('meta') or {}
     enabled = bool(record.get('managed_by_tower')) and meta.get('auto_merge_on_complete', default_auto_merge) is True
     handoff = meta.get('deploy_handoff')
@@ -389,8 +396,11 @@ def public_worktree(record, *, default_auto_merge=True, board=None, deploy_state
     auto = meta.get('auto_merge')
     if auto and handoff and handoff.get('merged_commit') == meta.get('merged_commit'):
         auto = {**auto, 'deploy_handoff': handoff}
-    store = store or (worktree_store(board) if board is not None else None)
-    integration = _integration_status(store, record) if store else {}
+    if snapshot is not None or integration_index is not None:
+        integration = _integration_status(store, record, snapshot=snapshot, integration_index=integration_index)
+    else:
+        store = store or (worktree_store(board) if board is not None else None)
+        integration = _integration_status(store, record) if store else {}
     return {**record, **integration, 'meta': {key: value for key, value in meta.items() if key != 'deferred_deploy_context'},
             'auto_merge_on_complete': enabled, 'auto_merge': auto,
             'deferred_deploy': meta.get('deferred_deploy'), 'deploy_handoff': handoff,
@@ -885,14 +895,23 @@ def mark_deploy_children_read(board, parent_sid):
             board.read_markers[parent_sid] = max(board.read_markers.get(parent_sid, 0), persisted)
 
 
-def annotate_sessions(board, sessions, *, records=None, readonly=None):
+def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=None):
     store = worktree_store(board)
-    default_auto_merge = store.get_settings()['auto_merge_on_complete']
+    if snapshot is None:
+        settings = store.get_settings()
+        integration_index = None
+    else:
+        settings = snapshot['settings']
+        if records is None:
+            records = snapshot['worktrees']
+        integration_index = _build_integration_index(snapshot)
     by_id, by_path = _bound_records(store, records=records)
+    waiter_rows = store.list_waiters() if snapshot is None else snapshot['waiters']
     waiters = {}
-    for waiter in store.list_waiters():
+    for waiter in waiter_rows:
         waiters[waiter['payload'].get('bound_session_id') or waiter['session_id']] = public_waiter(waiter)
-    main = _main_sessions(_active_sessions(board, readonly=readonly), store, by_id=by_id, by_path=by_path)
+    active = _active_sessions(board, snapshot=snapshot, readonly=readonly)
+    main = _main_sessions(active, store, by_id=by_id, by_path=by_path)
     with board.lock:
         _, results, _ = _main_deploy_state(board)
         post_deploy = dict(results)
@@ -912,8 +931,11 @@ def annotate_sessions(board, sessions, *, records=None, readonly=None):
             record['meta'].get('deploy_handoff') or record['meta'].get('deploy_session_ids')
         ):
             deploy_state = project_deploy_activity(board, task, record, include_usage=True)
-        task.update(worktree=public_worktree(record, default_auto_merge=default_auto_merge, deploy_state=deploy_state, store=store),
-                    worktree_wait=waiters.get(sid), main_concurrency_warning=None)
+        task.update(
+            worktree=public_worktree(record, default_auto_merge=settings['auto_merge_on_complete'],
+                                     deploy_state=deploy_state, store=store, integration_index=integration_index),
+            worktree_wait=waiters.get(sid), main_concurrency_warning=None,
+        )
         if sid in post_deploy:
             task['post_deploy_commit'] = post_deploy[sid]
         cwd = task.get('cwd')
@@ -1262,8 +1284,7 @@ def _auto_merge_blocked(result, blocker, message):
             'message': message, 'at': time.time()}
 
 
-def _integration_status(store, record):
-    jobs = store.list_integration_jobs(worktree_session_id=record['session_id']) if record.get('managed_by_tower') else []
+def _integration_job_summary(jobs):
     stats = dict.fromkeys(('merged', 'deployed', 'blocked', 'skipped', 'queued'), 0)
     for job in jobs:
         if job['state'] in stats:
@@ -1271,8 +1292,34 @@ def _integration_status(store, record):
     return {
         'latest_integration_job': jobs[-1] if jobs else None,
         'integration_stats': {'total': len(jobs), **stats},
-        'repo_lease': store.get_repo_lease(record['repo_root']),
     }
+
+
+def _build_integration_index(snapshot):
+    jobs_by_session = {}
+    for job in snapshot['integration_jobs']:
+        jobs_by_session.setdefault(job['worktree_session_id'], []).append(job)
+    # The snapshot preserves the store's FIFO order, including ties on created_at.
+    summaries = {sid: _integration_job_summary(jobs) for sid, jobs in jobs_by_session.items()}
+    leases = {lease['repo_root']: lease for lease in snapshot['repo_leases']}
+    return summaries, leases
+
+
+def _integration_status(store, record, *, snapshot=None, integration_index=None):
+    sid = record['session_id'] if record.get('managed_by_tower') else None
+    if integration_index is None and snapshot is not None:
+        integration_index = _build_integration_index(snapshot)
+    if integration_index is None:
+        jobs = store.list_integration_jobs(worktree_session_id=sid) if sid is not None else ()
+        summary = _integration_job_summary(jobs)
+        lease = store.get_repo_lease(record['repo_root'])
+    else:
+        summaries, leases = integration_index
+        summary = summaries.get(sid) or _integration_job_summary(())
+        lease = leases.get(record['repo_root'])
+        if lease is not None and lease['expires_at'] <= time.time():
+            lease = None
+    return {**summary, 'repo_lease': lease}
 
 
 def _integration_turn_key(record):

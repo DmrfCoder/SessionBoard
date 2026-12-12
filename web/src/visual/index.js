@@ -5,6 +5,8 @@ export { classifyVisualCodeBlock, closeUnclosedVisualFences };
 
 const MIN_HEIGHT = 220;
 const MAX_HEIGHT = 720;
+const SANDBOX_PATH = /^\/(?:[^?#]*\/)?visual-sandbox(?:-[0-9a-f]{16})?\.html$/;
+const INVALID_SANDBOX_PATH = /\/\/|[\\\u0000-\u0020\u007f]|%(?:2f|5c|(?![0-9a-f]{2}))/i;
 // The response and iframe supply sandboxing and ancestor checks. Browsers ignore those directives in meta.
 const VISUAL_META_CSP = [
   "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", 'img-src data: blob:', 'font-src data:',
@@ -12,7 +14,7 @@ const VISUAL_META_CSP = [
   "form-action 'none'", "base-uri 'none'",
 ].join('; ');
 
-function visualFrameBridge(id, mode, minHeight, maxHeight) {
+function visualFrameBridge(id, mode, minHeight, maxHeight, reportInitialHeight) {
   const send = window.parent.postMessage.bind(window.parent);
   if (mode === 'lightbox') {
     window.addEventListener('keydown', event => {
@@ -53,7 +55,13 @@ function visualFrameBridge(id, mode, minHeight, maxHeight) {
     const rootHeight = document.documentElement.scrollHeight;
     const rawHeight = Math.ceil(Math.max(bodyHeight, rootHeight > viewport ? rootHeight : 0));
     const height = Math.min(maxHeight, Math.max(minHeight, rawHeight));
-    if (height === lastSent) return;
+    if (height === lastSent) {
+      // A remounted host may still be reserving space for the previous frame height.
+      if (reportInitialHeight) send({ type: 'tower-visual-height', id, height }, '*');
+      reportInitialHeight = false;
+      return;
+    }
+    reportInitialHeight = false;
 
     // Keep the viewport from the last report even if the model defers its resize work.
     const viewportGrowth = previousReport ? viewport - previousReport.viewport : 0;
@@ -95,7 +103,9 @@ function visualFrameBridge(id, mode, minHeight, maxHeight) {
   }, { once: true });
 }
 
-export function prepareVisualHtmlDocument(rawHtml, channelId, { mode = 'chat', parser = new DOMParser() } = {}) {
+export function prepareVisualHtmlDocument(rawHtml, channelId, {
+  mode = 'chat', parser = new DOMParser(), reportInitialHeight = false,
+} = {}) {
   const parsed = parser.parseFromString(rawHtml, 'text/html');
   const roots = [parsed];
   while (roots.length) {
@@ -116,7 +126,7 @@ export function prepareVisualHtmlDocument(rawHtml, channelId, { mode = 'chat', p
   referrer.content = 'no-referrer';
   const bridge = parsed.createElement('script');
   const id = JSON.stringify(String(channelId)).replace(/</g, '\\u003c');
-  bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === 'lightbox' ? 'lightbox' : 'chat')},${MIN_HEIGHT},${MAX_HEIGHT});`;
+  bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === 'lightbox' ? 'lightbox' : 'chat')},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
   parsed.head.prepend(policy, referrer, bridge);
   return '<!doctype html>\n' + parsed.documentElement.outerHTML;
 }
@@ -270,14 +280,31 @@ export function sanitizeVisualSvg(rawSvg, window = globalThis) {
   }
 }
 
+function resolveSandboxPath(doc, basePath) {
+  const path = doc?.querySelector?.('meta[name="board-visual-sandbox"]')?.content;
+  if (typeof path === 'string' && SANDBOX_PATH.test(path) && !INVALID_SANDBOX_PATH.test(path)) {
+    // Reject paths the browser would normalize, including encoded dot segments.
+    const origin = 'https://tower.invalid';
+    const url = new URL(path, origin);
+    if (url.origin === origin && url.pathname === path) return path;
+  }
+  const base = String(basePath).trim().replace(/^\/+|\/+$/g, '');
+  return `${base ? '/' + base : ''}/visual-sandbox.html`;
+}
+
 export function createVisualRenderer({
   window: win = globalThis,
   document: doc = win.document,
   basePath = pageBase(doc),
+  sandboxUrl = resolveSandboxPath(doc, basePath),
   initTimeoutMs = 10000,
+  maxActiveChatFrames = 8,
+  lazyRootMargin = '400px 0px',
 } = {}) {
   const frames = new Map();
-  const base = String(basePath).trim().replace(/^\/+|\/+$/g, '');
+  const hosts = new Map();
+  const activeChatFrames = new Set();
+  let observer;
   let sequence = 0;
   let disposed = false;
 
@@ -297,11 +324,15 @@ export function createVisualRenderer({
     } else if (state.sent && state.mode === 'lightbox' && data.type === 'tower-visual-escape') {
       state.onEscape?.();
     } else if (state.sent && state.mode === 'chat' && data.type === 'tower-visual-height' && Number.isFinite(data.height)) {
-      state.frame.height = String(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(data.height))));
+      const height = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.ceil(data.height)));
+      state.frame.height = String(height);
+      state.onHeight?.(height);
     }
   }
 
-  function attachFrame(container, rawHtml, { title, mode = 'chat', onEscape, onError }) {
+  function attachFrame(container, rawHtml, {
+    title, mode = 'chat', onEscape, onError, onHeight, reportInitialHeight = false,
+  }) {
     const id = win.crypto?.randomUUID?.() || `visual-${++sequence}-${Math.random().toString(36).slice(2)}`;
     const frame = doc.createElement('iframe');
     frame.className = 'visual-diagram-frame';
@@ -313,6 +344,7 @@ export function createVisualRenderer({
     function unmount() {
       if (!frames.delete(id)) return;
       win.clearTimeout(state.timer);
+      state.html = null;
       frame.remove();
       if (!frames.size) win.removeEventListener('message', receive);
     }
@@ -323,22 +355,76 @@ export function createVisualRenderer({
 
     let html;
     try {
-      html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser() });
+      html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser(), reportInitialHeight });
     } catch {
       onError?.();
-      return () => {};
+      return null;
     }
-    const state = { frame, mode, html, onEscape, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
+    const state = { frame, mode, html, onEscape, onHeight, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
     if (!frames.size) win.addEventListener('message', receive);
     frames.set(id, state);
-    frame.src = `${base ? '/' + base : ''}/visual-sandbox.html#${id}`;
+    frame.src = `${sandboxUrl}#${id}`;
     container.append(frame);
     return unmount;
   }
 
+  function showPlaceholder({ host, height }) {
+    host.classList.add('visual-diagram-placeholder');
+    if (height > MIN_HEIGHT) host.style.minHeight = `${height}px`;
+  }
+
+  function activate(state) {
+    const { host, rawHtml, options, lazy } = state;
+    state.unmount = attachFrame(host, rawHtml, {
+      ...options,
+      reportInitialHeight: state.height > MIN_HEIGHT,
+      onHeight(height) {
+        state.height = height;
+        if (host.style.minHeight) host.style.minHeight = '';
+      },
+      onError() {
+        host.remove();
+        options.onError?.();
+      },
+    });
+    if (!state.unmount || !lazy) return;
+    host.classList.remove('visual-diagram-placeholder');
+    activeChatFrames.add(state);
+  }
+
+  function releaseFrame(state) {
+    activeChatFrames.delete(state);
+    state.unmount?.();
+    state.unmount = null;
+  }
+
+  function updateVisibility(entries) {
+    if (disposed) return;
+    const entering = new Set();
+    for (const entry of entries) {
+      const state = hosts.get(entry.target);
+      if (!state || !state.host.isConnected || entry.time < state.observedAt || state.intersecting === entry.isIntersecting) continue;
+      state.intersecting = entry.isIntersecting;
+      if (!state.intersecting) continue;
+      // A return to the viewport makes an already mounted frame the most recently used.
+      if (activeChatFrames.delete(state)) activeChatFrames.add(state);
+      else entering.add(state);
+    }
+    for (const state of entering) {
+      if (state.intersecting && hosts.has(state.host)) activate(state);
+    }
+    // Keep visible frames usable even if the viewport temporarily needs more than the pool limit.
+    for (const state of activeChatFrames) {
+      if (activeChatFrames.size <= maxActiveChatFrames) break;
+      if (state.intersecting) continue;
+      showPlaceholder(state);
+      releaseFrame(state);
+    }
+  }
+
   function mountHtml(container, rawHtml, options = {}) {
     if (disposed) return () => {};
-    if (!win.customElements || !win.HTMLElement) return attachFrame(container, rawHtml, options);
+    if (!win.customElements || !win.HTMLElement) return attachFrame(container, rawHtml, options) || (() => {});
 
     // Conversation nodes can be cached while disconnected. Give each attachment a fresh iframe and channel.
     const tag = 'tower-visual-host';
@@ -349,17 +435,25 @@ export function createVisualRenderer({
       });
     }
     const host = doc.createElement(tag);
-    let unmount;
+    const lazy = (options.mode ?? 'chat') === 'chat' && typeof win.IntersectionObserver === 'function';
+    const state = { host, rawHtml, options, lazy, height: MIN_HEIGHT };
     host.connectFrame = () => {
       if (disposed) return;
-      unmount = attachFrame(host, rawHtml, { ...options, onError() {
-        host.remove();
-        options.onError?.();
-      } });
+      hosts.set(host, state);
+      if (!lazy) {
+        activate(state);
+        return;
+      }
+      state.intersecting = false;
+      state.observedAt = win.performance?.now();
+      showPlaceholder(state);
+      observer ??= new win.IntersectionObserver(updateVisibility, { rootMargin: lazyRootMargin });
+      observer.observe(host);
     };
     host.disconnectFrame = () => {
-      unmount?.();
-      unmount = undefined;
+      if (!hosts.delete(host)) return;
+      if (lazy) observer?.unobserve(host);
+      releaseFrame(state);
     };
     container.append(host);
     return () => host.remove();
@@ -372,6 +466,10 @@ export function createVisualRenderer({
     mountHtml,
     dispose() {
       disposed = true;
+      observer?.disconnect();
+      observer = undefined;
+      for (const state of hosts.values()) releaseFrame(state);
+      hosts.clear();
       for (const state of frames.values()) state.unmount();
     },
   };
