@@ -124,32 +124,33 @@ function setupCollapsibleChrome(){
   if(typeof document==='undefined'||typeof document.createElement!=='function'||typeof matchMedia!=='function')return;
   const shell=$('shell'),head=$('detail-head'),area=$('composer-area'),form=$('form');
   const detail=head?.parentElement;
-  if(!shell||!detail||!area||!form||$('mobile-aux-toggle'))return;
+  if(!shell||!detail||!area||!form||$('mobile-aux-toggle')||$('worktree-detail-toggle'))return;
   const mobile=matchMedia('(max-width:760px)');
-  const tablet=matchMedia('(min-width:761px) and (any-pointer:coarse), (min-width:761px) and (hover:none)');
-  let observer,tabletToggle,tabletSessionKey;
+  const wide=matchMedia('(min-width:761px)');
+  let observer,wideToggle,wideSessionKey;
 
-  function setTabletWorktreeOpen(open){
-    shell.classList.toggle('tablet-worktree-open',open);
-    tabletToggle.setAttribute('aria-expanded',String(open))
+  function setWideWorktreeOpen(open){
+    toggleMobileChromeClass(shell,'wide-worktree-open',open);
+    wideToggle.setAttribute('aria-expanded',String(open));
+    wideToggle.title=open?'收起 Git Worktree 状态与操作':'展开 Git Worktree 状态与操作'
   }
 
-  function syncTablet(sessionKey,collapsibleWorktree,worktreeBlocked){
-    if(!tabletToggle){
-      tabletToggle=button('tablet-worktree-toggle','','worktree-detail','⌄',()=>{
-        setTabletWorktreeOpen(!shell.classList.contains('tablet-worktree-open'))
-      },'pill-toggle tablet-only-ctrl');
-      (head.querySelector('.detail-actions')||head).prepend(tabletToggle);
-      shell.classList.add('tablet-chrome-ready')
+  function syncWide(sessionKey,collapsibleWorktree,worktreeBlocked){
+    if(!wideToggle){
+      wideToggle=button('worktree-detail-toggle','','worktree-detail','⌄',()=>{
+        setWideWorktreeOpen(!shell.classList.contains('wide-worktree-open'))
+      },'pill-toggle wide-only-ctrl');
+      (head.querySelector('.detail-actions')||head).prepend(wideToggle);
+      shell.classList.add('wide-chrome-ready')
     }
-    tabletToggle.hidden=!collapsibleWorktree;
-    if(tabletToggle.hidden||sessionKey!==tabletSessionKey)setTabletWorktreeOpen(false);
-    tabletSessionKey=sessionKey;
-    if(collapsibleWorktree)updateMobileChromeButton(tabletToggle,worktreeBlocked?'隔离受阻':'隔离',worktreeBlocked?'paused':'')
+    wideToggle.hidden=!collapsibleWorktree;
+    if(wideToggle.hidden||sessionKey!==wideSessionKey)setWideWorktreeOpen(false);
+    wideSessionKey=sessionKey;
+    if(collapsibleWorktree)updateMobileChromeButton(wideToggle,worktreeBlocked?'隔离受阻':'隔离',worktreeBlocked?'paused':'')
   }
 
   function sync(){
-    if(!mobile.matches&&!tablet.matches)return;
+    if(!mobile.matches&&!wide.matches)return;
     const sessionKey=JSON.stringify([
       typeof currentComputerEpoch==='function'?currentComputerEpoch():'',
       typeof selected==='undefined'?null:selected,
@@ -162,10 +163,10 @@ function setupCollapsibleChrome(){
       if(!$('mobile-aux-toggle'))mountMobile();
       refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlocked)
     }
-    if(tablet.matches)syncTablet(sessionKey,collapsibleWorktree,worktreeBlocked);
+    if(wide.matches)syncWide(sessionKey,collapsibleWorktree,worktreeBlocked);
     if(typeof MutationObserver!=='function')return;
     observer??=new MutationObserver(records=>{
-      if(records.every(record=>record.target.closest?.('.mobile-only-ctrl,.tablet-only-ctrl')))return;
+      if(records.every(record=>record.target.closest?.('.mobile-only-ctrl,.wide-only-ctrl')))return;
       sync()
     });
     // Selection updates detail-id even when the detail pane stays open.
@@ -176,7 +177,7 @@ function setupCollapsibleChrome(){
     if(detailId)observer.observe(detailId,{childList:true});
     if(worktree){
       const attributeFilter=['hidden','data-integrator','data-waiting'];
-      if(tablet.matches)attributeFilter.push('class');
+      if(wide.matches)attributeFilter.push('class');
       observer.observe(worktree,{childList:true,subtree:true,attributes:true,attributeFilter})
     }
     if(mobile.matches){
@@ -258,14 +259,14 @@ function setupCollapsibleChrome(){
   }
   function syncMediaChange(){
     observer?.disconnect();
-    if(!tablet.matches&&tabletToggle){
-      tabletToggle.hidden=true;
-      setTabletWorktreeOpen(false)
+    if(!wide.matches&&wideToggle){
+      wideToggle.hidden=true;
+      setWideWorktreeOpen(false)
     }
     sync()
   }
   mobile.addEventListener?.('change',syncMediaChange);
-  tablet.addEventListener?.('change',syncMediaChange);
+  wide.addEventListener?.('change',syncMediaChange);
   sync()
 }
 

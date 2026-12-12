@@ -7,7 +7,7 @@ const {test} = require('node:test');
 const vm = require('node:vm');
 const {legacy, page} = require('./harness/frontend.cjs');
 
-function fixture({mobile = true, tablet = false, observe = true, detailActions = true} = {}) {
+function fixture({mobile = true, wide = !mobile, observe = true, detailActions = true} = {}) {
   const nodes = new Map();
   const document = {activeElement: null};
   const readyListeners = new Map();
@@ -97,9 +97,9 @@ function fixture({mobile = true, tablet = false, observe = true, detailActions =
 
   const queries = {
     mobile: '(max-width:760px)',
-    tablet: '(min-width:761px) and (any-pointer:coarse), (min-width:761px) and (hover:none)'
+    wide: '(min-width:761px)'
   };
-  const media = new Map([[queries.mobile, mobile], [queries.tablet, tablet]].map(([query, matches]) => [query, {
+  const media = new Map([[queries.mobile, mobile], [queries.wide, wide]].map(([query, matches]) => [query, {
     matches,
     addEventListener(name, listener) { assert.equal(name, 'change'); this.listener = listener; }
   }]));
@@ -354,17 +354,18 @@ test('mobile worktree detail folds into top disclosure except integrator and wai
   assert.equal(toggle.dataset.tone, 'running');
 });
 
-test('tablet worktree defaults closed and opens from the first detail action', () => {
-  const {shell, detail, nodes, add, mutate, deliver} = fixture({mobile: false, tablet: true});
-  const toggle = nodes.get('tablet-worktree-toggle');
+test('wide viewport (desktop and tablet) worktree defaults closed and opens from the first detail action', () => {
+  const {shell, detail, nodes, add, mutate, deliver} = fixture({mobile: false, wide: true});
+  const toggle = nodes.get('worktree-detail-toggle');
   assert.equal(nodes.has('mobile-aux-toggle'), false);
-  assert.equal(shell.classList.contains('tablet-chrome-ready'), true);
+  assert.equal(shell.classList.contains('wide-chrome-ready'), true);
   assert.equal(nodes.get('detail-actions').firstElementChild, toggle);
   assert.equal(toggle.type, 'button');
   assert.equal(toggle.classList.contains('pill-toggle'), true);
-  assert.equal(toggle.classList.contains('tablet-only-ctrl'), true);
+  assert.equal(toggle.classList.contains('wide-only-ctrl'), true);
   assert.equal(toggle.getAttribute('aria-controls'), 'worktree-detail');
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.title, '展开 Git Worktree 状态与操作');
   assert.equal(toggle.firstElementChild.classList.contains('mobile-chrome-label'), true);
   const icon = toggle.children[1];
   assert.equal(icon.classList.contains('mobile-chrome-icon'), true);
@@ -377,11 +378,12 @@ test('tablet worktree defaults closed and opens from the first detail action', (
   assert.equal(toggle.hidden, false);
   assert.equal(toggle.firstElementChild.textContent, '隔离');
   assert.equal(toggle.dataset.tone, '');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
+  assert.equal(shell.classList.contains('wide-worktree-open'), false);
 
   toggle.click();
-  assert.equal(shell.classList.contains('tablet-worktree-open'), true);
+  assert.equal(shell.classList.contains('wide-worktree-open'), true);
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.title, '收起 Git Worktree 状态与操作');
   const status = add(worktree, 'worktree-status');
   worktree.matchesForTest = {'.worktree-auto-merge-blocked,.worktree-danger': status};
   deliver([{target: toggle.firstElementChild, type: 'childList'}]);
@@ -396,15 +398,16 @@ test('tablet worktree defaults closed and opens from the first detail action', (
   assert.equal(toggle.firstElementChild.textContent, '隔离');
   assert.equal(toggle.dataset.tone, '');
   toggle.click();
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
+  assert.equal(shell.classList.contains('wide-worktree-open'), false);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.title, '展开 Git Worktree 状态与操作');
 });
 
-test('tablet worktree closes when the session, computer, or draft changes', () => {
-  const {scope, shell, detail, detailId, nodes, add, mutate} = fixture({mobile: false, tablet: true});
+test('wide worktree closes when the session, computer, or draft changes', () => {
+  const {scope, shell, detail, detailId, nodes, add, mutate} = fixture({mobile: false, wide: true});
   add(detail, 'worktree-detail');
   mutate(detail, 'childList');
-  const toggle = nodes.get('tablet-worktree-toggle');
+  const toggle = nodes.get('worktree-detail-toggle');
   for (const [key, value] of [
     ['selected', 'session-b'],
     ['currentComputerEpoch', () => 'computer-b'],
@@ -416,22 +419,22 @@ test('tablet worktree closes when the session, computer, or draft changes', () =
     mutate(detailId, 'childList');
     assert.equal(toggle.hidden, false, key);
     assert.equal(toggle.getAttribute('aria-expanded'), 'false', key);
-    assert.equal(shell.classList.contains('tablet-worktree-open'), false, key);
+    assert.equal(shell.classList.contains('wide-worktree-open'), false, key);
   }
 });
 
-test('tablet hides the toggle and closes it for integrator, waiting, and hidden worktree detail', () => {
-  const {shell, detail, nodes, add, mutate} = fixture({mobile: false, tablet: true});
+test('wide viewport hides the toggle and closes it for integrator, waiting, and hidden worktree detail', () => {
+  const {shell, detail, nodes, add, mutate} = fixture({mobile: false, wide: true});
   const worktree = add(detail, 'worktree-detail');
   mutate(detail, 'childList');
-  const toggle = nodes.get('tablet-worktree-toggle');
+  const toggle = nodes.get('worktree-detail-toggle');
   for (const view of ['integrator', 'waiting']) {
     toggle.click();
     worktree.dataset[view] = 'true';
     mutate(worktree, 'attributes', 'data-' + view);
     assert.equal(toggle.hidden, true, view);
     assert.equal(toggle.getAttribute('aria-expanded'), 'false', view);
-    assert.equal(shell.classList.contains('tablet-worktree-open'), false, view);
+    assert.equal(shell.classList.contains('wide-worktree-open'), false, view);
     delete worktree.dataset[view];
     mutate(worktree, 'attributes', 'data-' + view);
     assert.equal(toggle.hidden, false, view);
@@ -442,49 +445,52 @@ test('tablet hides the toggle and closes it for integrator, waiting, and hidden 
   mutate(worktree, 'attributes', 'hidden');
   assert.equal(toggle.hidden, true);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
+  assert.equal(shell.classList.contains('wide-worktree-open'), false);
 });
 
-test('tablet toggle mounts on viewport entry, falls back to the header, and closes on exit', () => {
-  const {shell, detail, nodes, add, mediaChange} = fixture({mobile: false, detailActions: false});
+test('wide toggle mounts on viewport entry, falls back to the header, and closes on exit', () => {
+  const {shell, detail, nodes, add, mediaChange} = fixture({mobile: false, wide: false, detailActions: false});
   add(detail, 'worktree-detail');
-  assert.equal(nodes.has('tablet-worktree-toggle'), false);
-  assert.equal(shell.classList.contains('tablet-chrome-ready'), false);
+  assert.equal(nodes.has('worktree-detail-toggle'), false);
+  assert.equal(shell.classList.contains('wide-chrome-ready'), false);
 
   mediaChange(true);
-  assert.equal(nodes.has('tablet-worktree-toggle'), false);
+  assert.equal(nodes.has('worktree-detail-toggle'), false);
   assert.equal(nodes.has('mobile-aux-toggle'), true);
   mediaChange(false);
-  mediaChange(true, 'tablet');
-  const toggle = nodes.get('tablet-worktree-toggle');
+  mediaChange(true, 'wide');
+  const toggle = nodes.get('worktree-detail-toggle');
   assert.equal(nodes.get('detail-head').firstElementChild, toggle);
   assert.equal(toggle.hidden, false);
   toggle.click();
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
 
-  mediaChange(false, 'tablet');
+  mediaChange(false, 'wide');
   assert.equal(toggle.hidden, true);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
-  mediaChange(true, 'tablet');
-  assert.equal(nodes.get('tablet-worktree-toggle'), toggle);
+  assert.equal(shell.classList.contains('wide-worktree-open'), false);
+  mediaChange(true, 'wide');
+  assert.equal(nodes.get('worktree-detail-toggle'), toggle);
   assert.equal(toggle.hidden, false);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
 });
 
-test('tablet CSS scopes disclosure controls and scroll limits to wide touch or hoverless viewports', () => {
+test('wide CSS folds ordinary worktree detail across desktop and tablet while preserving touch tap targets', () => {
   const css = readFileSync(resolve(__dirname, '../web/src/styles/mobile.css'), 'utf8');
-  const media = /@media\s*\(min-width:761px\) and \(any-pointer:coarse\),\s*\(min-width:761px\) and \(hover:none\)\{([\s\S]*?)\n\}/.exec(css)?.[1];
-  assert.match(css, /^\.tablet-only-ctrl\{display:none\}/m);
-  assert.ok(media);
-  assert.match(media, /#shell\.tablet-chrome-ready \.tablet-only-ctrl:not\(\[hidden\]\)\{display:inline-flex;align-items:center;gap:4px\}/);
-  assert.match(media, /#shell\.tablet-chrome-ready #detail-head\.is-editing-title #tablet-worktree-toggle\{display:none\}/);
-  assert.match(media, /#tablet-worktree-toggle\[data-tone="paused"\]::before\{[^}]*border-radius:50%;background:/);
-  assert.match(media, /#tablet-worktree-toggle\[aria-expanded="true"\]\{[^}]*background:[^}]*border-color:/);
-  assert.match(media, /#tablet-worktree-toggle\[aria-expanded="true"\] \.mobile-chrome-icon\{transform:rotate\(180deg\)\}/);
+  const wideMedia = /@media\s*\(min-width:761px\)\{([\s\S]*?)\n\}/.exec(css)?.[1];
+  const touchMedia = /@media\s*\(min-width:761px\) and \(any-pointer:coarse\),\s*\(min-width:761px\) and \(hover:none\)\{([\s\S]*?)\n\}/.exec(css)?.[1];
+  assert.match(css, /^\.wide-only-ctrl\{display:none\}/m);
+  assert.ok(wideMedia);
+  assert.match(wideMedia, /#shell\.wide-chrome-ready \.wide-only-ctrl:not\(\[hidden\]\)\{display:inline-flex;align-items:center;gap:4px\}/);
+  assert.match(wideMedia, /#shell\.wide-chrome-ready #detail-head\.is-editing-title #worktree-detail-toggle\{display:none\}/);
+  assert.match(wideMedia, /#worktree-detail-toggle\[data-tone="paused"\]::before\{[^}]*border-radius:50%;background:/);
+  assert.match(wideMedia, /#worktree-detail-toggle\[aria-expanded="true"\]\{[^}]*background:[^}]*border-color:/);
+  assert.match(wideMedia, /#worktree-detail-toggle\[aria-expanded="true"\] \.mobile-chrome-icon\{transform:rotate\(180deg\)\}/);
   const ordinary = '#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"])';
-  assert.ok(media.includes(`#shell.tablet-chrome-ready:not(.tablet-worktree-open) ${ordinary}{display:none}`));
-  assert.ok(media.includes(`#shell.tablet-chrome-ready.tablet-worktree-open ${ordinary}{max-height:min(45dvh,340px);overflow-y:auto}`));
+  assert.ok(wideMedia.includes(`#shell.wide-chrome-ready:not(.wide-worktree-open) ${ordinary}{display:none}`));
+  assert.ok(wideMedia.includes(`#shell.wide-chrome-ready.wide-worktree-open ${ordinary}{max-height:min(45dvh,340px);overflow-y:auto}`));
+  assert.ok(touchMedia);
+  assert.match(touchMedia, /#shell\.wide-chrome-ready #worktree-detail-toggle\{min-height:40px\}/);
 });
 
 test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatible controls', () => {
