@@ -125,18 +125,18 @@ test('background prefetch waits for the selected message request', async () => {
   assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&rev=1&stamp=old']);
 });
 
-test('local direct still prefetches cold history with two workers', async () => {
+test('local direct still prefetches cold history with three workers', async () => {
   const f = fixture({count: 6});
   const gate = deferred();
   f.gate = () => gate.promise;
   const scheduled = f.scope.prefetchConversations();
   await turn();
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
   gate.resolve();
   await scheduled;
   assert.equal(f.requests.length, 6);
   assert.ok(f.requests.every(url => !url.includes('?')));
-  assert.equal(f.peak, 2);
+  assert.equal(f.peak, 3);
 });
 
 for (const [reason, interrupt] of [
