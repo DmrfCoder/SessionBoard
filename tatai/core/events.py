@@ -6,7 +6,6 @@ let each host contribute its part instead.
 """
 from contextlib import nullcontext
 import hashlib
-import json
 import os
 import sqlite3
 import time
@@ -65,8 +64,24 @@ def _raw_host_sources(board, task, *, discover_children=False, continuations=Non
     return root, segments
 
 
+def _ordered_signature_value(value):
+    if isinstance(value, dict):
+        return {key: _ordered_signature_value(value[key]) for key in sorted(value, key=repr)}
+    if isinstance(value, list):
+        return [_ordered_signature_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_ordered_signature_value(item) for item in value)
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    return str(value)
+
+
+def _signature_bytes(value):
+    return repr(_ordered_signature_value(value)).encode('utf-8', errors='backslashreplace')
+
+
 def _stamp_digest(value):
-    return hashlib.sha1(repr(value).encode('utf-8')).hexdigest()[:16]
+    return hashlib.sha1(_signature_bytes(value)).hexdigest()[:16]
 
 
 def _raw_host_stamp(board, task, *, continuations=None):
@@ -375,7 +390,15 @@ def board_signature(board, *, transcript_snapshot=None):
     perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
     ui_prefs = getattr(board, 'ui_preferences', None)
     ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
-    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig], default=str).encode('utf-8')).hexdigest()[:16]
+    digest = hashlib.sha1()
+    # Repr quotes strings and escapes embedded newlines. Each update therefore
+    # represents one complete row, with distinct delimiters for container types.
+    for row in rows:
+        digest.update(_signature_bytes(row))
+        digest.update(b'\n')
+    trailer = (waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig)
+    digest.update(_signature_bytes(trailer))
+    return digest.hexdigest()[:16]
 
 
 EVENT_INTERVAL = 0.5

@@ -92,9 +92,11 @@ class SessionListCacheTest(unittest.TestCase):
         self.assertEqual(headers['Vary'], 'Accept-Encoding')
         tag = headers['ETag']
         with patch.object(routes.gzip, 'compress', wraps=gzip.compress) as compress:
-            for _ in range(2):
-                self.assertEqual(self.request(tag='W/' + tag, encoding='gzip'),
-                                 (304, {'Vary': 'Accept-Encoding', 'ETag': tag, 'Cache-Control': 'no-store'}, b''))
+            with patch('json.dumps', side_effect=AssertionError('304 serialized JSON')) as dumps:
+                for _ in range(2):
+                    self.assertEqual(self.request(tag='W/' + tag, encoding='gzip'),
+                                     (304, {'Vary': 'Accept-Encoding', 'ETag': tag, 'Cache-Control': 'no-store'}, b''))
+                dumps.assert_not_called()
             compress.assert_not_called()
             self.assertIs(self.request(encoding='gzip;q=0')[2], raw)
             status, headers, compressed = self.request(encoding='gzip')
@@ -104,6 +106,36 @@ class SessionListCacheTest(unittest.TestCase):
             compress.assert_called_once_with(raw, compresslevel=5, mtime=0)
         self.rows.assert_called_once()
         self.encode.assert_called_once()
+
+    def test_single_direct_probe_and_signature_per_request(self):
+        with patch.object(routes, 'board_signature', wraps=routes.board_signature) as signature:
+            _, headers, _ = self.request()
+            signature.assert_called_once_with(self.server)
+            self.bridge_ready.assert_called_once_with(self.server, probe_direct=True)
+            signature.reset_mock()
+            self.bridge_ready.reset_mock()
+            self.assertEqual(self.request(tag=headers['ETag'])[0], 304)
+            signature.assert_called_once_with(self.server)
+            self.bridge_ready.assert_called_once_with(self.server, probe_direct=True)
+
+    def test_custom_send_json_is_used_on_miss_and_hit(self):
+        handler = object.__new__(BaseHandler)
+        handler.server = self.server
+        handler.headers = {}
+        handler.current_principal = lambda: Principal('browser', True, 'test')
+        handler.from_local_browser = lambda: True
+        handler.send_json = Mock()
+        handler.send_bytes = Mock(side_effect=AssertionError('bypassed send_json'))
+
+        routes.get_sessions(handler, '/api/sessions', None)
+        status, first = handler.send_json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(first['sessions'][0]['session_id'], SID)
+        self.request()
+        self.rows.reset_mock()
+        routes.get_sessions(handler, '/api/sessions', None)
+        self.rows.assert_not_called()
+        self.assertEqual(handler.send_json.call_args.args, (200, first))
 
     def test_views_and_principals_do_not_share_entries(self):
         status, headers, raw = self.request()

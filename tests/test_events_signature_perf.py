@@ -42,6 +42,17 @@ class EventsSignaturePerfTests(unittest.TestCase):
         self.board.rollout_paths[sid] = str(path)
         return path
 
+    def test_signature_is_order_independent_without_json_encoding(self):
+        self.add_session('root', active_subagents=[{'id': 'child', 'details': {'b': 2, 'a': 1}}])
+        with patch('json.dumps', side_effect=AssertionError('signature encoded JSON')) as dumps:
+            first = events.board_signature(self.board)
+            subs = self.board.sessions['root']['active_subagents']
+            subs[0] = {'details': {'a': 1, 'b': 2}, 'id': 'child'}
+            self.assertEqual(events.board_signature(self.board), first)
+            subs[0]['details']['a'] = 2
+            self.assertNotEqual(events.board_signature(self.board), first)
+            dumps.assert_not_called()
+
     def test_team_stamp_cache_is_immutable_and_tracks_external_wal_updates(self):
         cfg = teams.validate_team_config(dict(teams.daily_dev_preset(), id='test-template'))
         teams.save_catalog({'presets': [cfg]})

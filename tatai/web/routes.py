@@ -469,7 +469,8 @@ def _notify_board_changed(server):
 
 
 def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False,
-                          include_questions=False, slim=False, readonly=None, project_roots=None):
+                          include_questions=False, slim=False, readonly=None, project_roots=None,
+                          antigravity_bridge_ready=None):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -486,7 +487,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
-    agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
+    agy_bridge_ready = antigravity_bridge_ready
+    if agy_bridge_ready is None:
+        agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     if readonly is None:
         readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     records, deployments, children, integrators, conflicts, wt_snapshot = worktree_view_snapshot(
@@ -798,14 +801,9 @@ def _session_question_cache_state(server, followups, tasks, antigravity_transcri
     return (bridges, results, waits, desktop_questions), expired
 
 
-def _session_list_inputs(server, include_known_computers):
-    from tatai.core import teams
-
-    # Prune even on conditional requests. A continuation can reappear in a host scan.
-    child_ids = cli_continuations.all_child_ids()
+def _session_list_memory(server, child_ids=()):
     with server.lock:
-        pruned_children = child_ids.intersection(server.sessions)
-        for sid in pruned_children:
+        for sid in child_ids:
             server.sessions.pop(sid, None)
         state = _board_state(server)
         tasks = {sid: dict(task) for sid, task in server.sessions.items()}
@@ -814,22 +812,43 @@ def _session_list_inputs(server, include_known_computers):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
+            'custom_titles', 'read_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
+        event_seq = getattr(server, 'event_seq', None)
     now = time.time()
     stalled = tuple(
         sorted(sid for sid, ts in extra_state[name].items() if _stop_is_stalled(ts, now))
         for name in ('claude_stop_requests', 'antigravity_stop_requests')
     )
+    return tasks, followups, extra_state, deploy_results, event_seq, stalled
+
+
+def _session_list_generation(server):
+    from tatai.core import teams
+    from tatai.storage.wal_keeper import db_and_wal_signature
+
+    store = worktree.worktree_store(server)
+    wt_cache = getattr(server, '_worktree_snapshot_cache', None)
+    wt_generation = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
+    return (wt_generation, store.write_revision(), db_and_wal_signature(storage.db_path(store.data_dir)),
+            teams._db_fingerprint(teams._db_file()))
+
+
+def _session_list_inputs(server, include_known_computers):
+    # Prune even on conditional requests. A continuation can reappear in a host scan.
+    memory = _session_list_memory(server, cli_continuations.all_child_ids())
+    tasks, followups, extra_state, *_ = memory
+    memory_stamp = sha256(repr(memory).encode('utf-8', errors='backslashreplace')).digest()
     questions, expired_questions = _session_question_cache_state(
         server, followups, tasks, extra_state['antigravity_transcripts'],
     )
     signature = board_signature(server)
-    wt_cache = getattr(server, '_worktree_snapshot_cache', None)
-    wt_generation = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
+    generation = _session_list_generation(server)
     readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
     project_roots = codex_project_roots()
+    agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     payload = {
         'booted_at': server.booted_at, 'relay_connected': relay_connected(), 'trae': session_hosts.status(),
         'claude': claude_status(server), 'antigravity': antigravity_status(server),
@@ -839,11 +858,10 @@ def _session_list_inputs(server, include_known_computers):
     # The SSE signature covers transcript/ledger changes. The list also exposes
     # metadata and runtime controls that may change without changing a transcript.
     fingerprint = sha256(repr((
-        signature, tasks, followups, extra_state, stalled, deploy_results, cli_continuations.all_continuations(),
-        questions, readonly, wt_generation, teams._db_fingerprint(teams._db_file()),
-        project_roots, antigravity_mid_turn_bridge_ready(server, probe_direct=False), payload,
-    )).encode('utf-8')).digest()
-    return fingerprint, readonly, project_roots, payload, not (pruned_children or expired_questions)
+        signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
+        generation[0], generation[-1], project_roots, agy_bridge_ready, payload,
+    )).encode('utf-8', errors='backslashreplace')).digest()
+    return fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready, memory_stamp, generation
 
 
 def _encode_sessions(fingerprint, payload):
@@ -871,7 +889,11 @@ def _send_sessions_response(handler, entry):
 
 
 def get_sessions(self, path, match):
+    from tatai.web.handler import BaseHandler
+
     server = self.server
+    use_fast_send = (getattr(self, 'headers', None) is not None and 'send_json' not in vars(self)
+                     and getattr(type(self), 'send_json', None) is BaseHandler.send_json)
     backfill_claude_effort(server)
     principal = self.current_principal()
     is_local = self.from_local_browser()
@@ -882,31 +904,36 @@ def get_sessions(self, path, match):
     partition = (is_local, include_questions, include_known_computers, slim, principal.kind, principal.authenticated)
     cache_lock = vars(server).setdefault('_sessions_cache_lock', threading.Lock())
     cache = vars(server).setdefault('_sessions_cache', OrderedDict())
-    fingerprint, readonly, roots, payload, cacheable = _session_list_inputs(server, include_known_computers)
+    fingerprint, readonly, roots, payload, cacheable, bridge_ready, memory_stamp, generation = _session_list_inputs(
+        server, include_known_computers,
+    )
     with cache_lock:
         previous = cache.get(partition)
         hit = cacheable and previous is not None and previous.fingerprint == fingerprint
         if hit:
             cache.move_to_end(partition)
     if hit:
-        _send_sessions_response(self, previous)
+        if use_fast_send:
+            _send_sessions_response(self, previous)
+        else:
+            self.send_json(200, json.loads(previous.encoded))
         return
 
     sessions = _session_summary_rows(
         server, is_local=is_local, include_questions=include_questions, slim=slim,
-        readonly=readonly, project_roots=roots,
+        readonly=readonly, project_roots=roots, antigravity_bridge_ready=bridge_ready,
     )
     observed_hosts = {task.get('provider') or 'codex' for task in sessions}
     installed_hosts = {host: available or host in observed_hosts for host, available in payload['installed_hosts'].items()}
     # Retain the send_json field order so existing ETags correspond to the same bytes.
     payload = {'booted_at': payload.pop('booted_at'), 'sessions': sessions, **payload, 'installed_hosts': installed_hosts}
-    if getattr(self, 'headers', None) is None:
+    if not use_fast_send:
         self.send_json(200, payload)
         return
     entry = _encode_sessions(fingerprint, payload)
     if cacheable:
-        latest, _, _, _, still_cacheable = _session_list_inputs(server, include_known_computers)
-        if still_cacheable and latest == fingerprint:
+        latest_memory = sha256(repr(_session_list_memory(server)).encode('utf-8', errors='backslashreplace')).digest()
+        if latest_memory == memory_stamp and _session_list_generation(server) == generation:
             with cache_lock:
                 if cache.get(partition) is previous:
                     cache[partition] = entry
