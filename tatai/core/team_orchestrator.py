@@ -12956,10 +12956,16 @@ def start_team_turn(
             if (resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
+        worktree_task = (user_meta or {}).get('internal_worktree_task')
+        is_post_deploy_continue = (
+            worktree_task == 'post_deploy_continue'
+            and not turn_read_only
+            and not is_worktree_conflict
+        )
         is_internal = bool(
             is_worktree_conflict
             or not record_user_entry
-            or (user_meta or {}).get('internal_worktree_task')
+            or (worktree_task and not is_post_deploy_continue)
             or req_id.startswith('workflow_')
             or (record_user_entry and prev_gate_state and prev_gate_state.get('status') == 'reject')
         )
@@ -13119,11 +13125,26 @@ def start_team_turn(
             board.record_followup_request(root_session_id, req_id)
         try:
             from tatai.web.handlers.worktree import arm_worktree_auto_merge
-            internal_worktree_turn = (turn_read_only or resume_checkpoint or not record_user_entry
-                                      or (user_meta or {}).get('internal_worktree_task')
-                                      or req_id.startswith('worktree_conflict_'))
-            arm_worktree_auto_merge(board, root_session_id, prompt=user_text, internal=bool(internal_worktree_turn),
-                                    request_id=req_id)
+            preserve_turn_policy = bool(
+                (resume_checkpoint or not record_user_entry)
+                and not turn_read_only
+                and not is_worktree_conflict
+                and not worktree_task
+            )
+            internal_worktree_turn = bool(
+                turn_read_only
+                or is_worktree_conflict
+                or (worktree_task and not is_post_deploy_continue)
+            )
+            arm_worktree_auto_merge(
+                board,
+                root_session_id,
+                prompt=user_text,
+                internal=internal_worktree_turn,
+                request_id=req_id,
+                continuation=is_post_deploy_continue,
+                preserve_turn_policy=preserve_turn_policy,
+            )
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
         if user_entry_seq is not None and not is_worktree_conflict:
