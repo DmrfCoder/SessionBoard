@@ -57,6 +57,17 @@
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
 
+.recent-finished-group .task .row-actions{
+  position:static;transform:none;display:inline-flex;order:6;flex:none;margin-left:auto;padding:0;background:none
+}
+.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
+@media(max-width:760px){
+  .recent-finished-group .task .row-actions,.recent-finished-group .mark-read{display:inline-flex!important;align-items:center}
+}
+@media(max-width:760px),(pointer:coarse){
+  .recent-finished-group .mark-read{min-width:44px;min-height:36px;justify-content:center;font-size:12px}
+}
+
 .task.is-row-editing{cursor:default;background:var(--bg-surface);border-color:var(--border-strong);box-shadow:0 2px 8px rgba(15,23,42,.08);gap:6px;padding:8px 10px}
 .task.is-row-editing:hover{background:var(--bg-surface)}
 .row-title-input{width:100%;height:28px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-surface);color:var(--text-primary);font-size:13px;font-weight:560;outline:none}

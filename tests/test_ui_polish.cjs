@@ -467,6 +467,7 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
     serverMessages: [],
     messageNodes: new Map(),
     optimisticBySession: new Map(),
+    readingIds: new Set(),
     conversationScroller: {beforeRender() {}, afterRender() {}},
     empty: text => Object.assign(makeEl('div'), {className: 'detail-empty', textContent: text}),
     usageText: () => '',
@@ -476,7 +477,6 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
     assistantLabel: (label, _p, proc) => { label.textContent = proc ? '过程记录' : '最终回复'; },
     renderComposer() {},
     navigateToTask(id) { scope.selected = id; },
-    markRead: async id => { const t = scope.tasks.find(x => x.session_id === id); if (t) t.unread = false; },
     copyText: async txt => { copiedTexts.push(txt); return true; },
   };
   vm.createContext(scope);
@@ -1266,21 +1266,19 @@ test('running session with needs_input renders amber pending badge in list and i
   assert.equal(listEl.querySelectorAll('a.task').length, 1, '待处理 filter must list needs_input task');
 });
 
-test('running view retains recently finished sessions in 刚完成 until read and navigated away or cleared', () => {
+test('running view keeps 刚完成 after opening a session and switching away until 已读 is clicked', async () => {
   const tasks = [
     {session_id: 'cccc0001-0000-4000-8000-000000000001', provider: 'antigravity', project_name: 'proj', title: '任务A', status: 'running', unread: false, updated_at: 300, last_activity_at: 300},
     {session_id: 'cccc0002-0000-4000-8000-000000000002', provider: 'codex', project_name: 'proj', title: '任务B', status: 'running', unread: false, updated_at: 290, last_activity_at: 290},
   ];
   const h = createHarness({tasks});
+  const [taskA, taskB] = h.scope.tasks;
   h.scope.setStatusFilter('running');
   const listEl = h.getEl('list');
   assert.equal(listEl.querySelectorAll('a.task').length, 2);
   assert.equal(listEl.querySelector('.recent-finished-group'), null);
 
-  // Task A finishes and becomes unread -> stays visible in 刚完成 section while 运行中 badge drops to 1
-  h.scope.tasks[0].status = 'completed';
-  h.scope.tasks[0].unread = true;
-  h.scope.tasks[0].updated_at = 310;
+  Object.assign(taskA, {status: 'completed', unread: true, updated_at: 310});
   h.scope.renderList();
   const runningBtn = listEl.querySelectorAll('.status-filter').find((b) => b.dataset.status === 'running');
   assert.equal(runningBtn.querySelector('.filter-count')?.textContent, '1', 'badge counts only actively running tasks');
@@ -1288,26 +1286,101 @@ test('running view retains recently finished sessions in 刚完成 until read an
   assert.ok(recentGroup, 'finished task must move into 刚完成 section');
   assert.equal(recentGroup.querySelectorAll('a.task').length, 1);
 
-  // Selecting Task A and marking it read keeps it visible while selected
-  h.scope.selected = h.scope.tasks[0].session_id;
-  h.scope.tasks[0].unread = false;
-  h.scope.renderList();
-  assert.ok(listEl.querySelector('.recent-finished-group'), 'currently selected read task must not vanish under user cursor');
+  recentGroup.querySelector('a.task').dispatch('click');
+  assert.equal(h.scope.selected, taskA.session_id);
+  await h.scope.markRead(taskA.session_id);
+  assert.equal(taskA.unread, false);
+  assert.ok(listEl.querySelector('.recent-finished-group a.task.selected'));
 
-  // Navigating away to Task B removes read Task A from 刚完成
-  h.scope.selected = h.scope.tasks[1].session_id;
+  listEl.querySelectorAll('.task-swipe').find(row => row.dataset.sessionId === taskB.session_id)
+    .querySelector('a.task').dispatch('click');
+  assert.equal(h.scope.selected, taskB.session_id);
   h.scope.renderList();
-  assert.equal(listEl.querySelector('.recent-finished-group'), null, 'read task exits 刚完成 after user navigates away');
 
-  // Task B finishes unread -> appears in 刚完成, clicking 清空 clears it immediately
-  h.scope.tasks[1].status = 'completed';
-  h.scope.tasks[1].unread = true;
-  h.scope.selected = null;
+  const retainedRow = listEl.querySelector('.recent-finished-group .task-swipe');
+  assert.equal(retainedRow?.dataset.sessionId, taskA.session_id, 'switching sessions must retain the read session');
+  const read = retainedRow.querySelector('.mark-read');
+  assert.equal(read?.textContent, '已读');
+  assert.equal(read.title, '标为已读并从「刚完成」移除');
+  assert.equal(retainedRow.querySelector('.swipe-read')?.textContent, '已读');
+  const event = read.dispatch('click');
+  assert.ok(event.defaultPrevented && event.propagationStopped);
+  assert.equal(listEl.querySelector('.recent-finished-group'), null, 'clicking 已读 must dismiss the row immediately');
+  assert.deepEqual(h.requests.map(({url}) => url), ['/api/sessions/' + taskA.session_id + '/read'],
+    'dismissing an already read session must not send another request');
+  assert.equal(h.scope.selected, taskB.session_id);
+});
+
+test('recently finished sessions can be dismissed using the swipe tray or the unread tab', () => {
+  for (const [filter, selector] of [['running', '.swipe-read'], ['unread', '.mark-read']]) {
+    const h = createHarness({tasks: [
+      {session_id: 'cccc0003-0000-4000-8000-000000000003', title: '新完成会话', status: 'running', updated_at: 300},
+    ]});
+    const [task] = h.scope.tasks;
+    const listEl = h.getEl('list');
+    h.scope.setStatusFilter('running');
+    Object.assign(task, {status: 'completed', unread: true});
+    h.scope.renderList();
+    assert.ok(listEl.querySelector('.recent-finished-group'));
+
+    h.scope.setStatusFilter(filter);
+    const read = listEl.querySelector(selector);
+    assert.equal(read?.textContent, '已读');
+    const event = read.dispatch('click');
+    assert.ok(event.defaultPrevented && event.propagationStopped);
+    assert.equal(task.unread, false);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].url, '/api/sessions/' + task.session_id + '/read');
+    h.scope.setStatusFilter('running');
+    assert.equal(listEl.querySelector('.recent-finished-group'), null);
+  }
+});
+
+test('recently finished sessions leave 刚完成 on clear, restart, archive, or removal', async () => {
+  const h = createHarness({tasks: [
+    {session_id: 'cccc0004-0000-4000-8000-000000000004', title: '任务A', status: 'running', updated_at: 300},
+    {session_id: 'cccc0005-0000-4000-8000-000000000005', title: '任务B', status: 'running', updated_at: 290},
+  ]});
+  const [taskA, taskB] = h.scope.tasks;
+  const listEl = h.getEl('list');
+  const recentGroup = () => listEl.querySelector('.recent-finished-group');
+  h.scope.setStatusFilter('running');
+  Object.assign(taskA, {status: 'completed', unread: true});
+  taskB.status = 'completed';
   h.scope.renderList();
-  const clearBtn = listEl.querySelector('.recent-finished-clear');
-  assert.ok(clearBtn, '清空 button must be rendered in 刚完成 header');
-  clearBtn.dispatch('click');
-  assert.equal(listEl.querySelector('.recent-finished-group'), null, '清空 button must clear 刚完成 section');
+  assert.equal(recentGroup()?.querySelectorAll('.mark-read').length, 2);
+  listEl.querySelector('.recent-finished-clear').dispatch('click');
+  assert.equal(recentGroup(), null);
+  assert.equal(taskA.unread, true, '清空 must leave unread state intact');
+
+  taskB.status = 'running';
+  h.scope.renderList();
+  taskB.status = 'completed';
+  h.scope.renderList();
+  assert.equal(recentGroup()?.querySelector('.task-swipe')?.dataset.sessionId, taskB.session_id);
+
+  taskB.status = 'running';
+  h.scope.renderList();
+  assert.equal(recentGroup(), null);
+  assert.equal(listEl.querySelector('a.task .task-title')?.textContent, '任务B');
+  taskB.status = 'completed';
+  h.scope.renderList();
+  assert.ok(recentGroup());
+  await h.scope.setArchived(taskB.session_id, true);
+  assert.equal(recentGroup(), null);
+  await h.scope.setArchived(taskB.session_id, false);
+  assert.equal(recentGroup(), null, 'restoring an archived session must not restore the old 刚完成 entry');
+
+  taskB.status = 'running';
+  h.scope.renderList();
+  taskB.status = 'completed';
+  h.scope.renderList();
+  assert.ok(recentGroup());
+  h.scope.tasks = [taskA];
+  h.scope.renderList();
+  h.scope.tasks.push(taskB);
+  h.scope.renderList();
+  assert.equal(recentGroup(), null, 'a removed session must not retain its old 刚完成 entry');
 });
 
 test('renderMarkdown disables single-tilde strikethrough for numeric ranges while keeping double-tilde ~~del~~', () => {
