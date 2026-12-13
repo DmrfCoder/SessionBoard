@@ -33,8 +33,13 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
                             'cwd': str(self.checkout), 'created_by_board': True, 'updated_at': time.time()}},
             followups={}, pending_cli_followups={}, rollout_paths={}, archived_sessions={},
             antigravity_transcripts={}, claude_transcripts={}, bump_event_seq=Mock(),
+            record_followup_request=Mock(),
         )
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(team_orchestrator._active_stop_events.pop, SID, None)
+        self.addCleanup(team_orchestrator._active_runs.pop, SID, None)
         self.dispatch_internal = dispatch.dispatch_worktree_internal_followup
+        self.real_start_team = team_orchestrator.start_team_turn
         self.dispatch = self.enterContext(patch.object(dispatch, 'dispatch_worktree_internal_followup'))
         self.start_team = self.enterContext(patch.object(team_orchestrator, 'start_team_turn'))
 
@@ -318,3 +323,138 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.assertIsNone(self.pending())
         self.arm()
         self.assertEqual(self.meta()['post_deploy_continue_count'], 0)
+
+    def _enable_real_team(self):
+        teams.enable_team_session(SID, {
+            'id': 'continuation-e2e',
+            'mode': 'dynamic',
+            'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}],
+        })
+        teams.update_team_state(SID, status='completed', last_user_prompt='持续修复并部署预发')
+
+    def _wait_team_worker(self):
+        for worker in threading.enumerate():
+            if worker.name == f'team-orch-{SID[:8]}':
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_real_team_start_continuation_merges_and_queues_next_batch(self):
+        self._enable_real_team()
+        self.arm('发布完成后继续完成 Batch 49/50 验收')
+        batch = self.started_batch()
+
+        def finish_team_continuation(*_args, **_kwargs):
+            (self.checkout / 'batch50.txt').write_text('batch 50 fix\n')
+            self.commit(self.checkout, 'Batch 50 fix')
+            teams.append_ledger_entry(
+                SID, 'role_reply',
+                'Batch 50 修复已提交。\n<tower-deploy-after-merge continue="true">部署第 2 批预发，L2>=80%</tower-deploy-after-merge>',
+                role_id='lead',
+            )
+            return 'completed'
+
+        self.start_team.side_effect = self.real_start_team
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=finish_team_continuation), \
+                patch.object(team_orchestrator, 'persist_observed'), \
+                patch.object(team_orchestrator, '_dispatch_next_team_followup'), \
+                patch.object(handlers, 'dispatch_ready_worktree_auto_merges'):
+            self.assertTrue(self.finish(batch, final_answer='预发核验通过（不要部署到无关环境）'))
+            self._wait_team_worker()
+
+        meta = self.meta()
+        self.assertFalse(meta['auto_merge_internal'])
+        self.assertFalse(meta['deploy_declined'])
+        self.assertTrue(meta['auto_merge_armed'])
+        self.assertEqual(meta['post_deploy_continue_count'], 1)
+        self.assertEqual(self.continuation_state(), 'dispatched')
+
+        launches = self.run_auto_merge('')
+        self.assertEqual(len(launches), 1)
+        self.assertIn('L2>=80%', launches[0]['prompt'])
+        next_batch = self.row()['meta']['batches'][-1]
+        self.assertEqual(next_batch['batch_seq'], 2)
+        self.assertEqual(next_batch['sources'][0]['request']['deploy_summary'], '部署第 2 批预发，L2>=80%')
+        self.assertTrue(next_batch['sources'][0]['continue_after_deploy'])
+
+    def test_real_team_checkpoint_resume_preserves_continuation_and_internal_boundaries(self):
+        self._enable_real_team()
+        self.arm('发布完成后继续修复')
+        batch = self.started_batch()
+
+        def pause_continuation(*_args, **_kwargs):
+            return 'paused_checkpoint'
+
+        self.start_team.side_effect = self.real_start_team
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=pause_continuation), \
+                patch.object(team_orchestrator, 'persist_observed'), \
+                patch.object(team_orchestrator, '_dispatch_next_team_followup'), \
+                patch.object(handlers, 'dispatch_ready_worktree_auto_merges'):
+            self.assertTrue(self.finish(batch, final_answer='第 1 批已完成'))
+            self._wait_team_worker()
+
+        checkpoint = {
+            'kind': 'stage_budget', 'checkpoint_id': 'cp-continue-1',
+            'dynamic_resume_role_id': 'lead', 'user_goal': '继续修复并部署',
+        }
+        teams.update_team_state(SID, status='paused_checkpoint', checkpoint=checkpoint)
+
+        def finish_after_resume(*_args, **_kwargs):
+            (self.checkout / 'after_resume.txt').write_text('resumed fix\n')
+            self.commit(self.checkout, 'Fix after checkpoint resume')
+            teams.append_ledger_entry(
+                SID, 'role_reply',
+                '检查点恢复后已完成。\n<tower-deploy-after-merge continue="true">检查点恢复后部署预发</tower-deploy-after-merge>',
+                role_id='lead',
+            )
+            return 'completed'
+
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=finish_after_resume), \
+                patch.object(team_orchestrator, 'persist_observed'), \
+                patch.object(team_orchestrator, '_dispatch_next_team_followup'), \
+                patch.object(handlers, 'dispatch_ready_worktree_auto_merges'):
+            self.real_start_team(
+                self.board, SID, resume_checkpoint=True, record_user_entry=False,
+                expected_checkpoint_id=checkpoint['checkpoint_id'],
+            )
+            self._wait_team_worker()
+
+        self.assertFalse(self.meta()['auto_merge_internal'])
+        self.assertEqual(self.meta()['post_deploy_continue_count'], 1)
+        launches = self.run_auto_merge('')
+        self.assertEqual(len(launches), 1)
+        self.assertIn('检查点恢复后部署预发', launches[0]['prompt'])
+
+        # Resuming a checkpoint that belonged to an internal or declined turn must never escalate deploy rights.
+        self.arm('只读排查', internal=True, request_id='internal-paused-turn')
+        self.assertTrue(self.meta()['auto_merge_internal'])
+        self.arm('', internal=False, request_id='resume-internal-turn', preserve_turn_policy=True)
+        self.assertTrue(self.meta()['auto_merge_internal'])
+
+        self.arm('仅改代码，本轮不要部署', request_id='declined-paused-turn')
+        self.assertTrue(self.meta()['deploy_declined'])
+        self.arm('', internal=False, request_id='resume-declined-turn', preserve_turn_policy=True)
+        self.assertTrue(self.meta()['deploy_declined'])
+
+    def test_skipped_valid_handoff_logs_and_surfaces_warning(self):
+        cases = [
+            ('internal_turn', {'prompt': '内部回合', 'internal': True, 'request_id': 'req-internal'}),
+            ('deploy_declined', {'prompt': '只改代码，本轮不要部署', 'internal': False, 'request_id': 'req-declined'}),
+        ]
+        for expected_reason, arm_kwargs in cases:
+            with self.subTest(reason=expected_reason):
+                self.arm(**arm_kwargs)
+                (self.checkout / f'{expected_reason}.txt').write_text(f'{expected_reason}\n')
+                with self.assertLogs(handlers.__name__, 'WARNING') as logs:
+                    launches = self.run_auto_merge(
+                        '已完成。\n<tower-deploy-after-merge continue="true">部署预发</tower-deploy-after-merge>'
+                    )
+                self.assertEqual(launches, [])
+                self.assertFalse((self.meta().get('deferred_deploy') or {}).get('requested'))
+                self.assertTrue(any(expected_reason in line for line in logs.output))
+                public = handlers.public_worktree(self.record())
+                warning = public['deploy_handoff_warning']
+                self.assertEqual(warning['reason'], expected_reason)
+                self.assertIn(warning['message'], public['auto_merge']['message'])
+                self.assertIn(warning['message'], self.store.get_latest_integration_job(SID)['message'])
+                next_prompt = handlers.worktree_deploy_prompt('继续检查', self.record())
+                self.assertIn(warning['message'], next_prompt)
