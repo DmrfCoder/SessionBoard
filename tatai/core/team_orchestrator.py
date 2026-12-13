@@ -13120,6 +13120,8 @@ def start_team_turn(
                 'client_request_id': req_id,
                 'original_prompt': clean_text,
             }
+            if user_entry_seq is None or is_worktree_conflict:
+                board.followups[root_session_id]['suppress_outbox'] = True
             if resume_checkpoint and checkpoint.get('kind') == 'service_restart':
                 board.followups[root_session_id]['restart_resumed'] = True
             board.record_followup_request(root_session_id, req_id)

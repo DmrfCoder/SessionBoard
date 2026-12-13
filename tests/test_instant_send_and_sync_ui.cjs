@@ -370,6 +370,66 @@ test('accepted outbox messages remain until the transcript arrives and stale out
   assert.equal(h.scope.optimisticItems(SID_A).length, 0);
 });
 
+for (const [name, terminalMessage] of [
+  ['assistant final answer', {role: 'assistant', phase: 'final_answer', timestamp: 1_797_167_579}],
+  ['newer user message', {role: 'user', text: '新提问', timestamp: 1_797_167_579_000}],
+]) {
+  test(`an empty server outbox drops a delivered internal bubble on the same refresh as a ${name}`, async () => {
+    const sentAt = 1_797_165_494;
+    const row = {requestId: 'team_req_internal', text: 'Tower 发布终态回执已送达', state: 'delivered',
+      createdAt: name === 'newer user message' ? sentAt * 1000 : sentAt};
+    let transcript = [];
+    const h = createFullBoardFixture({
+      initialTasks: [{session_id: SID_A, provider: 'codex', status: 'running'}],
+      fetchHandler: async () => ({ok: true, text: async () => JSON.stringify({
+        messages: transcript, revision: transcript.length + 1, outbox: [],
+      })}),
+    });
+    const {scope} = h;
+    scope.selected = SID_A;
+    scope.reconcileOutbox(SID_A, [row]);
+    const revoked = [];
+    scope.URL = {revokeObjectURL: url => revoked.push(url)};
+    scope.optimisticItems(SID_A)[0].photos = [{url: 'blob:pending-photo'}];
+
+    await scope.loadMessages();
+    assert.equal(h.renderSnapshots.at(-1).optimistic.length, 1);
+    transcript = [
+      {role: 'user', text: '早先提问', timestamp: sentAt - 60},
+      {role: 'assistant', phase: 'final_answer', timestamp: sentAt + 1},
+      {role: 'assistant', phase: 'commentary', timestamp: sentAt + 15},
+      {role: 'assistant', kind: 'tool_call', timestamp: sentAt + 20},
+      {role: 'assistant', phase: 'final_answer', is_intermediate: true, timestamp: sentAt + 25},
+      {role: 'assistant', phase: 'final_answer', team_meta: {is_intermediate: true}, timestamp: sentAt + 30},
+    ];
+    await scope.loadMessages();
+    assert.equal(h.renderSnapshots.at(-1).optimistic.length, 1);
+    assert.deepEqual(revoked, []);
+
+    transcript = [...transcript, terminalMessage];
+    await scope.loadMessages();
+    assert.equal(h.renderSnapshots.at(-1).serverCount, transcript.length);
+    assert.equal(h.renderSnapshots.at(-1).optimistic.length, 0);
+    assert.deepEqual(revoked, ['blob:pending-photo']);
+  });
+}
+
+test('a matching completed followup supersedes an accepted server bubble only after its baseline advances', () => {
+  const {scope} = createFullBoardFixture();
+  const requestId = 'team_req_completed';
+  scope.selected = SID_A;
+  scope.reconcileOutbox(SID_A, [{requestId, state: 'delivered', baselineCount: 1}]);
+  scope.followup = {status: 'completed', client_request_id: requestId};
+  scope.serverMessages = [{role: 'assistant', phase: 'commentary'}];
+  assert.equal(scope.reconcileOutbox(SID_A, []), false);
+  scope.serverMessages.push({role: 'assistant', phase: 'final_answer'});
+  scope.followup.client_request_id = 'another-request';
+  assert.equal(scope.reconcileOutbox(SID_A, []), false);
+  scope.followup.client_request_id = requestId;
+  assert.equal(scope.reconcileOutbox(SID_A, []), true);
+  assert.equal(scope.optimisticItems(SID_A).length, 0);
+});
+
 test('draft lays out text and image immediately and hands both to the new thread before any message fetch resolves', async () => {
   let createResponse;
   const createPending = new Promise(resolve => { createResponse = resolve; });

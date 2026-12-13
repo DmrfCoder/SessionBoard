@@ -73,7 +73,7 @@ def list_unlanded_by_session():
 
 def _is_internal_team_followup(state, req_id):
     """True for orchestrator-internal worker/feedback dispatches that must never surface as user bubbles."""
-    if state.get('internal_team_step'):
+    if state.get('internal_team_step') or state.get('suppress_outbox'):
         return True
     if isinstance(req_id, str) and req_id.startswith('team_') and not req_id.startswith('team_req_'):
         return True
@@ -88,6 +88,7 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
         isinstance(state_snap, dict)
         and not state_snap.get('dismissed')
         and not state_snap.get('internal_team_step')
+        and not state_snap.get('suppress_outbox')
         and state_snap.get('original_prompt')
         and state_snap.get('status') in {'waiting_session', 'waiting_relay', 'starting', 'running', 'failed', 'canceled'}
     ):
