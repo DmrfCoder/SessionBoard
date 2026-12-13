@@ -6,6 +6,7 @@ export { classifyVisualCodeBlock, closeUnclosedVisualFences };
 const MIN_HEIGHT = 220;
 const MAX_HEIGHT = 720;
 const SANDBOX_PATH = /^\/(?:[^?#]*\/)?visual-sandbox(?:-[0-9a-f]{16})?\.html$/;
+const HASHED_SANDBOX_SUFFIX = /visual-sandbox-[0-9a-f]{16}\.html$/;
 const INVALID_SANDBOX_PATH = /\/\/|[\\\u0000-\u0020\u007f]|%(?:2f|5c|(?![0-9a-f]{2}))/i;
 // The response and iframe supply sandboxing and ancestor checks. Browsers ignore those directives in meta.
 const VISUAL_META_CSP = [
@@ -280,14 +281,22 @@ export function sanitizeVisualSvg(rawSvg, window = globalThis) {
   }
 }
 
+function isCanonicalSandboxPath(path) {
+  if (typeof path !== 'string' || !SANDBOX_PATH.test(path) || INVALID_SANDBOX_PATH.test(path)) return false;
+  // Reject paths the browser would normalize, including encoded dot segments.
+  const origin = 'https://tower.invalid';
+  const url = new URL(path, origin);
+  return url.origin === origin && url.pathname === path;
+}
+
+function sandboxFallbackPath(path) {
+  if (!isCanonicalSandboxPath(path) || !HASHED_SANDBOX_SUFFIX.test(path)) return null;
+  return path.replace(HASHED_SANDBOX_SUFFIX, 'visual-sandbox.html');
+}
+
 function resolveSandboxPath(doc, basePath) {
   const path = doc?.querySelector?.('meta[name="board-visual-sandbox"]')?.content;
-  if (typeof path === 'string' && SANDBOX_PATH.test(path) && !INVALID_SANDBOX_PATH.test(path)) {
-    // Reject paths the browser would normalize, including encoded dot segments.
-    const origin = 'https://tower.invalid';
-    const url = new URL(path, origin);
-    if (url.origin === origin && url.pathname === path) return path;
-  }
+  if (isCanonicalSandboxPath(path)) return path;
   const base = String(basePath).trim().replace(/^\/+|\/+$/g, '');
   return `${base ? '/' + base : ''}/visual-sandbox.html`;
 }
@@ -298,6 +307,7 @@ export function createVisualRenderer({
   basePath = pageBase(doc),
   sandboxUrl = resolveSandboxPath(doc, basePath),
   initTimeoutMs = 10000,
+  loadFallbackDelayMs = 250,
   maxActiveChatFrames = 8,
   lazyRootMargin = '400px 0px',
 } = {}) {
@@ -307,6 +317,7 @@ export function createVisualRenderer({
   let observer;
   let sequence = 0;
   let disposed = false;
+  let activeSandboxUrl = sandboxUrl;
 
   function receive(event) {
     const data = event.data;
@@ -314,7 +325,7 @@ export function createVisualRenderer({
     if (!state || event.origin !== 'null' || !state.frame.isConnected || event.source !== state.frame.contentWindow) return;
     if (data.type === 'tower-visual-ready' && !state.sent) {
       state.sent = true;
-      win.clearTimeout(state.timer);
+      state.stopWaiting();
       try {
         state.frame.contentWindow.postMessage({ type: 'tower-visual-render', id: data.id, html: state.html }, '*');
         state.html = null;
@@ -333,39 +344,74 @@ export function createVisualRenderer({
   function attachFrame(container, rawHtml, {
     title, mode = 'chat', onEscape, onError, onHeight, reportInitialHeight = false,
   }) {
-    const id = win.crypto?.randomUUID?.() || `visual-${++sequence}-${Math.random().toString(36).slice(2)}`;
-    const frame = doc.createElement('iframe');
-    frame.className = 'visual-diagram-frame';
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.referrerPolicy = 'no-referrer';
-    frame.title = title || '';
-    if (mode === 'chat') frame.height = String(MIN_HEIGHT);
-
+    let cleanupAttempt;
     function unmount() {
-      if (!frames.delete(id)) return;
-      win.clearTimeout(state.timer);
-      state.html = null;
-      frame.remove();
-      if (!frames.size) win.removeEventListener('message', receive);
+      cleanupAttempt?.();
+      cleanupAttempt = undefined;
     }
-    function fail() {
-      unmount();
-      onError?.();
-    }
+    function mountAttempt(url, fallbackUrl) {
+      const id = win.crypto?.randomUUID?.() || `visual-${++sequence}-${Math.random().toString(36).slice(2)}`;
+      const frame = doc.createElement('iframe');
+      frame.className = 'visual-diagram-frame';
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.referrerPolicy = 'no-referrer';
+      frame.title = title || '';
+      if (mode === 'chat') frame.height = String(MIN_HEIGHT);
 
-    let html;
-    try {
-      html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser(), reportInitialHeight });
-    } catch {
-      onError?.();
-      return null;
+      let html;
+      try {
+        html = prepareVisualHtmlDocument(rawHtml, id, { mode, parser: new win.DOMParser(), reportInitialHeight });
+      } catch {
+        onError?.();
+        return false;
+      }
+      let initTimer, loadTimer;
+      function stopWaiting() {
+        win.clearTimeout(initTimer);
+        win.clearTimeout(loadTimer);
+        if (fallbackUrl) {
+          frame.removeEventListener?.('error', failIfWaiting);
+          frame.removeEventListener?.('load', onFrameLoad);
+        }
+      }
+      function fail() {
+        if (!frames.has(id)) return;
+        unmount();
+        if (fallbackUrl) {
+          activeSandboxUrl = fallbackUrl;
+          mountAttempt(fallbackUrl, null);
+        } else {
+          onError?.();
+        }
+      }
+      function failIfWaiting() {
+        if (!state.sent) fail();
+      }
+      function onFrameLoad() {
+        if (!state.sent && loadTimer === undefined && frames.has(id)) {
+          loadTimer = win.setTimeout(failIfWaiting, loadFallbackDelayMs);
+        }
+      }
+      const state = { frame, mode, html, onEscape, onHeight, unmount, fail, stopWaiting, sent: false };
+      cleanupAttempt = () => {
+        if (!frames.delete(id)) return;
+        stopWaiting();
+        state.html = null;
+        frame.remove();
+        if (!frames.size) win.removeEventListener('message', receive);
+      };
+      if (!frames.size) win.addEventListener('message', receive);
+      frames.set(id, state);
+      if (fallbackUrl) {
+        frame.addEventListener?.('error', failIfWaiting);
+        frame.addEventListener?.('load', onFrameLoad);
+      }
+      initTimer = win.setTimeout(failIfWaiting, initTimeoutMs);
+      frame.src = `${url}#${id}`;
+      container.append(frame);
+      return true;
     }
-    const state = { frame, mode, html, onEscape, onHeight, unmount, fail, sent: false, timer: win.setTimeout(fail, initTimeoutMs) };
-    if (!frames.size) win.addEventListener('message', receive);
-    frames.set(id, state);
-    frame.src = `${sandboxUrl}#${id}`;
-    container.append(frame);
-    return unmount;
+    return mountAttempt(activeSandboxUrl, sandboxFallbackPath(activeSandboxUrl)) ? unmount : null;
   }
 
   function showPlaceholder({ host, height }) {
