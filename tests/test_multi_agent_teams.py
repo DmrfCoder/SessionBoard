@@ -2677,6 +2677,42 @@ class MultiAgentTeamsTests(unittest.TestCase):
         ))
         self.assertNotIn(root_sid, teams.all_hidden_worker_session_ids(data_dir=self.data))
 
+    def test_team_turn_without_user_entry_suppresses_synthetic_outbox(self):
+        from tatai.core.outbox import build_session_outbox
+
+        sid = '71797210-2b7a-5ef4-8f12-3f1c55237d28'
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'codex', 'status': 'completed',
+            'cwd': str(self.workspace), 'updated_at': time.time(),
+        }
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        release = Event()
+
+        def fake_executor(*args):
+            release.wait(timeout=5)
+            return ('续跑完成', 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111')
+
+        try:
+            req_id = team_orchestrator.start_team_turn(
+                self.board, sid, prompt='继续处理发布回执', record_user_entry=False, worker_executor=fake_executor,
+            )
+            self.assertTrue(req_id.startswith('team_req_'))
+            with self.board.lock:
+                state = dict(self.board.followups[sid])
+            self.assertEqual(state['status'], 'running')
+            self.assertTrue(state['suppress_outbox'])
+            self.assertFalse(state.get('internal_team_step'))
+            self.assertFalse(any(entry['entry_kind'] == 'user' for entry in teams.list_ledger_entries(sid)))
+            self.assertEqual(build_session_outbox(self.board, sid, state, messages=[]), [])
+            state.pop('suppress_outbox')
+            self.assertEqual([row['requestId'] for row in build_session_outbox(self.board, sid, state, messages=[])],
+                             [req_id])
+        finally:
+            release.set()
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
     def test_internal_team_followups_excluded_from_outbox_and_sanitized_in_transcripts(self):
         from tatai.core.outbox import build_session_outbox
 
