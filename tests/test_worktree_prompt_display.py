@@ -8,8 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_sessions
 import claude_sessions
 
-from tatai.core import worktree_guard
-from tatai.core.prompts import clean_automatic_title, editable_prompt, presented_prompt, with_reply_language
+from tatai.core import session_search, worktree_guard
+from tatai.core.prompts import clean_automatic_title, editable_prompt, presented_prompt, strip_prompt_prefixes, with_reply_language
 from tatai.hosts.codex.transcript import rollout_title
 from tatai.web.handlers.worktree import antigravity_worktree_prompt, main_readonly_prompt, worktree_deploy_prompt
 
@@ -52,6 +52,25 @@ class WorktreePromptDisplayTest(unittest.TestCase):
                         + with_reply_language(USER_TEXT) + '\n</待确认的用户需求>')
         self.assertEqual(presented_prompt('  \n' + readonly + legacy + legacy + WORKSPACE + confirmation),
                          (USER_TEXT, None, 'preview', []))
+
+    def test_status_and_both_handoff_guides_are_stripped_from_display_titles_and_search(self):
+        status = worktree_guard.build_worktree_status_block(['第 54 批 settled', '提交 abc123', '核验通过'])
+        for guidance in ('', worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE, worktree_guard.DEPLOY_HANDOFF_GUIDANCE):
+            with self.subTest(guidance=guidance):
+                deploy_prefix = worktree_guard.WORKTREE_DEPLOY_NOTICE + guidance + '\r\n\r\n'
+                raw = f'{deploy_prefix}{WORKSPACE}{status}\n\n{USER_TEXT}'
+                self.assertEqual(strip_prompt_prefixes(raw), USER_TEXT)
+                self.assertEqual(presented_prompt(raw), (USER_TEXT, None, None, []))
+                self.assertEqual(clean_automatic_title(raw), USER_TEXT)
+                self.assertEqual(clean_automatic_title(deploy_prefix.rstrip()), '')
+                self.assertEqual(session_search._index_message({'role': 'user', 'text': raw}).text,
+                                 ' '.join(USER_TEXT.split()))
+        flat = ' '.join((status + '\n\n' + USER_TEXT).split())
+        self.assertEqual(clean_automatic_title(flat), ' '.join(USER_TEXT.split()))
+        self.assertEqual(clean_automatic_title(status[:48] + '…'), '')
+        self.assertEqual(clean_automatic_title(flat[:48] + '…'), '')
+        self.assertEqual(session_search._index_message({'role': 'assistant', 'text': status + '\n已复核'}).text,
+                         '已复核')
 
     def test_worktree_constraints_after_the_workspace_prefix_are_hidden(self):
         deployment = worktree_deploy_prompt(USER_TEXT, RECORD)

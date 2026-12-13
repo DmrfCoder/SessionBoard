@@ -29,7 +29,11 @@ _CACHE_SESSIONS = 512
 _CACHE_TEXT_BUDGET = 16 * 1024 * 1024
 _ROLES = {'user', 'assistant'}
 _LEDGER_ROLES = {'user': 'user', 'role_reply': 'assistant'}
-_WORKTREE_TAGS = {worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1], worktree_guard.DEPLOY_HANDOFF_TAG}
+_WORKTREE_TAGS = {
+    worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1],
+    worktree_guard.WORKTREE_STATUS_MARKER[1:-1],
+    worktree_guard.DEPLOY_HANDOFF_TAG,
+}
 _PROTOCOL_TAG = re.compile(
     r'<(/?)(tower-[a-z][a-z0-9-]*|session-board-[a-z][a-z0-9-]*|board-reply-language|SYSTEM_MESSAGE)'
     r'(?=\s|/?>)(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>',
@@ -119,7 +123,7 @@ def _index_message(message, *, raw_prompt=False):
         user_text = teams.sanitize_team_user_message(text)
         if user_text is None:
             return None
-        if raw_prompt:
+        if raw_prompt or worktree_guard.WORKTREE_STATUS_MARKER in user_text:
             text = strip_prompt_prefixes(user_text)
     clean = _without_protocol(text, preserve_worktree_quotes=role == 'user')
     if not clean:
