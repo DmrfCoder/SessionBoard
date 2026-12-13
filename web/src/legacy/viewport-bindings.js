@@ -120,36 +120,138 @@ function refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlock
   }
 }
 
+function wideWorktreeSummary(worktree,blocked){
+  if(!worktree)return [];
+  const branch=worktree.querySelector('.worktree-badge-branch');
+  const deploy=worktree.querySelector('.worktree-deploy-handoff [role="alert"],.worktree-deploy-handoff [role="status"]');
+  const postCommit=worktree.querySelector('.worktree-post-deploy-commit');
+  const blockedMerge=worktree.querySelector('.worktree-auto-merge-blocked [role]');
+  const merge=worktree.querySelector('.worktree-auto-merge-queued,.worktree-auto-merge-result,.worktree-lifecycle-neutral[role="status"],.worktree-repo-lease [role="status"]');
+  const deployText=deploy?.textContent.trim()||'';
+  const deployBlocked=deploy?.getAttribute('role')==='alert';
+  const commitBlocked=postCommit?.getAttribute('role')==='alert';
+  let label='',tone='';
+  if(deployBlocked||blocked||commitBlocked){
+    label=deployBlocked?'部署受阻':commitBlocked?'部署后提交受阻':blockedMerge?'合回受阻':'隔离受阻';
+    tone='failed'
+  }else if(deployText){
+    const running=/正在/.test(deployText);
+    const done=/已完成|已部署|上线/.test(deployText);
+    label=running?'部署中':/等待|排队/.test(deployText)?'部署排队':done?'部署完成':deployText;
+    tone=running?'running':done?'done':''
+  }else if(postCommit){
+    const done=postCommit.classList.contains('worktree-auto-merge-success');
+    label=done?'部署后已提交':'部署后提交中';
+    tone=done?'done':'running'
+  }else if(merge){
+    label=merge.classList.contains('worktree-auto-merge-queued')?'合回排队':merge.textContent.trim();
+    tone=merge.classList.contains('worktree-auto-merge-success')?'done':'running'
+  }
+  const branchText=branch?.textContent.trim().replace(/^wt\s+/,'');
+  const checkout=worktree.querySelector('.worktree-main-readonly')?'主仓只读':!branch?'主仓状态':branch.classList.contains('worktree-badge-readonly')?'外部 Worktree':'隔离';
+  return [[label||checkout,branchText].filter(Boolean).join(' · '),tone,
+    [branch?.title,commitBlocked?label:deployText||blockedMerge?.textContent.trim()||merge?.textContent.trim()].filter(Boolean).join(' · ')]
+}
+
 function setupCollapsibleChrome(){
   if(typeof document==='undefined'||typeof document.createElement!=='function'||typeof matchMedia!=='function')return;
   const shell=$('shell'),head=$('detail-head'),area=$('composer-area'),form=$('form');
   const detail=head?.parentElement;
-  if(!shell||!detail||!area||!form||$('mobile-aux-toggle')||$('worktree-detail-toggle'))return;
+  if(!shell||!detail||!area||!form||$('mobile-aux-toggle')||$('detail-info-bar'))return;
   const mobile=matchMedia('(max-width:760px)');
   const wide=matchMedia('(min-width:761px)');
-  let observer,wideToggle,wideSessionKey;
+  const sidebarClose=$('sidebar-collapse-btn'),sidebarOpen=$('sidebar-expand-btn'),sidebarEmptyOpen=$('sidebar-empty-expand-btn');
+  const sidebarStorageKey='tower_sidebar_collapsed';
+  let sidebarCollapsed=false;
+  try{sidebarCollapsed=localStorage.getItem(sidebarStorageKey)==='1'}catch{}
+  let observer,wideToggle,wideAction,wideBadges,wideSessionKey;
 
-  function setWideWorktreeOpen(open){
-    toggleMobileChromeClass(shell,'wide-worktree-open',open);
-    wideToggle.setAttribute('aria-expanded',String(open));
-    wideToggle.title=open?'收起 Git Worktree 状态与操作':'展开 Git Worktree 状态与操作'
+  function setSidebarCollapsed(collapsed,{persist=true}={}){
+    sidebarCollapsed=collapsed;
+    const active=wide.matches&&collapsed;
+    toggleMobileChromeClass(shell,'is-sidebar-collapsed',active);
+    const expanded=String(!active);
+    for(const [control,hidden] of [[sidebarClose,!wide.matches||active],
+      [sidebarOpen,!active||head.hidden],[sidebarEmptyOpen,!active||!head.hidden]]){
+      if(!control)continue;
+      if(control.hidden!==hidden)control.hidden=hidden;
+      if(control.getAttribute('aria-expanded')!==expanded)control.setAttribute('aria-expanded',expanded)
+    }
+    if(persist){try{localStorage.setItem(sidebarStorageKey,collapsed?'1':'0')}catch{}}
+  }
+
+  function toggleSidebar(){
+    if(!wide.matches)return;
+    setSidebarCollapsed(!sidebarCollapsed);
+    const next=sidebarCollapsed?(head.hidden?sidebarEmptyOpen:sidebarOpen):sidebarClose;
+    next?.focus({preventScroll:true})
+  }
+  for(const control of [sidebarClose,sidebarOpen,sidebarEmptyOpen])control?.addEventListener('click',toggleSidebar);
+  if(sidebarClose)document.addEventListener('keydown',event=>{
+    if(!wide.matches||event.defaultPrevented||event.isComposing||event.keyCode===229||event.repeat||event.altKey||
+      !(event.metaKey||event.ctrlKey)||(event.key!=='\\'&&event.code!=='Backslash'))return;
+    const focus=document.activeElement;
+    if(focus?.isContentEditable||focus?.matches?.('input,textarea,select'))return;
+    event.preventDefault();
+    toggleSidebar()
+  });
+
+  function setWideInfoOpen(open){
+    toggleMobileChromeClass(shell,'wide-info-open',open);
+    const expanded=String(open);
+    if(wideToggle.getAttribute('aria-expanded')!==expanded)wideToggle.setAttribute('aria-expanded',expanded);
+    const label=open?'收起详情':'展开详情';
+    if(wideAction.textContent!==label)wideAction.textContent=label
+  }
+
+  function mountWide(){
+    wideToggle=button('detail-info-bar','','worktree-detail team-flow-bar team-acceptance-bar','⌄',()=>{
+      setWideInfoOpen(!shell.classList.contains('wide-info-open'))
+    },'detail-info-bar wide-only-ctrl');
+    const summary=wideToggle.firstElementChild;
+    summary.className='detail-info-summary';
+    wideBadges=['worktree','flow','acceptance'].map(kind=>{
+      const badge=document.createElement('span');
+      badge.className='detail-info-badge detail-info-'+kind;
+      summary.append(badge);
+      return badge
+    });
+    wideAction=document.createElement('span');
+    wideAction.className='detail-info-action';
+    wideToggle.insertBefore(wideAction,wideToggle.children[1]);
+    detail.insertBefore(wideToggle,$('worktree-detail')||head.nextElementSibling||null);
+    shell.classList.add('wide-chrome-ready')
   }
 
   function syncWide(sessionKey,collapsibleWorktree,worktreeBlocked){
-    if(!wideToggle){
-      wideToggle=button('worktree-detail-toggle','','worktree-detail','⌄',()=>{
-        setWideWorktreeOpen(!shell.classList.contains('wide-worktree-open'))
-      },'pill-toggle wide-only-ctrl');
-      (head.querySelector('.detail-actions')||head).prepend(wideToggle);
-      shell.classList.add('wide-chrome-ready')
-    }
-    wideToggle.hidden=!collapsibleWorktree;
-    if(wideToggle.hidden||sessionKey!==wideSessionKey)setWideWorktreeOpen(false);
+    if(!wideToggle)mountWide();
+    const flow=mobileChromeVisible('team-flow-bar');
+    const acceptance=mobileChromeVisible('team-acceptance-bar');
+    wideToggle.hidden=head.hidden||!(collapsibleWorktree||flow||acceptance);
+    if(wideToggle.hidden||sessionKey!==wideSessionKey)setWideInfoOpen(false);
     wideSessionKey=sessionKey;
-    if(collapsibleWorktree)updateMobileChromeButton(wideToggle,worktreeBlocked?'隔离受阻':'隔离',worktreeBlocked?'paused':'')
+    if(wideToggle.hidden)return;
+    const flowLabel=flow?.querySelector('.team-flow-headline')?.textContent.trim()||'编队';
+    const flowMetrics=flow?Array.from(flow.querySelectorAll('.team-flow-meta .team-flow-chip'),chip=>chip.textContent.trim()).filter(metric=>{
+      const core=metric.replace(/^(?:已|共)\s*/,'');
+      return metric&&!flowLabel.includes(metric)&&!(core&&flowLabel.includes(core))&&!(/流转/.test(metric)&&/流转/.test(flowLabel))
+    }):[];
+    const count=acceptance?.querySelector('.team-acceptance-count')?.textContent.trim();
+    const acceptanceLabel=[acceptance?.querySelector('.team-acceptance-title')?.textContent.trim()||'验收清单',count].filter(Boolean).join(' · ');
+    const summaries=[wideWorktreeSummary(collapsibleWorktree,worktreeBlocked),
+      flow?[[flowLabel,...flowMetrics].filter(Boolean).join(' · '),flow.dataset.tone]:[],
+      acceptance?[acceptanceLabel,acceptance.querySelector('.team-acceptance-count.is-fail')?'failed':'']:[]];
+    for(const [i,[label='',tone='',title='']] of summaries.entries()){
+      const badge=wideBadges[i];
+      badge.hidden=!label;
+      if(badge.textContent!==label)badge.textContent=label;
+      if(badge.title!==(title||label))badge.title=title||label;
+      if(badge.dataset.tone!==tone)badge.dataset.tone=tone
+    }
   }
 
   function sync(){
+    setSidebarCollapsed(sidebarCollapsed,{persist:false});
     if(!mobile.matches&&!wide.matches)return;
     const sessionKey=JSON.stringify([
       typeof currentComputerEpoch==='function'?currentComputerEpoch():'',
@@ -177,14 +279,20 @@ function setupCollapsibleChrome(){
     if(detailId)observer.observe(detailId,{childList:true});
     if(worktree){
       const attributeFilter=['hidden','data-integrator','data-waiting'];
-      if(wide.matches)attributeFilter.push('class');
-      observer.observe(worktree,{childList:true,subtree:true,attributes:true,attributeFilter})
+      if(wide.matches)attributeFilter.push('class','role','title');
+      observer.observe(worktree,{childList:true,subtree:true,characterData:wide.matches,attributes:true,attributeFilter})
     }
     if(mobile.matches){
       observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
       const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
       if(flow)observer.observe(flow,{attributes:true,attributeFilter:['hidden','data-tone']});
       if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']})
+    }
+    if(wide.matches){
+      for(const bar of [$('team-flow-bar'),$('team-acceptance-bar')]){
+        if(bar)observer.observe(bar,{childList:true,subtree:true,characterData:true,attributes:true,
+          attributeFilter:['hidden','class','data-tone']})
+      }
     }
   }
   function button(id,label,controls,icon,click,className='mobile-only-ctrl'){
@@ -261,7 +369,7 @@ function setupCollapsibleChrome(){
     observer?.disconnect();
     if(!wide.matches&&wideToggle){
       wideToggle.hidden=true;
-      setWideWorktreeOpen(false)
+      setWideInfoOpen(false)
     }
     sync()
   }

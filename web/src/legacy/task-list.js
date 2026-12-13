@@ -393,7 +393,7 @@ function setHostFilter(next){
   renderList()
 }
 
-function listRow(task){
+function listRow(task,{inRecentFinished=false}={}){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
   wrap.dataset.sessionId=task.session_id;
@@ -410,18 +410,25 @@ function listRow(task){
   const tray=document.createElement('div');
   tray.className='task-swipe-tray';
   tray.setAttribute?.('aria-hidden','true');
+  const canMarkRead=task.unread||inRecentFinished;
+  const readTitle=canMarkRead?(inRecentFinished
+    ?uiText('sidebar.markRecentFinishedReadTitle','标为已读并从「刚完成」移除')
+    :uiText('sidebar.markReadTitle','不打开会话，直接标为已读')):'';
+  const onRead=event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    if(inRecentFinished||runningRecentFinished.has(task.session_id))dismissRunningRecentFinished(task.session_id);
+    else markRead(task.session_id)
+  };
   let trayCount=0;
-  if(task.unread){
+  if(canMarkRead){
     const sRead=document.createElement('button');
     sRead.type='button';
     sRead.className='swipe-act swipe-read';
     sRead.textContent='已读';
-    sRead.addEventListener('click',event=>{
-      event.preventDefault();
-      event.stopPropagation();
-      closeSwipeRow(wrap);
-      markRead(task.session_id)
-    });
+    sRead.title=readTitle;
+    sRead.addEventListener('click',onRead);
     tray.append(sRead);
     trayCount++
   }
@@ -489,17 +496,13 @@ function listRow(task){
   if(bottom){
     const actions=document.createElement('span');
     actions.className='row-actions';
-    if(task.unread){
+    if(canMarkRead){
       const read=document.createElement('button');
       read.type='button';
       read.className='mark-read';
       read.textContent='已读';
-      read.title=uiText('sidebar.markReadTitle','不打开会话，直接标为已读');
-      read.addEventListener('click',event=>{
-        event.preventDefault();
-        event.stopPropagation();
-        markRead(task.session_id)
-      });
+      read.title=readTitle;
+      read.addEventListener('click',onRead);
       actions.append(read)
     }
     const pinSupported=typeof Tatai==='undefined'||!Tatai.capabilities||Tatai.capabilities.get().pin!==false;
@@ -563,13 +566,12 @@ const runningRecentFinished=new Map();
 function syncRunningRecentFinished(){
   const listTasks=ordinaryListTasks();
   const byId=new Map();
-  for(const task of listTasks){
-    if(task&&task.session_id)byId.set(task.session_id,task);
-  }
   const now=Date.now();
   for(const task of listTasks){
-    const sid=task?.session_id;
-    if(!sid||task.is_draft_creating)continue;
+    const sid=task.session_id;
+    if(!sid)continue;
+    byId.set(sid,task);
+    if(task.is_draft_creating)continue;
     const isActivelyRunning=!task.board_archived&&(task.status==='running'||task.status==='launching')&&!isTaskPending(task);
     if(isActivelyRunning){
       seenRunningInView.add(sid);
@@ -582,16 +584,17 @@ function syncRunningRecentFinished(){
   for(const sid of [...seenRunningInView]){
     if(!byId.has(sid))seenRunningInView.delete(sid);
   }
-  const curSelected=typeof selected!=='undefined'?selected:null;
-  for(const [sid] of [...runningRecentFinished]){
+  for(const sid of runningRecentFinished.keys()){
     const task=byId.get(sid);
-    if(!task||task.board_archived){
-      runningRecentFinished.delete(sid);
-      continue;
-    }
-    const stillNeedsEye=!!task.unread||isTaskPending(task)||(statusFilter==='running'&&sid===curSelected);
-    if(!stillNeedsEye)runningRecentFinished.delete(sid);
+    if(!task||task.board_archived)runningRecentFinished.delete(sid);
   }
+}
+
+function dismissRunningRecentFinished(sid){
+  runningRecentFinished.delete(sid);
+  if(tasks.find(task=>task.session_id===sid)?.unread)markRead(sid);
+  listSignature='';
+  renderListPreservingTitleInput()
 }
 
 function clearRunningRecentFinished(){
@@ -635,7 +638,7 @@ function recentFinishedSection(items){
   clearBtn.addEventListener('click',()=>clearRunningRecentFinished());
   head.append(left,clearBtn);
   section.append(head);
-  for(const task of items)section.append(listRow(task));
+  for(const task of items)section.append(listRow(task,{inRecentFinished:true}));
   return section;
 }
 
