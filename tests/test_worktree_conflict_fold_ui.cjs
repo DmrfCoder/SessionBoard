@@ -129,6 +129,7 @@ function fixture({team = false} = {}) {
     dateTime: new Intl.DateTimeFormat('zh-CN', {timeZone: 'UTC', timeStyle: 'short'}),
     selectedProvider: () => 'codex',
     assistantLabel: el => { el.textContent = 'Codex'; },
+    optimisticNode: item => Object.assign(context.document.createElement('div'), {textContent: item.text}),
     renderMarkdown: (el, text) => { el.textContent = text; },
     decorateTeamStepSummary: (el, item) => { el.textContent = item.team_meta.role_id; },
     liveThinkingCardNode: () => Object.assign(new Element('div'), {className: 'live-thinking-card'}),
@@ -144,6 +145,12 @@ function fixture({team = false} = {}) {
   });
   vm.runInContext(legacy('conversation.js', 'conversation-scroll.js', 'messages.js', 'usage.js', 'worktree.js'), context);
   context.conversationScroller = context.createConversationScroller(view, messages);
+  let renderSignal;
+  const {afterRender} = context.conversationScroller;
+  context.conversationScroller.afterRender = options => {
+    renderSignal = options;
+    afterRender(options);
+  };
   const flush = () => {
     observer();
     for (const [id, fn] of [...frames]) {
@@ -153,6 +160,7 @@ function fixture({team = false} = {}) {
   };
   return {
     context, messages, task, view, jump, label, flush,
+    renderSignal: () => renderSignal,
     latestUserTime: () => latestUserTime,
     copied: () => copied,
     addHeight: height => { extraHeight += height; },
@@ -262,6 +270,7 @@ test('冲突更新保留贴底和向上阅读位置，后续业务回复恢复�
   const bottom = h.view.scrollTop;
   h.task.worktree_conflict_running = true;
   h.render([user, answer, trigger]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
   assert.equal(h.view.scrollTop, bottom, '新增折叠条不抢占贴底位置');
   h.render([user, answer, trigger, processStep]);
   h.addHeight(34);
@@ -279,6 +288,7 @@ test('冲突更新保留贴底和向上阅读位置，后续业务回复恢复�
   const readingPosition = h.view.scrollTop;
   const retry = {...trigger, worktree_conflict_group: 'conflict:retry'};
   h.render([...h.context.serverMessages, retry]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
   h.addHeight(10);
   h.flush();
   assert.equal(h.view.scrollTop, readingPosition);
@@ -287,6 +297,7 @@ test('冲突更新保留贴底和向上阅读位置，后续业务回复恢复�
   assert.equal(h.label.hidden, true);
 
   h.render([...h.context.serverMessages, {...user, text: '再问一轮'}, newAnswer]);
+  assert.equal(h.renderSignal().hasNewMessages, true);
   assert.equal(h.view.scrollTop, readingPosition, '已有向上阅读意图在业务回复后仍然有效');
   assert.equal(h.jump.classList.contains('has-new'), true);
   h.context.conversationScroller.latest();
@@ -307,6 +318,115 @@ test('历史冲突补写在业务回复之前时，视口仍锚定同一条业�
   const offset = h.messages.children.at(-1).getBoundingClientRect().top;
   h.render([user, answer, trigger, processStep, finalReply, nextUser, newAnswer]);
   assert.equal(h.messages.children.at(-1).getBoundingClientRect().top, offset);
+  assert.equal(h.renderSignal().hasNewMessages, false);
+});
+
+test('首屏、会话 ID、选择代次、模式和 provider 切换均不发出新消息信号', () => {
+  const h = fixture();
+  const render = (tail, expected) => {
+    h.render([user, {...answer, text: tail}]);
+    assert.equal(h.renderSignal().hasNewMessages, expected, tail);
+  };
+  render('首屏', false);
+  h.context.selected = 's2';
+  render('切会话 ID', false);
+  h.context.selectionGeneration++;
+  render('切选择代次', false);
+  h.context.finalOnly = false;
+  render('切可见模式', false);
+  h.context.selectedProvider = () => 'claude';
+  render('切 provider', false);
+  render('同一视图内流式增长', true);
+});
+
+test('指标、时间戳、上传状态和历史补写不会冒充尾部更新', () => {
+  const h = fixture();
+  const render = (items, expected) => {
+    h.render(items);
+    assert.equal(h.renderSignal().hasNewMessages, expected);
+  };
+  render([user, answer], false);
+  const withMetrics = {...answer, timestamp: 1700000015, turn_metrics: {tokens: 50},
+    current_turn_metrics: {duration_ms: 2000}, _uploadTransport: 'inline'};
+  render([user, withMetrics], false);
+  const edited = {...user, text: '修订历史问题'};
+  render([edited, withMetrics], false);
+  const historical = {...user, text: '回填历史问题', timestamp: user.timestamp - 100};
+  const retimedTail = {...withMetrics, timestamp: 1700000016};
+  render([edited, historical, retimedTail], false);
+  const earlier = {...historical, text: '更早的历史问题', timestamp: user.timestamp - 200};
+  render([earlier, edited, historical, retimedTail], false);
+  render([earlier, edited, historical, {...retimedTail, text: '流式增长'}, newAnswer], true);
+});
+
+test('finalOnly 只计可见进度，覆盖实时指标 tick、流式增长及过程切终答', () => {
+  const h = fixture();
+  const render = (items, expected) => {
+    h.render(items);
+    assert.equal(h.renderSignal().hasNewMessages, expected);
+  };
+  const progress = {role: 'assistant', phase: 'commentary', text: '正在准备'};
+  render([user, answer], false);
+  render([user, answer, progress], false);
+  render([user, answer, {...progress, text: '隐藏的过程补写'}], false);
+  h.task.status = 'running';
+  h.context.liveTurnMetricsInfo = () => ({text: '用时 2 秒'});
+  render([user, answer, progress], true);
+  h.context.liveTurnMetricsInfo = () => ({text: '用时 3 秒'});
+  render([user, answer, progress], false);
+  render([user, answer, progress, {...progress, text: '正在验证'}], true);
+  render([user, answer, progress, {...progress, text: '验证完成'}], true);
+  h.task.status = 'completed';
+  render([user, answer, progress, {...progress, text: '验证完成'}, newAnswer], true);
+  render([user, answer, progress, {...progress, text: '验证完成'}, newAnswer], false);
+});
+
+test('实时过程组追加同文本步骤也发出新消息信号', () => {
+  const h = fixture();
+  h.task.status = 'running';
+  const step = {role: 'assistant', phase: 'commentary', text: '正在验证'};
+  h.render([user, answer, step]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
+  h.render([user, answer, step, {...step}]);
+  assert.equal(h.renderSignal().hasNewMessages, true);
+  h.render([user, answer, step, {...step}]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
+});
+
+test('多个本端回显被抑制，回显同批的真实新回复仍产生信号', () => {
+  const h = fixture();
+  let pending = [];
+  h.context.optimisticItems = () => pending;
+  const render = (items, expected) => {
+    h.render(items);
+    assert.equal(h.renderSignal().hasNewMessages, expected);
+  };
+  render([user, answer], false);
+  pending = [{requestId: 'first', text: '第一个本端问题', state: 'delivered'},
+    {requestId: 'second', text: '第二个本端问题', state: 'delivered'}];
+  render([user, answer], false);
+  const first = {role: 'user', request_id: 'first', text: '第一个本端问题'};
+  const second = {role: 'user', text: '带宿主包装的第二个本端问题'};
+  pending = [];
+  render([user, answer, first, second], false);
+  pending = [{requestId: 'third', text: '第三个本端问题', state: 'delivered'}];
+  render([user, answer, first, second], false);
+  pending = [];
+  const third = {role: 'user', request_id: 'third', text: '第三个本端问题'};
+  render([user, answer, first, second, third, newAnswer], true);
+  render([user, answer, first, second, third, newAnswer, {...third, request_id: 'external'}], true);
+});
+
+test('本端回显替换 finalOnly 实时过程条时，同样抑制等长更新', () => {
+  const h = fixture();
+  h.task.status = 'running';
+  let pending = [{requestId: 'ours', text: '本端发送', state: 'delivered'}];
+  h.context.optimisticItems = () => pending;
+  const progress = {role: 'assistant', phase: 'commentary', text: '正在准备'};
+  h.render([user, answer, progress]);
+  pending = [];
+  h.render([user, answer, progress, {role: 'user', request_id: 'ours', text: '本端发送'}]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
 });
 
 test('列表显示冲突状态和受阻文件，统计回退使用最近业务回复', () => {
