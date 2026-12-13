@@ -332,5 +332,12 @@ if [ "$local_only" = "1" ]; then
 fi
 bundle_name=$(plutil -extract CFBundleName raw -o - "$app_bundle/Contents/Info.plist")
 dmg_path="$output_dir/${bundle_name}-${version}-universal.dmg"
+# Keep only the newest DMG_KEEP release images (and their checksums) so dist/ does not grow forever.
+dmg_keep="${DMG_KEEP:-2}"
+ls -t "$output_dir/${bundle_name}"-*-universal.dmg 2>/dev/null | tail -n +"$((dmg_keep + 1))" | while IFS= read -r old_dmg; do
+    [ "$old_dmg" = "$dmg_path" ] && continue
+    rm -f "$old_dmg" "${old_dmg}.sha256"
+    echo "build-release-dmg: 清理旧安装包 $(basename "$old_dmg")"
+done
 echo "build-release-dmg: 完成 -> $dmg_path"
 cat "${dmg_path}.sha256"

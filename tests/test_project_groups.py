@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import project_groups
@@ -95,6 +96,31 @@ class ProjectGroupsTest(unittest.TestCase):
         project_groups.apply(tasks, {str(link_repo): 'eat'})
         self.assertEqual({t['project_root'] for t in tasks}, {real_repo})
         self.assertEqual({t['project_name'] for t in tasks}, {'eat'})
+
+    def test_external_disk_project_keeps_home_side_root_for_new_sessions(self):
+        home = Path(self.folder('home'))
+        real_repo = self.folder('Volumes/ELEMENTS/jofun-eat')
+        (Path(real_repo) / '.git').mkdir()
+        real_sub = self.folder('Volumes/ELEMENTS/jofun-eat/apps/ios')
+        (home / 'cdProjects').mkdir()
+        link_repo = home / 'cdProjects' / 'jofun-eat'
+        link_repo.symlink_to(real_repo)
+        other_real = self.folder('Volumes/ELEMENTS/elsewhere')
+
+        tasks = [
+            {'session_id': 'a1', 'provider': 'claude', 'cwd': str(link_repo / 'apps/ios')},
+            {'session_id': 'g1', 'provider': 'antigravity', 'cwd': real_sub},
+            {'session_id': 'x1', 'provider': 'claude', 'cwd': other_real},
+        ]
+        with patch.object(Path, 'home', return_value=home):
+            project_groups.apply(tasks, {str(link_repo): 'eat'})
+        by_id = {t['session_id']: t for t in tasks}
+        # One group, started from the home-side path the person opened, never the external real path.
+        self.assertEqual(by_id['a1']['project_root'], str(link_repo))
+        self.assertEqual(by_id['g1']['project_root'], str(link_repo))
+        self.assertEqual({by_id['a1']['project_name'], by_id['g1']['project_name']}, {'eat'})
+        # A project reachable only by its real path keeps that path.
+        self.assertEqual(by_id['x1']['project_root'], other_real)
 
     def test_non_git_symlink_and_real_path_merge_with_codex_root(self):
         real_dir = self.folder('volumes/MoneyManager')
