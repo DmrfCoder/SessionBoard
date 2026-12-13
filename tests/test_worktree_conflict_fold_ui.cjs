@@ -381,6 +381,18 @@ test('finalOnly 只计可见进度，覆盖实时指标 tick、流式增长及�
   render([user, answer, progress, {...progress, text: '验证完成'}, newAnswer], false);
 });
 
+test('实时过程组追加同文本步骤也发出新消息信号', () => {
+  const h = fixture();
+  h.task.status = 'running';
+  const step = {role: 'assistant', phase: 'commentary', text: '正在验证'};
+  h.render([user, answer, step]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
+  h.render([user, answer, step, {...step}]);
+  assert.equal(h.renderSignal().hasNewMessages, true);
+  h.render([user, answer, step, {...step}]);
+  assert.equal(h.renderSignal().hasNewMessages, false);
+});
+
 test('多个本端回显被抑制，回显同批的真实新回复仍产生信号', () => {
   const h = fixture();
   let pending = [];

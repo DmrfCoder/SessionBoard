@@ -450,6 +450,40 @@ test('惯性 scroll 早于 ResizeObserver 时保留惯性位移和上方增高',
   assert.equal(h.hasNew(),false);
 });
 
+test('近底部阅读时，上方收起引发浏览器钳制只补偿剩余位移',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-100});h.userScrollTo(1400);
+  const offset=h.b.getBoundingClientRect().top,count=h.writes();
+  h.a.height-=300;h.b.absoluteTop-=300;h.view.scrollHeight-=300;
+  h.moveTopTo(1200); // 浏览器在 ResizeObserver 通知前已限制到新的最大值
+  h.observe();
+  assert.equal(h.view.scrollTop,1100);
+  assert.equal(h.b.getBoundingClientRect().top,offset);
+  assert.equal(h.writes(),count+1);
+  assert.equal(h.hasNew(),false);
+});
+
+test('非贴底阅读时仅工具栏高度交替变化，视口重排也严格零写入',()=>{
+  const h=fixture();
+  const rect=h.b.getBoundingClientRect;
+  h.b.getBoundingClientRect=()=>{
+    const {top,bottom}=rect();
+    const shift=h.view.clientHeight===450?20:0;
+    return {top:top+shift,bottom};
+  };
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-400});h.userScrollTo(1100);
+  const count=h.writes();
+  for(let i=0;i<20;i++){
+    h.view.clientHeight=i%2?500:450;
+    h.resize();
+    assert.equal(h.view.scrollTop,1100);
+  }
+  assert.equal(h.writes(),count);
+  assert.equal(h.hasNew(),false);
+});
+
 test('长消息内部以首个可见段落锚定，异步增高及渲染前后均可补偿',()=>{
   const h=fixture();
   const intro=h.block('TOWER-VISUAL-HOST',1000,140);

@@ -596,7 +596,7 @@ function renderConversation(){
   let attachedLiveSubagents=false;
   let hasLiveProcess=false;
   const business=[],conflict=[],visibleServerSigs=[],visibleServerItems=[];
-  let visibleTail=null;
+  let visibleTail=null,visibleTailCount=0;
   for(const [index,group] of groups.entries()){
     keep.add(group.key);
     const checkpoint=group.items?.[0]?.team_meta;
@@ -609,6 +609,7 @@ function renderConversation(){
       visibleServerSigs.push(conversationMessageSignature(first));
       visibleServerItems.push(first);
       visibleTail=group.items.at(-1);
+      visibleTailCount=group.items.length;
     }
     if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
@@ -727,7 +728,7 @@ function renderConversation(){
   const preserveViewport=!!(sameView&&business.length&&sameMessages(previous.business,business)&&
     (previous.preserveViewport||!sameMessages(previous.conflict,conflict)||
       !sameMessages(previous.conflictView,conflictView)));
-  const tailContentSig=visibleTail?JSON.stringify(visibleTail,(key,value)=>
+  const tailContentSig=visibleTail?visibleTailCount+':'+JSON.stringify(visibleTail,(key,value)=>
     conversationTailMetadata.has(key)||conversationUploadFields.has(key)?undefined:value):null;
   let hasNewMessages=false;
   if(sameView&&!preserveViewport){

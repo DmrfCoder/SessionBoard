@@ -102,7 +102,8 @@ function createConversationScroller(view, content){
       const layoutShift=rawTop+offset-resolved.docTop;
       if(includeUserScroll){
         if(Math.abs(layoutShift)<=1)return false;
-        target=rawTop+layoutShift;
+        const clampedLoss=Math.max(0,activeAnchor.top-clampTop(activeAnchor.top));
+        target=rawTop+layoutShift+clampedLoss;
       }else{
         if(Math.abs(offset-resolved.offset)<=1)return false;
         target=rawTop+offset-resolved.offset;
@@ -303,11 +304,17 @@ function createConversationScroller(view, content){
       viewWidth=width;
       viewHeight=height;
       lastTop=clampTop(lastTop);
-      if(touching||!following||preservingViewport){
+      const trackAnchor=touching||!following||preservingViewport;
+      // A viewport-only change must not feed scrollTop writes back into WKWebView.
+      if(geometryChanged&&!grew&&!shrank){
+        if(trackAnchor)anchor=capture();
+        syncJumpButton();
+        return
+      }
+      if(trackAnchor){
         const moved=compensateAnchor(anchor);
         if(moved||geometryChanged||grew||shrank||!anchor?.el)anchor=capture();
       }
-      // A viewport-only change must not feed scrollTop writes back into WKWebView.
       if(following&&!preservingViewport){
         if(grew)schedule();
         else if(shrank&&!touching)writtenTop=view.scrollTop;
