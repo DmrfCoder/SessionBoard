@@ -587,6 +587,68 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
         self.assertIn(sid_evt, svc._state['last_completion_keys'])
         self.assertIn(sid_ledger, svc._state['last_completion_keys'])
 
+    def test_stage_duration_notice_delivers_non_blocking_card_once_per_window(self):
+        board = _ObservableFakeBoard()
+        now = self.now[0]
+        sid = '99999999-9999-4999-8999-999999999999'
+        board.sessions[sid] = {
+            'session_id': sid,
+            'provider': 'codex',
+            'status': 'running',
+            'last_event': 'team_step',
+            'title': '长跑任务',
+            'project_name': 'SessionBoard',
+            'cwd': '/tmp/SessionBoard',
+            'observed_by_board': True,
+            'created_at': now + 1,
+            'updated_at': now + 2,
+            'last_activity_at': now + 2,
+        }
+        svc, channel = self._make_ready_service(board)
+        svc.seed_existing()
+
+        notice_w1 = {
+            'notice_id': 'w1-1',
+            'window': 1,
+            'stage_exec_secs': 5520.0,
+            'stage_uncached_tokens': 1_200_000,
+            'total_hops': 6,
+            'text': '长任务进度提醒：本阶段已连续执行 92 分钟、累计非缓存输入 1.20M（累计已推进 6 波，下一棒 @coder），将继续自动执行不暂停。',
+            'next_role_mention': 'coder',
+            'at': now + 3,
+        }
+        tpub = {'enabled': True, 'status': 'running', 'checkpoint': None, 'stage_duration_notice': notice_w1}
+        board.notify_session(sid, 'updated')
+
+        with patch.object(teams, 'runtime_flags', return_value=(frozenset({sid}), frozenset(), {})), \
+             patch.object(teams, 'is_team_session', return_value=True), \
+             patch.object(teams, 'public_session_info', side_effect=lambda *_a, **_kw: dict(tpub)):
+            svc.scan_once()
+            # Same notice_id on next scan must be deduplicated
+            board.notify_session(sid, 'updated')
+            svc.scan_once()
+            self.assertEqual(len(channel.delivered), 1)
+            kind, data, idem = channel.delivered[0]
+            self.assertEqual(kind, 'text')
+            self.assertTrue(data.get('as_card'))
+            self.assertIn('长任务进度提醒', data.get('title', ''))
+            self.assertIn('继续自动执行不暂停', data.get('text', ''))
+            self.assertEqual(idem, f'stage_notice:{sid}:w1-1')
+
+            # Second window emits a new non-blocking notice card
+            tpub['stage_duration_notice'] = dict(notice_w1, notice_id='w2-2', window=2, stage_exec_secs=11_000.0)
+            board.notify_session(sid, 'updated')
+            svc.scan_once()
+            self.assertEqual(len(channel.delivered), 2)
+            self.assertEqual(channel.delivered[1][2], f'stage_notice:{sid}:w2-2')
+
+            # Non-running team sessions do not emit stale duration notices
+            tpub['status'] = 'idle'
+            tpub['stage_duration_notice'] = dict(notice_w1, notice_id='w3-3', window=3)
+            board.notify_session(sid, 'updated')
+            svc.scan_once()
+            self.assertEqual(len(channel.delivered), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1961,7 +1961,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const modalMinutes = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_minutes');
   const modalTokens = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
   assert.equal(modalMinutes.value, '90');
-  assert.equal(modalTokens.value, '3.5');
+  assert.equal(modalTokens.value, '10');
   modalMinutes.value = '0';
   modalMinutes.dispatch('input');
   modalTokens.value = '3.5';
@@ -2057,7 +2057,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const tabMinutes = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_minutes');
   const tabTokens = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
   assert.equal(tabMinutes.value, '90');
-  assert.equal(tabTokens.value, '3.5');
+  assert.equal(tabTokens.value, '10');
   for (const [input, value] of [[tabMinutes, '1441'], [tabTokens, '101']]) {
     input.value = value;
     input.dispatch('input');
@@ -2105,11 +2105,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   findElement(tabRootReload, el => el.dataset?.action === 'new-team-preset').click();
   assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '90');
-  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '10');
   findElement(tabRootReload, el => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise(r => setTimeout(r, 15));
   assert.equal(savedSettingsBodies[2].presets[1].stage_budget_minutes, 90);
-  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 3500000);
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 10000000);
 
   // Wave 2 (5): Cold-cache snapshot & usage tooltip `context_source_role`
   const cacheEnv = {setTimeout};
@@ -3180,7 +3180,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const guardConfig = sandbox.defaultFallbackTeamConfig();
   assert.equal(guardConfig.max_role_cycles, 3);
   assert.equal(guardConfig.stage_budget_minutes, 90);
-  assert.equal(guardConfig.stage_budget_uncached_tokens, 3500000);
+  assert.equal(guardConfig.stage_budget_uncached_tokens, 10000000);
   const mergedBudgetDetail = {team: {enabled: true, slim: true, roles: []}};
   sandbox.mergeSessionTeamDetail(mergedBudgetDetail, {
     stamp: {content: null}, team: {enabled: true, roles: [], stage_budget_minutes: 0, stage_budget_uncached_tokens: 3500000},
@@ -3216,7 +3216,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   for (const [field, max, step, fallback, scale] of [
     ['stage_budget_minutes', '1440', '1', 90, 1],
-    ['stage_budget_uncached_tokens', '100', '0.5', 3500000, 1000000],
+    ['stage_budget_uncached_tokens', '100', '0.5', 10000000, 1000000],
   ]) {
     const input = findElement(guardEditor, el => el.dataset?.teamField === field);
     assert.equal(input.min, '0');
@@ -3457,11 +3457,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
         stage_exec_secs: 5406.1,
         stage_uncached_tokens: 1680525,
       },
-      title: '阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）· 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）· 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
     {
       fields: {
@@ -3469,13 +3469,13 @@ test('service restart recovery appears only for the current paused checkpoint', 
         hop_count: 1,
         hop_limit: 20,
         stage_exec_secs: 15,
-        stage_uncached_tokens: 3500000,
+        stage_uncached_tokens: 10000000,
       },
-      title: '阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）· 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限（已执行 <1 分钟，非缓存输入 10.00M）· 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限（已执行 <1 分钟，非缓存输入 10.00M）并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
     {
       fields: {
@@ -3483,11 +3483,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
         hop_count: 6,
         hop_limit: 20,
       },
-      title: '阶段执行已达预算闸门 · 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限 · 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
   ]) {
     const checkpoint = {...hopLimitTask.team.checkpoint, reason: '', ...scenario.fields};
@@ -3526,6 +3526,15 @@ test('service restart recovery appears only for the current paused checkpoint', 
     sandbox.formatTeamStageBudgetSummary({stage_exec_secs: 30, stage_uncached_tokens: 10000}),
     '已执行 1 分钟，非缓存输入 0.01M',
   );
+  const durationNoticeEl = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    text: '本阶段已持续执行 92 分钟（非缓存输入 1.20M），仍在继续推进。',
+    team_meta: {kind: 'stage_duration_notice', window: 1},
+  }, hopLimitTask.session_id);
+  assert.equal(durationNoticeEl.className, 'team-mode-divider team-duration-notice');
+  assert.equal(durationNoticeEl.dataset.noticeKind, 'stage_duration_notice');
+  assert.match(collectText(durationNoticeEl), /已持续执行 92 分钟/);
+  assert.equal(collectButtons(durationNoticeEl).length, 0);
 
   // Also verify role resolution via `next_role_id` when mention/name are omitted
   const hopByIdModel = sandbox.buildTeamFlowModel({

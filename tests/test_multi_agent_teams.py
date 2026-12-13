@@ -1720,7 +1720,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         for preset in (cfg, teams._tiered_dev_v1_preset(), teams.tiered_dev_preset(),
                        teams.load_default_team_catalog()['presets'][0]):
             self.assertEqual(preset['stage_budget_minutes'], 90)
-            self.assertEqual(preset['stage_budget_uncached_tokens'], 3_500_000)
+            self.assertEqual(preset['stage_budget_uncached_tokens'], 10_000_000)
 
         for value in (None, '', 'invalid', True, False, 1.5, [], {}):
             with self.subTest(value=value):
@@ -1728,7 +1728,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     cfg, stage_budget_minutes=value, stage_budget_uncached_tokens=value,
                 ))
                 self.assertEqual(validated['stage_budget_minutes'], 90)
-                self.assertEqual(validated['stage_budget_uncached_tokens'], 3_500_000)
+                self.assertEqual(validated['stage_budget_uncached_tokens'], 10_000_000)
 
         for minutes, tokens, expected in (
             (0, 0, (0, 0)), ('120', '5500000', (120, 5_500_000)),
@@ -1774,6 +1774,18 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(updated['description'], submitted['description'])
         self.assertEqual(updated['stage_budget_minutes'], 0)
         self.assertEqual(updated['stage_budget_uncached_tokens'], 5_500_000)
+
+    def test_stage_budget_soft_notice_migration_raises_only_factory_token_default(self):
+        teams.ensure_seeded(self.data)
+        daily = dict(teams.daily_dev_preset(), stage_budget_uncached_tokens=3_500_000)
+        tiered = dict(teams.tiered_dev_preset(), stage_budget_uncached_tokens=5_500_000)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_stage_budget_soft_notice_v1'")
+            db.execute("INSERT OR REPLACE INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(daily),))
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(tiered),))
+        presets = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(presets['daily-dev']['stage_budget_uncached_tokens'], 10_000_000)
+        self.assertEqual(presets['tiered-dev']['stage_budget_uncached_tokens'], 5_500_000)
 
     def test_daily_dev_v3_upgrades_only_factory_prompts_and_preserves_mention_conflicts(self):
         teams.ensure_seeded(self.data)

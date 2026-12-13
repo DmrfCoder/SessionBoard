@@ -385,6 +385,7 @@ class FeishuService:
         self._question_by_ticket = {}     # ticket_key -> request_id
         self._confirmations = {}          # request_id -> confirmation record dict
         self._confirmation_by_key = {}    # ckey -> request_id
+        self._delivered_stage_notices = {}  # notice_key -> timestamp
         self._recent_board_answered = {}  # session_id -> timestamp
         self._test_cards = {}             # request_id -> test card record
         self._last_test_card = None
@@ -2418,6 +2419,10 @@ class FeishuService:
                         self._scan_task_confirmations(task, settings, channel, active_c_keys)
                     except Exception as exc:
                         log.warning('feishu confirmation scan failed for %s: %s', sid, scrub(exc, 140))
+                    try:
+                        self._scan_task_stage_notices(task, settings, channel)
+                    except Exception as exc:
+                        log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
                 for sid in c_sids:
                     task = visible_by_sid.get(sid)
                     if task is None:
@@ -2440,6 +2445,10 @@ class FeishuService:
                         self._scan_task_confirmations(task, settings, channel, active_c_keys)
                     except Exception as exc:
                         log.warning('feishu confirmation scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                    try:
+                        self._scan_task_stage_notices(task, settings, channel)
+                    except Exception as exc:
+                        log.warning('feishu stage notice scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                     try:
                         self._scan_task_completion(task, settings, channel, team_flags=team_flags)
                     except Exception as exc:
@@ -2802,6 +2811,70 @@ class FeishuService:
             with self._state_lock:
                 self._confirmations[request_id] = record
                 self._confirmation_by_key[ckey] = request_id
+
+    def _scan_task_stage_notices(self, task, settings, channel):
+        """Push non-blocking long-running stage duration reminders without pausing the team."""
+        sid = task['session_id']
+        try:
+            from tatai.core import teams
+            if not teams.is_team_session(sid):
+                return
+            tpub = teams.public_session_info(sid) or {}
+        except Exception:
+            return
+        if tpub.get('status') != 'running':
+            return
+        notice = tpub.get('stage_duration_notice')
+        if not isinstance(notice, dict):
+            return
+        notice_id = str(notice.get('notice_id') or '').strip()
+        notice_text = str(notice.get('text') or '').strip()
+        if not notice_id or not notice_text:
+            return
+        nkey = 'stage_notice:%s:%s' % (sid, notice_id)
+        with self._state_lock:
+            if nkey in self._delivered_stage_notices:
+                return
+        endpoint = _session_endpoint(self.board, sid, task)
+        allow_send = any(
+            should_notify(
+                settings,
+                category=cat,
+                endpoint=endpoint,
+                project_name=task.get('project_name'),
+                cwd=task.get('cwd'),
+            )
+            for cat in ('completion', 'question')
+        )
+        if not allow_send:
+            return
+        title = self._session_display_title(sid, task, fallback=sid[:8])
+        project = str(task.get('project_name') or '').strip()
+        device = self._card_device_label()
+        url = session_url(self.board, sid)
+        lines = [notice_text]
+        meta_parts = [p for p in (project, device) if p]
+        if meta_parts:
+            lines.append('来源：' + ' · '.join(meta_parts))
+        if url:
+            lines.append('看板直达：' + url)
+        try:
+            channel.deliver(
+                Notice('text', {
+                    'title': cards.clip('长任务进度提醒 · ' + title, 64),
+                    'text': '\n'.join(lines),
+                    'as_card': True,
+                }),
+                idempotency_key=nkey,
+            )
+        except Exception as exc:
+            log.warning('feishu stage notice deliver failed for %s: %s', sid, scrub(exc, 160))
+            return
+        with self._state_lock:
+            self._delivered_stage_notices[nkey] = self._clock()
+            if len(self._delivered_stage_notices) > 512:
+                oldest = next(iter(self._delivered_stage_notices))
+                self._delivered_stage_notices.pop(oldest, None)
 
     def _infer_checkpoint_resolution(self, record):
         if record.get('checkpoint_kind') != 'design_confirm':

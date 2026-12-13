@@ -574,6 +574,11 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
 
         self.assertEqual(outcome, 'completed')
         self.assertEqual(step_calls['n'], 3)
+        duration_notices = [
+            e for e in teams.list_ledger_entries(sid_flow)
+            if (e.get('meta') or {}).get('kind') == 'stage_duration_notice'
+        ]
+        self.assertEqual(duration_notices, [])
 
 
 if __name__ == '__main__':

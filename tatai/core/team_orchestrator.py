@@ -7237,6 +7237,7 @@ def _record_harness_pause_checkpoint(
     revisions_used=0,
     stage_exec_secs=None,
     stage_uncached_tokens=None,
+    stage_duration_notified_windows=0,
     stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
@@ -7294,6 +7295,7 @@ def _record_harness_pause_checkpoint(
         'revisions_used': revisions_used,
         **({'stage_exec_secs': round(float(stage_exec_secs), 1)} if stage_exec_secs is not None else {}),
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
+        **({'stage_duration_notified_windows': int(stage_duration_notified_windows)} if stage_duration_notified_windows else {}),
         **({'stage_budget_bypassed': True} if stage_budget_bypassed else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
@@ -7390,6 +7392,7 @@ def _build_dynamic_guard_checkpoint(
     extra_routing=None,
     stage_exec_secs=None,
     stage_uncached_tokens=None,
+    stage_duration_notified_windows=0,
     stage_budget_bypassed=False,
     dynamic_review_history=None,
     turn_start_head=None,
@@ -7431,6 +7434,7 @@ def _build_dynamic_guard_checkpoint(
         **(extra_routing or {}),
         **({'stage_exec_secs': round(float(stage_exec_secs), 1)} if stage_exec_secs is not None else {}),
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
+        **({'stage_duration_notified_windows': int(stage_duration_notified_windows)} if stage_duration_notified_windows else {}),
         **({'stage_budget_bypassed': True} if stage_budget_bypassed else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
@@ -10605,6 +10609,7 @@ def _run_dynamic_flow(
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
+    stage_duration_notified_windows = _safe_nonneg_int((frame or {}).get('stage_duration_notified_windows'))
     stage_budget_bypassed = (frame or {}).get('stage_budget_bypassed') is True
     stage_duration_minutes = team_cfg.get('stage_budget_minutes')
     stage_duration_limit = (
@@ -10658,16 +10663,64 @@ def _run_dynamic_flow(
     def _stage_budget_reached():
         sync_stage_acceptance()
         return not stage_budget_bypassed and (
-            0 < stage_duration_limit <= stage_exec_secs
-            or 0 < stage_token_limit <= stage_uncached_tokens
+            0 < stage_token_limit <= stage_uncached_tokens
         )
 
     def _stage_budget_reason(target_mention):
         return (
-            f'本阶段已实际执行 {stage_exec_secs / 60:.0f} 分钟、累计非缓存输入 '
-            f'{stage_uncached_tokens / 1_000_000:.2f}M（累计已推进 {total_hops} 波），'
-            f'下一棒待派发 @{target_mention}。请确认是否继续下一阶段推进，或在此拆分为独立新任务收口。'
+            f'本阶段累计非缓存输入已达 {stage_uncached_tokens / 1_000_000:.2f}M'
+            f'（已执行 {stage_exec_secs / 60:.0f} 分钟，累计已推进 {total_hops} 波），'
+            f'触发高额 Token 兜底暂停，下一棒待派发 @{target_mention}。请确认是否继续下一阶段推进，或在此拆分为独立新任务收口。'
         )
+
+    def _maybe_emit_stage_duration_notice(next_role_mention=''):
+        """Emit a non-blocking progress notice when active stage duration crosses each reminder window."""
+        nonlocal stage_duration_notified_windows
+        sync_stage_acceptance()
+        if stage_budget_bypassed or stage_duration_limit <= 0 or stage_exec_secs < stage_duration_limit:
+            return False
+        current_window = int(stage_exec_secs // stage_duration_limit)
+        if current_window <= stage_duration_notified_windows:
+            return False
+        stage_duration_notified_windows = current_window
+        items = teams.list_acceptance_items(root_sid)
+        passed_cnt = sum(item['status'] == 'passed' for item in items)
+        total_cnt = len(items)
+        acc_part = f'，验收 {passed_cnt}/{total_cnt} 通过' if total_cnt else ''
+        next_part = f'，下一棒 @{next_role_mention}' if next_role_mention else ''
+        mins = int(round(stage_exec_secs / 60.0))
+        tok_m = stage_uncached_tokens / 1_000_000
+        notice_text = (
+            f'长任务进度提醒：本阶段已连续执行 {mins} 分钟、累计非缓存输入 {tok_m:.2f}M'
+            f'（累计已推进 {total_hops} 波{acc_part}{next_part}），将继续自动执行不暂停。'
+            '如需介入、纠偏或拆分收口，可随时发送中途追问或点击停止。'
+        )
+        notice_id = f'{root_req_id or "turn"}:w{current_window}:a{stage_acceptance_baseline}'
+        notice_meta = {
+            'kind': 'stage_duration_notice',
+            'notice_id': notice_id,
+            'window': current_window,
+            'stage_exec_secs': round(stage_exec_secs, 1),
+            'stage_uncached_tokens': stage_uncached_tokens,
+            'total_hops': total_hops,
+            'passed_acceptance': passed_cnt,
+            'total_acceptance': total_cnt,
+            'next_role_mention': next_role_mention or '',
+            'text': notice_text,
+            'at': time.time(),
+        }
+        teams.append_ledger_entry(
+            root_sid, 'system', notice_text, role_id=current_role['id'], meta=notice_meta,
+        )
+        teams.update_team_state(root_sid, stage_duration_notice=notice_meta)
+        board.bump_event_seq()
+        if getattr(board, '_feishu_service', None) is not None:
+            try:
+                from tatai.core.board import _notify_feishu
+                _notify_feishu(board)
+            except Exception:
+                pass
+        return True
 
     def passed_acceptance_count():
         return sum(item['status'] == 'passed' for item in teams.list_acceptance_items(root_sid))
@@ -10675,12 +10728,13 @@ def _run_dynamic_flow(
     stage_acceptance_baseline = passed_acceptance_count()
 
     def sync_stage_acceptance():
-        nonlocal stage_acceptance_baseline, stage_exec_secs, stage_uncached_tokens, stage_window_started_at
+        nonlocal stage_acceptance_baseline, stage_exec_secs, stage_uncached_tokens, stage_duration_notified_windows, stage_window_started_at
         accepted = passed_acceptance_count()
         if accepted > stage_acceptance_baseline:
             stage_acceptance_baseline = accepted
             stage_exec_secs = 0.0
             stage_uncached_tokens = 0
+            stage_duration_notified_windows = 0
             # An in-flight worker batch may have started before the budget reset.
             stage_window_started_at = time.monotonic()
         return accepted
@@ -10748,6 +10802,7 @@ def _run_dynamic_flow(
             'dynamic_wave_budget_charged': wave_budget_charged,
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
+            'stage_duration_notified_windows': stage_duration_notified_windows,
             'stage_budget_bypassed': stage_budget_bypassed,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
             'turn_start_head': turn_start_head,
@@ -11549,6 +11604,7 @@ def _run_dynamic_flow(
                     f"升级原因与摸底交接：\n{brief}\n"
                     f"一线执行反馈：\n{_format_delegation_feedback(current_role, res)}"
                 )
+                _maybe_emit_stage_duration_notice(target['mention'])
                 stage_budget_reached = _stage_budget_reached()
                 if budget_hops >= hop_budget or stage_budget_reached:
                     guard_reason = (
@@ -11950,6 +12006,7 @@ def _run_dynamic_flow(
                     ledger_text=checkpoint['reason'] + '\n可点击「继续执行下一轮」放行，或在下方直接输入指令让主控拍板收口。',
                 )
 
+            _maybe_emit_stage_duration_notice(routed_role['mention'])
             stage_budget_reached = _stage_budget_reached()
             if (budget_exhausted or stage_budget_reached) and not skip_handoff_log:
                 pending_count = len(delegations) - pos
@@ -12663,6 +12720,7 @@ def _run_dynamic_flow(
                 role_total_calls[rid] = role_total_calls.get(rid, 0) + 1
             _accumulate_stage_usage([res for _, _, _, res, _ in wave_steps], batch_t0, ended_at=batch_ended_at)
             observe_completed_wave(wave_steps)
+            _maybe_emit_stage_duration_notice()
 
             if paused_items:
                 first_b_idx, first_pause = paused_items[0]
@@ -12729,7 +12787,7 @@ def _run_dynamic_flow(
             )
         elif _stage_budget_reached():
             closing_hint = (
-                "\n\n（注意：本阶段实际执行时长或非缓存输入已达到阶段软门限。若上述全部执行与验收结果已满足用户目标，请直接输出清晰、完整的最终总结与遗留说明；"
+                "\n\n（注意：本阶段非缓存输入已达到高额 Token 兜底上限。若上述全部执行与验收结果已满足用户目标，请直接输出清晰、完整的最终总结与遗留说明；"
                 "若仍需继续推进下一阶段或委派专职角色，请按 <tower-delegate> 发出委派，系统将自动暂停等待用户确认继续。）"
             )
         else:
@@ -12850,6 +12908,7 @@ def start_team_turn(
                 checkpoint,
                 stage_exec_secs=0.0,
                 stage_uncached_tokens=0,
+                stage_duration_notified_windows=0,
                 stage_budget_bypassed=enable_stage_bypass or checkpoint.get('stage_budget_bypassed') is True,
             )
         user_text = (clean_text if display_text is None else display_text).strip()
@@ -12995,6 +13054,7 @@ def start_team_turn(
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
                          'phase_label': None, 'active_probe': None,
+                         'stage_duration_notice': None,
                          'active_roles': [],
                          'inflight_checkpoint': initial_inflight,
                          'final_gate_state': preserved_gate_state,
@@ -13154,6 +13214,7 @@ def start_team_turn(
                     'pending_escalation_takeover': False,
                     'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                     'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
+                    'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
                     'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                     'review_history': dict(cp.get('dynamic_review_history') or {}),
                     'turn_start_head': cp.get('turn_start_head') or '',
@@ -13270,6 +13331,7 @@ def start_team_turn(
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
                         'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
+                        'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
                         'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
@@ -13512,6 +13574,7 @@ def start_team_turn(
                         'active_role_host': None,
                         'phase_label': None,
                         'active_probe': None,
+                        'stage_duration_notice': None,
                         'hold_coordinator_draft': False,
                         'active_task_brief': None,
                         'last_error': err_msg if outcome in {'failed', 'stopped'} else None,

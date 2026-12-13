@@ -40,7 +40,8 @@ VALID_SESSION_POLICIES = ('auto', 'reuse', 'fresh')
 VALID_ROLE_LEVELS = ('', '1-2', '2-1', '2-2', '3-1')
 DEFAULT_TEAM_CATALOG_PATH = Path(__file__).resolve().with_name('default_team_catalog.json')
 DEFAULT_STAGE_BUDGET_MINUTES = 90
-DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS = 3_500_000
+DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS = 10_000_000
+_LEGACY_STAGE_BUDGET_UNCACHED_TOKENS = 3_500_000
 _OPERATOR_ROLE_IDS = {'operator', 'browser', 'computer', 'ui_operator', 'runner'}
 _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
@@ -1154,6 +1155,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_archive_multi_reader_v1',
     'seed_final_gate_medium_v1',
     'seed_final_gate_low_v1',
+    'seed_stage_budget_soft_notice_v1',
     'seed_convergence_stall_v1',
     'seed_daily_dev_reviewer_gate_v1',
 })
@@ -1314,6 +1316,11 @@ def ensure_seeded(data_dir=None):
                 if 'seed_final_gate_low_v1' not in applied:
                     _migrate_final_gate_low_v1(conn, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_final_gate_low_v1', '1')")
+                if 'seed_stage_budget_soft_notice_v1' not in applied:
+                    _migrate_stage_budget_soft_notice_v1(conn, now)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_stage_budget_soft_notice_v1', '1')"
+                    )
         finally:
             conn.close()
         _invalidate_cache()
@@ -1691,6 +1698,24 @@ def _migrate_convergence_stall_v1(conn, now):
             continue
         if isinstance(preset, dict) and preset.get('max_role_cycles') == 6:
             preset['max_role_cycles'] = 3
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, row['preset_id']),
+            )
+
+
+def _migrate_stage_budget_soft_notice_v1(conn, now):
+    """Non-destructively raise unmodified factory uncached token safety cap from 3.5M to 10M."""
+    rows = conn.execute(
+        "SELECT preset_id, spec_json FROM team_presets WHERE preset_id IN ('daily-dev', 'tiered-dev')"
+    ).fetchall()
+    for row in rows:
+        try:
+            preset = json.loads(row['spec_json'])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(preset, dict) and preset.get('stage_budget_uncached_tokens') == _LEGACY_STAGE_BUDGET_UNCACHED_TOKENS:
+            preset['stage_budget_uncached_tokens'] = DEFAULT_STAGE_BUDGET_UNCACHED_TOKENS
             conn.execute(
                 'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
                 (json.dumps(preset, ensure_ascii=False), now, row['preset_id']),
@@ -3828,6 +3853,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'hop_count': st.get('hop_count', 0),
         'budget_hop_count': st.get('budget_hop_count', 0),
         'checkpoint': st.get('checkpoint'),
+        'stage_duration_notice': st.get('stage_duration_notice'),
         'last_error': st.get('last_error'),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
         'roles': public_roles,

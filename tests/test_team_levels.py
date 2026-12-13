@@ -451,7 +451,7 @@ class TeamLevelTests(unittest.TestCase):
                 if customization == 'none':
                     self.assertEqual(preset, self.cfg)
                     self.assertEqual((preset['stage_budget_minutes'], preset['stage_budget_uncached_tokens']),
-                                     (90, 3_500_000))
+                                     (90, 10_000_000))
                 elif customization == 'research-route':
                     self.assertEqual(preset, dict(self.cfg, research_route=legacy['research_route']))
                 elif customization == 'stage-budget':
@@ -463,7 +463,7 @@ class TeamLevelTests(unittest.TestCase):
                     legacy.setdefault('entry_role', legacy['coordinator_role'])
                     legacy.setdefault('research_route', teams.DEFAULT_RESEARCH_ROUTE)
                     legacy.setdefault('stage_budget_minutes', 90)
-                    legacy.setdefault('stage_budget_uncached_tokens', 3_500_000)
+                    legacy.setdefault('stage_budget_uncached_tokens', 10_000_000)
                     self.assertEqual(preset, legacy)
 
     def test_tiered_v1_factory_limit_and_entry_migrate_together(self):

@@ -3106,12 +3106,14 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             if role['id'] == '3-1':
                 if call_n['n'] == 1:
                     return '<tower-delegate to="2-1" mode="code">第一波编码</tower-delegate>', 'w-lead'
-                return '<tower-delegate to="1-2" mode="ops">第二波验证</tower-delegate>', 'w-lead'
-            return '第一波编码完成', 'w-coder'
+                if call_n['n'] == 3:
+                    return '<tower-delegate to="1-2" mode="ops">第二波验证</tower-delegate>', 'w-lead'
+                return '全部阶段执行完毕。', 'w-lead'
+            return '第一波编码完成' if role['id'] == '2-1' else '第二波验证完成', 'w-coder'
 
         def fake_metrics(board, worker_sid, **kwargs):
             if worker_sid == 'w-coder':
-                return {'duration_ms': 1000, 'input_tokens': 3_600_000, 'cache_write_tokens': 0}
+                return {'duration_ms': 1000, 'input_tokens': 10_100_000, 'cache_write_tokens': 0}
             return {'duration_ms': 500, 'input_tokens': 10_000, 'cache_write_tokens': 0}
 
         with patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=fake_metrics):
@@ -3127,9 +3129,28 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertIn('累计非缓存输入', cp['reason'])
         self.assertIn('@1-2', cp['reason'])
 
-        # B) Duration >= STAGE_SOFT_GATE_DURATION_SECS pauses and resets cleanly on resume
+        # Resume from high-token stage_budget checkpoint: resets stage accumulators and finishes cleanly
+        teams.update_team_state(sid_tok, status='paused_checkpoint')
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }):
+            team_orchestrator.start_team_turn(
+                self.board, sid_tok, resume_checkpoint=True, worker_executor=tok_worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_tok)))
+        done_info = teams.public_session_info(sid_tok)
+        self.assertEqual(done_info['status'], 'idle')
+        self.assertIsNone(done_info['checkpoint'])
+        self.assertIsNone(done_info['last_error'])
+        self.assertTrue(any(
+            e['entry_kind'] == 'role_reply' and '全部阶段执行完毕。' in e['text']
+            for e in teams.list_ledger_entries(sid_tok)
+        ))
+
+        # B) Duration >= STAGE_SOFT_GATE_DURATION_SECS emits non-blocking progress notice and NEVER pauses
         sid_dur = '89d58c1d-0000-4000-8000-000000000405'
-        self._init_session(sid_dur, cfg)
+        cfg_dur = dict(cfg, final_gate={'enabled': False})
+        self._init_session(sid_dur, cfg_dur)
         dur_seq = teams.append_ledger_entry(sid_dur, 'user', '@3-1 长耗时任务')
         mono_clock = {'t': 1000.0}
 
@@ -3154,28 +3175,19 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
 
         with patch.object(team_orchestrator.time, 'monotonic', side_effect=fake_monotonic):
             dur_outcome = team_orchestrator._run_dynamic_flow(
-                self.board, sid_dur, cfg, lead_role, '长耗时任务',
+                self.board, sid_dur, cfg_dur, lead_role, '长耗时任务',
                 user_goal='长耗时任务', turn_start_seq=dur_seq, worker_executor=dur_worker,
             )
-        self.assertEqual(dur_outcome, 'paused_checkpoint')
-        paused_info = teams.public_session_info(sid_dur)
-        paused_cp = paused_info['checkpoint']
-        self.assertEqual(paused_cp['hop_limit_kind'], 'stage_budget')
-        self.assertGreaterEqual(paused_cp['stage_exec_secs'], team_orchestrator.STAGE_SOFT_GATE_DURATION_SECS)
-
-        # Resume from stage_budget checkpoint: resets stage accumulators and finishes cleanly
-        teams.update_team_state(sid_dur, status='paused_checkpoint')
-        with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
-        }):
-            team_orchestrator.start_team_turn(
-                self.board, sid_dur, resume_checkpoint=True, worker_executor=dur_worker,
-            )
-            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_dur)))
-        done_info = teams.public_session_info(sid_dur)
-        self.assertEqual(done_info['status'], 'idle')
-        self.assertIsNone(done_info['checkpoint'])
-        self.assertIsNone(done_info['last_error'])
+        self.assertEqual(dur_outcome, 'completed')
+        notices = [
+            e for e in teams.list_ledger_entries(sid_dur)
+            if e['entry_kind'] == 'system' and e['meta'].get('kind') == 'stage_duration_notice'
+        ]
+        self.assertEqual(len(notices), 1)
+        self.assertIn('长任务进度提醒', notices[0]['text'])
+        self.assertIn('继续自动执行不暂停', notices[0]['text'])
+        self.assertEqual(notices[0]['meta']['window'], 1)
+        self.assertGreaterEqual(notices[0]['meta']['stage_exec_secs'], team_orchestrator.STAGE_SOFT_GATE_DURATION_SECS)
         self.assertTrue(any(
             e['entry_kind'] == 'role_reply' and '全部阶段执行完毕。' in e['text']
             for e in teams.list_ledger_entries(sid_dur)
@@ -3183,14 +3195,14 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
 
     def test_stage_budget_limits_and_bypass_are_independent_of_hop_budget(self):
         cases = (
-            (0, 0, 7200, 4_000_000, False, None),
-            (0, 50, 7200, 49, False, None),
-            (0, 50, 0, 50, False, 'stage_budget'),
-            (2, 0, 59, 4_000_000, False, None),
-            (2, 0, 120, 0, False, 'stage_budget'),
-            (2, 50, 120, 50, True, 'budget'),
+            (0, 0, 7200, 12_000_000, False, None, 0),
+            (0, 50, 7200, 49, False, None, 0),
+            (0, 50, 0, 50, False, 'stage_budget', 0),
+            (2, 0, 59, 12_000_000, False, None, 0),
+            (2, 0, 120, 0, False, None, 1),
+            (2, 50, 120, 50, True, 'budget', 0),
         )
-        for index, (minutes, token_limit, used_secs, used_tokens, bypass, pause_kind) in enumerate(cases):
+        for index, (minutes, token_limit, used_secs, used_tokens, bypass, pause_kind, expected_notices) in enumerate(cases):
             with self.subTest(minutes=minutes, token_limit=token_limit, used_secs=used_secs, used_tokens=used_tokens,
                               bypass=bypass):
                 sid = f'89d58c1d-0000-4000-8000-{index + 420:012d}'
@@ -3217,6 +3229,11 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 )
                 self.assertEqual(outcome, 'paused_checkpoint' if pause_kind else 'completed')
                 self.assertEqual(calls, ['lead'] if pause_kind else ['lead', 'coder', 'lead'])
+                notices = [
+                    e for e in teams.list_ledger_entries(sid)
+                    if e['entry_kind'] == 'system' and e['meta'].get('kind') == 'stage_duration_notice'
+                ]
+                self.assertEqual(len(notices), expected_notices)
                 if pause_kind:
                     checkpoint = teams.public_session_info(sid)['checkpoint']
                     self.assertEqual(checkpoint['hop_limit_kind'], pause_kind)

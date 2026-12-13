@@ -331,7 +331,7 @@ function defaultFallbackTeamConfig() {
     max_revisions: 2,
     max_role_cycles: 3,
     stage_budget_minutes: 90,
-    stage_budget_uncached_tokens: 3_500_000,
+    stage_budget_uncached_tokens: 10_000_000,
     auto_resume_on_restart: true,
     roles: [
       {
@@ -576,8 +576,8 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   autoResumeWrap.append(autoResumeCb, autoResumeLbl);
 
   const stageLimits = [
-    ['stage_budget_minutes', '阶段时长上限', 1440, 1, 90, 1, '分钟（0=不限）'],
-    ['stage_budget_uncached_tokens', '阶段非缓存输入上限', 100, 0.5, 3_500_000, 1_000_000, 'M（0=不限）'],
+    ['stage_budget_minutes', '阶段时长提醒', 1440, 1, 90, 1, '分钟（仅提醒不暂停，0=关闭）'],
+    ['stage_budget_uncached_tokens', '阶段非缓存输入硬停上限', 100, 0.5, 10_000_000, 1_000_000, 'M（兜底暂停，0=不限）'],
   ].map(([field, label, max, step, fallback, scale, hint]) => {
     const item = document.createElement('label');
     item.className = 'draft-team-limit-item';
@@ -908,7 +908,7 @@ async function openSessionTeamModal(sessionId) {
       max_revisions: task.team.max_revisions ?? 2,
       max_role_cycles: task.team.max_role_cycles ?? 3,
       stage_budget_minutes: task.team.stage_budget_minutes ?? 90,
-      stage_budget_uncached_tokens: task.team.stage_budget_uncached_tokens ?? 3_500_000,
+      stage_budget_uncached_tokens: task.team.stage_budget_uncached_tokens ?? 10_000_000,
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
       research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
@@ -2079,9 +2079,12 @@ function renderDesignConfirmPlain(item, tm, activeCp, isCurrentPause, sessionId,
 
 function renderTeamEventCard(item, sessionId, renderContext = null) {
   const tm = item.team_meta || {};
-  if (tm.kind === 'mode_divider') {
+  if (tm.kind === 'mode_divider' || tm.kind === 'stage_duration_notice') {
     const divider = document.createElement('div');
-    divider.className = 'team-mode-divider';
+    divider.className = tm.kind === 'stage_duration_notice'
+      ? 'team-mode-divider team-duration-notice'
+      : 'team-mode-divider';
+    if (tm.kind === 'stage_duration_notice') divider.dataset.noticeKind = 'stage_duration_notice';
     const label = document.createElement('span');
     label.textContent = item.text;
     divider.append(label);
@@ -2255,13 +2258,13 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       title.textContent = isSafetyCap
         ? `累计执行已达安全上限${ratio ? `（${ratio}）· ` : ' · '}确认是否继续（@${mention}）`
         : isStageBudget
-          ? `阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）· ` : ' · '}确认是否继续（@${mention}）`
+          ? `阶段非缓存输入已达兜底上限${stageSummary ? `（${stageSummary}）· ` : ' · '}确认是否继续（@${mention}）`
           : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
       const detail = document.createElement('div');
       detail.textContent = item.text || tm.reason || (isSafetyCap
         ? '本轮累计执行已达安全上限，已保留待派发任务等待你确认追加执行窗口。'
         : isStageBudget
-          ? '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。'
+          ? '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。'
           : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
       textWrap.append(title, detail);
     } else {
@@ -2923,7 +2926,7 @@ function teamStateSummaryText(task) {
       }
       if (cp.hop_limit_kind === 'stage_budget') {
         const stageSummary = formatTeamStageBudgetSummary(cp);
-        return `本阶段执行已达预算闸门${stageSummary ? `（${stageSummary}）` : ''}并已暂停，${resumeHint}`;
+        return `本阶段非缓存输入已达兜底上限${stageSummary ? `（${stageSummary}）` : ''}并已暂停，${resumeHint}`;
       }
       const totalHops = teamHopTotalWithExemptProgress(cp);
       const progress = totalHops ? `有效产出波次已免扣预算（累计 ${totalHops} 波），` : '';
@@ -3791,7 +3794,7 @@ function buildTeamFlowModel(task, msgs) {
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
     const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap'
       ? '安全上限触顶 · 待追加'
-      : (cp.hop_limit_kind === 'stage_budget' ? '阶段闸门触发 · 待确认' : '预算触顶 · 待追加');
+      : (cp.hop_limit_kind === 'stage_budget' ? '高额 Token 兜底 · 待确认' : '预算触顶 · 待追加');
     const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
     const pausedMention = cp.blocked_role_mention || cp.next_role_mention || (isDesignConfirm ? normalizeTeamMention(cp.design_coordinator_mention || '3-1') : '');
     const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === pausedMention);
@@ -3939,7 +3942,7 @@ function buildTeamFlowModel(task, msgs) {
       headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
         ? `已暂停：本轮累计执行已达安全上限，待确认追加放行「${who}」`
         : tm.checkpoint.hop_limit_kind === 'stage_budget'
-          ? `已暂停：本阶段执行已达预算闸门，待确认继续放行「${who}」`
+          ? `已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「${who}」`
           : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
     } else if (cpKind === 'convergence_guard') {
       if (tm.checkpoint.stall_kind === 'external_wait_stall') {
