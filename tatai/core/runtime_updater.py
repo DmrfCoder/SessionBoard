@@ -230,6 +230,14 @@ def read_pending_runtime_switch(data_dir: Path | None = None, *, current_root: s
         return None
     if releases_root not in target_resolved.parents or not (target_resolved / 'scripts' / 'server.py').is_file():
         return None
+    # A bundle install or rollback may have superseded this pending switch.
+    try:
+        locator = json.loads((base / 'runtime-location.json').read_text(encoding='utf-8'))
+        if not isinstance(locator, dict) or locator.get('root') != str(target_resolved) or locator.get('python') != py_str:
+            return None
+        app_installer.validate_ota_identity(target_resolved)
+    except (OSError, ValueError, app_installer.AppInstallError):
+        return None
     if current_root:
         try:
             if Path(current_root).resolve() == target_resolved:
@@ -609,6 +617,10 @@ class RuntimeUpdater:
             with self._lock:
                 self._state = 'downloading'
             staged_dir = self._stage_verified_archive(manifest)
+            try:
+                app_installer.validate_ota_identity(staged_dir / 'payload')
+            except app_installer.AppInstallError as exc:
+                raise RuntimeUpdateError(str(exc)) from exc
             auto_enabled = read_update_prefs(self.data_dir)['auto_update_enabled']
             with self._lock:
                 self._staged_dir = staged_dir

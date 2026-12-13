@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ if str(ROOT / 'scripts') not in sys.path:
 import publish_runtime_update
 from tatai import identity, paths, storage
 from tatai.core import board as core_board, ed25519_sig, runtime_updater, teams
-from tatai.install import app_installer
+from tatai.install import app_installer, rename_switch
 from tatai.web import handler as web_handler, routes as web_routes
 
 REMOTE_DEVICE_ID = 'B' * 43
@@ -37,6 +38,8 @@ def _make_fake_project(root: Path, marker_text: str) -> Path:
         ('scripts/service_control.py', f'# control {marker_text}\n'),
         ('scripts/service_runtime.py', 'VERSION = "1.0"\n'),
         ('tatai/__init__.py', ''),
+        ('tatai/identity.py', (ROOT / 'tatai/identity.py').read_text(encoding='utf-8')),
+        ('macos/Sources/TataiKit/Identity.swift', (ROOT / 'macos/Sources/TataiKit/Identity.swift').read_text(encoding='utf-8')),
         ('tatai/core/__init__.py', ''),
         ('tatai/core/sample.py', f'DATA = {marker_text!r}\n'),
         ('assets/dashboard.html', f'<html><body>{marker_text}</body></html>\n'),
@@ -168,7 +171,11 @@ class RuntimeUpdaterEndToEndTest(unittest.TestCase):
         self.seed, self.pub = ed25519_sig.generate_keypair()
 
         # Install initial bundle v1.0.0 into data_dir
+        tower = patch.object(app_installer, 'identity', SimpleNamespace(**rename_switch.TOWER_TARGET_IDENTITY))
+        tower.start()
+        self.addCleanup(tower.stop)
         self.proj_v1 = _make_fake_project(self.root / 'proj_v1', 'release-v1')
+        rename_switch.apply_identity_profile(self.proj_v1, profile='tower')
         self.bundle_v1 = self.root / 'App1.app' / 'Contents' / 'Resources'
         _, self.py_v1 = _make_fake_bundle(self.bundle_v1, self.proj_v1)
         self.v1_install = app_installer.install_or_upgrade_from_bundle(
@@ -208,6 +215,56 @@ class RuntimeUpdaterEndToEndTest(unittest.TestCase):
         self.env_patch.stop()
         self.http_srv.close()
         self.tmp.cleanup()
+
+    def test_publisher_converts_source_and_plugins_without_editing_checkout(self):
+        src = self.proj_v2 / 'tatai/identity.py'
+        self.assertEqual(src.read_bytes(), (ROOT / 'tatai/identity.py').read_bytes())
+        self.assertTrue((self.proj_v2 / 'plugins/session-board').is_dir())
+        with tarfile.open(self.v2_built['archive_path']) as archive:
+            payload = archive.extractfile('payload/tatai/identity.py').read()
+            self.assertEqual(payload, (self.proj_v1 / 'tatai/identity.py').read_bytes())
+            plugin = json.load(archive.extractfile('plugins/tower/.codex-plugin/plugin.json'))
+            self.assertEqual(plugin['name'], 'tower')
+            self.assertFalse(any(name.startswith('plugins/session-board') for name in archive.getnames()))
+
+    def test_wrong_identity_cannot_replace_live_runtime_even_with_valid_manifest(self):
+        stage = self.root / 'wrong-profile'
+        info = app_installer.assemble_bundle_payload(self.proj_v2, stage / 'payload')
+        locator = self.data_dir / 'runtime-location.json'
+        before = locator.read_bytes()
+        with self.assertRaisesRegex(app_installer.AppInstallError, 'SERVICE'):
+            app_installer.stage_and_activate_ota_runtime(
+                stage, self.data_dir, expected_content_hash=info['manifest_hash'], release_version='1.1.0',
+            )
+        self.assertEqual(locator.read_bytes(), before)
+        self.assertFalse((self.data_dir / 'runtime/pending-ota-switch.json').exists())
+
+    def test_bad_cached_package_is_not_offered_for_switch(self):
+        updater = runtime_updater.RuntimeUpdater(
+            data_dir=self.data_dir, runtime_info={'root': self.v1_install['release_root']},
+            feed_url=self.feed_url, public_key=self.pub,
+        )
+        stage = self.root / 'legacy'
+        app_installer.assemble_bundle_payload(self.proj_v2, stage / 'payload')
+        with patch.object(updater, '_stage_verified_archive', return_value=stage):
+            result = updater.check_now(auto_apply_if_idle=False)
+        self.assertEqual(result['state'], 'error')
+        self.assertIn('SERVICE', result['error'])
+        self.assertFalse(result['ready_to_apply'])
+
+    def test_relaunch_rejects_newer_ota_with_legacy_identity(self):
+        data = self.data_dir
+        stage = self.root / 'legacy'
+        info = app_installer.assemble_bundle_payload(self.proj_v2, stage / 'payload')
+        root = data / 'runtime/releases' / info['manifest_hash']
+        (stage / 'payload').rename(root)
+        path = data / 'runtime-location.json'
+        locator = json.loads(path.read_text())
+        locator.update(source='ota', version='1.1.0', root=str(root), content_hash=root.name)
+        path.write_text(json.dumps(locator))
+        result = app_installer.install_or_upgrade_from_bundle(self.bundle_v1, data, installed_by='1.0.0')
+        self.assertFalse(result.get('preserved_ota'))
+        self.assertEqual(json.loads(path.read_text())['root'], self.v1_install['release_root'])
 
     def test_url_rejects_non_https_without_test_flag(self):
         with patch.dict(os.environ, {'TOWER_UPDATE_ALLOW_LOCAL_HTTP': '0'}):
@@ -349,6 +406,7 @@ class RuntimeUpdaterEndToEndTest(unittest.TestCase):
 
         # Upgrading to a newer .app bundle (v2.0.0) cleanly replaces any older OTA release
         proj_v3 = _make_fake_project(self.root / 'proj_v3', 'release-v3')
+        rename_switch.apply_identity_profile(proj_v3, profile='tower')
         bundle_v3 = self.root / 'App3.app' / 'Contents' / 'Resources'
         _make_fake_bundle(bundle_v3, proj_v3, app_version='2.0.0')
         upgraded_bundle = app_installer.install_or_upgrade_from_bundle(
@@ -356,6 +414,9 @@ class RuntimeUpdaterEndToEndTest(unittest.TestCase):
         )
         self.assertNotEqual(upgraded_bundle['content_hash'], self.v1_install['content_hash'])
         self.assertFalse(upgraded_bundle.get('preserved_ota', False))
+        marker = self.data_dir / 'runtime/pending-ota-switch.json'
+        marker.write_text(json.dumps({'release_root': pending['runtime_root'], 'python': pending['python']}))
+        self.assertIsNone(runtime_updater.read_pending_runtime_switch(self.data_dir))
 
 
 class RuntimeUpdaterHttpTest(unittest.TestCase):
@@ -366,7 +427,11 @@ class RuntimeUpdaterHttpTest(unittest.TestCase):
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.seed, self.pub = ed25519_sig.generate_keypair()
 
+        tower = patch.object(app_installer, 'identity', SimpleNamespace(**rename_switch.TOWER_TARGET_IDENTITY))
+        tower.start()
+        self.addCleanup(tower.stop)
         self.proj_v1 = _make_fake_project(self.root / 'proj_v1', 'http-v1')
+        rename_switch.apply_identity_profile(self.proj_v1, profile='tower')
         self.bundle_v1 = self.root / 'App1.app' / 'Contents' / 'Resources'
         _, self.py_v1 = _make_fake_bundle(self.bundle_v1, self.proj_v1)
         self.v1_install = app_installer.install_or_upgrade_from_bundle(

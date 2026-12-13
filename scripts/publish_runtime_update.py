@@ -36,7 +36,8 @@ if str(_REPO_ROOT / 'scripts') not in sys.path:
     sys.path.insert(1, str(_REPO_ROOT / 'scripts'))
 
 from tatai.core import ed25519_sig, runtime_updater
-from tatai.install import app_installer
+import project_install
+from tatai.install import app_installer, rename_switch
 
 DEFAULT_KEY_PATH = Path.home() / '.codex' / 'tower-release-keys' / 'runtime-update-ed25519.key'
 DEFAULT_CDN_BASE = 'https://jofun.net/tower/releases'
@@ -130,10 +131,19 @@ def build_signed_runtime_release(
 
     with tempfile.TemporaryDirectory(prefix='tower-ota-build-') as tmp_str:
         tmp = Path(tmp_str)
+        # Match build-release-dmg.sh before calculating any release hashes.
+        # Only copy the runtime inputs and the Swift identity needed for alignment.
+        source = tmp / 'source'
+        project_install.stage_tree(project_root, source, project_install.backend_manifest(project_root))
+        swift = Path('macos/Sources/TataiKit/Identity.swift')
+        (source / swift).parent.mkdir(parents=True)
+        shutil.copyfile(project_root / swift, source / swift, follow_symlinks=False)
+        app_installer.assemble_bundle_plugins(project_root, source / 'plugins')
+        rename_switch.apply_identity_profile(source, profile='tower')
         payload_res = app_installer.assemble_bundle_payload(
-            project_root, tmp / 'payload', app_version=version,
+            source, tmp / 'payload', app_version=version,
         )
-        plugins_res = app_installer.assemble_bundle_plugins(project_root, tmp / 'plugins')
+        plugins_res = app_installer.assemble_bundle_plugins(source, tmp / 'plugins')
         content_hash = payload_res.get('content_hash') or payload_res['manifest_hash']
         safe_ver = re.sub(r'[^0-9A-Za-z._-]+', '-', version.strip()) or '0.0.0'
         archive_name = f'tower-runtime-{safe_ver}-{content_hash[:12]}.tar.gz'

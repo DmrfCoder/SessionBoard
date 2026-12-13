@@ -28,7 +28,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 from tatai import identity
-from tatai.install import guards
+from tatai.install import guards, rename_switch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / 'scripts'
@@ -746,6 +746,19 @@ def parse_semver_tuple(raw):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
+def validate_ota_identity(root):
+    """Check the service contract without importing code from the update."""
+    try:
+        values = rename_switch.parse_python_identity(Path(root) / 'tatai' / 'identity.py')
+    except (OSError, ValueError, rename_switch.RenameSwitchError) as exc:
+        raise AppInstallError('更新包缺少有效的服务标识') from exc
+    keys = ('SERVICE', 'DEFAULT_PORT', 'ENV_PORT', 'ENV_DATA_DIR', 'DATA_DIR_PARENT',
+            'DATA_DIR_NAME', 'CODEX_PLUGIN', 'CLAUDE_PLUGIN', 'ANTIGRAVITY_PLUGIN')
+    mismatch = [key for key in keys if values.get(key) != getattr(identity, key)]
+    if mismatch:
+        raise AppInstallError('更新包与当前应用的服务标识不匹配，已阻止切换（' + ', '.join(mismatch) + '）')
+
+
 def _preserved_newer_ota_runtime(data_dir, *, bundle_version, expected_python_bin, expected_python_hash,
                                  bundle_id, clear_disabled):
     """Preserve an intact, compatible OTA runtime that is newer than the `.app` bundle on restart."""
@@ -772,6 +785,10 @@ def _preserved_newer_ota_runtime(data_dir, *, bundle_version, expected_python_bi
     except OSError:
         return None
     if ota_root.is_symlink() or releases_root not in ota_resolved.parents:
+        return None
+    try:
+        validate_ota_identity(ota_resolved)
+    except AppInstallError:
         return None
     if not (ota_resolved / 'scripts' / 'server.py').is_file():
         return None
@@ -1211,6 +1228,10 @@ def stage_and_activate_ota_runtime(
             raise AppInstallError('OTA payload manifest is missing required script: ' + required)
     if install.manifest_hash(files) != content_hash:
         raise AppInstallError('OTA payload manifest content_hash does not match its file list')
+
+    if 'tatai/identity.py' not in files:
+        raise AppInstallError('更新包清单缺少服务标识')
+    validate_ota_identity(payload_dir)
 
     plugins_dir = stage_dir / 'plugins'
     checked_plugins = None
