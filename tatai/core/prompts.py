@@ -14,13 +14,21 @@ WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理�
 _LINE_END = r'(?=[ \t]*(?:\r?\n|\Z))'
 _WORKTREE_PREFIX_RE = re.compile(
     rf'{re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER)}[ \t]*\r?\n.*?^</tower-worktree-context>{_LINE_END}'
+    rf'|{re.escape(worktree_guard.WORKTREE_STATUS_MARKER)}[ \t]*\r?\n'
+    rf'.*?^{re.escape(worktree_guard.WORKTREE_STATUS_END)}{_LINE_END}'
     rf'|{re.escape(worktree_guard.WORKTREE_DEPLOY_NOTICE)}'
-    rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
+    rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)}'
+    rf'|{re.escape(worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
     rf'|{re.escape(worktree_guard.MAIN_READONLY_REASON)}(?:。{_LINE_END}|(?=[ \t]*\r?\n))',
     re.DOTALL | re.MULTILINE,
 )
 _WORKTREE_TITLE_CONTEXT_RE = re.compile(
     re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER) + r'\s+' + re.escape(worktree_guard.WORKTREE_CONTEXT_INTRO)
+)
+_WORKTREE_TITLE_STATUS_RE = re.compile(
+    rf'{re.escape(worktree_guard.WORKTREE_STATUS_MARKER)}\s+.*?'
+    rf'{re.escape(worktree_guard.WORKTREE_STATUS_END)}\s*',
+    re.DOTALL,
 )
 
 
@@ -43,8 +51,13 @@ def clean_automatic_title(title):
     if not isinstance(title, str):
         return ''
     cleaned = strip_prompt_prefixes(title.strip()).strip()
+    if status := _WORKTREE_TITLE_STATUS_RE.match(cleaned):
+        cleaned = strip_prompt_prefixes(cleaned[status.end():]).strip()
     probe = re.sub(r'(?:…|\.{3})$', '', cleaned).rstrip()
     if (probe == worktree_guard.WORKTREE_CONTEXT_MARKER or _WORKTREE_TITLE_CONTEXT_RE.match(probe)
+            or probe == worktree_guard.WORKTREE_STATUS_MARKER
+            or (probe.startswith(worktree_guard.WORKTREE_STATUS_MARKER)
+                and ('\n' in probe or len(cleaned) >= 80 or probe != cleaned))
             or (probe.startswith(worktree_guard.WORKTREE_DEPLOY_INTRO)
                 and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(probe))):
         return ''
