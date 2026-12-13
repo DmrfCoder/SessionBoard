@@ -297,6 +297,9 @@ if (require.main === module) {
     assert.equal(checkout.dataset.tone, 'failed');
     assert.match(checkout.title, /看板托管.*第 36 批/);
     assert.equal(flowLabel.textContent, '本轮协同已完成 · 已流转 3 棒 · 终验已通过 · 共 4k · 17s');
+    headline.textContent = '本轮协同已完成 · 共流转 3 棒';
+    mutate(headline, 'characterData');
+    assert.equal(flowLabel.textContent, '本轮协同已完成 · 共流转 3 棒 · 终验已通过 · 共 4k · 17s');
     assert.equal(flowLabel.dataset.tone, 'done');
     assert.equal(acceptanceLabel.textContent, '验收清单 · 2/3 通过');
     assert.ok([worktree, flow, acceptance].every(item => item.parentElement === detail));

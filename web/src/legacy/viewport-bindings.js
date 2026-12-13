@@ -232,7 +232,10 @@ function setupCollapsibleChrome(){
     wideSessionKey=sessionKey;
     if(wideToggle.hidden)return;
     const flowLabel=flow?.querySelector('.team-flow-headline')?.textContent.trim()||'编队';
-    const flowMetrics=flow?Array.from(flow.querySelectorAll('.team-flow-meta .team-flow-chip'),chip=>chip.textContent.trim()):[];
+    const flowMetrics=flow?Array.from(flow.querySelectorAll('.team-flow-meta .team-flow-chip'),chip=>chip.textContent.trim()).filter(metric=>{
+      const core=metric.replace(/^(?:已|共)\s*/,'');
+      return metric&&!flowLabel.includes(metric)&&!(core&&flowLabel.includes(core))&&!(/流转/.test(metric)&&/流转/.test(flowLabel))
+    }):[];
     const count=acceptance?.querySelector('.team-acceptance-count')?.textContent.trim();
     const acceptanceLabel=[acceptance?.querySelector('.team-acceptance-title')?.textContent.trim()||'验收清单',count].filter(Boolean).join(' · ');
     const summaries=[wideWorktreeSummary(collapsibleWorktree,worktreeBlocked),
