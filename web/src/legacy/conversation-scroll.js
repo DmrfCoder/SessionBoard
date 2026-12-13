@@ -1,6 +1,7 @@
 // Scroll policy of the conversation pane, plus floating scroll-to-latest button centered above the composer.
 
-// Keep one scroll policy across renders and asynchronous image/layout changes.
+// .conversation uses overflow-anchor: none so JS anchors once in Chromium and
+// follows the same policy in Safari and iOS WKWebView.
 function createConversationScroller(view, content){
   let following=true,frame=0,writtenTop=null,anchor=null,touching=false,hasNewWhileAway=false;
   let jumpingToBottom=false,jumpTimer=0;
@@ -10,7 +11,10 @@ function createConversationScroller(view, content){
   let pointerScrolling=false,userIntentUntil=0;
   let contentHeight=0,viewWidth=0,viewHeight=0;
   const BOTTOM_EPS=8,SHOW_GAP=96,WRITE_EPS=2;
+  const anchorLeaves=new Set(['P','H1','H2','H3','H4','H5','H6','PRE','TABLE','THEAD','TFOOT','TR','TD','TH',
+    'SUMMARY','IMG','IFRAME','SVG','VIDEO','AUDIO','CANVAS','BUTTON','A','CODE','SPAN','TOWER-VISUAL-HOST']);
   const clampTop=top=>Math.max(0,Math.min(top,view.scrollHeight-view.clientHeight));
+  const rectHeight=rect=>rect.height??rect.bottom-rect.top;
   let lastTop=clampTop(view.scrollTop);
   const gap=()=>view.scrollHeight-view.clientHeight-view.scrollTop;
   const jumpBtn=()=>typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('scroll-bottom-btn'):null;
@@ -35,29 +39,89 @@ function createConversationScroller(view, content){
       if(showNew)lbl.textContent='有新消息'
     }
   }
+  function firstVisible(children,viewTop,viewBottom=Infinity){
+    for(const node of children||[]){
+      if(node.hidden)continue;
+      const rect=node.getBoundingClientRect();
+      if(rectHeight(rect)>0&&rect.bottom>viewTop&&rect.top<viewBottom)return {node,rect};
+    }
+    return null
+  }
+  function findDeepAnchor(block,viewTop){
+    for(let depth=0;depth<8&&block.rect.top<viewTop-1;depth++){
+      if(anchorLeaves.has(block.node.tagName?.toUpperCase()))break;
+      const child=firstVisible(block.node.children,viewTop,viewTop+view.clientHeight);
+      if(!child)break;
+      block=child;
+    }
+    return block
+  }
   function capture(){
-    const top=view.getBoundingClientRect().top;
-    const node=[...content.children].find(node=>node.getBoundingClientRect().bottom>top);
-    return {key:node?.dataset.scrollKey,viewportKey:node?.dataset.viewportKey,
-      offset:node?node.getBoundingClientRect().top-top:0,top:view.scrollTop};
+    const rawTop=view.scrollTop,viewTop=view.getBoundingClientRect().top;
+    const first=firstVisible(content.children,viewTop);
+    const top=clampTop(rawTop);
+    if(!first)return {top};
+    const {node,rect}=first,deep=findDeepAnchor(first,viewTop);
+    const offset=deep.rect.top-viewTop,nodeOffset=rect.top-viewTop;
+    // Raw scrollTop cancels the rect's movement even during iOS rubber-banding.
+    return {node,el:deep.node,offset,docTop:rawTop+offset,nodeOffset,nodeDocTop:rawTop+nodeOffset,top,
+      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null};
+  }
+  function resolveAnchor(saved){
+    const el=saved.el;
+    const containsTopNode=()=>Array.prototype.includes.call(content.children,saved.node);
+    const alive=el&&el.isConnected!==false&&(el.isConnected!==undefined||containsTopNode())&&
+      (typeof content.contains==='function'?content.contains(el):containsTopNode());
+    const deepRect=alive&&!el.hidden&&el.getBoundingClientRect();
+    const deepVisible=deepRect&&rectHeight(deepRect)>0;
+    const byViewport=preservingViewport&&saved.viewportKey!=null;
+    const node=byViewport?Array.prototype.find.call(content.children,node=>node.dataset?.viewportKey===saved.viewportKey):null;
+    if(deepVisible&&(!byViewport||node===el||node?.contains?.(el)||node===saved.node)){
+      return {rect:deepRect,offset:saved.offset,docTop:saved.docTop};
+    }
+    const fallback=node||(saved.key!=null&&Array.prototype.find.call(content.children,node=>node.dataset?.scrollKey===saved.key));
+    const rect=fallback&&!fallback.hidden&&fallback.getBoundingClientRect();
+    if(rect&&rectHeight(rect)>0)return {rect,offset:saved.nodeOffset,docTop:saved.nodeDocTop};
   }
   function write(top){
     const target=clampTop(top);
     // Rewriting an already-clamped bottom on iOS can move the visual viewport
     // and feed another resize/scroll cycle. Leave a stable position untouched.
-    if(Math.abs(view.scrollTop-target)>1)view.scrollTop=target;
+    const moved=Math.abs(view.scrollTop-target)>1;
+    if(moved)view.scrollTop=target;
     writtenTop=view.scrollTop;
     lastTop=clampTop(writtenTop);
+    return moved
+  }
+  function compensateAnchor(activeAnchor,{includeUserScroll=true,fallbackToTop=false}={}){
+    if(!activeAnchor||jumpingToBottom)return false;
+    const resolved=resolveAnchor(activeAnchor),rawTop=view.scrollTop;
+    let target=activeAnchor.top;
+    if(resolved){
+      const offset=resolved.rect.top-view.getBoundingClientRect().top;
+      const layoutShift=rawTop+offset-resolved.docTop;
+      if(includeUserScroll){
+        if(Math.abs(layoutShift)<=1)return false;
+        target=rawTop+layoutShift;
+      }else{
+        if(Math.abs(offset-resolved.offset)<=1)return false;
+        target=rawTop+offset-resolved.offset;
+      }
+    }else if(!fallbackToTop||Math.abs(clampTop(rawTop)-target)<=1)return false;
+    if(Math.abs(rawTop-clampTop(target))<=1)return false;
+    const moved=write(target);
+    if(moved&&touching)touchStartTop+=view.scrollTop-rawTop;
+    return moved
+  }
+  function refreshAnchor(){
+    const moved=compensateAnchor(anchor);
+    anchor=capture();
+    return moved
   }
   function apply(){
-    if(touching)return;
-    if(following&&!preservingViewport){write(view.scrollHeight);anchor=null;hasNewWhileAway=false}
-    else if(anchor){
-      const node=[...content.children].find(node=>preservingViewport&&anchor.viewportKey
-        ?node.dataset.viewportKey===anchor.viewportKey:node.dataset.scrollKey===anchor.key);
-      if(node)write(view.scrollTop+node.getBoundingClientRect().top-view.getBoundingClientRect().top-anchor.offset);
-      else write(anchor.top);
-    }
+    if(jumpingToBottom)return;
+    if(touching||!following||preservingViewport)refreshAnchor();
+    else{write(view.scrollHeight);anchor=null;hasNewWhileAway=false}
     syncJumpButton();
   }
   function schedule(){
@@ -67,9 +131,8 @@ function createConversationScroller(view, content){
   }
   function stopFollowing(){
     clearJumpState();
+    if(!refreshAnchor())writtenTop=null;
     following=false;
-    anchor=capture();
-    writtenTop=null;
     cancelAnimationFrame(frame);
     frame=0;
     syncJumpButton();
@@ -115,17 +178,20 @@ function createConversationScroller(view, content){
     lastTop=curTop;
     const hasUserIntent=touching?(!touchHasCoords||touchDraggedUp):pointerScrolling||Date.now()<userIntentUntil;
     // A delayed layout clamp can look like upward scrolling after content grows again.
-    if(following&&!preservingViewport&&!hasUserIntent)return;
+    if(following&&!preservingViewport&&!hasUserIntent){
+      if(touching)refreshAnchor();
+      return
+    }
     if(writtenTop!==null&&Math.abs(view.scrollTop-writtenTop)<=WRITE_EPS){
       if(touching&&!touchHasCoords&&!touchScrolledUp)touchStartTop=curTop;
+      if(touching||!following||preservingViewport)refreshAnchor();
       return
     }
     writtenTop=null;
     const movedUp=curTop<prevTop-1;
     if(touching&&!touchHasCoords&&(movedUp||curTop<clampTop(touchStartTop)-1))touchScrolledUp=true;
-    const dist=gap();
     if(jumpingToBottom){
-      if(dist<BOTTOM_EPS){
+      if(gap()<BOTTOM_EPS){
         clearJumpState();
         following=true;
         hasNewWhileAway=false;
@@ -136,11 +202,14 @@ function createConversationScroller(view, content){
     }
     if(following&&!preservingViewport){
       if(movedUp||touchScrolledUp)stopFollowing();
+      else if(touching)refreshAnchor();
       return
     }
-    following=dist<BOTTOM_EPS&&!touchScrolledUp&&!(hasUserIntent&&movedUp);
+    // A scroll event can precede the resize observer for this frame.
+    refreshAnchor();
+    following=gap()<BOTTOM_EPS&&!touchScrolledUp&&!(hasUserIntent&&movedUp);
     if(following)hasNewWhileAway=false;
-    anchor=following&&!preservingViewport?null:capture();
+    if(following&&!preservingViewport&&!touching)anchor=null;
     syncJumpButton();
   },{passive:true});
   function scrollUpFromInput(){
@@ -150,6 +219,8 @@ function createConversationScroller(view, content){
   view.addEventListener('wheel',event=>{if(event.deltaY<0)scrollUpFromInput()},{passive:true});
   view.addEventListener('touchstart',event=>{
     if(touching)return;
+    clearJumpState();
+    refreshAnchor();
     touching=true;
     touchStartTop=lastTop=clampTop(view.scrollTop);
     touchStartY=event?.touches?.[0]?.clientY;
@@ -158,7 +229,6 @@ function createConversationScroller(view, content){
     touchDraggedUp=false;
     touchScrolledUp=false;
     touchPendingApply=!!frame;
-    clearJumpState();
     cancelAnimationFrame(frame);
     frame=0;
   },{passive:true});
@@ -174,6 +244,7 @@ function createConversationScroller(view, content){
   },{passive:true});
   const finishTouch=event=>{
     if(!touching||event?.touches?.length)return;
+    refreshAnchor();
     lastTop=clampTop(view.scrollTop);
     const scrolledUp=touchHasCoords
       ?touchMoved&&touchDraggedUp
@@ -184,7 +255,7 @@ function createConversationScroller(view, content){
     if(scrolledUp){stopFollowing();return}
     following=following||gap()<BOTTOM_EPS;
     if(following)hasNewWhileAway=false;
-    anchor=following&&!preservingViewport?null:capture();
+    if(following&&!preservingViewport)anchor=null;
     if(pendingApply&&following&&!preservingViewport)schedule();
     syncJumpButton();
   };
@@ -215,8 +286,13 @@ function createConversationScroller(view, content){
   for(const type of ['mouseup','pointerup','pointercancel','blur']){
     pointerReleaseTarget.addEventListener(type,finishPointerScroll,{passive:true,capture:true});
   }
-  content.addEventListener('load',schedule,true);
-  content.addEventListener('error',schedule,true);
+  function contentSettled(){
+    if(touching||!following||preservingViewport)refreshAnchor();
+    if(following&&!preservingViewport)schedule();
+    syncJumpButton();
+  }
+  content.addEventListener('load',contentSettled,true);
+  content.addEventListener('error',contentSettled,true);
   if(typeof ResizeObserver!=='undefined'){
     const observer=new ResizeObserver(()=>{
       const rect=content.getBoundingClientRect(),width=view.clientWidth,height=view.clientHeight;
@@ -227,17 +303,16 @@ function createConversationScroller(view, content){
       viewWidth=width;
       viewHeight=height;
       lastTop=clampTop(lastTop);
-      // Browser chrome, keyboard and composer resize are not new messages.
-      // Writing scrollTop here can cause WKWebView to resize its viewport again.
-      if(geometryChanged&&!grew&&!shrank){if(!following||preservingViewport)anchor=capture();syncJumpButton();return}
-      if(shrank){
-        if(following&&!preservingViewport){
-          writtenTop=view.scrollTop;
-          lastTop=clampTop(writtenTop);
-        }else schedule();
-        return
+      if(touching||!following||preservingViewport){
+        const moved=compensateAnchor(anchor);
+        if(moved||geometryChanged||grew||shrank||!anchor?.el)anchor=capture();
       }
-      if(grew){if(!following&&!preservingViewport)hasNewWhileAway=true;schedule()}
+      // A viewport-only change must not feed scrollTop writes back into WKWebView.
+      if(following&&!preservingViewport){
+        if(grew)schedule();
+        else if(shrank&&!touching)writtenTop=view.scrollTop;
+      }
+      if(geometryChanged||grew||shrank)syncJumpButton();
     });
     observer.observe(view);
     observer.observe(content);
@@ -260,12 +335,20 @@ function createConversationScroller(view, content){
       contentHeight=viewWidth=viewHeight=0;
       syncJumpButton();
     },
-    beforeRender(){renderAnchor=capture();if(!following)anchor=renderAnchor},
-    afterRender({preserveViewport=false}={}){
+    beforeRender(){
+      if(touching||!following||preservingViewport)compensateAnchor(anchor);
+      renderAnchor=capture();
+    },
+    afterRender({preserveViewport=false,hasNewMessages=false}={}){
       preservingViewport=preserveViewport&&!jumpingToBottom;
-      if(preservingViewport)anchor=renderAnchor||capture();
+      if(hasNewMessages&&!following&&!preservingViewport&&!jumpingToBottom)hasNewWhileAway=true;
+      if(!jumpingToBottom&&(touching||!following||preservingViewport)){
+        compensateAnchor(renderAnchor||anchor,{includeUserScroll:touching||!renderAnchor,fallbackToTop:!!renderAnchor&&!touching});
+        anchor=capture();
+      }else if(!jumpingToBottom)apply();
       renderAnchor=null;
-      apply();schedule()
+      if(following&&!preservingViewport&&!jumpingToBottom)schedule();
+      syncJumpButton();
     },
     latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
     detach(){preservingViewport=false;stopFollowing()},

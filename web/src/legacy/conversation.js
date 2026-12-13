@@ -403,6 +403,18 @@ function renderWorktreeConflictProcess(groupSteps,nodes,keep,currentTask,isLates
 }
 
 let lastConversationRender=null;
+const conversationUploadFields=new Set(['file','preUpload','_uploadedBlob','_uploadedType','_uploadTransport']);
+const conversationTailMetadata=new Set(['turn_metrics','current_turn_metrics','timestamp']);
+
+function conversationMessageSignature(item){
+  return JSON.stringify([item.role,item.kind,item.team_meta?.kind,item.phase,item.request_id,item.timestamp,item.text]);
+}
+
+function isOptimisticEcho(item,optimisticMeta){
+  return item.role==='user'&&optimisticMeta.some(({requestId,text})=>item.request_id
+    ?item.request_id===requestId
+    :!!text&&typeof item.text==='string'&&item.text.includes(text));
+}
 
 function precedingDesignReplyText(groups,nodes,index){
   for(let i=index-1;i>=0;i--){
@@ -524,7 +536,9 @@ function renderConversation(){
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
   }
-  for(const item of optimisticItems(selected)){
+  const optimistic=optimisticItems(selected);
+  const optimisticMeta=optimistic.map(({requestId,text})=>({requestId,text}));
+  for(const item of optimistic){
     if(!SETTLED_STATES.has(item.state)){
       const ot=parseMsgTimeSec(item.createdAt);
       if(ot>latestUserTimeSec)latestUserTimeSec=ot;
@@ -535,7 +549,7 @@ function renderConversation(){
   // Only hide follow-ups that the queue panel actually displays.
   const queuedIds=typeof currentQueuedItems==='function'&&$('queued-panel')
     ?new Set(currentQueuedItems(currentTask).map(item=>item.request_id)):null;
-  for(const item of optimisticItems(selected)){
+  for(const item of optimistic){
     if(queuedIds?.has(item.requestId))continue;
     const group={key:'pending-'+item.requestId,optimistic:item};
     const itemTime=parseMsgTimeSec(item.createdAt);
@@ -581,7 +595,8 @@ function renderConversation(){
   const liveMetricsTitle=liveMetricsInfo?.title||'';
   let attachedLiveSubagents=false;
   let hasLiveProcess=false;
-  const business=[],conflict=[];
+  const business=[],conflict=[],visibleServerSigs=[],visibleServerItems=[];
+  let visibleTail=null;
   for(const [index,group] of groups.entries()){
     keep.add(group.key);
     const checkpoint=group.items?.[0]?.team_meta;
@@ -589,6 +604,12 @@ function renderConversation(){
       !group.conflictProcess&&!group.items[0].worktree_deploy_child
       ?{precedingReplyText:precedingDesignReplyText(groups,nodes,index)}:null;
     const isLive=!!(group.process&&sessionRunning&&!conflictRunning&&group===lastServerGroup);
+    if(!group.optimistic&&!(group.conflictProcess&&!group.conflictInteraction)&&(!finalOnly||!group.process||isLive)){
+      const first=group.items[0];
+      visibleServerSigs.push(conversationMessageSignature(first));
+      visibleServerItems.push(first);
+      visibleTail=group.items.at(-1);
+    }
     if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
@@ -598,7 +619,7 @@ function renderConversation(){
       : '';
     const turnSignatures=group.conflictProcess&&!group.conflictInteraction?conflict:business;
     const signatures=(group.items||[group.optimistic]).map(item=>{
-      const base=JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value);
+      const base=JSON.stringify(item,(key,value)=>conversationUploadFields.has(key)?undefined:value);
       turnSignatures.push(base);
       if(item?.team_meta?.kind!=='checkpoint')return base;
       const replySig=renderContext?JSON.stringify(renderContext.precedingReplyText):'';
@@ -702,14 +723,37 @@ function renderConversation(){
   const generation=typeof selectionGeneration==='undefined'?null:selectionGeneration;
   const sameMessages=(before,after)=>before.length===after.length&&before.every((sig,index)=>sig===after[index]);
   const conflictStatusSignature=JSON.stringify(conflictStatus);
-  const preserveViewport=!!(previous?.id===selected&&previous.generation===generation&&previous.finalOnly===finalOnly&&
-    previous.provider===provider&&business.length&&sameMessages(previous.business,business)&&
+  const sameView=previous?.id===selected&&previous.generation===generation&&previous.finalOnly===finalOnly&&previous.provider===provider;
+  const preserveViewport=!!(sameView&&business.length&&sameMessages(previous.business,business)&&
     (previous.preserveViewport||!sameMessages(previous.conflict,conflict)||
       !sameMessages(previous.conflictView,conflictView)));
+  const tailContentSig=visibleTail?JSON.stringify(visibleTail,(key,value)=>
+    conversationTailMetadata.has(key)||conversationUploadFields.has(key)?undefined:value):null;
+  let hasNewMessages=false;
+  if(sameView&&!preserveViewport){
+    const prevSigs=previous.visibleServerSigs;
+    if(visibleServerSigs.length>prevSigs.length){
+      const prevTail=prevSigs.at(-1),prevTailIndex=prevSigs.length-1;
+      const samePrefix=prevSigs.every((sig,index)=>index===prevTailIndex||sig===visibleServerSigs[index]);
+      let appendStart=visibleServerSigs.length;
+      if(samePrefix&&visibleServerSigs[prevTailIndex]===prevTail){
+        // A retained prefix can be followed by a byte-identical reply.
+        appendStart=prevSigs.length;
+      }else if(visibleServerSigs.at(-1)!==prevTail){
+        const oldTailIndex=visibleServerSigs.lastIndexOf(prevTail);
+        if(oldTailIndex>=0)appendStart=oldTailIndex+1;
+        // The old tail can finish streaming in the same response as an append.
+        else if(samePrefix&&tailContentSig!==previous.tailContentSig)appendStart=prevSigs.length;
+      }
+      hasNewMessages=visibleServerItems.slice(appendStart).some(item=>!isOptimisticEcho(item,previous.optimisticMeta));
+    }else if(visibleServerSigs.length===prevSigs.length&&visibleTail){
+      hasNewMessages=tailContentSig!==previous.tailContentSig&&!isOptimisticEcho(visibleTail,previous.optimisticMeta);
+    }
+  }
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
-    conflictStatus:conflictStatusSignature,preserveViewport};
+    conflictStatus:conflictStatusSignature,preserveViewport,visibleServerSigs,tailContentSig,optimisticMeta};
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
-  conversationScroller.afterRender({preserveViewport});
+  conversationScroller.afterRender({preserveViewport,hasNewMessages});
   scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
 }
