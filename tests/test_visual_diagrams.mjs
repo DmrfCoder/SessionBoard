@@ -156,6 +156,7 @@ function visualFixture({ intersectionObserver = true, sandboxMeta, ...options } 
 
   class Element {
     children = [];
+    events = new Map();
     #classes = new Set();
     classList = {
       add: name => this.#classes.add(name),
@@ -165,6 +166,10 @@ function visualFixture({ intersectionObserver = true, sandboxMeta, ...options } 
     style = {};
     isConnected = false;
     setAttribute(name, value) { this[name] = value; }
+    addEventListener(type, listener) { this.events.set(type, listener); }
+    removeEventListener(type, listener) {
+      if (this.events.get(type) === listener) this.events.delete(type);
+    }
     append(child) {
       this.children.push(child);
       child.parent = this;
@@ -348,6 +353,93 @@ test('initialization timeout detaches the host, observer, frame, message listene
   assert.deepEqual([fixture.createdFrames, host.children.length, fixture.observed.size, fixture.timers.size, fixture.listeners.size], [1, 0, 0, 0, 0]);
 });
 
+const hashedSandbox = '/tower/visual-sandbox-c0ffee1234567890.html';
+
+test('a hashed launcher that loads without ready falls back and remembers the working URL', () => {
+  const fixture = visualFixture({ sandboxMeta: hashedSandbox, loadFallbackDelayMs: 40 });
+  let errors = 0;
+  const { host } = fixture.add({ onError: () => errors++ });
+  fixture.visibility([host, true]);
+  const [first] = host.children;
+  first.events.get('load')();
+  first.events.get('load')();
+  assert.deepEqual([...fixture.timers.values()].map(timer => timer.ms), [10000, 40]);
+  [...fixture.timers.values()][1].callback();
+  const [fallback] = host.children;
+  assert.equal(first.isConnected, false);
+  assert.equal(first.events.size, 0);
+  assert.equal(fallback.src, '/tower/visual-sandbox.html#channel-2');
+  fixture.receive(first, 'ready');
+  assert.equal(fixture.timers.size, 1, 'stale ready cannot complete the new attempt');
+  fixture.receive(fallback, 'ready');
+  fixture.receive(fallback, 'height', 386);
+  assert.equal(fallback.height, '386');
+  assert.equal(fixture.timers.size, 0);
+  assert.equal(errors, 0);
+
+  const next = fixture.add();
+  fixture.visibility([next.host, true]);
+  assert.equal(next.host.children[0].src, '/tower/visual-sandbox.html#channel-3');
+  assert.equal(next.host.children[0].events.size, 0);
+  fixture.visual.dispose();
+});
+
+test('both launcher timeouts report one error and release the host', () => {
+  const fixture = visualFixture({ sandboxMeta: hashedSandbox, initTimeoutMs: 500 });
+  let errors = 0;
+  const { host } = fixture.add({ onError: () => errors++ });
+  fixture.visibility([host, true]);
+  const [first] = host.children;
+  const [firstTimer] = fixture.timers.values();
+  firstTimer.callback();
+  assert.equal(errors, 0);
+  assert.equal(host.children[0].src, '/tower/visual-sandbox.html#channel-2');
+  const [secondTimer] = fixture.timers.values();
+  assert.equal(secondTimer.ms, 500);
+  secondTimer.callback();
+  firstTimer.callback();
+  secondTimer.callback();
+  assert.equal(errors, 1);
+  assert.equal(host.isConnected, false);
+  assert.deepEqual([first.events.size, host.children.length, fixture.observed.size, fixture.timers.size, fixture.listeners.size], [0, 0, 0, 0, 0]);
+});
+
+for (const phase of ['grace', 'fallback']) {
+  for (const cancel of ['unmount', 'dispose']) {
+    test(`${cancel} releases the ${phase} attempt without reporting failure`, () => {
+      const fixture = visualFixture({ sandboxMeta: hashedSandbox });
+      let errors = 0;
+      const { host, unmount } = fixture.add({ onError: () => errors++ });
+      fixture.visibility([host, true]);
+      const [first] = host.children;
+      first.events.get('load')();
+      if (phase === 'fallback') first.events.get('error')();
+      const [active] = host.children;
+      assert.equal(active.src, phase === 'fallback' ? '/tower/visual-sandbox.html#channel-2' : hashedSandbox + '#channel-1');
+      const pending = [...fixture.timers.values()];
+      if (cancel === 'unmount') unmount();
+      else fixture.visual.dispose();
+      for (const { callback } of pending) callback();
+      assert.deepEqual([errors, first.events.size, active.events.size, host.children.length, fixture.observed.size,
+        fixture.timers.size, fixture.listeners.size], [0, 0, 0, 0, 0, 0, 0]);
+    });
+  }
+}
+
+test('ready from a hashed launcher cancels the grace timer and retains the hashed URL', () => {
+  const fixture = visualFixture({ sandboxMeta: hashedSandbox });
+  const { host } = fixture.add();
+  fixture.visibility([host, true]);
+  const [frame] = host.children;
+  frame.events.get('load')();
+  fixture.receive(frame, 'ready');
+  assert.deepEqual([fixture.timers.size, frame.events.size], [0, 0]);
+  const next = fixture.add();
+  fixture.visibility([next.host, true]);
+  assert.equal(next.host.children[0].src, hashedSandbox + '#channel-2');
+  fixture.visual.dispose();
+});
+
 function cachedChromium() {
   if (process.env.TOWER_UI_BROWSER) return process.env.TOWER_UI_BROWSER;
   for (const cache of [
@@ -445,7 +537,10 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   const launcher = shellFiles.get(visualLauncherName).toString();
   const sandboxMeta = shellFiles.get('index.html').toString().match(/<meta name="board-visual-sandbox" content="([^"]+)">/);
   const sandboxPath = sandboxMeta[1];
+  const fallbackPath = '/tower/visual-sandbox.html';
   let sandboxRequests = 0;
+  let fallbackRequests = 0;
+  let denyHashedSandbox = false;
   const lightbox = file('web/src/index.html').match(/<div class="lightbox" .*?<\/div><\/div>(?=<div class="file-preview-modal")/)[0];
   const css = file('web/src/styles/ui-polish.css') + `
     [hidden]{display:none!important}.lightbox.is-visual{position:fixed;inset:0;padding-top:48px;background:white}
@@ -469,8 +564,15 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
     if (url.pathname === '/fixture.css') {
       return response.writeHead(200, { 'Content-Type': 'text/css' }).end(css);
     }
-    if (url.pathname === sandboxPath) {
-      sandboxRequests++;
+    if (url.pathname === sandboxPath || url.pathname === fallbackPath) {
+      if (url.pathname === sandboxPath) {
+        sandboxRequests++;
+        if (denyHashedSandbox) return response.writeHead(200, {
+          'Content-Type': 'text/html',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "default-src 'none'; script-src 'self'; frame-ancestors 'none'",
+        }).end(launcher);
+      } else fallbackRequests++;
       return response.writeHead(200, {
         'Content-Type': 'text/html',
         'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
@@ -683,4 +785,21 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
   await run('pool.dispose()');
   assert.equal(await run("listeners.size === 0 && !$('card').querySelector('iframe')"), true);
   assert.deepEqual(probes, [], 'preparing and rendering cannot request remote resources');
+
+  denyHashedSandbox = true;
+  const requestsBeforeDenial = sandboxRequests;
+  const fallbackDocument = '<!DOCTYPE html><html><head><style>body{margin:0} main{height:386px}</style></head><body><main>2027 年规划</main></body></html>';
+  await run(`events.length=0;Tatai.visual=createVisualRenderer();render('html-visual',${JSON.stringify(fallbackDocument)})`);
+  await waitFor("document.querySelector('#card iframe')?.height === '386'");
+  assert.equal(sandboxRequests - requestsBeforeDenial, 1);
+  assert.equal(fallbackRequests, 1);
+  assert.deepEqual(await run(`(() => {
+    const frame=$('card').querySelector('iframe');
+    return [new URL(frame.src).pathname,frame.contentDocument===null,
+      events.filter(event=>event.type==='tower-visual-ready'&&event.origin==='null').length,
+      $('card').textContent.includes('交互图加载失败'),$('card').querySelector('pre').hidden];
+  })()`), [fallbackPath, true, 1, false, true]);
+  await run('Tatai.visual.dispose()');
+  assert.equal(await run("listeners.size === 0 && !$('card').querySelector('iframe')"), true);
+  t.diagnostic('Blocked hashed sandbox fell back to /tower/visual-sandbox.html and reported 386px from an opaque frame.');
 });
