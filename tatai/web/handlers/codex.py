@@ -20,7 +20,8 @@ from tatai.core.followup_state import _clear_settled_followup, pending_cli_follo
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import clean_automatic_title, image_prompt
+from tatai.core.prompts import append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
@@ -28,7 +29,8 @@ from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.handlers.worktree import (
-    WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, observe_main_deploy_hook, worktree_deploy_prompt,
+    WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, main_readonly_prompt,
+    observe_main_deploy_hook, worktree_deploy_prompt,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
@@ -66,6 +68,8 @@ class CodexHandlers:
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
         respond = launch.respond if launch else self.send_json
+        readonly_request = bool(launch and payload.get('worktree_mode') == 'readonly_main')
+        folder_root = None
         try:
             host = payload.get('host')
             launch_options = {'launch': launch} if launch else {}
@@ -84,7 +88,10 @@ class CodexHandlers:
             if isinstance(payload, dict) and payload.get('folderPath') is not None:
                 try:
                     folder = folder_picker.target_folder(payload.get('folderPath'), payload.get('newFolder'))
-                    payload['projectId'] = codex_project_for(folder)
+                    if readonly_request:
+                        folder_root = folder
+                    else:
+                        payload['projectId'] = codex_project_for(folder)
                 except (ValueError, OSError) as exc:
                     respond(400, {'error': str(exc)[:200]})
                     return
@@ -101,7 +108,7 @@ class CodexHandlers:
                     return
             project_id = payload.get('projectId')
             prompt = payload.get('prompt') or ''
-            if not isinstance(project_id, str) or not re.fullmatch('[0-9a-f-]{36}', project_id):
+            if not folder_root and (not isinstance(project_id, str) or not re.fullmatch('[0-9a-f-]{36}', project_id)):
                 raise ValueError('projectId')
             if not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_CHARS:
                 raise ValueError('prompt')
@@ -124,6 +131,11 @@ class CodexHandlers:
             return
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
             respond(400, {'error': '无效的项目或任务内容'})
+            return
+        try:
+            resolved_refs = resolve_launch_references(self, payload, prompt, launch)
+        except SessionRefError as exc:
+            respond(exc.status, {'error': exc.message})
             return
         if model or effort:
             try:
@@ -148,13 +160,16 @@ class CodexHandlers:
                     return
         bridge = None
         try:
-            project_result = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
-            if 'error' in project_result:
-                respond(404, {'error': '项目不存在'})
-                return
-            project = project_result.get('project') or project_result
-            roots = project.get('roots') or []
-            root = next((x.get('path') for x in roots if isinstance(x, dict) and isinstance(x.get('path'), str)), None)
+            project = {}
+            root = folder_root
+            if not root:
+                project_result = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
+                if 'error' in project_result:
+                    respond(404, {'error': '项目不存在'})
+                    return
+                project = project_result.get('project') or project_result
+                root = next((x.get('path') for x in project.get('roots') or ()
+                             if isinstance(x, dict) and isinstance(x.get('path'), str)), None)
             if not root or not os.path.isdir(root):
                 respond(409, {'error': '项目目录当前不可用'})
                 return
@@ -164,10 +179,17 @@ class CodexHandlers:
                 root = launch.prepare(root, 'codex', title)
                 if root is None:
                     return
+            readonly = bool(launch and launch.main_readonly)
+            if folder_root:
+                project_id = codex_project_for(root)
+                project_name = Path(root).name
+            context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
             start_params = {'projectId': project_id, 'cwd': root}
+            if readonly:
+                start_params.update(sandbox='read-only', approvalPolicy='never')
             if model:
                 start_params['model'] = model
-            if prompt or images:
+            if prompt or images or context_block:
                 # One app-server process creates the thread and runs its first turn.
                 perms = board_permissions(self.server)
                 approvals = board_approvals(self.server)
@@ -188,6 +210,7 @@ class CodexHandlers:
                     ticket_ttl=perms.ttl_for('codex_cli'),
                     workspace_roots=[root] if root else (),
                     thread_name=board_title,
+                    **({'read_only': True} if readonly else {}),
                 )
                 bridge.start()
                 if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
@@ -205,9 +228,11 @@ class CodexHandlers:
                 launch.bind(session_id, prompt=prompt)
             now = time.time()
             paths = adopt_draft_images(images, session_id)
-            question = image_prompt(prompt, paths)
+            question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
             if question and launch:
                 question = worktree_deploy_prompt(question, launch.record)
+            if readonly and question:
+                question = main_readonly_prompt(question)
             session_row = {
                 'session_id': session_id,
                 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),
@@ -224,6 +249,7 @@ class CodexHandlers:
                 'status_pending': False,
                 'origin': 'board',
                 'endpoint': 'codex_cli',
+                **({'main_readonly': True} if readonly else {}),
             }
             if model:
                 session_row['model'] = model

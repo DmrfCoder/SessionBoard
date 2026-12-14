@@ -400,6 +400,7 @@ function currentQueuedItems(task){
       images:Array.isArray(row.images)?row.images:(Array.isArray(local?.images)?local.images:[]),
       localPhotos:Array.isArray(local?.photos)?local.photos:[],
       quote:row.quote||local?.quote||null,
+      referenced_sessions:row.referenced_sessions??local?.referenced_sessions,
       pendingSend:false,
     });
   }
@@ -414,6 +415,7 @@ function currentQueuedItems(task){
       images:Array.isArray(item.images)?item.images:[],
       localPhotos:Array.isArray(item.photos)?item.photos:[],
       quote:item.quote||null,
+      referenced_sessions:item.referenced_sessions,
       pendingSend:item.state!=='queued',
     });
   }
@@ -536,7 +538,7 @@ function renderQueuedPanel(task){
     supportsMidTurn,
     isTaskRunning,
     isPausedCheckpoint,
-    items.map(x=>[x.request_id,x.text,x.pendingSend,queuedActionFor(sid,x.request_id)?.until===0,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
+    items.map(x=>[x.request_id,x.text,x.pendingSend,queuedActionFor(sid,x.request_id)?.until===0,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url),x.referenced_sessions]),
   ]);
   if(panel.dataset.sig===sig)return true;
   panel.dataset.sig=sig;
@@ -600,7 +602,13 @@ function renderQueuedPanel(task){
       const display=entry.text||(entry.images.length||entry.localPhotos.length?'（仅图片消息）':'（空消息）');
       textWrap.textContent=display;
       textWrap.title=entry.text||display;
-      row.append(textWrap);
+      const refs=typeof sessionRefChipsNode==='function'?sessionRefChipsNode(entry.referenced_sessions):null;
+      if(refs){
+        const content=document.createElement('div');
+        content.className='queued-item-content';
+        content.append(refs,textWrap);
+        row.append(content)
+      }else row.append(textWrap);
       const actions=document.createElement('div');
       actions.className='queued-item-actions';
       const isBusy=entry.pendingSend||rowBusy;
@@ -969,6 +977,7 @@ function renderComposer(task){
   if($('photo-input'))$('photo-input').disabled=false;
   if(typeof isShareGuest==='function'&&isShareGuest()){
     renderShareGuestComposer(task);
+    if(typeof renderSessionRefBar==='function')renderSessionRefBar();
     return;
   }
   if($('share-readonly-footer'))$('share-readonly-footer').hidden=true;
@@ -980,7 +989,11 @@ function renderComposer(task){
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
-  if(task?.is_repo_integrator===true){renderIntegratorComposer(task);return}
+  if(task?.is_repo_integrator===true){
+    renderIntegratorComposer(task);
+    if(typeof renderSessionRefBar==='function')renderSessionRefBar();
+    return
+  }
   const appLink=claude?claudeAppLink(task):'';
   $('open-app').hidden=isTeam||trae||agy||(claude&&!appLink);
   $('open-app').textContent=claude?'在 Claude 中打开 ↗':'在 Codex 中打开 ↗';
@@ -1130,6 +1143,7 @@ function renderComposer(task){
   syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
   syncSettingChips();
+  if(typeof renderSessionRefBar==='function')renderSessionRefBar();
 }
 
 function confirmationPendingForComposer(){

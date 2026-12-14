@@ -105,6 +105,43 @@ class SessionSearchTest(unittest.TestCase):
         ])
         self.assertEqual(self.search('tool-only-private')['matches'], [])
 
+    def test_matches_include_public_session_metadata(self):
+        self.codex(SID, codex_message('发布检索词'), title='原始标题', custom_title=' 自定义标题 ',
+                   project_name='应用项目')
+        self.codex(OTHER, codex_message('发布检索词'),
+                   title='历史标题\n\n<tower-referenced-sessions>截断的引用正文')
+        integrator = {'session_id': CHILD, 'title': '集成与发布', 'project_name': '应用项目',
+                      'provider': 'team', 'is_repo_integrator': True}
+        event = {'role': 'event', 'kind': 'worktree_deploy_event', 'text': '发布检索词'}
+        with patch('tatai.core.worktree_integrator.integrator_session_views', return_value=[integrator]), \
+             patch('tatai.core.transcripts.read_transcript', return_value={'messages': [event]}):
+            matches = {row['session_id']: row for row in self.search('发布检索词')['matches']}
+
+        self.assertEqual(
+            [(row['title'], row['project_name'], row['provider']) for row in
+             (matches[SID], matches[OTHER], matches[CHILD])],
+            [('自定义标题', '应用项目', 'codex'), ('历史标题', '', 'codex'), ('集成与发布', '应用项目', 'team')],
+        )
+        self.assertNotIn('is_repo_integrator', matches[SID])
+        self.assertIs(matches[CHILD]['is_repo_integrator'], True)
+
+    def test_reference_blocks_are_excluded_from_search(self):
+        for block, suffix in (
+            ('<tower-referenced-sessions>仅来自被引用会话</tower-referenced-sessions>', ' 后续正文'),
+            ('<tower-referenced-sessions><tower-referenced-sessions>嵌套历史'
+             '</tower-referenced-sessions>仅来自被引用会话</tower-referenced-sessions>', ' 后续正文'),
+            ('<tower-referenced-sessions>仅来自被引用会话', ''),
+        ):
+            with self.subTest(block=block):
+                message = {'role': 'user', 'text': f'当前会话问题 {block}{suffix}'}
+                indexed = session_search._index_message(message)
+                self.assertEqual(indexed.text, '当前会话问题' + suffix)
+
+        self.codex(SID, codex_message(
+            '当前会话问题\n\n<tower-referenced-sessions>仅来自被引用会话</tower-referenced-sessions>'))
+        self.assertEqual(self.search('当前会话问题')['matches'][0]['snippet'], '当前会话问题')
+        self.assertEqual(self.search('仅来自被引用会话')['matches'], [])
+
     def test_history_hides_worktree_injection_in_bubbles_titles_and_search_previews(self):
         record = {'managed_by_tower': True, 'repo_root': '/fixture/main',
                   'worktree_path': '/fixture/isolated checkout', 'branch_name': 'tower/test'}

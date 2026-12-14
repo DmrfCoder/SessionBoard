@@ -200,6 +200,9 @@ class IsolatedBoardAuditServer:
         """Return a mapping of fixture keys to public session IDs."""
         return self._rpc('seed_scenario', name=name)
 
+    def captured_prompts(self):
+        return self._rpc('captured_prompts')
+
 
 def _iso_time():
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
@@ -219,9 +222,41 @@ class _Fixtures:
         self.teams = teams
         self.claude_waits = claude_waits(board)
         self.transcripts = {}
+        self._captured_prompts = []
+        self.project = {'id': str(uuid.uuid4()), 'name': workspace.name, 'roots': [{'path': str(workspace)}]}
         self.question_tickets = {}
         self.scenarios = {}
         self.lock = board.lock
+
+    def query_projects(self, requests, **_options):
+        results = []
+        for method, params in requests:
+            if method == 'project/list':
+                results.append({'data': [self.project]})
+            elif method == 'project/read' and params.get('projectId') == self.project['id']:
+                results.append({'project': self.project})
+            else:
+                results.append({'error': f'无对应的隔离项目请求：{method}'})
+        return results
+
+    def captured_prompts(self):
+        with self.lock:
+            return [dict(row) for row in self._captured_prompts]
+
+    def record_codex_turn(self, sid, prompt, reply, *, new_thread):
+        with self.lock:
+            if new_thread:
+                path, path_map = self._host_path('codex', sid)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path_map[sid] = path
+                self.transcripts[sid] = ('codex', path)
+            self._captured_prompts.append({'session_id': sid, 'prompt': prompt})
+            provider, path = self.transcripts.get(sid, (None, None))
+            if provider == 'codex':
+                self._append_host(provider, path, [
+                    {'role': 'user', 'text': prompt},
+                    {'role': 'assistant', 'text': reply, 'phase': 'final_answer'},
+                ])
 
     def _task(self, sid, title, status, *, provider='codex', native=None):
         if status not in ('running', 'completed'):
@@ -475,15 +510,17 @@ def _board_child(root):
         import server  # Initialize the same runtime identity reported by /health.
         from tatai import paths
         from tatai.core.board import Board
+        from tatai.hosts.codex import turns
         from tatai.web import routes
         from tatai.web.handler import Handler
+        from tatai.web.handlers import codex, followups, sessions
         from tatai.web.handlers.admin import write_app_prefs
 
         class AuditHandler(Handler):
             def log_message(self, _format, *args):
                 pass
 
-        # Replace the installed-app icon lookup and external quota probes only.
+        # Keep installed-app lookups and external host calls inside the fixture.
         icon = (paths.ASSETS_DIR / 'apple-touch-icon.png').read_bytes()
         routes.host_app_icon = lambda *_: icon
         for adapter in (routes.claude_statusline, routes.antigravity_statusline):
@@ -499,6 +536,62 @@ def _board_child(root):
         board.available_aiden_usage_limits = lambda **_: {'windows': [], 'installed': False}
         fixtures = _Fixtures(board, root / 'workspace')
 
+        class AuditProceed(threading.Event):
+            def __init__(self, finish):
+                super().__init__()
+                self.finish = finish
+
+            def set(self):
+                if not self.is_set():
+                    self.finish()
+                    super().set()
+
+        class AuditCodexBridge:
+            def __init__(self, thread_id, prompt, on_update, _log_path, *, root_session_id=None,
+                         on_complete=None, **_options):
+                self.new_thread = thread_id is None
+                self.task_id = thread_id or str(uuid.uuid4())
+                self.root_session_id = root_session_id or self.task_id
+                self.prompt = prompt
+                self.on_update = on_update
+                self.on_complete = on_complete
+                self.start_error = None
+                self.thread_ready = threading.Event()
+                self.proceed = AuditProceed(self._finish)
+                self.completed = False
+                self.steered_prompts = []
+                self.latest_agent_text = '隔离桩已收到消息。'
+
+            def start(self):
+                if self.new_thread:
+                    # The create handler sets the final prompt and registers the task
+                    # before it signals proceed. Finish at that point without a worker thread.
+                    self.thread_ready.set()
+                else:
+                    self._finish()
+
+            def _finish(self):
+                fixtures.record_codex_turn(self.root_session_id, self.prompt, self.latest_agent_text,
+                                           new_thread=self.new_thread)
+                self.completed = True
+                self.on_update(self.root_session_id, status='completed')
+                if self.on_complete is not None:
+                    self.on_complete(self)
+                board.bump_event_seq()
+
+            def interrupt(self):
+                return False
+
+            def pending_questions(self):
+                return []
+
+            def can_steer(self):
+                return False
+
+        sessions.query_app_server = codex.query_app_server = fixtures.query_projects
+        turns.AppServerBridge = codex.AppServerBridge = AuditCodexBridge
+        followups.read_enabled = lambda _sid: False
+
         # A real Claude hook polls every few seconds while an AskUserQuestion is open.
         stop = threading.Event()
 
@@ -512,6 +605,7 @@ def _board_child(root):
         heartbeat = threading.Thread(target=keep_question_tickets_alive, daemon=True)
         operations = {name: getattr(fixtures, name) for name in (
             'seed_single_session', 'seed_team_session', 'add_reply', 'mark_session_completed', 'seed_scenario',
+            'captured_prompts',
         )}
 
         def close():

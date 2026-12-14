@@ -102,7 +102,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
 function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===id&&typeof serverMessages!=='undefined'
   ?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null)}={}){
   const list=optimisticItems(id);
-  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo]));
+  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions]));
   const before=snap(list);
   const byId=new Map(list.map(x=>[x.requestId,x]));
   const retryingIds=new Set(list.filter(x=>x.state==='sending'&&x.retryOf).map(x=>x.retryOf));
@@ -128,6 +128,7 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
         existing.imageIds=Array.isArray(row.imageIds)?row.imageIds.slice():(existing.imageIds||[]);
         existing.images=Array.isArray(row.images)?row.images:[];
         existing.quote=row.quote??null;
+        if(Array.isArray(row.referenced_sessions))existing.referenced_sessions=row.referenced_sessions;
         existing.model=row.model||'';
         existing.effort=row.effort||'';
         existing.state=row.state;
@@ -143,7 +144,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed'})
+      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+        ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
     }
   }
   for(const item of list){
@@ -279,6 +281,9 @@ async function sendFollowup(item){
     if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
     if(item.sendingVisible&&isVisible())renderConversation();
     const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
+    if(!integrator&&!(typeof isShareGuest==='function'&&isShareGuest())&&item.referenced_sessions?.length){
+      body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
+    }
     if(item.quote)body.quote=item.quote;
     if(item.model)body.model=item.model;
     if(item.effort)body.effort=item.effort;

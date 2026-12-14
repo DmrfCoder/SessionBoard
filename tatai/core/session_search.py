@@ -19,7 +19,7 @@ import session_hosts
 from tatai.core import teams, worktree_guard
 from tatai.core.board import board_archived
 from tatai.core.followup_state import single_model_task_view
-from tatai.core.prompts import strip_prompt_prefixes
+from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.hosts.codex.transcript import _find_codex_rollout
 from tatai.hosts.registry import get_adapter
@@ -364,6 +364,13 @@ def _scan(board, cache, terms, limit, include_archived, deadline, output):
             if time.monotonic() >= deadline:
                 return
             if match is not None:
+                match.update(
+                    title=clean_automatic_title(task.get('custom_title')) or clean_automatic_title(task.get('title')),
+                    project_name=task.get('project_name') or '',
+                    provider=task.get('provider') or '',
+                )
+                if task.get('is_repo_integrator'):
+                    match['is_repo_integrator'] = True
                 output.put(match)
                 count += 1
                 if count == limit:

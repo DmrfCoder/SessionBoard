@@ -1,6 +1,5 @@
 """HTTP handlers for board follow-ups across hosts: send, queue, cancel, interrupt, questions,
 approvals and the confirmation gate."""
-from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -40,7 +39,13 @@ from tatai.core.followup_state import (
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox
 from tatai.core.permissions import board_approvals
-from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
+from tatai.core.prompts import (
+    append_referenced_sessions_prompt, editable_prompt, extract_referenced_sessions, image_prompt,
+    public_referenced_sessions, quoted_followup, with_reply_language,
+)
+from tatai.core.session_refs import (
+    SessionRefError, build_referenced_sessions_context, present_trae_reference_message, resolve_referenced_sessions,
+)
 from tatai.core.transcripts import read_transcript
 from tatai.core.uploads import MAX_MESSAGE_IMAGES, followup_image_paths, uploaded_image_path
 from tatai.web.handlers import workflow as workflow_api
@@ -86,7 +91,7 @@ def _public_followup_state(state):
     if not state:
         return None
     public = {key: value for key, value in state.items() if key not in {
-        'bridge', 'image_paths', 'dismissed', 'steered_prompts', 'steered_request_ids',
+        'bridge', 'image_paths', 'dismissed', 'steered_prompts', 'steered_request_ids', 'referenced_sessions',
     }}
     if 'original_prompt' in public:
         public['original_prompt'] = editable_prompt(public['original_prompt'])
@@ -153,6 +158,7 @@ def _set_waiting_followup_head(state, head):
     state.update(
         client_request_id=head.get('request_id'),
         original_prompt=head.get('clean_prompt') or '',
+        referenced_sessions=head.get('referenced_sessions') or [],
         image_paths=[str(p) for p in (head.get('image_paths') or [])],
         updated_at=time.time(),
     )
@@ -198,11 +204,22 @@ class FollowupHandlers:
             'tool_policy': principal.share_tool_policy or 'readonly',
         }
 
+    def _with_followup_references(self, payload, sid, prompt, question):
+        refs = resolve_referenced_sessions(
+            self.server, payload.get('referenced_sessions'), principal=self.current_principal(),
+            current_session_id=sid, prompt_text=prompt,
+        )
+        if not refs:
+            return question, []
+        context, public = build_referenced_sessions_context(self.server, refs)
+        return append_referenced_sessions_prompt(question, context), public
+
     def _public_queued_messages(self, sid):
         """Return JSON-safe summary list of queued follow-up specs for `sid`."""
         target_sid = teams.resolve_single_model_target(sid) or sid
         with self.server.lock:
-            specs = queued_followups_list(self.server, target_sid)
+            specs = [dict(spec) for spec in queued_followups_list(self.server, target_sid)]
+        guest = self.current_principal().kind == 'share_guest'
         items = []
         for spec in specs:
             req_id = spec.get('request_id')
@@ -220,6 +237,10 @@ class FollowupHandlers:
                 'image_ids': image_ids,
                 'images': images,
                 'quote': spec.get('quote') or None,
+                'referenced_sessions': [] if guest else (
+                    public_referenced_sessions(spec.get('referenced_sessions'))
+                    or extract_referenced_sessions(spec.get('raw_prompt') or spec.get('prompt'))
+                ),
                 'model': spec.get('model') or '',
                 'effort': spec.get('effort') or '',
                 'created_at': spec.get('created_at') or 0,
@@ -243,7 +264,8 @@ class FollowupHandlers:
                 pending = pending_board_request(sid)
                 if pending and pending.get('phase') == 'awaiting':
                     state = {'status': 'completed', 'confirmation_stage': 'restating',
-                             'confirmation_pending': True, 'original_prompt': editable_prompt(pending['prompt'])}
+                             'confirmation_pending': True, 'original_prompt': editable_prompt(pending['prompt']),
+                             'referenced_sessions': extract_referenced_sessions(pending['prompt'])}
                     self.server.followups[sid] = state
             known = sid in self.server.sessions
             state_snap = dict(state) if isinstance(state, dict) else None
@@ -262,7 +284,10 @@ class FollowupHandlers:
         queued_items = self._public_queued_messages(requested_sid)
         if isinstance(public, dict):
             public['queued_messages'] = queued_items
-        outbox = build_session_outbox(self.server, sid, state_snap, messages=messages)
+        outbox = build_session_outbox(
+            self.server, sid, state_snap, messages=messages,
+            include_references=self.current_principal().kind != 'share_guest',
+        )
         return public, outbox, True
 
     def handle_question_answer(self, session_id):
@@ -545,7 +570,7 @@ class FollowupHandlers:
             'outbox': outbox_items,
         })
 
-    def _edit_queued_cli_followup(self, session_id, provider, payload):
+    def _edit_queued_cli_followup(self, session_id, provider, payload, *, request_session_id=None):
         req_id = payload.get('edit_queued')
         new_prompt = payload.get('prompt')
         if not isinstance(req_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', req_id):
@@ -554,87 +579,94 @@ class FollowupHandlers:
         if not isinstance(new_prompt, str) or len(new_prompt) > MAX_PROMPT_CHARS:
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
             return
-        cleaned = new_prompt.strip()
-        image_tool = 'Read' if provider == 'claude' else ('read_file' if provider == 'antigravity' else None)
         with self.server.lock:
             if getattr(self.server, '_mid_turn_followups', {}).get(session_id) == req_id:
                 self.send_json(409, {'error': QUEUED_SEND_IN_PROGRESS})
                 return
-            existing = next((s for s in queued_followups_list(self.server, session_id) if s.get('request_id') == req_id), None)
+            existing = next((s for s in queued_followups_list(self.server, session_id)
+                             if s.get('request_id') == req_id), None)
             if existing is None:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
                 return
-            img_paths = list(existing.get('image_paths') or [])
-            if not cleaned and not img_paths:
-                self.send_json(400, {'error': '追问内容不能为空'})
-                return
-            quote_val = existing.get('quote')
-            img_ids = [Path(p).name for p in img_paths if isinstance(p, (str, Path)) and str(p).strip()]
-            is_team = provider == 'team'
-            if is_team:
-                guest_name = existing.get('guest_name')
-                if guest_name and cleaned:
-                    cleaned = _decorate_guest_prompt(cleaned, guest_name)
-                base_q = quoted_followup(cleaned, quote_val)
-            elif image_tool:
-                base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths, tool=image_tool), quote_val))
+            snapshot = dict(existing)
+
+        cleaned = new_prompt.strip()
+        img_paths = snapshot.get('image_paths') or []
+        if not cleaned and not img_paths:
+            self.send_json(400, {'error': '追问内容不能为空'})
+            return
+        quote = snapshot.get('quote')
+        try:
+            if provider == 'team':
+                if snapshot.get('guest_name') and cleaned:
+                    cleaned = _decorate_guest_prompt(cleaned, snapshot['guest_name'])
+                question = quoted_followup(cleaned, quote)
             else:
-                base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths), quote_val))
-            if existing.get('guest_tool_policy') == 'readonly':
-                base_q = _GUEST_READONLY_GUIDANCE + base_q
-            if len(base_q) > MAX_QUESTION_CHARS:
-                self.send_json(400, {'error': '追问内容过长'})
-                return
-            req_prompt = make_confirmation_prompt(base_q) if existing.get('stage') == 'restating' else base_q
-            is_sidecar = existing.get('transport') == 'app_sidecar'
-            def _apply(spec):
-                spec['clean_prompt'] = cleaned
-                spec['raw_prompt'] = req_prompt
-                spec['prompt'] = antigravity_queue.delivery_text(req_prompt, req_id) if is_sidecar else req_prompt
-            if is_team:
-                # Outbox upsert preserves the original content of an existing receipt.
-                if followup_outbox.has_request(session_id, req_id):
-                    with closing(session_hosts.database()) as db:
-                        updated_rows = db.execute(
-                            "UPDATE board_outbox SET text=?, updated_at=? "
-                            "WHERE session_id=? AND request_id=? AND state='queued'",
-                            (cleaned, time.time(), session_id, req_id),
-                        ).rowcount
-                    if not updated_rows:
-                        self.send_json(409, {'error': '该排队消息已发出或不存在'})
-                        return
-                    followup_outbox._bump_cache()
-                else:
-                    followup_outbox.upsert(
-                        req_id, session_id, provider, cleaned, image_ids=img_ids,
-                        quote=quote_val, state='queued', now=existing.get('created_at'),
-                    )
-            updated = update_queued_cli_followup(self.server, session_id, req_id, _apply)
-            state = self.server.followups.get(session_id)
-            if updated and state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
-                state.update(original_prompt=cleaned, updated_at=time.time())
-            model = updated.get('model') if updated else None
-            effort = updated.get('effort') if updated else None
-        if updated and is_team:
-            self.server.bump_event_seq()
-        elif updated:
-            followup_outbox.upsert(
-                req_id,
-                session_id,
-                provider,
-                cleaned,
-                image_ids=img_ids,
-                quote=quote_val,
-                model=model,
-                effort=effort,
-                state='queued',
+                image_tool = {'claude': 'Read', 'antigravity': 'read_file'}.get(provider, 'view_image')
+                question = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths, tool=image_tool), quote))
+            if snapshot.get('guest_tool_policy') == 'readonly':
+                question = _GUEST_READONLY_GUIDANCE + question
+            if len(question) > MAX_QUESTION_CHARS:
+                raise ValueError('追问内容过长')
+            if 'referenced_sessions' not in payload:
+                payload = {**payload, 'referenced_sessions': snapshot.get('referenced_sessions')}
+            question, references = self._with_followup_references(
+                payload, request_session_id or session_id, cleaned, question,
             )
-        public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+        except SessionRefError as exc:
+            self.send_json(exc.status, {'error': exc.message})
+            return
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+
+        restating = snapshot.get('stage') == 'restating'
+        req_prompt = make_confirmation_prompt(question) if restating else question
+        send_prompt = req_prompt
+        if snapshot.get('transport') == 'app_sidecar':
+            record = bound_worktree(self.server, session_id)
+            send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(req_prompt, record), req_id)
+
+        with self.server.lock:
+            if (getattr(self.server, '_mid_turn_followups', {}).get(session_id) == req_id
+                    or session_id in getattr(self.server, '_dispatching_cli_followups', ())):
+                self.send_json(409, {'error': QUEUED_SEND_IN_PROGRESS})
+                return
+            current = next((s for s in queued_followups_list(self.server, session_id)
+                            if s.get('request_id') == req_id), None)
+            if current != snapshot:
+                self.send_json(409, {'error': '该排队消息已变更或发出'})
+                return
+            if followup_outbox.has_request(session_id, req_id):
+                if not followup_outbox.edit_queued(session_id, req_id, cleaned, references):
+                    self.send_json(409, {'error': '该排队消息已发出或不存在'})
+                    return
+            else:
+                image_ids = [Path(p).name for p in img_paths]
+                followup_outbox.upsert(
+                    req_id, session_id, provider, cleaned, image_ids=image_ids, quote=quote,
+                    model=snapshot.get('model'), effort=snapshot.get('effort'), state='queued',
+                    referenced_sessions=references, now=snapshot.get('created_at'),
+                )
+            update_queued_cli_followup(self.server, session_id, req_id, lambda spec: spec.update(
+                clean_prompt=cleaned, raw_prompt=req_prompt, prompt=send_prompt, referenced_sessions=references,
+            ))
+            state = self.server.followups.get(session_id)
+            if state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
+                state.update(original_prompt=cleaned, referenced_sessions=references, updated_at=time.time())
+            if restating:
+                pending = pending_board_request(session_id) or {}
+                old_question = pending.get('prompt')
+                if (pending.get('phase') == 'restating' and old_question
+                        and make_confirmation_prompt(old_question) == snapshot.get('raw_prompt')):
+                    begin_board_request(session_id, question)
+        self.server.bump_event_seq()
+        public_followup, outbox_items, _ = self._session_followup_payload(request_session_id or session_id)
         self.send_json(200, {
             'ok': True,
             'edited': req_id,
             'followup': public_followup,
-            'queued_messages': self._public_queued_messages(session_id),
+            'queued_messages': self._public_queued_messages(request_session_id or session_id),
             'outbox': outbox_items,
         })
 
@@ -645,7 +677,7 @@ class FollowupHandlers:
             _set_waiting_followup_head(state, promoted)
         return promoted is not None
 
-    def _send_now_queued_cli_followup(self, session_id, provider, payload):
+    def _send_now_queued_cli_followup(self, session_id, provider, payload, *, request_session_id=None):
         from tatai.core import team_orchestrator
 
         req_id = payload.get('send_now')
@@ -653,6 +685,16 @@ class FollowupHandlers:
             self.send_json(400, {'error': '无效的排队消息 ID'})
             return
         board = self.server
+        requested_refs = None
+        if 'referenced_sessions' in payload:
+            try:
+                requested_refs = resolve_referenced_sessions(
+                    board, payload['referenced_sessions'], principal=self.current_principal(),
+                    current_session_id=request_session_id or session_id,
+                )
+            except SessionRefError as exc:
+                self.send_json(exc.status, {'error': exc.message})
+                return
         agy_mode = agy_bridge_ready = None
         if provider in {'antigravity', 'team'}:
             agy_mode = get_antigravity_transport_mode()
@@ -663,6 +705,12 @@ class FollowupHandlers:
                          if item.get('request_id') == req_id), None)
             if spec is None:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
+                return
+            if requested_refs is not None and (
+                [ref['session_id'] for ref in requested_refs]
+                != [ref['session_id'] for ref in public_referenced_sessions(spec.get('referenced_sessions'))]
+            ):
+                self.send_json(400, {'error': '请先编辑排队消息以更新会话引用'})
                 return
             in_flight = getattr(board, '_mid_turn_followups', None)
             if in_flight is None:
@@ -795,6 +843,9 @@ class FollowupHandlers:
         except (ValueError, TypeError, json.JSONDecodeError):
             self.send_json(400, {'error': '无效请求'})
             return
+        if guest_ctx and payload.get('referenced_sessions'):
+            self.send_json(403, {'error': '访客无权引用其他会话上下文'})
+            return
         with self.server.lock:
             task_snap = dict(self.server.sessions[session_id]) if session_id in self.server.sessions else None
             agy_hint = getattr(self.server, 'antigravity_transcripts', {}).get(session_id) if provider == 'antigravity' else None
@@ -815,13 +866,13 @@ class FollowupHandlers:
             if guest_ctx is not None:
                 self.send_json(403, {'error': '访客无权编辑排队任务'})
                 return
-            self._edit_queued_cli_followup(session_id, provider, payload)
+            self._edit_queued_cli_followup(session_id, provider, payload, request_session_id=request_session_id)
             return
         if 'send_now' in payload:
             if guest_ctx is not None:
                 self.send_json(403, {'error': '访客无权插队发送'})
                 return
-            self._send_now_queued_cli_followup(session_id, provider, payload)
+            self._send_now_queued_cli_followup(session_id, provider, payload, request_session_id=request_session_id)
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
             if guest_ctx is not None:
@@ -890,6 +941,13 @@ class FollowupHandlers:
                 return
             if visible_sid == session_id:
                 messages = visible
+        try:
+            question, references = self._with_followup_references(
+                payload, request_session_id or session_id, prompt, question,
+            )
+        except SessionRefError as exc:
+            self.send_json(exc.status, {'error': exc.message})
+            return
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
@@ -903,7 +961,9 @@ class FollowupHandlers:
                 public = self.claude_public_followup(session_id, public)
             elif provider == 'antigravity':
                 public = self.antigravity_public_followup(session_id, public)
-            outbox = build_session_outbox(self.server, session_id, state_snap, messages=messages)
+            outbox = build_session_outbox(
+                self.server, session_id, state_snap, messages=messages, include_references=guest_ctx is None,
+            )
             self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': outbox})
             return
         if messages is None:
@@ -1033,6 +1093,7 @@ class FollowupHandlers:
                     'prompt': sidecar_envelope,
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'referenced_sessions': references,
                     'quote': quote,
                     'model': None,
                     'effort': None,
@@ -1056,6 +1117,7 @@ class FollowupHandlers:
                             'confirmation_stage': head.get('stage'),
                             'confirmation_pending': False,
                             'original_prompt': head.get('clean_prompt') or prompt,
+                            'referenced_sessions': head.get('referenced_sessions') or [],
                             'model': None,
                             'effort': None,
                             'image_paths': [str(p) for p in (head.get('image_paths') or [])],
@@ -1082,6 +1144,7 @@ class FollowupHandlers:
                         'confirmation_stage': stage,
                         'confirmation_pending': False,
                         'original_prompt': prompt,
+                        'referenced_sessions': references,
                         'model': None,
                         'effort': None,
                         'image_paths': saved_image_paths,
@@ -1099,6 +1162,7 @@ class FollowupHandlers:
                     'prompt': request_prompt,
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'referenced_sessions': references,
                     'quote': quote,
                     'model': model,
                     'effort': effort,
@@ -1122,6 +1186,7 @@ class FollowupHandlers:
                             'confirmation_stage': head.get('stage'),
                             'confirmation_pending': False,
                             'original_prompt': head.get('clean_prompt') or prompt,
+                            'referenced_sessions': head.get('referenced_sessions') or [],
                             'model': head.get('model'),
                             'effort': head.get('effort'),
                             'image_paths': [str(p) for p in (head.get('image_paths') or [])],
@@ -1146,6 +1211,7 @@ class FollowupHandlers:
                         'confirmation_stage': stage,
                         'confirmation_pending': False,
                         'original_prompt': prompt,
+                        'referenced_sessions': references,
                         'model': model,
                         'effort': effort,
                         'image_paths': saved_image_paths,
@@ -1164,6 +1230,7 @@ class FollowupHandlers:
                 provider,
                 prompt,
                 image_ids=image_ids,
+                referenced_sessions=references,
                 quote=quote,
                 model=model,
                 effort=effort,
@@ -1252,6 +1319,9 @@ class FollowupHandlers:
             except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
                 self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
                 return
+            if guest_ctx and payload.get('referenced_sessions'):
+                self.send_json(403, {'error': '访客无权引用其他会话上下文'})
+                return
             if 'dismiss' in payload or 'dismiss_request_id' in payload:
                 if guest_ctx is not None:
                     self.send_json(403, {'error': '访客无权移除发件箱记录'})
@@ -1297,6 +1367,11 @@ class FollowupHandlers:
                     raise ValueError('client_request_id')
                 quote = payload.get('quote')
                 effective_prompt = quoted_followup(prompt, quote)
+                if len(effective_prompt) > MAX_QUESTION_CHARS:
+                    raise ValueError('追问内容过长')
+                effective_prompt, references = self._with_followup_references(
+                    payload, session_id, prompt, effective_prompt,
+                )
                 with self.server.lock:
                     task = self.server.sessions.get(session_id)
                     if task is None:
@@ -1320,6 +1395,7 @@ class FollowupHandlers:
                                 request_id = team_orchestrator.start_team_turn(
                                     self.server, session_id,
                                     prompt=effective_prompt, display_text=prompt,
+                                    user_meta={'referenced_sessions': references} if references else None,
                                     image_paths=image_paths, image_ids=image_ids, quote=quote,
                                     request_id=request_id, resume_checkpoint=resume_cp,
                                 )
@@ -1338,6 +1414,7 @@ class FollowupHandlers:
                                 'request_id': request_id,
                                 'prompt': effective_prompt,
                                 'clean_prompt': prompt,
+                                'referenced_sessions': references,
                                 'image_paths': [str(p) for p in image_paths],
                                 'image_ids': list(image_ids),
                                 'quote': quote,
@@ -1348,6 +1425,7 @@ class FollowupHandlers:
                             followup_outbox.upsert(
                                 request_id, session_id, 'team', prompt,
                                 image_ids=image_ids, quote=quote, state='queued', now=now,
+                                referenced_sessions=references,
                             )
                             enqueue_cli_followup(self.server, session_id, spec)
                             self.server.record_followup_request(session_id, request_id)
@@ -1362,6 +1440,8 @@ class FollowupHandlers:
                     'queued_messages': self._public_queued_messages(session_id),
                     'outbox': outbox_items,
                 })
+            except SessionRefError as exc:
+                self.send_json(exc.status, {'error': exc.message})
             except ValueError as exc:
                 self.send_json(400, {'error': str(exc)[:300] or '无效的协同追问'})
             except RuntimeError as exc:
@@ -1410,6 +1490,9 @@ class FollowupHandlers:
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
             return
+        if guest_ctx and payload.get('referenced_sessions'):
+            self.send_json(403, {'error': '访客无权引用其他会话上下文'})
+            return
         max_prompt = MAX_WORKFLOW_PROMPT_CHARS if workflow else MAX_PROMPT_CHARS
         if payload.get('cancel') is True and provider == 'codex':
             if guest_ctx is not None:
@@ -1431,7 +1514,7 @@ class FollowupHandlers:
             if not known:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
-            self._edit_queued_cli_followup(session_id, 'codex', payload)
+            self._edit_queued_cli_followup(session_id, 'codex', payload, request_session_id=request_session_id)
             return
         if 'send_now' in payload:
             if guest_ctx is not None:
@@ -1445,7 +1528,7 @@ class FollowupHandlers:
             if not known:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
-            self._send_now_queued_cli_followup(session_id, 'codex', payload)
+            self._send_now_queued_cli_followup(session_id, 'codex', payload, request_session_id=request_session_id)
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
             if guest_ctx is not None:
@@ -1494,11 +1577,20 @@ class FollowupHandlers:
         if quote is not None:
             visible_sid = request_session_id or session_id
             visible = read_transcript(self.server, visible_sid)['messages']
+            if provider == 'trae':
+                visible = [present_trae_reference_message(msg) for msg in visible]
             if not any((message.get('role') == quote['role'] and message.get('text') == quote['text'] for message in visible)):
                 self.send_json(400, {'error': '引用消息已变化，请重新选择'})
                 return
             if visible_sid == session_id:
                 messages = visible
+        try:
+            request_question, references = self._with_followup_references(
+                payload, request_session_id or session_id, prompt, request_question,
+            )
+        except SessionRefError as exc:
+            self.send_json(exc.status, {'error': exc.message})
+            return
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
@@ -1508,7 +1600,9 @@ class FollowupHandlers:
             else:
                 dup = False
         if dup:
-            outbox = build_session_outbox(self.server, session_id, state_snap, messages=messages)
+            outbox = build_session_outbox(
+                self.server, session_id, state_snap, messages=messages, include_references=guest_ctx is None,
+            )
             self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None, 'outbox': outbox})
             return
         host = {'provider': provider} if workflow else session_hosts.owner(session_id)
@@ -1538,6 +1632,8 @@ class FollowupHandlers:
                 return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
+            if provider == 'trae':
+                messages = [present_trae_reference_message(msg) for msg in messages]
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
@@ -1580,7 +1676,7 @@ class FollowupHandlers:
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
-                self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'bridge': bridge, **workflow_policy}
+                self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'referenced_sessions': references, 'bridge': bridge, **workflow_policy}
                 self.server.record_followup_request(session_id, request_id)
                 if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
                     self.server.set_archived(session_id, False)
@@ -1590,6 +1686,7 @@ class FollowupHandlers:
                     'trae',
                     prompt,
                     image_ids=image_ids,
+                    referenced_sessions=references,
                     quote=quote,
                     model=model,
                     effort=effort,
@@ -1724,6 +1821,7 @@ class FollowupHandlers:
                 'prompt': request_prompt,
                 'raw_prompt': request_prompt,
                 'clean_prompt': prompt,
+                'referenced_sessions': references,
                 'quote': quote,
                 'model': model,
                 'effort': effort,
@@ -1755,6 +1853,7 @@ class FollowupHandlers:
                         'confirmation_stage': head.get('stage'),
                         'confirmation_pending': False,
                         'original_prompt': head.get('clean_prompt') or prompt,
+                        'referenced_sessions': head.get('referenced_sessions') or [],
                         'model': head.get('model'),
                         'effort': head.get('effort'),
                         'image_paths': [str(p) for p in (head.get('image_paths') or [])],
@@ -1772,6 +1871,7 @@ class FollowupHandlers:
                     'confirmation_stage': confirmation_stage,
                     'confirmation_pending': False,
                     'original_prompt': prompt,
+                    'referenced_sessions': references,
                     'model': model,
                     'effort': effort,
                     'image_paths': saved_image_paths,
@@ -1788,6 +1888,7 @@ class FollowupHandlers:
                 'codex',
                 prompt,
                 image_ids=image_ids,
+                referenced_sessions=references,
                 quote=quote,
                 model=model,
                 effort=effort,

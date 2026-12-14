@@ -1107,6 +1107,10 @@ function messageNode(item,msgKey='',renderContext=null){
       body.append(cited)
     }
     if(!questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
+    if(item.role==='user'&&typeof sessionRefChipsNode==='function'){
+      const refs=sessionRefChipsNode(item.referenced_sessions);
+      if(refs)body.append(refs)
+    }
     if(!questionCommentary||!isAutoToolSummaryText(item)){
       const content=document.createElement('div');
       const displayBody=guestParsed?(guestParsed.body||item.text):item.text;

@@ -119,6 +119,24 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .compose-box textarea:disabled{color:var(--text-tertiary)}
 .compose-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 8px 10px}
 .compose-bar-left{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+.compose-attachments{display:flex;align-items:center;gap:5px;flex:none}
+.session-ref-picker{display:inline-grid;place-items:center;flex:none;width:30px;height:30px;padding:0;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-canvas);color:var(--text-secondary);font-size:16px;font-weight:650;cursor:pointer}
+.session-ref-picker:hover,.session-ref-picker[aria-expanded="true"]{background:var(--bg-hover);color:var(--text-primary)}
+.session-ref-bar{display:flex;flex-wrap:wrap;gap:5px;padding:7px 10px 0}
+.session-ref-draft-chip{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;padding:1px 2px 1px 7px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-canvas);color:var(--text-primary);font-size:11.5px}
+.session-ref-draft-chip .host-icon{flex:none}
+.session-ref-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.session-ref-remove{flex:none;display:grid;place-items:center;min-width:24px;min-height:24px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--text-secondary);font-size:15px;cursor:pointer}
+.session-ref-remove:hover{background:var(--bg-hover);color:var(--text-primary)}
+:is(.session-ref-picker,.session-ref-remove,.session-ref-message-chip):focus-visible{outline:2px solid var(--status-run);outline-offset:-1px}
+@media(max-width:760px){
+  .session-ref-picker{width:34px;height:34px;border-radius:50%;background:var(--bg-muted);border-color:transparent}
+  .session-ref-remove{min-width:30px;min-height:30px}
+  #shell.mobile-detail.mobile-chrome-ready .compose-attachments{grid-column:1;grid-row:2;margin-left:10px}
+  #shell.mobile-detail.mobile-chrome-ready .compose-attachments #photo-picker{margin:0}
+  #shell.mobile-detail.keyboard-open #composer-area:not(.mobile-composer-tools-open) .compose-attachments{grid-column:1;grid-row:1;margin:0 0 2px}
+  #shell.mobile-detail.keyboard-open #composer-area:not(.mobile-composer-tools-open) .compose-attachments #photo-picker{margin:0}
+}
 .photo-picker{width:30px;height:30px;padding:0;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-canvas);color:var(--text-secondary);display:inline-grid;place-items:center;font-size:16px;font-weight:600;line-height:1;cursor:pointer;flex:none;transition:background .12s ease,color .12s ease,border-color .12s ease}
 .photo-picker:hover:not(:disabled){background:var(--bg-hover);border-color:var(--border-default);color:var(--text-primary)}
 .photo-picker:disabled{opacity:.45;cursor:not-allowed}

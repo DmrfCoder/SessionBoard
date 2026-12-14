@@ -34,7 +34,8 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import editable_prompt, image_prompt, with_reply_language
+from tatai.core.prompts import append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language
+from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.core.worktree_guard import evaluate_antigravity_tool_call, evaluate_main_readonly_guard
@@ -625,6 +626,11 @@ class AntigravityHandlers:
             respond(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
             return
         prompt = prompt.strip()
+        try:
+            resolved_refs = resolve_launch_references(self, payload, prompt, launch)
+        except SessionRefError as exc:
+            respond(exc.status, {'error': exc.message})
+            return
         transport_mode = get_antigravity_transport_mode()
         model = payload.get('model') or None
         if isinstance(model, str):
@@ -691,7 +697,9 @@ class AntigravityHandlers:
             try:
                 paths = adopt_draft_images(images, launch_id)
                 prefix = f'请在工作目录 {root} 下处理以下任务：\n\n' if root and root != chat_folder() else ''
-                raw_prompt = prefix + image_prompt(prompt, paths, tool='read_file')
+                context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
+                question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
+                raw_prompt = prefix + question
                 raw_prompt = antigravity_worktree_prompt(raw_prompt, record)
                 if readonly:
                     raw_prompt = main_readonly_prompt(raw_prompt)
@@ -815,7 +823,9 @@ class AntigravityHandlers:
         try:
             paths = adopt_draft_images(images, launch_id)
             extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
-            full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='read_file'), record)
+            context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
+            question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
+            full_prompt = worktree_deploy_prompt(question, record)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)
             turn_id = f'agy-new-{launch_id[:8]}'

@@ -392,6 +392,9 @@ $('prompt').addEventListener('input',()=>{
   if(typeof updateTeamMentionPopover==='function')updateTeamMentionPopover();
   schedulePromptResize()
 });
+$('session-ref-picker')?.addEventListener('click',()=>{
+  if(typeof openSessionRefPicker==='function')openSessionRefPicker()
+});
 $('prompt').addEventListener('click',()=>{if(typeof updateTeamMentionPopover==='function')updateTeamMentionPopover()});
 $('prompt').addEventListener('keyup',event=>{
   if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)&&typeof updateTeamMentionPopover==='function'){

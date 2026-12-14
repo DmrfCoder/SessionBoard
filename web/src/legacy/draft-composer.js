@@ -97,5 +97,10 @@ function renderDraftComposer(){
   if($('queued-panel')){$('queued-panel').hidden=true;$('queued-panel').dataset.sig=''}
   if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
   else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
-  syncSettingChips()
+  syncSettingChips();
+  const discard=$('draft-discard-btn');
+  if(discard)discard.hidden=draft.sending||!!draft.completed||!!draft.discarded||
+    (typeof isShareGuest==='function'&&isShareGuest());
+  if(typeof renderSessionRefBar==='function')renderSessionRefBar();
+  if(typeof syncActiveDraftState==='function')syncActiveDraftState()
 }

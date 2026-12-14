@@ -771,7 +771,7 @@ function groupedListRows(shown,recentFinished){
     add.addEventListener('click',event=>{
       event.stopPropagation();
       const preferredHost='team';
-      if(root)navigateToDraft({host:preferredHost,root,name});else openNewTask({host:preferredHost})
+      if(root)navigateToDraft({host:preferredHost,root,name,preserveHostIfExisting:true});else openNewTask({host:preferredHost})
     });
     const archivable=items.filter(task=>!task.is_draft_creating);
     const allArchived=archivable.length>0&&archivable.every(task=>task.board_archived);
@@ -1470,6 +1470,7 @@ function emptyListNode(hasOrdinaryTasks){
 }
 
 function renderList(restoring=false,force=false){
+  if(typeof renderDraftDock==='function')renderDraftDock();
   renderIntegratorDock();
   syncContentSearch();
   if(typeof syncTabBadgeTotal==='function')syncTabBadgeTotal();

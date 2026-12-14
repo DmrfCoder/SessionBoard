@@ -30,7 +30,8 @@ from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.prompts import append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
@@ -165,6 +166,11 @@ class ClaudeHandlers:
             respond(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
             return
         prompt = prompt.strip()
+        try:
+            resolved_refs = resolve_launch_references(self, payload, prompt, launch)
+        except SessionRefError as exc:
+            respond(exc.status, {'error': exc.message})
+            return
         model, effort = payload.get('model') or None, payload.get('effort') or None
         try:
             cli_turn_runner.validate_model_effort('claude', model, effort)
@@ -212,7 +218,9 @@ class ClaudeHandlers:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
-            full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='Read'), launch.record if launch else None)
+            context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
+            question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='Read'), context_block)
+            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None)
             readonly = bool(launch and launch.main_readonly)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)

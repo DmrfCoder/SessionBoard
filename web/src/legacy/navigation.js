@@ -7,9 +7,10 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
   if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
-  const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
+  const prevPhotoKey=selected,leavingDraft=!!draft;
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
   cancelAnimationFrame(listScrollFrame);
@@ -62,16 +63,17 @@ function select(id,markAsRead=false,opts=null){
     }
     if(saved.labelProvider)messageNodes.labelProvider=saved.labelProvider
   }
-  if(selected!==id){
+  if(selected!==id||leavingDraft){
     if(selected)promptDrafts.save(selected,$('prompt').value);
     $('prompt').value=id?promptDrafts.load(id):''
   }
   selected=id;
-  if(prevPhotoKey!==id){
+  if(prevPhotoKey!==id||leavingDraft){
     if(typeof switchPendingPhotos==='function')switchPendingPhotos(prevPhotoKey,id);
     else clearPendingPhotos()
   }
-  finalOnly=!!id&&localStorage.getItem(finalOnlyKey+id)==='true';
+  finalOnly=false;
+  if(id)try{finalOnly=globalThis.localStorage?.getItem(finalOnlyKey+id)==='true'}catch(e){}
   $('final-only').checked=finalOnly;
   const foBtn=$('final-only-btn');
   if(foBtn){
@@ -162,6 +164,7 @@ function select(id,markAsRead=false,opts=null){
     const placeholder=loadingNow&&typeof loadingConversationNode==='function'?loadingConversationNode('正在连接并加载会话…'):empty('请选择左侧任务');
     messages.replaceChildren(placeholder);showTask()
   }
+  if(typeof renderSessionRefBar==='function')renderSessionRefBar()
 }
 
 // Two-level mobile navigation stack: [List] <-> [List, Detail|Draft].
@@ -243,7 +246,13 @@ function navigateToPendingDraft(draftId){
   }
 }
 
+function navigateToSavedDraft(draftId){
+  const saved=getOpenDrafts().find(item=>item.id===draftId);
+  if(saved&&!pendingNewSessions.get(draftId)?.draftRef?.sending)navigateToDraft(null,saved)
+}
+
 function navigateToDraft(preset,pendingDraft=null){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   backPending=false;
   clearTimeout(backFallbackTimer);
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);

@@ -1379,6 +1379,12 @@ def get_messages(self, path, match):
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,
         )
     raw_messages = raw.get('messages') or []
+    if raw.get('source') == 'trae_hooks':
+        from tatai.core.session_refs import present_trae_reference_message
+
+        # TRAE persists the prompt it received, including Tower's delivery wrappers.
+        raw_messages = [present_trae_reference_message(msg) for msg in raw_messages]
+        raw = dict(raw, messages=raw_messages)
     followup, outbox, queued = None, [], []
     if task is not None and not task.get('is_repo_integrator'):
         landed = [m for m in raw_messages if not (m.get('worktree_deploy_child') or m.get('worktree_conflict_child'))]
@@ -1410,6 +1416,26 @@ def get_messages(self, path, match):
         data = transcript_since(raw, since_param)
         if final_only:
             data = dict(data, start=data.get('start', 0), total=len(messages))
+    if is_guest:
+        if any('referenced_sessions' in msg for msg in data['messages']):
+            data = dict(data, messages=[
+                {key: value for key, value in msg.items() if key != 'referenced_sessions'}
+                for msg in data['messages']
+            ])
+    elif has_history:
+        # Queued and steered team turns already have a durable receipt keyed by the ledger request ID.
+        pending_refs = [
+            msg['request_id'] for msg in data['messages']
+            if msg.get('role') == 'user' and msg.get('request_id') and not msg.get('referenced_sessions')
+        ]
+        refs_by_request = followup_outbox.references_for_team_messages(session_id, pending_refs)
+        if refs_by_request:
+            data = dict(data, messages=[
+                dict(msg, referenced_sessions=refs_by_request[msg['request_id']])
+                if msg.get('role') == 'user' and msg.get('request_id') in refs_by_request
+                and not msg.get('referenced_sessions') else msg
+                for msg in data['messages']
+            ])
     if include_meta:
         meta_task = dict(task or {})
         if task is not None and not task.get('is_team_root'):
@@ -1755,6 +1781,9 @@ def post_threads(self, path, match):
     if mode == 'readonly_main' and (payload.get('newFolder') or payload.get('chat') is True):
         self.send_json(400, {'error': '请选择已有的 Git 主仓目录'})
         return
+    if mode == 'readonly_main' and payload.get('host') in (None, 'codex', 'local'):
+        # Use the same Codex handler for the first turn and its reference validation.
+        payload['host'] = 'codex_cli'
     if mode == 'direct' and payload.get('worktree_remember_pref') in (None, False):
         self.launch_thread(payload)
     else:
@@ -1782,6 +1811,8 @@ def post_followup(self, path, match):
             payload = self.read_browser_json(MAX_PROMPT_BODY)
             if not isinstance(payload, dict):
                 raise ValueError('payload')
+            if payload.get('referenced_sessions'):
+                raise worktree.WorktreeRequestError('主仓排查不支持引用其他会话')
             status, body = worktree_integrator.handle_followup(self.server, sid, payload)
         except worktree.WorktreeRequestError as exc:
             self.send_json(exc.status, exc.body)

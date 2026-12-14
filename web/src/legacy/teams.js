@@ -2579,7 +2579,8 @@ function decorateTeamStepSummary(summary, item) {
 // Handoff card helper inside renderTeamEventCard
 
 
-let teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: null};
+let teamMentionPopoverState = null;
+let teamMentionPopoverElements = null;
 
 function teamRoleMention(r) {
   return String(r?.mention || r?.id || r?.role_id || '').trim();
@@ -2672,19 +2673,35 @@ function findActiveAtMention(text, cursor) {
   if (typeof text !== 'string') return null;
   const pos = typeof cursor === 'number' && cursor >= 0 ? Math.min(cursor, text.length) : text.length;
   const before = text.slice(0, pos);
-  const m = /(?:^|[\s([（【「『,，。；;：:、])[@＠]([a-zA-Z0-9_\u4e00-\u9fff-]{0,32})$/.exec(before);
+  const m = /(?:^|[\s([（【「『,，。；;：:、\u4e00-\u9fff])[@＠]([\p{L}\p{N}_.-]{0,64})$/u.exec(before);
   if (!m) return null;
   const query = m[1] || '';
   return {start: pos - query.length - 1, end: pos, query};
 }
 
 function closeTeamMentionPopover() {
-  teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: null};
-  const pop = $('team-mention-popover');
-  if (pop) {
+  if (!teamMentionPopoverState) return;
+  teamMentionPopoverState = null;
+  if (typeof cancelSessionRefSearch === 'function') cancelSessionRefSearch();
+  if (teamMentionPopoverElements) {
+    const {pop, search, list} = teamMentionPopoverElements;
     pop.hidden = true;
-    pop.replaceChildren();
+    search.value = '';
+    list.replaceChildren();
   }
+  $('session-ref-picker')?.setAttribute('aria-expanded', 'false');
+}
+
+function setComposerMentionText(input, text, cursor) {
+  input.value = text;
+  if (typeof input.setSelectionRange === 'function') input.setSelectionRange(cursor, cursor);
+  if (typeof promptDrafts !== 'undefined' && promptDrafts?.save) {
+    if (typeof selected !== 'undefined' && selected) promptDrafts.save(selected, text);
+    else if (typeof draft !== 'undefined' && draft) promptDrafts.save('new:' + draft.root, text);
+  }
+  if (typeof syncActiveDraftState === 'function') syncActiveDraftState();
+  if (typeof schedulePromptResize === 'function') schedulePromptResize();
+  input.focus?.({preventScroll: true});
 }
 
 function insertTeamMentionAtCursor(role, range = null) {
@@ -2699,81 +2716,152 @@ function insertTeamMentionAtCursor(role, range = null) {
   const before = val.slice(0, start);
   const after = val.slice(end);
   const needLeadSpace = !range && before.length > 0 && !/[\s([（【「『,，。；;：:、]$/.test(before);
-  const insertText = (needLeadSpace ? ' ' : '') + `@${mention} `;
-  const nextVal = before + insertText + (after.startsWith(' ') ? after.slice(1) : after);
-  const nextPos = before.length + insertText.length;
-  input.value = nextVal;
-  if (typeof input.setSelectionRange === 'function') {
-    try { input.setSelectionRange(nextPos, nextPos); } catch (e) {}
-  }
+  const insertText = (needLeadSpace ? ' ' : '') + '@' + mention + ' ';
   closeTeamMentionPopover();
-  if (typeof promptDrafts !== 'undefined' && promptDrafts?.save) {
-    if (typeof selected !== 'undefined' && selected) promptDrafts.save(selected, nextVal);
-    else if (typeof draft !== 'undefined' && draft) promptDrafts.save('new:' + draft.root, nextVal);
-  }
-  if (typeof schedulePromptResize === 'function') schedulePromptResize();
-  if (typeof input.focus === 'function') input.focus();
+  setComposerMentionText(input, before + insertText + (after.startsWith(' ') ? after.slice(1) : after), before.length + insertText.length);
 }
 
-function renderTeamMentionPopover() {
-  const card = $('composer-card');
-  if (!card) return;
-  const hostContainer = card.parentElement || card;
-  let pop = $('team-mention-popover');
-  if (!pop) {
-    pop = document.createElement('div');
-    pop.id = 'team-mention-popover';
-    pop.className = 'team-mention-popover';
-    pop.setAttribute('role', 'listbox');
-    pop.hidden = true;
-    if (hostContainer !== card && typeof hostContainer.insertBefore === 'function') {
-      hostContainer.insertBefore(pop, card);
-    } else {
-      hostContainer.append(pop);
-    }
-  }
-  const {open, items, selectedIndex, range} = teamMentionPopoverState;
-  if (!open || !items.length) {
-    pop.hidden = true;
-    pop.replaceChildren();
+function pickTeamMentionItem(item, state) {
+  if (state !== teamMentionPopoverState || !item) return;
+  if (item.role) {
+    insertTeamMentionAtCursor(item.role, state.range);
     return;
   }
+  const input = $('prompt');
+  if (!input || input.disabled || !addSessionRef(item.ref)) return;
+  closeTeamMentionPopover();
+  if (state.range) {
+    const {start, end} = state.range;
+    setComposerMentionText(input, input.value.slice(0, start) + input.value.slice(end), start);
+    const task = sessionRefTaskList().find(row => row.session_id === selected);
+    if (task && typeof renderClaudeComposer === 'function') renderClaudeComposer(task, $('send'));
+  } else {
+    input.focus?.({preventScroll: true});
+  }
+}
+
+function getTeamMentionPopoverElements() {
+  if (teamMentionPopoverElements) return teamMentionPopoverElements;
+  const card = $('composer-card');
+  if (!card) return null;
+  const host = card.parentElement || card;
+  const pop = document.createElement('div');
+  pop.id = 'team-mention-popover';
+  pop.className = 'team-mention-popover';
+  pop.hidden = true;
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'team-mention-search';
+  search.placeholder = '搜索角色、会话标题、项目或消息';
+  search.setAttribute('aria-label', search.placeholder);
+  search.addEventListener('input', () => setTeamMentionQuery(search.value, null));
+  search.addEventListener('keydown', event => handleTeamMentionKeydown(event));
+  const list = document.createElement('div');
+  list.className = 'team-mention-options';
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', '选择角色或引用会话');
+  pop.append(search, list);
+  if (host !== card && typeof host.insertBefore === 'function') host.insertBefore(pop, card);
+  else host.append(pop);
+  return teamMentionPopoverElements = {pop, search, list};
+}
+
+function renderTeamMentionPopover(scrollToSelection = false) {
+  const state = teamMentionPopoverState;
+  const elements = state && getTeamMentionPopoverElements();
+  if (!elements) return;
+  const {pop, search, list} = elements;
   pop.hidden = false;
-  const head = document.createElement('div');
-  head.className = 'team-mention-popover-head';
-  head.textContent = '选择协同角色（↑↓ 切换，回车插入）';
-  const nodes = [head];
-  items.forEach((r, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'team-mention-option' + (idx === selectedIndex ? ' is-active' : '');
-    btn.setAttribute('role', 'option');
-    btn.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
-    const main = document.createElement('span');
-    main.className = 'team-mention-option-main';
-    const mention = teamRoleMention(r);
-    if (r.host) main.append(hostIcon(r.host));
-    main.append(document.createTextNode(`@${mention} ${r.name || mention}`));
-    appendTeamLevelBadge(main, r.level);
-    const meta = document.createElement('span');
-    meta.className = 'team-mention-option-meta';
-    meta.textContent = [r.host ? providerName(r.host) : '', r.model].filter(Boolean).join(' · ');
-    btn.append(main, meta);
-    btn.addEventListener('mousedown', (ev) => { ev.preventDefault(); });
-    btn.addEventListener('click', () => insertTeamMentionAtCursor(r, range));
-    nodes.push(btn);
-  });
-  pop.replaceChildren(...nodes);
+  search.hidden = !!state.range;
+  const groups = [];
+  let activeButton;
+  const addGroup = (label, entries, offset) => {
+    const group = document.createElement('div');
+    group.className = 'team-mention-option-group';
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    const head = document.createElement('div');
+    head.className = 'team-mention-popover-head';
+    head.textContent = label;
+    group.append(head);
+    entries.forEach((entry, index) => {
+      const btn = document.createElement('button'), active = offset + index === state.selectedIndex;
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      btn.className = 'team-mention-option' + (active ? ' is-active' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(active));
+      const main = document.createElement('span'), meta = document.createElement('span');
+      main.className = 'team-mention-option-main';
+      meta.className = 'team-mention-option-meta';
+      if (entry.role) {
+        const role = entry.role, mention = teamRoleMention(role);
+        if (role.host) main.append(hostIcon(role.host));
+        main.append(document.createTextNode('@' + mention + ' ' + (role.name || mention)));
+        appendTeamLevelBadge(main, role.level);
+        meta.textContent = [role.host ? providerName(role.host) : '', role.model].filter(Boolean).join(' · ');
+      } else {
+        const ref = entry.ref;
+        if (ref.provider) main.append(hostIcon(ref.provider));
+        const title = document.createElement('span');
+        title.className = 'session-ref-title';
+        title.textContent = ref.title;
+        main.append(title);
+        meta.textContent = ref.project_name || ref.snippet;
+      }
+      btn.append(main, meta);
+      btn.addEventListener('mousedown', event => event.preventDefault());
+      btn.addEventListener('click', () => pickTeamMentionItem(entry, state));
+      group.append(btn);
+      if (active) activeButton = btn;
+    });
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'team-mention-popover-empty';
+      empty.textContent = state.query ? '当前没有匹配的会话' : '当前没有可引用的其他会话';
+      group.append(empty);
+    }
+    groups.push(group);
+  };
+  if (state.roleCount) addGroup('协同角色', state.items.slice(0, state.roleCount), 0);
+  if (state.canReference) addGroup('引用其他会话', state.items.slice(state.roleCount), state.roleCount);
+  list.replaceChildren(...groups);
+  if (scrollToSelection) activeButton?.scrollIntoView?.({block: 'nearest'});
+}
+
+function setTeamMentionQuery(query, range) {
+  const canReference = typeof sessionRefsAvailable === 'function' && sessionRefsAvailable();
+  const q = query.toLowerCase();
+  const numericMention = /^[0-9][0-9-]*$/.test(q);
+  const roles = activeTeamRolesForComposer().filter(role => {
+    const mention = teamRoleMention(role);
+    if (numericMention) return mention.startsWith(q);
+    return [mention, role.name, role.host, role.model].some(field => String(field || '').toLowerCase().includes(q));
+  }).map(role => ({role}));
+  if (!roles.length && !canReference) {
+    closeTeamMentionPopover();
+    return;
+  }
+  const state = {query, range, canReference, roleCount: roles.length, items: roles, selectedIndex: 0};
+  teamMentionPopoverState = state;
+  if (canReference) {
+    searchReferenceableSessions(query, refs => {
+      if (teamMentionPopoverState !== state) return;
+      const picked = state.items[state.selectedIndex];
+      const previouslySelected = picked?.ref?.session_id;
+      state.items = [...roles, ...refs.map(ref => ({ref}))];
+      const index = previouslySelected && state.items.findIndex(item => item.ref?.session_id === previouslySelected);
+      state.selectedIndex = typeof index === 'number' && index >= 0 ? index : Math.max(0, Math.min(state.selectedIndex, state.items.length - 1));
+      renderTeamMentionPopover();
+    });
+  } else {
+    renderTeamMentionPopover();
+  }
 }
 
 function updateTeamMentionPopover() {
   const input = $('prompt');
-  if (!input || input.disabled) {
-    closeTeamMentionPopover();
-    return;
-  }
-  const roles = activeTeamRolesForComposer();
-  if (!roles.length) {
+  if (!input || input.disabled || (typeof isShareGuest === 'function' && isShareGuest())) {
     closeTeamMentionPopover();
     return;
   }
@@ -2782,63 +2870,57 @@ function updateTeamMentionPopover() {
     closeTeamMentionPopover();
     return;
   }
-  const q = range.query.toLowerCase();
-  const numericMention = /^[0-9][0-9-]*$/.test(q);
-  const matched = roles.filter((r) => {
-    const mention = teamRoleMention(r);
-    if (numericMention) return mention.startsWith(q);
-    return [mention, r.name, r.host, r.model].some((field) => String(field || '').toLowerCase().includes(q));
-  });
-  if (!matched.length) {
+  const old = teamMentionPopoverState?.range;
+  if (old?.start === range.start && old?.end === range.end && old.query === range.query) return;
+  setTeamMentionQuery(range.query, range);
+}
+
+function openSessionRefPicker() {
+  if (typeof sessionRefsAvailable !== 'function' || !sessionRefsAvailable()) return;
+  if (teamMentionPopoverState && !teamMentionPopoverState.range) {
     closeTeamMentionPopover();
+    $('prompt')?.focus();
     return;
   }
-  const prevIdx = teamMentionPopoverState.open ? teamMentionPopoverState.selectedIndex : 0;
-  teamMentionPopoverState = {
-    open: true,
-    items: matched,
-    selectedIndex: Math.max(0, Math.min(prevIdx, matched.length - 1)),
-    range,
-  };
-  renderTeamMentionPopover();
+  const elements = getTeamMentionPopoverElements();
+  if (!elements) return;
+  elements.search.value = '';
+  setTeamMentionQuery('', null);
+  $('session-ref-picker')?.setAttribute('aria-expanded', 'true');
+  elements.search.focus();
 }
 
 function handleTeamMentionKeydown(event) {
-  if (!teamMentionPopoverState.open || !teamMentionPopoverState.items.length) return false;
-  const count = teamMentionPopoverState.items.length;
-  if (event.key === 'ArrowDown') {
-    event.preventDefault();
-    teamMentionPopoverState.selectedIndex = (teamMentionPopoverState.selectedIndex + 1) % count;
-    renderTeamMentionPopover();
-    return true;
-  }
-  if (event.key === 'ArrowUp') {
-    event.preventDefault();
-    teamMentionPopoverState.selectedIndex = (teamMentionPopoverState.selectedIndex - 1 + count) % count;
-    renderTeamMentionPopover();
-    return true;
-  }
-  if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    const picked = teamMentionPopoverState.items[teamMentionPopoverState.selectedIndex] || teamMentionPopoverState.items[0];
-    insertTeamMentionAtCursor(picked, teamMentionPopoverState.range);
-    return true;
-  }
+  const state = teamMentionPopoverState;
+  if (!state || event.isComposing) return false;
   if (event.key === 'Escape') {
     event.preventDefault();
     closeTeamMentionPopover();
+    if (!state.range) $('prompt')?.focus();
+    return true;
+  }
+  const count = state.items.length;
+  if (!count) return false;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const direction = event.key === 'ArrowDown' ? 1 : -1;
+    state.selectedIndex = (state.selectedIndex + direction + count) % count;
+    renderTeamMentionPopover(true);
+    return true;
+  }
+  if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
+    event.preventDefault();
+    pickTeamMentionItem(state.items[state.selectedIndex], state);
     return true;
   }
   return false;
 }
 
 if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-  document.addEventListener('pointerdown', (ev) => {
-    if (!teamMentionPopoverState.open) return;
-    const pop = $('team-mention-popover');
-    const input = $('prompt');
-    const target = ev.target;
-    if ((pop && pop.contains?.(target)) || (input && target === input)) return;
+  document.addEventListener('pointerdown', event => {
+    if (!teamMentionPopoverState) return;
+    const target = event.target;
+    if (teamMentionPopoverElements?.pop.contains?.(target) || target === $('prompt') || target === $('session-ref-picker')) return;
     closeTeamMentionPopover();
   });
 }
@@ -2857,7 +2939,6 @@ function renderTeamMentionBar(task) {
   if (!task?.team?.enabled || !Array.isArray(task.team.roles) || !task.team.roles.length) {
     bar.hidden = true;
     bar.replaceChildren();
-    closeTeamMentionPopover();
     return;
   }
   bar.hidden = false;

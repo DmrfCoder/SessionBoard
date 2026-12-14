@@ -219,6 +219,10 @@ function optimisticNode(item){
     bubble.append(cited)
   }
   const content=document.createElement('div');
+  if(typeof sessionRefChipsNode==='function'){
+    const refs=sessionRefChipsNode(item.referenced_sessions);
+    if(refs)bubble.append(refs)
+  }
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(typeof renderMarkdown==='function'){
     renderMarkdown(content,item.text||'',[],{foldPrefix:sid+':outbox:'+(item.requestId||''),sessionId:sid});
