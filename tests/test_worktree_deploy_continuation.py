@@ -303,7 +303,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
                 if status == 'failed':
                     self.assertIn('安装失败', detail)
 
-    def test_chain_is_capped_at_three_until_a_new_user_turn(self):
+    def test_chain_continues_past_three_rounds_and_resets_count_on_new_user_turn(self):
         self.arm()
 
         def admitted(_board, _sid, prompt, request_id, **_kwargs):
@@ -313,13 +313,13 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
             )
             handlers._record_agent_deploy_handoff(self.board, SID, self.store, self.record(), {}, parsed=parsed)
         self.dispatch.side_effect = admitted
-        for index in range(4):
+        for index in range(5):
             batch = self.started_batch()
             self.assertTrue(batch['sources'][0]['continue_after_deploy'])
             self.finish(batch)
-            self.assertEqual(self.dispatch.call_count, min(index + 1, 3))
-        self.assertEqual(self.continuation_state(), 'limit_reached')
-        self.assertEqual(self.meta()['post_deploy_continue_count'], 3)
+            self.assertEqual(self.dispatch.call_count, index + 1)
+            self.assertEqual(self.continuation_state(), 'dispatched')
+        self.assertEqual(self.meta()['post_deploy_continue_count'], 5)
         self.assertIsNone(self.pending())
         self.arm()
         self.assertEqual(self.meta()['post_deploy_continue_count'], 0)

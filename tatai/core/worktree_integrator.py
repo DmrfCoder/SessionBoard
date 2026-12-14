@@ -29,7 +29,6 @@ _RESTART_INTERRUPTED_AFTER_INSTALL = '本机安装已完成并重启生效，但
 _IMPLICIT_SOURCE = 'merged_since_deploy'
 _LOG = logging.getLogger(__name__)
 _HOSTS = {'codex', 'claude', 'antigravity', 'team'}
-MAX_POST_DEPLOY_CONTINUATIONS = 3
 
 
 def _store(board):
@@ -221,9 +220,7 @@ def deployment_status_lines(handoff):
     ):
         if value := handoff.get(key):
             lines.append(f'{label}：{value}')
-    if handoff.get('continuation_state') == 'limit_reached':
-        lines.append('自动续跑已达 3 轮上限。')
-    elif handoff.get('continuation_state') == 'failed':
+    if handoff.get('continuation_state') == 'failed':
         lines.append('自动续跑派发失败，请在原会话核对后继续。')
     elif not handoff.get('error_detail_excerpt') and handoff.get('message'):
         lines.append(_deployment_excerpt(handoff['message'], 240) or '')
@@ -251,9 +248,6 @@ def _stage_post_deploy_continuation(record, source, batch, handoff):
     if (meta.get('post_deploy_continue_reset_at') or 0) > request_at:
         return
     if batch_id in (meta.get('continued_batch_ids') or []) or pending.get('batch_id') == batch_id:
-        return
-    if meta.get('post_deploy_continue_count', 0) >= MAX_POST_DEPLOY_CONTINUATIONS:
-        handoff['continuation_state'] = 'limit_reached'
         return
     handoff['continuation_state'] = 'pending'
     meta['pending_post_deploy_continuation'] = {
@@ -1508,9 +1502,6 @@ def _claim_post_deploy_continuation(store, record_id, pending):
             _write_continuation_state(store, conn, record, None, 'superseded')
             return False
         count = meta.get('post_deploy_continue_count', 0)
-        if count >= MAX_POST_DEPLOY_CONTINUATIONS:
-            _write_continuation_state(store, conn, record, None, 'limit_reached')
-            return False
         batch_id = pending['batch_id']
         ids = meta.get('continued_batch_ids') or []
         if batch_id in ids:
