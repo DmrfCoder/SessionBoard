@@ -171,6 +171,24 @@ function taskProjectKey(task){
   return task.project_root||taskProjectName(task)
 }
 
+function expandProjectForTask(task){
+  if(!task)return;
+  const key=taskProjectKey(task),name=taskProjectName(task);
+  let changed=false;
+  if(key!==name&&collapsedProjects.delete(name)){
+    changed=true;
+    for(const item of ordinaryListTasks()){
+      if(taskProjectName(item)===name&&taskProjectKey(item)!==key)collapsedProjects.add(taskProjectKey(item))
+    }
+  }
+  if(collapsedProjects.delete(key))changed=true;
+  if(changed){
+    try{
+      localStorage.setItem(collapsedProjectsKey,JSON.stringify([...collapsedProjects]))
+    }catch(e){}
+  }
+}
+
 function toggleProject(key,name){
   cancelRowTitleEdit(false);
   if(key!==name&&collapsedProjects.delete(name)){
@@ -711,7 +729,7 @@ function groupedListRows(shown,recentFinished){
   })).sort((a,b)=>byName.compare(a.name,b.name)||byName.compare(a.key,b.key));
   for(const {key,name,items} of ordered){
     const collapsed=(collapsedProjects.has(key)||collapsedProjects.has(name))&&
-      !items.some(task=>task.is_draft_creating||task.session_id===selected||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
+      !items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
     const group=document.createElement('section');
     group.className='project-group'+(collapsed?' collapsed':'');
     const head=document.createElement('button');

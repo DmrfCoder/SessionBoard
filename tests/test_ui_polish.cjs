@@ -656,6 +656,48 @@ test('pinned sessions sort into top pinned-group in recent and project modes and
   assert.equal(h.getEl('list').querySelector('.pinned-group').querySelectorAll('a.task').length, 3);
 });
 
+test('project view allows collapsing the folder of the currently open session via header click and collapse-all', () => {
+  const tasks = [
+    {session_id: 'bbbb1001-0000-4000-8000-000000000001', provider: 'codex', project_name: 'Alpha', project_root: '/work/alpha', title: '正在查看的会话', status: 'completed', updated_at: 500, last_activity_at: 500, pinned: false},
+    {session_id: 'bbbb1002-0000-4000-8000-000000000002', provider: 'claude', project_name: 'Beta', project_root: '/work/beta', title: '其他项目会话', status: 'completed', updated_at: 400, last_activity_at: 400, pinned: false},
+  ];
+  const h = createHarness({tasks, selected: tasks[0].session_id, withBindings: true});
+  h.scope.setListMode('project');
+
+  const getGroups = () => h.getEl('list').querySelectorAll('.project-group');
+  assert.equal(getGroups().length, 2);
+  assert.equal(getGroups()[0].classList.contains('collapsed'), false);
+
+  // Clicking the folder header of the active session collapses it immediately while keeping selection intact
+  getGroups()[0].querySelector('.project-head').dispatch('click');
+  assert.equal(getGroups()[0].classList.contains('collapsed'), true, 'active session project group must collapse on click');
+  assert.equal(getGroups()[0].querySelector('.project-head').getAttribute('aria-expanded'), 'false');
+  assert.equal(getGroups()[0].querySelector('.project-children'), null);
+  assert.equal(h.scope.selected, tasks[0].session_id, 'collapsing project folder must not clear active session');
+  assert.equal(getGroups()[1].classList.contains('collapsed'), false);
+
+  // Clicking again re-expands it
+  getGroups()[0].querySelector('.project-head').dispatch('click');
+  assert.equal(getGroups()[0].classList.contains('collapsed'), false);
+  assert.equal(getGroups()[0].querySelector('.project-head').getAttribute('aria-expanded'), 'true');
+  assert.ok(getGroups()[0].querySelector('.project-children'));
+
+  // Collapse-all collapses every project folder including the active session folder
+  h.scope.setAllProjects(true);
+  for (const group of getGroups()) {
+    assert.equal(group.classList.contains('collapsed'), true, 'collapse-all must collapse all folders including active session');
+    assert.equal(group.querySelector('.project-children'), null);
+  }
+  assert.equal(h.scope.selected, tasks[0].session_id);
+
+  // Expand-all restores all folders
+  h.scope.setAllProjects(false);
+  for (const group of getGroups()) {
+    assert.equal(group.classList.contains('collapsed'), false);
+    assert.ok(group.querySelector('.project-children'));
+  }
+});
+
 test('code blocks render language + copy button, collapse > 28 lines, and keep user expand state across switches', async () => {
   const longCode = Array.from({length: 35}, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
   const md = '说明文字\n\n```javascript\n' + longCode + '\n```';

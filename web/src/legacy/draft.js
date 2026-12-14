@@ -58,6 +58,7 @@ function registerPendingDraftSession(d,text,photos){
   };
   if(d.host==='team')task.team={enabled:true,status:'running',roles,...(d.team?.name?{name:d.team.name}:{})};
   pendingNewSessions.set(d.id,{task,draftRef:d,scope:pendingNewSessionScope(),epoch:pendingNewSessionEpoch(),createdAt});
+  if(typeof expandProjectForTask==='function')expandProjectForTask(task);
   tasks=applyPendingNewSessions(tasks,{authoritative:false});
   if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
   renderPendingNewSessions()
@@ -84,6 +85,7 @@ function promotePendingDraftSession(draftId,threadId,serverSession,extra){
   };
   const task={...summary,session_id:threadId,is_draft_creating:false};
   pendingNewSessions.set(draftId,{task,scope:entry.scope,epoch:entry.epoch,threadId,promotedAt:Date.now()});
+  if(typeof expandProjectForTask==='function')expandProjectForTask(task);
   tasks=applyPendingNewSessions(tasks.filter(task=>task.session_id!==threadId),{authoritative:false});
   if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache?.save){
     const confirmed=tasks.filter(task=>!task.is_draft_creating);
