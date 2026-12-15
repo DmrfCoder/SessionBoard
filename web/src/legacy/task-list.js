@@ -709,11 +709,11 @@ function groupedListRows(shown,recentFinished){
   const pinnedIds=new Set(pinned.map(task=>task.session_id));
   const regular=shown.filter(task=>!pinnedIds.has(task.session_id));
   const nodes=[];
+  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   if(pinned.length)nodes.push(pinnedSection(pinned));
   if(listMode!=='project'){
     const sorted=[...regular].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
     for(const task of sorted)nodes.push(listRow(task));
-    if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
     return nodes
   }
   const groups=new Map();
@@ -803,7 +803,6 @@ function groupedListRows(shown,recentFinished){
     }
     nodes.push(group);
   }
-  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   return nodes;
 }
 

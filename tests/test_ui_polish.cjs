@@ -1327,6 +1327,22 @@ test('running view keeps 刚完成 after opening a session and switching away un
   const recentGroup = listEl.querySelector('.recent-finished-group');
   assert.ok(recentGroup, 'finished task must move into 刚完成 section');
   assert.equal(recentGroup.querySelectorAll('a.task').length, 1);
+  const runningRows = () => listEl.children.filter((el) => el.className !== 'status-filters' && el.className !== 'archived-banner');
+  assert.equal(runningRows()[0], recentGroup, '刚完成 must render at the top of the running view');
+  assert.equal(runningRows()[1]?.dataset?.sessionId, taskB.session_id, 'running tasks must render below 刚完成');
+
+  taskB.pinned = true;
+  taskB.pinned_at = 320;
+  h.scope.renderList();
+  assert.equal(runningRows()[0]?.className, 'recent-finished-group', '刚完成 must stay above pinned running tasks');
+  assert.equal(runningRows()[1]?.className, 'pinned-group');
+  h.scope.setListMode('project');
+  assert.equal(runningRows()[0]?.className, 'recent-finished-group', '刚完成 must stay at top in project mode too');
+  assert.equal(runningRows()[1]?.className, 'pinned-group');
+  taskB.pinned = false;
+  h.scope.setListMode('recent');
+  assert.equal(runningRows()[0]?.className, 'recent-finished-group');
+  assert.equal(runningRows()[1]?.dataset?.sessionId, taskB.session_id);
 
   recentGroup.querySelector('a.task').dispatch('click');
   assert.equal(h.scope.selected, taskA.session_id);

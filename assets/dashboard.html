@@ -1247,7 +1247,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .pinned-group-icon{display:inline-flex;width:11px;height:11px;color:var(--text-tertiary)}
 .pinned-group-icon svg{width:100%;height:100%}
 .pinned-group-count{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 5px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:10px;font-weight:700}
-.recent-finished-group{margin:8px 0 4px;padding-top:6px;border-top:1px dashed var(--border-default)}
+.recent-finished-group{margin:2px 0 8px;padding-bottom:6px;border-bottom:1px dashed var(--border-default)}
+.recent-finished-group:last-child{margin-bottom:4px;padding-bottom:0;border-bottom:none}
 .recent-finished-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 10px 4px;font-size:10.5px;font-weight:700;color:var(--text-tertiary);letter-spacing:.03em}
 .recent-finished-head-left{display:flex;align-items:center;gap:5px}
 .recent-finished-icon{display:inline-flex;width:12px;height:12px;color:var(--status-done,#16a34a)}
@@ -28737,11 +28738,11 @@ function groupedListRows(shown,recentFinished){
   const pinnedIds=new Set(pinned.map(task=>task.session_id));
   const regular=shown.filter(task=>!pinnedIds.has(task.session_id));
   const nodes=[];
+  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   if(pinned.length)nodes.push(pinnedSection(pinned));
   if(listMode!=='project'){
     const sorted=[...regular].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
     for(const task of sorted)nodes.push(listRow(task));
-    if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
     return nodes
   }
   const groups=new Map();
@@ -28831,7 +28832,6 @@ function groupedListRows(shown,recentFinished){
     }
     nodes.push(group);
   }
-  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   return nodes;
 }
 
