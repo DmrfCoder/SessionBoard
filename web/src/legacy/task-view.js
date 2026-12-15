@@ -210,6 +210,7 @@ function resetTitleEdit(){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  if(typeof Tatai!=='undefined')Tatai.schedules?.syncSessionButton(draft?null:task);
   if(!selected){
     renderDetailArchiveBinding(null);
     cancelTitleEdit(false);

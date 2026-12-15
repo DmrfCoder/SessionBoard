@@ -953,3 +953,42 @@ def approval_card(ticket, url=None, host=None, *, device=None, project=None, ses
 
 def text_card(text, title='塔台'):
     return _card(_header(title, 'blue'), [_plain(text, 2000)], text)
+
+
+def schedule_card(data):
+    """Bounded, plain-text schedule result shared by direct and relay channels."""
+    status = str(data.get('status') or '')
+    paused = bool(data.get('auto_paused')) or status == 'auto_paused'
+    template = ('red' if paused or status == 'failed' else 'orange' if status == 'triggered'
+                else 'green' if status == 'succeeded' else 'grey')
+    title = ('⚠️ 定时任务已自动暂停' if paused else '🚨 定时任务异常' if status == 'failed'
+             else '⏰ 定时任务完成' if status == 'succeeded' else '⏰ 定时任务结果')
+    name = clip(data.get('job_name') or data.get('name') or data.get('job_id'), 60)
+    elements = []
+    if paused:
+        elements.append(_plain('连续失败已达阈值，任务已自动暂停，请到看板检查后恢复。', 100))
+    mode = {'session_followup': '唤醒会话', 'new_session': '新建会话',
+            'script_check': '托管脚本'}.get(data.get('target_kind'), '未知模式')
+    source = {'scheduled': '定时', 'misfire': '休眠补跑',
+              'manual': '手动试跑'}.get(data.get('trigger_source'), '定时')
+    elements.append(_plain('模式：%s · 来源：%s · 状态：%s' % (mode, source, clip(status, 24)), 140))
+    if data.get('scheduled_for') is not None:
+        elements.append(_plain('触发时间：' + clip(data['scheduled_for'], 80), 100))
+    details = []
+    if data.get('duration_ms') is not None:
+        details.append('耗时：%s ms' % clip(str(data['duration_ms']), 24))
+    if data.get('exit_code') is not None:
+        details.append('退出码：%s' % clip(str(data['exit_code']), 16))
+    if details:
+        elements.append(_plain(' · '.join(details), 100))
+    for key, label, limit in (('summary', '结果摘要', 600), ('error', '错误原因', 500),
+                              ('stdout_tail', '标准输出尾部', 350), ('stderr_tail', '错误输出尾部', 350)):
+        if data.get(key):
+            elements.extend([_label(label), _plain(data[key], limit)])
+    if data.get('next_run_at') is not None:
+        elements.append(_plain('下次触发：' + clip(data['next_run_at'], 80), 100))
+    url = _safe_url(data.get('url'))
+    if url:
+        label = '打开会话' if data.get('session_id') or data.get('target_session_id') else '打开看板'
+        elements.append(_buttons([_button(label, 'primary', url=url)]))
+    return _card(_header(title + ' · ' + name, template), elements, title + ' · ' + name)

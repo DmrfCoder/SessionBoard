@@ -1,0 +1,463 @@
+"""Isolated tests for calendar calculations and the schedule ledger."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+import stat
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from tatai import paths
+from tatai.core import schedule_cron as cron
+from tatai.core import schedule_store as store
+
+
+def stamp(value):
+    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp()
+
+
+class ScheduleCronTests(unittest.TestCase):
+    def test_timezone_validation_and_default_round_trip(self):
+        zone, name = cron.resolve_timezone('Asia/Shanghai')
+        self.assertEqual(zone.key, name)
+        self.assertEqual(cron.resolve_timezone('+05:30')[1], '+05:30')
+        self.assertEqual(cron.resolve_timezone('UTC')[1], 'UTC')
+        local, name = cron.resolve_timezone()
+        now = datetime.now(timezone.utc)
+        self.assertEqual(now.astimezone(local).utcoffset(), now.astimezone().utcoffset())
+        self.assertEqual(now.astimezone(cron.resolve_timezone(name)[0]).utcoffset(), now.astimezone().utcoffset())
+        for invalid in ('Mars/Olympus', '../UTC', '/etc/localtime', '+33:00', 12):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                cron.resolve_timezone(invalid)
+
+    def test_lists_ranges_steps_and_names(self):
+        expr = '0,5-25/10,40-50 8,10-12 */2 JAN,FeB MON-FRI'
+        before = stamp('2026-01-02T23:58:00')
+        self.assertEqual(cron.next_cron_time(expr, before, 'Asia/Shanghai'), stamp('2026-01-05T00:00:00'))
+        self.assertEqual(
+            cron.next_cron_time(expr, stamp('2026-02-02T23:00:05'), 'Asia/Shanghai'),
+            stamp('2026-02-03T00:00:00'),
+        )
+        self.assertEqual(cron.next_cron_time('*/15 0 * * *', stamp('2026-01-01T00:00:00'), 'UTC'),
+                         stamp('2026-01-01T00:15:00'))
+        for expr in ('60 * * * *', '* 24 * * *', '* * 0 * *', '* * * JAX *', '* * * * 8',
+                     '* * * * 5-2', '* * * *', '* * 3/5 * *', '* * */0 * *', '* *, * * *',
+                     '0 0 * * * *', '@daily', None):
+            with self.subTest(expr=expr), self.assertRaises(ValueError):
+                cron.validate_cron(expr)
+
+    def test_vixie_dom_dow_and_sunday_aliases(self):
+        friday = stamp('2026-01-09T00:00:00')
+        sunday = stamp('2026-01-11T00:00:00')
+        monday = stamp('2026-01-12T00:00:00')
+        for alias in ('0', '7', 'SUN', '7-7', 'sun-sun', '0,7', 'SAT-SUN'):
+            with self.subTest(alias=alias):
+                self.assertEqual(cron.next_cron_time(f'0 0 * * {alias}', friday + 86400, 'UTC'), sunday)
+        self.assertEqual(cron.next_cron_time('0 0 13 * Mon', friday, 'UTC'), monday)
+        self.assertEqual(cron.next_cron_time('0 0 13 * Mon', monday, 'UTC'), monday + 86400)
+        self.assertEqual(cron.next_cron_time('0 0 13 * *', friday, 'UTC'), monday + 86400)
+        self.assertEqual(cron.next_cron_time('0 0 */2 * Mon', friday, 'UTC'), stamp('2026-01-19'))
+        self.assertEqual(cron.next_cron_time('0 0 * * MON-SUN', friday + 86400, 'UTC'), sunday)
+
+    def test_leap_year_month_lengths_and_year_rollover(self):
+        cases = (
+            ('0 0 29 FEB *', '2096-02-29', '2104-02-29'),
+            ('0 0 31 * *', '2026-01-31', '2026-03-31'),
+            ('0 0 1 JAN *', '2026-12-31T23:59:59', '2027-01-01'),
+            ('0 0 30 FEB *', '2026-01-01', None),
+            ('0 0 1 JAN *', '2025-12-31T18:30:00', '2026-01-01'),
+        )
+        for expr, after, expected in cases:
+            with self.subTest(expr=expr, after=after):
+                self.assertEqual(cron.next_cron_time(expr, stamp(after), 'UTC'), stamp(expected) if expected else None)
+
+    def test_dst_gap_and_both_folds_follow_real_time(self):
+        zone = 'America/New_York'
+        self.assertEqual(cron.next_cron_time('30 2 * * *', stamp('2026-03-08'), zone), stamp('2026-03-09T06:30'))
+        before = stamp('2026-11-01T05:45')
+        second = stamp('2026-11-01T06:30')
+        self.assertEqual(cron.next_cron_time('30 1 * * *', before, zone), second)
+        self.assertEqual(cron.next_cron_time('30 1 * * *', second, zone), stamp('2026-11-02T06:30'))
+        self.assertEqual(cron.next_cron_time('15,50 1 * * *', before, zone), stamp('2026-11-01T05:50'))
+
+    def test_overnight_quiet_defer_coalesces_and_silent_preserves_time(self):
+        quiet = cron.validate_quiet_hours({'start': '23:00', 'end': '08:00', 'action': 'defer'})
+        first = stamp('2026-01-01T22:00')
+        end = stamp('2026-01-02T08:00')
+        self.assertFalse(cron.is_in_quiet_hours(first, quiet, 'UTC'))
+        self.assertTrue(cron.is_in_quiet_hours(first + 3600, quiet, 'UTC'))
+        self.assertTrue(cron.is_in_quiet_hours(end - 1, quiet, 'UTC'))
+        self.assertFalse(cron.is_in_quiet_hours(end, quiet, 'UTC'))
+        self.assertEqual(cron.next_quiet_end(end - 1, quiet, 'UTC'), end)
+        self.assertIsNone(cron.next_quiet_end(end, quiet, 'UTC'))
+        job = {'schedule_kind': 'cron', 'cron_expr': '0 * * * *', 'timezone': 'UTC', 'quiet_hours': quiet}
+        self.assertEqual(cron.compute_next_run(job, after_ts=first), end)
+        self.assertEqual(cron.preview_next_runs(job, now_ts=first, count=2), [
+            {'scheduled_for': end, 'local_iso': '2026-01-02T08:00:00+00:00'},
+            {'scheduled_for': end + 3600, 'local_iso': '2026-01-02T09:00:00+00:00'},
+        ])
+        job['quiet_hours'] = dict(quiet, action='silent')
+        self.assertEqual(cron.compute_next_run(job, after_ts=first), first + 3600)
+        for cfg in ({}, {'start': '3:00', 'end': '08:00', 'action': 'defer'}, dict(quiet, end='23:00'),
+                    dict(quiet, action='skip')):
+            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
+                cron.validate_quiet_hours(cfg)
+
+    def test_quiet_end_in_dst_gap_and_once_deferred_past_original_time(self):
+        quiet = {'start': '23:00', 'end': '02:30', 'action': 'defer'}
+        scheduled = stamp('2026-03-08T05:00')
+        job = {
+            'schedule_kind': 'once', 'run_at': scheduled, 'timezone': 'America/New_York', 'quiet_hours': quiet,
+        }
+        self.assertEqual(cron.compute_next_run(job, after_ts=scheduled + 60), stamp('2026-03-08T07:00'))
+        self.assertEqual(cron.preview_next_runs(job, now_ts=scheduled + 60, count=5), [
+            {'scheduled_for': stamp('2026-03-08T07:00'), 'local_iso': '2026-03-08T03:00:00-04:00'},
+        ])
+
+    def test_interval_preview_uses_fixed_anchor(self):
+        now = stamp('2026-01-01')
+        job = {'schedule_kind': 'interval', 'interval_seconds': 90, 'timezone': '+05:30'}
+        runs = cron.preview_next_runs(job, now_ts=now, count=3)
+        self.assertEqual([run['scheduled_for'] for run in runs], [now + 90, now + 180, now + 270])
+        self.assertEqual(runs[0]['local_iso'], '2026-01-01T05:31:30+05:30')
+        once = {'schedule_kind': 'once', 'delay_seconds': 30, 'timezone': 'UTC'}
+        self.assertEqual(len(cron.preview_next_runs(once, now_ts=now)), 1)
+
+    def test_misfire_strict_boundary_and_policy_selection(self):
+        due = stamp('2026-01-01')
+        job = {
+            'schedule_kind': 'interval', 'interval_seconds': 120, 'created_at': due - 120,
+            'next_run_at': due, 'timezone': 'UTC', 'misfire_grace_seconds': 450,
+        }
+        scheduled = cron.resolve_misfire(dict(job, misfire_policy='skip'), now_ts=due + 60)
+        self.assertEqual(scheduled, {
+            'action': 'run', 'scheduled_for': due, 'next_run_at': due + 120,
+            'trigger_source': 'scheduled', 'missed_count': 0,
+        })
+        for policy, action, selected in (('skip', 'skip', due), ('run_once', 'run', due),
+                                         ('run_latest', 'run', due + 240)):
+            with self.subTest(policy=policy):
+                decision = cron.resolve_misfire(dict(job, misfire_policy=policy), now_ts=due + 301)
+                self.assertEqual(decision, {
+                    'action': action, 'scheduled_for': selected, 'next_run_at': due + 360,
+                    'trigger_source': 'misfire', 'missed_count': 3,
+                })
+        latest = dict(job, misfire_grace_seconds=30, misfire_policy='run_latest')
+        self.assertEqual(cron.resolve_misfire(latest, now_ts=due + 271)['action'], 'missed')
+        self.assertEqual(cron.resolve_misfire(latest, now_ts=due + 270)['action'], 'run')
+        for policy in ('skip', 'run_once'):
+            self.assertEqual(cron.resolve_misfire(dict(latest, misfire_policy=policy), now_ts=due + 61)['action'], 'missed')
+
+    def test_long_backlog_and_deferred_latest_within_current_quiet_window(self):
+        due = stamp('2024-01-01')
+        now = stamp('2026-01-01')
+        job = {
+            'schedule_kind': 'cron', 'cron_expr': '* * * * *', 'next_run_at': due, 'timezone': 'UTC',
+            'misfire_grace_seconds': 120, 'misfire_policy': 'run_latest',
+        }
+        decision = cron.resolve_misfire(job, now_ts=now)
+        self.assertEqual(decision['scheduled_for'], now)
+        self.assertEqual(decision['next_run_at'], now + 60)
+        self.assertEqual(decision['missed_count'], int(now - due) // 60 - 1)
+        self.assertEqual(cron.resolve_misfire(dict(job, quiet_hours={
+            'start': '23:00', 'end': '08:00', 'action': 'defer',
+        }, next_run_at=stamp('2024-01-01T08:00')), now_ts=now)['missed_count'], 731 * 15 * 60)
+
+        due = stamp('2026-01-01T08:00')
+        job.update(cron_expr='30 23 * * *', next_run_at=due, quiet_hours={
+            'start': '23:00', 'end': '08:00', 'action': 'defer',
+        }, misfire_grace_seconds=86400)
+        decision = cron.resolve_misfire(job, now_ts=stamp('2026-01-03T23:45'))
+        self.assertEqual(decision['scheduled_for'], stamp('2026-01-03T08:00'))
+        self.assertEqual(decision['next_run_at'], stamp('2026-01-04T08:00'))
+        self.assertEqual(decision['missed_count'], 3)
+
+
+class ScheduleStoreTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.data = Path(directory.name) / 'tower'
+        patcher = patch.object(paths, 'DATA_DIR', self.data)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.now = stamp('2026-01-01')
+
+    def payload(self, **fields):
+        payload = {
+            'name': '实验数据巡检', 'schedule_kind': 'interval', 'interval_seconds': 60, 'timezone': 'UTC',
+            'target_kind': 'session_followup', 'target_config': {'session_id': 'abc-123', 'prompt': '检查数据'},
+        }
+        payload.update(fields)
+        if payload['schedule_kind'] != 'interval':
+            payload.pop('interval_seconds')
+        return payload
+
+    def test_script_optional_cwd_validation_and_normalization(self):
+        folder = self.data.parent
+        file = folder / 'not-directory'
+        file.write_text('x')
+        for value in (str(folder), '', None):
+            job = store.create_job(self.payload(target_kind='script_check',
+                target_config={'script_type':'py', 'cwd':value}, script_content='print("ok")'), now=self.now)
+            if value:
+                self.assertEqual(job['target_config']['cwd'],value)
+            else:
+                self.assertNotIn('cwd',job['target_config'])
+        for value in ('relative', str(folder/'missing'), str(file), str(folder)+'\0', 1, False):
+            with self.subTest(value=value), self.assertRaises(store.ScheduleValidationError):
+                store.create_job(self.payload(target_kind='script_check',
+                    target_config={'script_type':'py','cwd':value}, script_content='print("ok")'),now=self.now)
+
+    def test_wal_connection_and_runtime_data_dir(self):
+        job = store.create_job(self.payload(), now=self.now)
+        database = self.data / 'schedules.sqlite3'
+        with store._connection() as conn:
+            for pragma, expected in (('journal_mode', 'wal'), ('busy_timeout', 5000), ('synchronous', 1),
+                                     ('foreign_keys', 1)):
+                self.assertEqual(conn.execute(f'PRAGMA {pragma}').fetchone()[0], expected)
+        self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+        with patch.object(paths, 'DATA_DIR', self.data / 'other'):
+            self.assertIsNone(store.get_job(job['job_id']))
+        self.assertEqual(store.get_job(job['job_id']), job)
+
+    def test_crud_and_manual_runs(self):
+        job = store.create_job(self.payload(created_by_session_id='creator'), now=self.now)
+        job_id = job['job_id']
+        self.assertRegex(job_id, r'^sched_[0-9a-f]{12}$')
+        self.assertEqual(job['misfire_policy'], 'skip')
+        self.assertEqual(job['overlap_policy'], 'queue')
+        self.assertEqual(job['next_run_at'], self.now + 60)
+        self.assertEqual(store.list_jobs(session_id='abc-123', status='active'), [job])
+        self.assertEqual(store.list_jobs(session_id='creator'), [job])
+        with patch.object(store.time, 'time', return_value=self.now + 1):
+            paused = store.pause_job(job_id, reason='维护')
+        self.assertEqual((paused['status'], paused['last_error']), ('paused', '维护'))
+        self.assertEqual(store.summary_counts(), {'active': 0, 'paused': 1, 'paused_error': 0, 'running': 0})
+        changed = store.update_job(job_id, {'interval_seconds': 120, 'target_config': {'prompt': '检查新数据'}},
+                                   now=self.now + 5)
+        self.assertEqual(changed['target_config'], {'session_id': 'abc-123', 'prompt': '检查新数据'})
+        resumed = store.resume_job(job_id, now=self.now + 135)
+        self.assertEqual(resumed['next_run_at'], self.now + 240)
+        self.assertIsNone(resumed['last_error'])
+        manual = store.create_manual_run(job_id, now=self.now + 150)
+        self.assertRegex(manual['run_id'], r'^srun_[0-9a-f]{16}$')
+        self.assertEqual(manual['trigger_source'], 'manual')
+        self.assertEqual(store.list_running_runs(), [manual])
+        self.assertEqual(store.list_runs(job_id, limit=1), [manual])
+        self.assertEqual(store.summary_counts()['running'], 1)
+        self.assertEqual(store.get_job(job_id)['next_run_at'], self.now + 240)
+        self.assertTrue(store.delete_job(job_id))
+        self.assertIsNone(store.get_job(job_id))
+        self.assertIsNone(store.get_run(manual['run_id']))
+        self.assertFalse(store.delete_job(job_id))
+
+    def test_timing_defaults_validation_and_spawn_depth(self):
+        once = store.create_job(self.payload(schedule_kind='once', delay_seconds=30, spawn_depth=1), now=self.now)
+        self.assertEqual((once['run_at'], once['misfire_policy'], once['notify_policy']),
+                         (self.now + 30, 'run_once', 'always'))
+        long = store.create_job(self.payload(interval_seconds=3600), now=self.now)
+        self.assertEqual(long['misfire_policy'], 'run_latest')
+        for fields in (
+            {'name': ' '}, {'name': '中' * 121}, {'enabled': 1}, {'interval_seconds': 59},
+            {'interval_seconds': 31536001}, {'timezone': 'invalid/zone'}, {'misfire_policy': 'repeat'},
+            {'overlap_policy': 'cancel_prev'}, {'notify_policy': 'invalid'}, {'spawn_depth': 1},
+            {'schedule_kind': 'once', 'delay_seconds': 5, 'spawn_depth': 2},
+            {'schedule_kind': 'once', 'run_at': self.now - 60}, {'schedule_kind': 'once', 'run_at': float('nan')},
+            {'schedule_kind': 'once', 'run_at': self.now + 1, 'delay_seconds': 10},
+            {'schedule_kind': 'cron', 'cron_expr': '0 0 31 FEB *'},
+            {'target_config': {'session_id': 'abc-123', 'prompt': ' '}},
+            {'target_config': {'session_id': '../abc-123', 'prompt': 'ok'}},
+            {'target_kind': 'new_session', 'target_config': {'host': 'invalid', 'cwd': str(self.data), 'prompt': 'ok'}},
+            {'target_kind': 'new_session', 'target_config': {'host': 'codex', 'cwd': 'relative', 'prompt': 'ok'}},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(store.ScheduleValidationError) as err:
+                store.create_job(self.payload(**fields), now=self.now)
+            self.assertEqual(err.exception.status, 400)
+        with self.assertRaises(store.ScheduleValidationError):
+            store.update_job(once['job_id'], {'schedule_kind': 'interval', 'interval_seconds': 60}, now=self.now)
+        past = store.create_job(self.payload(schedule_kind='once', run_at=self.now - 59), now=self.now)
+        self.assertEqual(past['next_run_at'], self.now - 59)
+        iso = store.create_job(self.payload(schedule_kind='once', run_at='2026-01-01T08:01:00', timezone='Asia/Shanghai'),
+                               now=self.now)
+        self.assertEqual(iso['run_at'], self.now + 60)
+        for host in ('codex', 'claude', 'antigravity', 'trae'):
+            new = self.payload(target_kind='new_session', target_config={'host': host, 'cwd': str(self.data), 'prompt': 'ok'})
+            self.assertEqual(store.validate_job_payload(new)['target_config']['host'], host)
+
+    def test_managed_script_validation_io_and_cleanup(self):
+        config = {
+            'script_type': 'python', 'condition': 'stdout_regex', 'pattern': '告警|FAIL',
+            'timeout_seconds': 600, 'script_content': 'print("测试")\n',
+            'escalate_target': {'target_kind': 'session_followup',
+                                'target_config': {'session_id': 'abc-123', 'prompt': '分析异常'}},
+        }
+        job = store.create_job(self.payload(target_kind='script_check', target_config=config, overlap_policy='cancel_prev'),
+                               now=self.now)
+        job_id = job['job_id']
+        file = self.data / 'schedules' / 'scripts' / job_id / 'check.py'
+        self.assertEqual(job['notify_policy'], 'on_trigger')
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o700)
+        self.assertEqual(store.read_managed_script(job_id, 'py'), config['script_content'])
+        self.assertEqual(store.get_job(job_id, include_script=True)['script_content'], config['script_content'])
+        self.assertNotIn('script_content', store.get_job(job_id)['target_config'])
+        shell = store.write_managed_script(job_id, 'sh', 'x' * (128 * 1024))
+        self.assertEqual(shell.stat().st_size, 128 * 1024)
+        with self.assertRaises(store.ScheduleValidationError):
+            store.write_managed_script(job_id, 'sh', '中' * (128 * 1024))
+        for invalid in (dict(config, timeout_seconds=4), dict(config, timeout_seconds=601), dict(config, pattern='['),
+                        dict(config, condition='stdout_regex', pattern=None), dict(config, condition='bad'),
+                        dict(config, escalate_target={'target_kind': 'script_check', 'target_config': config})):
+            with self.subTest(invalid=invalid), self.assertRaises(store.ScheduleValidationError):
+                store.create_job(self.payload(target_kind='script_check', target_config=invalid), now=self.now)
+        self.assertTrue(store.delete_job(job_id))
+        self.assertFalse(file.parent.exists())
+
+    def test_script_rejects_traversal_and_symlink(self):
+        for bad in ('../escape', 'sched_aabbccddeeff/../x', 'sched_aabbccddEEFF', 'sched_aabbccddeeff\n'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(store.ScheduleValidationError):
+                    store.write_managed_script(bad, 'sh', 'x')
+                with self.assertRaises(store.ScheduleValidationError):
+                    store.read_managed_script(bad, 'sh')
+                with self.assertRaises(store.ScheduleValidationError):
+                    store.delete_managed_scripts(bad)
+        outside = self.data.parent / 'other-dir'
+        outside.mkdir()
+        marker = outside / 'check.sh'
+        marker.write_text('outside', encoding='utf-8')
+        file = store.write_managed_script('sched_aabbccddeeff', 'sh', 'inside')
+        file.unlink()
+        file.symlink_to(marker)
+        with self.assertRaises(store.ScheduleValidationError):
+            store.read_managed_script('sched_aabbccddeeff', 'sh')
+        store.write_managed_script('sched_aabbccddeeff', 'sh', 'updated')
+        self.assertFalse(file.is_symlink())
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'outside')
+        job_link = file.parent.with_name('sched_001122334455')
+        job_link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(store.ScheduleValidationError):
+            store.write_managed_script(job_link.name, 'sh', 'blocked')
+        with self.assertRaises(store.ScheduleValidationError):
+            store.delete_managed_scripts(job_link.name)
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'outside')
+
+    def test_claim_atomic_under_concurrency_and_database_uniqueness(self):
+        job = store.create_job(self.payload(), now=self.now)
+        due = self.now + 60
+        gate = threading.Barrier(10)
+
+        def claim():
+            gate.wait(timeout=5)
+            return store.claim_due_jobs(due)
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(lambda _: claim(), range(10)))
+        claimed = [run for runs, _ in results for _, run in runs]
+        self.assertEqual(len(claimed), 1)
+        self.assertFalse(any(recorded for _, recorded in results))
+        self.assertEqual(store.list_runs(job['job_id']), claimed)
+        self.assertEqual(store.get_job(job['job_id'])['next_run_at'], due + 60)
+        with store._connection(write=True) as conn:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("""
+                    INSERT INTO schedule_runs(run_id, job_id, scheduled_for, trigger_source, idempotency_key, status, started_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, ('srun_0000000000000000', job['job_id'], due, 'misfire', claimed[0]['idempotency_key'], 'running', due))
+
+    def test_claim_records_misses_and_overlaps_then_advances(self):
+        missed = store.create_job(self.payload(schedule_kind='once', delay_seconds=1, misfire_grace_seconds=60),
+                                  now=self.now)
+        skipped = store.create_job(self.payload(), now=self.now)
+        claimed, records = store.claim_due_jobs(self.now + 180)
+        self.assertFalse(claimed)
+        self.assertEqual({job['job_id']: run['status'] for job, run in records},
+                         {missed['job_id']: 'missed', skipped['job_id']: 'skipped'})
+        missed = store.get_job(missed['job_id'])
+        self.assertEqual((missed['status'], missed['enabled'], missed['next_run_at']), ('completed', False, None))
+        job = store.create_job(self.payload(overlap_policy='skip'), now=self.now + 180)
+        claimed, records = store.claim_due_jobs(self.now + 240)
+        self.assertEqual(len(claimed), 2)
+        self.assertEqual(records, [])
+        claimed, records = store.claim_due_jobs(self.now + 300)
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(records[0][0]['job_id'], job['job_id'])
+        self.assertEqual(records[0][1]['status'], 'skipped')
+        self.assertIsNotNone(records[0][1]['finished_at'])
+
+    def test_claim_rolls_back_next_run_when_ledger_write_fails(self):
+        job = store.create_job(self.payload(), now=self.now)
+        with patch.object(store, '_insert', side_effect=sqlite3.OperationalError('insert failed')):
+            with self.assertRaises(sqlite3.OperationalError):
+                store.claim_due_jobs(job['next_run_at'])
+        self.assertEqual(store.get_job(job['job_id']), job)
+        self.assertEqual(store.list_runs(job['job_id']), [])
+        self.assertEqual(len(store.claim_due_jobs(job['next_run_at'])[0]), 1)
+
+    def test_failure_pause_idempotent_finish_and_resume_reset(self):
+        job = store.create_job(self.payload(max_consecutive_failures=2), now=self.now)
+        job_id = job['job_id']
+        first = store.create_manual_run(job_id, now=self.now + 1)
+        store.update_run(first['run_id'], request_id='request', target_session_id='target')
+        result = store.finish_run(first['run_id'], status='failed', error='first', now=self.now + 2)
+        self.assertEqual(result['request_id'], 'request')
+        self.assertEqual(result['duration_ms'], 1000)
+        self.assertFalse(result['auto_paused'])
+        again = store.finish_run(first['run_id'], status='failed', error='retry result', now=self.now + 3)
+        self.assertEqual(again['error'], 'first')
+        self.assertEqual(store.get_job(job_id)['consecutive_failures'], 1)
+        second = store.create_manual_run(job_id, now=self.now + 3)
+        result = store.finish_run(second['run_id'], status='failed', error='second', now=self.now + 4)
+        self.assertTrue(result['auto_paused'])
+        paused = store.get_job(job_id)
+        self.assertEqual((paused['status'], paused['enabled'], paused['last_error']), ('paused_error', False, 'second'))
+        self.assertEqual(store.summary_counts()['paused_error'], 1)
+        restored = store.resume_job(job_id, now=self.now + 121)
+        self.assertEqual(restored['next_run_at'], self.now + 180)
+        self.assertEqual((restored['status'], restored['consecutive_failures'], restored['last_error']), ('active', 0, None))
+        failure = store.create_manual_run(job_id, now=self.now + 122)
+        store.finish_run(failure['run_id'], status='failed', error='reset by success', now=self.now + 123)
+        success = store.create_manual_run(job_id, now=self.now + 124)
+        store.finish_run(success['run_id'], status='triggered', triggered_condition=True, now=self.now + 125)
+        self.assertEqual(store.get_job(job_id)['consecutive_failures'], 0)
+        self.assertEqual(store.get_job(job_id)['last_run_status'], 'triggered')
+
+    def test_once_completes_after_scheduled_finish_but_not_after_trial(self):
+        job = store.create_job(self.payload(schedule_kind='once', delay_seconds=25), now=self.now)
+        job_id = job['job_id']
+        manual = store.create_manual_run(job_id, now=self.now + 1)
+        store.finish_run(manual['run_id'], status='succeeded', now=self.now + 2)
+        self.assertEqual(store.get_job(job_id)['status'], 'active')
+        claimed, _ = store.claim_due_jobs(self.now + 25)
+        claimed_job, run = claimed[0]
+        self.assertIsNone(claimed_job['next_run_at'])
+        self.assertEqual(claimed_job['status'], 'active')
+        self.assertEqual(store.claim_due_jobs(self.now + 25), ([], []))
+        store.finish_run(run['run_id'], status='succeeded', summary='done', now=self.now + 28)
+        job = store.get_job(job_id)
+        self.assertEqual((job['status'], job['enabled'], job['last_run_status']), ('completed', False, 'succeeded'))
+        self.assertEqual(store.get_run(run['run_id'])['summary'], 'done')
+        self.assertEqual(store.list_running_runs(), [])
+        with self.assertRaises(store.ScheduleValidationError):
+            store.resume_job(job_id, now=self.now + 30)
+        job = store.update_job(job_id, {'delay_seconds': 10}, now=self.now + 30)
+        self.assertEqual(job['status'], 'paused')
+        self.assertEqual(store.resume_job(job_id, now=self.now + 31)['next_run_at'], self.now + 40)
+
+    def test_rescheduled_once_stays_active_until_both_claimed_runs_finish(self):
+        job = store.create_job(self.payload(schedule_kind='once', delay_seconds=5), now=self.now)
+        job_id = job['job_id']
+        first = store.claim_due_jobs(self.now + 5)[0][0][1]
+        store.update_job(job_id, {'delay_seconds': 5}, now=self.now + 6)
+        second = store.claim_due_jobs(self.now + 11)[0][0][1]
+        store.finish_run(first['run_id'], status='succeeded', now=self.now + 12)
+        self.assertEqual(store.get_job(job_id)['status'], 'active')
+        store.finish_run(second['run_id'], status='succeeded', now=self.now + 13)
+        self.assertEqual(store.get_job(job_id)['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1476,6 +1476,47 @@ class FeishuService:
         self.board.bump_event_seq()
         return {'ok': True, 'status': self.status()}
 
+    def send_schedule_notice(self, job, run, *, auto_paused=False, quiet_silent=False, target_url=None) -> str:
+        """Send a schedule result without allowing notification failures to stop the scheduler."""
+        if quiet_silent:
+            return 'suppressed_quiet'
+        try:
+            policy = job.get('notify_policy', 'always')
+            status = run.get('status')
+            paused = bool(auto_paused) or status == 'auto_paused'
+            error_result = status in ('failed', 'missed')
+            if policy == 'never':
+                return 'skipped'
+            if not paused:
+                if policy == 'on_error' and not error_result:
+                    return 'skipped'
+                if policy == 'on_trigger' and not (error_result or status == 'triggered'
+                                                   or run.get('triggered_condition')):
+                    return 'skipped'
+                if policy == 'always' and status == 'skipped':
+                    return 'skipped'
+                if policy not in ('always', 'on_error', 'on_trigger'):
+                    return 'skipped'
+            with self._lock:
+                channel = self._ready_channel() if self._settings.get('enabled') else None
+            if channel is None:
+                return 'disabled'
+            sid = run.get('target_session_id')
+            data = {key: run.get(key) for key in ('status', 'scheduled_for', 'trigger_source',
+                    'duration_ms', 'exit_code', 'summary', 'error', 'stdout_tail', 'stderr_tail')}
+            data.update(job_id=job.get('job_id'), job_name=job.get('name'),
+                        target_kind=job.get('target_kind'), next_run_at=job.get('next_run_at'),
+                        session_id=sid, auto_paused=paused,
+                        url=target_url if target_url is not None else
+                        session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))
+            channel.deliver(Notice('schedule', data), idempotency_key='sched:%s' % run['run_id'])
+            return 'sent'
+        except Exception as exc:
+            reason = re.sub(r'(?i)(access_token|app_secret|refresh_token)([\"\']?\s*[:=]\s*[\"\']?)[^\s\"\',}]+',
+                            r'\1\2***', scrub(exc, 200))
+            log.warning('schedule notice failed: %s', reason)
+            return 'failed'
+
     def send_test_card(self, overrides=None):
         """Send an interactive test (or email ``确认是我`` bind) card."""
         overrides = dict(overrides or {})

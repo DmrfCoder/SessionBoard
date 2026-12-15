@@ -23,6 +23,7 @@ from tatai.web.handlers.followups import FollowupHandlers
 from tatai.web.handlers.peers import PeerHandlers
 from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
+from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.shares import ShareHandlers
 from tatai.web.handlers.teams import TeamHandlers
@@ -266,7 +267,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
-        denied = authorize_request(method, path, principal, self._auth_enforce())
+        schedule_api = path == '/api/schedules' or path.startswith('/api/schedules/')
+        denied = authorize_request(method, path, principal, schedule_api or self._auth_enforce())
         if denied is not None:
             self.send_auth_error(denied)
             return False
@@ -303,7 +305,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

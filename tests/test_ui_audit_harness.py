@@ -46,6 +46,36 @@ class BoardAuditTest(unittest.TestCase):
         self.assertEqual(status, expected_status, raw)
         return json.loads(raw)
 
+    def test_schedules_scenario_real_api_lifecycle_and_script_execution(self):
+        fixture = self.board.seed_scenario('schedules')
+        self.assertEqual(self.board.seed_scenario('schedules'), fixture)
+        jobs = self.get_json('/api/schedules')['jobs']
+        self.assertEqual({job['job_id'] for job in jobs}, {fixture['job'],fixture['script_job']})
+        detail = self.get_json('/api/schedules/'+fixture['job'])
+        self.assertEqual(detail['runs'][0]['target_session_id'],fixture['session'])
+        self.assertEqual(detail['runs'][0]['status'],'succeeded')
+        preview=self.post_json('/api/schedules/preview',{'schedule_kind':'interval','interval_seconds':60},expected_status=200)
+        self.assertTrue(preview['next_runs'])
+        created=self.post_json('/api/schedules',{'name':'UI 创建测试','schedule_kind':'once','delay_seconds':3600,
+            'target_kind':'session_followup','target_config':{'session_id':fixture['session'],'prompt':'汇总'},
+            'notify_policy':'never'},expected_status=201)['job']
+        base='/api/schedules/'+created['job_id']
+        paused=self.post_json(base+'/pause',{},expected_status=200)['job']
+        self.assertEqual(paused['status'],'paused')
+        self.assertEqual(self.post_json(base+'/resume',{},expected_status=200)['job']['status'],'active')
+        launched=self.post_json('/api/schedules/'+fixture['script_job']+'/run-now',{},expected_status=202)
+        run_id=launched['run']['run_id']
+        end=time.monotonic()+8
+        while time.monotonic()<end:
+            runs=self.get_json('/api/schedules/'+fixture['script_job']+'/runs')['runs']
+            run=next(r for r in runs if r['run_id']==run_id)
+            if run['status']!='running':break
+            time.sleep(0.05)
+        self.assertEqual(run['status'],'succeeded',run)
+        self.assertIn('isolated schedule check',run['stdout_tail'])
+        self.assertEqual(self.post_json(base+'/delete',{},expected_status=200)['deleted'],True)
+        self.assertNotIn(created['job_id'],{j['job_id'] for j in self.get_json('/api/schedules')['jobs']})
+
     def test_codex_followup_records_referenced_context_and_presents_clean_message(self):
         history = '被引用会话独有的历史答复'
         ref = self.board.seed_single_session(title='引用来源', messages=[

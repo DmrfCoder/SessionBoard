@@ -15,6 +15,8 @@ Smooth transition rule:
 - Once configured via ``PUT /api/permissions``, every endpoint's tier is validated
   against that endpoint's ``capabilities()['permission_tiers']``.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 import errno
 from http.server import HTTPServer
 import json
@@ -37,6 +39,7 @@ FORMAT_VERSION = 1
 MAX_TTL_SECONDS = 7 * 24 * 3600
 
 _UNSET = object()
+_scheduled_launch = ContextVar('scheduled_session_launch', default=False)
 
 TIER_OPTIONS = (
     {
@@ -323,6 +326,8 @@ class PermissionSettings:
         allowed = self.allowed_tiers(endpoint)
         if allowed == (approval_policy.HOST,):
             return approval_policy.HOST
+        if session_id is None and _scheduled_launch.get() and approval_policy.TURBO in allowed:
+            return approval_policy.TURBO
         with self._lock:
             if session_id and session_id in self._session_overrides:
                 override = self._session_overrides[session_id]
@@ -589,20 +594,42 @@ def is_team_worker_session(session_id):
         return False
 
 
+@contextmanager
+def scheduled_session_launch():
+    """Scope first-turn permissions to this scheduler launch before a session ID exists."""
+    token = _scheduled_launch.set(True)
+    try:
+        yield
+    finally:
+        _scheduled_launch.reset(token)
+
+
+def is_scheduled_turn_active(board, session_id):
+    """True only while the scheduler owns this session's unattended turn."""
+    engine = getattr(board, 'schedule_engine', None)
+    active = getattr(engine, 'is_session_scheduled_active', None)
+    if not session_id or not callable(active) or active(session_id) is not True:
+        return False
+    with board.lock:
+        return not bool((board.followups.get(session_id) or {}).get('guest_tool_policy'))
+
+
 def effective_tier(board, session_id, *, task=None, endpoint=None):
     """Compute the effective permission tier for `session_id` on `board`.
 
-    Team workers always run turbo: the board's interactive tier is for sessions a person drives,
-    and an approval nobody is watching for only stalls the team until its step times out.
+    Team workers and unattended scheduled turns use Turbo on configurable endpoints.
     """
     ep = endpoint if endpoint in approval_model.ENDPOINTS else effective_endpoint(board, session_id, task=task)
     perms = board_permissions(board)
-    if perms.allowed_tiers(ep) != (approval_policy.HOST,) and is_team_worker_session(session_id):
+    if approval_policy.TURBO in perms.allowed_tiers(ep) and (
+        is_team_worker_session(session_id) or is_scheduled_turn_active(board, session_id)
+    ):
         return approval_policy.TURBO
     return perms.effective_tier_for(ep, session_id)
 
 
 __all__ = [
+    'is_scheduled_turn_active',
     'is_team_worker_session',
     'APPROVALS_FILENAME',
     'PERMISSIONS_FILENAME',

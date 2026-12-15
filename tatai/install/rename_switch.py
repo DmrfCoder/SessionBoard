@@ -230,12 +230,14 @@ _PYTHON_IDENTITY_KEYS = (
 )
 
 _READ_SESSION_SCRIPT = 'scripts/read_session.py'
+_TOWER_SCHEDULE_SCRIPT = 'scripts/tower_schedule.py'
 
 # Top-level runtime helper scripts carrying default data directory / env var constants.
 _TOP_LEVEL_SCRIPT_PATHS = (
     'scripts/run-python.sh',
     'scripts/trae_hook_client.py',
     _READ_SESSION_SCRIPT,
+    _TOWER_SCHEDULE_SCRIPT,
 )
 
 # Relative paths of legacy plugin hook clients (kept for callers/tests inspecting legacy layout).
@@ -261,6 +263,7 @@ def _plugin_dir_specs_for_target(target_spec):
                 'scripts/relay_launcher.py',
                 'scripts/run-python.sh',
                 _READ_SESSION_SCRIPT,
+                _TOWER_SCHEDULE_SCRIPT,
                 '.mcp.json',
             ),
             'manifest_rewrites': (
@@ -280,6 +283,7 @@ def _plugin_dir_specs_for_target(target_spec):
                 'scripts/claude_hook_client.py',
                 'scripts/run-python.sh',
                 _READ_SESSION_SCRIPT,
+                _TOWER_SCHEDULE_SCRIPT,
             ),
             'manifest_rewrites': (
                 (
@@ -297,6 +301,7 @@ def _plugin_dir_specs_for_target(target_spec):
                 'scripts/antigravity_hook_client.py',
                 'scripts/run-python.sh',
                 _READ_SESSION_SCRIPT,
+                _TOWER_SCHEDULE_SCRIPT,
                 'sidecars/app_bridge/bridge_client.py',
             ),
             'manifest_rewrites': (
@@ -562,7 +567,7 @@ def _rewrite_plugin_client_text(source, profile, *, from_spec=None):
 
 
 def _rewrite_runtime_helper(path, source, profile, from_spec):
-    if path == _READ_SESSION_SCRIPT:
+    if path in (_READ_SESSION_SCRIPT, _TOWER_SCHEDULE_SCRIPT):
         # This client probes all identities. Only change its preferred profile directory.
         spec = IDENTITY_PROFILES[profile]
         data_dir = f"{spec['DATA_DIR_PARENT']}/{spec['DATA_DIR_NAME']}"

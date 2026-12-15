@@ -72,6 +72,7 @@ from tatai.web.auth import (
 )
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import load_custom_titles, load_ui_preferences, save_ui_preferences, set_custom_session_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
@@ -94,6 +95,10 @@ FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|remove|wait-promote|wait-cancel|settings)$')
+SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
+SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
+SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|run-now)')
+SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -2273,6 +2278,10 @@ def route(handler, routes, path):
 
 
 GET_ROUTES = [
+    (lambda path: path == '/api/schedules', ScheduleHandlers.get_schedule_jobs),
+    (lambda path: path == '/api/schedules/runs', ScheduleHandlers.get_schedule_runs),
+    (SCHEDULE_RUNS_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_runs),
+    (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_job),
     (lambda path: path == '/api/worktrees', worktree.get_worktrees),
     (lambda path: WORKTREE_GET_PATH_RE.fullmatch(path), worktree.get_session_worktree),
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
@@ -2340,6 +2349,10 @@ GET_ROUTES = [
 
 
 POST_ROUTES = [
+    (lambda path: path == '/api/schedules/preview', ScheduleHandlers.post_schedule_preview),
+    (lambda path: path == '/api/schedules', ScheduleHandlers.post_schedule_job),
+    (SCHEDULE_CANCEL_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_cancel_run),
+    (SCHEDULE_ACTION_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_action),
     (lambda path: path == '/api/worktrees/preflight', worktree.post_preflight),
     (lambda path: path == '/api/worktrees/preference', worktree.post_preference),
     (lambda path: path == '/api/worktrees/settings', worktree.post_settings),
@@ -2405,6 +2418,7 @@ POST_ROUTES = [
 
 
 PUT_ROUTES = [
+    (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.put_schedule_job),
     (lambda path: path == '/api/permissions', put_permissions),
     (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),

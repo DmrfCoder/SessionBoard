@@ -21,6 +21,7 @@ function renderDraft(){
   if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
+  if($('session-schedule-btn'))$('session-schedule-btn').hidden=true;
   if($('team-mode-btn'))$('team-mode-btn').hidden=true;
   if($('team-mention-menu'))$('team-mention-menu').hidden=true;
   if($('final-only-btn'))$('final-only-btn').hidden=true;

@@ -177,3 +177,51 @@ class GatewaySubpathTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScheduleRemoteWhitelistTests(unittest.TestCase):
+    JOB = 'sched_0123456789ab'
+    RUN = 'srun_0123456789abcdef'
+
+    def operations(self):
+        base = '/api/schedules'
+        job = base + '/' + self.JOB
+        return [('GET', base, 0), ('GET', base+'/runs', 0), ('GET', job, 0), ('GET', job+'/runs', 0),
+                ('POST', base, 256*1024), ('POST', base+'/preview', 16*1024), ('PUT', job, 256*1024),
+                *[('POST', job+'/'+action, 4*1024) for action in ('delete','pause','resume','run-now')],
+                ('POST',base+'/runs/'+self.RUN+'/cancel',4*1024)]
+
+    def test_all_twelve_routes_allow_owner_and_deny_share(self):
+        from tatai.remote.routes import check_request, check_share_request
+        from types import SimpleNamespace
+        for method,path,limit in self.operations():
+            for mode in ('read','interact'):
+                with self.subTest(method=method,path=path,mode=mode):
+                    headers=[('content-type','application/json')] if limit else []
+                    self.assertTrue(check_request(method,path,headers,limit,{}).allowed)
+                    result=check_share_request(method,path,headers,limit,SimpleNamespace(session_id=SID,mode=mode))
+                    self.assertFalse(result.allowed);self.assertEqual(result.status,403)
+
+    def test_ids_methods_queries_and_body_limits(self):
+        from tatai.remote.routes import check_request
+        def status(method,path,headers=(),length=0):
+            return check_request(method,path,headers,length,{}).status
+        base='/api/schedules'
+        self.assertEqual(status('GET',base+'?session_id='+SID+'&status=active'),0)
+        self.assertEqual(status('GET',base+'/'+self.JOB+'?include_script=true&limit=200'),0)
+        for query in ('status=running','session_id=bad','limit=1','status=active&status=paused'):
+            self.assertEqual(status('GET',base+'?'+query),400)
+        for query in ('limit=-1','limit=x','include_script=yes','unknown=1'):
+            self.assertEqual(status('GET',base+'/'+self.JOB+'?'+query),400)
+        for bad in ('sched_0123456789a','sched_0123456789AB','sched_0123456789ab0','../'+self.JOB):
+            self.assertEqual(status('GET',base+'/'+bad),403)
+        self.assertEqual(status('POST',base+'/runs/srun_0123456789abcdeg/cancel'),403)
+        for method in ('DELETE','PATCH','HEAD'):
+            self.assertEqual(status(method,base+'/'+self.JOB),403)
+        for method,path,limit in self.operations():
+            if limit:
+                self.assertEqual(status(method,path,[('content-type','application/json')],limit+1),413)
+                self.assertEqual(status(method,path,[('content-type','text/plain')],2),415)
+                self.assertEqual(status(method,path+'?unexpected=1',[('content-type','application/json')],2),400)
+            else:
+                self.assertEqual(status(method,path,length=1),400)

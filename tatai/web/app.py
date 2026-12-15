@@ -148,15 +148,19 @@ def serve():
         updater = runtime_updater.board_runtime_updater(board)
         updater.start_background_loop()
         try:
+            board.start_scheduler()
             board.serve_forever(poll_interval=0.2)
         finally:
             try:
-                updater.stop_background_loop()
+                board.stop_scheduler()
             finally:
                 try:
-                    board.approvals.close()
+                    updater.stop_background_loop()
                 finally:
                     try:
-                        board.stop_feishu()
+                        board.approvals.close()
                     finally:
-                        board.stop_relay()
+                        try:
+                            board.stop_feishu()
+                        finally:
+                            board.stop_relay()

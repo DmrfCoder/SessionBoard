@@ -91,6 +91,34 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
             self.assertTrue((plugin / skill).is_file())
             self.assertTrue(os.access(plugin / 'scripts/run-python.sh', os.X_OK))
 
+    def test_schedule_skill_is_identical_across_plugins_and_staged_for_tower(self):
+        relative = 'scripts/tower_schedule.py'
+        skill = 'skills/tower-schedule/SKILL.md'
+        source = (self.repo_copy / relative).read_bytes()
+        names = ('session-board', 'session-board-antigravity', 'session-board-claude')
+        for name in names:
+            plugin = self.repo_copy / 'plugins' / name
+            self.assertEqual((plugin / relative).read_bytes(), source)
+            self.assertEqual((plugin / skill).read_bytes(), (self.repo_copy / 'plugins/session-board' / skill).read_bytes())
+
+        result = rename_switch.apply_identity_profile(self.repo_copy, profile='tower')
+        self.assertEqual(result['alignment']['profile'], 'tower')
+        expected = source.replace(b"DEFAULT_DATA_DIR = '.codex/session-board-ui'",
+                                  b"DEFAULT_DATA_DIR = 'Library/Application Support/Tower'")
+        self.assertEqual((self.repo_copy / relative).read_bytes(), expected)
+        bundle = self.tmp / 'bundle-plugins'
+        installed = self.tmp / 'runtime' / 'plugins'
+        app_installer.assemble_bundle_plugins(self.repo_copy, bundle)
+        manifest = json.loads((bundle / 'plugins-manifest.json').read_text(encoding='utf-8'))
+        app_installer.stage_bundle_plugins(bundle, installed, manifest)
+        codex = json.loads((installed / 'tower/.codex-plugin/plugin.json').read_text(encoding='utf-8'))
+        self.assertEqual(codex['skills'], './skills/')
+        for name in ('tower', 'tower-antigravity', 'tower-claude'):
+            plugin = installed / name
+            self.assertEqual((plugin / relative).read_bytes(), expected)
+            self.assertTrue((plugin / skill).is_file())
+            self.assertTrue(os.access(plugin / 'scripts/run-python.sh', os.X_OK))
+
     def test_switch_to_tatai_aligns_python_swift_plugins_and_reverts_byte_for_byte(self):
         # 1. Start aligned on legacy profile.
         before = rename_switch.verify_identity_alignment(self.repo_copy, expected_profile='legacy')
@@ -190,7 +218,7 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
                 p = tatai_dir / rel
                 self.assertTrue(p.is_file(), str(p))
                 text = p.read_text(encoding='utf-8')
-                if rel == 'scripts/read_session.py':
+                if rel in ('scripts/read_session.py', 'scripts/tower_schedule.py'):
                     self.assertIn("DEFAULT_DATA_DIR = 'Library/Application Support/Tatai'", text)
                     self.assertIn('.codex/session-board-ui', text)
                     self.assertIn('BOARD_DATA_DIR', text)
