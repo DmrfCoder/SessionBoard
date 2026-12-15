@@ -1055,8 +1055,32 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
   // G15: TRAE composer capability boundary
   scope.draft = null;
   scope.selected = 'trae-1';
-  scope.renderComposer({session_id: 'trae-1', provider: 'trae', status: 'completed'});
-  assert.match(controls.get('followup-state').textContent, /在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作/);
+  const trae = {session_id: 'trae-1', provider: 'trae', status: 'completed'};
+  const send = controls.get('send'), state = controls.get('followup-state');
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, false);
+  assert.equal(send.dataset.mode, 'send');
+  assert.match(state.textContent, /追问将在 TRAE 原对话中执行/);
+  assert.equal(controls.get('model-select').disabled, true);
+  assert.equal(controls.get('effort-select').disabled, true);
+
+  scope.followup = {status: 'completed', confirmation_pending: true};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, true);
+  assert.equal(controls.get('confirmation-review').hidden, false);
+  scope.followup = {status: 'waiting_session', notice: '等待原生通道投递'};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, true);
+  assert.equal(state.textContent, '等待原生通道投递');
+  scope.followup = {status: 'failed', error: '原对话离线'};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, false);
+  assert.equal(state.textContent, '原对话离线');
+  scope.renderComposer({...trae, status: 'running'});
+  assert.equal(send.dataset.mode, 'interrupt');
+  assert.equal(send.disabled, false);
+  assert.equal(send.textContent, '停止');
+  scope.followup = null;
 
   // G16: Question card isOther validation, custom focus, submission, and autoResolutionMs deadline hint
   scope.questionGroups = [{

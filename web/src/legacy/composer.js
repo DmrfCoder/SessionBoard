@@ -1049,12 +1049,15 @@ function renderComposer(task){
     state.textContent=stopNotice||(isFollowupError?(activeFollowup.error||activeFollowup.notice):'')||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
     renderClaudeComposer(task,action);
   }else if(trae){
-    const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
+    const submitting=composerSubmitBusy(task.session_id);
+    const active=task.status!=='completed'||waiting||confirmationPendingForComposer();
+    const actionBusy=running?!!stopAction?.busy:!!submitting;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
-    action.disabled=running?!!(stopAction?.busy||stopAction?.requested):true;
-    action.classList.toggle('is-action-busy',!!stopAction?.busy);
-    action.textContent=stopAction?.busy?stopAction.label:running?(stopAction?.requested?'正在停止…':'停止'):'发送';
+    action.disabled=running?!!(stopAction?.busy||stopAction?.requested):active||submitting;
+    action.classList.toggle('is-action-busy',actionBusy);
+    action.setAttribute('aria-busy',String(actionBusy));
+    action.textContent=running?(stopAction?.busy?stopAction.label:stopAction?.requested?'正在停止…':'停止'):(submitting?'发送中…':'发送');
     action.title=running?'将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 内同步停止）':'';
     $('prompt').placeholder=running?'任务正在执行，可点击右侧「停止」重置看板状态…':'输入消息，继续追问…';
     $('model-select').disabled=true;
@@ -1063,15 +1066,17 @@ function renderComposer(task){
     $('settings-panel').hidden=true;
     $('settings-toggle').hidden=true;
     $('settings-toggle').disabled=false;
-    $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
-    $('relay-state').title='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作';
+    $('relay-state').textContent='TRAE · 原对话';
+    $('relay-state').title='追问在 TRAE 原对话中执行，沿用该对话的模型与思考深度';
     $('relay-state').className='relay-state connected';
     $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError);
     if(running)state.textContent='在 TRAE 原对话中执行追问；任务正在运行，停止、批准与模型切换请在 TRAE 内操作。';
-    else if(activeFollowup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 原对话领取；停止与模型切换请在 TRAE 内操作。';
-    else state.textContent='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作。';
+    else if(submitting)state.textContent='正在提交 TRAE 追问…';
+    else if(waiting)state.textContent=activeFollowup.notice||'追问已登记，等待投递到 TRAE 原对话。';
+    else if(isFollowupError)state.textContent=activeFollowup.error||activeFollowup.notice||'TRAE 追问失败，请重试。';
+    else state.textContent='追问将在 TRAE 原对话中执行，沿用原对话的模型与思考深度。';
   }else if(claude||agy){
     const hostLabel=agy?'Antigravity':'Claude';
     if(agy&&!antigravityUsesCli()){
@@ -1174,7 +1179,7 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
   const visible=()=>selected===id&&composerEpoch()===epoch;
   if(!id||composerEpoch()!==epoch||previous?.busy)return;
   if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&current?.integrator?.status!=='deploying'&&!current?.team?.enabled&&
-    !hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
+    current?.provider!=='trae'&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
     reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
     return
   }

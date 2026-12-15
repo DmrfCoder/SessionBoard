@@ -414,6 +414,113 @@ test('追问立即进入轻发送态，A 会话的 POST 与后续 GET 均可和 
   await tick();
 });
 
+test('TRAE 点击和回车追问、202 回执、失败重试及只读访客守卫', async () => {
+  const {ctx, get, requests} = composerFixture();
+  const task = {session_id: 'A', status: 'completed', provider: 'trae'};
+  let nextId = 0;
+  Object.assign(ctx, {
+    tasks: [task], followup: null, draft: null, quote: null, pendingPhotos: [],
+    hookQueuedProvider: () => false, selectedProvider: () => 'trae',
+    newRequestId: () => 'trae-req-' + (++nextId),
+    hostIcon: () => element('span'), providerName: () => 'TRAE',
+    currentApprovalAttempt: () => null, questionGroups: [],
+    renderSettings() {}, renderAntigravityTransportControl() {}, syncSettingChips() {}, localBoard: () => true,
+    modelCatalog: [], chosenModel: '', chosenEffort: '', settingsSignature: '',
+    promptDrafts: {save() {}}, renderPendingPhotos() {},
+    conversationScroller: {latest() {}}, conversationIsRunning: () => false,
+    window: {}, addEventListener() {},
+    showTask: () => ctx.renderComposer(task),
+  });
+  ctx.document.createTextNode = textContent => ({textContent});
+  vm.runInContext(legacy('composer-bindings.js', 'viewport-bindings.js'), ctx);
+  const send = get('send'), prompt = get('prompt');
+  const submit = () => get('form').dispatchEvent({type: 'submit', preventDefault() {}});
+  const enter = () => prompt.dispatchEvent({type: 'keydown', key: 'Enter', preventDefault() {}});
+  get('form').requestSubmit = submit;
+
+  ctx.showTask();
+  // Exercise the request boundary even if the composer retained stale settings.
+  ctx.chosenModel = 'stale-model';
+  ctx.chosenEffort = 'high';
+  prompt.value = '继续检查';
+  submit();
+  assert.equal(send.disabled, true);
+  assert.equal(send.textContent, '发送中…');
+  assert.equal(send.attributes.get('aria-busy'), 'true');
+  prompt.value = '等待时保留的草稿';
+  enter();
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/sessions/A/followup');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {
+    prompt: '继续检查', image_ids: [], client_request_id: 'trae-req-1',
+  });
+  const row = {requestId: 'trae-req-1', text: '继续检查', state: 'queued'};
+  requests[0].resolve(response(202, {followup: {status: 'waiting_session'}, outbox: [row]}));
+  await tick();
+  assert.equal(ctx.isFollowupSubmitting('A'), false);
+  assert.equal(send.disabled, true);
+  assert.match(get('followup-state').textContent, /等待投递到 TRAE 原对话/);
+  assert.equal(ctx.optimisticItems('A')[0].state, 'queued');
+  enter();
+  assert.equal(requests.length, 1);
+  assert.equal(prompt.value, '等待时保留的草稿');
+
+  const poll = ctx.refreshFollowup();
+  requests[1].resolve(response(200, {
+    followup: {status: 'failed', error: '投递失败', client_request_id: row.requestId},
+    outbox: [{...row, state: 'failed', error: '投递失败'}],
+  }));
+  await poll;
+  assert.equal(send.disabled, false);
+  assert.equal(get('followup-state').textContent, '投递失败');
+  const retry = descendant(ctx.optimisticNode(ctx.optimisticItems('A')[0]), node => node.className === 'retry-button');
+  const retrying = retry.dispatchEvent({type: 'click'});
+  await tick();
+  assert.equal(JSON.parse(requests[2].options.body).retry_of, row.requestId);
+  ctx.serverMessages = [{role: 'user', text: row.text, request_id: 'trae-req-2'}];
+  requests[2].resolve(response(202, {
+    followup: {status: 'completed'},
+    outbox: [{...row, requestId: 'trae-req-2', state: 'delivered'}],
+  }));
+  await retrying;
+  assert.equal(ctx.optimisticItems('A').length, 0);
+
+  enter();
+  await tick();
+  assert.equal(JSON.parse(requests[3].options.body).prompt, '等待时保留的草稿');
+  requests[3].resolve(response(400, {error: '提交失败'}));
+  await tick();
+  assert.equal(send.disabled, false);
+
+  ctx.isShareGuest = () => true;
+  ctx.shareGuestInfo = () => ({mode: 'view'});
+  ctx.showTask();
+  assert.equal(get('composer-card').hidden, true);
+  assert.equal(get('share-readonly-footer').hidden, false);
+  prompt.value = '只读访客的草稿';
+  submit();
+  enter();
+  await ctx.sendFollowup(ctx.optimisticItems('A')[0]);
+  assert.equal(requests.length, 4);
+  assert.equal(prompt.value, '只读访客的草稿');
+});
+
+test('TRAE 停止按钮直接重置看板状态，无需宿主轮次 ID', async () => {
+  const {ctx, get, requests} = composerFixture();
+  ctx.tasks = [{session_id: 'A', status: 'running', provider: 'trae'}];
+  ctx.followup = null;
+  ctx.hookQueuedProvider = () => false;
+  const stop = ctx.interruptCurrent();
+  assert.equal(requests[0].path, '/api/sessions/A/interrupt');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {});
+  requests[0].resolve(response(200, {status: 'completed', notice: '已重置看板状态'}));
+  await stop;
+  assert.equal(ctx.interruptNotice, '已重置看板状态');
+});
+
 test('停止后本地状态立即进入等待，取消及强制结束各有独立进度文案', async () => {
   const {ctx, get, requests} = composerFixture();
   const background = deferred();

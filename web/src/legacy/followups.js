@@ -211,6 +211,8 @@ function reconcileTasksPendingOutbox(sessionList){
 
 async function sendFollowup(item){
   const id=item.sessionId,task=tasks.find(task=>task.session_id===id),provider=task?.provider;
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  if(isGuest&&(typeof shareGuestInfo!=='function'||shareGuestInfo()?.mode!=='chat'))return;
   const integrator=task?.is_repo_integrator===true,queuedHost=hookQueuedProvider(provider)&&!integrator;
   const key=followupSubmissionKey(id);
   const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
@@ -285,8 +287,10 @@ async function sendFollowup(item){
       body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
     }
     if(item.quote)body.quote=item.quote;
-    if(item.model)body.model=item.model;
-    if(item.effort)body.effort=item.effort;
+    if(provider!=='trae'){
+      if(item.model)body.model=item.model;
+      if(item.effort)body.effort=item.effort;
+    }
     if(item.retryOf)body.retry_of=item.retryOf;
     postedFollowup=true;
     requestPending=true;
