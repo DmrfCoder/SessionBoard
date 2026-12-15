@@ -18,7 +18,8 @@ import { createCapabilities } from './capabilities.js';
 import { mountComputerSwitcher } from './computers/switcher.js';
 import {createQuotaUsage} from './quota-usage/index.js';
 import { createHealth } from './health/index.js';
-import { createI18n } from './i18n/index.js';
+import { createI18n, ZH_CN } from './i18n/index.js';
+import {EN_US} from './i18n/en-US.js';
 import { createMermaidRenderer } from './mermaid/index.js';
 import { createVisualRenderer } from './visual/index.js';
 import { createNet } from './net/transport.js';
@@ -41,6 +42,7 @@ import { connectionIndicator, isRecoveryBuffered } from './remote/status.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
+import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import { createTabBadge } from './tab-badge.js';
@@ -106,7 +108,7 @@ const primaryTransport = managedPrimary?.transport ?? createRelayTransport({conn
 const capabilities = createCapabilities({isRelay: true});
 const net = createNet(primaryTransport);
 net.isRelay = true;
-const i18n = createI18n();
+const i18n = createI18n({locales: {'zh-CN': ZH_CN, 'en-US': EN_US}});
 const approvals = createApprovals({net, i18n, capabilities, document: doc});
 
 let unmountStatusBar = null;
@@ -149,6 +151,7 @@ const settings = createSettings({
   themes,
 });
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc, onNotify: toast.show})
+const schedules = createSchedules({net, i18n, document: doc, isGuest: () => isShareRoute});
 const onboarding = createOnboarding({net, i18n, isRelay: true, document: doc, onNotify: toast.show});
 const tabBadge = createTabBadge({document: doc, window: win, basePath: relayBase, showConnectionInSession: true});
 
@@ -203,6 +206,7 @@ win.Tatai = {
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
+  schedules,
   onboarding,
   quotaUsage: createQuotaUsage({net, document: doc}),
   tabBadge,
@@ -235,6 +239,7 @@ win.addEventListener('pagehide', (event) => {
     settings.close();
     themes.dispose();
     health.destroy();
+    schedules.destroy();
     onboarding.close();
     toast.dispose();
     if (pool) pool.dispose();

@@ -16,6 +16,8 @@ NAME = 'feishu'
 def render(notice):
     """The card for a notice. ``approval`` notices carry the ticket as ``data["ticket"]``."""
     data = notice.data
+    if notice.kind == 'schedule':
+        return cards.schedule_card(data)
     if notice.kind == 'completion':
         return cards.completion_card(data, superseded=bool(data.get('superseded')))
     if notice.kind == 'question':

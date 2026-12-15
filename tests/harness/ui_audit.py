@@ -32,7 +32,7 @@ else:
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve()
-SCENARIOS = ('basic', 'convergence-pause', 'question-card', 'completion-race')
+SCENARIOS = ('basic', 'convergence-pause', 'question-card', 'completion-race', 'schedules')
 VIEWPORTS = {'desktop': (1280, 800, False), 'mobile': (390, 844, True)}
 RACE_FINAL = '完成态竞态验收终答'
 ROW_SELECTOR = '.task-swipe[data-session-id] a.task'
@@ -436,6 +436,25 @@ class _Fixtures:
         def fixture_id(key):
             return str(uuid.uuid5(uuid.NAMESPACE_URL, f'tower-ui-audit/{name}/{key}'))
 
+        if name == 'schedules':
+            from tatai.core import schedule_store
+            sid = self.seed_single_session(provider='codex', title='定时任务关联会话', status='completed', messages=None,
+                                           native=fixture_id('scheduled-session'))
+            job = schedule_store.create_job({
+                'name': '隔离定时提醒示例', 'schedule_kind': 'interval', 'interval_seconds': 86400,
+                'target_kind': 'session_followup', 'target_config': {'session_id': sid,
+                'prompt': '汇总隔离会话结果'}, 'notify_policy': 'never',
+            })
+            run = schedule_store.create_manual_run(job['job_id'])
+            schedule_store.finish_run(run['run_id'], status='succeeded', summary='预置运行完成',
+                                      target_session_id=sid, notify_status='skipped')
+            script = schedule_store.create_job({
+                'name': '隔离托管脚本示例', 'schedule_kind': 'interval', 'interval_seconds': 86400,
+                'target_kind': 'script_check', 'target_config': {'script_type': 'py', 'timeout_seconds': 5},
+                'script_content': 'print("isolated schedule check")\n', 'notify_policy': 'never',
+            })
+            self.board.bump_event_seq()
+            return {'session': sid, 'job': job['job_id'], 'script_job': script['job_id'], 'run': run['run_id']}
         if name == 'basic':
             single = self.seed_single_session(provider='codex', title='单模型验收', status='completed',
                                               messages=None, native=fixture_id('single'))
@@ -609,6 +628,7 @@ def _board_child(root):
         )}
 
         def close():
+            board.stop_scheduler()
             stop.set()
             if http.is_alive():
                 board.shutdown()
@@ -620,6 +640,7 @@ def _board_child(root):
         with _cleanup_on_exit(close):
             http.start()
             heartbeat.start()
+            board.start_scheduler()
             send({'value': {'base_url': f'http://127.0.0.1:{board.server_port}', 'token': board.token}})
             for line in sys.stdin:
                 try:
@@ -1177,7 +1198,7 @@ def _audit(args):
     for name in viewports:
         with IsolatedBoardAuditServer() as board, BrowserAuditor(allow_http=args.allow_http) as auditor:
             sessions = board.seed_scenario(args.scenario)
-            default = 'team' if args.scenario == 'basic' else next(iter(sessions))
+            default = 'team' if args.scenario == 'basic' else 'session' if args.scenario == 'schedules' else next(iter(sessions))
             target = args.select or default
             sid = sessions.get(target, target)
             try:

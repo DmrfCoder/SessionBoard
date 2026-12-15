@@ -1,0 +1,177 @@
+#schedules-badge {
+  position: absolute;
+  inset: -4px -5px auto auto;
+  min-width: 14px;
+  padding-inline: 3px;
+  border: 1px solid var(--bg-surface);
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: 9px;
+  font-weight: 750;
+  line-height: 13px;
+  text-align: center;
+}
+#schedules-badge[data-tone="error"] { background: #b91c1c; color: white }
+.tatai-share-guest :is(#open-schedules, #session-schedule-btn) { display: none !important }
+
+.schedules-dialog.cn-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(720px, calc(100% - 36px));
+  max-width: 100%;
+  max-height: min(88dvh, 850px);
+  padding: 0;
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.schedules-dialog:not([open]) { display: none }
+.schedules-dialog::backdrop { background: rgb(15 23 42 / 46%); backdrop-filter: blur(3px) }
+.schedules-dialog .cn-modal-header { padding-block: 12px }
+.schedules-dialog h2:focus { outline: none }
+.schedules-body { min-width: 0; min-height: 0; overscroll-behavior: contain }
+.schedules-dialog :is(button, select, input, textarea, summary):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.schedules-dialog .cn-btn { min-height: 32px; white-space: normal }
+
+.schedules-list, .schedules-form, .schedules-section {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+.schedules-card, .schedules-section {
+  min-width: 0;
+  padding: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+}
+.schedules-card { display: grid; gap: 7px }
+.schedules-dialog :is(h3, h4) { min-width: 0; margin: 0; font-size: 14px; line-height: 1.35 }
+.schedules-dialog h4 { font-size: 12px }
+.schedules-actions, .schedules-filters, .schedules-next {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.schedules-actions:empty, .schedules-notice:empty, .schedules-countdown:empty { display: none }
+.schedules-actions .schedules-actions { flex: 1 0 100% }
+.schedules-filters .cn-btn { border-radius: 999px }
+.schedules-filters [aria-pressed="true"] { color: var(--status-run); border-color: currentColor }
+.schedules-tag {
+  border-radius: 5px;
+  padding: 3px 6px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.schedules-tag:is([data-tone="paused_error"], [data-tone="failed"], [data-tone="missed"]) {
+  background: color-mix(in srgb, var(--status-err) 10%, var(--bg-surface));
+  color: var(--status-err);
+}
+.schedules-tag:is([data-tone="active"], [data-tone="running"], [data-tone="triggered"]) { color: var(--status-run) }
+.schedules-next {
+  padding-block: 7px;
+  border-block: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.schedules-next time, .schedules-preview time { color: var(--text-primary); font-variant-numeric: tabular-nums }
+.schedules-countdown { color: var(--status-run); font-size: 11.5px; font-weight: 650 }
+.schedules-notice, .schedules-error { color: var(--status-err); font-size: 12.5px }
+.schedules-notice { position: sticky; top: 0; z-index: 1; background: var(--bg-canvas); padding-block: 5px }
+.schedules-summary, .schedules-error { white-space: pre-wrap }
+
+.schedules-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.schedules-wide { grid-column: 1 / -1 }
+.schedules-field { display: grid; min-width: 0; align-content: start; gap: 5px; color: var(--text-secondary); font-size: 12.5px }
+.schedules-field:has(input[type="checkbox"]) { display: flex; align-items: center; min-height: 32px; gap: 8px }
+.schedules-dialog :is(select, input:not([type="checkbox"]), textarea) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+.schedules-dialog :is(input[type="datetime-local"], input[type="time"])::-webkit-date-and-time-value { text-align: start }
+.schedules-dialog textarea { resize: vertical }
+.schedules-dialog :is(pre, .schedules-code) { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size: 2 }
+.schedules-dialog pre {
+  min-width: 0;
+  max-height: 180px;
+  margin: 6px 0;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-muted);
+  border-radius: 6px;
+}
+.schedules-fold > summary { cursor: pointer; padding: 6px 0; color: var(--text-secondary); font-size: 12.5px; font-weight: 650 }
+.schedules-fold[open] > summary { margin-bottom: 6px }
+.schedules-preview-block {
+  border-inline-start: 2px solid var(--status-run);
+  background: var(--bg-muted);
+  padding: 9px 11px;
+  border-radius: 0 6px 6px 0;
+}
+.schedules-preview { margin-top: 5px; font-size: 12.5px; color: var(--text-secondary) }
+.schedules-preview ul { margin: 0; padding-inline-start: 1.25rem }
+
+@media (max-width: 760px) {
+  #open-schedules { order: 4 }
+  .schedules-dialog.cn-modal {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: min(92dvh, var(--board-viewport-height, 92dvh));
+    margin: 0;
+    border-radius: 16px 16px 0 0;
+    padding-block-end: env(safe-area-inset-bottom);
+  }
+  .schedules-dialog .cn-modal-header, .schedules-body { padding-inline: 14px }
+  .schedules-body { padding-block: 12px }
+  .schedules-fields { grid-template-columns: minmax(0, 1fr) }
+  .schedules-dialog .cn-btn { min-height: 36px }
+  .schedules-field :is(select, input:not([type="checkbox"]), textarea) { font-size: 16px }
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="peach-cat"]) :is(.schedules-dialog, #schedules-badge) {
+    color-scheme: dark;
+    --bg-canvas: #141820;
+    --bg-surface: #1c2330;
+    --bg-muted: #262e3c;
+    --bg-hover: #2b3546;
+    --border-subtle: #30394a;
+    --border-default: #3b465a;
+    --border-strong: #69768c;
+    --text-primary: #f2f5fb;
+    --text-secondary: #b9c4d5;
+    --text-tertiary: #a8b5c7;
+    --status-run: #91b9ff;
+    --status-err: #fda4a5;
+    --accent-ink: #244b80;
+    --accent-ink-hover: #315e99;
+  }
+}

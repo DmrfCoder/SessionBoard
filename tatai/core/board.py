@@ -620,6 +620,8 @@ class Board(ThreadingHTTPServer):
         self.events = threading.Condition()
         self.event_seq = 0
         self.lock = _BoardLock()
+        self._scheduler_lock = threading.RLock()
+        self._scheduler = None
         self._deferred_auto_merge_arms = {}
         self.observed_since = observation_boundary(self.booted_at)
         self.sessions = _TrackedSessionsMap(lock=self.lock)
@@ -2074,6 +2076,33 @@ class Board(ThreadingHTTPServer):
         if service is not None:
             service.set_runtime_options(**options)
 
+    @property
+    def scheduler(self):
+        """Return the attached scheduler without initializing it on a permission lookup."""
+        return getattr(self, '_scheduler', None)
+
+    # The permission hook uses this view without starting or creating a scheduler.
+    schedule_engine = scheduler
+
+    def scheduler_engine(self):
+        with self._scheduler_lock:
+            if self._scheduler is None:
+                from tatai.core.schedule_engine import ScheduleEngine
+                self._scheduler = ScheduleEngine(self)
+            return self._scheduler
+
+    def start_scheduler(self):
+        with self._scheduler_lock:
+            self.scheduler_engine().start()
+
+    def stop_scheduler(self):
+        lock = getattr(self, '_scheduler_lock', None)
+        if lock is None:
+            return
+        with lock:
+            if self._scheduler is not None:
+                self._scheduler.stop()
+
     def feishu_service(self):
         with self._feishu_lock:
             if self._feishu_service is None:
@@ -2212,6 +2241,10 @@ class Board(ThreadingHTTPServer):
                        datetime.now(timezone.utc).isoformat(timespec='milliseconds'), client_address)
 
     def server_close(self):
+        try:
+            self.stop_scheduler()
+        except Exception:
+            _LOG.exception('Unable to stop the schedule engine')
         with self.lock:
             stop_resume = getattr(self, '_team_native_resume_stop', None)
             if stop_resume is not None:

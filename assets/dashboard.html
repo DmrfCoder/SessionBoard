@@ -3671,6 +3671,183 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 @media (prefers-reduced-motion: reduce) {
   .worktree-dialog { animation: none; }
 }
+#schedules-badge {
+  position: absolute;
+  inset: -4px -5px auto auto;
+  min-width: 14px;
+  padding-inline: 3px;
+  border: 1px solid var(--bg-surface);
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: 9px;
+  font-weight: 750;
+  line-height: 13px;
+  text-align: center;
+}
+#schedules-badge[data-tone="error"] { background: #b91c1c; color: white }
+.tatai-share-guest :is(#open-schedules, #session-schedule-btn) { display: none !important }
+
+.schedules-dialog.cn-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(720px, calc(100% - 36px));
+  max-width: 100%;
+  max-height: min(88dvh, 850px);
+  padding: 0;
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.schedules-dialog:not([open]) { display: none }
+.schedules-dialog::backdrop { background: rgb(15 23 42 / 46%); backdrop-filter: blur(3px) }
+.schedules-dialog .cn-modal-header { padding-block: 12px }
+.schedules-dialog h2:focus { outline: none }
+.schedules-body { min-width: 0; min-height: 0; overscroll-behavior: contain }
+.schedules-dialog :is(button, select, input, textarea, summary):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.schedules-dialog .cn-btn { min-height: 32px; white-space: normal }
+
+.schedules-list, .schedules-form, .schedules-section {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+.schedules-card, .schedules-section {
+  min-width: 0;
+  padding: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+}
+.schedules-card { display: grid; gap: 7px }
+.schedules-dialog :is(h3, h4) { min-width: 0; margin: 0; font-size: 14px; line-height: 1.35 }
+.schedules-dialog h4 { font-size: 12px }
+.schedules-actions, .schedules-filters, .schedules-next {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.schedules-actions:empty, .schedules-notice:empty, .schedules-countdown:empty { display: none }
+.schedules-actions .schedules-actions { flex: 1 0 100% }
+.schedules-filters .cn-btn { border-radius: 999px }
+.schedules-filters [aria-pressed="true"] { color: var(--status-run); border-color: currentColor }
+.schedules-tag {
+  border-radius: 5px;
+  padding: 3px 6px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+.schedules-tag:is([data-tone="paused_error"], [data-tone="failed"], [data-tone="missed"]) {
+  background: color-mix(in srgb, var(--status-err) 10%, var(--bg-surface));
+  color: var(--status-err);
+}
+.schedules-tag:is([data-tone="active"], [data-tone="running"], [data-tone="triggered"]) { color: var(--status-run) }
+.schedules-next {
+  padding-block: 7px;
+  border-block: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.schedules-next time, .schedules-preview time { color: var(--text-primary); font-variant-numeric: tabular-nums }
+.schedules-countdown { color: var(--status-run); font-size: 11.5px; font-weight: 650 }
+.schedules-notice, .schedules-error { color: var(--status-err); font-size: 12.5px }
+.schedules-notice { position: sticky; top: 0; z-index: 1; background: var(--bg-canvas); padding-block: 5px }
+.schedules-summary, .schedules-error { white-space: pre-wrap }
+
+.schedules-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.schedules-wide { grid-column: 1 / -1 }
+.schedules-field { display: grid; min-width: 0; align-content: start; gap: 5px; color: var(--text-secondary); font-size: 12.5px }
+.schedules-field:has(input[type="checkbox"]) { display: flex; align-items: center; min-height: 32px; gap: 8px }
+.schedules-dialog :is(select, input:not([type="checkbox"]), textarea) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+.schedules-dialog :is(input[type="datetime-local"], input[type="time"])::-webkit-date-and-time-value { text-align: start }
+.schedules-dialog textarea { resize: vertical }
+.schedules-dialog :is(pre, .schedules-code) { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size: 2 }
+.schedules-dialog pre {
+  min-width: 0;
+  max-height: 180px;
+  margin: 6px 0;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-muted);
+  border-radius: 6px;
+}
+.schedules-fold > summary { cursor: pointer; padding: 6px 0; color: var(--text-secondary); font-size: 12.5px; font-weight: 650 }
+.schedules-fold[open] > summary { margin-bottom: 6px }
+.schedules-preview-block {
+  border-inline-start: 2px solid var(--status-run);
+  background: var(--bg-muted);
+  padding: 9px 11px;
+  border-radius: 0 6px 6px 0;
+}
+.schedules-preview { margin-top: 5px; font-size: 12.5px; color: var(--text-secondary) }
+.schedules-preview ul { margin: 0; padding-inline-start: 1.25rem }
+
+@media (max-width: 760px) {
+  #open-schedules { order: 4 }
+  .schedules-dialog.cn-modal {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: min(92dvh, var(--board-viewport-height, 92dvh));
+    margin: 0;
+    border-radius: 16px 16px 0 0;
+    padding-block-end: env(safe-area-inset-bottom);
+  }
+  .schedules-dialog .cn-modal-header, .schedules-body { padding-inline: 14px }
+  .schedules-body { padding-block: 12px }
+  .schedules-fields { grid-template-columns: minmax(0, 1fr) }
+  .schedules-dialog .cn-btn { min-height: 36px }
+  .schedules-field :is(select, input:not([type="checkbox"]), textarea) { font-size: 16px }
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="peach-cat"]) :is(.schedules-dialog, #schedules-badge) {
+    color-scheme: dark;
+    --bg-canvas: #141820;
+    --bg-surface: #1c2330;
+    --bg-muted: #262e3c;
+    --bg-hover: #2b3546;
+    --border-subtle: #30394a;
+    --border-default: #3b465a;
+    --border-strong: #69768c;
+    --text-primary: #f2f5fb;
+    --text-secondary: #b9c4d5;
+    --text-tertiary: #a8b5c7;
+    --status-run: #91b9ff;
+    --status-err: #fda4a5;
+    --accent-ink: #244b80;
+    --accent-ink-hover: #315e99;
+  }
+}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -4526,7 +4703,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
+  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
     <section id="draft-dock" class="draft-dock" aria-label="新建会话草稿" hidden></section>
     <nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav>
     <section id="integrator-dock" class="integrator-dock" aria-labelledby="integrator-dock-title" hidden>
@@ -4540,7 +4717,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       <div id="integrator-dock-list" class="integrator-dock-list" hidden></div>
     </section>
     <footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap" id="quota-bar-wrap"><div class="quota-strip" id="quota-summary-bar" role="group" aria-label="宿主额度消耗"><button type="button" class="quota-pill" id="quota-pill-codex" data-quota-host="codex" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Codex 额度消耗"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-aiden_neon" data-quota-host="aiden_neon" hidden aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Gemini Neon (Aiden) 额度消耗"><span class="quota-pill-icon" data-host="aiden_neon"></span><span id="quota-pill-aiden_neon-win"></span><strong id="quota-pill-aiden_neon-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-claude" data-quota-host="claude" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Claude 额度消耗"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-antigravity" data-quota-host="antigravity" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Antigravity 额度消耗"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></button></div></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><div class="detail-actions"><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -7289,9 +7466,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const peer = findById(peerId);
       if (!peer || peer.state !== "connected") return;
       try {
-        const tr = transportFor(peerId);
-        if (tr && typeof tr.request === "function") {
-          Promise.resolve(tr.request("/api/ui-preferences", {
+        const tr2 = transportFor(peerId);
+        if (tr2 && typeof tr2.request === "function") {
+          Promise.resolve(tr2.request("/api/ui-preferences", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ computer_order: orderList, computer_order_updated_at: updatedAt })
@@ -7585,9 +7762,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         clearIntervalFn(pollTimer);
         pollTimer = 0;
       }
-      for (const tr of peerTransports.values()) {
+      for (const tr2 of peerTransports.values()) {
         try {
-          tr.dispose?.();
+          tr2.dispose?.();
         } catch {
         }
       }
@@ -9307,6 +9484,22 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     turbo: "完全免授权",
     host: "沿用宿主设置"
   };
+  function tr(i18n2, key, vars, fallback) {
+    if (i18n2 && typeof i18n2.t === "function") {
+      const res = i18n2.t(key, vars, fallback);
+      if (res !== void 0 && res !== null) return String(res);
+    }
+    if (fallback !== void 0 && fallback !== null) {
+      let out = String(fallback);
+      if (vars && typeof vars === "object") {
+        for (const [k, v] of Object.entries(vars)) {
+          out = out.replaceAll(`{${k}}`, String(v ?? ""));
+        }
+      }
+      return out;
+    }
+    return key;
+  }
   function el(doc2, tag, opts = {}, ...children) {
     const node = doc2.createElement(tag);
     if (opts && typeof opts === "object") {
@@ -10017,6 +10210,161 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/i18n/zh-CN.js
   var ZH_CN = {
+    schedules: {
+      title: "定时任务",
+      sessionEntry: "为此会话设定时提醒",
+      badgeErrors: "定时任务 · {count} 个异常熔断",
+      badgeActive: "定时任务 · {count} 个活跃",
+      all: "全部",
+      allSessions: "全部会话",
+      sessionFilter: "按会话筛选",
+      statusFilter: "按状态筛选",
+      active: "活跃",
+      paused: "已暂停",
+      paused_error: "异常熔断",
+      completed: "已完成",
+      session_followup: "唤醒会话",
+      new_session: "新建会话",
+      script_check: "托管脚本",
+      once: "一次性",
+      cron: "Cron",
+      interval: "固定间隔",
+      nextAt: "下次触发",
+      due: "已到触发时间",
+      secondsLeft: "还有 {count} 秒",
+      minutesLeft: "还有 {count} 分钟",
+      hoursLeft: "还有 {count} 小时",
+      daysLeft: "还有 {count} 天",
+      everySeconds: "每 {count} 秒",
+      everyMinutes: "每 {count} 分钟",
+      everyHours: "每 {count} 小时",
+      lastRun: "上次 {status} · {time}",
+      failures: "连续失败 {count} 次（{limit} 次后自动暂停）",
+      newJob: "新建定时任务",
+      edit: "编辑",
+      runNow: "立即试跑",
+      pause: "暂停",
+      resume: "恢复",
+      delete: "删除",
+      confirmDelete: "确认删除",
+      runs: "运行记录",
+      runTitle: "{name} · 运行记录",
+      cancelRun: "取消运行",
+      openSession: "打开关联会话 →",
+      close: "关闭定时任务",
+      back: "返回任务列表",
+      refresh: "刷新",
+      save: "保存任务",
+      cancel: "取消",
+      loading: "正在加载…",
+      requestFailed: "定时任务请求失败（HTTP {status}），请重试",
+      noRuns: "暂无运行记录",
+      emptyJobs: "还没有定时任务",
+      noMatches: "没有符合筛选条件的任务",
+      name: "任务名称",
+      execution: "执行方式",
+      targetKind: "执行模式",
+      targetSession: "目标会话",
+      chooseSession: "选择已有会话",
+      followupPrompt: "追问内容",
+      launchPrompt: "提示词",
+      host: "宿主",
+      codex: "Codex",
+      claude: "Claude",
+      antigravity: "Antigravity",
+      team: "协同编队（可选）",
+      customTeam: "已保存的自定义编队",
+      noTeam: "单模型",
+      project: "项目目录",
+      manualFolder: "手动输入目录",
+      projectsUnavailable: "项目列表暂不可用，请手动输入",
+      teamsUnavailable: "编队列表暂不可用",
+      folder: "绝对路径",
+      optionalFolder: "工作目录（可选）",
+      model: "模型（可选）",
+      effort: "思考深度（可选）",
+      hostDefault: "使用宿主默认设置",
+      scriptType: "脚本类型",
+      sh: "Shell (sh)",
+      py: "Python (py)",
+      script: "脚本内容",
+      timeout: "超时秒数",
+      condition: "触发条件",
+      exit_nonzero: "非零退出码",
+      stdout_regex: "标准输出匹配正则",
+      stderr_regex: "标准错误匹配正则",
+      output_regex: "任一输出匹配正则",
+      pattern: "正则表达式",
+      escalate: "命中条件时联动 AI 会话",
+      trigger: "触发时间",
+      rule: "触发规则",
+      timezone: "时区",
+      runAt: "日期与时间（按所选时区）",
+      delay5: "5 分钟后",
+      delay15: "15 分钟后",
+      delay60: "1 小时后",
+      cronExpr: "Cron 表达式（5 段）",
+      cronPreset: "常用规则",
+      cronCustom: "自定义表达式",
+      daily: "每天 09:00",
+      weekdays: "工作日 09:00",
+      weekly: "每周一 09:00",
+      hourly: "每小时整点",
+      intervalUnit: "间隔单位",
+      seconds: "秒",
+      minutes: "分钟",
+      hours: "小时",
+      preview: "触发时间预览",
+      previewLoading: "正在计算触发时间…",
+      noPreview: "没有未来的触发时间",
+      chooseTime: "请选择触发时间",
+      chooseCron: "请输入 5 段 Cron 表达式",
+      invalidZone: "无法按该时区填写时间，请检查时区",
+      advanced: "高级策略",
+      misfire: "错过定时时",
+      run_once: "补跑一次",
+      run_latest: "只补跑最近一次",
+      skip_misfire: "跳过错过的触发",
+      grace: "补跑宽限秒数",
+      overlap: "上次仍在运行时",
+      queue: "排队等待",
+      skip_overlap: "跳过本次",
+      cancel_prev: "取消上一次脚本运行",
+      quiet: "启用静默时段",
+      quietStart: "静默开始",
+      quietEnd: "静默结束",
+      quietAction: "静默时段内",
+      defer: "延后到静默结束",
+      silent: "照常执行，静默通知",
+      notify: "飞书通知",
+      always: "每次执行通知",
+      on_trigger: "命中条件或失败时通知",
+      on_error: "仅失败或错过时通知",
+      never: "不通知",
+      maxFailures: "连续失败多少次后自动暂停",
+      running: "运行中",
+      succeeded: "成功",
+      failed: "失败",
+      skipped: "已跳过",
+      missed: "已错过",
+      triggered: "条件已命中",
+      canceled: "已取消",
+      scheduled: "定时",
+      misfireSource: "休眠补跑",
+      manual: "手动试跑",
+      duration: "耗时 {seconds} 秒",
+      exitCode: "退出码 {code}",
+      receipt: "飞书回执 · {status}",
+      notify_pending: "待回执",
+      notify_sent: "已发送",
+      notify_failed: "发送失败",
+      notify_disabled: "通道未绑定或未启用",
+      notify_skipped: "按策略跳过",
+      notify_suppressed_quiet: "静默时段已抑制",
+      outputs: "查看脚本输出尾部",
+      stdout_tail: "标准输出",
+      stderr_tail: "标准错误"
+    },
     integratorDock: {
       title: "集成与发布",
       expand: "展开集成与发布",
@@ -10426,6 +10774,205 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       setLocale
     };
   }
+
+  // web/src/i18n/en-US.js
+  var EN_US = {
+    schedules: {
+      title: "Schedules",
+      sessionEntry: "Schedule a reminder for this session",
+      badgeErrors: "Schedules · {count} paused after errors",
+      badgeActive: "Schedules · {count} active",
+      all: "All",
+      allSessions: "All sessions",
+      sessionFilter: "Filter by session",
+      statusFilter: "Filter by status",
+      active: "Active",
+      paused: "Paused",
+      paused_error: "Paused after errors",
+      completed: "Completed",
+      session_followup: "Resume a session",
+      new_session: "Start a session",
+      script_check: "Run a managed script",
+      once: "Once",
+      cron: "Cron",
+      interval: "Fixed interval",
+      nextAt: "Next run",
+      due: "Due now",
+      secondsLeft: "In {count}s",
+      minutesLeft: "In {count} min",
+      hoursLeft: "In {count} hr",
+      daysLeft: "In {count} days",
+      everySeconds: "Every {count}s",
+      everyMinutes: "Every {count} min",
+      everyHours: "Every {count} hr",
+      lastRun: "Last run · {status} · {time}",
+      failures: "{count} consecutive failures · pauses at {limit}",
+      newJob: "New schedule",
+      edit: "Edit",
+      runNow: "Run now",
+      pause: "Pause",
+      resume: "Resume",
+      delete: "Delete",
+      confirmDelete: "Confirm deletion",
+      runs: "Run history",
+      runTitle: "{name} · Run history",
+      cancelRun: "Cancel run",
+      openSession: "Open linked session →",
+      close: "Close schedules",
+      back: "Back to schedules",
+      refresh: "Refresh",
+      save: "Save schedule",
+      cancel: "Cancel",
+      loading: "Loading…",
+      requestFailed: "Schedule request failed (HTTP {status}). Try again.",
+      noRuns: "No runs yet",
+      emptyJobs: "No schedules yet",
+      noMatches: "No schedules match this filter",
+      name: "Schedule name",
+      execution: "Execution",
+      targetKind: "Execution mode",
+      targetSession: "Target session",
+      chooseSession: "Select an existing session",
+      followupPrompt: "Follow-up prompt",
+      launchPrompt: "Prompt",
+      host: "Host",
+      codex: "Codex",
+      claude: "Claude",
+      antigravity: "Antigravity",
+      team: "Team preset (optional)",
+      customTeam: "Saved custom team",
+      noTeam: "Single model",
+      project: "Project folder",
+      manualFolder: "Enter a folder manually",
+      projectsUnavailable: "Projects unavailable. Enter a folder manually.",
+      teamsUnavailable: "Team presets unavailable",
+      folder: "Absolute path",
+      optionalFolder: "Working directory (optional)",
+      model: "Model (optional)",
+      effort: "Reasoning effort (optional)",
+      hostDefault: "Use host default",
+      scriptType: "Script language",
+      sh: "Shell (sh)",
+      py: "Python (py)",
+      script: "Script source",
+      timeout: "Timeout (seconds)",
+      condition: "Alert condition",
+      exit_nonzero: "Nonzero exit code",
+      stdout_regex: "Regex match on stdout",
+      stderr_regex: "Regex match on stderr",
+      output_regex: "Regex match on combined output",
+      pattern: "Regular expression",
+      escalate: "Run an AI session when the condition matches",
+      trigger: "Timing",
+      rule: "Schedule type",
+      timezone: "Time zone",
+      runAt: "Date and time (in selected zone)",
+      delay5: "In 5 min",
+      delay15: "In 15 min",
+      delay60: "In 1 hour",
+      cronExpr: "Cron expression (5 fields)",
+      cronPreset: "Cron preset",
+      cronCustom: "Custom expression",
+      daily: "Every day at 09:00",
+      weekdays: "Weekdays at 09:00",
+      weekly: "Mondays at 09:00",
+      hourly: "Every hour",
+      intervalUnit: "Interval unit",
+      seconds: "Seconds",
+      minutes: "Minutes",
+      hours: "Hours",
+      preview: "Upcoming runs",
+      previewLoading: "Calculating upcoming runs…",
+      noPreview: "No upcoming runs",
+      chooseTime: "Choose a run time",
+      chooseCron: "Enter a five-field Cron expression",
+      invalidZone: "Check the time zone before choosing a run time",
+      advanced: "Advanced policies",
+      misfire: "Missed runs",
+      run_once: "Run once",
+      run_latest: "Run the latest occurrence",
+      skip_misfire: "Skip missed occurrences",
+      grace: "Catch-up grace (seconds)",
+      overlap: "If a run is still in progress",
+      queue: "Queue",
+      skip_overlap: "Skip this run",
+      cancel_prev: "Cancel the previous script run",
+      quiet: "Enable quiet hours",
+      quietStart: "Quiet hours start",
+      quietEnd: "Quiet hours end",
+      quietAction: "During quiet hours",
+      defer: "Defer until quiet hours end",
+      silent: "Run without notifications",
+      notify: "Feishu notifications",
+      always: "Notify on each run",
+      on_trigger: "Notify on match or error",
+      on_error: "Notify only on errors or missed runs",
+      never: "Never notify",
+      maxFailures: "Consecutive failures before auto-pause",
+      running: "Running",
+      succeeded: "Succeeded",
+      failed: "Failed",
+      skipped: "Skipped",
+      missed: "Missed",
+      triggered: "Condition matched",
+      canceled: "Canceled",
+      scheduled: "Scheduled",
+      misfireSource: "Catch-up run",
+      manual: "Manual run",
+      duration: "Duration {seconds}s",
+      exitCode: "Exit code {code}",
+      receipt: "Feishu receipt · {status}",
+      notify_pending: "Pending receipt",
+      notify_sent: "Sent",
+      notify_failed: "Delivery failed",
+      notify_disabled: "Channel not configured or disabled",
+      notify_skipped: "Skipped by policy",
+      notify_suppressed_quiet: "Suppressed during quiet hours",
+      outputs: "View script output tails",
+      stdout_tail: "Standard output",
+      stderr_tail: "Standard error"
+    },
+    integratorDock: {
+      title: "Integration & release",
+      expand: "Expand integration and release",
+      collapse: "Collapse integration and release",
+      blocked: "Blocked · {count}",
+      deploying: "Deploying · {count}",
+      queued: "Queued · {count}",
+      pendingMerge: "To merge · {count}",
+      pendingDeploy: "To deploy · {count}",
+      idle: "All idle"
+    },
+    sidebar: {
+      searchPlaceholder: "Search title, messages, project, or ID (/)",
+      searchMessagesLoading: "Searching messages…",
+      searchMessageHit: "Message",
+      searchMessageHits: "Messages · {count} matches"
+    },
+    conversation: {
+      confirmationSubmitted: "Card response submitted",
+      confirmationFeishu: "Feishu",
+      confirmationQuestion: "Q",
+      confirmationAnswer: "A",
+      questionPrompt: "Confirmation requested"
+    },
+    codeBlock: {
+      htmlVisualTitle: "Interactive HTML diagram",
+      htmlVisualFailed: "Could not load interactive diagram",
+      svgLang: "SVG · Vector diagram",
+      svgAlt: "SVG diagram preview",
+      mermaidPreview: "Preview",
+      mermaidSource: "Source",
+      mermaidZoom: "Enlarge",
+      mermaidZoomAria: "Enlarge diagram",
+      mermaidViewSwitchAria: "Switch between diagram and source",
+      mermaidLoading: "Loading diagram…",
+      mermaidTimeout: "Diagram loading timed out",
+      mermaidSyntax: "Diagram syntax error",
+      mermaidFailed: "Could not render diagram",
+      mermaidRetry: "Retry"
+    }
+  };
 
   // web/src/mermaid/detect.js
   var MAX_SOURCE_LENGTH = 4e4;
@@ -19086,6 +19633,845 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/schedules/index.js
+  var API = "/api/schedules";
+  var STATES = ["active", "paused", "paused_error", "completed"];
+  var TARGETS = ["session_followup", "new_session", "script_check"];
+  var KINDS = ["once", "cron", "interval"];
+  var HOSTS2 = ["codex", "claude", "antigravity"];
+  var CONDITIONS = ["exit_nonzero", "stdout_regex", "stderr_regex", "output_regex"];
+  var UNITS = { seconds: 1, minutes: 60, hours: 3600 };
+  var CRON_PRESETS = { daily: "0 9 * * *", weekdays: "0 9 * * 1-5", weekly: "0 9 * * 1", hourly: "0 * * * *" };
+  function wallTime(seconds, zone) {
+    if (seconds == null || !Number.isFinite(seconds)) return "";
+    let date2 = new Date(Math.floor(seconds * 1e3));
+    let timeZone = zone || void 0;
+    const offset = /^([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(zone || "");
+    if (offset) {
+      const shift = Number(offset[2]) * 3600 + Number(offset[3]) * 60 + Number(offset[4] || 0);
+      date2 = new Date(date2.getTime() + shift * 1e3 * (offset[1] === "+" ? 1 : -1));
+      timeZone = "UTC";
+    }
+    const format = (timeZone2) => new Intl.DateTimeFormat("en-GB", {
+      timeZone: timeZone2,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23"
+    });
+    let formatter;
+    try {
+      formatter = format(timeZone);
+    } catch {
+      return "";
+    }
+    const p = Object.fromEntries(formatter.formatToParts(date2).map(({ type, value }) => [type, value]));
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
+  }
+  function createSchedules({
+    net: net2,
+    i18n: i18n2,
+    document: doc2 = globalThis.document,
+    isGuest = () => false,
+    previewDelay = 300
+  } = {}) {
+    const t = (key, vars) => tr(i18n2, `schedules.${key}`, vars, ZH_CN.schedules[key] ?? key);
+    const node = (tag2, opts, ...children) => el(doc2, tag2, opts, ...children);
+    const btn = (key, click, tone = "secondary", opts = {}) => node("button", {
+      type: "button",
+      className: `cn-btn cn-btn-${tone}`,
+      text: t(key),
+      on: { click },
+      ...opts
+    });
+    const group = (...children) => node("div", { className: "schedules-actions" }, ...children);
+    const muted = (text) => node("p", { className: "cn-muted", text });
+    const notice = (role = "status") => node("p", { className: "schedules-notice", attrs: { role } });
+    const tag = (key, tone = key) => node("span", { className: "schedules-tag", text: t(key), dataset: { tone } });
+    function titledTime(ts, zone) {
+      if (ts == null) return "—";
+      const local = wallTime(ts, zone);
+      if (!local) return new Date(ts * 1e3).toISOString();
+      const offset = Date.parse(local + "Z") / 1e3 - Math.floor(ts);
+      const magnitude = Math.abs(offset);
+      const pad = (number2) => String(number2).padStart(2, "0");
+      const hours = pad(Math.floor(magnitude / 3600));
+      const minutes = pad(Math.floor(magnitude / 60) % 60);
+      const seconds = magnitude % 60 ? `:${pad(magnitude % 60)}` : "";
+      return `${local.replace("T", " ")} (UTC${offset < 0 ? "−" : "+"}${hours}:${minutes}${seconds})`;
+    }
+    const compactInterval = (value) => {
+      if (value % 3600 === 0) return t("everyHours", { count: value / 3600 });
+      if (value % 60 === 0) return t("everyMinutes", { count: value / 60 });
+      return t("everySeconds", { count: value });
+    };
+    let hooks = {};
+    let dialog, title, body, view, timezone, summaryRequest, summaryTimer, activeTransport, unsubscribe;
+    let statusFilter = "", sessionFilter = "", opener;
+    const guest = () => Boolean(isGuest() || hooks.isGuest?.());
+    const current = (v) => Boolean(dialog && view === v && v.transport === net2.transport && !guest());
+    const canScheduleSession = (task) => Boolean(!guest() && task?.session_id && !task.is_draft_creating && !task.is_repo_integrator && task.provider !== "trae" && task.host !== "trae");
+    const sessionOptions = () => (hooks.sessions?.() || []).filter(canScheduleSession).map((task) => [
+      task.session_id,
+      hooks.sessionTitle?.(task) || task.title || task.session_id
+    ]);
+    async function request(path, { method = "GET", data, signal } = {}) {
+      const options = { method, cache: "no-store", signal };
+      if (method !== "GET") {
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(data ?? {});
+      }
+      const response = await net2.request(path, options);
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result || result.ok === false) {
+        throw new Error(result?.error || t("requestFailed", { status: response.status }));
+      }
+      return result;
+    }
+    function updateBadge(summary) {
+      const button = doc2.getElementById("open-schedules");
+      const badge2 = doc2.getElementById("schedules-badge");
+      if (!button || !badge2) return;
+      const errors = Number(summary?.paused_error) || 0;
+      const active = Number(summary?.active) || 0;
+      const count = errors || active;
+      const label = count ? t(errors ? "badgeErrors" : "badgeActive", { count }) : t("title");
+      button.hidden = guest();
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      badge2.hidden = button.hidden || count <= 0;
+      badge2.textContent = count > 99 ? "99+" : String(count);
+      badge2.dataset.tone = errors ? "error" : "neutral";
+    }
+    async function refreshSummary() {
+      if (guest() || doc2.hidden || summaryRequest) return;
+      const controller = summaryRequest = new AbortController();
+      try {
+        const { schedules: schedules2 } = await request("/api/summary", { signal: controller.signal });
+        if (summaryRequest === controller) updateBadge(schedules2);
+      } catch {
+      } finally {
+        if (summaryRequest === controller) summaryRequest = null;
+      }
+    }
+    function applySummary(summary) {
+      if (!summary) return;
+      summaryRequest?.abort();
+      summaryRequest = null;
+      updateBadge(summary);
+    }
+    function syncSessionButton(task) {
+      const button = doc2.getElementById("session-schedule-btn");
+      if (!button) return;
+      button.hidden = !canScheduleSession(task);
+      button.title = t("sessionEntry");
+      button.setAttribute("aria-label", button.title);
+    }
+    function bindBoard(nextHooks) {
+      hooks = nextHooks;
+      const button = doc2.getElementById("open-schedules");
+      if (!button) return;
+      button.addEventListener("click", openFromBoard);
+      updateBadge();
+      if (guest()) return;
+      activeTransport = net2.transport;
+      unsubscribe = hooks.computers?.subscribe?.(() => {
+        if (activeTransport === net2.transport) return;
+        activeTransport = net2.transport;
+        close();
+        statusFilter = sessionFilter = "";
+        timezone = void 0;
+        summaryRequest?.abort();
+        summaryRequest = null;
+        updateBadge();
+        void refreshSummary();
+      });
+      doc2.addEventListener("visibilitychange", refreshSummary);
+      summaryTimer = setInterval(refreshSummary, 3e4);
+      void refreshSummary();
+    }
+    function openFromBoard() {
+      return open();
+    }
+    function stopView() {
+      view?.controller.abort();
+      view?.cleanup?.();
+      view = null;
+    }
+    function open({ sessionId } = {}) {
+      if (guest()) return;
+      if (!dialog) {
+        const root = doc2.getElementById("console-modal-root") || doc2.body;
+        if (!root) return;
+        opener = doc2.activeElement;
+        title = node("h2", { id: "schedules-title", className: "cn-modal-title", attrs: { tabindex: "-1" } });
+        const closeButton = btn("close", close, "secondary", {
+          className: "cn-icon-close",
+          text: "×",
+          attrs: { "aria-label": t("close") }
+        });
+        body = node("div", { className: "cn-modal-body schedules-body" });
+        dialog = node("dialog", {
+          id: "schedules-dialog",
+          className: "cn-modal schedules-dialog",
+          attrs: { "aria-labelledby": "schedules-title" },
+          on: {
+            cancel(event) {
+              event.preventDefault();
+              close();
+            },
+            click(event) {
+              if (event.target === dialog) close();
+            }
+          }
+        }, node("div", { className: "cn-modal-header" }, title, closeButton), body);
+        root.append(dialog);
+        dialog.showModal();
+      }
+      if (sessionId) {
+        statusFilter = "";
+        sessionFilter = sessionId;
+        return showEditor({ sessionId });
+      }
+      return showList();
+    }
+    function close(restoreFocus = true) {
+      stopView();
+      if (!dialog) return;
+      dialog.close();
+      dialog.remove();
+      dialog = title = body = null;
+      if (restoreFocus && !opener?.hidden) opener?.focus?.();
+      opener = null;
+    }
+    function destroy() {
+      close(false);
+      clearInterval(summaryTimer);
+      summaryRequest?.abort();
+      summaryRequest = null;
+      unsubscribe?.();
+      doc2.removeEventListener("visibilitychange", refreshSummary);
+      doc2.getElementById("open-schedules")?.removeEventListener("click", openFromBoard);
+    }
+    function startView(key, back, vars) {
+      stopView();
+      const v = view = { transport: net2.transport, controller: new AbortController(), message: notice("alert") };
+      v.get = (path) => request(path, { signal: v.controller.signal });
+      title.textContent = t(key, vars);
+      body.replaceChildren(...back ? [group(btn("back", back)), v.message] : [v.message]);
+      body.scrollTop = 0;
+      title.focus();
+      return v;
+    }
+    async function mutate(v, button, path, method, data, complete) {
+      if (!current(v) || v.busy) return;
+      v.busy = button.disabled = true;
+      v.message.textContent = "";
+      try {
+        const result = await request(path, { method, data, signal: v.controller.signal });
+        if (current(v)) await complete(result);
+      } catch (error) {
+        if (current(v)) v.message.textContent = error.message;
+      } finally {
+        v.busy = button.disabled = false;
+      }
+    }
+    function selectInput(options, value, name, attrs) {
+      const select = node("select", { name, attrs });
+      fillOptions(select, options, value);
+      return select;
+    }
+    function fillOptions(select, options, value) {
+      select.replaceChildren(...options.map(([key, label]) => node("option", { value: key, text: label })));
+      select.value = value ?? options[0]?.[0] ?? "";
+    }
+    const optionsOf = (keys) => keys.map((key) => [key, t(key)]);
+    const preserveOption = (options, value) => value && !options.some(([id]) => id === value) ? [...options, [value, value]] : options;
+    async function showList() {
+      const v = startView("title");
+      const loading = muted(t("loading"));
+      body.append(loading);
+      try {
+        let renderResults = function() {
+          countdowns = [];
+          for (const filter of filters.children) filter.setAttribute("aria-pressed", String(filter.value === statusFilter));
+          const matching = jobs.filter((job) => (!statusFilter || job.status === statusFilter) && (!sessionFilter || [job.created_by_session_id, job.target_config?.session_id, job.target_config?.escalate_target?.target_config?.session_id].includes(sessionFilter)));
+          results.replaceChildren(...matching.length ? matching.map((job) => jobCard(v, job, countdowns)) : [muted(t(jobs.length ? "noMatches" : "emptyJobs"))]);
+          tick();
+        };
+        const data = await v.get(API);
+        if (!current(v)) return;
+        timezone = data.timezone || timezone;
+        applySummary(data.summary);
+        loading.remove();
+        const jobs = data.jobs || [];
+        const sessions = sessionOptions();
+        const associatedSession = (job) => job.target_config?.session_id || job.created_by_session_id || job.target_config?.escalate_target?.target_config?.session_id;
+        for (const job of jobs) {
+          const id = associatedSession(job);
+          if (id && !sessions.some(([key]) => key === id)) sessions.push([id, id]);
+        }
+        const scope = selectInput([["", t("allSessions")], ...preserveOption(sessions, sessionFilter)], sessionFilter, "session_filter", {
+          "aria-label": t("sessionFilter")
+        });
+        const filters = node("div", { className: "schedules-filters", attrs: { role: "group", "aria-label": t("statusFilter") } });
+        const results = node("div", { className: "schedules-list" });
+        let countdowns = [];
+        const tick = () => {
+          const now = Date.now() / 1e3;
+          for (const [label, time] of countdowns) {
+            const remaining = Math.ceil(time - now);
+            const amount = remaining >= 86400 ? ["daysLeft", Math.ceil(remaining / 86400)] : remaining >= 3600 ? ["hoursLeft", Math.ceil(remaining / 3600)] : remaining >= 60 ? ["minutesLeft", Math.ceil(remaining / 60)] : ["secondsLeft", remaining];
+            const text = remaining <= 0 ? t("due") : t(amount[0], { count: amount[1] });
+            if (label.textContent !== text) label.textContent = text;
+          }
+        };
+        for (const key of ["", ...STATES]) {
+          filters.append(btn(key || "all", (event) => {
+            statusFilter = event.currentTarget.value;
+            renderResults();
+          }, "secondary", { value: key }));
+        }
+        scope.addEventListener("change", () => {
+          sessionFilter = scope.value;
+          renderResults();
+        });
+        body.append(
+          group(btn("newJob", () => showEditor({ sessionId: sessionFilter }), "primary"), btn("refresh", showList)),
+          filters,
+          scope,
+          results
+        );
+        renderResults();
+        const timer = setInterval(tick, 1e3);
+        v.cleanup = () => clearInterval(timer);
+      } catch (error) {
+        if (!current(v)) return;
+        loading.remove();
+        v.message.textContent = error.message;
+        body.append(group(btn("refresh", showList)));
+      }
+    }
+    function jobCard(v, job, countdowns) {
+      const path = `${API}/${job.job_id}`;
+      const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
+        void refreshSummary();
+        return after();
+      }), tone);
+      const confirm = group(
+        action("delete", showList, "danger", "confirmDelete"),
+        btn("cancel", () => {
+          confirm.hidden = true;
+          remove.hidden = false;
+          remove.focus();
+        })
+      );
+      confirm.hidden = true;
+      const remove = btn("delete", () => {
+        confirm.hidden = false;
+        remove.hidden = true;
+        confirm.firstElementChild.focus();
+      });
+      const countdown = node("span", { className: "schedules-countdown" });
+      if (job.status === "active" && job.next_run_at != null) countdowns.push([countdown, job.next_run_at]);
+      const schedule = job.schedule_kind === "cron" ? `${job.cron_expr} · ${job.timezone}` : job.schedule_kind === "interval" ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
+      return node(
+        "article",
+        { className: "schedules-card", dataset: { jobId: job.job_id } },
+        node("h3", { text: job.name }),
+        group(tag(job.status), tag(job.target_kind)),
+        muted(`${t(job.schedule_kind)} · ${schedule}`),
+        node(
+          "p",
+          { className: "schedules-next" },
+          node("span", { text: t("nextAt") }),
+          node("time", {
+            text: titledTime(job.next_run_at, job.timezone),
+            attrs: { datetime: job.next_run_at == null ? null : new Date(job.next_run_at * 1e3).toISOString() }
+          }),
+          countdown
+        ),
+        job.last_run_status ? muted(t("lastRun", { status: t(job.last_run_status), time: titledTime(job.last_run_at, job.timezone) })) : muted(t("noRuns")),
+        job.consecutive_failures ? node("p", {
+          className: "schedules-error",
+          text: t("failures", { count: job.consecutive_failures, limit: job.max_consecutive_failures })
+        }) : null,
+        job.last_error ? node("p", { className: "schedules-error", text: job.last_error }) : null,
+        group(
+          action("run-now", () => showRuns(job), "secondary", "runNow"),
+          job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume") : null,
+          btn("edit", () => showEditor({ jobId: job.job_id })),
+          btn("runs", () => showRuns(job)),
+          remove,
+          confirm
+        )
+      );
+    }
+    async function showRuns(job) {
+      const v = startView("runTitle", showList, { name: job.name });
+      const list = node("div", { className: "schedules-list" }, muted(t("loading")));
+      let loading = false, signature = "";
+      async function load() {
+        if (!current(v) || loading) return;
+        loading = true;
+        v.message.textContent = "";
+        try {
+          const data = await v.get(`${API}/${job.job_id}/runs?limit=50`);
+          if (!current(v)) return;
+          const runs = data.runs || [];
+          const nextSignature = JSON.stringify(runs);
+          if (signature === nextSignature) return;
+          if (signature) void refreshSummary();
+          signature = nextSignature;
+          const opened = new Set([...list.querySelectorAll("details[open]")].map((detail) => detail.dataset.runId));
+          list.replaceChildren(...runs.length ? runs.map((run) => runCard(v, run, job, opened, load)) : [muted(t("noRuns"))]);
+        } catch (error) {
+          if (current(v)) v.message.textContent = error.message;
+        } finally {
+          loading = false;
+        }
+      }
+      body.append(group(btn("refresh", load)), list);
+      const timer = setInterval(() => {
+        if (!doc2.hidden) void load();
+      }, 5e3);
+      v.cleanup = () => clearInterval(timer);
+      return load();
+    }
+    function runCard(v, run, job, opened, reload) {
+      const parts = [
+        t(run.trigger_source === "misfire" ? "misfireSource" : run.trigger_source),
+        titledTime(run.scheduled_for, job.timezone),
+        run.duration_ms == null ? null : t("duration", { seconds: (run.duration_ms / 1e3).toFixed(2) }),
+        run.exit_code == null ? null : t("exitCode", { code: run.exit_code })
+      ];
+      const details = run.stdout_tail || run.stderr_tail ? node(
+        "details",
+        {
+          className: "schedules-fold",
+          dataset: { runId: run.run_id }
+        },
+        node("summary", { text: t("outputs") }),
+        ...["stdout_tail", "stderr_tail"].filter((key) => run[key]).map((key) => node(
+          "div",
+          {},
+          node("h4", { text: t(key) }),
+          node("pre", { text: run[key] })
+        ))
+      ) : null;
+      if (details) details.open = opened.has(run.run_id);
+      return node(
+        "article",
+        { className: "schedules-card", dataset: { runId: run.run_id } },
+        group(tag(run.status), muted(parts.filter(Boolean).join(" · "))),
+        muted(t("receipt", { status: t(run.notify_status ? `notify_${run.notify_status}` : "notify_pending") })),
+        run.summary ? node("p", { className: "schedules-summary", text: run.summary }) : null,
+        run.error ? node("p", { className: "schedules-error", text: run.error }) : null,
+        details,
+        group(
+          run.status === "running" && job.target_kind === "script_check" ? btn("cancelRun", (event) => mutate(
+            v,
+            event.currentTarget,
+            `${API}/runs/${run.run_id}/cancel`,
+            "POST",
+            {},
+            reload
+          )) : null,
+          run.target_session_id ? btn("openSession", () => {
+            close(false);
+            hooks.openSession?.(run.target_session_id);
+          }) : null
+        )
+      );
+    }
+    async function showEditor({ jobId, sessionId } = {}) {
+      const v = startView(jobId ? "edit" : "newJob", showList);
+      const loading = muted(t("loading"));
+      body.append(loading);
+      try {
+        const data = jobId ? await v.get(`${API}/${jobId}?include_script=1&limit=1`) : timezone ? {} : await v.get(API);
+        if (!current(v)) return;
+        timezone = data.timezone || timezone;
+        applySummary(data.summary);
+        loading.remove();
+        buildEditor(v, data, sessionId);
+      } catch (error) {
+        if (!current(v)) return;
+        loading.remove();
+        v.message.textContent = error.message;
+        body.append(group(btn("refresh", () => showEditor({ jobId, sessionId }))));
+      }
+    }
+    function buildEditor(v, { job, next_runs: savedRuns }, sessionId) {
+      const config = job?.target_config || { session_id: sessionId };
+      const targets = sessionOptions();
+      const form = node("form", { className: "schedules-form" });
+      const field = (key, control, label = key) => {
+        control.name = key;
+        return node(
+          "label",
+          { className: "schedules-field" },
+          node("span", { text: t(label) }),
+          control
+        );
+      };
+      const input = (type, value, attrs, extra) => node("input", { type, value, attrs, ...extra });
+      const select = (keys, value) => selectInput(optionsOf(keys), value);
+      const textarea = (value, rows, className) => node("textarea", { value, rows, className, attrs: { required: true } });
+      const panel = (...children) => node("fieldset", { className: "schedules-fields" }, ...children);
+      function showPanel(element, show) {
+        element.hidden = element.disabled = !show;
+      }
+      const trim = (control) => control.value.trim();
+      const absolutePath = { pattern: "/.*", placeholder: "/path/to/project", spellcheck: "false" };
+      const projects = /* @__PURE__ */ new Map();
+      const lookup2 = (path) => {
+        if (!projects.has(path)) {
+          projects.set(path, v.get(path).catch(() => {
+            projects.delete(path);
+            return null;
+          }));
+        }
+        return projects.get(path);
+      };
+      function sessionTarget(cfg = {}, prefix = "") {
+        const available = preserveOption([["", t("chooseSession")], ...targets], cfg.session_id);
+        const session = selectInput(available, cfg.session_id, null, { required: true });
+        const prompt = textarea(cfg.prompt, 4);
+        return {
+          panel: panel(field(prefix + "session_id", session, "targetSession"), field(prefix + "prompt", prompt, "followupPrompt")),
+          value: () => ({ ...cfg, session_id: session.value, prompt: prompt.value })
+        };
+      }
+      function newTarget(cfg = {}, prefix = "") {
+        const host = selectInput(preserveOption(optionsOf(HOSTS2), cfg.host), cfg.host || "codex");
+        const cwd = input("text", cfg.cwd, { ...absolutePath, required: true });
+        const project = selectInput([["", t("manualFolder")]]);
+        const customTeam = "__custom_team__";
+        const initialTeam = cfg.team_id || (cfg.team ? customTeam : "");
+        const teamOptions = (key) => [["", t(key)], ...cfg.team ? [[customTeam, t("customTeam")]] : []];
+        const team = selectInput(preserveOption(teamOptions("noTeam"), initialTeam), initialTeam);
+        const prompt = textarea(cfg.prompt, 4);
+        const model = input("text", cfg.model, { placeholder: t("hostDefault") });
+        const effort = input("text", cfg.effort, { placeholder: t("hostDefault") });
+        function loadProjects() {
+          const selectedHost = host.value;
+          const url = ["claude", "antigravity"].includes(selectedHost) ? "/api/projects?host=" + encodeURIComponent(selectedHost) : "/api/projects";
+          return lookup2(url).then((data) => {
+            if (!current(v) || selectedHost !== host.value) return;
+            const dirs = (data?.projects || []).filter((item) => item.rootPath).map((item) => [item.rootPath, item.name || item.rootPath]);
+            fillOptions(
+              project,
+              [["", t(data ? "manualFolder" : "projectsUnavailable")], ...dirs],
+              dirs.some(([path]) => path === cwd.value) ? cwd.value : ""
+            );
+          });
+        }
+        function loadOptions() {
+          void loadProjects();
+          void lookup2("/api/teams/catalog").then((data) => {
+            if (!current(v)) return;
+            const presets = (data?.presets || []).map((item) => [item.id, item.name || item.id]);
+            fillOptions(team, preserveOption([...teamOptions(data ? "noTeam" : "teamsUnavailable"), ...presets], team.value), team.value);
+          });
+        }
+        host.addEventListener("change", loadProjects);
+        project.addEventListener("change", () => {
+          if (project.value) cwd.value = project.value;
+        });
+        cwd.addEventListener("input", () => {
+          project.value = [...project.options].some((opt) => opt.value === cwd.value) ? cwd.value : "";
+        });
+        return {
+          panel: panel(
+            field(prefix + "host", host, "host"),
+            field(prefix + "team_id", team, "team"),
+            field(prefix + "project", project, "project"),
+            field(prefix + "cwd", cwd, "folder"),
+            field(prefix + "model", model, "model"),
+            field(prefix + "effort", effort, "effort"),
+            node("div", { className: "schedules-wide" }, field(prefix + "launch_prompt", prompt, "launchPrompt"))
+          ),
+          loadOptions,
+          value: () => ({
+            ...cfg,
+            host: host.value,
+            cwd: cwd.value,
+            prompt: prompt.value,
+            model: trim(model),
+            effort: trim(effort),
+            team_id: team.value === customTeam ? null : team.value || null,
+            team: team.value === customTeam ? cfg.team : null
+          })
+        };
+      }
+      const targetKind = select(TARGETS, job?.target_kind || "session_followup");
+      const followup = sessionTarget(job?.target_kind === "session_followup" || !job ? config : { session_id: sessionId });
+      const launch = newTarget(job?.target_kind === "new_session" ? config : void 0);
+      const scriptConfig = job?.target_kind === "script_check" ? config : {};
+      const scriptType = select(["sh", "py"], scriptConfig.script_type || "sh");
+      const script = textarea(job?.script_content, 7, "schedules-code");
+      script.spellcheck = false;
+      const timeout = input("number", scriptConfig.timeout_seconds ?? 60, { required: true }, { min: 5, max: 600, step: 1 });
+      const condition = select(CONDITIONS, scriptConfig.condition || "exit_nonzero");
+      const pattern = input("text", scriptConfig.pattern, { required: true, spellcheck: "false" });
+      const patternField = field("pattern", pattern);
+      const scriptCwd = input("text", scriptConfig.cwd, absolutePath);
+      const escalation = scriptConfig.escalate_target;
+      const escalate = input("checkbox", null, null, { checked: Boolean(escalation) });
+      const escalateKind = select(TARGETS.slice(0, 2), escalation?.target_kind || "session_followup");
+      const escalateSession = sessionTarget(escalation?.target_kind === "session_followup" ? escalation.target_config : { session_id: sessionId }, "escalate_");
+      const escalateLaunch = newTarget(escalation?.target_kind === "new_session" ? escalation.target_config : void 0, "escalate_");
+      const escalatePanel = panel(field("escalate_kind", escalateKind, "targetKind"), escalateSession.panel, escalateLaunch.panel);
+      const scriptFields = panel(
+        field("script_type", scriptType, "scriptType"),
+        field("timeout_seconds", timeout, "timeout"),
+        field("condition", condition),
+        patternField,
+        field("script_cwd", scriptCwd, "optionalFolder"),
+        node("div", { className: "schedules-wide" }, field("script_content", script, "script")),
+        field("escalate", escalate),
+        escalatePanel
+      );
+      const kind = select(KINDS, job?.schedule_kind || "once");
+      const zone = input("text", job?.timezone || timezone || "", { placeholder: "Asia/Shanghai", spellcheck: "false" });
+      const runAt = input("datetime-local", wallTime(job?.run_at, trim(zone)), { required: true }, { step: 1 });
+      let chosenInstant = job?.run_at ?? null;
+      const oncePanel = panel(
+        field("run_at", runAt, "runAt"),
+        group(...[5, 15, 60].map((minutes) => btn(`delay${minutes}`, () => {
+          const seconds2 = Math.floor(Date.now() / 1e3) + minutes * 60;
+          const value = wallTime(seconds2, trim(zone));
+          if (!value) {
+            preview.textContent = t("invalidZone");
+            return;
+          }
+          runAt.value = value;
+          chosenInstant = seconds2;
+          updatePreview();
+        })))
+      );
+      const cron = input("text", job?.cron_expr || "", { required: true, placeholder: "0 9 * * 1-5", spellcheck: "false" });
+      const preset = selectInput(
+        [["", t("cronCustom")], ...Object.keys(CRON_PRESETS).map((key) => [key, t(key)])],
+        Object.keys(CRON_PRESETS).find((key) => CRON_PRESETS[key] === cron.value)
+      );
+      const cronPanel = panel(field("cron_expr", cron, "cronExpr"), field("cron_preset", preset, "cronPreset"));
+      const seconds = job?.interval_seconds || 3600;
+      const initialUnit = seconds % 3600 === 0 ? "hours" : seconds % 60 === 0 ? "minutes" : "seconds";
+      const unit = select(initialUnit === "seconds" ? ["minutes", "hours", "seconds"] : ["minutes", "hours"], initialUnit);
+      const interval = input("number", seconds / UNITS[initialUnit], { required: true }, { min: 1, step: 1 });
+      const intervalPanel = panel(field("interval", interval), field("interval_unit", unit, "intervalUnit"));
+      const timingPanels = { once: oncePanel, cron: cronPanel, interval: intervalPanel };
+      const quiet = input("checkbox", null, null, { checked: Boolean(job?.quiet_hours) });
+      const quietStart = input("time", job?.quiet_hours?.start || "23:00", { required: true });
+      const quietEnd = input("time", job?.quiet_hours?.end || "08:00", { required: true });
+      const quietAction = select(["defer", "silent"], job?.quiet_hours?.action || "defer");
+      const quietFields = panel(
+        field("quiet_start", quietStart, "quietStart"),
+        field("quiet_end", quietEnd, "quietEnd"),
+        field("quiet_action", quietAction, "quietAction")
+      );
+      const misfire = select(["run_once", "run_latest", "skip_misfire"], job?.misfire_policy === "skip" ? "skip_misfire" : job?.misfire_policy);
+      const grace = input("number", job?.misfire_grace_seconds ?? 86400, { required: true }, { min: 0, step: 1, max: 2147483647 });
+      const overlap = select(["queue", "skip_overlap", "cancel_prev"], job?.overlap_policy === "skip" ? "skip_overlap" : job?.overlap_policy);
+      const notify = select(["always", "on_trigger", "on_error", "never"], job?.notify_policy);
+      const maximum = input("number", job?.max_consecutive_failures ?? 3, { required: true }, { min: 1, step: 1, max: 2147483647 });
+      const advanced = node(
+        "details",
+        { className: "schedules-fold" },
+        node("summary", { text: t("advanced") }),
+        panel(
+          field("misfire_policy", misfire, "misfire"),
+          field("misfire_grace_seconds", grace, "grace"),
+          field("overlap_policy", overlap, "overlap"),
+          field("notify_policy", notify, "notify"),
+          field("max_consecutive_failures", maximum, "maxFailures"),
+          field("quiet_enabled", quiet, "quiet"),
+          quietFields
+        )
+      );
+      const preview = node("div", { className: "schedules-preview", attrs: { "aria-live": "polite" } });
+      const name = input("text", job?.name, { required: true, maxlength: 120 });
+      const save = btn("save", null, "primary", { type: "submit" });
+      const policyChanged = /* @__PURE__ */ new Set();
+      for (const control of [overlap, misfire, grace, notify]) {
+        control.addEventListener("input", () => policyChanged.add(control));
+      }
+      function syncFields({ defaults = true } = {}) {
+        const scriptMode = targetKind.value === "script_check";
+        const newMode = targetKind.value === "new_session";
+        showPanel(followup.panel, !scriptMode && !newMode);
+        showPanel(launch.panel, newMode);
+        showPanel(scriptFields, scriptMode);
+        showPanel(escalatePanel, scriptMode && escalate.checked);
+        showPanel(escalateSession.panel, escalateKind.value === "session_followup");
+        const newEscalation = escalateKind.value === "new_session";
+        showPanel(escalateLaunch.panel, newEscalation);
+        if (newMode) launch.loadOptions();
+        if (scriptMode && escalate.checked && newEscalation) escalateLaunch.loadOptions();
+        const hasRegex = condition.value !== "exit_nonzero";
+        patternField.hidden = pattern.disabled = !hasRegex;
+        for (const [rule, fields] of Object.entries(timingPanels)) showPanel(fields, kind.value === rule);
+        showPanel(quietFields, quiet.checked);
+        const once = kind.value === "once";
+        const highFrequency = kind.value === "interval" && Number(interval.value) * UNITS[unit.value] < 3600;
+        if (defaults && (!job || job.schedule_kind !== kind.value || kind.value === "interval" && highFrequency !== job.interval_seconds < 3600)) {
+          if (!policyChanged.has(misfire)) misfire.value = once ? "run_once" : highFrequency ? "skip_misfire" : "run_latest";
+          if (!policyChanged.has(grace)) grace.value = highFrequency ? "300" : "86400";
+        }
+        if (defaults && (!job || job.target_kind !== targetKind.value || !scriptMode && overlap.value === "cancel_prev")) {
+          if (!policyChanged.has(overlap) || !scriptMode && overlap.value === "cancel_prev") {
+            overlap.value = targetKind.value === "session_followup" ? "queue" : "skip_overlap";
+          }
+        }
+        if (!scriptMode && overlap.value === "cancel_prev") overlap.value = newMode ? "skip_overlap" : "queue";
+        overlap.options[2].disabled = !scriptMode;
+        if (defaults && (!job || job.schedule_kind !== kind.value || job.target_kind !== targetKind.value) && !policyChanged.has(notify)) {
+          notify.value = scriptMode && !once ? "on_trigger" : "always";
+        }
+      }
+      function timing() {
+        const data = {
+          schedule_kind: kind.value,
+          timezone: trim(zone) || null,
+          quiet_hours: quiet.checked ? { start: quietStart.value, end: quietEnd.value, action: quietAction.value } : null
+        };
+        if (kind.value === "once") data.run_at = chosenInstant ?? runAt.value;
+        if (kind.value === "cron") data.cron_expr = trim(cron).replace(/\s+/g, " ");
+        if (kind.value === "interval") data.interval_seconds = Number(interval.value) * UNITS[unit.value];
+        return data;
+      }
+      const initialTiming = timing();
+      function showPreview(runs) {
+        preview.replaceChildren(...runs.length ? [node("ul", {}, ...runs.map((run) => node(
+          "li",
+          {},
+          node("time", { text: run.local_iso.replace("T", " ").replace(/\.\d+/, ""), attrs: { datetime: run.local_iso } })
+        )))] : [muted(t("noPreview"))]);
+      }
+      let previewTimer, previewRequest;
+      function cancelPreview() {
+        clearTimeout(previewTimer);
+        previewRequest?.abort();
+        previewRequest = null;
+      }
+      v.cleanup = cancelPreview;
+      function updatePreview() {
+        cancelPreview();
+        const data = timing();
+        if (savedRuns && JSON.stringify(data) === JSON.stringify(initialTiming)) {
+          showPreview(savedRuns);
+          return;
+        }
+        if (data.schedule_kind === "once" && !data.run_at || data.schedule_kind === "cron" && !data.cron_expr) {
+          preview.textContent = t(data.schedule_kind === "once" ? "chooseTime" : "chooseCron");
+          return;
+        }
+        preview.textContent = t("previewLoading");
+        previewTimer = setTimeout(async () => {
+          const controller = previewRequest = new AbortController();
+          try {
+            const result = await request(`${API}/preview`, { method: "POST", data: { ...data, count: 5 }, signal: controller.signal });
+            if (current(v) && previewRequest === controller) showPreview(result.next_runs || []);
+          } catch (error) {
+            if (current(v) && previewRequest === controller) preview.textContent = error.message;
+          }
+        }, previewDelay);
+      }
+      form.append(
+        field("name", name, "name"),
+        node(
+          "section",
+          { className: "schedules-section" },
+          node("h3", { text: t("execution") }),
+          field("target_kind", targetKind, "targetKind"),
+          followup.panel,
+          launch.panel,
+          scriptFields
+        ),
+        node(
+          "section",
+          { className: "schedules-section" },
+          node("h3", { text: t("trigger") }),
+          panel(field("schedule_kind", kind, "rule"), field("timezone", zone, "timezone")),
+          oncePanel,
+          cronPanel,
+          intervalPanel,
+          advanced,
+          node("div", { className: "schedules-preview-block" }, node("h4", { text: t("preview") }), preview)
+        ),
+        group(save)
+      );
+      for (const control of [targetKind, condition, escalate, escalateKind]) control.addEventListener("change", () => syncFields());
+      for (const control of [kind, zone, runAt, cron, interval, unit, quiet, quietStart, quietEnd, quietAction, preset]) {
+        control.addEventListener("input", () => {
+          if (control === runAt || control === zone) chosenInstant = null;
+          if (control === preset && preset.value) cron.value = CRON_PRESETS[preset.value];
+          if (control === cron) preset.value = Object.keys(CRON_PRESETS).find((key) => CRON_PRESETS[key] === cron.value) || "";
+          if ([kind, interval, unit, quiet].includes(control)) syncFields();
+          updatePreview();
+        });
+      }
+      form.addEventListener("invalid", (event) => {
+        if (advanced.contains(event.target)) advanced.open = true;
+      }, true);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const data = timing();
+        const timingChanged = Object.keys(data).some((key) => JSON.stringify(data[key]) !== JSON.stringify(initialTiming[key]));
+        if (job) {
+          if (job.status === "completed" && timingChanged && (data.schedule_kind !== "once" || data.run_at !== job.run_at)) data.enabled = true;
+          for (const key of Object.keys(initialTiming)) {
+            if (key !== "schedule_kind" && JSON.stringify(data[key]) === JSON.stringify(initialTiming[key])) delete data[key];
+          }
+        }
+        Object.assign(data, {
+          name: trim(name),
+          target_kind: targetKind.value,
+          misfire_policy: misfire.value.replace("_misfire", ""),
+          misfire_grace_seconds: Number(grace.value),
+          overlap_policy: overlap.value.replace("_overlap", ""),
+          notify_policy: notify.value,
+          max_consecutive_failures: Number(maximum.value)
+        });
+        if (targetKind.value === "session_followup") data.target_config = followup.value();
+        if (targetKind.value === "new_session") data.target_config = launch.value();
+        if (targetKind.value === "script_check") {
+          data.target_config = {
+            script_type: scriptType.value,
+            timeout_seconds: Number(timeout.value),
+            condition: condition.value,
+            pattern: pattern.disabled ? null : pattern.value,
+            cwd: scriptCwd.value || null,
+            escalate_target: escalate.checked ? {
+              target_kind: escalateKind.value,
+              target_config: escalateKind.value === "session_followup" ? escalateSession.value() : escalateLaunch.value()
+            } : null
+          };
+          data.script_content = script.value;
+        }
+        void mutate(v, save, job ? `${API}/${job.job_id}` : API, job ? "PUT" : "POST", data, (result) => {
+          statusFilter = "";
+          if (sessionFilter && ![
+            result.job?.target_config?.session_id,
+            result.job?.created_by_session_id,
+            result.job?.target_config?.escalate_target?.target_config?.session_id
+          ].includes(sessionFilter)) sessionFilter = "";
+          return showList();
+        });
+      });
+      body.append(form);
+      syncFields();
+      updatePreview();
+      name.focus();
+    }
+    return { bindBoard, open, close, destroy, canScheduleSession, syncSessionButton };
+  }
+
   // web/src/tab-badge.js
   var BASE_TOWER_SVG_INNER = [
     "<defs>",
@@ -19654,7 +21040,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     canCacheImages,
     storage: sessionStore
   });
-  var i18n = createI18n();
+  var i18n = createI18n({ locales: { "zh-CN": ZH_CN, "en-US": EN_US } });
   var approvals = createApprovals({ net, i18n, capabilities });
   var toast = createToast({ document: doc });
   var settings = createSettings({
@@ -19674,6 +21060,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     isRemote: () => computers.isActiveRemote(),
     capabilities
   });
+  var schedules = createSchedules({ net, i18n, document: doc });
   var onboarding = createOnboarding({ net, i18n, isRelay: false, onNotify: toast.show });
   var tabBadge = createTabBadge({ document: doc, window: globalThis });
   tabBadge.mount();
@@ -19702,6 +21089,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         settings.close();
         themes.dispose();
         health.destroy();
+        schedules.destroy();
         onboarding.close();
         toast.dispose();
       }
@@ -19721,6 +21109,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
     teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
     health,
+    schedules,
     quotaUsage: createQuotaUsage({ net, document: doc }),
     onboarding,
     tabBadge
@@ -29755,6 +31144,7 @@ function resetTitleEdit(){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  if(typeof Tatai!=='undefined')Tatai.schedules?.syncSessionButton(draft?null:task);
   if(!selected){
     renderDetailArchiveBinding(null);
     cancelTitleEdit(false);
@@ -37488,6 +38878,11 @@ $('detail-archive-btn')?.addEventListener('click',event=>{
 });
 
 $('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('session-schedule-btn')?.addEventListener('click',()=>{
+  if(typeof Tatai==='undefined'||!Tatai.schedules)return;
+  const task=tasks.find(x=>x.session_id===selected);
+  if(!draft&&Tatai.schedules.canScheduleSession(task))Tatai.schedules.open({sessionId:selected})
+});
 $('share-session-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionShareModal==='function')openSessionShareModal(selected)});
 $('team-mode-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionTeamModal==='function')openSessionTeamModal(selected)});
 $('detail-title')?.addEventListener('dblclick',()=>{if(!(typeof isShareGuest==='function'&&isShareGuest())&&typeof startTitleEdit==='function')startTitleEdit()});
@@ -40043,6 +41438,7 @@ function renderDraft(){
   if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
+  if($('session-schedule-btn'))$('session-schedule-btn').hidden=true;
   if($('team-mode-btn'))$('team-mode-btn').hidden=true;
   if($('team-mention-menu'))$('team-mention-menu').hidden=true;
   if($('final-only-btn'))$('final-only-btn').hidden=true;
@@ -42938,6 +44334,14 @@ $('create-new-task').addEventListener('click',()=>{
       updatePairingBadge(Array.isArray(data?.requests)?data.requests.length:0);
     }catch{}
   }
+
+  Tatai.schedules?.bindBoard({
+    computers: Tatai.computers,
+    isGuest: ()=>Tatai.shareGuest?.active,
+    sessions: ()=>typeof tasks!=='undefined'?tasks:[],
+    sessionTitle: task=>typeof cleanTaskTitle==='function'?cleanTaskTitle(task):task.title,
+    openSession: id=>{if(typeof navigateToTask==='function')navigateToTask(id)},
+  });
 
   openSettingsBtn?.addEventListener('click',()=>{
     Tatai.settings?.open();

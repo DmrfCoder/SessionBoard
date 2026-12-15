@@ -94,6 +94,14 @@
     }catch{}
   }
 
+  Tatai.schedules?.bindBoard({
+    computers: Tatai.computers,
+    isGuest: ()=>Tatai.shareGuest?.active,
+    sessions: ()=>typeof tasks!=='undefined'?tasks:[],
+    sessionTitle: task=>typeof cleanTaskTitle==='function'?cleanTaskTitle(task):task.title,
+    openSession: id=>{if(typeof navigateToTask==='function')navigateToTask(id)},
+  });
+
   openSettingsBtn?.addEventListener('click',()=>{
     Tatai.settings?.open();
   });

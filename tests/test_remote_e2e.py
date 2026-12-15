@@ -91,6 +91,8 @@ SHARE_ID_SAMPLE = 'B' * 22
 TICKET_SAMPLE = 'apr_' + '0123456789abcdef' * 2
 UPLOAD_SAMPLE = 'Ab3_-' * 4 + 'Zz09.png'
 DEVICE_ID_SAMPLE = 'A' * 43
+SCHED_ID_SAMPLE = 'sched_' + 'a' * 12
+SRUN_ID_SAMPLE = 'srun_' + 'b' * 16
 
 SECRET_TITLE = '塔台远程联调机密标题-ALPHA9'
 SECRET_MSG = '机密消息内容-BETA7'
@@ -159,6 +161,10 @@ _LOCAL_ONLY_API_PREFIXES = (
 # Concrete sample paths for every route declared in tatai/web/routes.py, grouped by method.
 _SERVER_ROUTE_SAMPLES = {
     'GET': [
+        ('/api/schedules', True),
+        ('/api/schedules/runs', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}/runs', True),
         ('/', False),
         ('/favicon.ico', False),
         ('/apple-touch-icon.png', False),
@@ -226,6 +232,13 @@ _SERVER_ROUTE_SAMPLES = {
         ('/auth/bootstrap', False),
     ],
     'POST': [
+        ('/api/schedules', True),
+        ('/api/schedules/preview', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}/delete', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}/pause', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}/resume', True),
+        (f'/api/schedules/{SCHED_ID_SAMPLE}/run-now', True),
+        (f'/api/schedules/runs/{SRUN_ID_SAMPLE}/cancel', True),
         ('/api/hook', False),
         ('/internal/board-hooks', False),
         ('/internal/workflow/trigger', False),
@@ -297,6 +310,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/internal/auth/bootstrap-ticket', False),
     ],
     'PUT': [
+        (f'/api/schedules/{SCHED_ID_SAMPLE}', True),
         ('/api/permissions', 'global_settings'),
         (f'/api/sessions/{SID}/permission', True),
         (f'/api/sessions/{SID}/confirmation', True),
@@ -311,6 +325,9 @@ _SERVER_ROUTE_SAMPLES = {
 # Concrete sample for every route in tatai/remote/routes.py to verify it hits a real server route.
 def _sample_for_remote_route(route):
     sample = route.pattern
+    # Replace prefixed schedule IDs before the shared 16-hex attempt pattern.
+    sample = sample.replace(remote_routes.SCHED_ID, SCHED_ID_SAMPLE)
+    sample = sample.replace(remote_routes.SRUN_ID, SRUN_ID_SAMPLE)
     sample = sample.replace(remote_routes.UUID, SID)
     sample = sample.replace(remote_routes.ATTEMPT_ID, ATTEMPT_HEX)
     sample = sample.replace(remote_routes.SHARE_ID, SHARE_ID_SAMPLE)
@@ -440,7 +457,7 @@ def _reconstruct_js_api_target(expr):
         return '/api/folders?path=%2FUsers%2Fdemo'
     if base == '/api/sessions/search?q=':
         return base + 'hello'
-    if base == '/api/projects' and '?host=' in arg0:
+    if (base == '/api/projects' and '?host=' in arg0) or base == '/api/projects?host=':
         return '/api/projects?host=claude'
     if base in ('/api/claude-usage-limits', '/api/antigravity-usage-limits', '/api/aiden-usage-limits') and '?refresh=1' in arg0:
         return base + '?refresh=1'
@@ -449,6 +466,17 @@ def _reconstruct_js_api_target(expr):
 
 class RemoteWhitelistAuditTest(unittest.TestCase):
     """Static reconciliation of web/src, server routes, connector whitelist, and relay-protocol.md 11.3."""
+
+    def test_schedule_whitelist_samples_hit_real_server_routes(self):
+        tables = {'GET': web_routes.GET_ROUTES, 'POST': web_routes.POST_ROUTES,
+                  'PUT': web_routes.PUT_ROUTES}
+        schedules = [r for r in remote_routes.ROUTES if r.pattern.startswith('/api/schedules')]
+        self.assertEqual(len(schedules), 12)
+        for route in schedules:
+            sample = _sample_for_remote_route(route)
+            with self.subTest(method=route.method, sample=sample):
+                self.assertIn((sample, True), _SERVER_ROUTE_SAMPLES[route.method])
+                self.assertTrue(any(predicate(sample) for predicate, _ in tables[route.method]))
 
     def test_every_web_src_api_call_has_explicit_whitelist_policy(self):
         calls = _extract_web_api_calls()

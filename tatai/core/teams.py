@@ -5914,6 +5914,7 @@ def build_worker_prompt_with_delta(
         parts.append(f"职级纪律（{role_level}）：{_LEVEL_DISCIPLINES[role_level]}")
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
+    parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
     parts.append(_worker_visual_guidance(role_spec))
     if not is_coordinator:
         parts.append(

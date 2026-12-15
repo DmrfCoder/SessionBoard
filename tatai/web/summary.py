@@ -10,7 +10,7 @@ import cli_continuations
 import cli_turn_runner
 
 from tatai import identity, paths
-from tatai.core import runtime_updater
+from tatai.core import runtime_updater, schedule_store
 from tatai.core.approvals.store import ApprovalStore
 from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
@@ -340,6 +340,10 @@ def build_summary(board):
         'actions': False,
         'last_error': '',
     }
+    try:
+        schedules = schedule_store.summary_counts()
+    except Exception:
+        schedules = {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0}
 
     return {
         'running_count': running_count,
@@ -380,6 +384,7 @@ def build_summary(board):
         },
         'remote': remote_info,
         'feishu': feishu_info,
+        'schedules': schedules,
         'update': runtime_updater.board_runtime_updater(board).summary_block(),
         'app_prefs': read_app_prefs_readonly(paths.DATA_DIR),
         'booted_at': booted_at,

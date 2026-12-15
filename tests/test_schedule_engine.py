@@ -1,0 +1,594 @@
+"""Schedule runtime tests with real isolated storage and fake host/Feishu boundaries."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(1, str(ROOT / 'scripts'))
+
+from tatai import paths
+from tatai.core import permissions, schedule_engine as engine_mod, schedule_store as store
+from tatai.core.schedule_engine import ScheduleEngine
+
+
+class FakeBoard:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.sessions = {}
+        self.followups = {}
+        self.antigravity_transcripts = {}
+        self.notices = []
+        self.event_seq = 0
+        self.permissions = permissions.PermissionSettings()
+        self.permissions.update(tiers={'codex_cli': 'ask'}, configured=True)
+
+    def feishu_service(self):
+        return self
+
+    def send_schedule_notice(self, job, run, **kwargs):
+        self.notices.append((job, run, kwargs))
+        return 'suppressed_quiet' if kwargs['quiet_silent'] else 'sent'
+
+    def bump_event_seq(self):
+        with self.lock:
+            self.event_seq += 1
+
+    def record_followup_request(self, sid, rid):
+        pass
+
+
+class ScheduleEngineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.use_patch(paths, 'DATA_DIR', self.data)
+        self.use_patch(engine_mod, '_LOG', Mock())
+        self.use_patch(engine_mod, 'bound_worktree', Mock(return_value=None))
+        self.use_patch(engine_mod.teams, 'is_team_session', Mock(return_value=False))
+        self.use_patch(engine_mod.teams, 'resolve_single_model_target', Mock(return_value=None))
+        self.use_patch(engine_mod.team_orchestrator, 'is_team_run_active', Mock(return_value=False))
+        self.use_patch(engine_mod.followup_outbox, 'request_status', Mock(return_value=None))
+        self.board = FakeBoard()
+        self.wall = datetime(2026, 1, 1, 23, tzinfo=timezone.utc).timestamp()
+        self.mono = 1000.
+        self.dispatched = []
+        self.dispatch_event = threading.Event()
+        self.engine = self.make_engine()
+
+    def use_patch(self, obj, name, value):
+        patcher = patch.object(obj, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
+    def make_engine(self, **kwargs):
+        options = {
+            'tick_seconds': 0.02, 'turn_timeout_seconds': 60, 'clock': lambda: self.wall,
+            'monotonic': lambda: self.mono, 'followup_dispatcher': self.dispatch_followup,
+        }
+        options.update(kwargs)
+        engine = ScheduleEngine(self.board, **options)
+        self.board.schedule_engine = engine
+        self.addCleanup(engine.stop)
+        return engine
+
+    def session(self, sid='s-1', *, provider='codex', status='completed', **fields):
+        with self.board.lock:
+            self.board.sessions[sid] = {'session_id': sid, 'provider': provider, 'status': status, **fields}
+
+    def dispatch_followup(self, board, sid, spec):
+        with board.lock:
+            board.followups[sid] = {
+                'client_request_id': spec['request_id'], 'status': 'running',
+                'provider': spec['provider'], 'bridge': SimpleNamespace(latest_text='本轮真实回复'),
+            }
+        self.dispatched.append((sid, spec))
+        self.dispatch_event.set()
+
+    def complete(self, sid='s-1', **values):
+        with self.board.lock:
+            self.board.followups[sid].update(status='completed', **values)
+            self.board.sessions[sid].update(status='completed', completed_at=self.wall)
+
+    def job(self, **fields):
+        payload = {
+            'name': '巡检', 'schedule_kind': 'once', 'delay_seconds': 30, 'timezone': 'UTC',
+            'target_kind': 'session_followup', 'target_config': {'session_id': 's-1', 'prompt': '分析本轮数据'},
+        }
+        payload.update(fields)
+        if payload['schedule_kind'] != 'once':
+            payload.pop('delay_seconds')
+        return store.create_job(payload, now=self.wall)
+
+    def script_job(self, content='print("hello")\n', *, script_type='py', target=None, **fields):
+        config = {'script_type': script_type, 'script_content': content, **(target or {})}
+        return self.job(target_kind='script_check', target_config=config, **fields)
+
+    def until(self, check):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            result = check()
+            if result:
+                return result
+            threading.Event().wait(0.01)
+        self.fail('调度器未达到预期状态')
+
+    def settled(self, run):
+        run_id = run['run_id']
+
+        def check():
+            current = store.get_run(run_id)
+            return current if current['status'] != 'running' and current['notify_status'] is not None else None
+
+        return self.until(check)
+
+    def test_wake_delay_from_clock_jump_and_monotonic_deadline(self):
+        self.session()
+        self.job()
+        self.wall += 90
+        self.mono += 1
+        self.assertEqual(self.engine.tick_once(), [])
+        self.assertEqual(store.list_runs(), [])
+        self.wall += 9
+        self.mono += 9
+        self.assertEqual(self.engine.tick_once(), [])
+        self.wall += 1
+        self.mono += 1
+        run, = self.engine.tick_once()
+        self.assertEqual(run['trigger_source'], 'misfire')
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete()
+        self.assertEqual(self.settled(run)['status'], 'succeeded')
+
+    def test_tick_bypass_does_not_delay_manual_or_repeated_due_job(self):
+        self.session()
+        job = self.job()
+        self.wall += 100
+        self.mono += 1
+        self.assertEqual(self.engine.tick_once(), [])
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: self.engine.tick_once(bypass_wake_delay=True), range(8)))
+        runs = [run for result in results for run in result]
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete()
+        self.settled(runs[0])
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertEqual(len(store.list_runs(job['job_id'])), 1)
+        self.dispatch_event.clear()
+        manual = self.engine.trigger_now(job['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete()
+        self.assertEqual(self.settled(manual)['trigger_source'], 'manual')
+
+    def test_notify_changed_wakes_background_poll_before_next_interval(self):
+        self.session()
+        engine = self.make_engine(tick_seconds=30)
+        first_tick = threading.Event()
+        real_tick = engine.tick_once
+
+        def tick(*args, **kwargs):
+            result = real_tick(*args, **kwargs)
+            first_tick.set()
+            return result
+
+        engine.tick_once = tick
+        engine.start()
+        self.assertTrue(first_tick.wait(2))
+        job = self.job()
+        self.wall += 30
+        self.mono += 30
+        engine.notify_changed()
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete()
+        self.settled(store.list_runs(job['job_id'])[0])
+
+    def test_followup_finishes_only_after_true_terminal_with_scope_and_summary(self):
+        self.session()
+        job = self.job()
+        run = self.engine.trigger_now(job['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        _, spec = self.dispatched[0]
+        self.assertIn(f'<tower-schedule-run job_id="{job["job_id"]}" run_id="{run["run_id"]}" spawn_depth="0">', spec['prompt'])
+        self.assertEqual(store.get_run(run['run_id'])['status'], 'running')
+        self.assertEqual(len(self.board.notices), 0)
+        self.assertTrue(self.engine.is_session_scheduled_active('s-1'))
+        self.assertTrue(permissions.is_scheduled_turn_active(self.board, 's-1'))
+        self.assertEqual(permissions.effective_tier(self.board, 's-1', endpoint='codex_cli'), 'turbo')
+        self.assertEqual(permissions.effective_tier(self.board, 's-1', endpoint='trae'), 'host')
+        with self.board.lock:
+            self.board.followups['s-1']['guest_tool_policy'] = 'owner_approval'
+        self.assertEqual(permissions.effective_tier(self.board, 's-1', endpoint='codex_cli'), 'ask')
+        with self.board.lock:
+            self.board.followups['s-1'].pop('guest_tool_policy')
+        self.complete()
+        final = self.settled(run)
+        self.assertEqual((final['status'], final['summary'], final['target_session_id'], final['notify_status']),
+                         ('succeeded', '本轮真实回复', 's-1', 'sent'))
+        self.assertFalse(permissions.is_scheduled_turn_active(self.board, 's-1'))
+        self.assertEqual(permissions.effective_tier(self.board, 's-1', endpoint='codex_cli'), 'ask')
+        self.assertTrue(self.board.notices[0][2]['target_url'].endswith('?task=s-1'))
+        self.assertGreater(self.board.event_seq, 0)
+
+    def test_queued_target_waits_for_idle_and_skip_target_does_not_dispatch(self):
+        self.session(status='running')
+        queued = self.engine.trigger_now(self.job()['job_id'])
+        skipped = self.engine.trigger_now(self.job(overlap_policy='skip')['job_id'])
+        self.assertEqual(self.settled(skipped)['status'], 'skipped')
+        self.assertFalse(self.engine.is_session_scheduled_active('s-1'))
+        self.assertFalse(self.dispatch_event.is_set())
+        self.session()
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete()
+        self.assertEqual(self.settled(queued)['status'], 'succeeded')
+
+    def test_next_user_turn_does_not_inherit_tier_or_its_result(self):
+        self.session()
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        rid = store.get_run(run['run_id'])['request_id']
+        self.use_patch(engine_mod.transcripts, 'read_transcript', Mock(return_value={'messages': [
+            {'role': 'user', 'request_id': rid},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '定时回合回复'},
+            {'role': 'user', 'request_id': 'interactive'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '后续回合回复'},
+        ]}))
+        with self.board.lock:
+            self.board.followups['s-1'] = {'status': 'running', 'client_request_id': 'interactive'}
+            self.board.sessions['s-1']['status'] = 'running'
+        self.assertEqual(permissions.effective_tier(self.board, 's-1', endpoint='codex_cli'), 'ask')
+        self.assertEqual(self.settled(run)['summary'], '定时回合回复')
+
+    def test_cancellation_interrupts_only_owned_turn_and_queued_can_cancel(self):
+        self.session(status='running')
+        queued = self.engine.trigger_now(self.job()['job_id'])
+        self.engine.cancel_run(queued['run_id'])
+        self.assertEqual(self.settled(queued)['status'], 'canceled')
+        self.assertFalse(self.dispatch_event.is_set())
+        self.session()
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        interrupt = Mock(return_value=True)
+        with self.board.lock:
+            self.board.followups['s-1']['bridge'].interrupt = interrupt
+        self.engine.cancel_run(run['run_id'])
+        self.assertEqual(self.settled(run)['status'], 'canceled')
+        interrupt.assert_called_once()
+        self.assertEqual(self.engine.cancel_run(run['run_id'])['status'], 'canceled')
+
+    def test_worktree_restore_failure_auto_pauses_and_notifies(self):
+        self.session()
+        record = {'managed_by_tower': True, 'status': 'cleaned', 'worktree_path': str(self.data / 'removed')}
+        engine_mod.bound_worktree.return_value = record
+        restore = self.use_patch(engine_mod, 'restore_cleaned_worktree_cwd', Mock(return_value=False))
+        job = self.job(max_consecutive_failures=2)
+        first = self.settled(self.engine.trigger_now(job['job_id']))
+        self.assertEqual(first['status'], 'failed')
+        self.assertIn('Worktree', first['error'])
+        final = self.settled(self.engine.trigger_now(job['job_id']))
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
+        notice_job, _, opts = self.board.notices[-1]
+        self.assertEqual(notice_job['status'], 'paused_error')
+        self.assertTrue(opts['auto_paused'])
+        self.assertTrue(opts['target_url'].endswith('?task=s-1'))
+        self.assertEqual(restore.call_count, 2)
+        self.assertFalse(self.dispatch_event.is_set())
+
+    def test_worktree_restores_before_followup_and_trae_is_rejected(self):
+        self.session()
+        record = {'managed_by_tower': True, 'status': 'cleaned', 'worktree_path': str(self.data / 'removed')}
+        engine_mod.bound_worktree.return_value = record
+        restore = self.use_patch(engine_mod, 'restore_cleaned_worktree_cwd', Mock(return_value=True))
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        restore.assert_called_once_with(self.board, 's-1', record=record)
+        self.complete()
+        self.settled(run)
+        self.session(provider='trae')
+        result = self.settled(self.engine.trigger_now(self.job()['job_id']))
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('TRAE', result['error'])
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_default_host_dispatch_selects_cli_and_antigravity_sidecar(self):
+        engine = self.make_engine(followup_dispatcher=None)
+        outbox = self.use_patch(engine_mod.followup_outbox, 'upsert', Mock())
+        cli = self.use_patch(engine_mod.dispatch, 'launch_cli_followup_spec', Mock(side_effect=self.dispatch_followup))
+        sidecar = self.use_patch(engine_mod.dispatch, 'dispatch_antigravity_sidecar_followup',
+                                 Mock(side_effect=self.dispatch_followup))
+        transport = self.use_patch(engine_mod, 'effective_antigravity_transport', Mock(return_value='app'))
+        for provider in ('codex', 'claude', 'antigravity'):
+            self.session(provider=provider)
+            self.dispatch_event.clear()
+            run = engine.trigger_now(self.job()['job_id'])
+            self.assertTrue(self.dispatch_event.wait(2))
+            self.complete()
+            self.settled(run)
+        self.assertEqual(cli.call_count, 2)
+        sidecar.assert_called_once()
+        transport.assert_called_once()
+        self.assertTrue(sidecar.call_args.args[2]['raw_prompt'].endswith('</tower-schedule-run>'))
+        self.assertEqual(sidecar.call_args.args[2]['transport'], 'app_sidecar')
+        self.assertEqual(outbox.call_count, 3)
+
+    def test_team_followup_waits_while_checkpoint_or_run_is_live(self):
+        self.session()
+        engine_mod.teams.is_team_session.return_value = True
+        team_state = {'status': 'running'}
+        self.use_patch(engine_mod.teams, 'get_team_session', Mock(return_value={'state': team_state}))
+
+        def start(board, sid, **kwargs):
+            with board.lock:
+                board.followups[sid] = {'client_request_id': kwargs['request_id'], 'status': 'running', 'team_turn': True}
+            self.dispatch_event.set()
+            return kwargs['request_id']
+
+        starter = self.use_patch(engine_mod.team_orchestrator, 'start_team_turn', Mock(side_effect=start))
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.assertTrue(starter.call_args.kwargs['require_idle'])
+        team_state['status'] = 'paused_checkpoint'
+        self.complete()
+        self.assertEqual(self.engine._turn_result(SimpleNamespace(run=store.get_run(run['run_id']))), (None, True))
+        self.use_patch(engine_mod.transcripts, 'read_transcript', Mock(return_value={'messages': [
+            {'role': 'user', 'request_id': starter.call_args.kwargs['request_id']},
+            {'role': 'assistant', 'text': '阶段内容', 'team_meta': {'is_intermediate': True}},
+            {'role': 'assistant', 'text': '编队最终总结'},
+            {'role': 'user', 'text': '另一轮'},
+            {'role': 'assistant', 'text': '另一轮总结'},
+        ]}))
+        team_state['status'] = 'idle'
+        self.assertEqual(self.settled(run)['summary'], '编队最终总结')
+
+    def test_new_session_uses_worktree_launch_direct_and_scoped_turbo(self):
+        launches = []
+        board = self.board
+        owner = self
+
+        class Handler:
+            def launch_thread(self, payload, *, launch):
+                launches.append(payload)
+                owner.assertTrue(self.current_principal().authenticated)
+                owner.assertEqual(self.current_principal().kind, 'local_tool')
+                owner.assertEqual(board.permissions.effective_tier_for('codex_cli'), 'turbo')
+                owner.assertEqual(board.permissions.effective_tier_for('trae'), 'host')
+                owner.session()
+                with board.lock:
+                    board.followups['s-1'] = {'status': 'running', 'bridge': SimpleNamespace(latest_agent_text='新建结果')}
+                launch.respond(201, {'threadId': 's-1'})
+                owner.dispatch_event.set()
+
+        self.use_patch(engine_mod.WorktreeLaunch, 'bind', Mock(return_value=False))
+        from tatai.web import routes
+        self.use_patch(routes, '_with_session_summary', Mock())
+        engine = self.make_engine(session_launcher=lambda _board: Handler())
+        refs = ['aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee']
+        job = self.job(target_kind='new_session', target_config={
+            'host': 'codex', 'cwd': str(self.data), 'prompt': '开始', 'model': 'test',
+            'effort': 'high', 'referenced_sessions': refs,
+        })
+        run = engine.trigger_now(job['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.until(lambda: store.get_run(run['run_id'])['target_session_id'])
+        self.assertEqual(self.board.permissions.effective_tier_for('codex_cli'), 'ask')
+        self.assertEqual(launches[0]['worktree_mode'], 'direct')
+        self.assertEqual(launches[0]['folderPath'], str(self.data))
+        self.assertEqual(launches[0]['referenced_sessions'], refs)
+        self.assertEqual((launches[0]['model'], launches[0]['effort']), ('test', 'high'))
+        self.complete()
+        self.assertEqual(self.settled(run)['summary'], '新建结果')
+
+    def test_new_team_template_and_pending_antigravity_launch(self):
+        self.use_patch(engine_mod.teams, 'load_catalog', Mock(return_value={'presets': [{'id': 'team-1', 'roles': []}]}))
+        launch = Mock()
+        launch.reservation_id = 'launch-id'
+        launch.run.return_value = 201, {'pending': True, 'launchId': 'launch-id'}
+        factory = self.use_patch(engine_mod, 'WorktreeLaunch', Mock(return_value=launch))
+        new = self.make_engine(session_launcher=lambda _board: SimpleNamespace())
+        job = self.job(target_kind='new_session', target_config={
+            'host': 'antigravity', 'cwd': str(self.data), 'prompt': '开始', 'team_id': 'team-1',
+        })
+        run = new.trigger_now(job['job_id'])
+        self.until(lambda: factory.called and launch.run.called)
+        self.assertEqual(factory.call_args.args[1]['host'], 'team')
+        self.assertEqual(factory.call_args.args[1]['presetId'], 'team-1')
+        self.session(provider='antigravity', launch_id='launch-id', status='running')
+        with self.board.lock:
+            self.board.followups['s-1'] = {'status': 'running', 'bridge': SimpleNamespace(latest_text='回传已绑定')}
+        self.until(lambda: store.get_run(run['run_id'])['target_session_id'])
+        self.complete()
+        final = self.settled(run)
+        self.assertEqual((final['status'], final['summary']), ('succeeded', '回传已绑定'))
+
+    def test_restarts_reattach_live_turn_and_settle_orphan_or_persisted_reply(self):
+        live_job = self.job()
+        live = store.create_manual_run(live_job['job_id'], now=self.wall)
+        store.update_run(live['run_id'], target_session_id='s-1', request_id='live')
+        self.session(status='running')
+        with self.board.lock:
+            self.board.followups['s-1'] = {'client_request_id': 'live', 'status': 'running'}
+        orphan_job = self.job()
+        orphan = store.create_manual_run(orphan_job['job_id'], now=self.wall)
+        done_job = self.job()
+        done = store.create_manual_run(done_job['job_id'], now=self.wall)
+        store.update_run(done['run_id'], target_session_id='s-2', request_id='done')
+        self.session('s-2', completed_at=self.wall + 1)
+        self.use_patch(engine_mod.transcripts, 'read_transcript', Mock(side_effect=lambda _board, sid: {'messages': [
+            {'role': 'user', 'request_id': 'done'},
+            {'role': 'assistant', 'text': '重启前持久化的回复', 'phase': 'final_answer'},
+        ] if sid == 's-2' else []}))
+        self.engine.start()
+        self.until(lambda: self.engine.is_session_scheduled_active('s-1'))
+        self.assertEqual(self.settled(orphan)['status'], 'failed')
+        self.assertIn('服务重启中断', store.get_run(orphan['run_id'])['error'])
+        self.assertEqual(self.settled(done)['summary'], '重启前持久化的回复')
+        self.complete()
+        self.assertEqual(self.settled(live)['status'], 'succeeded')
+        self.assertEqual(self.dispatched, [])
+
+    def test_script_custom_cwd_and_schedule_environment_are_effective(self):
+        folder = self.data/'custom-workdir'
+        folder.mkdir()
+        source = ('import os,json\nprint(json.dumps({"cwd":os.getcwd(),'
+                  '"job":os.environ["TOWER_SCHEDULE_JOB_ID"],"run":os.environ["TOWER_SCHEDULE_RUN_ID"],'
+                  '"depth":os.environ["TOWER_SCHEDULE_SPAWN_DEPTH"]}))\n')
+        job = self.script_job(source,target={'cwd':str(folder)},spawn_depth=1)
+        run = self.engine.trigger_now(job['job_id'])
+        final = self.settled(run)
+        import json
+        data = json.loads(final['stdout_tail'])
+        self.assertEqual(final['status'],'succeeded')
+        self.assertEqual(data,{'cwd':str(folder.resolve()),'job':job['job_id'],'run':run['run_id'],'depth':'2'})
+        default = self.script_job('import os\nprint(os.getcwd())\n')
+        final = self.settled(self.engine.trigger_now(default['job_id']))
+        self.assertEqual(Path(final['stdout_tail'].strip()),
+                         (self.data/'schedules/scripts'/default['job_id']).resolve())
+
+    def test_script_removed_or_invalid_runtime_directory_fails(self):
+        folder = self.data/'gone'
+        folder.mkdir()
+        job = self.script_job(target={'cwd':str(folder)})
+        folder.rmdir()
+        final = self.settled(self.engine.trigger_now(job['job_id']))
+        self.assertEqual(final['status'],'failed')
+        self.assertIn('脚本工作目录不存在',final['error'])
+        for value in ('relative', str(self.data)+'\0'):
+            entry = SimpleNamespace(job=job,run={'run_id':'srun_0123456789abcdef'})
+            with self.subTest(value=value),self.assertRaisesRegex(engine_mod._TurnFailed,'脚本工作目录不存在'):
+                self.engine._run_script(entry,{'script_type':'py','cwd':value,'timeout_seconds':5})
+
+    def test_script_executes_python_and_shell_and_checks_all_output_conditions(self):
+        cases = (
+            ('py', 'import sys\nprint("X" * 12000)\nsys.exit(3)\n', {'condition': 'exit_nonzero'}, 3),
+            ('sh', 'echo MATCH; printf "%10000s" ""\n', {'condition': 'stdout_regex', 'pattern': 'MATCH'}, 0),
+            ('py', 'import sys\nprint("告警", file=sys.stderr)\n', {'condition': 'stderr_regex', 'pattern': '告警'}, 0),
+            ('py', 'import sys\nprint("OK")\nprint("WARN", file=sys.stderr)\n',
+             {'condition': 'output_regex', 'pattern': 'OK\\s+WARN'}, 0),
+        )
+        for script_type, content, target, exit_code in cases:
+            with self.subTest(target=target):
+                job = self.script_job(content, script_type=script_type, target=target)
+                final = self.settled(self.engine.trigger_now(job['job_id']))
+                self.assertEqual((final['status'], final['exit_code']), ('triggered', exit_code))
+                self.assertTrue(final['triggered_condition'])
+                self.assertLessEqual(len(final['stdout_tail'].encode('utf-8')), 8192)
+                self.assertEqual(store.get_job(job['job_id'])['consecutive_failures'], 0)
+
+    def test_script_timeout_terminates_the_entire_group_and_pauses(self):
+        job = self.script_job(max_consecutive_failures=1)
+        clock = Mock(side_effect=[0., 100.])
+        with patch.object(engine_mod, 'time', SimpleNamespace(monotonic=clock)):
+            proc = Mock(pid=89765, returncode=-signal.SIGKILL)
+            proc.poll.return_value = None
+            proc.wait.side_effect = [subprocess.TimeoutExpired('check.py', 1), -signal.SIGKILL]
+            with patch.object(engine_mod.subprocess, 'Popen', return_value=proc) as popen:
+                with patch.object(engine_mod.os, 'killpg') as kill:
+                    # Exercise the timeout worker directly so the process clock
+                    # and group signals stay deterministic in the harness.
+                    run = store.create_manual_run(job['job_id'], now=self.wall)
+                    self.engine._execute(engine_mod._Execution(job, run), False, False)
+                    self.assertEqual([c.args for c in kill.call_args_list],
+                                     [(proc.pid, signal.SIGTERM), (proc.pid, signal.SIGKILL)])
+            self.assertEqual(popen.call_args.args[0], [sys.executable, '-B', '-'])
+            self.assertTrue(popen.call_args.kwargs['start_new_session'])
+            self.assertEqual(popen.call_args.kwargs['env']['PYTHONDONTWRITEBYTECODE'], '1')
+        final = self.settled(run)
+        self.assertEqual(final['status'], 'failed')
+        self.assertIn('进程组', final['error'])
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
+
+    def test_real_isolated_script_discards_sigterm_and_is_killed(self):
+        job = self.script_job(
+            'import signal, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'print("script ready", flush=True)\n'
+            'while True:\n    time.sleep(0.1)\n'
+        )
+        run = store.create_manual_run(job['job_id'], now=self.wall)
+        job['target_config']['timeout_seconds'] = 0.7
+        with patch.object(engine_mod, '_SCRIPT_TERM_GRACE', 0.05):
+            self.engine._execute(engine_mod._Execution(job, run), False, False)
+        final = self.settled(run)
+        self.assertEqual((final['status'], final['exit_code']), ('failed', -signal.SIGKILL))
+        self.assertEqual(final['stdout_tail'], 'script ready\n')
+
+    def test_cancel_prev_waits_for_old_script_to_stop_before_launching_new(self):
+        entered, stopped = threading.Event(), threading.Event()
+        job = self.script_job(overlap_policy='cancel_prev')
+
+        def script(entry, _config):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(entry.cancel.wait(2))
+                stopped.set()
+                return {'status': 'canceled'}
+            self.assertTrue(stopped.is_set())
+            return {'status': 'succeeded'}
+
+        with patch.object(self.engine, '_run_script', side_effect=script):
+            first = self.engine.trigger_now(job['job_id'])
+            self.assertTrue(entered.wait(2))
+            second = self.engine.trigger_now(job['job_id'])
+            self.assertEqual(self.settled(first)['status'], 'canceled')
+            self.assertEqual(self.settled(second)['status'], 'succeeded')
+
+    def test_script_escalation_increments_depth_and_propagates_output(self):
+        self.session()
+        job = self.script_job('import sys\nprint("异常明细")\nsys.exit(2)\n', target={
+            'escalate_target': {'target_kind': 'session_followup',
+                                'target_config': {'session_id': 's-1', 'prompt': '定位异常'}},
+        })
+        run = self.engine.trigger_now(job['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        spec = self.dispatched[0][1]
+        self.assertIn('spawn_depth="1"', spec['prompt'])
+        self.assertIn('退出码：2', spec['prompt'])
+        self.assertIn('异常明细', spec['prompt'])
+        self.complete()
+        result = self.settled(run)
+        self.assertEqual((result['status'], result['triggered_condition'], result['target_session_id']),
+                         ('triggered', True, 's-1'))
+        self.assertEqual(result['summary'], '本轮真实回复')
+
+    def test_script_symlink_refused_and_notification_exception_is_nonfatal(self):
+        job = self.script_job()
+        path = self.data / 'schedules' / 'scripts' / job['job_id'] / 'check.py'
+        path.unlink()
+        outside = self.data / 'outside.py'
+        outside.write_text('print("must not run")', encoding='utf-8')
+        path.symlink_to(outside)
+        with patch.object(self.board, 'send_schedule_notice', side_effect=RuntimeError('private details')):
+            with patch.object(engine_mod.subprocess, 'Popen') as popen:
+                final = self.settled(self.engine.trigger_now(job['job_id']))
+                popen.assert_not_called()
+        self.assertEqual((final['status'], final['notify_status']), ('failed', 'failed'))
+        self.assertIn('符号链接', final['error'])
+
+    def test_silent_quiet_suppresses_notice_and_missed_runs_are_reported(self):
+        job = self.script_job(quiet_hours={'start': '22:00', 'end': '08:00', 'action': 'silent'})
+        result = self.settled(self.engine.trigger_now(job['job_id']))
+        self.assertEqual((result['status'], result['notify_status']), ('succeeded', 'suppressed_quiet'))
+        self.assertTrue(self.board.notices[-1][2]['quiet_silent'])
+        missed = self.job(misfire_grace_seconds=1)
+        self.wall += 121
+        self.mono += 121
+        self.engine.tick_once()
+        result = self.settled(store.list_runs(missed['job_id'])[0])
+        self.assertEqual((result['status'], result['notify_status']), ('missed', 'sent'))
+        self.assertFalse(self.dispatch_event.is_set())
+
+
+if __name__ == '__main__':
+    unittest.main()
