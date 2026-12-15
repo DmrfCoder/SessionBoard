@@ -118,7 +118,7 @@ function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubb
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
   if(kind==='gate')return ['PASS','REJECT'].includes(meta?.gate_verdict??item.gate_verdict);
   if(kind==='role_live')return item.phase!=='final_answer'||meta?.is_intermediate===true;
-  return kind==='handoff'||kind==='plan'||((!kind||kind==='role_reply')&&meta?.is_intermediate===true)
+  return kind==='handoff'||kind==='plan'||kind==='probe_wait_rejected'||((!kind||kind==='role_reply')&&meta?.is_intermediate===true)
 }
 
 // Retain existing nodes and loaded images; only insert/remove changed children.
@@ -223,6 +223,7 @@ function hasTeamFinalReplyAfter(groups,end){
     if(group.items.some(item=>{
       const kind=item.team_meta?.kind||item.kind;
       return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
+        !String(kind||'').startsWith('probe_wait_')&&!String(item.kind||'').startsWith('probe_wait_')&&
         !teamConversationCards.has(kind)&&!teamOrchestrationBoundaries.has(kind)&&
         !teamOrchestrationBoundaries.has(item.kind);
     }))return true;

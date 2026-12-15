@@ -5313,6 +5313,8 @@ def _execute_role_attempt(
     on_worker_bound=None,
     preserve_active_roles=False,
     mid_turn_inject_guard=None,
+    initial_user_step=False,
+    probe_followup_prompts=(),
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     _check_step_cancellation(stop_event, cancel_event)
@@ -6322,6 +6324,21 @@ def _execute_role_attempt(
         'worker_binding_role_id': binding_role_id,
     }
 
+    if (
+        has_probe and is_coordinator and dynamic_controller
+        and team_cfg.get('mode') == 'dynamic' and result['clean_reply'].strip()
+    ):
+        step_prompts = list(probe_followup_prompts)
+        if mid_turn_inject_guard is not None:
+            # The host reply has already been matched to the latest accepted injection.
+            with mid_turn_inject_guard.lock:
+                step_prompts.extend(mid_turn_inject_guard.injected_prompts)
+        roles = teams.active_roles(team_cfg)
+        if _is_mid_turn_progress_query(step_prompts, roles):
+            reply_meta.update(is_intermediate=False, is_mid_turn_reply=True)
+        elif initial_user_step and _is_mid_turn_progress_query([user_goal], roles):
+            reply_meta['is_intermediate'] = False
+
     actual_wait_supported = teams.supports_async_wait(
         role['host'],
         actual_harness,
@@ -7044,6 +7061,8 @@ _MID_TURN_PROGRESS_QUERY_RE = re.compile(
 _MID_TURN_CONTROL_RE = re.compile(
     r'取消|停止|终止|停掉|(?:别|不用|不要)(?:再)?跑(?:了)?'
     r'|(?:按照?|照)(?:方案|计划)[^\n，,。；;！？?]{0,20}(?:改|执行|重跑)'
+    r'|(?:^|[\n，,。；;！？?])\s*(?:请|直接|尽快|先|立即)*\s*(?:收敛|继续执行|继续推进)'
+    r'(?:吧)?(?=$|[\n，,。；;！])'
     r'|\b(?:cancel|stop|abort)\b',
     re.IGNORECASE,
 )
@@ -10543,6 +10562,8 @@ def _run_dynamic_flow(
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
+                    initial_user_step=first_step and not closing_step,
+                    probe_followup_prompts=consumed_probe_mid_turn_prompts,
                     state_lock=state_lock,
                     resume_attach=coord_attach,
                     inflight_attach_key=_worker_attach_key(current_role['id']),
