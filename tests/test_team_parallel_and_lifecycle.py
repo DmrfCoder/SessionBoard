@@ -132,10 +132,13 @@ class ConvergenceTrackerTests(unittest.TestCase):
                 'clean_reply': '完成', 'changed_files': files, 'reply_meta': {'step_status': 'ok'},
             }
             self.assertEqual(tracker.observe_wave([work, poll], 0), bool(files))
-            self.assertEqual(tracker.role_stall_counts['coder'], 0 if files else 1)
-            self.assertEqual(tracker.role_wait_stall_counts['coder'], 0 if files else 1)
-        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(poll[0], 'role_stall')],
-                         ['waiting', 'wait_stall', 'waiting', 'wait_stall'])
+            self.assertEqual(tracker.role_stall_counts['coder'], wave - 1)
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], wave - 1)
+        self.assertIsNone(tracker.should_pause(poll[0], slice_label='code'))
+        self.assertEqual(tracker.should_pause(poll[0], slice_label='poll')[:2], ('external_wait_stall', 3))
+        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(
+            poll[0], 'external_wait_stall', slice_label='poll',
+        )], ['waiting', 'wait_stall', 'wait_stall', 'wait_stall'])
 
     def test_external_wait_fallback_is_empty_when_receipt_contains_only_noise(self):
         for text in ('2026/12/08 21:06 UTC+0800 第 7 次 已等待约 5 分钟',
@@ -304,14 +307,14 @@ class ConvergenceTrackerTests(unittest.TestCase):
         ], 0))
         self.assertEqual(tracker.role_stall_counts['coder'], 1)
 
-        # 2) Same role with two parallel slices: slice A succeeds, slice B empty write -> wave productive, role stall increments
+        # 2) The empty write stalls its own slice while the other slice advances.
         self.assertTrue(tracker.observe_wave([
             (coder, '实现切片 C', {'slice': 'C', 'scope': ['c.py']},
              {'changed_files': ['c.py'], 'clean_reply': '切片 C 完成'}),
             (coder, '实现切片 D', {'slice': 'D', 'scope': ['d.py']},
              {'changed_files': [], 'clean_reply': '切片 D 未改动'}),
         ], 0))
-        self.assertEqual(tracker.role_stall_counts['coder'], 2)
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
 
         # 3) All slices fail/empty -> wave NOT productive
         self.assertFalse(tracker.observe_wave([
@@ -320,7 +323,8 @@ class ConvergenceTrackerTests(unittest.TestCase):
             (coder, '实现切片 F', {'slice': 'F', 'scope': ['f.py']},
              {'changed_files': ['f.py'], 'clean_reply': '1 failed'}),
         ], 0))
-        self.assertEqual(tracker.role_stall_counts['coder'], 3)
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
+        self.assertIsNone(tracker.should_pause(coder, slice_label='F', scope_paths=['f.py']))
 
         # 4) review_gate REVISE forces wave non-productive even when another role progresses
         reviewer = dict(id='reviewer', name='审查', mention='reviewer', permission_mode='read_only', review_gate=True)
@@ -471,7 +475,10 @@ class ConvergenceTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
         tracker.observe_wave([review('src/anchors.py')], 0)
         tracker.observe_wave([review(*benchmark)], 0)
+        self.assertIsNone(tracker.should_pause(reviewer, scope_paths=benchmark))
+        tracker.observe_wave([review(*benchmark)], 0)
         self.assertEqual(tracker.should_pause(reviewer, scope_paths=benchmark)[:2], ('role_stall', 2))
+        tracker.observe_wave([review('src/anchors.py')], 0)
 
         tracker.observe_wave([(coder, '返修评测', {}, {
             'changed_files': ['src/benchmark.py'], 'clean_reply': '已修改',

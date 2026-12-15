@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -445,7 +446,130 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
 
     @staticmethod
     def _git(cwd, *args):
-        subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True)
+        return subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True).stdout
+
+    def _run_convergence_flow(self, worker, *, limit=3):
+        self.cfg['max_role_cycles'] = limit
+        self.cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(self.sid, self.cfg, data_dir=self.data)
+        prompt = '实现并验证 Git 状态归因'
+        start = teams.append_ledger_entry(self.sid, 'user', prompt)
+        status = team_orchestrator._run_dynamic_flow(
+            self.board, self.sid, self.cfg, self.lead, prompt,
+            turn_start_seq=start, worker_executor=worker, resume_frame={},
+        )
+        return status, teams.list_ledger_entries(self.sid, after_seq=start)
+
+    def _commit_fixture(self, checkout, name, value):
+        (checkout / name).write_text(value, encoding='utf-8')
+        self._git(checkout, 'add', '--', name)
+        self._git(checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', name)
+        self.assertEqual(self._git(checkout, 'status', '--porcelain'), b'')
+        return self._git(checkout, 'rev-parse', 'HEAD').decode().strip()
+
+    def test_dynamic_convergence_records_clean_commits_in_current_and_linked_worktrees(self):
+        checkout = self.repo.resolve()
+        self._git(checkout, 'init', '-q')
+        self._commit_fixture(checkout, 'core.py', 'value = 0\n')
+        linked = checkout.parent / 'external worktree'
+        self._git(checkout, 'worktree', 'add', '--detach', str(linked), 'HEAD')
+        rounds = [checkout] * 3 + [linked] * 3
+        committed = []
+
+        def worker(role, _prompt, _instruction):
+            if role['id'] == 'lead':
+                if len(committed) == len(rounds):
+                    return '六轮提交均已核对。', self.sid
+                return '<tower-delegate to="coder" mode="code" slice="core">更新核心代码</tower-delegate>', self.sid
+            target = rounds[len(committed)]
+            committed.append(self._commit_fixture(target, 'core.py', f'value = {len(committed) + 1}\n'))
+            return '提交完成。<tower-step-status>ok</tower-step-status>', 'coder'
+
+        status, entries = self._run_convergence_flow(worker)
+        self.assertEqual(status, 'completed')
+        self.assertEqual(len(committed), 6)
+        self.assertFalse(any(e['meta'].get('soft_convergence_nudge') for e in entries))
+        replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'coder']
+        self.assertEqual([meta['changed_files'] for meta in replies], [['core.py']] * 3 + [[]] * 3)
+        self.assertEqual([meta.get('external_changed_files', []) for meta in replies],
+                         [[]] * 3 + [[str(linked / 'core.py')]] * 3)
+        self.assertEqual([meta['commit_deltas'] for meta in replies], [
+            [{'sha': sha, 'files': ['core.py'], 'worktree': str(target) if target == linked else None}]
+            for sha, target in zip(committed, rounds)
+        ])
+        self.assertTrue(all(team_orchestrator._write_receipt_files({'meta': meta}, {})[0] for meta in replies))
+
+    def test_dynamic_convergence_allows_targeted_code_repair_by_same_worker(self):
+        self._git(self.repo, 'init', '-q')
+        self._commit_fixture(self.repo, 'precision.py', 'precision = 2\n')
+        runs = []
+
+        def worker(role, _prompt, instruction):
+            if role['id'] == 'lead':
+                if len(runs) < 2:
+                    return '<tower-delegate to="coder" mode="ops" scope="precision.py">执行精度回归</tower-delegate>', self.sid
+                if len(runs) == 2:
+                    self.assertIn('test_rounding', instruction)
+                    return '<tower-delegate to="coder" mode="code" scope="precision.py">修复精度断言</tower-delegate>', self.sid
+                return '定向修复和回归完成。', self.sid
+            mode = role.get('action_mode')
+            runs.append(mode)
+            if mode == 'ops':
+                return 'FAILED tests/test_precision.py::test_rounding', 'coder'
+            self._commit_fixture(self.repo, 'precision.py', 'precision = 4\n')
+            return '1 passed <tower-step-status>ok</tower-step-status>', 'coder'
+
+        status, entries = self._run_convergence_flow(worker, limit=2)
+        self.assertEqual(status, 'completed')
+        self.assertEqual(runs, ['ops', 'ops', 'code'])
+        self.assertTrue(any(e['meta'].get('commit_deltas') for e in entries))
+
+    def test_canceled_step_retains_committed_files_and_receipt(self):
+        self._git(self.repo, 'init', '-q')
+        (self.repo / 'core.py').write_text('value = 0\n', encoding='utf-8')
+        canceled = Event()
+        commits = []
+        coder = next(role for role in self.cfg['roles'] if role['id'] == 'coder')
+
+        def worker(*_):
+            commits.append(self._commit_fixture(self.repo, 'core.py', 'value = 1\n'))
+            canceled.set()
+            return '', 'coder'
+
+        with self.assertRaises(team_orchestrator._SubtaskCanceledByCoordinator) as caught:
+            team_orchestrator._execute_role_step(
+                self.board, self.sid, self.cfg, coder, '实现核心代码',
+                worker_executor=worker, cancel_event=canceled, scope_paths=['core.py'],
+            )
+        changes = caught.exception.step_changes
+        self.assertEqual(changes['changed_files'], ['core.py'])
+        self.assertEqual(changes['commit_deltas'], [{'sha': commits[0], 'files': ['core.py'], 'worktree': None}])
+
+    def test_dynamic_convergence_nudges_once_then_pauses_unchanged_dispatch(self):
+        runs = []
+        nudge_feedback = []
+
+        def worker(role, _prompt, instruction):
+            if role['id'] == 'lead':
+                if '已向主控请求调整' in instruction:
+                    nudge_feedback.append(instruction)
+                return '<tower-delegate to="coder" mode="code" slice="core">更新核心代码</tower-delegate>', self.sid
+            runs.append(instruction)
+            return 'FAILED tests/test_precision.py::test_rounding', 'coder'
+
+        status, entries = self._run_convergence_flow(worker)
+        self.assertEqual(status, 'paused_checkpoint')
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(len(nudge_feedback), 1)
+        nudges = [e['meta'] for e in entries if e['meta'].get('soft_convergence_nudge')]
+        self.assertEqual(len(nudges), 1)
+        self.assertEqual(nudges[0]['stall_count'], 2)
+        self.assertFalse(nudges[0]['has_state_mutation'])
+        self.assertEqual(nudges[0]['failure_signature']['key'], 'tests/test_precision.py::test_rounding')
+        checkpoint = teams.public_session_info(self.sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(checkpoint['kind'], 'convergence_guard')
+        self.assertEqual(checkpoint['stall_kind'], 'role_stall')
+        self.assertIn('再次派发同一工作', checkpoint['reason'])
 
     def test_three_waves_of_cross_repo_work_and_concurrent_edits_do_not_pause(self):
         core = self.repo.parent.resolve() / 'core'

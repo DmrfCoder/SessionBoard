@@ -24,7 +24,6 @@ import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import uuid
 
 import antigravity_app_sidecar
@@ -41,7 +40,25 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, team_policy, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, step_state_sensor, team_policy, teams
+from tatai.core.convergence_guard import (
+    ConvergenceTracker as _ConvergenceTracker,
+    _BENIGN_FAILURE_PHRASE_RE,
+    _FAILURE_SIGNAL_RE,
+    _PASSING_VERIFICATION_RE,
+    _without_ephemeral_doc_fetch_changes,
+    extract_failure_signature,
+    external_progress_fingerprint as _external_progress_fingerprint,
+    is_distinct_phase_brief as _is_distinct_phase_brief,
+    normalize_review_rel_paths as _normalize_review_rel_paths,
+    receipts_have_failure_signal as _receipts_have_failure_signal,
+    review_slice_key as _review_slice_key,
+    stall_trace_entry as _stall_trace_entry,
+    step_changed_files as _step_changed_files,
+    step_evidence_keys as _step_evidence_keys,
+    step_has_stall_signal as _step_has_stall_signal,
+    step_status_and_progress as _step_status_and_progress,
+)
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -1359,13 +1376,6 @@ def _tracked_doc_fetch_changes(changed, before, after):
             yield path
 
 
-def _without_ephemeral_doc_fetch_changes(changed, tracked=()):
-    return [
-        path for path in changed if not final_gate.is_ephemeral_doc_fetch_artifact(path)
-        or final_gate._changed_path(path) in tracked
-    ]
-
-
 def _collect_external_changes(cwd, roots, before, trajectory, *, tracked_doc_fetch=None):
     changes = {}
     for root, scopes in roots.items():
@@ -1391,54 +1401,6 @@ _FULL_VERIFY_DEMAND_RE = re.compile(
 )
 _REVISION_BRIEF_RE = re.compile(
     r'返修|审查意见|复核修复|打回|\bre-?fix\b|\brevision\s+(?:fix|pass|round|required)\b',
-    re.IGNORECASE,
-)
-_BENIGN_FAILURE_PHRASE_RE = re.compile(
-    r'(?:'
-    r'\b0\s*(?:failed|failures?|errors?|skipped|timed?\s*out|timeouts?)\b'
-    r'|(?:failed|failures?|errors?|skipped)\s*[:=]\s*0\b'
-    r'|\btimeouts?\s*[:=]\s*0\b'
-    r'|(?:失败|报错|异常|错误|跳过|超时)\s*[:：=]?\s*0\b'
-    r'|(?:无|没有|未见|未发现|未出现)\s*(?:任何)?\s*(?:失败|报错|异常|超时|错误|failures?|errors?|timeouts?|skipped)'
-    r'|(?:已?修复了?|解决了?|fixed|resolved)\s*[^\s，。,.;；:：\n]{0,16}?(?:报错|异常|超时|错误|bug|crash|error|timeout|failure)'
-    r'|\d+(?:\.\d+)?\s*(?:ms|毫秒|s|秒|min|分钟)\s*的?\s*超时'
-    r'(?!\s*(?:失败|中断|退出|终止|报错|异常|阻塞|无响应|未返回))'
-    r'|(?:默认|配置|设置|支持|增加|调整|设定|指定|最大|最小|连接|请求|读取|写入)?\s*超时\s*'
-    r'(?:时间|时长|配置|阈值|上限|限制|参数|窗口|设置|保护|兜底|降级|重试|策略|机制|处理|逻辑|默认值?|控制)'
-    r'|\btimeout(?:_?(?:sec(?:ond)?s?|ms|config|limit|threshold|window|policy|value|default))?\s*='
-    r')',
-    re.IGNORECASE,
-)
-_FAILURE_SIGNAL_RE = re.compile(
-    r'(?:'
-    r'Traceback\s*\(most recent call last\)'
-    r'|(?-i:\bFAILED\s*\(\s*(?:failures?|errors?)\s*=\s*[1-9]\d*)'
-    r'|(?-i:(?:^|\n)[ \t]*FAILED(?:\s|$|\(|:))'
-    r'|(?-i:(?:^|\n)[ \t]*(?:FAIL|ERROR):\s+)'
-    r'|\b[1-9]\d*\s*(?:failed|failures?|errors?|timed?\s*out)\b'
-    r'|(?:failed|failures?|errors?)\s*[:=]\s*[1-9]\d*'
-    r'|(?:exit\s*code|returncode|退出码)\s*[:：=]?\s*[1-9]\d*'
-    r'|\bverdict\s*[:：=]\s*(?:REVISE|FAIL|REJECT)\b'
-    r'|(?:测试|单测|回归|执行|构建|编译|运行|用例|检查|校验|验证|命令|脚本|部署)\s*(?:失败|报错|异常|超时)'
-    r'|(?:失败|报错)\s*[:：]'
-    r'|未通过|未能完成|未完成|无法运行'
-    r'|(?:请求|连接|等待|响应|启动|调用|接口|任务|会话|桥接|步骤|流程|已|发生|触发|出现|导致|报)\s*超时'
-    r'|超时\s*(?:失败|中断|退出|终止|报错|异常|阻塞|无响应|未返回|[:：=]\s*[1-9]\d*)'
-    r'|\btimed?\s*out\b|\b[1-9]\d*\s*timeouts?\b|\btimeouts?\s*[:=]\s*[1-9]\d*(?!\d|\.\d)'
-    r'|\b(?:timeout(?:error|exception)|readtimeout|connecttimeout|deadline\s+exceeded)\b|\(\s*timeout\s*\)'
-    r')',
-    re.IGNORECASE,
-)
-_PASSING_VERIFICATION_RE = re.compile(
-    r'(?:'
-    r'\bRan\s+\d+\s+tests?\b[\s\S]{0,160}?\bOK\b'
-    r'|\b\d+\s+passed\b'
-    r'|\btests?\s+passed\b'
-    r'|(?:exit\s*code|returncode|退出码)\s*[:：=]?\s*0\b'
-    r'|(?:单测|单元测试|回归用例|回归测试|定向测试|局部测试|本地编译|编译|语法检查|类型检查|静态检查|lint|校验|自检|测试|py_compile|unittest|pytest|vitest|jest|node\s+--test|cargo\s+test|go\s+test|make\s+test[-a-z]*)'
-    r'[^\n。；;]{0,40}?(?<![未没不])(?<!没有)(?<!未能)(?<!尚未)(?<!并未)(?:全部通过|均通过|已通过|通过|成功|\bOK\b|\bPASS(?:ED)?\b)'
-    r'|(?<![未没不])(?<!没有)(?<!未能)(?<!尚未)(?<!并未)(?:全部通过|均通过|已通过|通过)\s*(?:全部|所有|\d+\s*(?:个|条|项))?\s*(?:单测|单元测试|回归用例|回归测试|定向测试|测试|用例|检查|校验)'
-    r')',
     re.IGNORECASE,
 )
 _DOC_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
@@ -1795,32 +1757,6 @@ def _repo_matches_verified_snapshot(cwd, snapshot) -> bool:
     return True
 
 
-def _normalize_review_rel_paths(paths, cwd=None) -> list[str]:
-    if not paths:
-        return []
-    if isinstance(paths, str):
-        raw_items = teams.normalize_delegate_scope(paths)
-    elif isinstance(paths, (list, tuple, set)):
-        raw_items = list(paths)
-    else:
-        return []
-    out = []
-    seen = set()
-    for entry in raw_items:
-        clean = str(entry or '').removesuffix(_DELETION_SUFFIX).strip()
-        if not clean:
-            continue
-        if cwd and os.path.isabs(clean):
-            rel = _relative_path(cwd, clean)
-            if rel:
-                clean = rel
-        for norm in teams.normalize_delegate_scope([clean]):
-            if norm and norm not in {'.', '*'} and norm not in seen:
-                seen.add(norm)
-                out.append(norm)
-    return out
-
-
 _REVIEW_EVIDENCE_LINE_RE = re.compile(
     r'(?:test|pass|通过|\bOK\b|pytest|unittest|check|守卫|回归|build|verify|0\s*failed)',
     re.IGNORECASE,
@@ -1902,18 +1838,6 @@ def _collect_review_objective_evidence(root_sid, since_seq, *, max_chars=900) ->
         else:
             break
     return '\n'.join(out_lines)
-
-
-def _review_slice_key(slice_label, scope_paths) -> str:
-    """Return a stable key identifying a review slice within a turn."""
-    norm_slice = teams.normalize_delegate_slice(slice_label)
-    if norm_slice:
-        return norm_slice
-    norm_scope = teams.normalize_delegate_scope(scope_paths)
-    if norm_scope:
-        digest = hashlib.sha256('\n'.join(sorted(norm_scope)).encode('utf-8')).hexdigest()[:12]
-        return f'scope:{digest}'
-    return 'default'
 
 
 def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None, base_ref=None, fallback=True) -> list[str]:
@@ -2256,46 +2180,6 @@ def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]
     return (len(clean_paths), total_lines)
 
 
-def _step_status_and_progress(text, meta):
-    status = str(meta.get('step_status') or '').strip().lower()
-    if status in teams.VALID_STEP_STATUSES:
-        return status, str(meta.get('step_progress') or '')
-    status, progress, _ = teams.extract_and_strip_step_status_details(text)
-    return status, progress
-
-
-def _receipts_have_failure_signal(receipt_entries):
-    for entry in receipt_entries or ():
-        meta = entry.get('meta') or {}
-        if meta.get('worker_error'):
-            return True
-        verdict = str(meta.get('verdict') or '').strip().upper()
-        if verdict in {'REVISE', 'FAIL', 'REJECT'}:
-            return True
-        text = str(entry.get('text') or '')
-        step_status, _ = _step_status_and_progress(text, meta)
-        if step_status in {'failed', 'blocked'}:
-            return True
-        if step_status in {'ok', 'waiting'}:
-            continue
-        _, text = teams.extract_and_strip_step_status(text)
-        cleaned = _BENIGN_FAILURE_PHRASE_RE.sub(' ', text)
-        if _FAILURE_SIGNAL_RE.search(cleaned):
-            return True
-    return False
-
-
-def _step_has_stall_signal(sub_res):
-    reply = (sub_res.get('clean_reply') or '').strip()
-    verdict = str(sub_res.get('verdict') or '').strip().upper()
-    meta = sub_res.get('reply_meta') or {}
-    return (
-        verdict in {'REVISE', 'FAIL', 'REJECT'}
-        or (not reply and meta.get('step_status') != 'waiting')
-        or _receipts_have_failure_signal([{'text': reply, 'meta': meta}])
-    )
-
-
 def _receipt_seq(entry, idx):
     raw_seq = entry.get('seq')
     return raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else idx
@@ -2324,6 +2208,10 @@ def _write_receipt_files(entry, role_map):
         path for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')
         for path in (meta.get(key) or ())
     ]
+    raw_files.extend(
+        path for delta in meta.get('commit_deltas') or () if isinstance(delta, dict)
+        for path in delta.get('files') or ()
+    )
     filtered_files = _step_changed_files(meta)
     only_ephemeral_doc_fetch = bool(raw_files) and not filtered_files
     if filtered_files:
@@ -2410,711 +2298,6 @@ def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
             if not recovered:
                 return True
     return False
-
-
-def _step_changed_files(result, *, scoped=False):
-    meta = result.get('reply_meta') or {}
-    local = meta.get('scoped_changed_files') if scoped else None
-    if local is None:
-        local = result.get('changed_files', meta.get('changed_files'))
-    external = result.get('external_changed_files', meta.get('external_changed_files'))
-    tracked = meta.get('tracked_doc_fetch_paths', result.get('tracked_doc_fetch_paths')) or ()
-    return _without_ephemeral_doc_fetch_changes([*(local or ()), *(external or ())], tracked)
-
-
-_PHASE_BRIEF_PART_RE = re.compile(r'[\u3400-\u9fff]+|[a-z0-9]+')
-_PHASE_BRIEF_CONNECTOR_RE = re.compile(r'以及|并且|然后|或者|请先|请再|请继续|继续|一下|进行|根据|同时')
-_PHASE_BRIEF_STOP_WORDS = frozenset(
-    'a an and as at by for from in into is it of on or please the then to with'.split()
-)
-
-
-def _phase_brief_tokens(brief):
-    normalized = unicodedata.normalize('NFKC', brief).casefold()
-    parts = _PHASE_BRIEF_PART_RE.findall(_PHASE_BRIEF_CONNECTOR_RE.sub(' ', normalized))
-    tokens = set()
-    length = 0
-    for part in parts:
-        if part in _PHASE_BRIEF_STOP_WORDS:
-            continue
-        length += len(part)
-        if part.isascii():
-            tokens.add(part)
-        else:
-            tokens.update(a + b for a, b in zip(part, part[1:]))
-    return tokens, length
-
-
-def _is_distinct_phase_brief(prev_step, brief, *, action_mode='', slice_label=None, scope_paths=None):
-    if action_mode != (prev_step.get('action_mode') or ''):
-        return True
-    prev_slices = {s for s in str(prev_step.get('slice_label') or '').split('|') if s}
-    cur_slices = {s for s in str(slice_label or '').split('|') if s}
-    if cur_slices and (not prev_slices or cur_slices.isdisjoint(prev_slices)):
-        return True
-    previous_scope = prev_step.get('scope_paths') or ()
-    if scope_paths and previous_scope and not teams.scopes_overlap(previous_scope, scope_paths):
-        return True
-    tokens, length = _phase_brief_tokens(brief)
-    previous_tokens = set(prev_step.get('brief_tokens') or ())
-    union = tokens | previous_tokens
-    return bool(
-        length >= 12 and (prev_step.get('brief_length') or 0) >= 12 and union
-        and len(tokens & previous_tokens) / len(union) < 0.35
-    )
-
-
-_STALL_TRACE_LIMIT = 5
-_EVIDENCE_KEY_LIMIT = 16
-_EVIDENCE_CANDIDATE_RE = re.compile(r'\]\(([^)\n]+)\)|`([^`\n]+)`|([^\s<>，。；、：！？【】()\[\]`"\'“”‘’]+)')
-_EVIDENCE_FILE_RE = re.compile(
-    r'[^/\\.\s]\.(?:png|jpe?g|webp|gif|avif|svg|heic|pdf|html?|md|log|txt|jsonl?|csv|tsv|xml|xlsx|docx|mp4|webm)$',
-    re.IGNORECASE,
-)
-_EVIDENCE_ASCII_FILENAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
-_TOWER_TRACE_BLOCK_RE = re.compile(r'<(tower-[\w-]+)\b[^>]*(?<!/)>.*?</\1\s*>', re.IGNORECASE | re.DOTALL)
-_TOWER_TRACE_TAG_RE = re.compile(r'</?tower-[\w-]+\b[^>]*>', re.IGNORECASE)
-
-_WAIT_TZ_OFFSET = r'[+-]\d{2}:?\d{2}'
-_WAIT_CLOCK = (
-    r'\d{1,2}:\d{2}(?::\d{2})?'
-    rf'(?:\s*(?:(?:utc|gmt)(?:{_WAIT_TZ_OFFSET})?|{_WAIT_TZ_OFFSET}|'
-    r'z|[aecmph][sd]t|[jkiw]st|cest|cet|eest|eet|bst|[ap]m)\b)?'
-)
-_WAIT_TIMESTAMP_RE = re.compile(
-    rf'(?<!\d)(?:\d{{4}}[-/]\d{{2}}[-/]\d{{2}}(?:[t ]{_WAIT_CLOCK})?'
-    rf'|\d{{8}}[-_t]\d{{4}}(?:\d{{2}})?|{_WAIT_CLOCK})(?!\d)', re.I,
-)
-_WAIT_ROUND_RE = re.compile(r'第\s*\d+\s*[轮次回]|\bround\s*#?\s*\d+\b', re.I)
-_WAIT_DURATION_NUMBER = r'\d+(?:[.,]\d+)?'
-_WAIT_DURATION_UNIT = (
-    r'(?:毫秒|秒钟?|分钟?|小时|天|(?:ms|s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:ours?|rs?)?|days?)(?![a-z]))'
-)
-_WAIT_DURATION_WITH_UNIT = rf'{_WAIT_DURATION_NUMBER}\s*{_WAIT_DURATION_UNIT}'
-_WAIT_DURATION_VALUE = rf'(?:{_WAIT_CLOCK}|{_WAIT_DURATION_WITH_UNIT}(?:\s*{_WAIT_DURATION_WITH_UNIT})*)'
-_WAIT_DURATION_SEPARATOR = r'\s*[:=]?\s*(?:约|about\s+)?\s*'
-_WAIT_DURATION_RE = re.compile(
-    r'(?:等待(?:时长|耗时)|已?耗时|用时|'
-    r'\b(?:elapsed(?:[ _-]?(?:time|ms|secs?|seconds|minutes))?|duration(?:_ms|_seconds)?|'
-    r'wait[ _-]time)\b)'
-    rf'{_WAIT_DURATION_SEPARATOR}(?:{_WAIT_DURATION_VALUE}|{_WAIT_DURATION_NUMBER})'
-    r'|(?:已(?:经)?等待|等待了?|\bwait(?:ed(?:\s+for)?|ing\s+for)\b)'
-    rf'{_WAIT_DURATION_SEPARATOR}{_WAIT_DURATION_VALUE}', re.I,
-)
-
-
-def _trace_reply(result):
-    reply = _TOWER_TRACE_BLOCK_RE.sub('', result.get('clean_reply') or '')
-    return _TOWER_TRACE_TAG_RE.sub('', teams.clean_display_reply(reply))
-
-
-def _trace_lines(text):
-    cleaned = _TOWER_TRACE_TAG_RE.sub('', _TOWER_TRACE_BLOCK_RE.sub('', str(text or '')))
-    cleaned = re.sub(r'\[([^\]\n]+)\]\([^)\n]+\)', r'\1', teams.clean_display_reply(cleaned))
-    cleaned = re.sub(r'(?<![/\d])\*{2,3}(?![/\d])', '', cleaned)
-    cleaned = re.sub(r'(?<!/)\*(?![\s*/])([^*\n]+?)(?<![\s*/])\*(?!/)', r'\1', cleaned)
-    lines = [' '.join(line.strip(' #>*`|\t-').split()) for line in cleaned.splitlines()]
-    return [line for line in lines if line and any(char.isalnum() for char in line)]
-
-
-def _external_progress_fingerprint(result, explicit_progress=''):
-    explicit = ' '.join(unicodedata.normalize('NFKC', explicit_progress).casefold().split())
-    if explicit:
-        return 'explicit:' + explicit
-    _, reply = teams.extract_and_strip_step_status(result.get('clean_reply') or '')
-    lines = []
-    for line in _trace_lines(reply)[:12]:
-        line = unicodedata.normalize('NFKC', line).casefold()
-        for noise in (_WAIT_DURATION_RE, _WAIT_TIMESTAMP_RE, _WAIT_ROUND_RE):
-            line = noise.sub('', line)
-        line = ' '.join(line.strip(' \t,，;；。.:：|()[]-').split())
-        if any(char.isalnum() for char in line):
-            lines.append(line)
-    if not lines:
-        return ''
-    return 'fallback:' + hashlib.sha1('\n'.join(lines).encode()).hexdigest()[:16]
-
-
-def _step_evidence_keys(result):
-    meta = result.get('reply_meta') or {}
-    candidates = [(path, False) for path in _step_changed_files(result)]
-    for source in (result, meta):
-        for key in ('changed_files', 'scoped_changed_files', 'external_changed_files',
-                    'evidence_keys', 'evidence_paths', 'artifact_paths', 'screenshot_paths'):
-            paths = source.get(key)
-            if isinstance(paths, str):
-                candidates.append((paths, False))
-            elif isinstance(paths, (list, tuple)):
-                candidates.extend((path, False) for path in paths)
-    for match in _EVIDENCE_CANDIDATE_RE.finditer(_trace_reply(result)):
-        bare = match.group(3)
-        candidates.append((bare, True) if bare is not None else (match.group(1) or match.group(2), False))
-    keys = set()
-    for candidate, is_bare in candidates:
-        if not isinstance(candidate, str) or candidate.endswith(_DELETION_SUFFIX):
-            continue
-        cleaned = candidate.strip(' <>`*"\'“”‘’').rstrip('.,;:').strip(' <>`*"\'“”‘’')
-        path = re.sub(r'(?::\d+|#L\d+)(?::\d+)?$', '', cleaned)
-        if is_bare and '/' not in path and not _EVIDENCE_ASCII_FILENAME_RE.match(path):
-            continue
-        if '://' not in path and not _TOWER_TRACE_TAG_RE.search(path) and _EVIDENCE_FILE_RE.search(path):
-            keys.add(os.path.normpath(path))
-    return keys
-
-
-def _stall_trace_entry(round_number, role, outcome, result, *, changed_files=(), empty_write=False):
-    if outcome in {'waiting', 'wait_stall'}:
-        reply = result.get('clean_reply') or ''
-        _, progress = _step_status_and_progress(reply, result.get('reply_meta') or {})
-        lines = _trace_lines(reply)
-        label = '等待外部依赖推进' if outcome == 'waiting' else '外部依赖无进度变化'
-        detail = progress or next(iter(lines), '')
-        summary = f'{label} · {detail}' if detail else label
-    elif outcome == 'repeat':
-        if empty_write:
-            summary = '本轮未检测到文件改动'
-        elif changed_files:
-            summary = '改动与上一轮重叠：' + '、'.join(sorted(changed_files))
-        else:
-            summary = '同类任务未提供新的验证证据'
-    else:
-        lines = _trace_lines(result.get('clean_reply') or '')
-        signal = _FAILURE_SIGNAL_RE if outcome == 'fail' else _PASSING_VERIFICATION_RE
-        if outcome == 'fail':
-            reason_lines = _trace_lines(result.get('verdict_reason') or '')
-            if reason_lines:
-                summary = next(
-                    (line for line in reason_lines if signal.search(_BENIGN_FAILURE_PHRASE_RE.sub(' ', line))),
-                    reason_lines[0],
-                )
-            else:
-                summary = next((line for line in lines if signal.search(_BENIGN_FAILURE_PHRASE_RE.sub(' ', line))), '')
-                if not summary:
-                    error_lines = _trace_lines((result.get('reply_meta') or {}).get('error') or '')
-                    summary = (error_lines[0] if error_lines else '') or (lines[0] if lines else '')
-        else:
-            summary = next((line for line in lines if signal.search(_BENIGN_FAILURE_PHRASE_RE.sub(' ', line))), '')
-            if not summary:
-                summary = ('已更新：' + '、'.join(sorted(changed_files))) if changed_files else (lines[0] if lines else '')
-    summary = ' '.join(_TOWER_TRACE_TAG_RE.sub('', _TOWER_TRACE_BLOCK_RE.sub('', summary)).split())
-    if not summary:
-        summary = (
-            '执行未通过或未返回有效回执' if outcome == 'fail'
-            else '重复同类任务无新证据' if outcome == 'repeat'
-            else '本轮执行通过'
-        )
-    return {
-        'round': round_number, 'role_id': role['id'], 'role_mention': role.get('mention') or role['id'],
-        'outcome': outcome, 'summary': summary if len(summary) <= 88 else summary[:87] + '…',
-    }
-
-
-class _ConvergenceTracker:
-    """Track progress across completed delegation waves within a continuation window."""
-
-    def __init__(self, limit, passed_acceptance_count=0, *, resume_state=None):
-        self.limit = limit
-        state = resume_state or {}
-        self.role_stall_counts: dict[str, int] = dict(state.get('role_stall_counts') or {})
-        self.role_wait_stall_counts: dict[str, int] = dict(state.get('role_wait_stall_counts') or {})
-        self.role_last_step: dict[str, dict] = dict(state.get('role_last_step') or {})
-        self.redundant_ops_nudge_roles: set[str] = {
-            str(rid) for rid in (state.get('redundant_ops_nudge_roles') or ()) if str(rid)
-        }
-        self.passed_acceptance_count = state.get('passed_acceptance_count', passed_acceptance_count)
-        self.role_traces: dict[str, list[dict]] = {
-            rid: list(trace[-_STALL_TRACE_LIMIT:]) for rid, trace in (state.get('role_traces') or {}).items()
-        }
-        self.rework_buckets: dict[str, dict] = {
-            key: self._copy_rework_bucket(bucket)
-            for key, bucket in (state.get('rework_buckets') or {}).items()
-        }
-        if 'rework_buckets' not in state and any(
-            state.get(key) for key in ('rework_loop_streak', 'last_revise_mention', 'rework_trace')
-        ):
-            self.rework_buckets['default'] = {
-                'key': 'default', 'slice': None, 'files': [], 'pending_rework': True,
-                'reworked_since_revise': True, 'streak': _safe_nonneg_int(state.get('rework_loop_streak')),
-                'last_revise_mention': state.get('last_revise_mention', ''),
-                'trace': list((state.get('rework_trace') or [])[-_STALL_TRACE_LIMIT:]),
-            }
-
-    @staticmethod
-    def _copy_rework_bucket(bucket):
-        snapshot = dict(bucket, files=list(bucket['files']), trace=list(bucket['trace'][-_STALL_TRACE_LIMIT:]))
-        if 'review_evidence' in bucket:
-            # Each role's evidence list is replaced, never mutated in place.
-            snapshot['review_evidence'] = dict(bucket['review_evidence'])
-        return snapshot
-
-    @staticmethod
-    def _bucket_rank(bucket):
-        trace = bucket['trace']
-        return bucket['streak'], _safe_nonneg_int(trace[-1].get('round')) if trace else 0
-
-    def _strongest_rework_bucket(self, slice_label=None, scope_paths=None):
-        slice_label = teams.normalize_delegate_slice(slice_label)
-        files = teams.normalize_delegate_scope(scope_paths)
-        return max(
-            (bucket for bucket in self.rework_buckets.values()
-             if self._matches_dispatch(bucket, slice_label, files)),
-            key=self._bucket_rank, default={},
-        )
-
-    @property
-    def rework_loop_streak(self):
-        return self._strongest_rework_bucket().get('streak', 0)
-
-    @property
-    def last_revise_mention(self):
-        return self._strongest_rework_bucket().get('last_revise_mention', '')
-
-    @property
-    def rework_trace(self):
-        return self._strongest_rework_bucket().get('trace', [])
-
-    def checkpoint_state(self):
-        """Preserve the convergence window across budget and harness pauses."""
-        bucket = self._strongest_rework_bucket()
-        return {
-            'role_stall_counts': dict(self.role_stall_counts),
-            'role_wait_stall_counts': dict(self.role_wait_stall_counts),
-            'role_last_step': dict(self.role_last_step),
-            'rework_buckets': {
-                key: self._copy_rework_bucket(bucket)
-                for key, bucket in self.rework_buckets.items()
-            },
-            'rework_loop_streak': bucket.get('streak', 0),
-            'last_revise_mention': bucket.get('last_revise_mention', ''),
-            'passed_acceptance_count': self.passed_acceptance_count,
-            'role_traces': {rid: list(trace) for rid, trace in self.role_traces.items()},
-            'rework_trace': list(bucket.get('trace', ())),
-            **({'redundant_ops_nudge_roles': sorted(self.redundant_ops_nudge_roles)}
-               if self.redundant_ops_nudge_roles else {}),
-        }
-
-    def observe_coordinator_progress(self, role, result, passed_acceptance_count):
-        """Record progress during coordination without counting it as a delegation wave."""
-        meta = result.get('reply_meta') or {}
-        if self._acceptance_advanced(passed_acceptance_count):
-            self._clear_stalls()
-        elif meta.get('permission_mode', role.get('permission_mode')) == 'write':
-            files = _normalize_review_rel_paths(_step_changed_files(result, scoped=True))
-            if files:
-                self._mark_reworked(files)
-                self._clear_other_role_stalls({role['id']}, preserve=self._unreworked_reviewers())
-                self.redundant_ops_nudge_roles.discard(role['id'])
-
-    def observe_probe(self, role, probe_res):
-        """Account for a probe completion without recording a delegation wave."""
-        status = probe_res.get('status')
-        progressed = status in {'matched', 'changed'} or probe_res.get('observed_change')
-        if not progressed and status != 'timeout':
-            return False
-        rid = role['id']
-        for counts in (self.role_wait_stall_counts, self.role_stall_counts):
-            counts[rid] = 0 if progressed else counts.get(rid, 0) + 1
-        trace = self.role_traces.setdefault(rid, [])
-        round_number = trace[-1]['round'] + 1 if trace else 1
-        trace.append(_stall_trace_entry(
-            round_number, role, 'waiting' if progressed else 'wait_stall',
-            {'clean_reply': probe_res.get('label') or ''},
-        ))
-        del trace[:-_STALL_TRACE_LIMIT]
-        return not progressed
-
-    def _acceptance_advanced(self, passed_acceptance_count):
-        advanced = passed_acceptance_count > self.passed_acceptance_count
-        self.passed_acceptance_count = passed_acceptance_count
-        return advanced
-
-    def _clear_stalls(self, *, preserve=(), clear_rework=True):
-        for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
-            for rid in mapping.keys() - preserve:
-                del mapping[rid]
-        self.redundant_ops_nudge_roles.intersection_update(preserve)
-        if clear_rework:
-            self.rework_buckets.clear()
-
-    def reset_for_phase_transition(self, reason=''):
-        """Start a new convergence window while retaining the acceptance baseline."""
-        self._clear_stalls()
-        self.role_traces.clear()
-
-    def stall_trace_for(self, role, stall_kind, *, slice_label=None, scope_paths=None):
-        if stall_kind == 'rework_loop':
-            trace = self._strongest_rework_bucket(slice_label, scope_paths).get('trace', ())
-        else:
-            trace = self.role_traces.get(role['id'], ())
-        return list(trace)
-
-    @staticmethod
-    def _review_range(dispatch):
-        slice_label = teams.normalize_delegate_slice(dispatch.get('slice'))
-        scope = teams.normalize_delegate_scope(dispatch.get('scope'))
-        files = sorted(set(scope) | set(_normalize_review_rel_paths(dispatch.get('reviewed_files'))))
-        key = dispatch.get('review_slice_key') or _review_slice_key(slice_label, scope)
-        if slice_label:
-            key = f'slice:{key}'
-        else:
-            key = _review_slice_key(None, files)
-        return key, slice_label, files
-
-    @staticmethod
-    def _matches_review(bucket, slice_label, files):
-        if bucket['files'] and files:
-            return teams.scopes_overlap(bucket['files'], files)
-        if slice_label:
-            return bucket['slice'] == slice_label
-        return not files and bucket['key'] == 'default'
-
-    @classmethod
-    def _matches_dispatch(cls, bucket, slice_label, files):
-        return (
-            not (slice_label or files)
-            or bucket['key'] == 'default'
-            or (files and not teams.is_narrow_scope(files))
-            or cls._matches_review(bucket, slice_label, files)
-        )
-
-    def _mark_reworked(self, files):
-        # Absolute external paths cannot prove a write in a repo-relative scope.
-        local_files = [path for path in files if teams.is_narrow_scope([path])]
-        for bucket in self.rework_buckets.values():
-            scope = bucket['files']
-            if bucket['pending_rework'] and (
-                not teams.is_narrow_scope(scope) or (local_files and teams.scopes_overlap(scope, local_files))
-            ):
-                bucket['reworked_since_revise'] = True
-
-    def _unreworked_reviewers(self):
-        return {
-            rid for rid, step in self.role_last_step.items()
-            if any(key in self.rework_buckets and not self.rework_buckets[key]['reworked_since_revise']
-                   for key in step.get('review_bucket_keys', ()))
-        }
-
-    def _observe_revise(self, dispatch, role, result, round_number, *, clean):
-        key, slice_label, files = self._review_range(dispatch)
-        bucket = max(
-            (item for item in self.rework_buckets.values()
-             if item['pending_rework'] and self._matches_review(item, slice_label, files)),
-            key=lambda item: (item['slice'] == slice_label, item['key'] == key, self._bucket_rank(item)),
-            default=None,
-        )
-        if bucket is None:
-            if key in self.rework_buckets:
-                key = f'{key}/{_review_slice_key(None, files)}'
-            bucket = self.rework_buckets[key] = {
-                'key': key, 'slice': slice_label, 'files': files, 'pending_rework': False,
-                'reworked_since_revise': False, 'streak': 0, 'last_revise_mention': '', 'trace': [],
-            }
-        progressed = not bucket['pending_rework'] or bucket['reworked_since_revise']
-        if progressed:
-            bucket['streak'] = bucket['streak'] + 1 if bucket['pending_rework'] else 0
-            bucket['trace'].append(_stall_trace_entry(round_number, role, 'fail', result))
-            del bucket['trace'][:-_STALL_TRACE_LIMIT]
-            bucket.update(pending_rework=True, reworked_since_revise=False, last_revise_mention=role['mention'])
-            bucket.pop('review_evidence', None)
-        bucket['slice'] = bucket['slice'] or slice_label
-        bucket['files'] = sorted(set(bucket['files']) | set(files))
-
-        repeat = False
-        if clean:
-            evidence_by_role = bucket.setdefault('review_evidence', {})
-            prior = evidence_by_role.get(role['id'])
-            new_evidence = _step_evidence_keys(result) - set(prior or ())
-            repeat = prior is not None and not new_evidence
-            evidence_by_role[role['id']] = (sorted(new_evidence) + (prior or []))[:_EVIDENCE_KEY_LIMIT]
-        return bucket['key'], repeat
-
-    def _clear_other_role_stalls(self, changed_by, *, preserve=()):
-        for mapping in (self.role_stall_counts, self.role_wait_stall_counts, self.role_last_step):
-            for rid in mapping.keys() - preserve:
-                if changed_by - {rid}:
-                    del mapping[rid]
-        for rid in list(self.redundant_ops_nudge_roles - set(preserve)):
-            if changed_by - {rid}:
-                self.redundant_ops_nudge_roles.discard(rid)
-
-    def observe_wave(self, steps, passed_acceptance_count) -> bool:
-        """Record completed steps and report whether this wave made progress."""
-        acceptance_advanced = self._acceptance_advanced(passed_acceptance_count)
-        if not steps:
-            if acceptance_advanced:
-                self._clear_stalls()
-            return False
-
-        def review_passed(role, result):
-            return role.get('review_gate') and result.get('verdict') == 'PASS'
-
-        round_number = steps[0][2].get('wave_number')
-        if not isinstance(round_number, int) or isinstance(round_number, bool) or round_number < 1:
-            round_number = 1 + max(
-                (
-                    entry['round']
-                    for trace in (*self.role_traces.values(), *(bucket['trace'] for bucket in self.rework_buckets.values()))
-                    if trace
-                    for entry in (trace[-1],)
-                    if isinstance(entry.get('round'), int) and not isinstance(entry.get('round'), bool)
-                    and entry['round'] >= 1
-                ),
-                default=0,
-            )
-        revise_steps = []
-        by_role = {}
-        changed_by = set()
-        written_files = set()
-        receipt_failures = {}
-        waiting_roles = set()
-        for role, brief, dispatch, result in steps:
-            meta = result.get('reply_meta') or {}
-            rid = role['id']
-            reply = result.get('clean_reply') or ''
-            status, progress = _step_status_and_progress(reply, meta)
-            clean_revise = False
-            if role.get('review_gate') and result.get('verdict') == 'REVISE':
-                clean_revise = bool(reply.strip()) and not meta.get('worker_error') and status not in {'failed', 'blocked'}
-                revise_steps.append((role, dispatch, result, clean_revise))
-            hard_failure = not (review_passed(role, result) or clean_revise) and _step_has_stall_signal(result)
-            progress_fp = None
-            if hard_failure:
-                receipt_failures.setdefault(rid, (role, result))
-            elif status == 'waiting' and not (review_passed(role, result) or clean_revise):
-                waiting_roles.add(rid)
-                progress_fp = _external_progress_fingerprint(result, progress)
-            is_writer = meta.get('permission_mode', role.get('permission_mode')) == 'write'
-            files = set(_normalize_review_rel_paths(_step_changed_files(result, scoped=True)))
-            if is_writer and files:
-                changed_by.add(rid)
-                written_files.update(files)
-            by_role.setdefault(rid, []).append((role, brief, dispatch, result, is_writer, files, progress_fp))
-
-        wave_reset = not receipt_failures and (acceptance_advanced or any(
-            review_passed(role, result) for role, _, _, result in steps
-        ))
-        if acceptance_advanced:
-            self.rework_buckets.clear()
-        if written_files:
-            self._mark_reworked(list(written_files))
-        # Apply all approvals before recording rejections. A rejection still needs
-        # attention when two reviews in the same wave disagree on a range.
-        for role, _, dispatch, result in steps:
-            if review_passed(role, result):
-                _, slice_label, files = self._review_range(dispatch)
-                for key, bucket in list(self.rework_buckets.items()):
-                    if not (slice_label or files) or self._matches_review(bucket, slice_label, files):
-                        del self.rework_buckets[key]
-
-        preserve = waiting_roles | self._unreworked_reviewers()
-        if wave_reset:
-            self._clear_stalls(preserve=preserve, clear_rework=False)
-
-        # New writes invalidate stale histories while current failures still accumulate.
-        if changed_by:
-            self._clear_other_role_stalls(changed_by, preserve=receipt_failures.keys() | preserve)
-
-        review_keys_by_role = {}
-        progressed_reviewers = set()
-        for role, dispatch, result, clean_revise in revise_steps:
-            key, repeat = self._observe_revise(dispatch, role, result, round_number, clean=clean_revise)
-            if clean_revise:
-                review_keys_by_role.setdefault(role['id'], set()).add(key)
-                if not repeat:
-                    progressed_reviewers.add(role['id'])
-
-        any_progressed = bool(wave_reset)
-        for rid, role_steps in by_role.items():
-            brief = '\n'.join(brief for _, brief, *_ in role_steps)
-            action_mode = '|'.join(sorted({role.get('action_mode') or '' for role, *_ in role_steps}))
-            slice_label = '|'.join(sorted({dispatch['slice'] for _, _, dispatch, *_ in role_steps
-                                           if dispatch.get('slice')})) or None
-            scope_paths = sorted({path for _, _, dispatch, *_ in role_steps
-                                  for path in dispatch.get('scope') or ()})
-            changed_files = set().union(*(step[5] for step in role_steps))
-            stall_signal = rid in receipt_failures
-            prev_step = self.role_last_step.get(rid)
-            review_keys = review_keys_by_role.get(rid, set())
-            waiting_steps = [step for step in role_steps if step[6] is not None]
-            regular_steps = [step for step in role_steps if step[6] is None]
-            step_evidence = set().union(*(_step_evidence_keys(step[3]) for step in regular_steps))
-            prev_evidence = set(prev_step.get('evidence_keys') or ()) if prev_step else set()
-            new_evidence = step_evidence - prev_evidence
-            distinct_phase = prev_step is None or _is_distinct_phase_brief(
-                prev_step, brief, action_mode=action_mode, slice_label=slice_label, scope_paths=scope_paths,
-            )
-            previous_wait = bool(prev_step and prev_step.get('was_waiting') and not distinct_phase)
-            prev_progress_fp = prev_step.get('progress_fingerprint', '') if previous_wait else ''
-            progress_fp = ''
-            if len(waiting_steps) == 1:
-                progress_fp = waiting_steps[0][6]
-            elif any(step[6] for step in waiting_steps):
-                # Match fingerprints to their slices without depending on completion order.
-                slice_progress = sorted((step[2].get('slice') or '', sorted(step[2].get('scope') or ()), step[6])
-                                        for step in waiting_steps)
-                progress_fp = 'parallel:' + hashlib.sha1(repr(slice_progress).encode()).hexdigest()[:16]
-            waiting_progressed = bool(waiting_steps) and (
-                not previous_wait or bool(changed_files) or bool(progress_fp and progress_fp != prev_progress_fp)
-            )
-            wait_stalled = bool(waiting_steps) and not waiting_progressed
-
-            is_writer = any(step[4] for step in regular_steps)
-            empty_write = any(writer and not files for _, _, _, _, writer, files, _ in regular_steps)
-            previous_files = prev_step['changed_files'] if prev_step else ()
-            if review_keys and not stall_signal:
-                regular_stalled = rid not in progressed_reviewers and not (prev_step or {}).get('had_failure')
-                if regular_stalled and self.role_stall_counts.get(rid):
-                    review_keys.update((prev_step or {}).get('review_bucket_keys', ()))
-            elif wave_reset or all(review_passed(step[0], step[3]) for step in regular_steps):
-                regular_stalled = False
-            elif is_writer:
-                overlap_repeat = (
-                    not distinct_phase
-                    and prev_step.get('had_failure') is not True
-                    and bool(previous_files)
-                    and not changed_files.isdisjoint(previous_files)
-                )
-                regular_stalled = empty_write or stall_signal or overlap_repeat
-            else:
-                regular_stalled = stall_signal or (
-                    not distinct_phase
-                    and prev_step.get('had_failure') is not True
-                    and not new_evidence
-                )
-            stalled = regular_stalled or wait_stalled
-            role_progressed = waiting_progressed or (bool(regular_steps) and not regular_stalled)
-            if not role_progressed and len(regular_steps) > 1:
-                for step_role, step_brief, step_dispatch, step_result, step_is_writer, step_files, _ in regular_steps:
-                    if review_passed(step_role, step_result):
-                        role_progressed = True
-                        break
-                    if _step_has_stall_signal(step_result):
-                        continue
-                    step_distinct = prev_step is None or _is_distinct_phase_brief(
-                        prev_step,
-                        step_brief,
-                        action_mode=step_role.get('action_mode') or '',
-                        slice_label=step_dispatch.get('slice') or None,
-                        scope_paths=sorted(step_dispatch.get('scope') or ()),
-                    )
-                    if step_is_writer:
-                        if not step_files:
-                            continue
-                        step_overlap_repeat = (
-                            not step_distinct
-                            and prev_step.get('had_failure') is not True
-                            and bool(previous_files)
-                            and not step_files.isdisjoint(previous_files)
-                        )
-                        if not step_overlap_repeat:
-                            role_progressed = True
-                            break
-                    else:
-                        step_new_evidence = _step_evidence_keys(step_result) - prev_evidence
-                        if step_distinct or prev_step.get('had_failure') is True or bool(step_new_evidence):
-                            role_progressed = True
-                            break
-            any_progressed |= role_progressed
-            outcome = 'fail' if stall_signal else 'wait_stall' if wait_stalled else (
-                'repeat' if regular_stalled else 'waiting' if waiting_steps else 'pass'
-            )
-            summary_step = (waiting_steps or role_steps)[0]
-            summary_role, summary_result = receipt_failures.get(rid, (summary_step[0], summary_step[3]))
-            trace = self.role_traces.setdefault(rid, [])
-            trace.append(_stall_trace_entry(round_number, summary_role, outcome, summary_result,
-                                            changed_files=changed_files, empty_write=empty_write))
-            del trace[:-_STALL_TRACE_LIMIT]
-            if wave_reset and not waiting_steps and not review_keys:
-                continue
-            tokens, length = _phase_brief_tokens(brief)
-            self.role_stall_counts[rid] = self.role_stall_counts.get(rid, 0) + 1 if stalled else 0
-            if not stalled or changed_files:
-                self.redundant_ops_nudge_roles.discard(rid)
-            if waiting_steps or rid in self.role_wait_stall_counts:
-                self.role_wait_stall_counts[rid] = (
-                    self.role_wait_stall_counts.get(rid, 0) + 1 if wait_stalled and not stall_signal else 0
-                )
-            stored_evidence = (
-                sorted(step_evidence)[:_EVIDENCE_KEY_LIMIT]
-                if distinct_phase
-                else (sorted(new_evidence) + sorted(prev_evidence))[:_EVIDENCE_KEY_LIMIT]
-            )
-            self.role_last_step[rid] = {
-                'brief_tokens': sorted(tokens),
-                'brief_length': length,
-                'action_mode': action_mode,
-                'slice_label': slice_label,
-                'scope_paths': scope_paths,
-                'changed_files': sorted(changed_files),
-                'had_failure': stall_signal,
-                'evidence_keys': stored_evidence,
-            }
-            if review_keys and not stall_signal:
-                self.role_last_step[rid]['review_bucket_keys'] = sorted(review_keys)
-            # Keep the last known progress through empty polls and hard failures.
-            if waiting_steps or (stall_signal and previous_wait):
-                self.role_last_step[rid].update(
-                    was_waiting=True,
-                    progress_fingerprint=(progress_fp or prev_progress_fp) if waiting_steps else prev_progress_fp,
-                )
-        if acceptance_advanced:
-            self.rework_buckets.clear()
-        return not revise_steps and any_progressed
-
-    def should_block_redundant_ops_retry(self, role, *, action_mode=None):
-        """Block a 3rd unchanged-workspace failing ops retry once so the coordinator fixes or explains."""
-        if teams.normalize_action_mode(action_mode) != 'ops':
-            return False
-        rid = role['id']
-        if rid in self.redundant_ops_nudge_roles:
-            return False
-        last = self.role_last_step.get(rid) or {}
-        return (
-            last.get('action_mode') == 'ops'
-            and last.get('had_failure') is True
-            and not last.get('changed_files')
-            and self.role_stall_counts.get(rid, 0) >= 2
-        )
-
-    def mark_redundant_ops_nudged(self, role_id):
-        """Record that this role already received a redundant-ops nudge in the current stall cycle."""
-        if role_id:
-            self.redundant_ops_nudge_roles.add(str(role_id))
-
-    def should_pause(self, role, *, slice_label=None, scope_paths=None):
-        if self.limit <= 0:
-            return None
-        wait_count = self.role_wait_stall_counts.get(role['id'], 0)
-        if wait_count >= self.limit:
-            return 'external_wait_stall', wait_count, (
-                f"角色「{role['name']}」（@{role['mention']}）的外部依赖连续 {wait_count} 轮无进度变化，"
-                '为避免重复巡检消耗额度已自动暂停。'
-            )
-        if role.get('permission_mode') == 'write' or role.get('review_gate'):
-            bucket = self._strongest_rework_bucket(slice_label, scope_paths)
-            count = bucket.get('streak', 0)
-            if count >= self.limit:
-                stalled_slice = bucket['slice'] or teams.normalize_delegate_slice(slice_label)
-                scope_note = f'（分片：{stalled_slice}）' if stalled_slice else ''
-                return 'rework_loop', count, (
-                    f"「编码 ↔ @{bucket['last_revise_mention']} 审查」闭环已连续 {count} 轮打回仍未收敛，"
-                    '为避免反复拉锯消耗额度已自动暂停。' + scope_note
-                )
-        count = self.role_stall_counts.get(role['id'], 0)
-        if count >= self.limit:
-            review_keys = self.role_last_step.get(role['id'], {}).get('review_bucket_keys')
-            slice_label = teams.normalize_delegate_slice(slice_label)
-            files = teams.normalize_delegate_scope(scope_paths)
-            if review_keys and not any(
-                not bucket['reworked_since_revise'] and self._matches_dispatch(bucket, slice_label, files)
-                for key, bucket in self.rework_buckets.items() if key in review_keys
-            ):
-                return None
-            return 'role_stall', count, (
-                f"角色「{role['name']}」（@{role['mention']}）已连续 {count} 轮未产生实质新进展"
-                '（持续失败/阻塞或重复同类任务），为避免原地空转消耗额度已自动暂停。'
-            )
-        return None
 
 
 def _receipts_have_passing_verification(
@@ -6481,6 +5664,9 @@ def _execute_role_attempt(
     if not step_is_read_only:
         ActiveWorkspaceClaims.register_scope(cwd, root_sid, norm_scope_paths)
         snapshot_started_at = time.monotonic()
+        before_repo_state = step_state_sensor.capture_step_repo_state(
+            cwd, scope_paths=norm_scope_paths, instruction_text=instruction_text,
+        )
         local_scopes = _local_scope_paths(cwd, norm_scope_paths)
         before_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
         external_roots = resolve_external_scope_roots(cwd, norm_scope_paths)
@@ -6867,16 +6053,31 @@ def _execute_role_attempt(
     changed_files = []
     scoped_changed_files = None
     external_changed_files = []
+    commit_deltas = []
     tracked_doc_fetch = set()
     if not step_is_read_only:
         after_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
         raw_diff = _diff_workspace_snapshots(before_files, after_files)
         tracked_doc_fetch.update(_tracked_doc_fetch_changes(raw_diff, before_files, after_files))
         trajectory = inspect_step_tool_trajectory(board, worker_sid, baseline_count=baseline_count, cwd=cwd)
+        repo_diff = step_state_sensor.diff_step_repo_state(
+            cwd, before_repo_state, scope_paths=norm_scope_paths, instruction_text=instruction_text,
+            trajectory=trajectory, clean_reply=raw_reply, step_started_at=step_started_at,
+        )
+        raw_diff = [
+            *step_state_sensor.merge_raw_diff_with_commits(raw_diff, repo_diff['committed_files']),
+            *(path for path in raw_diff if final_gate._changed_path(path) in tracked_doc_fetch),
+        ]
         external_changed_files = _collect_external_changes(
             cwd, external_roots, before_external, trajectory, tracked_doc_fetch=tracked_doc_fetch,
         )
-        external_changed_files = _without_ephemeral_doc_fetch_changes(external_changed_files, tracked_doc_fetch)
+        linked_paths = {
+            path.removesuffix(_DELETION_SUFFIX): path for path in repo_diff['external_worktree_files']
+        }
+        external_changed_files = _without_ephemeral_doc_fetch_changes([
+            *(path for path in external_changed_files if path.removesuffix(_DELETION_SUFFIX) not in linked_paths),
+            *linked_paths.values(),
+        ], tracked_doc_fetch)
         changed_files, scoped_changed_files = attribute_step_changed_files(
             cwd, root_sid, raw_diff, trajectory, parallel_group=parallel_group,
             norm_scope_paths=norm_scope_paths, sibling_scope_paths=sibling_scope_paths,
@@ -6885,6 +6086,18 @@ def _execute_role_attempt(
         changed_files = _without_ephemeral_doc_fetch_changes(changed_files, tracked_doc_fetch)
         if scoped_changed_files is not None:
             scoped_changed_files = _without_ephemeral_doc_fetch_changes(scoped_changed_files, tracked_doc_fetch)
+        # Use the same attribution for commit receipts as for snapshot changes,
+        # including when multiple workers commit in the same checkout.
+        local_attribution = set(changed_files if scoped_changed_files is None else scoped_changed_files)
+        external_attribution = set(external_changed_files)
+        for delta in repo_diff['commit_deltas']:
+            worktree = delta['worktree']
+            if worktree:
+                files = [path for path in delta['files'] if os.path.join(worktree, path) in external_attribution]
+            else:
+                files = [path for path in delta['files'] if path in local_attribution]
+            if files:
+                commit_deltas.append(dict(delta, files=files))
         ActiveWorkspaceClaims.record_touched(cwd, root_sid, changed_files)
     if canceled or (cancel_event is not None and cancel_event.is_set()):
         raise _SubtaskCanceledByCoordinator({
@@ -6892,6 +6105,7 @@ def _execute_role_attempt(
             'scoped_changed_files': scoped_changed_files,
             'external_changed_files': external_changed_files,
             'tracked_doc_fetch_paths': sorted(tracked_doc_fetch),
+            **({'commit_deltas': commit_deltas} if commit_deltas else {}),
         })
     disabled_probe = False
     if not allow_probe:
@@ -7072,6 +6286,7 @@ def _execute_role_attempt(
         'changed_files': changed_files,
         **({'scoped_changed_files': scoped_changed_files} if scoped_changed_files is not None else {}),
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
+        **({'commit_deltas': commit_deltas} if commit_deltas else {}),
         **({'tracked_doc_fetch_paths': sorted(tracked_doc_fetch)} if tracked_doc_fetch else {}),
         'verdict': verdict,
         **({'step_status': step_status} if step_status else {}),
@@ -7093,6 +6308,7 @@ def _execute_role_attempt(
         'design_confirm_summary': design_confirm_summary,
         'changed_files': changed_files,
         **({'external_changed_files': external_changed_files} if external_changed_files else {}),
+        **({'commit_deltas': commit_deltas} if commit_deltas else {}),
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
@@ -10879,7 +10095,7 @@ def _run_dynamic_flow(
                 changed = _exclude_scope_files(meta.get('changed_files') or [], sibling_scopes)
             track_writer(
                 entry['role_id'], meta.get('permission_mode'),
-                [*(changed or ()), *(meta.get('external_changed_files') or ())],
+                _step_changed_files(dict(meta, scoped_changed_files=changed), scoped=True),
                 meta.get('tracked_doc_fetch_paths') or (),
             )
 
@@ -11219,7 +10435,8 @@ def _run_dynamic_flow(
         allow_escalation = not escalated_to_coordinator and coord_id in roles_by_id
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
         closing_step = pending_coordinator_summary
-        if frame is not None and frame.get('blocked_role') is not None:
+        resumed_batch = frame is not None and frame.get('blocked_role') is not None
+        if resumed_batch:
             # Resuming mid-delegation batch: run the previously blocked sub-worker and any
             # remaining sibling delegations, then hand all collected feedback back to current_role.
             delegations = [(
@@ -11970,33 +11187,55 @@ def _run_dynamic_flow(
                 feedback_blocks.append(feedback)
                 pos += 1
                 continue
-            if (
-                not skip_handoff_log
-                and tracker.should_block_redundant_ops_retry(routed_role, action_mode=routed_role.get('action_mode'))
-            ):
-                tracker.mark_redundant_ops_nudged(routed_role['id'])
-                if not budget_exhausted:
+            convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
+            convergence_intent = dict(convergence_scope, action_mode=routed_role.get('action_mode'), brief=brief)
+            new_wave_dispatch = pos == 0 and not resumed_batch
+            nudge = tracker.should_soft_nudge(routed_role, **convergence_intent) if not skip_handoff_log else None
+            redundant_ops = bool(nudge and nudge.get('redundant_ops_retry'))
+            if nudge and (redundant_ops or (new_wave_dispatch and not budget_exhausted)):
+                tracker.mark_soft_nudged(routed_role['id'], **convergence_scope)
+                if redundant_ops:
+                    tracker.mark_redundant_ops_nudged(routed_role['id'])
+                if redundant_ops and not budget_exhausted:
                     total_hops += 1
                     budget_hops += 1
                     teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
-                feedback = (
-                    f"已拦截无源码改动的重复只读回归（@{routed_role['mention']} 已在相同工作区连续执行 2 轮 ops 仍未通过）。"
-                    '严禁继续空转重跑赌运气；请立即按失败日志派发一次性代码/测试修复工单，或向用户说明明确外部阻塞。'
-                )
+                if redundant_ops:
+                    feedback = (
+                        f"已拦截无源码改动的重复只读回归（@{routed_role['mention']} 已在相同工作区连续执行 2 轮 ops 仍未通过）。"
+                        '严禁继续空转重跑赌运气；请立即按失败日志派发一次性代码/测试修复工单，或向用户说明明确外部阻塞。'
+                    )
+                    nudge_meta = {'redundant_ops_retry_blocked': True}
+                else:
+                    signature = nudge.get('failure_signature') or {}
+                    failure_label = signature.get('label') or signature.get('key')
+                    status_note = '最近一次执行有仓库变动。' if nudge.get('has_state_mutation') else '最近一次执行未检测到仓库变动。'
+                    failure_note = f'故障签名为「{failure_label}」。' if failure_label else ''
+                    feedback = f"已向主控请求调整 @{routed_role['mention']} 的工单。{nudge['reason']}{status_note}{failure_note}"
+                    nudge_meta = {
+                        'soft_convergence_nudge': True,
+                        'stall_kind': nudge['stall_kind'],
+                        'stall_count': nudge['stall_count'],
+                        'reason': nudge['reason'],
+                        'has_state_mutation': nudge.get('has_state_mutation', False),
+                        **({'failure_signature': signature} if signature else {}),
+                    }
                 meta = _build_handoff_meta(
                     current_role, routed_role, routed_role,
                     changed_files=res_changed_files, effort_override=effort_override,
+                    slice_label=convergence_scope['slice_label'], scope_paths=convergence_scope['scope_paths'],
                 )
                 teams.append_ledger_entry(
                     root_sid, 'handoff', feedback, role_id=current_role['id'],
-                    meta=dict(meta, redundant_ops_retry_blocked=True),
+                    meta=dict(meta, **nudge_meta),
                 )
                 board.bump_event_seq()
                 feedback_blocks.append(feedback)
                 pos += 1
                 continue
-            convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
-            convergence_pause = tracker.should_pause(routed_role, **convergence_scope) if not skip_handoff_log else None
+            convergence_pause = tracker.should_pause(
+                routed_role, **convergence_intent, after_soft_nudge=new_wave_dispatch,
+            ) if not skip_handoff_log else None
             if convergence_pause:
                 stall_kind, stall_count, reason = convergence_pause
                 remaining_ser = [
@@ -12133,6 +11372,7 @@ def _run_dynamic_flow(
                             break
                         if tracker.should_pause(
                             cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_meta.get('scope'),
+                            action_mode=cand_role.get('action_mode'), brief=delegations[batch_end][1],
                         ):
                             break
                         batch_role_counts[cand_rid] = batch_role_counts.get(cand_rid, 0) + 1
@@ -12161,6 +11401,7 @@ def _run_dynamic_flow(
                                 break
                             if tracker.should_pause(
                                 cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_scope,
+                                action_mode=cand_role.get('action_mode'), brief=delegations[batch_end][1],
                             ):
                                 break
                             batch_scopes.append(cand_scope)
@@ -12192,10 +11433,12 @@ def _run_dynamic_flow(
                 if files is None:
                     files = changes.get('changed_files') or []
                 external = changes.get('external_changed_files') or []
-                if files or external:
+                commit_deltas = changes.get('commit_deltas') or []
+                attributed = _step_changed_files(changes, scoped=True)
+                if attributed or commit_deltas:
                     role = handle.role
                     tracked_doc_fetch = changes.get('tracked_doc_fetch_paths') or ()
-                    track_writer(role['id'], role['permission_mode'], [*files, *external], tracked_doc_fetch)
+                    track_writer(role['id'], role['permission_mode'], attributed, tracked_doc_fetch)
                     teams.append_ledger_entry(
                         root_sid, 'role_reply', note, role_id=role['id'],
                         meta={
@@ -12204,6 +11447,7 @@ def _run_dynamic_flow(
                             'permission_mode': role['permission_mode'],
                             'changed_files': changes.get('changed_files') or [],
                             'scoped_changed_files': files, 'external_changed_files': external,
+                            **({'commit_deltas': commit_deltas} if commit_deltas else {}),
                             **({'tracked_doc_fetch_paths': tracked_doc_fetch} if tracked_doc_fetch else {}),
                         },
                     )

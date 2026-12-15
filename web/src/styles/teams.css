@@ -248,6 +248,7 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-trace-status{font-weight:600}
 .team-checkpoint-trace-status.is-fail{color:#991B1B}
 .team-checkpoint-trace-status.is-pass{color:#166534}
+.team-checkpoint-trace-status.is-partial{color:#0F766E}
 .team-checkpoint-trace-status.is-waiting{color:#1D4ED8}
 .team-checkpoint-trace-status.is-wait_stall{color:#B45309}
 .team-checkpoint-trace-summary{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}

@@ -2214,7 +2214,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
       if (Array.isArray(trace)) {
         const outcomes = new Map([
-          ['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转'],
+          ['fail', '失败/阻塞'], ['pass', '已通过'], ['partial', '部分推进'], ['repeat', '重复空转'],
           ['waiting', '等待推进'], ['wait_stall', '外部无变化'],
         ]);
         const list = document.createElement('ul');

@@ -894,7 +894,8 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         convergence = cp['dynamic_convergence_state']
         self.assertEqual(convergence['rework_loop_streak'], 0)
         self.assertTrue(next(iter(convergence['rework_buckets'].values()))['pending_rework'])
-        self.assertEqual(convergence['role_stall_counts']['qa'], 2)
+        self.assertEqual(convergence['role_stall_counts']['qa'], 1)
+        self.assertEqual(sorted(unit['stall_count'] for unit in convergence['unit_states']['qa'].values()), [1, 1])
 
         team_orchestrator.start_team_turn(
             self.board, sid, prompt='结束上一轮，开始新轮次',
