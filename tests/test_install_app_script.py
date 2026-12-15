@@ -108,6 +108,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == '/' and self.headers.get('X-Board-Token') == 'test-token':
             if os.environ.get('TEST_BAD_PAGE') == '1' and root.name == 'new':
                 body = b'bad homepage'
+            elif os.environ.get('TEST_SANDBOX_PAGE'):
+                import hashlib
+                page = (root / 'assets/dashboard.html').read_text(encoding='utf-8')
+                sandbox = hashlib.sha256((root / 'assets/visual-sandbox.html').read_bytes()).hexdigest()[:16]
+                if os.environ['TEST_SANDBOX_PAGE'] == 'wrong':
+                    sandbox = '0' * 16
+                meta = f'<meta name="board-visual-sandbox" content="/visual-sandbox-{sandbox}.html">'
+                body = page.replace('<title>', meta + '\\n<title>', 1).encode('utf-8')
             else:
                 body = (root / 'assets/dashboard.html').read_bytes()
         else:
@@ -728,6 +736,27 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertEqual((self.root / 'signatures').read_text().splitlines(), [
             f'--verify|--deep|--strict|{path}' for path in (self.source, self.staging, self.target)
         ])
+
+    def add_visual_sandbox(self, bundle):
+        sandbox = bundle / PAYLOAD / 'assets/visual-sandbox.html'
+        shutil.copyfile(ROOT / 'assets/visual-sandbox.html', sandbox)
+
+    def test_homepage_with_injected_visual_sandbox_meta_verifies(self):
+        self.add_payload(self.source, 'new')
+        self.add_visual_sandbox(self.source)
+        self.env.update(TEST_BACKEND='1', TEST_SANDBOX_PAGE='1')
+        result = self.run_install('--launch-cmd', self.launch_cmd, offline=False)
+        self.assert_installed(result)
+
+    def test_homepage_naming_another_sandbox_rolls_back(self):
+        self.add_payload(self.source, 'new')
+        self.add_visual_sandbox(self.source)
+        self.add_payload(self.target, 'old')
+        self.add_visual_sandbox(self.target)
+        self.env.update(TEST_BACKEND='1', TEST_SANDBOX_PAGE='wrong')
+        result = self.run_install('--launch-cmd', self.launch_cmd, offline=False)
+        self.assert_rolled_back(result)
+        self.assertIn('运行态 HTTP 首页 SHA256 不一致', result.stderr)
 
     def test_unhealthy_homepage_stops_new_backend_and_rolls_back(self):
         self.add_payload(self.source, 'new')
