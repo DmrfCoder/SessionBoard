@@ -1,5 +1,6 @@
 """TRAE installers own only their Hook paths, extension ID and user-data root."""
 from contextlib import ExitStack, nullcontext
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -72,6 +73,33 @@ class TraeInstallationIsolationTest(unittest.TestCase):
             with patch.object(native,'package',return_value='/fixture.vsix'),patch.object(native.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='failed')):
                 with self.assertRaises(RuntimeError):native.apply('/new',data,'/unused.vsix')
             self.assertEqual(config.read_bytes(),before)
+
+    def test_missing_native_chunk_blocks_install_before_cli_or_authorization(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root/'source'
+            source.mkdir()
+            app = root/'app'
+            dist = app/'node_modules/@byted-icube/ai-modules-chat/dist'
+            dist.mkdir(parents=True)
+            content = b'verified native fixture'
+            (dist/'index.mjs').write_bytes(content)
+            sha = hashlib.sha256(content).hexdigest()
+            (source/'contract.json').write_text(json.dumps({'files': {
+                'index.mjs': sha,
+                'missing-chunk.mjs': sha,
+            }}))
+            data = root/'data'
+            output = root/'relay.vsix'
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(native,'APP_ROOT',app))
+                stack.enter_context(patch.object(native,'SOURCE',source))
+                cli = stack.enter_context(patch.object(native.subprocess,'run'))
+                with self.assertRaisesRegex(ValueError, '^TRAE 原生命令版本已变化，必须重新核验后再安装$'):
+                    native.apply(root/'workspace',data,output)
+            cli.assert_not_called()
+            self.assertFalse(data.exists())
+            self.assertFalse(output.exists())
 
     def test_service_only_uninstall_never_removes_trae_hooks_or_extension(self):
         with tempfile.TemporaryDirectory() as temp,ExitStack() as stack:

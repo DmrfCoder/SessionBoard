@@ -3,7 +3,7 @@
   "displayName": "Session Board Original Session Channel",
   "description": "Authenticated original-session channel for the independent Session Board",
   "publisher": "session-board-local",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "engines": {
     "vscode": "^1.95.0"
   },
