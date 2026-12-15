@@ -134,6 +134,27 @@ function collectText(node) {
   return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
 }
 
+test('probe system events do not supersede an accepted progress followup', () => {
+  const scope = vm.createContext({selected: 'probe-followup'});
+  vm.runInContext(legacy('followups.js'), scope);
+  const accepted = {createdAt: 1797000000, baselineCount: 0, requestId: 'progress-query'};
+  const later = {role: 'assistant', phase: 'final_answer', timestamp: accepted.createdAt + 2};
+  for (const kind of ['probe_wait_start', 'probe_wait_done', 'probe_wait_rejected']) {
+    for (const role of ['system', 'assistant']) {
+      for (const metadata of [{team_meta: {kind}}, {kind}, {kind, team_meta: {kind: 'role_reply'}}]) {
+        assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+          [{...later, role, ...metadata}]), false);
+      }
+    }
+  }
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{...later, team_meta: {kind: 'role_reply', is_intermediate: true}}]), false);
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{...later, team_meta: {kind: 'role_reply', is_intermediate: false, probe_wait: {label: '盯盘'}}}]), true);
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{role: 'user', timestamp: later.timestamp}]), true);
+});
+
 test('list refresh keeps a ruling across stale snapshots and yields to a newer fuse', async () => {
   const sid = 'gate-session';
   const fuseError = '终验门禁熔断，待人工裁决。缺少移动端截图。';
@@ -2921,6 +2942,40 @@ test('service restart recovery appears only for the current paused checkpoint', 
     render([user, handoff, final, user, thought, tool, final]);
     assert.equal(at(4).parentNode, messages);
     assert.equal(collectByClass(at(4), 'process-entry').length, 2);
+
+    // A progress answer stays visible even when it also schedules a probe.
+    const progressReply = {...event('role_reply', {
+      is_intermediate: false, is_mid_turn_reply: true, probe_wait: {label: '继续盯盘'},
+    }), text: '任务已完成 81%，接下来继续验证。'};
+    const rejectedProbe = {role: 'system', phase: 'final_answer', text: '探针已退回',
+      team_meta: {kind: 'probe_wait_rejected'}};
+    render([user, progressReply, rejectedProbe, step]);
+    const [probeCorrectionGroup] = collectByClass(messages, 'team-orchestration-group');
+    assert.deepEqual(messages.children, [at(0), at(1), probeCorrectionGroup]);
+    assert.doesNotMatch(at(1).className, /\bteam-step-folded\b/);
+    assert.equal(collectByClass(at(1), 'team-step-details').length, 0);
+    assert.ok(collectText(at(1)).includes(progressReply.text));
+    assert.deepEqual(probeCorrectionGroup.children[1].children, [at(2), at(3)]);
+    assert.match(collectText(probeCorrectionGroup.children[0]), /编排过程.*2 项/);
+    assert.equal(probeCorrectionGroup.open, false);
+
+    // Start/done remain visible; no probe event may close a live orchestration fold.
+    for (const kind of ['probe_wait_start', 'probe_wait_done', 'probe_wait_rejected']) {
+      for (const role of ['system', 'assistant']) {
+        for (const metadata of [{team_meta: {kind}}, {kind}, {kind, team_meta: {kind: 'role_reply'}}]) {
+          const probeEvent = {role, phase: 'final_answer', text: kind, ...metadata};
+          assert.equal(foldScope.hasTeamFinalReplyAfter([{items: [probeEvent]}], 0), false);
+        }
+      }
+    }
+    assert.equal(foldScope.hasTeamFinalReplyAfter([{items: [progressReply]}], 0), true);
+    task.team.status = 'running';
+    for (const kind of ['probe_wait_start', 'probe_wait_done']) {
+      render([user, handoff, step, event(kind)]);
+      assert.equal(at(3).parentNode, messages);
+      assert.equal(collectByClass(messages, 'team-orchestration-group')[0].open, true);
+    }
+    task.team.status = 'idle';
 
     vm.runInContext(legacy('task-row.js'), foldScope);
     const rulingBar = makeConversationEl('section');

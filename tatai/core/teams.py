@@ -4059,11 +4059,13 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
     return public_session_info(root_session_id, data_dir=data_dir)
 
 
-def update_team_state(root_session_id, data_dir=None, **updates):
+def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=False, **updates):
     now = time.time()
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
+            if record_manual_stop:
+                conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(
                 'SELECT state_json FROM team_sessions WHERE root_session_id=?',
                 (root_session_id,),
@@ -4072,6 +4074,11 @@ def update_team_state(root_session_id, data_dir=None, **updates):
                 return None
             state = json.loads(row['state_json'])
             state.update(updates)
+            if record_manual_stop:
+                seq = conn.execute(
+                    'SELECT MAX(seq) FROM team_ledger WHERE root_session_id=?', (root_session_id,),
+                ).fetchone()[0]
+                state.update(manual_stop_active=True, manual_stop_seq=seq or 0)
             with conn:
                 conn.execute(
                     'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
@@ -5822,6 +5829,8 @@ def build_worker_prompt_with_delta(
     review_diff_truncated=False,
     review_snapshot_incremental=False,
     design_confirm_mode=False,
+    manual_stop_notice='',
+    suppress_acceptance_block=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -5886,7 +5895,9 @@ def build_worker_prompt_with_delta(
     clean_goal = (user_goal or '').strip()
     if clean_goal:
         parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
-    if is_coordinator:
+    if manual_stop_notice:
+        parts.append(f'权限边界：{manual_stop_notice}')
+    if is_coordinator and not suppress_acceptance_block:
         checklist = format_acceptance_block(root_session_id, data_dir=data_dir)
         if checklist:
             parts.append(checklist)
@@ -6059,7 +6070,7 @@ def build_worker_prompt_with_delta(
     if delta_block:
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
-    if is_first_line:
+    if is_first_line and not suppress_acceptance_block:
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
         )
@@ -6089,7 +6100,7 @@ def build_worker_prompt_with_delta(
                 f'禁承诺“马上再回复”）；@{coord_m} 接管至交付并按需派你 mode="review"。'
             )
         parts.append(first_line_protocol)
-    elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id:
+    elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id and not suppress_acceptance_block:
         entry = next(r for r in roles if r['id'] == entry_id)
         light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
@@ -6109,7 +6120,7 @@ def build_worker_prompt_with_delta(
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )
 
-    if is_coordinator:
+    if is_coordinator and not suppress_acceptance_block:
         entry_review = next((r for r in roles if r['id'] == '2-2'), None)
         if entry_review is not None:
             review_target_hint = f'（如用户明确要求审查，优先 <tower-delegate to="{entry_review["mention"]}" mode="review">）'

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import mid_turn, team_orchestrator as orchestrator, teams
+from tatai.core import mid_turn, probe_wait, team_orchestrator as orchestrator, teams
 from tatai.core.board import Board
 from tatai.web.handler import Handler
 from tatai.web.handlers import worktree
@@ -118,12 +118,14 @@ class TeamMidTurnTests(unittest.TestCase):
 
     def test_mid_turn_progress_requires_every_prompt_to_be_a_progress_query(self):
         roles = self.cfg['roles']
-        queries = ['咋样了，任务在正常跑吗', '现在做到哪了？', '任务跑完了吗', '还在跑吗', 'status?']
+        queries = ['咋样了，任务在正常跑吗', '现在做到哪了？', '任务跑完了吗', '还在跑吗', 'status?',
+                   '任务进展如何了，为啥这么久了还没收敛']
         for query in queries:
             with self.subTest(query=query):
                 self.assertTrue(orchestrator._is_mid_turn_progress_query([f' @lead {query} ', ''], roles))
         for control in ('按方案B直接改', '先停掉别跑了', '直接按现有结果结单', '你用的是什么模型？',
-                        '进度怎样，按方案B直接改', '请取消当前任务，进度怎样？'):
+                        '进度怎样，按方案B直接改', '请取消当前任务，进度怎样？',
+                        '任务进展如何了，请尽快收敛', '进度如何，请继续执行', '进度如何，直接验收'):
             with self.subTest(control=control):
                 self.assertFalse(orchestrator._is_mid_turn_progress_query([control], roles))
                 self.assertFalse(orchestrator._is_mid_turn_progress_query([*queries, control], roles))
@@ -153,6 +155,28 @@ class TeamMidTurnTests(unittest.TestCase):
         allow_completion.set()
         self.assert_completed()
         self.assertEqual(self.audit.call_args.args[4]['clean_reply'], '任务已全部完成并验收通过')
+
+    def test_busy_progress_injection_is_published_with_probe_before_retry(self):
+        progress = '已核对首轮结果，剩余两组样本。'
+        invalid = '<tower-probe expect="changed">printf ready</tower-probe>'
+        valid = '<tower-probe expect="nonempty">printf ready</tower-probe>'
+        retry = '探针参数已修正。'
+        final = '所有样本已复核。'
+
+        def resume(instruction):
+            if '探针已退回' in instruction:
+                return f'{retry}\n{valid}'
+            self.assertIn('命中唤醒条件', instruction)
+            return final
+
+        with patch.object(probe_wait, 'run_probe_wait', return_value={'status': 'matched'}) as probe:
+            self.start_with_busy_coordinator(f'{progress}\n{invalid}', '任务进展如何了，为啥这么久了还没收敛', resume)
+            self.assert_completed()
+        probe.assert_called_once()
+        replies = self.entries('role_reply')
+        self.assertEqual([entry['text'] for entry in replies], [f'{progress}\n{invalid}', f'{retry}\n{valid}', final])
+        self.assertEqual([entry['meta']['is_intermediate'] for entry in replies], [False, True, False])
+        self.assertEqual([entry for entry in replies if entry['meta'].get('is_mid_turn_reply')], [replies[0]])
 
     def test_rejected_progress_reply_is_published_only_for_the_injected_step(self):
         draft = '已核对首轮结果，下一步会复核剩余样本。'

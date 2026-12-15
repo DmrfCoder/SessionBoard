@@ -93,7 +93,9 @@ function acceptedOutboxWasSuperseded(id,item,messages){
   const itemSec=outboxMessageTimeSec(item.createdAt);
   return itemSec>=1e9&&messages.some(message=>{
     if(!message)return false;
+    const kind=message.team_meta?.kind||message.kind;
     const finalAnswer=message.role==='assistant'&&!message.is_intermediate&&!message.team_meta?.is_intermediate&&
+      !String(kind||'').startsWith('probe_wait_')&&!String(message.kind||'').startsWith('probe_wait_')&&
       (message.phase==='final_answer'||message.kind==='final_answer'||(!message.phase&&!message.kind));
     return (message.role==='user'||finalAnswer)&&outboxMessageTimeSec(message.timestamp)>itemSec+1
   })
