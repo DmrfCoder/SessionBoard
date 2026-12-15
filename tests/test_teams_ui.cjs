@@ -3584,6 +3584,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const stallTrace = [
     {round: 4, role_id: 'operator', role_mention: 'operator', outcome: 'fail', summary: '夹具缺少初始化数据'},
     {round: 5, role_id: 'operator', role_mention: 'operator', outcome: 'pass', summary: '桌面端核对通过'},
+    {round: 6, role_id: 'operator', role_mention: 'operator', outcome: 'partial', summary: '新增通过用例，剩余断言待修复'},
     {round: 7, role_id: 'operator', role_mention: 'operator', outcome: 'repeat', summary: '<img src=x> 无新截图'},
     {round: 8, outcome: 'unknown', summary: '无效条目'},
   ];
@@ -3597,8 +3598,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.deepEqual(rows.map((row) => row.children.map((child) => child.textContent)), [
       ['第 4 轮', '失败/阻塞', '夹具缺少初始化数据'],
       ['第 5 轮', '已通过', '桌面端核对通过'],
+      ['第 6 轮', '部分推进', '新增通过用例，剩余断言待修复'],
       ['第 7 轮', '重复空转', '<img src=x> 无新截图'],
     ]);
+    assert.equal(collectByClass(card, 'team-checkpoint-trace-status').find((node) => node.textContent === '部分推进').className,
+      'team-checkpoint-trace-status is-partial');
     assert.equal(findElement(card, (node) => node.tagName === 'IMG'), undefined);
   }
   for (const card of [renderTraceCard({...traceMeta, stall_trace: []}), renderTraceCard({...traceMeta, checkpoint_id: 'prior'})]) {

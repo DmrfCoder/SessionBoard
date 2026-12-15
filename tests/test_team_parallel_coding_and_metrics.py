@@ -894,7 +894,8 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         convergence = cp['dynamic_convergence_state']
         self.assertEqual(convergence['rework_loop_streak'], 0)
         self.assertTrue(next(iter(convergence['rework_buckets'].values()))['pending_rework'])
-        self.assertEqual(convergence['role_stall_counts']['qa'], 2)
+        self.assertEqual(convergence['role_stall_counts']['qa'], 1)
+        self.assertEqual(sorted(unit['stall_count'] for unit in convergence['unit_states']['qa'].values()), [1, 1])
 
         team_orchestrator.start_team_turn(
             self.board, sid, prompt='结束上一轮，开始新轮次',
@@ -1055,7 +1056,7 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         self.assertEqual({b['slice']: b['reworked_since_revise'] for b in state['rework_buckets'].values()},
                          {'anchors': True, 'backfetch': False, 'benchmark': False})
 
-    def test_daily_dev_reviewer_pauses_matching_dispatch_after_three_failed_reworks_and_pass_resets_it(self):
+    def test_daily_dev_reviewer_nudges_then_pauses_matching_rework_and_pass_resets_it(self):
         for idx, (verdicts, paused_before_review) in enumerate((
             (['REVISE'] * 5, 4),
             (['REVISE', 'REVISE', 'PASS', 'REVISE', 'REVISE', 'PASS'], None),
@@ -1063,7 +1064,11 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
         )):
             with self.subTest(verdicts=verdicts):
                 sid = f'3b00002{idx + 1}-0000-4000-8000-00000000002{idx + 1}'
-                self._init_session(sid, git_repo=idx == 0)
+                cfg = teams.daily_dev_preset()
+                if idx == 2:
+                    # Leave room for the missing-verdict case to reach its final PASS.
+                    cfg['max_role_cycles'] = 4
+                self._init_session(sid, cfg, git_repo=idx == 0)
                 coder_calls = []
                 review_calls = []
                 coder_order = '<tower-delegate to="coder" slice="anchors" scope="tatai/core/a.py">按意见实现改动</tower-delegate>'
@@ -1071,6 +1076,9 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
 
                 def worker(role, full_prompt, instruction):
                     if role['id'] == 'lead':
+                        if '已向主控请求调整' in instruction:
+                            self.assertIn('已跳过同一波次内重复派发', instruction)
+                            return coder_order, sid
                         if '执行反馈' in instruction:
                             return ('已交付', sid)
                         orders = [review_order] + [coder_order + review_order for _ in verdicts[1:]]
@@ -1100,16 +1108,15 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
                 pub = teams.public_session_info(sid, data_dir=self.data)
                 self.assertEqual(pub['status'], status, (pub['last_error'], coder_calls, review_calls))
                 if paused_before_review:
-                    self.assertEqual(review_calls, verdicts[:paused_before_review])
-                    self.assertEqual(coder_calls, ['按意见实现改动'] * 3 + ['实现独立分片'])
+                    self.assertEqual(review_calls, verdicts[:3])
+                    self.assertEqual(coder_calls, ['按意见实现改动'] * 2 + ['实现独立分片'])
                     cp = pub['checkpoint']
                     self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count'], cp['stall_limit']),
-                                     ('convergence_guard', 'rework_loop', 3, 3))
+                                     ('convergence_guard', 'rework_loop', 2, 3))
                     self.assertEqual(cp['next_role_id'], 'coder')
-                    self.assertIn('「编码 ↔ @reviewer 审查」闭环已连续 3 轮打回', cp['reason'])
-                    self.assertIn('分片：anchors', cp['reason'])
-                    self.assertEqual(len(cp['stall_trace']), 4)
-                    self.assertEqual(cp['dynamic_convergence_state']['rework_loop_streak'], 3)
+                    self.assertIn('再次派发同一工作', cp['reason'])
+                    self.assertEqual(len(cp['stall_trace']), 3)
+                    self.assertEqual(cp['dynamic_convergence_state']['rework_loop_streak'], 2)
                 else:
                     self.assertEqual(review_calls, verdicts)
                     self.assertEqual(len(coder_calls), len(verdicts) - 1)
