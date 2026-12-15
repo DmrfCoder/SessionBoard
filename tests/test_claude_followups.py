@@ -213,8 +213,10 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.assertEqual(captured['mode'], 'fork')
         self.assertEqual(captured['source_native_id'], NATIVE)
         self.assertEqual((captured['model'], captured['effort']), ('opus', 'xhigh'))
-        # An ordinary board session keeps Claude's own sub-agents.
+        # An ordinary board session keeps Claude's own sub-agents, and keeps the stdio control channel in
+        # Turbo so AskUserQuestion stays available as a board question card.
         self.assertIs(captured['deny_subagents'], False)
+        self.assertIs(captured['stdio_control'], True)
 
         # Returning to Claude Desktop App injects one-time additionalContext on UserPromptSubmit
         back = self.hook('UserPromptSubmit', prompt='我在 App 里继续调 UI', prompt_id='p2', transcript_path=str(app_transcript))
@@ -240,6 +242,8 @@ class ClaudeFollowupTests(unittest.TestCase):
                 patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build):
             self.followup(prompt='继续派单')
         self.assertIs(captured.get('deny_subagents'), True)
+        # Team workers stay unattended: no control channel in Turbo.
+        self.assertIs(captured.get('stdio_control'), False)
 
     def test_busy_followup_queues_cancels_and_auto_relays_on_stop(self):
         self.start_session()

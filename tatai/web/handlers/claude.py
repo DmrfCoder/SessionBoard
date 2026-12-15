@@ -227,7 +227,11 @@ class ClaudeHandlers:
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
             tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')
-            use_stdio = (tier != TIER_TURBO) or perms.configured
+            # Always keep the control channel: without it `claude -p` drops AskUserQuestion, so a
+            # question (e.g. which topic archive to bind) degrades to a numbered list to type back.
+            # Turbo still auto-allows every tool through the runner; only questions and safety-floor
+            # requests reach the board.
+            use_stdio = True
 
             def readonly_denial(_sid, _native, tool, tool_input):
                 return evaluate_main_readonly_guard(tool, tool_input, repo_root=root)['reason']

@@ -86,7 +86,9 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         use_stdio = True
         allowed_rules = ()
     else:
-        use_stdio = (tier != TIER_TURBO) or perms.configured
+        # Board sessions keep the control channel so AskUserQuestion stays available and shows as a
+        # question card (Turbo still auto-allows tools). Team workers run unattended as before.
+        use_stdio = (tier != TIER_TURBO) or perms.configured or not is_team_worker_session(session_id)
         allowed_rules = cli_turn_runner.claude_settings_allow_rules(
             approvals.rules,
             session_id,
