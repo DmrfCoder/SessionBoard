@@ -27,12 +27,15 @@ _TERMINATE_GRACE_SECS = 0.15
 _EXEC_PATH = '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin'
 _idle_event = threading.Event()
 
-# Rebuild the shell pipeline from literal argv and verified operators. Shell
+# Rebuild the shell expression from literal argv and verified operators. Shell
 # expansion, command substitution, assignments and free-form shell are excluded.
 _TOKEN_RE = re.compile(
-    r"(?P<redirect>2>&1|&>|[12]?>)|(?P<pipe>\|)|(?P<space>[ \t]+)"
-    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[^\r\n]|[^\s'"\\;&|<>(){}])+)"""
+    r"(?P<unsupported>\|&|&>>|>>|<<|<>|>&|<&|>\|)"
+    r"|(?P<redirect>2>&1|&>|[12]?>(?![>&|]))|(?P<connector>&&|\|\|?)|(?P<space>[ \t]+)"
+    r"""|(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[^\r\n]|[^\s'"\\;&|<>(){}])+)"""
 )
+_MAX_COMMAND_CHARS = 2000
+_CONTROL_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 _SIMPLE_READ_COMMANDS = {
     'basename', 'cat', 'cksum', 'cmp', 'cut', 'date', 'dirname', 'echo', 'false',
     'head', 'ls', 'printf', 'pwd', 'readlink', 'realpath', 'sort', 'stat', 'tail',
@@ -91,37 +94,41 @@ def probe_limits(*, interval=None, timeout=None, cmd_timeout=None):
     }
 
 
-def _read_only_python(args):
+def _check_python(args):
     if len(args) < 2 or args[0] != '-c':
-        return False
+        raise ValueError('探针 Python 仅支持 -c 和只读脚本')
     try:
         tree = ast.parse(args[1])
-    except (SyntaxError, ValueError):
-        return False
+    except SyntaxError as exc:
+        raise ValueError(f'探针 python3 -c 第 {exc.lineno} 行语法错误：{exc.msg}') from None
+    except (ValueError, RecursionError):
+        raise ValueError('探针 python3 -c 无法解析脚本') from None
     for node in ast.walk(tree):
         if not isinstance(node, _PYTHON_NODES):
-            return False
-        if isinstance(node, ast.Import) and any(alias.name not in {'json', 'sys'} for alias in node.names):
-            return False
+            raise ValueError(f'探针 python3 -c 不支持语法 {type(node).__name__}')
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in {'json', 'sys'}:
+                    raise ValueError(f'探针 python3 -c 禁止导入 {alias.name[:80]}，仅允许 json 和 sys')
         if isinstance(node, ast.Name) and (
             node.id.startswith('_') or node.id in _PYTHON_FORBIDDEN_NAMES
             or isinstance(node.ctx, ast.Store) and node.id in _PYTHON_RESERVED_NAMES
         ):
-            return False
+            raise ValueError(f'探针 python3 -c 禁止使用或改写名称 {node.id[:80]}')
         if isinstance(node, ast.alias) and node.asname and (
             node.asname.startswith('_') or node.asname in _PYTHON_FORBIDDEN_NAMES | _PYTHON_RESERVED_NAMES
         ):
-            return False
+            raise ValueError(f'探针 python3 -c 禁止使用导入别名 {node.asname[:80]}')
         if isinstance(node, ast.Attribute) and (
             not isinstance(node.ctx, ast.Load) or node.attr not in _PYTHON_ATTRS
         ):
-            return False
+            raise ValueError(f'探针 python3 -c 禁止访问或改写属性 {node.attr[:80]}')
         if isinstance(node, ast.Call) and not (
             isinstance(node.func, ast.Attribute)
             or isinstance(node.func, ast.Name) and node.func.id in _PYTHON_FUNCTIONS
         ):
-            return False
-    return True
+            name = node.func.id[:80] if isinstance(node.func, ast.Name) else type(node.func).__name__
+            raise ValueError(f'探针 python3 -c 禁止调用 {name}')
 
 
 def _read_only_uniq(args):
@@ -154,7 +161,7 @@ def _read_only_uniq(args):
     return True
 
 
-def _query_http_urls(program, args):
+def _check_http_query(program, args):
     urls = []
     has_output = False
     i = 0
@@ -174,87 +181,164 @@ def _query_http_urls(program, args):
                 continue
             accepts_value = key in _WGET_VALUES or key in {'-O', '--output-document', '--method'}
         if not accepts_value:
-            return False
+            if '://' in option:
+                raise ValueError(f'探针 {program} 仅支持 HTTP(S) URL')
+            raise ValueError(f'探针 {program} 不支持参数 {key[:80]!r}')
         if not sep:
             if i == len(args):
-                return False
+                raise ValueError(f'探针 {program} 参数 {key!r} 缺少值')
             value = args[i]
             i += 1
         if key in {'-X', '--request', '--method'} and value not in {'GET', 'HEAD'}:
-            return False
+            raise ValueError(f'探针 {program} 参数 {key!r} 仅允许 GET 或 HEAD')
         if key in {'-O', '--output-document'}:
             if value not in {'-', '/dev/null'}:
-                return False
+                raise ValueError(f'探针 {program} 参数 {key!r} 仅允许输出到标准输出或 /dev/null')
             has_output = True
         if key == '--url':
             urls.append(value)
         if key in {'-H', '--header'} and (value.startswith('@') or value.partition(':')[0].strip().lower() in {
             'x-http-method', 'x-http-method-override', 'x-method-override',
         }):
-            return False
+            raise ValueError(f'探针 {program} 参数 {key!r} 禁止从文件读取请求头或覆盖请求方法')
         if key in {'-w', '--write-out'} and ('%output{' in value.casefold() or value.startswith('@')):
-            return False
+            raise ValueError(f'探针 {program} 参数 {key!r} 禁止使用文件')
     try:
         valid_urls = all(urlsplit(url).scheme in {'http', 'https'} and urlsplit(url).hostname for url in urls)
     except ValueError:
-        return False
-    return bool(urls and valid_urls and (program == 'curl' or has_output))
+        valid_urls = False
+    if not urls or not valid_urls:
+        raise ValueError(f'探针 {program} 需要有效的 HTTP(S) URL')
+    if program == 'wget' and not has_output:
+        raise ValueError('探针 wget 需要 -O - 或 -O /dev/null')
 
 
-def _read_only_argv(words):
+def _check_readonly_argv(words):
     executable, *args = words
     directory, program = os.path.split(executable)
     if directory and directory not in _EXEC_PATH.split(':'):
-        return False
+        raise ValueError(f'探针命令 {executable[:80]!r} 不在受信任的可执行文件目录')
     if program == 'uniq':
-        return _read_only_uniq(args)
+        if not _read_only_uniq(args):
+            raise ValueError('探针 uniq 参数不受支持，仅允许白名单选项和一个输入文件')
+        return
+    if program == '[':
+        if not args or args[-1] != ']':
+            raise ValueError('探针 [ 查询必须以独立的 ] 结尾')
+        return
+    if program == 'pgrep':
+        for arg in args:
+            if arg == '--':
+                break
+            if arg.startswith('-') and not re.fullmatch(r'-[acfilnovx]+', arg):
+                raise ValueError(f'探针 pgrep 不支持参数 {arg[:80]!r}')
+        return
     if program in _SIMPLE_READ_COMMANDS:
         # sort may write an output file. Reject its output option, including combined short flags.
-        return program != 'sort' or all(
-            not arg.startswith('-') or arg == '--' or re.fullmatch(r'-[bdfghinruV]+', arg)
-            for arg in args
-        )
+        if program == 'sort':
+            for arg in args:
+                if arg.startswith('-') and arg != '--' and not re.fullmatch(r'-[bdfghinruV]+', arg):
+                    raise ValueError(f'探针 sort 不支持参数 {arg[:80]!r}')
+        return
     if program == 'git':
         options = list(args)
         while options and options[0] in {'-C', '--no-pager', '-P', '--no-optional-locks'}:
             options = options[2:] if options[0] == '-C' else options[1:]
-        return bool(
-            options and options[0] in _GIT_METADATA_QUERIES and _main_readonly_git(args)
-            and not any(arg.startswith('--') and '--filters'.startswith(arg.split('=', 1)[0])
-                        for arg in options[1:] if arg != '--')
-        )
+        if not options:
+            raise ValueError('探针 git 缺少只读子命令')
+        if options[0] not in _GIT_METADATA_QUERIES:
+            raise ValueError(f'探针禁止 git {options[0][:80]}，仅允许 Git 元数据查询')
+        if not _main_readonly_git(args):
+            raise ValueError(f'探针 git {options[0]} 的参数超出只读白名单')
+        for arg in options[1:]:
+            if arg != '--' and arg.startswith('--') and '--filters'.startswith(arg.split('=', 1)[0]):
+                raise ValueError(f'探针 git {options[0]} 不支持参数 {arg[:80]!r}')
+        return
     if program in {'curl', 'wget'}:
-        return _query_http_urls(program, args)
+        return _check_http_query(program, args)
     if re.fullmatch(r'python(?:3(?:\.\d+)?)?', program):
-        return _read_only_python(args)
+        return _check_python(args)
     if program == 'jq':
-        return all(not arg.startswith('-') or arg == '--' or arg in _JQ_FLAGS
-                   or re.fullmatch(r'-[ecrsRnSMj]+', arg) for arg in args)
+        for arg in args:
+            if arg.startswith('-') and arg != '--' and arg not in _JQ_FLAGS and not re.fullmatch(r'-[ecrsRnSMj]+', arg):
+                raise ValueError(f'探针 jq 不支持参数 {arg[:80]!r}')
+        return
     if program in {'grep', 'egrep', 'fgrep', 'rg'}:
-        return not any(arg.startswith(('--pre', '--hostname-bin', '--search-zip'))
-                       or arg.startswith('-') and not arg.startswith('--') and 'z' in arg[1:] for arg in args)
-    return False
+        for arg in args:
+            if arg.startswith(('--pre', '--hostname-bin', '--search-zip')) or (
+                arg.startswith('-') and not arg.startswith('--') and 'z' in arg[1:]
+            ):
+                raise ValueError(f'探针 {program} 不支持参数 {arg[:80]!r}')
+        return
+    raise ValueError(f'探针不支持命令 {program[:80]!r}，仅允许白名单只读查询')
+
+
+def _normalize_probe_command(command):
+    if not isinstance(command, str):
+        raise ValueError('探针命令为空')
+    command = command.replace('\r\n', '\n').strip(' \t\n')
+    if not command:
+        raise ValueError('探针命令为空')
+    if len(command) > _MAX_COMMAND_CHARS:
+        raise ValueError(f'探针命令超过 {_MAX_COMMAND_CHARS} 字符上限（实际 {len(command)} 字符）')
+    if control := _CONTROL_RE.search(command):
+        raise ValueError(f'探针命令含非法控制字符 U+{ord(control[0]):04X}')
+
+    parts = []
+    quote = None
+    pos = 0
+    while pos < len(command):
+        char = command[pos]
+        if char == '\\' and quote != "'":
+            escaped = command[pos + 1:pos + 2]
+            if not escaped:
+                raise ValueError('探针命令末尾的反斜杠缺少转义字符')
+            if escaped == '\n' and quote is None:
+                pos += 2
+                while pos < len(command) and command[pos] in ' \t':
+                    pos += 1
+                parts.append(' ')
+            else:
+                parts.append(char + escaped)
+                pos += 2
+            continue
+        if quote != "'":
+            if command.startswith('$(', pos):
+                raise ValueError('探针禁止命令替换 $(...)')
+            if char == '`':
+                raise ValueError('探针禁止反引号命令替换 `...`')
+        if char == quote:
+            quote = None
+        elif quote is None:
+            if char in {"'", '"'}:
+                quote = char
+            elif char == '\n':
+                raise ValueError('探针命令含引号外裸换行，请写成一行或用反斜杠续行')
+        parts.append(char)
+        pos += 1
+    if quote:
+        raise ValueError(f'探针命令的引号 {quote!r} 未闭合')
+    return ''.join(parts)
 
 
 def _probe_shell(command):
-    if not isinstance(command, str) or not command.strip():
-        raise ValueError('探针命令为空')
-    if len(command) > 2000 or re.search(r'[\x00-\x08\x0a-\x1f\x7f]', command):
-        raise ValueError('探针命令超过长度上限或含控制字符')
+    command = _normalize_probe_command(command)
     words, redirects, rendered, stages = [], [], [], []
     pending_redirect = None
     pos = 0
     while pos < len(command):
         token = _TOKEN_RE.match(command, pos)
         if token is None:
-            raise ValueError('探针仅允许只读查询、管道和受限重定向')
+            raise ValueError(f'探针不支持 shell 符号 {command[pos]!r}')
         pos = token.end()
         value = token.group()
         if token.lastgroup == 'space':
             continue
+        if token.lastgroup == 'unsupported':
+            raise ValueError(f'探针不支持 shell 运算符 {value!r}')
         if pending_redirect:
             if token.lastgroup != 'word' or shlex.split(value) != ['/dev/null']:
-                raise ValueError('探针的文件重定向仅允许 /dev/null')
+                raise ValueError(f'探针重定向 {pending_redirect!r} 的目标仅允许 /dev/null')
             redirects.append(pending_redirect + '/dev/null')
             pending_redirect = None
         elif token.lastgroup == 'redirect':
@@ -265,19 +349,24 @@ def _probe_shell(command):
         elif token.lastgroup == 'word':
             words.extend(shlex.split(value))
         else:
-            rendered.append(_render_stage(words, redirects))
+            if not words:
+                raise ValueError(f'探针连接符 {value!r} 前缺少只读命令')
+            rendered.extend([_render_stage(words, redirects), value])
             stages.append(words)
             words, redirects = [], []
     if pending_redirect:
-        raise ValueError('探针重定向缺少 /dev/null')
+        raise ValueError(f'探针重定向 {pending_redirect!r} 缺少 /dev/null')
+    if not words and rendered:
+        raise ValueError(f'探针连接符 {rendered[-1]!r} 后缺少只读命令')
     rendered.append(_render_stage(words, redirects))
     stages.append(words)
-    return ' | '.join(rendered), stages
+    return ' '.join(rendered), stages
 
 
 def _render_stage(words, redirects):
-    if not words or not _read_only_argv(words):
-        raise ValueError('探针包含不受支持的命令、写操作或参数')
+    if not words:
+        raise ValueError('探针缺少只读命令')
+    _check_readonly_argv(words)
     executable, *args = words
     program = os.path.basename(executable)
     if program == 'curl':

@@ -105,6 +105,7 @@ _active_stop_events = {}  # root_session_id -> threading.Event
 _active_runs = {}  # root_session_id -> _TeamRunContext
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
+_PROBE_REJECTION_LIMIT = 2
 _CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
 _PROBE_OPEN_SCAN_RE = re.compile(
     r'(?P<opening><tower-probe(?=[\s/>]|\Z))|' + teams._INLINE_CODE_PATTERN, re.DOTALL | re.IGNORECASE,
@@ -6082,6 +6083,7 @@ def _execute_role_attempt(
     image_paths=None,
     allow_delegation=False,
     dynamic_controller=False,
+    allow_probe=True,
     allow_escalation=True,
     expect_verdict=False,
     step_index=None,
@@ -6436,7 +6438,7 @@ def _execute_role_attempt(
         review_prompt_kw['review_snapshot_incremental'] = bool(review_snapshot_incremental)
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_probe'):
         review_prompt_kw['allow_probe'] = (
-            dynamic_controller and not preserve_active_roles
+            allow_probe and dynamic_controller and not preserve_active_roles
             and state.get('active_internal_worktree_task') != 'resolve_conflict'
         )
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_escalation'):
@@ -6891,6 +6893,13 @@ def _execute_role_attempt(
             'external_changed_files': external_changed_files,
             'tracked_doc_fetch_paths': sorted(tracked_doc_fetch),
         })
+    disabled_probe = False
+    if not allow_probe:
+        without_probe = teams.strip_probe_tags(raw_reply)
+        if opening := next(teams._iter_control_matches(without_probe, _PROBE_OPEN_SCAN_RE, 'opening'), None):
+            without_probe = without_probe[:opening.start()]
+        disabled_probe = without_probe != raw_reply
+        raw_reply = without_probe
     cancel_tasks = _parse_cancel_tasks(raw_reply) if is_coordinator else []
     raw_reply = _CANCEL_TASK_RE.sub('', raw_reply).strip()
     reply_without_notes = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
@@ -6955,7 +6964,11 @@ def _execute_role_attempt(
             for target, brief, _, *options in delegations
         ]
     probe_directive, probe_error = None, ''
-    if (dynamic_controller and is_coordinator and team_cfg.get('mode') == 'dynamic'
+    if disabled_probe and not delegations and not (
+        teams.clean_display_reply(control_reply) or (step_status == 'waiting' and step_progress)
+    ):
+        probe_error = '本步禁用探针后，主控仍未提供有效正文、进度或委派'
+    elif (allow_probe and dynamic_controller and is_coordinator and team_cfg.get('mode') == 'dynamic'
             and not preserve_active_roles and not delegations and not expect_verdict
             and teams.normalize_action_mode(role.get('action_mode')) != 'review' and not role.get('review_gate')):
         probe_directive = teams.parse_probe_directive(control_reply)
@@ -7224,6 +7237,7 @@ def _record_harness_pause_checkpoint(
     dynamic_hop_budget=None,
     dynamic_convergence_state=None,
     dynamic_wave_budget_charged=False,
+    dynamic_probe_rejections=0,
     dynamic_handoff_logged=False,
     escalated_to_coordinator=False,
     pending_escalation_takeover=False,
@@ -7277,6 +7291,7 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_hop_budget': int(dynamic_hop_budget)} if dynamic_hop_budget is not None else {}),
         **({'dynamic_convergence_state': dynamic_convergence_state} if dynamic_convergence_state is not None else {}),
         **({'dynamic_wave_budget_charged': True} if dynamic_wave_budget_charged else {}),
+        **({'dynamic_probe_rejections': dynamic_probe_rejections} if dynamic_probe_rejections else {}),
         'dynamic_handoff_logged': bool(dynamic_handoff_logged),
         **({'pending_coordinator_summary': True} if pending_coordinator_summary else {}),
         **({
@@ -10796,6 +10811,8 @@ def _run_dynamic_flow(
         design_confirmed_by_checkpoint = False
         design_gate_reason = ''
 
+    probe_rejections = min(_PROBE_REJECTION_LIMIT, _safe_nonneg_int((frame or {}).get('probe_rejections')))
+
     def checkpoint_progress():
         return {
             'dynamic_hops': total_hops,
@@ -10803,6 +10820,7 @@ def _run_dynamic_flow(
             'dynamic_hop_budget': hop_budget,
             'dynamic_convergence_state': tracker.checkpoint_state(),
             'dynamic_wave_budget_charged': wave_budget_charged,
+            'dynamic_probe_rejections': probe_rejections,
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
             'stage_duration_notified_windows': stage_duration_notified_windows,
@@ -10875,7 +10893,6 @@ def _run_dynamic_flow(
     unanswered_followups = []
     probe_followup_images = []
     probe_mid_turn_prompts = []
-    probe_rejections = 0
     res = None
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
@@ -11284,6 +11301,7 @@ def _run_dynamic_flow(
                 )
             )
             coord_t0 = time.monotonic()
+            allow_probe = probe_rejections < _PROBE_REJECTION_LIMIT
             try:
                 res = execute_coordinator(
                     exec_role,
@@ -11291,6 +11309,7 @@ def _run_dynamic_flow(
                     image_paths=coordinator_images,
                     allow_delegation=can_del,
                     dynamic_controller=True,
+                    allow_probe=allow_probe,
                     allow_escalation=effective_allow_escalation,
                     expect_verdict=False,
                     step_index=total_hops + 1,
@@ -11372,7 +11391,9 @@ def _run_dynamic_flow(
                     probe_cwd = gate_cwd
                     forbidden_root = ''
                     state = (teams.get_team_session(root_sid) or {}).get('state') or {}
-                    if probe_error:
+                    if not allow_probe:
+                        allowed, reason = False, probe_error or '本步已禁用探针，主控未提供有效回复'
+                    elif probe_error:
                         allowed, reason = False, probe_error
                     elif state.get('active_internal_worktree_task') == 'resolve_conflict':
                         allowed, reason = False, 'Worktree 解冲突任务不可运行探针'
@@ -11402,18 +11423,30 @@ def _run_dynamic_flow(
                     if reason:
                         probe_rejections += 1
                         current_prompt = (
-                            f'探针已退回，命令未执行。原因：{reason}。请修正只读查询，'
-                            '或按 waiting 和 progress 回报外部状态并继续本轮。'
+                            f'探针已退回。原因：{reason}。'
+                            "合法的单行只读查询示例为 test -f state.json && jq -e '.done' state.json。"
                         )
+                        if not allow_probe:
+                            current_prompt += '本步已停止探针重试。'
+                        elif probe_rejections >= _PROBE_REJECTION_LIMIT:
+                            current_prompt += (
+                                '已连续提交无效探针，本步已禁用 <tower-probe>。'
+                                '请改用常规只读手段核查状态，按 waiting 和 progress 回报进度，'
+                                '或用常规回复、有效委派继续推进或收口。'
+                            )
+                        else:
+                            current_prompt += '请修正只读查询，或按 waiting 和 progress 回报外部状态。'
                         teams.append_ledger_entry(
                             root_sid, 'system', current_prompt, role_id=current_role['id'],
                             meta={
                                 'kind': 'probe_wait_rejected', 'label': directive['label'] if directive else '格式无效',
                                 'reason': reason,
+                                'probe_disabled': probe_rejections >= _PROBE_REJECTION_LIMIT,
                             },
                         )
-                        if probe_rejections >= 2:
-                            raise RuntimeError('主控连续提交了无法执行的探针。' + reason)
+                        if not allow_probe:
+                            board.bump_event_seq()
+                            raise RuntimeError('主控在探针禁用后仍未提供有效回复，已停止探针重试。' + reason)
                     else:
                         probe_rejections = 0
                         if tracker.observe_probe(current_role, probe_res):
@@ -11449,6 +11482,7 @@ def _run_dynamic_flow(
                         save_probe_resume(current_prompt)
                     board.bump_event_seq()
                     continue
+                probe_rejections = 0
                 answers_progress_query = (
                     res['seq'] is None
                     and bool(step_mid_turn_prompts)
@@ -13355,6 +13389,7 @@ def start_team_turn(
                         'dispatch_escalation': resume_guard_kind == 'hop_limit_guard' and pending_takeover is True,
                         'pending_coordinator_summary': cp.get('pending_coordinator_summary') is True,
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
+                        'probe_rejections': _safe_nonneg_int(cp.get('dynamic_probe_rejections')),
                         'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
                         'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),

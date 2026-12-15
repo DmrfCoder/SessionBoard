@@ -4996,7 +4996,7 @@ def parse_probe_directive(text) -> dict | None:
     match = matches[0]
     attrs = _parse_tag_attrs(match['attrs'])
     expect = attrs.get('expect', 'exit0').strip().lower()
-    command = match['body'].strip()
+    command = match['body'].strip(' \t\r\n')
     if expect not in {'exit0', 'change', 'nonempty'}:
         return None
     return {
@@ -6130,9 +6130,12 @@ def build_worker_prompt_with_delta(
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         parts.append(
-            '等待探针（禁与委派/裁决同发）：'
+            '等待探针请用单行白名单只读命令，可用 |、&&、||、2>&1 和 >/dev/null。'
+            '禁用 ;、$(...)、写操作和 Worktree 主仓路径，探针勿与委派或裁决同发。'
             '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
-            '（change 可加 baseline）；否则用 waiting + progress。'
+            '（expect 选一项，change 可加 baseline）。'
+            '例如 <tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>。'
+            '也可用 waiting + progress 回报外部状态。'
         )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
