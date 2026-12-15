@@ -263,6 +263,18 @@ class ReadOnlyShellTests(unittest.TestCase):
         self.assertEqual(denied(read_only_shell=True), 'Bash,Edit,Write,NotebookEdit')
         self.assertEqual(denied(permission_tier='ask', stdio_control=True), 'Bash,Edit,Write,NotebookEdit')
 
+    def test_team_roles_lose_claude_native_subagents(self):
+        def denied(**kw):
+            cmd = runner_mod.build_claude_command('/tmp', '派单', claude_bin='/usr/bin/claude', **kw)
+            return cmd[cmd.index('--disallowedTools') + 1] if '--disallowedTools' in cmd else ''
+
+        self.assertEqual(denied(deny_subagents=True), 'Agent,Task')
+        self.assertEqual(denied(read_only=True, deny_subagents=True), 'Bash,Edit,Write,NotebookEdit,Agent,Task')
+        self.assertEqual(denied(), '')
+        cmd = runner_mod.build_claude_command('/tmp', '派单', claude_bin='/usr/bin/claude', deny_subagents=True)
+        # The variadic --disallowedTools must not swallow the prompt.
+        self.assertEqual(cmd[-2:], ['--', '派单'])
+
     def _decide(self, tool_name, tool_input, *, read_only_shell=True):
         runner = runner_mod.CliTurnRunner(
             'claude', root_session_id=None, cwd='/tmp', command=['claude'], read_only=True,

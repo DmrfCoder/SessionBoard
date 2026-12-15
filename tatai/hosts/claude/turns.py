@@ -12,7 +12,7 @@ import followup_outbox
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.followup_state import _set_followup_state
-from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
+from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier, is_team_worker_session
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _sync_claude_file_entry
@@ -110,6 +110,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         allowed_rules=allowed_rules,
         workflow_read_only=workflow_read_only,
         read_only_shell=read_only_shell,
+        deny_subagents=is_team_worker_session(session_id),
     )
     turn_id = f'claude-cli-{request_id[:16]}'
     if stage == 'restating':

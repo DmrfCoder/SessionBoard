@@ -213,6 +213,8 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.assertEqual(captured['mode'], 'fork')
         self.assertEqual(captured['source_native_id'], NATIVE)
         self.assertEqual((captured['model'], captured['effort']), ('opus', 'xhigh'))
+        # An ordinary board session keeps Claude's own sub-agents.
+        self.assertIs(captured['deny_subagents'], False)
 
         # Returning to Claude Desktop App injects one-time additionalContext on UserPromptSubmit
         back = self.hook('UserPromptSubmit', prompt='我在 App 里继续调 UI', prompt_id='p2', transcript_path=str(app_transcript))
@@ -223,6 +225,21 @@ class ClaudeFollowupTests(unittest.TestCase):
         # Next prompt does not re-inject already-synced context
         back2 = self.hook('UserPromptSubmit', prompt='再看下样式', prompt_id='p3', transcript_path=str(app_transcript))
         self.assertIsNone(back2['output'])
+
+    def test_team_worker_followup_cannot_use_claude_native_subagents(self):
+        self.start_session()
+        self.hook('Stop', prompt_id='p0')
+        captured = {}
+
+        def fake_build(cwd, prompt, **kw):
+            captured.update(kw)
+            raise RuntimeError('stop after build')
+
+        from tatai.hosts.claude import turns as claude_turns
+        with patch.object(claude_turns, 'is_team_worker_session', return_value=True), \
+                patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build):
+            self.followup(prompt='继续派单')
+        self.assertIs(captured.get('deny_subagents'), True)
 
     def test_busy_followup_queues_cancels_and_auto_relays_on_stop(self):
         self.start_session()

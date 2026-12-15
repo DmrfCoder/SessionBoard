@@ -3136,6 +3136,7 @@ def _launch_or_resume_claude_worker(
             stdio_control=use_stdio,
             workflow_read_only=workflow_read_only,
             read_only_shell=read_only_shell,
+            deny_subagents=True,
         )
         now = time.time()
         turn_id = f'claude-team-{native[:8]}'
