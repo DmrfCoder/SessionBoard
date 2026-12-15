@@ -308,6 +308,18 @@ class ConvergenceTrackerTests(unittest.TestCase):
                     }))
                 self.assertEqual(tracker.should_pause(QA)[:2], ('external_wait_stall', 3))
 
+    def test_soft_nudged_probe_pause_uses_the_probe_trace(self):
+        for label in ('等待队列完成', '继续等待队列完成'):
+            self.assertTrue(self.tracker.observe_probe(QA, {'status': 'timeout', 'label': label}))
+        self.assertEqual(self.tracker.should_soft_nudge(QA)['stall_kind'], 'external_wait_stall')
+        self.tracker.mark_soft_nudged(QA['id'])
+        self.assertEqual(self.tracker.should_pause(QA, after_soft_nudge=True)[:2], ('external_wait_stall', 2))
+        # Other role receipts can replace the generic fallback.
+        self.tracker.role_traces[QA['id']] = []
+        trace = self.tracker.stall_trace_for(QA, 'external_wait_stall')
+        self.assertEqual(trace, self.tracker.probe_states[QA['id']]['trace'])
+        self.assertEqual(len(trace), 2)
+
     def test_renaming_an_unscoped_failure_without_evidence_does_not_make_progress(self):
         for index, brief in enumerate((
             'first attempt validates the precision regression inputs',

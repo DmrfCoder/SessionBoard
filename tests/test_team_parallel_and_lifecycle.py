@@ -2042,6 +2042,12 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def worker(role, full_prompt, instruction):
             if role['id'] == 'lead':
+                if '已向主控请求调整' in instruction:
+                    # The pending third check changes phase, so let the
+                    # coordinator reissue it after reading the feedback.
+                    return (''.join(
+                        f'<tower-delegate to="ops" parallel="false">{brief}</tower-delegate>' for brief in briefs[2:]
+                    ), sid)
                 if '执行反馈' in instruction:
                     return ('结单', sid)
                 return (''.join(
@@ -2130,17 +2136,24 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 )
                 self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                 cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+                # A recovered coordinator emits a fresh wave. Its duplicate is
+                # skipped until the coordinator sees the nudge and reissues it.
+                expected_runs = 2 if paused_step == 'coordinator' else 3
                 self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count']),
-                                 ('convergence_guard', 'role_stall', 3))
+                                 ('convergence_guard', 'role_stall', expected_runs))
                 self.assertEqual(cp['stall_trace'][:2], saved_trace)
-                self.assertEqual(cp['stall_trace'][-1], {
-                    'round': cp['dynamic_hops'], 'role_id': 'ops', 'role_mention': 'ops',
-                    'outcome': 'fail', 'summary': '检查失败：服务无法连接',
-                })
+                if expected_runs == 2:
+                    self.assertEqual(cp['stall_trace'], saved_trace)
+                    self.assertIn('再次派发同一工作', cp['reason'])
+                else:
+                    self.assertEqual(cp['stall_trace'][-1], {
+                        'round': cp['dynamic_hops'], 'role_id': 'ops', 'role_mention': 'ops',
+                        'outcome': 'fail', 'summary': '检查失败：服务无法连接',
+                    })
                 ledger_checkpoint = teams.list_ledger_entries(sid)[-1]
                 self.assertEqual(ledger_checkpoint['entry_kind'], 'checkpoint')
                 self.assertEqual(ledger_checkpoint['meta']['stall_trace'], cp['stall_trace'])
-                self.assertEqual(len(ops_calls), 3)
+                self.assertEqual(len(ops_calls), expected_runs)
 
     def test_initial_coordinator_harness_resume_receives_zero_hop_state(self):
         sid = '1b000023-0000-4000-8000-000000000023'

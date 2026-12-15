@@ -1361,32 +1361,49 @@ class ConvergenceTracker:
         for kind, count, _, state, key in stalls:
             if count == self.limit - 1 and not state.get('soft_nudged'):
                 return {
-                    'stall_kind': kind, 'stall_count': count, 'work_unit_key': key,
+                    'stall_kind': kind, 'stall_count': count, 'work_unit_key': state.get('key', key),
                     'reason': f'同一阻塞或工作单元已连续 {count} 轮无进展，请调整工单目标、验证证据或执行策略。',
                     'has_state_mutation': bool(state.get('has_state_mutation')),
                     'failure_signature': state.get('failure_signature') or state.get('signature'),
                 }
         return None
 
-    def mark_soft_nudged(self, role_id, *, slice_label=None, scope_paths=None):
+    def repeats_wave_nudge(self, role, wave_nudges, *, slice_label=None, scope_paths=None,
+                           action_mode=None, brief=''):
+        """Match a still-blocked dispatch to a nudge from the same coordinator wave."""
+        return any(
+            state.get('soft_nudged') and self.wave_nudge_key(role, kind, state.get('key', key)) in wave_nudges
+            for kind, _, _, state, key in self._dispatch_stalls(role, slice_label, scope_paths, action_mode, brief)
+        )
+
+    @staticmethod
+    def wave_nudge_key(role, kind, work_unit_key):
+        # A review loop is shared by the writer and reviewer.
+        return (None if kind == 'rework_loop' else role['id'], kind, work_unit_key)
+
+    def mark_soft_nudged(self, role_id, *, slice_label=None, scope_paths=None, nudge=None):
         """Persist the nudge for the applicable stall episode across resume."""
         rid = str(role_id)
         label, paths = self._work_range(slice_label, scope_paths)
         key, unit = self._find_unit(rid, label, paths, dispatch=True)
-        if unit:
+        kind = nudge['stall_kind'] if nudge else None
+        target = nudge['work_unit_key'] if nudge else None
+        if unit and (not nudge or (target == key and kind in {'role_stall', 'external_wait_stall'})):
             unit['soft_nudged'] = True
             self.unit_states.setdefault(rid, {})[key] = unit
             self.role_last_step.setdefault(rid, {}).setdefault('work_unit_key', key)
-        if self._redundant_ops(unit):
-            self.redundant_ops_nudge_roles.add(rid)
+            if self._redundant_ops(unit):
+                self.redundant_ops_nudge_roles.add(rid)
         blocker = self.env_blocker_states.get(rid)
-        if blocker and blocker['streak'] >= max(2, self.limit - 1):
+        if (blocker and blocker['streak'] >= max(2, self.limit - 1)
+                and (not nudge or (kind == 'role_stall' and target is None))):
             blocker['soft_nudged'] = True
         probe = self.probe_states.get(rid)
-        if probe and not (label or paths):
+        if probe and not (label or paths) and (not nudge or (kind == 'external_wait_stall' and target is None)):
             probe['soft_nudged'] = True
         bucket = self._strongest_rework_bucket(slice_label, scope_paths)
-        if bucket and bucket['streak'] == self.limit - 1:
+        if (bucket and bucket['streak'] == self.limit - 1
+                and (not nudge or (kind == 'rework_loop' and target == bucket['key']))):
             bucket['soft_nudged'] = True
 
     def should_pause(self, role, *, slice_label=None, scope_paths=None, action_mode=None, brief='',
@@ -1421,7 +1438,10 @@ class ConvergenceTracker:
                 return list(self.role_traces.get(rid, ()))
         if stall_kind == 'external_wait_stall' and not (slice_label or scope_paths):
             probe = self.probe_states.get(rid)
-            if probe and probe['stall_count'] >= self.limit > 0:
+            if probe and (
+                probe['stall_count'] >= self.limit > 0
+                or (self.limit >= 3 and probe.get('soft_nudged') and probe['stall_count'] == self.limit - 1)
+            ):
                 return list(probe['trace'])
         label, paths = self._work_range(slice_label, scope_paths)
         _, unit = self._find_unit(rid, label, paths, dispatch=True)

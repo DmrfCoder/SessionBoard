@@ -11051,6 +11051,26 @@ def _run_dynamic_flow(
                 if next_chain['mode'] in {'code', 'ops'}:
                     batch_write_role_ids.add(next_chain['target_role_id'])
 
+        initial_delegation_count = len(delegations)
+        wave_nudges = set()
+
+        def _dispatch_guard(idx, role):
+            if idx in prelogged_indices:
+                return False, None, None
+            _, brief, _, _, _, _, parallel, routing = delegations[idx]
+            intent = {
+                'slice_label': parallel.get('slice'), 'scope_paths': parallel.get('scope'),
+                'action_mode': role.get('action_mode'), 'brief': brief,
+            }
+            explicit = not resumed_batch and idx < initial_delegation_count and not routing.get('auto_chained_from')
+            if wave_nudges and tracker.repeats_wave_nudge(role, wave_nudges, **intent):
+                return True, None, None
+            if explicit and budget_hops < hop_budget:
+                nudge = tracker.should_soft_nudge(role, **intent)
+                if nudge:
+                    return False, nudge, None
+            return False, None, tracker.should_pause(role, **intent, after_soft_nudge=explicit)
+
         pos = 0
         while pos < len(delegations):
             last_wave_steps = []
@@ -11188,12 +11208,18 @@ def _run_dynamic_flow(
                 pos += 1
                 continue
             convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
-            convergence_intent = dict(convergence_scope, action_mode=routed_role.get('action_mode'), brief=brief)
-            new_wave_dispatch = pos == 0 and not resumed_batch
-            nudge = tracker.should_soft_nudge(routed_role, **convergence_intent) if not skip_handoff_log else None
-            redundant_ops = bool(nudge and nudge.get('redundant_ops_retry'))
-            if nudge and (redundant_ops or (new_wave_dispatch and not budget_exhausted)):
-                tracker.mark_soft_nudged(routed_role['id'], **convergence_scope)
+            repeated_nudge, nudge, convergence_pause = _dispatch_guard(pos, routed_role)
+            if repeated_nudge:
+                feedback_blocks.append(
+                    f"已跳过同一波次内重复派发给 @{routed_role['mention']} 的工单「{brief[:120]}」。"
+                    '请先处理本波的纠偏反馈。'
+                )
+                pos += 1
+                continue
+            if nudge:
+                redundant_ops = nudge.get('redundant_ops_retry')
+                tracker.mark_soft_nudged(routed_role['id'], **convergence_scope, nudge=nudge)
+                wave_nudges.add(tracker.wave_nudge_key(routed_role, nudge['stall_kind'], nudge['work_unit_key']))
                 if redundant_ops:
                     tracker.mark_redundant_ops_nudged(routed_role['id'])
                 if redundant_ops and not budget_exhausted:
@@ -11233,9 +11259,6 @@ def _run_dynamic_flow(
                 feedback_blocks.append(feedback)
                 pos += 1
                 continue
-            convergence_pause = tracker.should_pause(
-                routed_role, **convergence_intent, after_soft_nudge=new_wave_dispatch,
-            ) if not skip_handoff_log else None
             if convergence_pause:
                 stall_kind, stall_count, reason = convergence_pause
                 remaining_ser = [
@@ -11370,10 +11393,7 @@ def _run_dynamic_flow(
                             break
                         if cand_role.get('permission_mode') != 'read_only' and batch_role_counts.get(cand_rid, 0) >= 1:
                             break
-                        if tracker.should_pause(
-                            cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_meta.get('scope'),
-                            action_mode=cand_role.get('action_mode'), brief=delegations[batch_end][1],
-                        ):
+                        if any(_dispatch_guard(batch_end, cand_role)):
                             break
                         batch_role_counts[cand_rid] = batch_role_counts.get(cand_rid, 0) + 1
                         if cand_role.get('permission_mode') == 'standard':
@@ -11399,10 +11419,7 @@ def _run_dynamic_flow(
                                 break
                             if any(teams.scopes_overlap(prev, cand_scope) for prev in batch_scopes):
                                 break
-                            if tracker.should_pause(
-                                cand_role, slice_label=cand_meta.get('slice'), scope_paths=cand_scope,
-                                action_mode=cand_role.get('action_mode'), brief=delegations[batch_end][1],
-                            ):
+                            if any(_dispatch_guard(batch_end, cand_role)):
                                 break
                             batch_scopes.append(cand_scope)
                             batch_routed.append(cand_role)

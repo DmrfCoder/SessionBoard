@@ -571,6 +571,51 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         self.assertEqual(checkpoint['stall_kind'], 'role_stall')
         self.assertIn('再次派发同一工作', checkpoint['reason'])
 
+    def _assert_later_dispatches_respect_convergence(self, *, writer):
+        stalled_role = 'coder' if writer else 'ops'
+        healthy_role = 'coder' if writer else 'researcher'
+        mode = 'code' if writer else 'ops'
+        stalled = (
+            f'<tower-delegate to="{stalled_role}" mode="{mode}" slice="precision" scope="precision.py">'
+            '复查精度</tower-delegate>'
+        )
+        healthy = f'<tower-delegate to="{healthy_role}" slice="other" scope="other.py">检查旁路</tower-delegate>'
+        independent = (
+            f'<tower-delegate to="{stalled_role}" mode="{mode}" slice="independent" scope="independent.py">'
+            '检查独立范围</tower-delegate>'
+        )
+        waves = iter((stalled, stalled, healthy + stalled * 2 + independent, healthy + stalled))
+        calls, feedback = [], []
+
+        def worker(role, _prompt, instruction):
+            if role['id'] == 'lead':
+                feedback.append(instruction)
+                return next(waves), self.sid
+            calls.append(instruction)
+            if instruction == '复查精度':
+                return 'FAILED tests/test_precision.py::test_rounding', stalled_role
+            return '定向测试 1 passed <tower-step-status>ok</tower-step-status>', role['id']
+
+        status, entries = self._run_convergence_flow(worker)
+        self.assertEqual(status, 'paused_checkpoint')
+        self.assertEqual(calls, ['复查精度', '复查精度', '检查旁路', '检查独立范围', '检查旁路'])
+        flag = 'soft_convergence_nudge' if writer else 'redundant_ops_retry_blocked'
+        nudges = [e for e in entries if e['meta'].get(flag)]
+        self.assertEqual(len(nudges), 1)
+        self.assertEqual(len(feedback), 4)
+        self.assertIn(nudges[0]['text'], feedback[-1])
+        self.assertIn('已跳过同一波次内重复派发', feedback[-1])
+        checkpoint = teams.public_session_info(self.sid, data_dir=self.data)['checkpoint']
+        self.assertEqual((checkpoint['kind'], checkpoint['stall_kind'], checkpoint['stall_count']),
+                         ('convergence_guard', 'role_stall', 2))
+        self.assertEqual(checkpoint['pending_instruction'], '复查精度')
+
+    def test_write_batch_lookahead_honors_later_nudge_and_hard_pause(self):
+        self._assert_later_dispatches_respect_convergence(writer=True)
+
+    def test_nonwrite_batch_lookahead_honors_redundant_ops_nudge_and_hard_pause(self):
+        self._assert_later_dispatches_respect_convergence(writer=False)
+
     def test_three_waves_of_cross_repo_work_and_concurrent_edits_do_not_pause(self):
         core = self.repo.parent.resolve() / 'core'
         lark = self.repo.parent.resolve() / 'lark'
