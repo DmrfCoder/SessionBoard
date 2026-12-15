@@ -263,6 +263,9 @@ def claude_settings_allow_rules(session_rules, session_id, *, endpoint=None, cwd
     return out
 
 
+CLAUDE_SUBAGENT_TOOLS = ['Agent', 'Task']
+
+
 def build_claude_command(
     cwd,
     prompt,
@@ -284,6 +287,7 @@ def build_claude_command(
     allowed_rules=(),
     workflow_read_only=False,
     read_only_shell=False,
+    deny_subagents=False,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
@@ -339,12 +343,18 @@ def build_claude_command(
     else:
         raise ValueError(f'unsupported claude mode: {mode}')
 
+    denied = []
     if read_only:
         # With stdio permission control, Bash stays available and each call is vetted by the runner
         # (workflow policy, or the read-only shell allowlist for team roles); otherwise Bash is removed outright.
         shell_vetted = (workflow_read_only or read_only_shell) and use_stdio
-        denied_tools = 'Edit,Write,MultiEdit,NotebookEdit' if shell_vetted else 'Bash,Edit,Write,NotebookEdit'
-        command += ['--disallowedTools', denied_tools]
+        denied += ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'] if shell_vetted else ['Bash', 'Edit', 'Write', 'NotebookEdit']
+    if deny_subagents:
+        # A team role hands work to other roles with <tower-delegate>; Claude's own sub-agents would run
+        # outside the team's levels, research route, quota fallback and ledger.
+        denied += CLAUDE_SUBAGENT_TOOLS
+    if denied:
+        command += ['--disallowedTools', ','.join(denied)]
     if model:
         command += ['--model', model]
     if effort:

@@ -6181,6 +6181,8 @@ def build_worker_prompt_with_delta(
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。多文件编码先出 <tower-spec> 按里程碑推进。'
             '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
+            '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
             + extra_hints
         )
         if is_coordinator and not design_confirm_mode:

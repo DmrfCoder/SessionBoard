@@ -54,6 +54,22 @@ VERIFY_FILES = (
 )
 
 
+def served_home_page_hashes(payload):
+    """SHA256 values the running board may serve for `/`, mirroring tatai/web/static.py.
+
+    The local page is dashboard.html with a `board-visual-sandbox` meta tag naming the hashed
+    sandbox file inserted before <title>; the plain file stays accepted for builds without it.
+    """
+    page = (payload / HOME_PAGE).read_text(encoding='utf-8')
+    hashes = {hashlib.sha256(page.encode('utf-8')).hexdigest()}
+    sandbox = payload / 'assets/visual-sandbox.html'
+    if sandbox.is_file():
+        name = f"visual-sandbox-{hashlib.sha256(sandbox.read_bytes()).hexdigest()[:16]}.html"
+        local_page = page.replace('<title>', f'<meta name="board-visual-sandbox" content="/{name}">\n<title>', 1)
+        hashes.add(hashlib.sha256(local_page.encode('utf-8')).hexdigest())
+    return hashes
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -635,7 +651,8 @@ class Installer:
             try:
                 with LOOPBACK.open(request, timeout=3) as response:
                     page_hash = hashlib.sha256(response.read()).hexdigest()
-                    if response.geturl() != self.url + '/' or response.status != 200 or page_hash != expected[HOME_PAGE]:
+                    served = served_home_page_hashes(self.target / PAYLOAD)
+                    if response.geturl() != self.url + '/' or response.status != 200 or page_hash not in served:
                         raise InstallError('运行态 HTTP 首页 SHA256 不一致')
             except HTTPError as exc:
                 if exc.code != 401:
