@@ -3853,6 +3853,72 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     --accent-ink-hover: #315e99;
   }
 }
+
+.async-watch-tag {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.async-watch-tag[data-tone="watching"],
+#schedules-badge[data-tone="watching"] {
+  background: color-mix(in srgb, #f59e0b 19%, var(--bg-surface));
+  color: color-mix(in srgb, var(--text-primary) 78%, #ac6205);
+}
+.task-watch-meta { margin-block-start: 4px }
+.detail-watches {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 6px;
+  max-block-size: min(240px, 30dvh);
+  overflow: auto;
+  padding: 6px clamp(8px, 2vw, 20px);
+}
+.detail-watches[hidden], .tatai-share-guest .detail-watches { display: none }
+.detail-watch-card {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-inline-start: 2px solid var(--status-ask);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.detail-watch-card .cn-btn { min-height: 30px; padding: 3px 8px; font-size: 12px }
+.async-watch-info { display: grid; gap: 4px; min-width: 0 }
+.async-watch-progress, .async-watch-excerpt, .async-watch-error {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.async-watch-progress { font-variant-numeric: tabular-nums }
+.async-watch-excerpt { white-space: pre-wrap; max-block-size: 5em; overflow: auto }
+.async-watch-error { color: var(--status-err) }
+.async-watch-error:empty { display: none }
+.async-watch-extra-ids { max-width: 100%; color: var(--text-secondary); font-size: 12px }
+.async-watch-extra-ids summary { cursor: pointer }
+.async-watch-extra-ids[open] { flex: 1 1 100% }
+.schedules-chain-filter {
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.schedules-chain {
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--status-ask);
+}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -4722,7 +4788,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       <div id="integrator-dock-list" class="integrator-dock-list" hidden></div>
     </section>
     <footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap" id="quota-bar-wrap"><div class="quota-strip" id="quota-summary-bar" role="group" aria-label="宿主额度消耗"><button type="button" class="quota-pill" id="quota-pill-codex" data-quota-host="codex" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Codex 额度消耗"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-aiden_neon" data-quota-host="aiden_neon" hidden aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Gemini Neon (Aiden) 额度消耗"><span class="quota-pill-icon" data-host="aiden_neon"></span><span id="quota-pill-aiden_neon-win"></span><strong id="quota-pill-aiden_neon-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-claude" data-quota-host="claude" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Claude 额度消耗"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-antigravity" data-quota-host="antigravity" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Antigravity 额度消耗"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></button></div></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="detail-watches" id="detail-watches" aria-label="异步守望" hidden></section><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -19715,7 +19781,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
     let hooks = {};
     let dialog, title, body, view, timezone, summaryRequest, summaryTimer, activeTransport, unsubscribe;
-    let statusFilter = "", sessionFilter = "", opener;
+    let statusFilter = "", sessionFilter = "", rootRunId = "", jobKind = "", opener;
+    let detailSignature = "", detailTransport, detailTimer;
+    const pendingWatches = /* @__PURE__ */ new Map();
     const guest = () => Boolean(isGuest() || hooks.isGuest?.());
     const current = (v) => Boolean(dialog && view === v && v.transport === net2.transport && !guest());
     const canScheduleSession = (task) => Boolean(!guest() && task?.session_id && !task.is_draft_creating && !task.is_repo_integrator && task.provider !== "trae" && task.host !== "trae");
@@ -19742,14 +19810,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (!button || !badge2) return;
       const errors = Number(summary?.paused_error) || 0;
       const active = Number(summary?.active) || 0;
-      const count = errors || active;
-      const label = count ? t(errors ? "badgeErrors" : "badgeActive", { count }) : t("title");
+      const watching = Number(summary?.watching) || 0;
+      const count = errors || Math.max(active, watching);
+      const base2 = count ? t(errors ? "badgeErrors" : "badgeActive", { count }) : t("title");
+      const label = watching ? `${base2} · 守望中 ${watching}` : base2;
       button.hidden = guest();
       button.title = label;
       button.setAttribute("aria-label", label);
       badge2.hidden = button.hidden || count <= 0;
       badge2.textContent = count > 99 ? "99+" : String(count);
-      badge2.dataset.tone = errors ? "error" : "neutral";
+      badge2.dataset.tone = errors ? "error" : watching ? "watching" : "neutral";
     }
     async function refreshSummary() {
       if (guest() || doc2.hidden || summaryRequest) return;
@@ -19775,6 +19845,117 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       button.title = t("sessionEntry");
       button.setAttribute("aria-label", button.title);
     }
+    const watchTag = (text, tone, title2) => node("span", {
+      className: "async-watch-tag",
+      text,
+      title: title2,
+      dataset: { tone }
+    });
+    function remainingWatchTime(expiresAt, now) {
+      const minutes = Math.ceil((expiresAt - now) / 60);
+      if (minutes <= 0) return "已到截止时间";
+      const hours = Math.floor(minutes / 60);
+      return `剩余 ${hours ? hours + "h " : ""}${minutes % 60}m`;
+    }
+    function watchDetails(watch, deadlines, budget) {
+      const meta = watch.watch_meta ?? watch;
+      const ids = meta.external_ids || [];
+      const expiry = node("span");
+      if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+      const extraIds = ids.length > 4 ? node(
+        "details",
+        { className: "async-watch-extra-ids" },
+        node("summary", { text: `另有 ${ids.length - 4} 个` }),
+        group(...ids.slice(4).map((id) => watchTag(id)))
+      ) : null;
+      const excerpt = watch.status !== "active" && meta.paused_reason || meta.last_check_excerpt;
+      return node(
+        "div",
+        { className: "async-watch-info" },
+        ids.length ? group(...ids.slice(0, 4).map((id) => watchTag(id)), extraIds) : null,
+        node(
+          "p",
+          { className: "async-watch-progress" },
+          `已查 ${meta.check_count ?? 0} 次`,
+          watch.max_wakeups ? ` · 预算 ${budget}/${watch.max_wakeups}` : null,
+          Number.isFinite(watch.expires_at) ? " · " : null,
+          expiry
+        ),
+        excerpt ? node("p", { className: "async-watch-excerpt", text: excerpt }) : null
+      );
+    }
+    function tickWatchDeadlines(deadlines, now = Date.now() / 1e3) {
+      for (const [label, expiresAt] of deadlines) {
+        const text = remainingWatchTime(expiresAt, now);
+        if (label.textContent !== text) label.textContent = text;
+      }
+    }
+    function syncSessionWatches(task, refreshSessions) {
+      const container = doc2.getElementById("detail-watches");
+      if (!container) return;
+      const watches = guest() ? [] : task?.async_watches || [];
+      const signature = watches.length ? JSON.stringify([task.session_id, watches]) : "";
+      if (detailSignature === signature && detailTransport === net2.transport) return;
+      detailSignature = signature;
+      const transport = detailTransport = net2.transport;
+      clearInterval(detailTimer);
+      container.hidden = !watches.length;
+      const deadlines = [];
+      container.replaceChildren(...watches.map((watch) => {
+        const active = watch.status === "active";
+        const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
+        const actions = group();
+        const mutationButtons = [];
+        const action = (key, text) => btn(key, async () => {
+          const existing = pendingWatches.get(watch.job_id);
+          if (guest() || net2.transport !== transport || !container.contains(actions) || existing && existing.transport === transport) return;
+          const pending = { transport };
+          pendingWatches.set(watch.job_id, pending);
+          message.textContent = "";
+          for (const button of mutationButtons) button.disabled = true;
+          try {
+            await request(`${API}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST" });
+            if (net2.transport === transport) {
+              await refreshSessions?.();
+              void refreshSummary();
+              if (view?.key === "title") await showList();
+            }
+          } catch (error) {
+            if (container.contains(actions)) message.textContent = error.message;
+          } finally {
+            if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
+            for (const button of mutationButtons) button.disabled = false;
+          }
+        }, "secondary", { text });
+        mutationButtons.push(
+          active ? action("run-now", "立即复查") : action("resume", "恢复守望"),
+          action("delete", "取消守望")
+        );
+        actions.append(
+          ...mutationButtons,
+          btn("chain", () => open({
+            rootRunId: watch.root_run_id,
+            jobKind: "async_watch",
+            sessionId: watch.root_run_id ? void 0 : task.session_id
+          }), "secondary", { text: "查看链路" })
+        );
+        return node(
+          "article",
+          { className: "detail-watch-card" },
+          group(
+            node("strong", { text: watch.name }),
+            watchTag(watch.mode === "predicate" ? "条件守望" : "定时复查"),
+            watchTag(active ? "守望中" : "已暂停", active ? "watching" : "paused"),
+            watch.stage ? watchTag(watch.stage) : null
+          ),
+          watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),
+          actions,
+          message
+        );
+      }));
+      tickWatchDeadlines(deadlines);
+      if (deadlines.length) detailTimer = setInterval(() => tickWatchDeadlines(deadlines), 1e3);
+    }
     function bindBoard(nextHooks) {
       hooks = nextHooks;
       const button = doc2.getElementById("open-schedules");
@@ -19787,6 +19968,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (activeTransport === net2.transport) return;
         activeTransport = net2.transport;
         close();
+        syncSessionWatches(null);
         statusFilter = sessionFilter = "";
         timezone = void 0;
         summaryRequest?.abort();
@@ -19806,11 +19988,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       view?.cleanup?.();
       view = null;
     }
-    function open({ sessionId } = {}) {
+    function open({ sessionId, rootRunId: root = "", jobKind: kind = "" } = {}) {
       if (guest()) return;
       if (!dialog) {
-        const root = doc2.getElementById("console-modal-root") || doc2.body;
-        if (!root) return;
+        const root2 = doc2.getElementById("console-modal-root") || doc2.body;
+        if (!root2) return;
         opener = doc2.activeElement;
         title = node("h2", { id: "schedules-title", className: "cn-modal-title", attrs: { tabindex: "-1" } });
         const closeButton = btn("close", close, "secondary", {
@@ -19833,14 +20015,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             }
           }
         }, node("div", { className: "cn-modal-header" }, title, closeButton), body);
-        root.append(dialog);
+        root2.append(dialog);
         dialog.showModal();
       }
-      if (sessionId) {
+      const previouslyScoped = rootRunId || jobKind;
+      rootRunId = root;
+      jobKind = kind;
+      if (root || kind || sessionId || previouslyScoped) {
         statusFilter = "";
-        sessionFilter = sessionId;
-        return showEditor({ sessionId });
+        sessionFilter = root ? "" : sessionId || "";
       }
+      if (sessionId && !root && !kind) return showEditor({ sessionId });
       return showList();
     }
     function close(restoreFocus = true) {
@@ -19854,6 +20039,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function destroy() {
       close(false);
+      syncSessionWatches(null);
       clearInterval(summaryTimer);
       summaryRequest?.abort();
       summaryRequest = null;
@@ -19863,7 +20049,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function startView(key, back, vars) {
       stopView();
-      const v = view = { transport: net2.transport, controller: new AbortController(), message: notice("alert") };
+      const v = view = { key, transport: net2.transport, controller: new AbortController(), message: notice("alert") };
       v.get = (path) => request(path, { signal: v.controller.signal });
       title.textContent = t(key, vars);
       body.replaceChildren(...back ? [group(btn("back", back)), v.message] : [v.message]);
@@ -19897,22 +20083,55 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const preserveOption = (options, value) => value && !options.some(([id]) => id === value) ? [...options, [value, value]] : options;
     async function showList() {
       const v = startView("title");
+      const query = new URLSearchParams();
+      if (rootRunId) query.set("root_run_id", rootRunId);
+      if (jobKind) query.set("job_kind", jobKind);
+      if (rootRunId || jobKind) {
+        const session = sessionOptions().find(([id]) => id === sessionFilter)?.[1] || sessionFilter;
+        body.append(node(
+          "div",
+          { className: "schedules-chain-filter schedules-actions" },
+          node("span", { text: rootRunId ? `守望链路 · ${rootRunId}` : session ? `异步守望 · ${session}` : "异步守望" }),
+          btn("clearScope", () => open(), "secondary", { text: "查看全部" })
+        ));
+      }
       const loading = muted(t("loading"));
       body.append(loading);
       try {
         let renderResults = function() {
           countdowns = [];
+          deadlines = [];
           for (const filter of filters.children) filter.setAttribute("aria-pressed", String(filter.value === statusFilter));
           const matching = jobs.filter((job) => (!statusFilter || job.status === statusFilter) && (!sessionFilter || [job.created_by_session_id, job.target_config?.session_id, job.target_config?.escalate_target?.target_config?.session_id].includes(sessionFilter)));
-          results.replaceChildren(...matching.length ? matching.map((job) => jobCard(v, job, countdowns)) : [muted(t(jobs.length ? "noMatches" : "emptyJobs"))]);
+          results.replaceChildren(...matching.length ? matching.map((job) => {
+            const visible = chainTotals.get(job.root_run_id) ?? job.wakeup_count ?? 0;
+            const snapshot = job.chain_wakeups ?? chainSnapshots.get(job.root_run_id);
+            const budget = snapshot == null ? `≥${visible}` : Math.max(visible, snapshot);
+            return jobCard(v, job, countdowns, deadlines, budget);
+          }) : [muted(t(jobs.length ? "noMatches" : "emptyJobs"))]);
           tick();
         };
-        const data = await v.get(API);
+        const suffix = query.toString();
+        const data = await v.get(suffix ? `${API}?${suffix}` : API);
         if (!current(v)) return;
         timezone = data.timezone || timezone;
         applySummary(data.summary);
         loading.remove();
         const jobs = data.jobs || [];
+        if (rootRunId) jobs.sort((a, b) => a.created_at - b.created_at);
+        const chainTotals = /* @__PURE__ */ new Map();
+        for (const job of jobs) {
+          if (!job.root_run_id || job.job_kind !== "async_watch") continue;
+          chainTotals.set(job.root_run_id, (chainTotals.get(job.root_run_id) ?? 0) + (job.wakeup_count ?? 0));
+        }
+        const chainSnapshots = /* @__PURE__ */ new Map();
+        for (const task of hooks.sessions?.() || []) {
+          for (const watch of task.async_watches || []) {
+            if (!Number.isFinite(watch.chain_wakeups)) continue;
+            const root = watch.root_run_id;
+            chainSnapshots.set(root, Math.max(chainSnapshots.get(root) ?? 0, watch.chain_wakeups));
+          }
+        }
         const sessions = sessionOptions();
         const associatedSession = (job) => job.target_config?.session_id || job.created_by_session_id || job.target_config?.escalate_target?.target_config?.session_id;
         for (const job of jobs) {
@@ -19923,10 +20142,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           "aria-label": t("sessionFilter")
         });
         const filters = node("div", { className: "schedules-filters", attrs: { role: "group", "aria-label": t("statusFilter") } });
-        const results = node("div", { className: "schedules-list" });
-        let countdowns = [];
+        const results = node("div", { className: rootRunId ? "schedules-list schedules-chain" : "schedules-list" });
+        let countdowns = [], deadlines = [];
         const tick = () => {
           const now = Date.now() / 1e3;
+          tickWatchDeadlines(deadlines, now);
           for (const [label, time] of countdowns) {
             const remaining = Math.ceil(time - now);
             const amount = remaining >= 86400 ? ["daysLeft", Math.ceil(remaining / 86400)] : remaining >= 3600 ? ["hoursLeft", Math.ceil(remaining / 3600)] : remaining >= 60 ? ["minutesLeft", Math.ceil(remaining / 60)] : ["secondsLeft", remaining];
@@ -19945,7 +20165,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           renderResults();
         });
         body.append(
-          group(btn("newJob", () => showEditor({ sessionId: sessionFilter }), "primary"), btn("refresh", showList)),
+          group(
+            !rootRunId && !jobKind ? btn("newJob", () => showEditor({ sessionId: sessionFilter }), "primary") : null,
+            btn("refresh", showList)
+          ),
           filters,
           scope,
           results
@@ -19960,8 +20183,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         body.append(group(btn("refresh", showList)));
       }
     }
-    function jobCard(v, job, countdowns) {
-      const path = `${API}/${job.job_id}`;
+    function jobCard(v, job, countdowns, deadlines, budget) {
+      const watch = job.job_kind === "async_watch";
+      const path = `${API}/${encodeURIComponent(job.job_id)}`;
       const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
         void refreshSummary();
         return after();
@@ -19987,7 +20211,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         "article",
         { className: "schedules-card", dataset: { jobId: job.job_id } },
         node("h3", { text: job.name }),
-        group(tag(job.status), tag(job.target_kind)),
+        group(
+          watchTag(watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
+          tag(job.status),
+          tag(job.target_kind),
+          job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
+          watch && job.root_run_id ? watchTag(
+            job.root_run_id.length > 16 ? job.root_run_id.slice(0, 15) + "…" : job.root_run_id,
+            void 0,
+            job.root_run_id
+          ) : null
+        ),
+        watch ? watchDetails(job, deadlines, budget) : null,
         muted(`${t(job.schedule_kind)} · ${schedule}`),
         node(
           "p",
@@ -20006,9 +20241,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }) : null,
         job.last_error ? node("p", { className: "schedules-error", text: job.last_error }) : null,
         group(
-          action("run-now", () => showRuns(job), "secondary", "runNow"),
+          !watch || job.status === "active" ? action("run-now", () => showRuns(job), "secondary", "runNow") : null,
           job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume") : null,
-          btn("edit", () => showEditor({ jobId: job.job_id })),
+          !watch ? btn("edit", () => showEditor({ jobId: job.job_id })) : null,
+          watch && job.root_run_id && job.root_run_id !== rootRunId ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
           btn("runs", () => showRuns(job)),
           remove,
           confirm
@@ -20474,7 +20710,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       updatePreview();
       name.focus();
     }
-    return { bindBoard, open, close, destroy, canScheduleSession, syncSessionButton };
+    return { bindBoard, open, close, destroy, canScheduleSession, syncSessionButton, syncSessionWatches };
   }
 
   // web/src/tab-badge.js
@@ -29295,6 +29531,19 @@ function taskSearchSnippet(searchHit,searchQuery){
   return box
 }
 
+function taskWatchBadge(task){
+  const watches=task.async_watches||[];
+  const active=watches.filter(watch=>watch.status==='active');
+  if(!active.length){
+    return watches.some(watch=>['paused','paused_error'].includes(watch.status))
+      ? {label:'守望已暂停',tone:'paused'} : null
+  }
+  if(task.is_draft_creating||['running','launching'].includes(task.status)||task.team?.status==='running')return null;
+  const checks=active.reduce((count,watch)=>count+(watch.check_count||0),0);
+  const ids=new Set(active.flatMap(watch=>watch.external_ids||[]));
+  return {label:'守望中',tone:'watching',title:'已查 '+checks+' 次 · '+ids.size+' 个外部任务'}
+}
+
 function taskRow(task,searchHit,searchQuery){
   const creating=!!task.is_draft_creating;
   const active=creating?typeof draft!=='undefined'&&draft?.id===task.draft_id:task.session_id===selected;
@@ -29401,6 +29650,18 @@ function taskRow(task,searchHit,searchQuery){
     }
   }
   a.append(top,bottom);
+  const watch=taskWatchBadge(task);
+  if(watch){
+    const meta=document.createElement('div');
+    meta.className='task-watch-meta';
+    const badge=document.createElement('span');
+    badge.className='async-watch-tag';
+    badge.dataset.tone=watch.tone;
+    badge.textContent=watch.label;
+    if(watch.title)badge.title=watch.title;
+    meta.append(badge);
+    a.append(meta)
+  }
   if(creating){
     a.addEventListener('click',event=>{
       event.preventDefault();
@@ -30931,7 +31192,7 @@ function renderList(restoring=false,force=false){
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   const nextSignature=signature+'#'+contentSearchSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();
@@ -31168,7 +31429,10 @@ function resetTitleEdit(){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
-  if(typeof Tatai!=='undefined')Tatai.schedules?.syncSessionButton(draft?null:task);
+  if(typeof Tatai!=='undefined'){
+    Tatai.schedules?.syncSessionButton(draft?null:task);
+    Tatai.schedules?.syncSessionWatches?.(draft?null:task,typeof refresh==='function'?refresh:undefined)
+  }
   if(!selected){
     renderDetailArchiveBinding(null);
     cancelTitleEdit(false);

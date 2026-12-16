@@ -67,7 +67,9 @@ export function createSchedules({
 
   let hooks = {};
   let dialog, title, body, view, timezone, summaryRequest, summaryTimer, activeTransport, unsubscribe;
-  let statusFilter = '', sessionFilter = '', opener;
+  let statusFilter = '', sessionFilter = '', rootRunId = '', jobKind = '', opener;
+  let detailSignature = '', detailTransport, detailTimer;
+  const pendingWatches = new Map();
   const guest = () => Boolean(isGuest() || hooks.isGuest?.());
   const current = v => Boolean(dialog && view === v && v.transport === net.transport && !guest());
   const canScheduleSession = task => Boolean(!guest() && task?.session_id && !task.is_draft_creating &&
@@ -96,14 +98,16 @@ export function createSchedules({
     if (!button || !badge) return;
     const errors = Number(summary?.paused_error) || 0;
     const active = Number(summary?.active) || 0;
-    const count = errors || active;
-    const label = count ? t(errors ? 'badgeErrors' : 'badgeActive', {count}) : t('title');
+    const watching = Number(summary?.watching) || 0;
+    const count = errors || Math.max(active, watching);
+    const base = count ? t(errors ? 'badgeErrors' : 'badgeActive', {count}) : t('title');
+    const label = watching ? `${base} · 守望中 ${watching}` : base;
     button.hidden = guest();
     button.title = label;
     button.setAttribute('aria-label', label);
     badge.hidden = button.hidden || count <= 0;
     badge.textContent = count > 99 ? '99+' : String(count);
-    badge.dataset.tone = errors ? 'error' : 'neutral';
+    badge.dataset.tone = errors ? 'error' : watching ? 'watching' : 'neutral';
   }
 
   async function refreshSummary() {
@@ -134,6 +138,106 @@ export function createSchedules({
     button.setAttribute('aria-label', button.title);
   }
 
+  const watchTag = (text, tone, title) => node('span', {
+    className: 'async-watch-tag', text, title, dataset: {tone},
+  });
+
+  function remainingWatchTime(expiresAt, now) {
+    const minutes = Math.ceil((expiresAt - now) / 60);
+    if (minutes <= 0) return '已到截止时间';
+    const hours = Math.floor(minutes / 60);
+    return `剩余 ${hours ? hours + 'h ' : ''}${minutes % 60}m`;
+  }
+
+  function watchDetails(watch, deadlines, budget) {
+    const meta = watch.watch_meta ?? watch;
+    const ids = meta.external_ids || [];
+    const expiry = node('span');
+    if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+    const extraIds = ids.length > 4 ? node('details', {className: 'async-watch-extra-ids'},
+      node('summary', {text: `另有 ${ids.length - 4} 个`}),
+      group(...ids.slice(4).map(id => watchTag(id))),
+    ) : null;
+    const excerpt = (watch.status !== 'active' && meta.paused_reason) || meta.last_check_excerpt;
+    return node('div', {className: 'async-watch-info'},
+      ids.length ? group(...ids.slice(0, 4).map(id => watchTag(id)), extraIds) : null,
+      node('p', {className: 'async-watch-progress'},
+        `已查 ${meta.check_count ?? 0} 次`,
+        watch.max_wakeups ? ` · 预算 ${budget}/${watch.max_wakeups}` : null,
+        Number.isFinite(watch.expires_at) ? ' · ' : null, expiry,
+      ),
+      excerpt ? node('p', {className: 'async-watch-excerpt', text: excerpt}) : null,
+    );
+  }
+
+  function tickWatchDeadlines(deadlines, now = Date.now() / 1000) {
+    for (const [label, expiresAt] of deadlines) {
+      const text = remainingWatchTime(expiresAt, now);
+      if (label.textContent !== text) label.textContent = text;
+    }
+  }
+
+  function syncSessionWatches(task, refreshSessions) {
+    const container = doc.getElementById('detail-watches');
+    if (!container) return;
+    const watches = guest() ? [] : task?.async_watches || [];
+    const signature = watches.length ? JSON.stringify([task.session_id, watches]) : '';
+    if (detailSignature === signature && detailTransport === net.transport) return;
+    detailSignature = signature;
+    const transport = detailTransport = net.transport;
+    clearInterval(detailTimer);
+    container.hidden = !watches.length;
+    const deadlines = [];
+    container.replaceChildren(...watches.map(watch => {
+      const active = watch.status === 'active';
+      const message = node('p', {className: 'async-watch-error', attrs: {role: 'alert'}});
+      const actions = group();
+      const mutationButtons = [];
+      const action = (key, text) => btn(key, async () => {
+        const existing = pendingWatches.get(watch.job_id);
+        if (guest() || net.transport !== transport || !container.contains(actions) ||
+          (existing && existing.transport === transport)) return;
+        const pending = {transport};
+        pendingWatches.set(watch.job_id, pending);
+        message.textContent = '';
+        for (const button of mutationButtons) button.disabled = true;
+        try {
+          await request(`${API}/${encodeURIComponent(watch.job_id)}/${key}`, {method: 'POST'});
+          if (net.transport === transport) {
+            await refreshSessions?.();
+            void refreshSummary();
+            if (view?.key === 'title') await showList();
+          }
+        } catch (error) {
+          if (container.contains(actions)) message.textContent = error.message;
+        } finally {
+          if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
+          for (const button of mutationButtons) button.disabled = false;
+        }
+      }, 'secondary', {text});
+      mutationButtons.push(
+        active ? action('run-now', '立即复查') : action('resume', '恢复守望'),
+        action('delete', '取消守望'),
+      );
+      actions.append(...mutationButtons,
+        btn('chain', () => open({
+          rootRunId: watch.root_run_id, jobKind: 'async_watch',
+          sessionId: watch.root_run_id ? undefined : task.session_id,
+        }), 'secondary', {text: '查看链路'}),
+      );
+      return node('article', {className: 'detail-watch-card'},
+        group(node('strong', {text: watch.name}),
+          watchTag(watch.mode === 'predicate' ? '条件守望' : '定时复查'),
+          watchTag(active ? '守望中' : '已暂停', active ? 'watching' : 'paused'),
+          watch.stage ? watchTag(watch.stage) : null),
+        watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),
+        actions, message,
+      );
+    }));
+    tickWatchDeadlines(deadlines);
+    if (deadlines.length) detailTimer = setInterval(() => tickWatchDeadlines(deadlines), 1000);
+  }
+
   function bindBoard(nextHooks) {
     hooks = nextHooks;
     const button = doc.getElementById('open-schedules');
@@ -146,6 +250,7 @@ export function createSchedules({
       if (activeTransport === net.transport) return;
       activeTransport = net.transport;
       close();
+      syncSessionWatches(null);
       statusFilter = sessionFilter = '';
       timezone = undefined;
       summaryRequest?.abort();
@@ -168,7 +273,7 @@ export function createSchedules({
     view = null;
   }
 
-  function open({sessionId} = {}) {
+  function open({sessionId, rootRunId: root = '', jobKind: kind = ''} = {}) {
     if (guest()) return;
     if (!dialog) {
       const root = doc.getElementById('console-modal-root') || doc.body;
@@ -189,11 +294,14 @@ export function createSchedules({
       root.append(dialog);
       dialog.showModal();
     }
-    if (sessionId) {
+    const previouslyScoped = rootRunId || jobKind;
+    rootRunId = root;
+    jobKind = kind;
+    if (root || kind || sessionId || previouslyScoped) {
       statusFilter = '';
-      sessionFilter = sessionId;
-      return showEditor({sessionId});
+      sessionFilter = root ? '' : sessionId || '';
     }
+    if (sessionId && !root && !kind) return showEditor({sessionId});
     return showList();
   }
 
@@ -209,6 +317,7 @@ export function createSchedules({
 
   function destroy() {
     close(false);
+    syncSessionWatches(null);
     clearInterval(summaryTimer);
     summaryRequest?.abort();
     summaryRequest = null;
@@ -219,7 +328,7 @@ export function createSchedules({
 
   function startView(key, back, vars) {
     stopView();
-    const v = view = {transport: net.transport, controller: new AbortController(), message: notice('alert')};
+    const v = view = {key, transport: net.transport, controller: new AbortController(), message: notice('alert')};
     v.get = path => request(path, {signal: v.controller.signal});
     title.textContent = t(key, vars);
     body.replaceChildren(...(back ? [group(btn('back', back)), v.message] : [v.message]));
@@ -259,15 +368,40 @@ export function createSchedules({
 
   async function showList() {
     const v = startView('title');
+    const query = new URLSearchParams();
+    if (rootRunId) query.set('root_run_id', rootRunId);
+    if (jobKind) query.set('job_kind', jobKind);
+    if (rootRunId || jobKind) {
+      const session = sessionOptions().find(([id]) => id === sessionFilter)?.[1] || sessionFilter;
+      body.append(node('div', {className: 'schedules-chain-filter schedules-actions'},
+        node('span', {text: rootRunId ? `守望链路 · ${rootRunId}` : session ? `异步守望 · ${session}` : '异步守望'}),
+        btn('clearScope', () => open(), 'secondary', {text: '查看全部'}),
+      ));
+    }
     const loading = muted(t('loading'));
     body.append(loading);
     try {
-      const data = await v.get(API);
+      const suffix = query.toString();
+      const data = await v.get(suffix ? `${API}?${suffix}` : API);
       if (!current(v)) return;
       timezone = data.timezone || timezone;
       applySummary(data.summary);
       loading.remove();
       const jobs = data.jobs || [];
+      if (rootRunId) jobs.sort((a, b) => a.created_at - b.created_at);
+      const chainTotals = new Map();
+      for (const job of jobs) {
+        if (!job.root_run_id || job.job_kind !== 'async_watch') continue;
+        chainTotals.set(job.root_run_id, (chainTotals.get(job.root_run_id) ?? 0) + (job.wakeup_count ?? 0));
+      }
+      const chainSnapshots = new Map();
+      for (const task of hooks.sessions?.() || []) {
+        for (const watch of task.async_watches || []) {
+          if (!Number.isFinite(watch.chain_wakeups)) continue;
+          const root = watch.root_run_id;
+          chainSnapshots.set(root, Math.max(chainSnapshots.get(root) ?? 0, watch.chain_wakeups));
+        }
+      }
       const sessions = sessionOptions();
       const associatedSession = job => job.target_config?.session_id || job.created_by_session_id
         || job.target_config?.escalate_target?.target_config?.session_id;
@@ -279,10 +413,11 @@ export function createSchedules({
         'aria-label': t('sessionFilter'),
       });
       const filters = node('div', {className: 'schedules-filters', attrs: {role: 'group', 'aria-label': t('statusFilter')}});
-      const results = node('div', {className: 'schedules-list'});
-      let countdowns = [];
+      const results = node('div', {className: rootRunId ? 'schedules-list schedules-chain' : 'schedules-list'});
+      let countdowns = [], deadlines = [];
       const tick = () => {
         const now = Date.now() / 1000;
+        tickWatchDeadlines(deadlines, now);
         for (const [label, time] of countdowns) {
           const remaining = Math.ceil(time - now);
           const amount = remaining >= 86400 ? ['daysLeft', Math.ceil(remaining / 86400)] :
@@ -294,11 +429,17 @@ export function createSchedules({
       };
       function renderResults() {
         countdowns = [];
+        deadlines = [];
         for (const filter of filters.children) filter.setAttribute('aria-pressed', String(filter.value === statusFilter));
         const matching = jobs.filter(job => (!statusFilter || job.status === statusFilter) && (!sessionFilter ||
           [job.created_by_session_id, job.target_config?.session_id, job.target_config?.escalate_target?.target_config?.session_id].includes(sessionFilter)));
         results.replaceChildren(...(matching.length
-          ? matching.map(job => jobCard(v, job, countdowns))
+          ? matching.map(job => {
+            const visible = chainTotals.get(job.root_run_id) ?? job.wakeup_count ?? 0;
+            const snapshot = job.chain_wakeups ?? chainSnapshots.get(job.root_run_id);
+            const budget = snapshot == null ? `≥${visible}` : Math.max(visible, snapshot);
+            return jobCard(v, job, countdowns, deadlines, budget);
+          })
           : [muted(t(jobs.length ? 'noMatches' : 'emptyJobs'))]));
         tick();
       }
@@ -310,7 +451,8 @@ export function createSchedules({
       }
       scope.addEventListener('change', () => { sessionFilter = scope.value; renderResults(); });
       body.append(
-        group(btn('newJob', () => showEditor({sessionId: sessionFilter}), 'primary'), btn('refresh', showList)),
+        group(!rootRunId && !jobKind ? btn('newJob', () => showEditor({sessionId: sessionFilter}), 'primary') : null,
+          btn('refresh', showList)),
         filters, scope, results,
       );
       renderResults();
@@ -324,8 +466,9 @@ export function createSchedules({
     }
   }
 
-  function jobCard(v, job, countdowns) {
-    const path = `${API}/${job.job_id}`;
+  function jobCard(v, job, countdowns, deadlines, budget) {
+    const watch = job.job_kind === 'async_watch';
+    const path = `${API}/${encodeURIComponent(job.job_id)}`;
     const action = (key, after = showList, tone = 'secondary', label = key) =>
       btn(label, event => mutate(v, event.currentTarget, `${path}/${key}`, 'POST', {}, () => {
         void refreshSummary();
@@ -347,7 +490,14 @@ export function createSchedules({
       : job.schedule_kind === 'interval' ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
     return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id}},
       node('h3', {text: job.name}),
-      group(tag(job.status), tag(job.target_kind)),
+      group(watchTag(watch ? '异步守望' : '定时任务', watch ? 'watching' : undefined),
+        tag(job.status), tag(job.target_kind),
+        job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
+        watch && job.root_run_id ? watchTag(
+          job.root_run_id.length > 16 ? job.root_run_id.slice(0, 15) + '…' : job.root_run_id,
+          undefined, job.root_run_id,
+        ) : null),
+      watch ? watchDetails(job, deadlines, budget) : null,
       muted(`${t(job.schedule_kind)} · ${schedule}`),
       node('p', {className: 'schedules-next'},
         node('span', {text: t('nextAt')}), node('time', {
@@ -362,9 +512,12 @@ export function createSchedules({
       }) : null,
       job.last_error ? node('p', {className: 'schedules-error', text: job.last_error}) : null,
       group(
-        action('run-now', () => showRuns(job), 'secondary', 'runNow'),
+        !watch || job.status === 'active' ? action('run-now', () => showRuns(job), 'secondary', 'runNow') : null,
         job.status !== 'completed' ? (job.status === 'active' ? action('pause') : action('resume')) : null,
-        btn('edit', () => showEditor({jobId: job.job_id})),
+        !watch ? btn('edit', () => showEditor({jobId: job.job_id})) : null,
+        watch && job.root_run_id && job.root_run_id !== rootRunId
+          ? btn('chain', () => open({rootRunId: job.root_run_id, jobKind: 'async_watch'}), 'secondary', {text: '查看链路'})
+          : null,
         btn('runs', () => showRuns(job)), remove, confirm,
       ),
     );
@@ -768,5 +921,5 @@ export function createSchedules({
     name.focus();
   }
 
-  return {bindBoard, open, close, destroy, canScheduleSession, syncSessionButton};
+  return {bindBoard, open, close, destroy, canScheduleSession, syncSessionButton, syncSessionWatches};
 }

@@ -21,6 +21,7 @@ sys.path.insert(1, str(ROOT / 'scripts'))
 import session_hosts
 from tatai import identity, paths
 from tatai.core import board as core_board, schedule_store, teams
+from tatai.remote.routes import check_request, check_share_request
 from tatai.web import auth, summary
 from tatai.web.handler import Handler
 
@@ -311,6 +312,47 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(saved['spawn_depth'], 1)
         self.assertEqual(self.request('POST', BASE, dict(grandchild, spawn_depth=True))[0], 400)
 
+    def test_watch_inherits_parent_lineage_and_resumes_only_before_deadline(self):
+        parent = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=300,
+                             spawn_depth=3, max_wakeups=2, ttl_seconds=120)
+        run = schedule_store.create_manual_run(parent['job_id'])
+        schedule_store.consume_watch_wakeup(parent['job_id'], run_id=run['run_id'], trigger='relay')
+        schedule_store.update_run(run['run_id'], target_session_id=SID, request_id='active-turn')
+        queued = schedule_store.create_manual_run(self.create()['job_id'])
+        schedule_store.update_run(queued['run_id'], target_session_id=SID)
+        with self.board.lock:
+            self.board.followups[SID] = {'client_request_id': 'active-turn'}
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=300, root_run_id='ignored')
+        self.assertEqual((job['spawn_depth'], job['root_run_id'], job['expires_at'], job['max_wakeups']),
+                         (4, parent['root_run_id'], parent['expires_at'], 2))
+        self.assertEqual(job['watch_meta']['parent_job_id'], parent['job_id'])
+        self.assertEqual(job['watch_meta']['parent_run_id'], run['run_id'])
+        url = f'{BASE}?job_kind=async_watch&root_run_id={parent["root_run_id"]}'
+        code, data = self.request('GET', url, headers=self.remote)
+        self.assertEqual(code, 200)
+        self.assertEqual({item['job_id'] for item in data['jobs']}, {job['job_id'], parent['job_id']})
+        endpoint = f'{BASE}/{job["job_id"]}/resume'
+        schedule_store.pause_session_watches(SID, reason='用户追问')
+        code, data = self.request('POST', endpoint, {})
+        self.assertEqual(code, 200)
+        self.assertIsNone(data['job']['watch_meta']['paused_by_user_at'])
+        self.assertIsNone(data['job']['watch_meta']['paused_reason'])
+        schedule_store.pause_session_watches(SID, reason='用户停止')
+        with patch.object(schedule_store, '_now', return_value=job['expires_at']):
+            self.assertEqual(self.request('POST', endpoint, {})[0], 409)
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'paused')
+
+    def test_remote_watch_filters_match_local_validation_and_stay_owner_only(self):
+        url = f'{BASE}?job_kind=async_watch&root_run_id=watch_sched_0123456789ab'
+        self.assertTrue(check_request('GET', url, [], 0, {}).allowed)
+        for mode in ('read', 'interact'):
+            grant = SimpleNamespace(session_id=SID, mode=mode)
+            self.assertFalse(check_share_request('GET', url, [], 0, grant).allowed)
+        for query in ('job_kind=bogus', 'root_run_id=..', 'root_run_id=', 'job_kind=schedule&job_kind=async_watch'):
+            with self.subTest(query=query):
+                self.assertEqual(check_request('GET', f'{BASE}?{query}', [], 0, {}).status, 400)
+                self.assertEqual(self.request('GET', f'{BASE}?{query}')[0], 400)
+
     def test_summary_schedule_counts_and_degraded_storage(self):
         job = self.create()
         paused = self.create()
@@ -320,7 +362,7 @@ class ScheduleHTTPTests(unittest.TestCase):
         schedule_store.create_manual_run(job['job_id'])
         status, data = self.request('GET', '/api/summary')
         self.assertEqual(status, 200)
-        self.assertEqual(data['schedules'], {'active': 1, 'paused': 1, 'paused_error': 1, 'running': 1})
+        self.assertEqual(data['schedules'], {'active': 1, 'paused': 1, 'paused_error': 1, 'running': 1, 'watching': 0})
         with patch.object(summary.schedule_store, 'summary_counts', side_effect=OSError):
             status, data = self.request('GET', '/api/summary')
             self.assertEqual(status, 200)

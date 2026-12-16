@@ -79,6 +79,28 @@ class ScheduleServiceTests(unittest.TestCase):
     def send(self, **kwargs):
         return self.service.send_schedule_notice(self.job, self.run, **kwargs)
 
+    def test_watch_exit_and_timeout_notice_keep_external_task_context(self):
+        self.job.update(job_kind='async_watch', created_by_session_id='s1',
+                        watch_meta={'external_ids': ['TQS-42', 'TQS-43'], 'summary': '离线查询'})
+        self.assertEqual(self.send(), 'skipped')
+        for trigger, status, label in (('ready', 'succeeded', '异步守望完成'),
+                                       ('expired', 'succeeded', '异步守望到期兜底'),
+                                       ('relay', 'failed', '异步守望异常')):
+            with self.subTest(trigger=trigger):
+                self.run.update(watch_trigger=trigger, status=status, triggered_condition=True)
+                self.assertEqual(self.send(), 'sent')
+                notice = self.channel.deliver.call_args.args[0]
+                card = render(notice)
+                self.assertIn(label, card['header']['title']['content'])
+                serialized = json.dumps(card, ensure_ascii=False)
+                self.assertIn('TQS-42、TQS-43', serialized)
+                self.assertIn('离线查询', serialized)
+                self.assertEqual(notice.data['session_id'], 's1')
+        self.channel.reset_mock()
+        self.run['notify_status'] = 'suppressed_handoff'
+        self.assertEqual(self.send(), 'suppressed_handoff')
+        self.channel.deliver.assert_not_called()
+
     def test_policy_matrix(self):
         expected = {
             'never': set(), 'always': {'succeeded', 'triggered', 'failed', 'missed', 'canceled'},

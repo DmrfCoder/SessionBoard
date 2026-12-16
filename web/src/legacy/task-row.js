@@ -228,6 +228,19 @@ function taskSearchSnippet(searchHit,searchQuery){
   return box
 }
 
+function taskWatchBadge(task){
+  const watches=task.async_watches||[];
+  const active=watches.filter(watch=>watch.status==='active');
+  if(!active.length){
+    return watches.some(watch=>['paused','paused_error'].includes(watch.status))
+      ? {label:'守望已暂停',tone:'paused'} : null
+  }
+  if(task.is_draft_creating||['running','launching'].includes(task.status)||task.team?.status==='running')return null;
+  const checks=active.reduce((count,watch)=>count+(watch.check_count||0),0);
+  const ids=new Set(active.flatMap(watch=>watch.external_ids||[]));
+  return {label:'守望中',tone:'watching',title:'已查 '+checks+' 次 · '+ids.size+' 个外部任务'}
+}
+
 function taskRow(task,searchHit,searchQuery){
   const creating=!!task.is_draft_creating;
   const active=creating?typeof draft!=='undefined'&&draft?.id===task.draft_id:task.session_id===selected;
@@ -334,6 +347,18 @@ function taskRow(task,searchHit,searchQuery){
     }
   }
   a.append(top,bottom);
+  const watch=taskWatchBadge(task);
+  if(watch){
+    const meta=document.createElement('div');
+    meta.className='task-watch-meta';
+    const badge=document.createElement('span');
+    badge.className='async-watch-tag';
+    badge.dataset.tone=watch.tone;
+    badge.textContent=watch.label;
+    if(watch.title)badge.title=watch.title;
+    meta.append(badge);
+    a.append(meta)
+  }
   if(creating){
     a.addEventListener('click',event=>{
       event.preventDefault();

@@ -82,6 +82,11 @@ _DESIGN_CONFIRM_SCAN_RE = re.compile(
     r'|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
 )
+_ASYNC_HANDOFF_SCAN_RE = re.compile(
+    r'''^(?: {4}|\t)[^\r\n]*|(?P<tag><tower-async-handoff(?=[\s/>]|\Z)(?:(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*?)(?:/>|>(?P<body>.*?)</tower-async-handoff\s*>)|[^\r\n]*))'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.MULTILINE | re.IGNORECASE,
+)
 _PROBE_SCAN_RE = re.compile(
     r'''<tower-(?P<kind>probe|delegate|verdict)(?P<attrs>(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?)>'''
     r'(?P<body>.*?)</tower-(?P=kind)\s*>|' + _INLINE_CODE_PATTERN,
@@ -5057,6 +5062,24 @@ def strip_probe_tags(text) -> str:
     return ''.join([*parts, text[pos:]])
 
 
+def extract_async_handoff_directive(text):
+    """Strip handoff controls and return their payload, preserving Markdown examples."""
+    raw = text if isinstance(text, str) else ''
+    matches = list(_iter_control_matches(raw, _ASYNC_HANDOFF_SCAN_RE, 'tag'))
+    if not matches:
+        return raw, None
+    parts, pos = [], 0
+    for match in matches:
+        parts.append(raw[pos:match.start()])
+        pos = match.end()
+    cleaned = ''.join([*parts, raw[pos:]]).strip()
+    if len(matches) != 1:
+        return cleaned, {'watch_id': '', 'summary': ''}
+    attrs = _parse_tag_attrs(matches[0]['attrs'])
+    summary = ' '.join((attrs.get('summary') or matches[0]['body'] or '').split())[:1200]
+    return cleaned, {'watch_id': attrs.get('watch_id', ''), 'summary': summary}
+
+
 def clean_display_reply(text):
     """Strip internal team envelopes and control blocks from a displayed reply."""
     if not isinstance(text, str):
@@ -5064,6 +5087,7 @@ def clean_display_reply(text):
     s = strip_probe_tags(strip_runbook_notes(strip_team_envelopes(text)))
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
+    s, _ = extract_async_handoff_directive(s)
     _, s = extract_and_strip_step_status(s)
     _, _, s = extract_and_strip_design_confirm(s)
     s = DELEGATE_TAG_RE.sub('', s)
@@ -5955,6 +5979,17 @@ def build_worker_prompt_with_delta(
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
     parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
+    parts.append(
+        '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
+        '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
+        '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
+        '任务推进中或无人值守时可直接注册，默认 4 小时、因果链最多唤醒 6 次，守望触发即结束。'
+    )
+    if is_coordinator and team_config.get('mode') == 'dynamic':
+        parts.append(
+            '确认守望注册成功后，在回复末尾输出 '
+            '<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />，立即让出本回合。'
+        )
     parts.append(_worker_visual_guidance(role_spec))
     if not is_coordinator:
         parts.append(
@@ -6171,9 +6206,10 @@ def build_worker_prompt_with_delta(
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         parts.append(
+            '预计 3 分钟内完成的工作可用回合内探针，默认 180 秒，上限 300 秒。'
             '等待探针请用单行白名单只读命令，可用 |、&&、||、2>&1 和 >/dev/null。'
             '禁用 ;、$(...)、写操作和 Worktree 主仓路径，探针勿与委派或裁决同发。'
-            '<tower-probe interval="30" timeout="600" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
+            '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
             '（expect 选一项，change 可加 baseline）。'
             '例如 <tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>。'
             '也可用 waiting + progress 回报外部状态。'
@@ -6239,17 +6275,16 @@ def build_worker_prompt_with_delta(
     )
     if async_wait_enabled:
         parts.append(
-            "后台等待协议：本棒尚未完成，需要等待已启动的后台命令、定时器或子代理回执时，"
+            "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
+            "使用此协议时，"
             "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"
             "等待标签不得与 <tower-delegate> 或 <tower-verdict> 同用。"
             "收到回执后继续当前任务。直接向用户交付时不附任何控制标签。"
         )
     else:
         parts.append(
-            "长耗时任务纪律：当前执行通道不支持回合结束后自动异步唤醒，"
-            "严禁输出 <tower-wait> 标签或提前结束回合挂起干等。"
-            "若遇超长构建、下载或远端回测无法在合理有界轮询窗口内完成，"
-            "请直接回传当前客观进度、在途进程状态与下一步拆分建议，交回主控拆单跟进。"
+            "当前执行通道不支持宿主后台等待标签，严禁输出 <tower-wait>。"
+            "外部长任务使用 tower-schedule watch。执行角色注册后将 job_id、外部任务 ID 和当前状态回传主控。"
         )
 
     header = TEAM_CONTEXT_OPEN + '\n\n'.join(parts) + TEAM_CONTEXT_CLOSE

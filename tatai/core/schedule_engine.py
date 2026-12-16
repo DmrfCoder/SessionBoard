@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
+from html import escape
+import json
 import logging
 import os
 from pathlib import Path
@@ -57,9 +59,21 @@ class _Execution:
     predecessors: tuple = ()
 
 
-def _marked_prompt(job_id, run_id, spawn_depth, prompt):
+def _lineage(job, run):
+    meta = job.get('watch_meta') or {}
+    return {
+        'root_run_id': job.get('root_run_id') or run['run_id'],
+        'job_kind': job['job_kind'],
+        'parent_job_id': meta.get('parent_job_id') or '',
+        'parent_run_id': meta.get('parent_run_id') or '',
+    }
+
+
+def _marked_prompt(job, run, spawn_depth, prompt):
+    lineage = ' '.join(f'{key}="{escape(value, quote=True)}"' for key, value in _lineage(job, run).items())
     return (
-        f'{prompt}\n\n<tower-schedule-run job_id="{job_id}" run_id="{run_id}" spawn_depth="{spawn_depth}">'
+        f'{prompt}\n\n<tower-schedule-run job_id="{job["job_id"]}" run_id="{run["run_id"]}" '
+        f'spawn_depth="{spawn_depth}" {lineage}>'
         '\n此回合由 Tower 定时任务触发。\n</tower-schedule-run>'
     )
 
@@ -107,6 +121,8 @@ def _matches_condition(config, exit_code, out, err):
     condition = config.get('condition', 'exit_nonzero')
     if condition == 'exit_nonzero':
         return exit_code != 0
+    if condition == 'exit_zero':
+        return exit_code == 0
     pattern = re.compile(config['pattern'])
     if condition == 'output_regex':
         out.seek(0)
@@ -118,7 +134,7 @@ def _matches_condition(config, exit_code, out, err):
 
 
 class ScheduleEngine:
-    """Own the poller, bounded execution pool, and lifecycle of schedule runs.
+    """Own the poller, bounded script and session pools, and lifecycle of schedule runs.
 
     An injected session_launcher is a factory taking the board and returning a
     WorktreeLaunch handler. An injected followup_dispatcher takes (board, sid, spec).
@@ -141,7 +157,7 @@ class ScheduleEngine:
         self._tick_lock = threading.Lock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
-        self._pool = None
+        self._script_pool = self._session_pool = None
         self._thread = None
         self._executions = {}
         self._last_clock = (self.clock(), self.monotonic())
@@ -164,11 +180,12 @@ class ScheduleEngine:
         with self._lock:
             self._stopping.set()
             self._wake.set()
-            thread, pool = self._thread, self._pool
+            thread, pools = self._thread, (self._script_pool, self._session_pool)
             futures = [entry.future for entry in self._executions.values() if entry.future is not None]
-            self._pool = None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+            self._script_pool = self._session_pool = None
+        for pool in pools:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
         if thread is not None and thread is not threading.current_thread():
             thread.join(max(0, deadline - time.monotonic()))
         unfinished = [future for future in futures if not future.done()]
@@ -277,16 +294,27 @@ class ScheduleEngine:
                     if prior.job['job_id'] == job['job_id'] and prior.run['status'] == 'running':
                         prior.cancel.set()
                         predecessors.append(prior.future)
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='schedule-run')
             entry = _Execution(job, run, predecessors=tuple(predecessors))
             self._executions[run_id] = entry
-            entry.future = self._pool.submit(self._execute, entry, recover, terminal)
-            entry.future.add_done_callback(lambda _future: self._discard(run_id))
+            watch = job['job_kind'] == 'async_watch'
+            script = (job['target_kind'] == 'script_check' and not terminal
+                      and (not recover or (watch and not run.get('watch_trigger')))
+                      and (not watch or self._watch_now(entry) < job['expires_at']))
+            self._enqueue(entry, self._execute, recover, terminal, script=script)
 
-    def _discard(self, run_id):
+    def _enqueue(self, entry, work, *args, script=False):
+        name = '_script_pool' if script else '_session_pool'
+        pool = getattr(self, name)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix=name[1:])
+            setattr(self, name, pool)
+        entry.future = pool.submit(work, entry, *args)
+        entry.future.add_done_callback(lambda future: self._discard(entry, future))
+
+    def _discard(self, entry, future):
         with self._lock:
-            self._executions.pop(run_id, None)
+            if entry.future is future:
+                self._executions.pop(entry.run['run_id'], None)
 
     def _check(self, entry):
         if self._stopping.is_set():
@@ -299,23 +327,17 @@ class ScheduleEngine:
         entry.cancel.wait(min(self.tick_seconds, 0.25) if seconds is None else seconds)
         self._check(entry)
 
+    def _watch_now(self, entry):
+        return max(self.clock(), entry.run['started_at'])
+
     def _execute(self, entry, recover, terminal):
+        self._run_execution(entry, self._execute_phase, recover, terminal)
+
+    def _run_execution(self, entry, action, *args):
         job, run = entry.job, entry.run
         try:
-            if terminal:
-                self._notify(job, run)
-                return
             self._check(entry)
-            current = schedule_store.get_run(run['run_id'])
-            if not current or current['status'] != 'running':
-                return
-            if recover:
-                self._recover(entry)
-            elif job['target_kind'] == 'script_check':
-                self._script(entry)
-            else:
-                result = self._session(entry, job['target_kind'], job['target_config'], job['spawn_depth'])
-                self._finish(job, run, result['status'], **{k: v for k, v in result.items() if k != 'status'})
+            action(entry, *args)
         except _Stopped:
             # Host state remains eligible for recovery by the next engine instance.
             pass
@@ -330,13 +352,51 @@ class ScheduleEngine:
             _LOG.warning('Schedule run %s failed (%s)', run['run_id'], type(exc).__name__)
             self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS] or '定时任务执行失败')
 
+    def _execute_phase(self, entry, recover, terminal):
+        job, run = entry.job, entry.run
+        if terminal:
+            self._notify(job, run)
+            return
+        current = schedule_store.get_run(run['run_id'])
+        if not current or current['status'] != 'running':
+            return
+        if job['job_kind'] == 'async_watch':
+            if run.get('watch_trigger') and not run.get('request_id'):
+                self._watch_callback(entry)
+                return
+            if not run.get('watch_trigger'):
+                current_job = schedule_store.get_job(job['job_id'])
+                if not current_job or current_job['status'] != 'active':
+                    self._finish(job, run, 'skipped', summary='异步守望已暂停或注销')
+                    return
+                entry.job = job = current_job
+                if self._watch_now(entry) >= job['expires_at']:
+                    self._wake_watch(entry, 'expired')
+                elif job['target_kind'] == 'script_check':
+                    self._script(entry)
+                else:
+                    self._wake_watch(entry, 'relay')
+                return
+        if recover:
+            self._recover(entry)
+        elif job['target_kind'] == 'script_check':
+            self._script(entry)
+        else:
+            result = self._session(entry, job['target_kind'], job['target_config'], job['spawn_depth'])
+            self._finish(job, run, result.pop('status'), **result)
+
     def _finish(self, job, run, status, **fields):
+        if fields.pop('handed_off', False):
+            status = 'succeeded'
+            fields['notify_status'] = 'suppressed_handoff'
         try:
             settled = schedule_store.finish_run(run['run_id'], status=status, now=self.clock(), **fields)
         except schedule_store.ScheduleValidationError as exc:
             if exc.status == 404:
                 return run
             raise
+        if settled.get('notify_status') == 'suppressed_handoff':
+            self._bump()
         return self._notify(job, settled, auto_paused=settled['auto_paused'])
 
     def _notify(self, job, run, *, auto_paused=False):
@@ -383,7 +443,7 @@ class ScheduleEngine:
 
     def _session(self, entry, target_kind, config, depth):
         deadline = self.monotonic() + self.turn_timeout_seconds
-        prompt = _marked_prompt(entry.job['job_id'], entry.run['run_id'], depth, config['prompt'])
+        prompt = _marked_prompt(entry.job, entry.run, depth, config['prompt'])
         if target_kind == 'new_session':
             self._launch_session(entry, config, prompt, deadline)
         else:
@@ -433,7 +493,7 @@ class ScheduleEngine:
                             return None
                     elif self._start_host(entry, sid, provider, config, prompt, request_id):
                         return None
-            if entry.job['overlap_policy'] != 'queue':
+            if entry.job['overlap_policy'] != 'queue' and entry.job['job_kind'] != 'async_watch':
                 return {'status': 'skipped', 'summary': '目标会话正忙，按重叠策略跳过', 'target_session_id': sid}
             self._pause(entry)
 
@@ -612,8 +672,10 @@ class ScheduleEngine:
             return None, False
         task, state = self._session_snapshot(sid, rid)
         status = state.get('status')
+        is_team = bool(state.get('team_turn') or teams.is_team_session(sid))
+        flags = {}
         live_team = bool(state.get('team_turn') and team_orchestrator.is_team_run_active(sid))
-        if state.get('team_turn') or (not state and teams.is_team_session(sid)):
+        if is_team:
             flags = (teams.get_team_session(sid) or {}).get('state') or {}
             if (state or flags.get('turn_id') == rid) and flags.get('status') in {'running', 'paused_checkpoint'}:
                 return None, True
@@ -629,7 +691,7 @@ class ScheduleEngine:
             summary = _summary(getattr(bridge, 'latest_agent_text', None)) or _summary(getattr(bridge, 'latest_text', None))
             if not summary:
                 _, summary, _ = self._transcript_result(sid, run)
-            return {'status': 'succeeded', 'summary': summary or None}, False
+            return self._successful_turn(run, summary, is_team, flags), False
 
         outbox = followup_outbox.request_status(sid, rid)
         if outbox and outbox['status'] in {'failed', 'canceled'}:
@@ -645,20 +707,29 @@ class ScheduleEngine:
             matched, answer, superseded = self._transcript_result(sid, run)
             if superseded:
                 if answer:
-                    return {'status': 'succeeded', 'summary': answer}, False
+                    return self._successful_turn(run, answer, is_team, {}), False
                 return {'status': 'failed', 'error': '后续会话回合已开始，无法确认本次定时回合的终态'}, False
             if matched or launch_matches:
                 if task.get('status') == 'running':
                     return None, True
+                if is_team and flags.get('last_turn_outcome') == 'awaiting_async':
+                    return self._successful_turn(run, answer, is_team, flags), False
                 ended = _message_time(task.get('completed_at') or task.get('updated_at'), 0)
                 if ended >= run['started_at'] and task.get('status') in {'completed', 'failed', 'canceled'}:
                     if task.get('last_error') or task['status'] == 'failed':
                         return {'status': 'failed', 'error': task.get('last_error') or '宿主会话回合失败'}, False
                     if task['status'] == 'canceled' or task.get('last_event') in ('board_stopped', 'stopped_by_board'):
                         return {'status': 'canceled', 'error': '宿主会话回合已取消'}, False
-                    return {'status': 'succeeded', 'summary': answer or None}, False
+                    return self._successful_turn(run, answer, is_team, flags), False
 
         return None, False
+
+    def _successful_turn(self, run, summary, is_team, flags):
+        handed_off = (
+            flags.get('last_turn_outcome') == 'awaiting_async' if is_team else
+            bool(schedule_store.has_active_watch(run['target_session_id'], created_after=run['started_at']))
+        )
+        return {'status': 'succeeded', 'summary': summary or None, 'handed_off': handed_off}
 
     def _await_turn(self, entry, deadline):
         while True:
@@ -686,9 +757,11 @@ class ScheduleEngine:
             result = self._await_turn(entry, deadline)
         if result is None:
             result = {'status': 'failed', 'error': 'Tower 服务重启中断，未找到可恢复的执行回合'}
-        if run.get('triggered_condition') and result['status'] != 'canceled':
-            result['status'] = 'triggered'
-            result['triggered_condition'] = True
+        if run.get('triggered_condition') and not run.get('watch_trigger'):
+            if result['status'] not in ('succeeded', 'canceled'):
+                result['error'] = result.get('error') or '异常联动会话未执行完成'
+            if result['status'] != 'canceled':
+                result['status'] = 'triggered'
         self._finish(job, run, result.pop('status'), **result)
 
     def _interrupt(self, sid, rid):
@@ -716,29 +789,106 @@ class ScheduleEngine:
         config = job['target_config']
         while any(not future.done() for future in entry.predecessors):
             self._pause(entry)
-        result = self._run_script(entry, config)
+        try:
+            result = self._run_script(entry, config)
+        except (_Canceled, _Stopped):
+            raise
+        except Exception as exc:
+            if job['job_kind'] == 'async_watch':
+                self._record_check(entry, str(exc))
+                if self._watch_now(entry) >= job['expires_at']:
+                    self._wake_watch(entry, 'expired', from_script=True)
+                    return
+            raise
+        if job['job_kind'] == 'async_watch':
+            excerpt = '\n'.join(filter(None, (result['stdout_tail'], result['stderr_tail'], result['error'])))
+            self._record_check(entry, excerpt)
+            expired = self._watch_now(entry) >= job['expires_at']
+            if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
+                self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
+                               stderr_tail=result['stderr_tail'])
+                self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
+                return
         if result['status'] == 'triggered' and config.get('escalate_target'):
-            escalation = config['escalate_target']
-            target = dict(escalation['target_config'])
-            target['prompt'] += (
-                f'\n\n脚本巡检退出码：{result["exit_code"]}\n'
-                f'标准输出尾部：\n{result["stdout_tail"]}\n'
-                f'标准错误尾部：\n{result["stderr_tail"]}'
-            )
             self._metadata(entry, triggered_condition=True, exit_code=result['exit_code'],
                            stdout_tail=result['stdout_tail'], stderr_tail=result['stderr_tail'])
-            try:
-                followup = self._session(entry, escalation['target_kind'], target, job['spawn_depth'] + 1)
-                if followup['status'] == 'canceled':
-                    result['status'] = 'canceled'
-                if followup.get('summary'):
-                    result['summary'] = followup['summary']
-                if followup['status'] != 'succeeded':
-                    result['error'] = followup.get('error') or '异常联动会话未执行完成'
-            except (_Canceled, _Stopped):
-                raise
-            except Exception as exc:
-                result['error'] = str(exc)[:_SUMMARY_CHARS] or '异常联动会话执行失败'
+            self._queue_callback(entry, self._script_escalation)
+            return
+        self._finish(job, run, result.pop('status'), **result)
+
+    def _queue_callback(self, entry, callback):
+        with self._lock:
+            self._check(entry)
+            self._enqueue(entry, self._run_execution, callback)
+
+    def _script_escalation(self, entry):
+        job, run = entry.job, entry.run
+        escalation = job['target_config']['escalate_target']
+        target = dict(escalation['target_config'])
+        target['prompt'] += (
+            f'\n\n脚本巡检退出码：{run["exit_code"]}\n'
+            f'标准输出尾部：\n{run["stdout_tail"]}\n'
+            f'标准错误尾部：\n{run["stderr_tail"]}'
+        )
+        status, fields = 'triggered', {}
+        try:
+            followup = self._session(entry, escalation['target_kind'], target, job['spawn_depth'] + 1)
+            if followup['status'] == 'canceled':
+                status = 'canceled'
+            fields.update(summary=followup.get('summary'), handed_off=followup.get('handed_off'))
+            if followup['status'] != 'succeeded':
+                fields['error'] = followup.get('error') or '异常联动会话未执行完成'
+        except (_Canceled, _Stopped):
+            raise
+        except Exception as exc:
+            fields['error'] = str(exc)[:_SUMMARY_CHARS] or '异常联动会话执行失败'
+        self._finish(job, run, status, **fields)
+
+    def _record_check(self, entry, excerpt):
+        schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry), excerpt=excerpt)
+        self._bump()
+
+    def _wake_watch(self, entry, trigger, *, from_script=False):
+        self._check(entry)
+        now = self._watch_now(entry)
+        if now >= entry.job['expires_at']:
+            trigger = 'expired'
+        spent = schedule_store.consume_watch_wakeup(
+            entry.job['job_id'], now=now, run_id=entry.run['run_id'], trigger=trigger,
+        )
+        if spent is None:
+            self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销或用尽唤醒预算')
+            return
+        entry.job = spent
+        entry.run.update(watch_trigger=trigger, triggered_condition=True)
+        self._bump()
+        if from_script:
+            self._queue_callback(entry, self._watch_callback)
+        else:
+            self._watch_callback(entry)
+
+    def _watch_callback(self, entry):
+        job, run = entry.job, entry.run
+        meta = job['watch_meta']
+        target = dict(schedule_store._followup_config(job))
+        chain = schedule_store.watch_chain_state(job['root_run_id'])
+        remaining = chain['remaining_wakeups']
+        context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'summary')}
+        context.update(root_run_id=job['root_run_id'], remaining_wakeups=remaining,
+                       expires_at=job['expires_at'], watch_trigger=run['watch_trigger'],
+                       stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
+                       last_check_excerpt=meta['last_check_excerpt'])
+        instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
+        if run['watch_trigger'] == 'expired' or self._watch_now(entry) >= job['expires_at']:
+            instructions += '已达截止时间，禁止继续续挂，请核对当前外部任务状态并向用户汇报兜底报告。'
+        elif remaining == 0:
+            instructions += '本次是因果链的最后一次唤醒，禁止继续续挂，请核对当前外部任务状态并向用户汇报。'
+        target['prompt'] += (
+            '\n\n<tower-async-watch>\n' + instructions + '\n'
+            + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'
+        )
+        depth = job['spawn_depth'] + (job['target_kind'] == 'script_check')
+        result = self._session(entry, 'session_followup', target, depth)
         self._finish(job, run, result.pop('status'), **result)
 
     def _run_script(self, entry, config):
@@ -759,6 +909,7 @@ class ScheduleEngine:
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TOWER_SCHEDULE_JOB_ID=job_id,
                    TOWER_SCHEDULE_RUN_ID=entry.run['run_id'],
                    TOWER_SCHEDULE_SPAWN_DEPTH=str(entry.job['spawn_depth'] + 1))
+        env.update({f'TOWER_SCHEDULE_{key.upper()}': value for key, value in _lineage(entry.job, entry.run).items()})
         with tempfile.TemporaryFile() as script, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             script.write(source.encode('utf-8'))
             script.seek(0)
@@ -775,6 +926,11 @@ class ScheduleEngine:
                         _stop_process_group(proc)
                         break
                     self._check(entry)
+                    expires_at = entry.job['expires_at']
+                    if expires_at is not None and self._watch_now(entry) >= expires_at:
+                        status = 'skipped'
+                        _stop_process_group(proc)
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         status, error = 'failed', f'托管脚本执行超时（{timeout} 秒），已终止进程组'

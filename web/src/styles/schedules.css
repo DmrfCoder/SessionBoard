@@ -175,3 +175,69 @@
     --accent-ink-hover: #315e99;
   }
 }
+
+.async-watch-tag {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.async-watch-tag[data-tone="watching"],
+#schedules-badge[data-tone="watching"] {
+  background: color-mix(in srgb, #f59e0b 19%, var(--bg-surface));
+  color: color-mix(in srgb, var(--text-primary) 78%, #ac6205);
+}
+.task-watch-meta { margin-block-start: 4px }
+.detail-watches {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 6px;
+  max-block-size: min(240px, 30dvh);
+  overflow: auto;
+  padding: 6px clamp(8px, 2vw, 20px);
+}
+.detail-watches[hidden], .tatai-share-guest .detail-watches { display: none }
+.detail-watch-card {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-inline-start: 2px solid var(--status-ask);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.detail-watch-card .cn-btn { min-height: 30px; padding: 3px 8px; font-size: 12px }
+.async-watch-info { display: grid; gap: 4px; min-width: 0 }
+.async-watch-progress, .async-watch-excerpt, .async-watch-error {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.async-watch-progress { font-variant-numeric: tabular-nums }
+.async-watch-excerpt { white-space: pre-wrap; max-block-size: 5em; overflow: auto }
+.async-watch-error { color: var(--status-err) }
+.async-watch-error:empty { display: none }
+.async-watch-extra-ids { max-width: 100%; color: var(--text-secondary); font-size: 12px }
+.async-watch-extra-ids summary { cursor: pointer }
+.async-watch-extra-ids[open] { flex: 1 1 100% }
+.schedules-chain-filter {
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.schedules-chain {
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--status-ask);
+}
