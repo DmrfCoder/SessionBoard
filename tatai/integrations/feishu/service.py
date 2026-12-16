@@ -2434,6 +2434,8 @@ class FeishuService:
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
 
+            from tatai.web.handlers.worktree import deployment_records
+
             active_q_keys = set()
             active_c_keys = set()
 
@@ -2471,12 +2473,14 @@ class FeishuService:
                         self._scan_task_stage_notices(task, settings, channel)
                     except Exception as exc:
                         log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
+                deploy_records = deployment_records(self.board) if c_sids else {}
                 for sid in c_sids:
                     task = visible_by_sid.get(sid)
                     if task is None:
                         continue
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags)
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
+                                                   deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
             else:
@@ -2484,6 +2488,7 @@ class FeishuService:
                     with self._candidate_lock:
                         self._dirty_candidates.clear()
                 sessions = self._visible_sessions()
+                deploy_records = deployment_records(self.board)
                 for task in sessions:
                     try:
                         self._scan_task_questions(task, settings, channel, active_q_keys)
@@ -2498,7 +2503,8 @@ class FeishuService:
                     except Exception as exc:
                         log.warning('feishu stage notice scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags)
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
+                                                   deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                 if has_observer:
@@ -3123,7 +3129,7 @@ class FeishuService:
                 return False
         return True
 
-    def _scan_task_completion(self, task, settings, channel, *, team_flags=None):
+    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, deploy_records=None):
         sid = task['session_id']
         try:
             from tatai.core import team_orchestrator
@@ -3133,6 +3139,11 @@ class FeishuService:
                 status = task.get('status')
         except Exception:
             status = task.get('status')
+        if status == 'completed':
+            from tatai.web.handlers.worktree import awaiting_post_deploy_report
+
+            if awaiting_post_deploy_report(self.board, sid, records=deploy_records):
+                status = 'running'
         if status == 'running':
             changed = False
             with self._state_lock:

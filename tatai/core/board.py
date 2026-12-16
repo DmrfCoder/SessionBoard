@@ -1483,6 +1483,18 @@ class Board(ThreadingHTTPServer):
         expired_archive = None
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
+        is_deploy_report = waiting_for_deploy = False
+        if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
+            with self.lock:
+                task = self.sessions.get(session_id)
+                eligible = (session_id not in self.excluded_sessions and task
+                            and (not task.get('turn_id') or task['turn_id'] == turn_id)
+                            and when >= task.get('updated_at', 0))
+                followup = dict(self.followups.get(session_id) or {}) if eligible else {}
+            if eligible:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, followup, completed=event == 'task_complete',
+                )
         with self.lock:
             if session_id in self.excluded_sessions:
                 return
@@ -1518,6 +1530,8 @@ class Board(ThreadingHTTPServer):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        if waiting_for_deploy or is_deploy_report:
+                            current['app_unread'] = is_deploy_report and event == 'task_complete'
                         expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -1530,9 +1544,10 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
@@ -1552,6 +1567,15 @@ class Board(ThreadingHTTPServer):
                 values['model'] = cleaned_model
         if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
             values['error'] = _friendly_turn_error(values['error'])
+        is_deploy_report = waiting_for_deploy = False
+        if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
+            with self.lock:
+                pending_followup = dict(self.followups.get(session_id) or {})
+            if pending_followup:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, pending_followup,
+                    completed=values['status'] == 'completed' and not values.get('stopped'),
+                )
         with self.lock:
             state = self.followups.get(session_id)
             if state is None:
@@ -1596,7 +1620,7 @@ class Board(ThreadingHTTPServer):
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
                     task.update(observed_by_board=True, status_pending=False, status='completed',
-                                app_unread=(values.get('status') == 'completed'))
+                                app_unread=(values.get('status') == 'completed' and not waiting_for_deploy))
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1679,9 +1703,10 @@ class Board(ThreadingHTTPServer):
         if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
             self.bump_event_seq()
         if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
 
     def available_models(self):
@@ -2289,6 +2314,23 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
         super().server_close()
+
+
+def _settle_worktree_deploy_report(board, sid, followup, *, completed):
+    from tatai.core import team_orchestrator
+    from tatai.web.handlers import worktree
+
+    if team_orchestrator.is_team_run_active(sid):
+        return False, False
+    is_report = worktree.is_post_deploy_report_followup(followup)
+    try:
+        if is_report:
+            worktree.finish_post_deploy_report(board, sid, followup.get('client_request_id'), completed=completed)
+        elif completed and followup.get('confirmation_stage') != 'restating':
+            return False, worktree.prepare_post_deploy_report_wait(board, sid)
+    except Exception:
+        _LOG.exception('Unable to update deployment report state for %s', sid)
+    return is_report, False
 
 
 def _notify_feishu(board):

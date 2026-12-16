@@ -6265,9 +6265,10 @@ def _execute_role_attempt(
         for target, *_ in delegations
         if isinstance(target, dict) and target.get('mention')
     ]
-    if post_stop_readonly_query:
+    post_deploy_report = state.get('active_internal_worktree_task') == 'post_deploy_report'
+    if post_stop_readonly_query or post_deploy_report:
         is_intermediate_reply = False
-        raw_reply = teams.clean_display_reply(reply_without_spec) or '本轮未返回可展示的答复。'
+        raw_reply = teams.clean_display_reply(control_reply if post_deploy_report else reply_without_spec) or '本轮未返回可展示的答复。'
     elif team_cfg.get('mode') == 'pipeline':
         is_pipeline_final = bool(
             (total_steps and step_index and step_index >= total_steps and verdict != 'REVISE')
@@ -12309,8 +12310,14 @@ def start_team_turn(
             _active_stop_events[root_session_id] = stop_event
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
+    worktree_task = (user_meta or {}).get('internal_worktree_task')
+    is_post_deploy_report = worktree_task == 'post_deploy_report'
+    if is_post_deploy_report:
+        record_user_entry = False
+        turn_read_only = True
     checkpoint = checkpoint or {}
-    _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
+    if not is_post_deploy_report:
+        _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
@@ -12322,7 +12329,7 @@ def start_team_turn(
     intent_role, intent_prompt = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
     post_stop_intent = (
         _classify_post_stop_turn(intent_prompt, active_cfg_roles)
-        if _manual_stop_is_active(state) and not resume_checkpoint and not is_worktree_conflict else None
+        if _manual_stop_is_active(state) and not (resume_checkpoint or is_worktree_conflict or is_post_deploy_report) else None
     )
     post_stop_turn = state.get('post_stop_turn') if resume_checkpoint else post_stop_intent
     post_stop_readonly_query = post_stop_turn == 'query'
@@ -12332,6 +12339,7 @@ def start_team_turn(
     if (
         not resume_checkpoint
         and paused
+        and not is_post_deploy_report
         and checkpoint.get('kind') == 'design_confirm'
         and not has_other_mention
         and clean_text
@@ -12341,7 +12349,7 @@ def start_team_turn(
             has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
-    if not resume_checkpoint and not is_design_cp_reply:
+    if not (resume_checkpoint or is_design_cp_reply or is_post_deploy_report):
         _reconcile_session_aiden_recovery_for_new_turn(root_session_id)
 
     try:
@@ -12399,10 +12407,9 @@ def start_team_turn(
         prev_gate_state = state.get('final_gate_state')
         preserved_gate_state = (
             prev_gate_state
-            if (resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
+            if (is_post_deploy_report or resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
-        worktree_task = (user_meta or {}).get('internal_worktree_task')
         is_post_deploy_continue = (
             worktree_task == 'post_deploy_continue'
             and not turn_read_only
@@ -12510,10 +12517,11 @@ def start_team_turn(
                          'phase_label': None, 'active_probe': None,
                          'stage_duration_notice': None,
                          'active_roles': [],
-                         'inflight_checkpoint': initial_inflight,
+                         'inflight_checkpoint': None if is_post_deploy_report else initial_inflight,
                          'final_gate_state': preserved_gate_state,
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
-                         'active_internal_worktree_task': 'resolve_conflict' if is_worktree_conflict else None}
+                         'active_internal_worktree_task': worktree_task if is_post_deploy_report else
+                         ('resolve_conflict' if is_worktree_conflict else None)}
         state_updates['post_stop_turn'] = post_stop_turn if post_stop_turn in _MANUAL_STOP_NOTICES else None
         if post_stop_intent:
             state_updates['manual_stop_active'] = post_stop_readonly_query
@@ -12523,7 +12531,7 @@ def start_team_turn(
             state_updates['hop_count'] = 0
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
-        if clean_text and not resume_checkpoint and not is_worktree_conflict and not is_design_cp_reply:
+        if clean_text and not (resume_checkpoint or is_worktree_conflict or is_design_cp_reply or is_post_deploy_report):
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
@@ -12575,6 +12583,8 @@ def start_team_turn(
             }
             if user_entry_seq is None or is_worktree_conflict:
                 board.followups[root_session_id]['suppress_outbox'] = True
+            if is_post_deploy_report:
+                board.followups[root_session_id]['internal_worktree_task'] = worktree_task
             if resume_checkpoint and checkpoint.get('kind') == 'service_restart':
                 board.followups[root_session_id]['restart_resumed'] = True
             board.record_followup_request(root_session_id, req_id)
@@ -12591,15 +12601,16 @@ def start_team_turn(
                 or is_worktree_conflict
                 or (worktree_task and not is_post_deploy_continue)
             )
-            arm_worktree_auto_merge(
-                board,
-                root_session_id,
-                prompt=user_text,
-                internal=internal_worktree_turn,
-                request_id=req_id,
-                continuation=is_post_deploy_continue,
-                preserve_turn_policy=preserve_turn_policy,
-            )
+            if not is_post_deploy_report:
+                arm_worktree_auto_merge(
+                    board,
+                    root_session_id,
+                    prompt=user_text,
+                    internal=internal_worktree_turn,
+                    request_id=req_id,
+                    continuation=is_post_deploy_continue,
+                    preserve_turn_policy=preserve_turn_policy,
+                )
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
         if user_entry_seq is not None and not is_worktree_conflict:
@@ -12672,7 +12683,24 @@ def start_team_turn(
                 (r for r in cur_roles if r['id'] == teams.coordinator_role_id(cfg)), None,
             ) if retry_upgrade else None
             # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
-            if post_stop_readonly_query:
+            if is_post_deploy_report:
+                from tatai.web.handlers.worktree import bound_worktree
+
+                record = bound_worktree(board, root_session_id, include_inactive=True) or {}
+                handoff = (record.get('meta') or {}).get('deploy_handoff') or {}
+                preferred = (handoff.get('request') or {}).get('role_id')
+                entry_id = teams.entry_role_id(cfg)
+                by_role = {role['id']: role for role in cur_roles}
+                target_role = by_role.get(preferred) or by_role.get(entry_id) or cur_roles[0]
+                _execute_role_step(
+                    board, root_session_id, cfg, target_role, clean_text,
+                    allow_delegation=False, allow_probe=False, allow_escalation=False,
+                    direct_user_target=True, step_index=1, total_steps=1,
+                    user_goal=state.get('last_user_prompt') or clean_text,
+                    root_req_id=req_id, stop_event=stop_event, worker_executor=worker_executor,
+                    turn_start_seq=turn_start_seq,
+                )
+            elif post_stop_readonly_query:
                 entry_id = teams.entry_role_id(cfg)
                 target_id = (checkpoint.get('dynamic_resume_role_id') if resume_checkpoint else
                              (intent_role or {}).get('id')) or entry_id
@@ -13063,9 +13091,21 @@ def start_team_turn(
             if outcome == 'completed':
                 final_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
                 last_gate = final_state.get('final_gate_state') or {}
-                if last_gate.get('gate_verdict') == 'FUSE_WARNING':
+                if not is_post_deploy_report and last_gate.get('gate_verdict') == 'FUSE_WARNING':
                     detail = last_gate.get('summary') or '必检项仍需核对'
                     gate_warning = f'终验门禁熔断，待人工裁决。{detail}'[:400]
+            waiting_for_deploy = False
+            try:
+                from tatai.web.handlers import worktree as worktree_handlers
+
+                if is_post_deploy_report:
+                    worktree_handlers.finish_post_deploy_report(
+                        board, root_session_id, req_id, completed=outcome == 'completed' and not stop_event.is_set(),
+                    )
+                elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
+                    waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
+            except Exception:
+                _LOG.exception('Unable to update deployment report state for %s', root_session_id)
             done_at = time.time()
             claim_workspaces = set()
             # Settle durable team state before updating board.sessions/board.followups so UI polls
@@ -13129,7 +13169,7 @@ def start_team_turn(
                     _settle_team_board_session(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
-                        unread=outcome in {'completed', 'awaiting_async', 'paused_checkpoint'},
+                        unread=not waiting_for_deploy and outcome in {'completed', 'awaiting_async', 'paused_checkpoint'},
                         preserve_business_activity=is_worktree_conflict,
                     )
                     fstate = board.followups.get(root_session_id)
@@ -13175,7 +13215,9 @@ def start_team_turn(
                         wake_worktree_waiters(board)
                     except Exception:
                         _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
-                elif outcome in {'completed', 'awaiting_async'} and not gate_warning and not post_stop_readonly_query:
+                elif outcome in {'completed', 'awaiting_async'} and not (
+                    gate_warning or post_stop_readonly_query or is_post_deploy_report
+                ):
                     try:
                         from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
                         dispatch_ready_worktree_auto_merges(board)
@@ -13190,7 +13232,7 @@ def start_team_turn(
                         _active_runs.pop(root_session_id, None)
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
-            if notify is not None:
+            if notify is not None and not waiting_for_deploy:
                 try:
                     from tatai.core.board import _notify_feishu
                     _notify_feishu(board)
@@ -13413,6 +13455,14 @@ def _abort_single_worker(board, worker_sid, *, force=False):
 
 
 def pause_associated_watches(board, sid, *, reason, paused_by):
+    if paused_by in {'user_followup', 'user_stop'}:
+        try:
+            from tatai.web.handlers.worktree import cancel_post_deploy_report_wait
+
+            if cancel_post_deploy_report_wait(board, sid):
+                board.bump_event_seq()
+        except (OSError, sqlite3.Error):
+            _LOG.warning('Unable to clear deployment report wait for %s', sid, exc_info=True)
     try:
         paused = schedule_store.pause_session_watches(sid, reason=reason, paused_by=paused_by)
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
