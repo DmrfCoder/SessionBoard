@@ -28,13 +28,18 @@ except ImportError:
     _identity = None
 
 try:
+    from tatai.storage.conn_pool import acquire_connection as _acquire_connection
     from tatai.storage.wal_keeper import (
         db_and_wal_signature as _db_and_wal_signature,
+        discard_stale_wal_keeper as _discard_stale_wal_keeper,
         ensure_wal_keeper as _ensure_wal_keeper,
         is_schema_initialized as _is_schema_initialized,
         mark_schema_initialized as _mark_schema_initialized,
     )
 except ImportError:
+    def _acquire_connection(path, *, open_fn, **kwargs):
+        return open_fn()
+
     def _db_and_wal_signature(path):
         def _sig(p):
             try:
@@ -46,6 +51,9 @@ except ImportError:
 
     def _ensure_wal_keeper(path, *, harden_permissions=True):
         return False
+
+    def _discard_stale_wal_keeper(path):
+        pass
 
     def _is_schema_initialized(namespace, path, *, conn=None):
         return False
@@ -90,7 +98,7 @@ def canonical(provider, native_id):
 def _check_safe_db_file(path):
     """Refuse symlinks, non-regular files, or foreign-owned SQLite DB/WAL/SHM files."""
     uid = os.getuid()
-    for suffix in ('', '-wal', '-shm'):
+    for suffix in ('', '-wal', '-shm', '-journal'):
         target = Path(str(path) + suffix)
         try:
             info = os.lstat(str(target))
@@ -136,12 +144,19 @@ def _harden_db_permissions(path):
 
 
 def database():
-    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _check_safe_db_file(DB)
-    db = sqlite3.connect(DB, timeout=3, isolation_level=None)
+    path = DB
+    _check_safe_db_file(path)
+    return _acquire_connection(path, mode_tag='session-hosts', open_fn=lambda: _open_writable(path))
+
+
+def _open_writable(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_safe_db_file(path)
+    _discard_stale_wal_keeper(path)
+    db = sqlite3.connect(path, timeout=3, isolation_level=None, check_same_thread=False)
     db.row_factory = sqlite3.Row
     try:
-        if not _is_schema_initialized('session_hosts', DB, conn=db):
+        if not _is_schema_initialized('session_hosts', path, conn=db):
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS session_hosts(
@@ -181,15 +196,40 @@ def database():
             # A native send reservation must exclude both Hook fallback and another send.
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS trae_one_native_request ON trae_requests(session_id) "
                        "WHERE state IN ('waking','uncertain','delivered','started')")
-            _harden_db_permissions(DB)
-            _mark_schema_initialized('session_hosts', DB, conn=db)
-        else:
-            _harden_db_permissions(DB)
-        _ensure_wal_keeper(DB, harden_permissions=True)
+            _harden_db_permissions(path)
+            _mark_schema_initialized('session_hosts', path, conn=db)
+        _ensure_wal_keeper(path, harden_permissions=True)
     except BaseException:
         db.close()
         raise
     return db
+
+
+
+def _read_connection(path, *, mode='ro'):
+    def open_fn():
+        _discard_stale_wal_keeper(path)
+        if mode == 'immutable':
+            uri = path.absolute().as_uri() + '?mode=ro&immutable=1'
+        else:
+            uri = path.absolute().as_uri() + '?mode=' + mode
+        conn = sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA query_only=ON')
+            if mode != 'immutable':
+                # Attach the WAL before returning the lease, including on SQLite
+                # builds that defer a failed open until the first read.
+                conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()
+                _ensure_wal_keeper(path, harden_permissions=True)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    # An immutable view can only be used for this one fallback read.
+    return _acquire_connection(path, readonly=True, mode_tag=mode, open_fn=open_fn,
+                               max_per_thread=0 if mode == 'immutable' else 6)
 
 
 def _owner_map():
@@ -204,13 +244,10 @@ def _owner_map():
             return _owner_cache['by_sid']
     by_sid = {}
     try:
-        with closing(sqlite3.connect(path, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
+        with closing(_read_connection(path, mode='rw')) as db:
             for row in db.execute('SELECT * FROM session_hosts').fetchall():
                 item = dict(row)
                 by_sid[item['session_id']] = item
-        _ensure_wal_keeper(path, harden_permissions=True)
     except sqlite3.OperationalError as exc:
         if 'no such table' not in str(exc).lower():
             raise
@@ -248,13 +285,9 @@ def observed_sessions(include_prompt=True):
         cols += ',t.prompt'
     sql = f'SELECT {cols} FROM session_hosts h LEFT JOIN trae_turns t ON t.session_id=h.session_id'
 
-    def read_database(uri):
-        target = path.as_uri()+'?mode=ro' if uri else str(path)
-        with closing(sqlite3.connect(target, uri=uri, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
+    def read_database(mode):
+        with closing(_read_connection(path, mode=mode)) as db:
             rows = db.execute(sql).fetchall()
-            _ensure_wal_keeper(path, harden_permissions=True)
             if prompt_flag:
                 items = [dict(row) for row in rows]
             else:
@@ -263,7 +296,7 @@ def observed_sessions(include_prompt=True):
             return items
 
     try:
-        items = read_database(True)
+        items = read_database('ro')
     except sqlite3.OperationalError as exc:
         # Some SQLite/WAL builds accept the URI connection but defer CANTOPEN
         # until SELECT. Retry only that known opening failure, with SQL writes
@@ -272,7 +305,12 @@ def observed_sessions(include_prompt=True):
             raise
         if not path.is_file():
             raise sqlite3.OperationalError('Session host DB disappeared during the read') from exc
-        items = read_database(False)
+        try:
+            items = read_database('rw')
+        except sqlite3.OperationalError as retry_error:
+            if 'unable to open database file' not in str(retry_error).lower():
+                raise
+            items = read_database('immutable')
 
     with _read_cache_lock:
         if _write_gen == fp[2]:
@@ -409,15 +447,12 @@ def pending_native():
         if _pending_native_cache['fp'] == fp:
             return [dict(r) for r in _pending_native_cache['rows']]
     try:
-        with closing(sqlite3.connect(path, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
+        with closing(_read_connection(path, mode='rw')) as db:
             rows = [dict(row) for row in db.execute(
                 "SELECT r.* FROM trae_requests r LEFT JOIN trae_channel_probes p ON p.request_id=r.request_id "
                 "LEFT JOIN trae_turns t ON t.session_id=r.session_id "
                 "WHERE r.state IN ('queued','waking','uncertain') AND "
                 "(p.wait_turn_id IS NULL OR t.turn_id<>p.wait_turn_id OR t.open=0) ORDER BY r.created_at")]
-        _ensure_wal_keeper(path, harden_permissions=True)
     except sqlite3.OperationalError as exc:
         if 'no such table' in str(exc).lower():
             rows = []
@@ -676,13 +711,13 @@ def request_messages(request):
 
 
 def status():
-    if not DB.is_file():
+    path = DB
+    _check_safe_db_file(path)
+    if not path.is_file():
         return {'provider':'trae','status':'not_connected','transport':'hooks','idle_wakeup':False}
-    with closing(sqlite3.connect(DB,timeout=3)) as db:
-        db.execute('PRAGMA query_only=ON')
+    with closing(_read_connection(path, mode='rw')) as db:
         count = db.execute("SELECT count(*) FROM session_hosts WHERE provider='trae'").fetchone()[0]
         pending = db.execute("SELECT count(*) FROM trae_requests WHERE state IN ('queued','waking','uncertain')").fetchone()[0]
-    _ensure_wal_keeper(DB, harden_permissions=True)
     from trae_native_transport import health
     relays = health()
     connected = any(item.get('ready') for item in relays)

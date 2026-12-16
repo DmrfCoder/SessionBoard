@@ -13954,7 +13954,7 @@ def _team_ledger_content_stamp(stamp):
 def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
                              allow_migration=False):
     ledger_stamp = teams.ledger_stamp(root_session_id)
-    info = teams.get_team_session(root_session_id, allow_migration=allow_migration)
+    info = teams.get_team_session(root_session_id, allow_migration=allow_migration, copy_result=False)
     config = (info or {}).get('config') or {}
     state = (info or {}).get('state') or {}
     enabled = bool(info and state.get('enabled', True) is True)
@@ -14007,6 +14007,17 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
         return _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
 
 
+def _copy_team_transcript(value):
+    """Copy the mutable containers of a JSON timeline, sharing immutable leaves."""
+    if isinstance(value, dict):
+        return {key: _copy_team_transcript(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_team_transcript(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_team_transcript(item) for item in value)
+    return value
+
+
 def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
     info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
         board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
@@ -14022,7 +14033,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(root_session_id, cached['result']['messages'], enabled)
-        return deepcopy(cached['result'])
+        return _copy_team_transcript(cached['result'])
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
     prefix = get_formatted_transcript(board, prefix_id, prefix_key)
@@ -14243,8 +14254,9 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     if key is not None:
         wire_stamp = key[1] if ledger_only else content_stamp(board, root_task, include_outbox=False)
         if key == _team_transcript_context(board, root_session_id, ledger_only, include_question_cards)[-1]:
-            # Native worker messages may belong to their own cache, so keep a
-            # separate copy of the complete team snapshot.
-            put_transcript_snapshot(board, 'team', cache_id, key, deepcopy(res),
+            # Only projected host messages and the single-model tail can alias
+            # a host cache. The formatted ledger is already private.
+            snapshot = _copy_team_transcript(res) if project_root or delta else res
+            put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
                                     native_images=resolved_images, content_stamp=wire_stamp)
-    return deepcopy(res)
+    return _copy_team_transcript(res)

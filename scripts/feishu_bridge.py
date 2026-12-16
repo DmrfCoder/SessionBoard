@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -220,6 +221,27 @@ def _feishu_state_target():
 
 
 class Notifier:
+    @property
+    def stop(self):
+        return self._stop_event.is_set()
+
+    @stop.setter
+    def stop(self, value):
+        event = getattr(self, '_stop_event', None)
+        if event is None:
+            event = self._stop_event = threading.Event()
+        if value:
+            event.set()
+            # Closing the legacy stream also unblocks a pending stdout read.
+            proc = getattr(self, 'process', None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        else:
+            event.clear()
+
     def __init__(self, config):
         self.config = config
         self.stop = False
@@ -384,10 +406,7 @@ class Notifier:
                 self.scan()
             except Exception as error:
                 log(f"scan failed: {error}")
-            for _ in range(30):
-                if self.stop:
-                    break
-                time.sleep(0.1)
+            self._stop_event.wait(3.0)
         log("Feishu completion notifier stopped")
 
 
@@ -508,10 +527,7 @@ class CardReplies(Notifier):
                     self.process.kill()
             # A listener that keeps dying (event not enabled in the console) backs off quietly.
             delay = 5 if time.time() - started > 300 else min(delay * 2, 600)
-            for _ in range(int(delay * 10)):
-                if self.stop:
-                    break
-                time.sleep(0.1)
+            self._stop_event.wait(delay)
 
 
 def main():

@@ -28,6 +28,9 @@ from tatai.core.ids import UUID_TEXT
 HOSTS = {'codex': 'Codex', 'claude': 'Claude', 'antigravity': 'Antigravity'}
 WINDOWS = {'5h': 5 * 3600, '24h': 24 * 3600, '7d': 7 * 86400}
 RETENTION = WINDOWS['7d'] + 3600
+MAX_CACHED_FILES = 1024
+MAX_EVENTS_PER_FILE = 4096
+MAX_TOTAL_EVENTS = 65536
 FIELDS = ('uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens')
 WEIGHTS = dict(zip(FIELDS, (1, 0.1, 1.25, 5)))
 ZERO = (0, 0, 0, 0)
@@ -307,6 +310,12 @@ def _same_prefix(stream, state):
     return stream.read(len(state.tail)) == state.tail
 
 
+def _trim_file_events(state):
+    if len(state.events) > MAX_EVENTS_PER_FILE:
+        newest = sorted(state.events, key=lambda key: state.events[key].at, reverse=True)[:MAX_EVENTS_PER_FILE]
+        state.events = {key: state.events[key] for key in newest}
+
+
 def _read_events(stream, host, native, state, cutoff, size=None):
     parser = PARSERS[host]
     for raw in stream:
@@ -326,6 +335,7 @@ def _read_events(stream, host, native, state, cutoff, size=None):
             continue
         if isinstance(row, dict):
             parser(row, state, native, offset, cutoff)
+            _trim_file_events(state)
 
 
 def _update_file(path, stamp, host, native, prior, cutoff):
@@ -523,6 +533,21 @@ class QuotaUsage:
         self.scanned_at = None
         self.windows = {}
 
+    @staticmethod
+    def _trim_total_events(files):
+        total = sum(len(state.events) for state in files.values())
+        if total > MAX_TOTAL_EVENTS:
+            oldest = sorted(((event.at, index, key) for index, state in enumerate(files.values())
+                             for key, event in state.events.items()), key=lambda item: item[0])
+            states = list(files.values())
+            for _, index, key in oldest[:total - MAX_TOTAL_EVENTS]:
+                del states[index].events[key]
+
+    def memory_stats(self):
+        with self.lock:
+            return dict(files=len(self.files), total_events=sum(len(state.events) for state in self.files.values()),
+                        directories=len(self.directories), windows=len(self.windows))
+
     def _scan(self, now):
         home = self.home if self.home is not None else Path.home()
         root = self.codex_root if self.codex_root is not None else (
@@ -541,7 +566,8 @@ class QuotaUsage:
                 preferred[key] = (score, path, stamp)
 
         current = {}
-        for (host, native, _), (_, path, stamp) in preferred.items():
+        newest_files = sorted(preferred.items(), key=lambda item: (item[1][2][2], str(item[1][1])), reverse=True)
+        for (host, native, _), (_, path, stamp) in newest_files[:MAX_CACHED_FILES]:
             if stamp[2] / 1e9 < cutoff:
                 continue
             key = (host, native, path)
@@ -551,7 +577,9 @@ class QuotaUsage:
             except OSError:
                 continue
             state.events = {key: event for key, event in state.events.items() if event.at >= cutoff}
+            _trim_file_events(state)
             current[key] = state
+            self._trim_total_events(current)
         self.files = current
         agy_workspaces = _antigravity_workspaces(home, {
             native for (host, native, _), state in current.items()
@@ -624,6 +652,8 @@ class QuotaUsage:
             now = time.time() if now is None else now
             if refresh or self.scanned_at is None or not 0 <= now - self.scanned_at < self.ttl:
                 self._scan(now)
+            self.windows = {key: value for key, value in self.windows.items()
+                            if key in WINDOWS and value[0] <= now < value[1]}
             cached = self.windows.get(window)
             if cached is None or not cached[0] <= now < cached[1]:
                 expires, groups = self._group(now, window, session_info)

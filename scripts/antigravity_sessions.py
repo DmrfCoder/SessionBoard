@@ -136,30 +136,32 @@ SUBAGENT_ERROR_STOPPED_RE = re.compile(
 _BG_TASK_TAIL_BYTES = 512 * 1024
 _BG_TASK_MAX_AGE_SECONDS = 7200
 
-_paths = {}
+_PATHS_CACHE_MAX = 2048
+_UNARCHIVED_BG_IDS_MAX = 512
+_paths = OrderedDict()
 _annotation_cache = OrderedDict()
-_ANNOTATION_CACHE_MAX = 8192
-_unarchived_bg_ids = set()
+_ANNOTATION_CACHE_MAX = 2048
+_unarchived_bg_ids = OrderedDict()
 _desktop_question_cache = OrderedDict()
-_DESKTOP_QUESTION_CACHE_MAX = 4096
+_DESKTOP_QUESTION_CACHE_MAX = 1024
 _background_task_cache = OrderedDict()
-_BACKGROUND_TASK_CACHE_MAX = 8192
+_BACKGROUND_TASK_CACHE_MAX = 2048
 _root_turn_ctx_cache = OrderedDict()
-_ROOT_TURN_CTX_CACHE_MAX = 4096
+_ROOT_TURN_CTX_CACHE_MAX = 1024
 _subagent_step_cache = OrderedDict()
 _SUBAGENT_STEP_CACHE_MAX = 1024
 _SUBAGENT_STEP_TAIL_BYTES = 48 * 1024
 _subagent_parent_cache = OrderedDict()
 _SUBAGENT_PARENT_CACHE_TTL = 10.0
-_SUBAGENT_PARENT_CACHE_MAX = 4096
+_SUBAGENT_PARENT_CACHE_MAX = 1024
 _first_title_cache = OrderedDict()
 _first_timestamp_cache = OrderedDict()
 _subagent_transcript_cache = OrderedDict()
 _tail_inspect_cache = OrderedDict()
 _turn_metrics_cache = OrderedDict()
 _transcript_meta_by_path = OrderedDict()
-_FILE_META_CACHE_MAX = 8192
-_TRANSCRIPT_META_CACHE_MAX = 8192
+_FILE_META_CACHE_MAX = 2048
+_TRANSCRIPT_META_CACHE_MAX = 2048
 _DISCOVERY_INDICES_MAX = 16
 _discovery_indices = OrderedDict()
 _discovery_indices_lock = threading.Lock()
@@ -168,16 +170,29 @@ _lock = threading.Lock()
 
 def _lru_get(cache, key):
     if key in cache:
-        cache.move_to_end(key)
+        if hasattr(cache, 'move_to_end'):
+            cache.move_to_end(key)
+        else:
+            cache[key] = cache.pop(key)
         return True, cache[key]
     return False, None
 
 
 def _lru_set(cache, key, value, max_size):
+    cache.pop(key, None)
     cache[key] = value
-    cache.move_to_end(key)
     while len(cache) > max_size:
-        cache.popitem(last=False)
+        cache.pop(next(iter(cache)))
+
+
+def cache_stats():
+    """Snapshot cache entry counts without exposing mutable cache contents."""
+    with _lock:
+        result = {name.lstrip('_'): len(value) for name, value in globals().items()
+                  if isinstance(value, OrderedDict) and name != '_discovery_indices'}
+    with _discovery_indices_lock:
+        result['discovery_indices'] = len(_discovery_indices)
+    return result
 
 
 def _path_stamp(path):
@@ -237,7 +252,7 @@ def find_transcript(native_id, hint=None, gemini_home=None):
     if hint:
         candidates.append(Path(hint).expanduser())
     with _lock:
-        cached = _paths.get(native_id)
+        cached = _lru_get(_paths, native_id)[1]
     if cached:
         candidates.append(cached)
     for app in APP_DIRS:
@@ -248,7 +263,7 @@ def find_transcript(native_id, hint=None, gemini_home=None):
         chosen = preferred_transcript(candidate)
         if chosen is not None:
             with _lock:
-                _paths[native_id] = chosen
+                _lru_set(_paths, native_id, chosen, _PATHS_CACHE_MAX)
             return chosen
     return None
 
@@ -258,7 +273,7 @@ def known_transcript(native_id, hint=None):
     if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
         return None
     with _lock:
-        cached = _paths.get(native_id)
+        cached = _lru_get(_paths, native_id)[1]
     for candidate in ([Path(hint).expanduser()] if hint else []) + ([cached] if cached else []):
         chosen = preferred_transcript(candidate)
         if chosen is not None:
@@ -2871,7 +2886,7 @@ def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, a
     ):
         if not ann_archived:
             with _lock:
-                _unarchived_bg_ids.add(cid)
+                _lru_set(_unarchived_bg_ids, cid, None, _UNARCHIVED_BG_IDS_MAX)
         return None, True
     created_at = (meta['first_ts'] if chosen is not None else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
     updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
@@ -2997,7 +3012,7 @@ def discover_sessions(gemini_home=None):
                 transcripts[cid] = (chosen, mtime)
                 meta_by_cid[cid] = meta
                 with _lock:
-                    _paths[cid] = chosen
+                    _lru_set(_paths, cid, chosen, _PATHS_CACHE_MAX)
 
     now = time.time()
     for cid, summary in summaries.items():
@@ -3215,7 +3230,7 @@ class AntigravityDiscoveryIndex:
         if self.transcript_by_cid:
             with _lock:
                 for cid, (chosen, _) in self.transcript_by_cid.items():
-                    _paths[cid] = chosen
+                    _lru_set(_paths, cid, chosen, _PATHS_CACHE_MAX)
 
         all_ann_cids = set()
         for app in APP_DIRS:
@@ -3502,7 +3517,8 @@ class AntigravityDiscoveryIndex:
 
         if path_updates:
             with _lock:
-                _paths.update(path_updates)
+                for cid, chosen in path_updates.items():
+                    _lru_set(_paths, cid, chosen, _PATHS_CACHE_MAX)
 
         self.all_native_ids = frozenset(self.records.keys())
 

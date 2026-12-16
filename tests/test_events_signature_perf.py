@@ -1,13 +1,16 @@
 """Regression coverage for the board signature's team and transcript work."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import copy
 import json
 import os
 from pathlib import Path
 import sqlite3
+from statistics import median
 import sys
 import tempfile
-from threading import Lock
+from threading import Event, Lock, RLock
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import cli_continuations
 import session_hosts
 from tatai import paths
-from tatai.core import events, teams
+from tatai.core import board as core_board, events, teams
 from tatai.storage.stores import WorktreeStore
 
 
@@ -41,6 +44,16 @@ class EventsSignaturePerfTests(unittest.TestCase):
         path.write_text('first', encoding='utf-8')
         self.board.rollout_paths[sid] = str(path)
         return path
+
+    def use_tracked_board(self):
+        board = core_board.Board.__new__(core_board.Board)
+        vars(board).update(vars(self.board))
+        board.lock = RLock()
+        board.events = core_board._BoardEventStreams()
+        board.event_seq = 0
+        board.sessions = core_board._TrackedSessionsMap(board.sessions, lock=board.lock)
+        board._init_event_tracking()
+        self.board = board
 
     def test_signature_is_order_independent_without_json_encoding(self):
         self.add_session('root', active_subagents=[{'id': 'child', 'details': {'b': 2, 'a': 1}}])
@@ -161,3 +174,195 @@ class EventsSignaturePerfTests(unittest.TestCase):
         self.assertIsNotNone(snapshot)
         self.assertIs(view[0], snapshot['worktrees'])
         self.assertIs(events.worktree_view_snapshot(self.board)[5], snapshot)
+
+    def test_4000_cold_and_five_hot_sessions_do_not_scan_history_on_warm_ticks(self):
+        self.check_incremental_signature_budget(4000)
+
+    def test_4725_session_signature_budget(self):
+        self.check_incremental_signature_budget(4720)
+
+    def check_incremental_signature_budget(self, cold_count):
+        now = time.time()
+        for index in range(cold_count):
+            self.add_session(f'cold-{index}', updated_at=now - 1200)
+        for index in range(5):
+            self.add_session(f'hot-{index}', updated_at=now)
+        self.use_tracked_board()
+        stat = os.stat
+        cold_probes = []
+        hot_probes = []
+
+        def trace_stat(path, *args, **kwargs):
+            name = os.path.basename(os.fspath(path)) if not isinstance(path, int) else ''
+            if name.startswith('cold-'):
+                cold_probes.append(name)
+            elif name.startswith('hot-'):
+                hot_probes.append(name)
+            return stat(path, *args, **kwargs)
+
+        with patch.object(os, 'stat', new=trace_stat):
+            started = time.perf_counter()
+            first = events.board_signature(self.board)
+            initial_ms = (time.perf_counter() - started) * 1000
+            self.assertEqual(len(cold_probes), cold_count)
+            cold_probes.clear()
+            hot_probes.clear()
+            warm_ms = []
+            with patch.object(
+                core_board._TrackedSessionsMap, 'items', side_effect=AssertionError('full session traversal'),
+            ):
+                for _ in range(10):
+                    started = time.perf_counter()
+                    self.assertEqual(events.board_signature(self.board), first)
+                    warm_ms.append((time.perf_counter() - started) * 1000)
+                self.assertEqual(cold_probes, [])
+                self.assertEqual(len(hot_probes), 50)
+                Path(self.board.rollout_paths['hot-0']).write_text('new native content')
+                changed = events.board_signature(self.board)
+                self.assertNotEqual(changed, first)
+                Path(self.board.rollout_paths['cold-0']).write_text('cold content change')
+                self.assertEqual(events.board_signature(self.board), changed)
+                self.board.mark_event_dirty('cold-0')
+                self.assertNotEqual(events.board_signature(self.board), changed)
+                self.assertEqual(cold_probes, ['cold-0.jsonl'])
+        self.assertLess(median(warm_ms), initial_ms / 5)
+        print(f'{cold_count:,} cold + 5 hot: initial {initial_ms:.2f} ms, '
+              f'10 warm calls median {median(warm_ms):.3f} ms, 0 cold stats, 50 hot stats')
+
+    def test_unmarked_cold_file_uses_periodic_sweep_and_explicit_hot_marking(self):
+        path = self.add_session('cold', updated_at=time.time() - 1200)
+        self.use_tracked_board()
+        with patch.object(events.time, 'monotonic', return_value=1000) as tick:
+            initial = events.board_signature(self.board)
+            path.write_text('unmarked external change')
+            self.assertEqual(events.board_signature(self.board), initial)
+            tick.return_value += events.COLD_SWEEP_INTERVAL
+            updated = events.board_signature(self.board)
+            self.assertNotEqual(updated, initial)
+            self.board.mark_session_hot('cold')
+            self.assertEqual(events.board_signature(self.board), updated)
+            path.write_text('native edit while explicitly hot')
+            self.assertNotEqual(events.board_signature(self.board), updated)
+
+    def test_cold_row_status_metadata_and_removal_observer_changes(self):
+        path = self.add_session('cold', updated_at=time.time() - 1200)
+        self.use_tracked_board()
+        initial = events.board_signature(self.board)
+        with self.board.lock:
+            self.board.sessions['cold']['status_pending'] = True
+        pending = events.board_signature(self.board)
+        self.assertNotEqual(initial, pending)
+        path.write_text('pending cold session is now active')
+        writing = events.board_signature(self.board)
+        self.assertNotEqual(pending, writing)
+        with self.board.lock:
+            self.board.sessions['cold']['status_pending'] = False
+            self.board.custom_titles['cold'] = 'new title'
+        titled = events.board_signature(self.board)
+        self.assertNotEqual(writing, titled)
+        with self.board.lock:
+            self.board.custom_titles['cold'] = 'renamed again'
+        renamed = events.board_signature(self.board)
+        self.assertNotEqual(titled, renamed)
+        with self.board.lock:
+            self.board.sessions.pop('cold')
+        snapshot = {}
+        self.assertNotEqual(events.board_signature(self.board, transcript_snapshot=snapshot), renamed)
+        self.assertEqual(snapshot, {})
+
+    def test_active_deployment_reuses_cold_child_stamp_until_child_changes(self):
+        now = time.time()
+        self.add_session('parent', updated_at=now - 1200)
+        child = self.add_session('deploy-child', updated_at=now - 1200)
+        self.use_tracked_board()
+        self.board.worktree_store.create_worktree(
+            'parent', repo_root=str(self.data), worktree_path=str(self.data / 'checkout'),
+            branch_name='isolated', base_ref='main', base_commit='head', host='codex',
+            managed_by_tower=True, status='active',
+            meta={'deploy_handoff': {'state': 'queued', 'deploy_session_id': 'deploy-child', 'at': now}},
+        )
+        before = events.board_signature(self.board)
+        snapshot = {}
+        with patch.object(events, 'transcript_file_stamp', wraps=events.transcript_file_stamp) as probe:
+            self.assertEqual(events.board_signature(self.board), before)
+            self.assertNotIn(str(child), [call.args[0] for call in probe.call_args_list])
+            child.write_text('cold child received new native output')
+            self.board.bump_event_seq('deploy-child')
+            self.assertNotEqual(events.board_signature(self.board, transcript_snapshot=snapshot), before)
+            self.assertEqual([call.args[0] for call in probe.call_args_list].count(str(child)), 1)
+        self.assertEqual(set(snapshot), {'parent'})
+
+    def test_cold_team_ledger_change_invalidates_the_visible_root(self):
+        self.add_session('root', updated_at=time.time() - 1200)
+        self.use_tracked_board()
+        teams.enable_team_session('root', teams.daily_dev_preset())
+        before = events.board_signature(self.board)
+        teams.append_ledger_entry('root', 'spec', 'new specification')
+        with patch.object(core_board._TrackedSessionsMap, 'items', side_effect=AssertionError('full session traversal')):
+            after = events.board_signature(self.board)
+            self.assertNotEqual(before, after)
+            self.assertEqual(events.board_signature(self.board), after)
+
+    def test_concurrent_signature_readers_do_not_lose_a_dirty_row_during_probing(self):
+        self.add_session('cold', updated_at=time.time() - 1200)
+        self.add_session('hot', updated_at=time.time())
+        self.use_tracked_board()
+        before = events.board_signature(self.board)
+        entered, release = Event(), Event()
+        content_stamp = events.content_stamp
+
+        def blocked_stamp(board, task, **kwargs):
+            if task['session_id'] == 'hot' and not entered.is_set():
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError('probe did not resume')
+            return content_stamp(board, task, **kwargs)
+
+        with patch.object(events, 'content_stamp', side_effect=blocked_stamp), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(events.board_signature, self.board)
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.board.lock:
+                    self.board.sessions['cold']['app_unread'] = True
+                self.assertTrue(self.board.event_wake.is_set())
+                second = pool.submit(events.board_signature, self.board)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=3), before)
+            after = second.result(timeout=3)
+        self.assertNotEqual(after, before)
+        self.assertEqual(events.board_signature(self.board), after)
+
+    def test_watcher_waits_for_changes_and_adapts_to_activity_and_streams(self):
+        self.use_tracked_board()
+        waits = []
+        updates = iter([False, True, False, False])
+        self.board._signature_cache = SimpleNamespace(active=set())
+
+        def signature(_board, *, transcript_snapshot):
+            self.board._signature_cache.active = {'root'} if next(updates) else set()
+            return 'same'
+
+        def wait(timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                return True
+            if len(waits) == 2:
+                self.board.events.waiting = 1
+            if len(waits) == 4:
+                self.board._event_stop.set()
+            return False
+
+        with patch.object(self.board.event_wake, 'wait', side_effect=wait), \
+             patch.object(events, 'replay_pending_spool'), \
+             patch.object(events, 'board_signature', side_effect=signature):
+            events.watch_board_events(self.board)
+        self.assertEqual(waits, [5.0, 0.5, 2.0, 2.0])
+        self.assertEqual(self.board.event_seq, 1)
+
+    def test_prewarm_only_selects_three_recent_unarchived_completions(self):
+        now = time.time()
+        current = {str(i): ('completed', 'new', now - i, False) for i in range(6)}
+        current['old'] = ('completed', 'new', now - 900, False)
+        current['archived'] = ('completed', 'new', now + 1, True)
+        self.assertEqual(events.detect_prewarm_candidates({}, current, max_per_tick=3, now=now), ['0', '1', '2'])

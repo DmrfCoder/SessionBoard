@@ -1,0 +1,371 @@
+"""Codex bridge process budgets and lossless cold ledger archival."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import queue
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import app_server_bridge as bridge_module
+from tatai.core import teams
+from tatai.storage.wal_keeper import close_wal_keeper
+
+
+_FAKE_CODEX = '''
+import json
+import sys
+import time
+
+def emit(message):
+    print(json.dumps(message), flush=True)
+
+def complete():
+    emit({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": "turn", "status": "completed"}}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rpc = msg.get("id")
+    if method == "initialize":
+        emit({"id": rpc, "result": {}})
+    elif method == "thread/resume":
+        thread = msg["params"]["threadId"]
+        emit({"id": rpc, "result": {"thread": {"id": thread}}})
+    elif method == "turn/start":
+        prompt = msg["params"]["input"][0]["text"]
+        emit({"id": rpc, "result": {"turn": {"id": "turn"}}})
+        if prompt == "exit":
+            sys.exit(0)
+        if prompt == "done":
+            complete()
+        if prompt == "done-and-exit":
+            complete()
+            sys.exit(0)
+        if prompt == "activity":
+            for _ in range(2):
+                time.sleep(0.58)
+                emit({"method": "item/agentMessage/delta", "params": {"delta": "working"}})
+            complete()
+        if prompt == "approval":
+            emit({"id": 101, "method": "item/commandExecution/requestApproval",
+                  "params": {"command": "echo approved", "itemId": "cmd", "turnId": "turn"}})
+        if prompt == "question":
+            emit({"id": 102, "method": "item/tool/requestUserInput",
+                  "params": {"turnId": "turn", "questions": [{"id": "q", "question": "Continue?"}]}})
+    elif method == "turn/interrupt":
+        emit({"id": rpc, "result": {}})
+        complete()
+    elif rpc in (101, 102):
+        complete()
+'''
+
+
+class CodexBridgeLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake = self.root / 'fake-codex'
+        fake.write_text(f'#!{sys.executable}\n' + _FAKE_CODEX, encoding='utf-8')
+        fake.chmod(0o755)
+        self.cli = self.enterContext(patch.object(bridge_module, 'resolve_codex_cli', return_value=str(fake)))
+        self.enterContext(patch.dict(os.environ, {'TOWER_MAX_CODEX_BRIDGES': '1'}))
+        self.bridges = []
+        self.addCleanup(self.stop_bridges)
+
+    def new_bridge(self, prompt, *, approval_store=None):
+        events = []
+        running = threading.Event()
+        question = threading.Event()
+
+        def changed(_, **fields):
+            events.append(fields)
+            if fields.get('turn_id'):
+                running.set()
+            if fields.get('awaiting_question'):
+                question.set()
+
+        bridge = bridge_module.AppServerBridge(
+            f'root-{len(self.bridges)}', prompt, changed, self.root / 'companion.log',
+            approval_store=approval_store, permission_tier=bridge_module.apolicy.ASK,
+        )
+        bridge.test_events = events
+        bridge.test_running = running
+        bridge.test_question = question
+        return bridge
+
+    def start(self, bridge):
+        thread = threading.Thread(target=bridge.run, daemon=True)
+        self.bridges.append((bridge, thread))
+        thread.start()
+        return thread
+
+    def stop_bridges(self):
+        for bridge, thread in self.bridges:
+            if thread.is_alive():
+                bridge.interrupt_requested.set()
+        for bridge, thread in self.bridges:
+            thread.join(timeout=6)
+
+    def wait_for_queue(self, count):
+        deadline = time.monotonic() + 2
+        with bridge_module._bridge_slots:
+            while bridge_module.bridge_runtime_stats()['waiting_count'] != count:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, bridge_module.bridge_runtime_stats())
+                bridge_module._bridge_slots.wait(timeout=min(remaining, 0.02))
+
+    def assert_finished(self, thread):
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+
+    def test_queued_cancel_wakes_immediately_and_release_starts_next_bridge(self):
+        holder = self.new_bridge('hold')
+        held = self.start(holder)
+        self.assertTrue(holder.test_running.wait(timeout=2))
+        first = self.new_bridge('done')
+        canceled = self.start(first)
+        self.wait_for_queue(1)
+        second = self.new_bridge('done')
+        admitted = self.start(second)
+        self.wait_for_queue(2)
+        stats = bridge_module.bridge_runtime_stats()
+        self.assertEqual(stats['active_count'], 1)
+        self.assertEqual(stats['max_concurrent'], 1)
+        self.assertEqual(stats['active_pids'], [holder.process.pid])
+        stats['active_pids'].clear()
+        self.assertEqual(bridge_module.bridge_runtime_stats()['active_pids'], [holder.process.pid])
+
+        first.interrupt_requested.set()
+        canceled.join(timeout=0.4)
+        self.assertFalse(canceled.is_alive())
+        self.assertIsNone(first.process)
+        self.assertEqual(first.test_events[-1]['error'], bridge_module.STOPPED_ERROR)
+        self.assertIsNone(second.process)
+        self.assertEqual(bridge_module.bridge_runtime_stats()['waiting_count'], 1)
+
+        holder.interrupt()
+        self.assert_finished(held)
+        self.assert_finished(admitted)
+        self.assertEqual(second.test_events[-1]['status'], 'completed')
+        self.assertIsNotNone(holder.process.poll())
+        self.assertEqual(bridge_module.bridge_runtime_stats()['active_count'], 0)
+        self.assertEqual(bridge_module.bridge_runtime_stats()['waiting_count'], 0)
+
+    def test_slot_timeout_and_spawn_failure_leave_no_reservation(self):
+        holder = self.new_bridge('hold')
+        held = self.start(holder)
+        self.assertTrue(holder.test_running.wait(timeout=2))
+        with patch.object(bridge_module, 'BRIDGE_SLOT_WAIT_TIMEOUT', 0.05):
+            blocked = self.new_bridge('done')
+            blocked.run()
+        self.assertIsNone(blocked.process)
+        self.assertIn('排队等待超过', blocked.test_events[-1]['error'])
+        holder.interrupt()
+        self.assert_finished(held)
+
+        self.cli.return_value = str(self.root / 'no-executable')
+        failed = self.new_bridge('done')
+        failed.run()
+        self.assertEqual(failed.test_events[-1]['status'], 'failed')
+        self.assertEqual(bridge_module.bridge_runtime_stats()['active_count'], 0)
+        self.assertEqual(bridge_module.bridge_runtime_stats()['active_pids'], [])
+
+    def test_abandoned_thread_start_cancels_its_queued_launch(self):
+        holder = self.new_bridge('hold')
+        held = self.start(holder)
+        self.assertTrue(holder.test_running.wait(timeout=2))
+        startup = self.new_bridge('done')
+        startup.start_params = {'cwd': str(self.root)}
+        queued = self.start(startup)
+        self.wait_for_queue(1)
+        self.assertFalse(startup.thread_ready.wait(timeout=0.01))
+        self.assert_finished(queued)
+        self.assertEqual(startup.start_error, bridge_module.STOPPED_ERROR)
+        self.assertIsNone(startup.process)
+        holder.interrupt()
+        self.assert_finished(held)
+
+    def test_idle_reaps_and_process_exit_does_not_count_as_idle(self):
+        initial = bridge_module.bridge_runtime_stats()['reaped_idle_count']
+        silent = self.new_bridge('hold')
+        silent.IDLE_RECEIVE_TIMEOUT_SECONDS = 0.08
+        with patch.object(silent, '_interrupt_idle_turn', wraps=silent._interrupt_idle_turn) as interrupt:
+            silent.run()
+        interrupt.assert_called_once()
+        self.assertIn('未返回消息', silent.test_events[-1]['error'])
+        self.assertIn('未返回消息', silent.log_path.read_text())
+        self.assertIsNotNone(silent.process.poll())
+        self.assertEqual(bridge_module.bridge_runtime_stats()['reaped_idle_count'], initial + 1)
+
+        exited = self.new_bridge('exit')
+        self.assert_finished(self.start(exited))
+        self.assertEqual(exited.test_events[-1]['status'], 'failed')
+        self.assertIn('Codex', exited.test_events[-1]['error'])
+        self.assertEqual(bridge_module.bridge_runtime_stats()['reaped_idle_count'], initial + 1)
+
+        completed = self.new_bridge('done-and-exit')
+        self.assert_finished(self.start(completed))
+        self.assertEqual(completed.test_events[-1]['status'], 'completed')
+
+    def test_messages_extend_idle_deadline(self):
+        working = self.new_bridge('activity')
+        working.IDLE_RECEIVE_TIMEOUT_SECONDS = 0.8
+        self.assert_finished(self.start(working))
+        self.assertEqual(working.test_events[-1]['status'], 'completed')
+        self.assertEqual(working.latest_agent_text, 'workingworking')
+        self.assertFalse(working._idle_reap)
+
+    def test_approval_pause_survives_empty_receives_and_resumes(self):
+        ticks = queue.Queue()
+        store = Mock()
+        store.auto_resolve.return_value = None
+        opened = queue.Queue()
+
+        def open_ticket(**fields):
+            opened.put(fields['on_decide'])
+            return {'id': 'ticket'}
+
+        store.open.side_effect = open_ticket
+        waiting = self.new_bridge('approval', approval_store=store)
+        receive = waiting.receive
+
+        def record_timeout(timeout=60):
+            try:
+                return receive(timeout=timeout)
+            except bridge_module._ReceiveTimeout:
+                ticks.put(timeout)
+                raise
+
+        with (
+            patch.dict(os.environ, {'TOWER_CODEX_BRIDGE_IDLE_TIMEOUT': '0.08'}),
+            patch.object(waiting, 'receive', side_effect=record_timeout),
+        ):
+            t = self.start(waiting)
+            answer = opened.get(timeout=2)
+            self.assertEqual(ticks.get(timeout=2), 0.5)
+            self.assertEqual(ticks.get(timeout=2), 0.5)
+            self.assertIsNone(waiting.process.poll())
+            answer(SimpleNamespace(decision=bridge_module.amodel.ALLOW_ONCE))
+            self.assert_finished(t)
+        self.assertEqual(waiting.test_events[-1]['status'], 'completed')
+        self.assertFalse(waiting._idle_reap)
+
+    def test_blocking_question_wait_does_not_consume_idle_budget(self):
+        waiting = self.new_bridge('question')
+        waiting.IDLE_RECEIVE_TIMEOUT_SECONDS = 0.05
+        thread = self.start(waiting)
+        self.assertTrue(waiting.test_question.wait(timeout=2))
+        # This is a delay in the test fixture, not the bridge wait loop.
+        self.assertFalse(threading.Event().wait(timeout=0.15))
+        self.assertIsNone(waiting.process.poll())
+        waiting.question_reply.put_nowait({'q': ['yes']})
+        self.assert_finished(thread)
+        self.assertEqual(waiting.test_events[-1]['status'], 'completed')
+        self.assertFalse(waiting._idle_reap)
+
+
+class ColdLedgerArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(close_wal_keeper, self.data)
+        self.addCleanup(teams._invalidate_cache)
+        self.now = time.time()
+        self.old = self.now - 40 * 86400
+        self.archive = self.data / 'teams-archive.sqlite3'
+
+    def seed(self, roots):
+        with closing(teams._open_db(self.data, write=True)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                for sid, state, updated, dates in roots:
+                    conn.execute('INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+                                 (sid, '{}', json.dumps(state), updated))
+                    conn.executemany(
+                        'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+                        'VALUES (?, ?, ?, ?, ?, ?)',
+                        [(sid, 'role_reply', 'lead', f'{sid} 历史 {i}', '{ "x": [1,2] }', date)
+                         for i, date in enumerate(dates)],
+                    )
+
+    def rows(self, path):
+        with closing(sqlite3.connect(path)) as conn:
+            return conn.execute('SELECT * FROM team_ledger ORDER BY seq').fetchall()
+
+    def archive_entries(self, **kwargs):
+        return teams.archive_cold_ledger_entries(data_dir=self.data, **kwargs)
+
+    def test_dry_run_and_retention_move_only_cold_old_rows_losslessly(self):
+        self.assertEqual(self.archive_entries(dry_run=True)['archived_rows'], 0)
+        self.assertFalse(teams._db_file(self.data).exists())
+        self.seed([
+            ('cold', {'status': 'idle', 'last_turn_outcome': 'completed'}, self.old, [self.old] * 5),
+            ('mixed', {'status': 'completed'}, self.old, [self.old, self.now, self.old, self.old]),
+            ('recent', {'status': 'idle'}, self.now, [self.old] * 4),
+            ('running', {'status': 'running'}, self.old, [self.old] * 4),
+            ('paused', {'status': 'paused_checkpoint'}, self.old, [self.old] * 4),
+            ('async', {'status': 'idle', 'last_turn_outcome': 'awaiting_async'}, self.old, [self.old] * 4),
+            ('checkpoint', {'status': 'idle', 'checkpoint': {'kind': 'human'}}, self.old, [self.old] * 4),
+        ])
+        source = teams._db_file(self.data)
+        before = self.rows(source)
+        stamp_before = teams.ledger_stamp('cold', self.data)
+        forecast = self.archive_entries(keep_recent_per_session=2, dry_run=True)
+        self.assertEqual(forecast, {
+            'archived_sessions': 2, 'archived_rows': 4, 'kept_rows': 5,
+            'archive_path': str(self.archive), 'dry_run': True,
+        })
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(self.rows(source), before)
+        self.assertEqual(teams.ledger_stamp('cold', self.data), stamp_before)
+
+        actual = self.archive_entries(keep_recent_per_session=2)
+        self.assertEqual(actual, dict(forecast, dry_run=False))
+        moved = self.rows(self.archive)
+        self.assertEqual(moved, before[:3] + before[5:6])
+        self.assertEqual(sorted(self.rows(source) + moved), before)
+        self.assertEqual(teams.ledger_stamp('cold', self.data).split(':')[2], '2')
+        self.assertEqual(self.archive_entries(keep_recent_per_session=2)['archived_rows'], 0)
+
+    def test_archive_commit_survives_source_delete_failure_and_retries(self):
+        self.seed([('cold', {'status': 'stopped'}, self.old, [self.old] * 4)])
+        source = teams._db_file(self.data)
+        before = self.rows(source)
+        with closing(teams._open_db(self.data, write=True)) as conn:
+            conn.execute("CREATE TRIGGER stop_delete BEFORE DELETE ON team_ledger "
+                         "BEGIN SELECT RAISE(ABORT, 'simulate interrupted cleanup'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'simulate interrupted cleanup'):
+            self.archive_entries(keep_recent_per_session=1)
+        self.assertEqual(self.rows(self.archive), before[:3])
+        self.assertEqual(self.rows(source), before)
+        with closing(teams._open_db(self.data, write=True)) as conn:
+            conn.execute('DROP TRIGGER stop_delete')
+        self.assertEqual(self.archive_entries(keep_recent_per_session=1)['archived_rows'], 3)
+        self.assertEqual(self.rows(self.archive), before[:3])
+        self.assertEqual(self.rows(source), before[3:])
+
+    def test_conflicting_archive_copy_and_symlink_cannot_delete_hot_rows(self):
+        self.seed([('cold', {'status': 'failed'}, self.old, [self.old] * 4)])
+        source = teams._db_file(self.data)
+        before = self.rows(source)
+        self.archive.symlink_to(source)
+        with self.assertRaises(PermissionError):
+            self.archive_entries(keep_recent_per_session=1)
+        self.assertEqual(self.rows(source), before)
+        self.archive.unlink()
+
+        self.archive_entries(keep_recent_per_session=1)
+        with closing(teams._open_db(self.data, write=True)) as conn:
+            conn.executemany('INSERT INTO team_ledger VALUES (?, ?, ?, ?, ?, ?, ?)', before[:3])
+        with closing(sqlite3.connect(self.archive)) as conn, conn:
+            conn.execute("UPDATE team_ledger SET text='conflict' WHERE seq=?", (before[0][0],))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, '源记录不一致'):
+            self.archive_entries(keep_recent_per_session=1)
+        self.assertEqual(self.rows(source), before)

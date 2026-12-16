@@ -2456,3 +2456,36 @@ PUT_ROUTES = [
     (lambda path: path == '/api/admin/update/settings', put_admin_update_settings),
     (lambda path: PEER_PROXY_RE.fullmatch(path), put_peer_proxy),
 ]
+
+
+_RUNTIME_METRICS_STARTED = time.monotonic()
+
+
+def get_runtime_metrics(self, path, match):
+    principal = self.current_principal()
+    if not principal.authenticated or principal.kind not in ('browser', 'local_tool', 'remote_device'):
+        self.send_json(403 if principal.authenticated else 401, {'error': 'forbidden'})
+        return
+    import resource
+    import sys
+    import threading
+    from tatai.core import teams
+    from tatai.core.transcript_cache import transcript_cache_stats
+    from tatai.storage.conn_pool import pool_stats
+    import antigravity_sessions
+    import app_server_bridge
+    def stats(target, method, *args):
+        fn = getattr(target, method, None)
+        return fn(*args) if callable(fn) else {}
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    self.send_json(200, dict(
+        pid=os.getpid(), uptime_seconds=max(0, time.monotonic() - _RUNTIME_METRICS_STARTED),
+        cpu_time_seconds=usage.ru_utime + usage.ru_stime,
+        maxrss_bytes=int(usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)),
+        thread_count=threading.active_count(), sessions_count=len(self.server.sessions),
+        caches=dict(transcripts=transcript_cache_stats(self.server), teams=stats(teams, 'cache_stats'),
+                    quota=stats(getattr(self.server, 'quota_usage', None), 'memory_stats'),
+                    antigravity=stats(antigravity_sessions, 'cache_stats')),
+        sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats')))
+
+GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))

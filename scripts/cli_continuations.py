@@ -90,16 +90,30 @@ def _is_sqlite_io_error(exc):
     return any(token in msg for token in _SQLITE_IO_ERRORS)
 
 
+def _pooled_readonly(path):
+    from tatai.storage.conn_pool import acquire_connection
+
+    def open_connection():
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3,
+                             isolation_level=None, check_same_thread=False)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            session_hosts._ensure_wal_keeper(path, harden_permissions=True)
+            return db
+        except BaseException:
+            db.close()
+            raise
+    return acquire_connection(path, readonly=True, mode_tag='continuation_outbox_read', open_fn=open_connection)
+
+
 def _readonly_rows(sql, params=()):
     path = session_hosts.DB
     if not path.is_file():
         return []
     try:
-        with closing(sqlite3.connect(str(path), timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
+        with closing(_pooled_readonly(path)) as db:
             rows = [dict(r) for r in db.execute(sql, params).fetchall()]
-        session_hosts._ensure_wal_keeper(path, harden_permissions=True)
         return rows
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
@@ -162,11 +176,8 @@ def _load_snapshot():
                 cont_rows = fetched
 
     try:
-        with closing(sqlite3.connect(str(path), timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
+        with closing(_pooled_readonly(path)) as db:
             _query_both(db)
-        session_hosts._ensure_wal_keeper(path, harden_permissions=True)
     except sqlite3.OperationalError as exc:
         if _is_sqlite_io_error(exc):
             try:

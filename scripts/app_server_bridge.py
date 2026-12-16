@@ -37,6 +37,16 @@ from tatai.core.prompts import BOARD_IMAGES_MARKER, image_prompt
 STOPPED_ERROR = "这条追问已在看板上停止，没有执行完"
 DENY_STOPPED_ERROR = "已在看板上拒绝这次操作并停止这一轮"
 CODEX_PROCESS_GONE_REASON = "Codex 进程已退出，请重新发起"
+MAX_CONCURRENT_APP_SERVERS = 6
+BRIDGE_SLOT_WAIT_TIMEOUT = 120.0
+IDLE_RECEIVE_TIMEOUT_SECONDS = 900.0
+
+# A counting semaphore and its process registry share one condition so slot
+# waiters can wake on either process exit or cancellation.
+_bridge_slots = threading.Condition()
+_active_bridges = {}
+_waiting_bridges = 0
+_reaped_idle_count = 0
 
 APPROVAL_METHODS = frozenset({
     "item/commandExecution/requestApproval",
@@ -50,6 +60,74 @@ LEGACY_APPROVAL_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"
 
 class BridgeError(Exception):
     pass
+
+
+class _ReceiveTimeout(BridgeError):
+    pass
+
+
+class _BridgeInterruptEvent(threading.Event):
+    def set(self):
+        super().set()
+        with _bridge_slots:
+            _bridge_slots.notify_all()
+
+
+class _ThreadReadyEvent(threading.Event):
+    """Startup callers abandon the launch when their readiness wait expires."""
+
+    def __init__(self, interrupted):
+        super().__init__()
+        self._interrupted = interrupted
+
+    def wait(self, timeout=None):
+        ready = super().wait(timeout)
+        if not ready:
+            self._interrupted.set()
+        return ready
+
+
+def _positive_env(name, default, parse):
+    try:
+        value = parse(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+    return value if value > 0 and (parse is int or math.isfinite(value)) else default
+
+
+def _bridge_limit():
+    return _positive_env("TOWER_MAX_CODEX_BRIDGES", MAX_CONCURRENT_APP_SERVERS, int)
+
+
+def _acquire_bridge_slot(bridge):
+    global _waiting_bridges
+    deadline = time.monotonic() + BRIDGE_SLOT_WAIT_TIMEOUT
+    with _bridge_slots:
+        _waiting_bridges += 1
+        try:
+            while not bridge.interrupt_requested.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BridgeError(f"Codex 并发已满，排队等待超过 {BRIDGE_SLOT_WAIT_TIMEOUT:g} 秒")
+                if len(_active_bridges) < _bridge_limit():
+                    _active_bridges[bridge] = None
+                    return
+                _bridge_slots.wait(timeout=remaining)
+            bridge._stopped_by_user = True
+            raise BridgeError(STOPPED_ERROR)
+        finally:
+            _waiting_bridges -= 1
+
+
+def bridge_runtime_stats():
+    with _bridge_slots:
+        return {
+            "active_count": len(_active_bridges),
+            "max_concurrent": _bridge_limit(),
+            "waiting_count": _waiting_bridges,
+            "active_pids": sorted(pid for pid in _active_bridges.values() if pid is not None),
+            "reaped_idle_count": _reaped_idle_count,
+        }
 
 
 def _read_aiden_gw_config():
@@ -937,6 +1015,7 @@ class AppServerBridge:
     DEFAULT_QUESTION_TIMEOUT = 3600.0
     INTERRUPT_COMPLETE_GRACE = 5.0
     TRANSIENT_TURN_RETRY_DELAYS = (3.0, 8.0)
+    IDLE_RECEIVE_TIMEOUT_SECONDS = IDLE_RECEIVE_TIMEOUT_SECONDS
 
     def __init__(
         self,
@@ -980,7 +1059,8 @@ class AppServerBridge:
         self.forked = False
         self.forked_from = None
         self.latest_agent_text = ""
-        self.thread_ready = threading.Event()
+        self.interrupt_requested = _BridgeInterruptEvent()
+        self.thread_ready = _ThreadReadyEvent(self.interrupt_requested)
         self.proceed = threading.Event()
         self.start_error = None
         self.prompt = prompt
@@ -998,7 +1078,8 @@ class AppServerBridge:
         self.next_id = 0
         self.completed = False
         self.active_turn_id = None
-        self.interrupt_requested = threading.Event()
+        self.last_activity_at = time.monotonic()
+        self._idle_reap = False
 
         self.untrusted_degraded = False
         self.degrade_notice = None
@@ -1230,18 +1311,24 @@ class AppServerBridge:
     def receive(self, timeout=60):
         deadline = time.monotonic() + timeout
         while True:
+            if self.start_params and not self.thread_ready.is_set() and self.interrupt_requested.is_set():
+                self._stopped_by_user = True
+                raise BridgeError(STOPPED_ERROR)
             if b"\n" in self.buffer:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 try:
-                    return json.loads(line)
+                    message = json.loads(line)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
+                self.last_activity_at = time.monotonic()
+                return message
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise BridgeError("等待 Codex App Server 响应超时")
+                raise _ReceiveTimeout("等待 Codex App Server 响应超时")
             with selectors.DefaultSelector() as selector:
                 selector.register(self.process.stdout, selectors.EVENT_READ)
-                if not selector.select(min(remaining, 0.25)):
+                exited = self.process.poll() is not None
+                if not selector.select(0 if exited else min(remaining, 0.5)):
                     if self.process.poll() is not None:
                         raise BridgeError("Codex App Server 已退出")
                     continue
@@ -1254,13 +1341,94 @@ class AppServerBridge:
         request_id = self._next_request_id()
         self.send({"id": request_id, "method": method, "params": params})
         while True:
-            message = self.receive(timeout=timeout)
+            try:
+                message = self.receive(timeout=timeout)
+            except _ReceiveTimeout:
+                if self._waiting_for_human():
+                    continue
+                raise
             if message.get("id") == request_id and "method" not in message:
                 if "error" in message:
                     error = message["error"]
                     raise BridgeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
                 return message.get("result", {})
             self.handle_message(message)
+            self.last_activity_at = time.monotonic()
+
+    def _waiting_for_human(self):
+        with self._open_lock:
+            has_open_approval = bool(self._open_approvals)
+        return has_open_approval or self.waiting_on_approval or bool(self.pending_questions())
+
+    def _start_process(self, cmd, **kwargs):
+        if self.interrupt_requested.is_set():
+            self._stopped_by_user = True
+            raise BridgeError(STOPPED_ERROR)
+        self.process = subprocess.Popen(cmd, **kwargs)
+        with _bridge_slots:
+            _active_bridges[self] = self.process.pid
+        if self.interrupt_requested.is_set():
+            self._stopped_by_user = True
+            raise BridgeError(STOPPED_ERROR)
+
+    def _stop_process_and_release(self):
+        global _reaped_idle_count
+        process = self.process
+        reaped = False
+        try:
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                process.kill()
+                            except ProcessLookupError:
+                                pass
+                            process.wait()
+                    reaped = True
+                finally:
+                    for stream in (process.stdin, process.stdout):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+        finally:
+            with _bridge_slots:
+                _active_bridges.pop(self, None)
+                if self._idle_reap and reaped:
+                    _reaped_idle_count += 1
+                _bridge_slots.notify_all()
+
+    def _interrupt_idle_turn(self):
+        """Send one best-effort interrupt without waiting on an unresponsive pipe."""
+        if not self.active_turn_id or not self._send_lock.acquire(blocking=False):
+            return
+        try:
+            if self.process.stdin is None:
+                return
+            self.next_id += 1
+            data = (json.dumps({
+                "id": self.next_id, "method": "turn/interrupt",
+                "params": {"threadId": self.task_id, "turnId": self.active_turn_id},
+            }) + "\n").encode()
+            fd = self.process.stdin.fileno()
+            blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+            try:
+                os.write(fd, data)
+            finally:
+                os.set_blocking(fd, blocking)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._send_lock.release()
 
     def _request_with_policy_fallback(self, method, build_params, timeout=60):
         try:
@@ -1440,6 +1608,8 @@ class AppServerBridge:
                         or (approval_id and entry.get("approval_id") == approval_id)
                     ):
                         matched.append(self._open_approvals.pop(rid))
+            if matched and not self._open_approvals:
+                self.waiting_on_approval = False
         if self.approval_store is not None:
             for entry in matched:
                 if entry.get("ticket_id"):
@@ -1621,6 +1791,9 @@ class AppServerBridge:
     def _answer_approval(self, rpc_id, resolution):
         with self._open_lock:
             entry = self._open_approvals.pop(rpc_id, None)
+            if entry is not None and not self._open_approvals:
+                self.waiting_on_approval = False
+                self.last_activity_at = time.monotonic()
         if entry is None:
             raise RuntimeError("权限请求已失效")
 
@@ -1803,6 +1976,10 @@ class AppServerBridge:
 
     def run(self):
         try:
+            _acquire_bridge_slot(self)
+            idle_timeout = _positive_env(
+                "TOWER_CODEX_BRIDGE_IDLE_TIMEOUT", self.IDLE_RECEIVE_TIMEOUT_SECONDS, float,
+            )
             codex = resolve_codex_cli()
             env = dict(os.environ)
             env["SESSION_BOARD_CLI_RUNNER"] = "1"
@@ -1820,7 +1997,7 @@ class AppServerBridge:
                 cmd.extend(["-c", 'model_provider="aiden_gw"'])
             cmd.extend(["app-server", "--listen", "stdio://"])
             with self.log_path.open("ab") as errors:
-                self.process = subprocess.Popen(
+                self._start_process(
                     cmd,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                     bufsize=0, close_fds=True, env=env,
@@ -1931,6 +2108,7 @@ class AppServerBridge:
                             child_task_id=self.task_id,
                         )
                     interrupt_sent_at = None
+                    self.last_activity_at = time.monotonic()
                     while not self.completed:
                         if self.interrupt_requested.is_set():
                             self.interrupt_requested.clear()
@@ -1947,18 +2125,29 @@ class AppServerBridge:
                                     break
                             else:
                                 break
+                        if (interrupt_sent_at is not None
+                                and time.monotonic() - interrupt_sent_at >= self.INTERRUPT_COMPLETE_GRACE):
+                            break
+                        waiting_for_human = self._waiting_for_human()
                         try:
-                            message = self.receive(timeout=0.25)
-                        except BridgeError as exc:
-                            if "响应超时" in str(exc):
-                                if (
-                                    interrupt_sent_at is not None
-                                    and (time.monotonic() - interrupt_sent_at) >= self.INTERRUPT_COMPLETE_GRACE
-                                ):
-                                    break
-                                continue
-                            raise
+                            message = self.receive(timeout=0.5)
+                        except _ReceiveTimeout:
+                            now = time.monotonic()
+                            if waiting_for_human or self._waiting_for_human():
+                                self.last_activity_at = now
+                            elif interrupt_sent_at is None and now - self.last_activity_at >= idle_timeout:
+                                self._idle_reap = True
+                                message = f"Codex 超过 {idle_timeout:g} 秒未返回消息，已停止本轮并回收进程，请重试"
+                                try:
+                                    errors.write(f"[Tower] {message}\n".encode())
+                                except OSError:
+                                    pass
+                                self._interrupt_idle_turn()
+                                raise BridgeError(message) from None
+                            continue
                         self.handle_message(message)
+                        # A blocking question can spend minutes inside the handler.
+                        self.last_activity_at = time.monotonic()
 
                     if (
                         self.turn_error
@@ -2053,34 +2242,22 @@ class AppServerBridge:
                     error=message[:1000],
                 )
         finally:
-            self._close_steers()
-            with self._question_lock:
-                self._pending_question = None
-            end_state = amodel.SUPERSEDED if self.completed else amodel.CANCELLED
-            end_reason = amodel.REASON_TURN_ENDED if self.completed else CODEX_PROCESS_GONE_REASON
-            self._close_open_approvals(end_state, end_reason)
-            if self.approval_store is not None and self.board_session_id:
-                self.approval_store.close_turn(
-                    self.board_session_id,
-                    self.active_turn_id,
-                    state=end_state,
-                    reason=end_reason,
-                )
-            if self.process is not None:
-                if self.process.poll() is None:
-                    self.process.terminate()
-                    try:
-                        self.process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        self.process.kill()
-                try:
-                    self.process.stdin.close()
-                except OSError:
-                    pass
-                try:
-                    self.process.stdout.close()
-                except OSError:
-                    pass
+            try:
+                self._close_steers()
+                with self._question_lock:
+                    self._pending_question = None
+                end_state = amodel.SUPERSEDED if self.completed else amodel.CANCELLED
+                end_reason = amodel.REASON_TURN_ENDED if self.completed else CODEX_PROCESS_GONE_REASON
+                self._close_open_approvals(end_state, end_reason)
+                if self.approval_store is not None and self.board_session_id:
+                    self.approval_store.close_turn(
+                        self.board_session_id,
+                        self.active_turn_id,
+                        state=end_state,
+                        reason=end_reason,
+                    )
+            finally:
+                self._stop_process_and_release()
 
     def start(self):
         threading.Thread(
@@ -2121,13 +2298,13 @@ def start_named_thread(start_params, name):
     """
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
-    process = subprocess.Popen(
-        [codex, "app-server", "--listen", "stdio://"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        bufsize=0, close_fds=True,
-    )
-    client.process = process
+    _acquire_bridge_slot(client)
     try:
+        client._start_process(
+            [codex, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, close_fds=True,
+        )
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"},
                                       "capabilities": {"experimentalApi": True}}, timeout=15)
         client.send({"method": "initialized", "params": {}})
@@ -2139,26 +2316,20 @@ def start_named_thread(start_params, name):
         client.request("thread/name/set", {"threadId": thread_id, "name": clean_name}, timeout=15)
         return thread
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-        process.stdin.close()
-        process.stdout.close()
+        client._stop_process_and_release()
 
 
 def query_app_server(requests, experimental=False, timeout=15):
     """Run short App Server requests in one temporary connection."""
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
-    process = subprocess.Popen(
-        [codex, "app-server", "--listen", "stdio://"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        bufsize=0, close_fds=True,
-    )
-    client.process = process
+    _acquire_bridge_slot(client)
     try:
+        client._start_process(
+            [codex, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, close_fds=True,
+        )
         capabilities = {"experimentalApi": True} if experimental else {}
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=timeout)
         client.send({"method": "initialized", "params": {}})
@@ -2170,10 +2341,4 @@ def query_app_server(requests, experimental=False, timeout=15):
                 results.append({"error": str(exc)})
         return results
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-        process.stdin.close()
-        process.stdout.close()
+        client._stop_process_and_release()
