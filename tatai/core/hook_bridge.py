@@ -18,6 +18,7 @@ import followup_outbox
 import session_hosts
 
 from tatai.core import archive_bridge, teams
+from tatai.core.prompts import WORKSPACE_PREFIX_RE, _WORKTREE_PREFIX_RE
 from tatai.core.write_attribution import is_readonly_shell_command
 
 INITIAL_ENTRY_TIMEOUT = 5.0
@@ -26,6 +27,12 @@ BLOCKING_TIMEOUT = 1.5
 JIT_ENTRY_TIMEOUT = 1.0
 
 _PROMPT_ENTRY_EVENTS = frozenset({'UserPromptSubmit', 'PreInvocation'})
+_BOARD_PROMPT_PREFIX_RE = re.compile(
+    r'(?:【看板(?:追问|新会话)】|<session-board-request>[A-Za-z0-9_-]{8,100}</session-board-request>'
+    r'|<session-board-interaction>.*?</session-board-interaction>)\s*',
+    re.DOTALL,
+)
+_WORKTREE_PREFIX_SEPARATOR_RE = re.compile(r'[ \t]*(?:\r?\n(?:[ \t]*\r?\n)?)?')
 _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
 _TURN_FIELDS = ('turn_id', 'prompt_id', 'execution_num')
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
@@ -268,6 +275,23 @@ def _root_native_candidates(provider, host_root, *, turn_native, root_task_nativ
             yield row.get('native_session_id')
 
 
+def _strip_hook_worktree_prefixes(prompt):
+    """Remove Worktree wrappers from the leading envelope sent to policy extensions."""
+    envelope = []
+    while prompt:
+        body = prompt.lstrip()
+        if worktree := _WORKTREE_PREFIX_RE.match(body):
+            separator = _WORKTREE_PREFIX_SEPARATOR_RE.match(body, worktree.end())
+            prompt = body[separator.end():]
+            continue
+        wrapper = _BOARD_PROMPT_PREFIX_RE.match(body) or WORKSPACE_PREFIX_RE.match(body)
+        if not wrapper:
+            break
+        envelope.append(prompt[:len(prompt) - len(body) + wrapper.end()])
+        prompt = body[wrapper.end():]
+    return ''.join(envelope) + prompt
+
+
 def _payload(board, event, provider, host_root):
     sid = event['session_id']
     team_root = (
@@ -373,6 +397,8 @@ def _payload(board, event, provider, host_root):
             followup.get('workflow_read_only')
             and followup.get('status') in {'starting', 'running', 'needs_approval'}
         )
+    if event['hook_event_name'] in _PROMPT_ENTRY_EVENTS and isinstance(payload['prompt'], str) and payload['prompt']:
+        payload['prompt'] = _strip_hook_worktree_prefixes(payload['prompt'])
     workflow_read_only = workflow_read_only or any(
         event.get(flag) is True for flag in ('enforce_workflow_read_only', 'workflow_read_only')
     )
