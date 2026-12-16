@@ -1401,11 +1401,14 @@ def get_messages(self, path, match):
             self.server, session_id, has_history=has_history,
             ledger_only=task is None, include_question_cards=include_question_cards,
         )
-        if (cached is not None and stamp == cached['content_stamp']
-                and since_int == cached['message_count'] and rev_param == str(cached['revision'])):
+        if (cached is not None and since_int == cached['message_count']
+                and rev_param == str(cached['revision'])):
             target = teams.resolve_single_model_target(session_id)
             if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
-                raw = cached['result']
+                # Outbox state is reconciled separately from the stored transcript.
+                snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
+                if snapshot_stamp == cached['content_stamp']:
+                    raw = cached['result']
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,

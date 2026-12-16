@@ -228,6 +228,75 @@ class TranscriptInstantCacheTests(unittest.TestCase):
         ledger.assert_called_once_with(ROOT)
         format_entries.assert_called_once()
 
+    def test_running_team_same_length_body_and_phase_changes_invalidate_revision(self):
+        task = self.add_task(ROOT, status='running', is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(ROOT, 'user', 'prompt')
+        teams.update_team_state(ROOT, status='running', active_worker_sid=WORKER, active_role_id='lead')
+        live = {'role': 'assistant', 'phase': 'commentary', 'text': 'draft A'}
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': [live]}):
+            initial = self.get_messages(ROOT)
+            self.assertEqual(initial['messages'][-1]['team_meta']['kind'], 'role_live')
+            self.assertGreater(initial['revision'], 0)
+            self.assertLess(initial['revision'], 2**53)
+            self.assertTrue(self.get_messages(ROOT, initial)['unchanged'])
+
+            live['text'] = 'draft B'
+            edited = self.get_messages(ROOT, initial)
+            self.assertEqual(edited['stamp'], initial['stamp'])
+            self.assertEqual(len(edited['messages']), len(initial['messages']))
+            self.assertNotEqual(edited['revision'], initial['revision'])
+            self.assertFalse(edited.get('unchanged', False))
+            self.assertEqual(edited['messages'][-1]['text'], 'draft B')
+
+            live['phase'] = 'final_answer'
+            phased = self.get_messages(ROOT, edited)
+            self.assertEqual(phased['stamp'], edited['stamp'])
+            self.assertNotEqual(phased['revision'], edited['revision'])
+            self.assertFalse(phased.get('unchanged', False))
+            self.assertEqual(phased['messages'][-1]['phase'], 'final_answer')
+
+        teams.append_ledger_entry(ROOT, 'role_reply', 'final B', role_id='lead')
+        teams.update_team_state(ROOT, status='completed')
+        task['status'] = 'completed'
+        finished = self.get_messages(ROOT, phased)
+        self.assertEqual(len(finished['messages']), len(phased['messages']))
+        self.assertNotEqual(finished['revision'], phased['revision'])
+        self.assertFalse(finished.get('unchanged', False))
+        self.assertEqual(finished['messages'][-1]['team_meta']['kind'], 'role_reply')
+        self.assertEqual(finished['messages'][-1]['text'], 'final B')
+
+    def test_team_snapshot_reuses_transcript_after_outbox_lands_and_expires_on_reply(self):
+        task = self.add_task(ROOT, is_team_root=True, status='idle')
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(ROOT, 'user', 'prompt')
+        warmed = self.get_messages(ROOT)
+        base_stamp = events.content_stamp(self.board, task, include_outbox=False)
+        self.assertEqual(warmed['stamp'], base_stamp)
+
+        # Model the race where the response stamp was sampled before landing,
+        # while the subsequent fast-path guard already sees no unlanded rows.
+        with patch.object(followup_outbox, 'session_stamp', return_value='1:10.000000:1234abcd'):
+            previous = dict(warmed, stamp=events.content_stamp(self.board, task))
+            self.assertTrue(previous['stamp'].startswith(base_stamp + ':o'))
+            self.assertFalse(followup_outbox.has_unlanded(ROOT))
+            with patch.object(routes, 'read_transcript', side_effect=AssertionError('snapshot cache missed')):
+                hit = self.get_messages(ROOT, previous)
+            self.assertTrue(hit['unchanged'])
+            self.assertEqual(hit['stamp'], previous['stamp'])
+            self.assertFalse(self.get_messages(ROOT, warmed).get('unchanged', False))
+
+            teams.append_ledger_entry(ROOT, 'role_reply', 'new answer', role_id='lead')
+            teams.update_team_state(ROOT, status='completed')
+            task['status'] = 'completed'
+            with patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read:
+                updated = self.get_messages(ROOT, previous)
+                read.assert_called_once()
+            self.assertFalse(updated.get('unchanged', False))
+            self.assertNotEqual(updated['stamp'], hit['stamp'])
+            self.assertNotEqual(updated['revision'], hit['revision'])
+            self.assertEqual(updated['messages'][-1]['text'], 'new answer')
+
     def test_candidates_prioritize_recent_completions_and_changed_stamps(self):
         current = {str(i): ('completed', 'a', i, False) for i in range(1, 9)}
         current['archived'] = ('completed', 'a', 20, True)

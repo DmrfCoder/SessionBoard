@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import inspect
+import json
 import logging
 import sqlite3
 import math
@@ -14065,8 +14066,15 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
         native_images.update(resolved_images)
     if not ledger_only:
         _reconcile_team_transcript(root_session_id, messages, enabled)
-    # A newly opened question can reveal a held message without changing the row count.
-    revision = len(entries) * 100 + len(messages) + live_question_count + int(delta.get('revision') or 0)
+    # The live tail can change without moving the ledger cursor or the message count.
+    # Keep the digest within JavaScript's safe integer range for browser round trips.
+    revision_input = (
+        entries[-1]['seq'] if entries else 0, len(entries), len(messages),
+        live_question_count, int(delta.get('revision') or 0),
+        enabled, st.get('status'), root_task.get('status'), messages,
+    )
+    revision_bytes = json.dumps(revision_input, sort_keys=True, separators=(',', ':')).encode('ascii')
+    revision = int(hashlib.sha1(revision_bytes).hexdigest()[:13], 16) or 1
     res = {'messages': messages, 'revision': revision}
     if not enabled:
         if delta.get('current_turn_metrics'):
