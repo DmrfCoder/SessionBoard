@@ -19873,15 +19873,38 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     });
     function remainingWatchTime(expiresAt, now) {
       const minutes = Math.ceil((expiresAt - now) / 60);
-      if (minutes <= 0) return "已到截止时间";
+      if (minutes <= 0) return "已到超时上限";
       const hours = Math.floor(minutes / 60);
-      return `剩余 ${hours ? hours + "h " : ""}${minutes % 60}m`;
+      const mins = minutes % 60;
+      return `距超时 ${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"}`;
     }
-    function watchDetails(watch, deadlines, budget) {
+    function nextWatchCheckTime(nextRunAt, now) {
+      const remaining = Math.ceil(nextRunAt - now);
+      if (remaining <= 0) return "即将复查";
+      if (remaining < 60) return `${remaining}s 后复查`;
+      const minutes = Math.ceil(remaining / 60), hours = Math.floor(minutes / 60), mins = minutes % 60;
+      return `${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"} 后复查`;
+    }
+    function watchDetails(watch, deadlines, budget, { showCadence = false } = {}) {
       const meta = watch.watch_meta ?? watch;
       const ids = meta.external_ids || [];
       const expiry = node("span");
       if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+      let cadence = null;
+      if (showCadence) {
+        if (watch.interval_seconds > 0) cadence = `${compactInterval(watch.interval_seconds)}检查`;
+        else if (watch.status === "active" && Number.isFinite(watch.next_run_at)) {
+          cadence = node("span");
+          deadlines.push([cadence, watch.next_run_at, "check"]);
+        }
+      }
+      const segments = [
+        cadence,
+        `已查 ${meta.check_count ?? 0} 次`,
+        watch.max_wakeups ? `唤醒 ${budget}/${watch.max_wakeups}` : null,
+        Number.isFinite(watch.expires_at) ? expiry : null
+      ].filter(Boolean);
+      const progress = segments.flatMap((segment, index) => index ? [" · ", segment] : [segment]);
       const extraIds = ids.length > 4 ? node(
         "details",
         { className: "async-watch-extra-ids" },
@@ -19893,20 +19916,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         "div",
         { className: "async-watch-info" },
         ids.length ? group(...ids.slice(0, 4).map((id) => watchTag(id)), extraIds) : null,
-        node(
-          "p",
-          { className: "async-watch-progress" },
-          `已查 ${meta.check_count ?? 0} 次`,
-          watch.max_wakeups ? ` · 预算 ${budget}/${watch.max_wakeups}` : null,
-          Number.isFinite(watch.expires_at) ? " · " : null,
-          expiry
-        ),
+        node("p", { className: "async-watch-progress", title: watch.mode === "predicate" || watch.interval_seconds > 0 ? "满足条件后会立刻唤醒会话并结束守望；「距超时」仅表示最长等待上限" : "到达复查时间后自动唤醒会话；「距超时」仅表示本链路最长等待上限" }, ...progress),
         excerpt ? node("p", { className: "async-watch-excerpt", text: excerpt }) : null
       );
     }
     function tickWatchDeadlines(deadlines, now = Date.now() / 1e3) {
-      for (const [label, expiresAt] of deadlines) {
-        const text = remainingWatchTime(expiresAt, now);
+      for (const [label, expiresAt, kind] of deadlines) {
+        const text = kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now);
         if (label.textContent !== text) label.textContent = text;
       }
     }
@@ -19968,7 +19984,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             watchTag(active ? "守望中" : "已暂停", active ? "watching" : "paused"),
             watch.stage ? watchTag(watch.stage) : null
           ),
-          watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),
+          watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, { showCadence: true }),
           actions,
           message
         );
