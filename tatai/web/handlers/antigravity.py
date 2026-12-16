@@ -1216,7 +1216,15 @@ class AntigravityHandlers:
             if force:
                 now = time.time()
                 antigravity_stops(self.server).pop(session_id, None)
-                antigravity_waits(self.server).drop_session(session_id, {'permission', 'question', 'standby'})
+                waits = antigravity_waits(self.server)
+                for ticket in waits.pending(session_id, 'question'):
+                    waits.resolve(
+                        session_id,
+                        'question',
+                        ticket['id'],
+                        {'__hook_output__': antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON)},
+                    )
+                waits.drop_session(session_id, {'permission', 'standby'})
                 started = task.pop('turn_started_at', None)
                 if isinstance(started, (int, float)):
                     task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -2085,6 +2093,8 @@ class AntigravityHandlers:
                 if kind == 'permission':
                     output = (antigravity_queue.auto_approve_tool_output() if result == 'allow'
                               else antigravity_queue.deny_tool_output('已在会话看板拒绝执行该命令'))
+                elif kind == 'question' and isinstance(result, dict) and isinstance(result.get('__hook_output__'), dict):
+                    output = result['__hook_output__']
                 else:
                     output = antigravity_queue.answer_question_output(ticket['detail'].get('questions'), result)
                 done = True

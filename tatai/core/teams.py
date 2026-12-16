@@ -2219,6 +2219,14 @@ def active_roles(team_config):
     return enabled or list(roles)
 
 
+def active_operator_role(team_config):
+    return next(
+        (role for role in active_roles(team_config)
+         if role['id'] in _OPERATOR_ROLE_IDS and role.get('enabled', True)),
+        None,
+    )
+
+
 def normalize_final_gate(raw):
     if not isinstance(raw, dict):
         return dict(DEFAULT_FINAL_GATE)
@@ -6676,6 +6684,16 @@ def build_worker_prompt_with_delta(
             f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )
+
+    if is_coordinator:
+        operator = active_operator_role(team_config)
+        if operator and role_spec['id'] not in _OPERATOR_ROLE_IDS:
+            mention = operator['mention']
+            parts.append(
+                '编队主控禁止直接调用浏览器工具。Tower 会在工具执行前硬拦截。'
+                f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
+                f' 委派给 @{mention}。'
+            )
 
     if is_coordinator and not suppress_acceptance_block:
         entry_review_id = entry_id if entry_id != coord_id else '2-2'

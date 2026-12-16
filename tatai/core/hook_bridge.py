@@ -59,6 +59,16 @@ _SHELL_TOOLS = frozenset({
 _READONLY_REASON = '当前为研发工作流只读阶段，禁止使用写入或命令执行工具。'
 _WORKER_FILE_REASON = '当前子角色处于只读核查模式，禁止修改、新建或删除文件。'
 _WORKER_SHELL_REASON = '当前子角色处于只读核查模式，禁止执行可能修改工作区或系统状态的命令。'
+_BROWSER_MCP_SERVERS = {
+    'chrome_devtools', 'chrome-devtools', 'playwright', 'puppeteer',
+    'claude-in-chrome', 'browser', 'browser-use', 'browser_use',
+}
+_BROWSER_TOOL_PREFIXES = tuple(
+    prefix
+    for server in _BROWSER_MCP_SERVERS
+    for prefix in (f'{server}/', f'mcp_{server.replace("-", "_")}_', f'mcp__{server}__')
+) + ('browser_', 'mcp_browser', 'mcp__browser')
+_BROWSER_TOOLS = {'open_browser_url', 'read_browser_page'}
 _COMMAND_INPUT_KEYS = ('CommandLine', 'commandLine', 'command', 'cmd', 'script')
 _SHELL_TOKEN = re.compile(
     r'''(?P<duplicate>[12]>&[12](?=$|[\s;&|<>]))'''
@@ -274,6 +284,20 @@ def _root_native_candidates(provider, host_root, *, turn_native, root_task_nativ
             yield row.get('native_session_id')
 
 
+def _is_browser_tool(tool_name, tool_input):
+    if not isinstance(tool_name, str):
+        return False
+    name = tool_name.strip().lower()
+    if name == 'call_mcp_tool':
+        if not isinstance(tool_input, dict):
+            return False
+        return any(
+            isinstance(server, str) and server.strip().lower() in _BROWSER_MCP_SERVERS
+            for server in (tool_input.get(key) for key in ('ServerName', 'server_name', 'serverName', 'server'))
+        )
+    return name in _BROWSER_TOOLS or name.startswith(_BROWSER_TOOL_PREFIXES)
+
+
 def _workspace_payload(board, event, payload, task_cwd):
     from tatai import paths
     from tatai.web.handlers import worktree
@@ -485,6 +509,10 @@ def _payload(board, event, provider, host_root):
             )
         ),
     )
+    operator = teams.active_operator_role(config)
+    if operator:
+        payload['team_operator_mention'] = operator['mention']
+        payload['team_operator_name'] = operator['name']
     if team and subagent:
         payload['archive_mode'] = 'read_only'
     elif team:
@@ -1253,7 +1281,19 @@ def request_policy(board, event, *, require_response=False):
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
     local_block = None
-    if name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
+    operator_mention = payload.get('team_operator_mention')
+    browser_block = (
+        name == 'PreToolUse' and payload['is_team_session'] and payload['is_coordinator']
+        and payload['team_role_id'] not in teams._OPERATOR_ROLE_IDS and operator_mention
+        and _is_browser_tool(payload['tool_name'], payload['tool_input'])
+    )
+    if browser_block:
+        local_block = (
+            '编队主控禁止直接调用浏览器工具。请使用 '
+            f'<tower-delegate to="{operator_mention}">浏览器操作任务</tower-delegate>'
+            f' 委派给 @{operator_mention}。'
+        )
+    elif name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
         local_block = _READONLY_REASON
     elif name == 'PreToolUse' and worker_read_only:
         if tool in _FILE_MUTATING_TOOLS:
@@ -1264,6 +1304,9 @@ def request_policy(board, event, *, require_response=False):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
     enforce = bool(enforce or local_block or fail_closed)
+    # This routing decision is local and must reach the host even if an extension is slow or denies for another reason.
+    if browser_block:
+        return {'block': local_block, 'enforced': enforce}
     prompt_entry = name in _PROMPT_ENTRY_EVENTS and not event.get('_legacy_question_reply')
     jit_event = _prompt_entry_event(payload['provider'])
     allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy

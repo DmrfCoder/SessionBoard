@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
+import antigravity_hook_dispatch
 import session_hosts
 from antigravity_followups import delivery_text
 from tatai import paths
@@ -1566,6 +1567,115 @@ class HookBridgeTests(unittest.TestCase):
         cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
         teams.enable_team_session(ROOT, cfg)
         return cfg
+
+    def test_team_coordinator_browser_tools_are_denied_in_each_host(self):
+        self._enable_tiered_team()
+        tools = (
+            ('call_mcp_tool', {'ServerName': 'chrome_devtools'}),
+            ('chrome_devtools/evaluate_script', {}),
+            ('mcp__chrome_devtools__evaluate_script', {}),
+            ('mcp__playwright__browser_click', {}),
+            ('browser_subagent', {}),
+        )
+        with patch.dict(os.environ, {'LARKAI_HOOK_BRIDGE_DISABLED': '1'}):
+            for provider in ('antigravity', 'claude', 'codex', 'trae'):
+                for role in ('2-2', '3-1'):
+                    teams.update_team_state(
+                        ROOT, status='running', active_role_id=role,
+                        active_role_is_coordinator=True, active_worker_sid=ROOT,
+                    )
+                    for name, args in tools:
+                        with self.subTest(provider=provider, role=role, tool=name):
+                            if provider == 'antigravity':
+                                with patch.object(session_hosts, 'register', return_value=ROOT):
+                                    event = antigravity_hook_dispatch.normalize({
+                                        'hookEventName': 'PreToolUse',
+                                        'conversationId': str(uuid.uuid4()),
+                                        'toolCall': {'name': name, 'args': args},
+                                    }, gemini_home=self.data)
+                            else:
+                                event = self.event('PreToolUse', provider=provider, tool_name=name, tool_input=args)
+                            policy = hook_bridge.request_policy(self.board, event)
+                            self.assertIs(policy.get('enforced'), True)
+                            reason = policy['block']
+                            self.assertIn('委派给 @operator', reason)
+                            self.assertIn('<tower-delegate to="operator">浏览器操作任务</tower-delegate>', reason)
+                            output = hook_bridge.merge_output(event, {'decision': 'allow'}, policy)
+                            if provider == 'antigravity':
+                                self.assertEqual(output, {'decision': 'deny', 'reason': reason})
+                            else:
+                                self.assertEqual(output, {'hookSpecificOutput': {
+                                    'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                    'permissionDecisionReason': reason,
+                                }})
+
+    def test_browser_tool_variants_and_non_browser_tools(self):
+        for key, server in (
+            ('ServerName', 'chrome_devtools'), ('server_name', 'chrome-devtools'),
+            ('serverName', 'playwright'), ('server', 'puppeteer'), ('server', 'claude-in-chrome'),
+            ('server', 'browser'), ('server', 'browser-use'), ('server', 'browser_use'),
+        ):
+            with self.subTest(key=key, server=server):
+                self.assertTrue(hook_bridge._is_browser_tool('call_mcp_tool', {key: server}))
+        for name in (
+            'chrome-devtools/click', 'mcp_chrome_devtools_click', 'mcp__chrome-devtools__click',
+            'playwright/click', 'mcp_playwright_click', 'puppeteer/click', 'mcp_puppeteer_click',
+            'mcp__puppeteer__click', 'claude-in-chrome/click', 'mcp__claude-in-chrome__click',
+            'mcp_claude_in_chrome_click', 'browser/click', 'mcp_browserNavigate', 'mcp_browser_use_click',
+            'mcp__browser__click', 'mcp__browser-use__click', 'open_browser_url', 'read_browser_page',
+        ):
+            with self.subTest(tool=name):
+                self.assertTrue(hook_bridge._is_browser_tool(name, None))
+
+        self._enable_tiered_team()
+        for name, args in (
+            ('search_web', {}), ('web_search', {}), ('web_fetch', {}), ('read_url_content', {}),
+            ('call_mcp_tool', {'ServerName': 'figma'}), ('call_mcp_tool', {'server': []}),
+            ('mcp__figma__browser_click', {}), ('Bash', {'command': 'pwd'}), ('Read', {}),
+        ):
+            with self.subTest(tool=name, args=args):
+                self.assertEqual(self.request('PreToolUse', tool_name=name, tool_input=args), {})
+
+    def test_browser_rule_skips_non_coordinators_and_inactive_teams(self):
+        cfg = self._enable_tiered_team()
+        tools = {'tool_name': 'chrome_devtools/evaluate_script'}
+        for fields in (
+            {'session_id': 'ordinary-session'},
+            {'team_role_id': 'operator', 'is_coordinator': True},
+            {'team_role_id': '2-1'},
+            {'team_role_id': '2-2#review', 'is_coordinator': True},
+            {'team_role_id': '3-1', 'is_coordinator': True, 'subagent': True},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.request('PreToolUse', **tools, **fields), {})
+        self.assertEqual(self.request('PostToolUse', **tools), {})
+        teams.disable_team_session(ROOT)
+        self.assertEqual(self.request('PreToolUse', **tools), {})
+
+        cfg['id'] = 'disabled-operator'
+        next(role for role in cfg['roles'] if role['id'] == 'operator')['enabled'] = False
+        teams.enable_team_session(ROOT, cfg)
+        self.assertEqual(self.request('PreToolUse', **tools), {})
+
+    def test_browser_rule_prompt_requires_active_operator_and_coordinator(self):
+        cfg = self._enable_tiered_team()
+        roles = {role['id']: role for role in cfg['roles']}
+        operator = roles['operator']
+        operator['mention'] = 'web-ops'
+        for role_id, coordinator, enabled, expected in (
+            ('2-2', True, True, True),
+            ('3-1', True, True, True),
+            ('operator', True, True, False),
+            ('3-1', False, True, False),
+            ('3-1', True, False, False),
+        ):
+            with self.subTest(role=role_id, coordinator=coordinator, operator_enabled=enabled):
+                operator['enabled'] = enabled
+                prompt, _ = teams.build_worker_prompt_with_delta(
+                    ROOT, cfg, roles[role_id], '查看页面', is_coordinator=coordinator,
+                )
+                self.assertEqual('编队主控禁止直接调用浏览器工具' in prompt, expected)
+                self.assertEqual('<tower-delegate to="web-ops">浏览器操作任务</tower-delegate>' in prompt, expected)
 
     def test_team_policy_resolves_archive_mode_and_honors_explicit_hook_metadata(self):
         self._enable_tiered_team()
