@@ -1478,16 +1478,20 @@ class FeishuService:
 
     def send_schedule_notice(self, job, run, *, auto_paused=False, quiet_silent=False, target_url=None) -> str:
         """Send a schedule result without allowing notification failures to stop the scheduler."""
+        if run.get('notify_status') == 'suppressed_handoff':
+            return 'suppressed_handoff'
         if quiet_silent:
             return 'suppressed_quiet'
         try:
             policy = job.get('notify_policy', 'always')
             status = run.get('status')
             paused = bool(auto_paused) or status == 'auto_paused'
-            error_result = status in ('failed', 'missed')
+            error_result = status in ('failed', 'missed') or run.get('watch_trigger') == 'expired'
             if policy == 'never':
                 return 'skipped'
             if not paused:
+                if job.get('job_kind') == 'async_watch' and status == 'succeeded' and not run.get('watch_trigger'):
+                    return 'skipped'
                 if policy == 'on_error' and not error_result:
                     return 'skipped'
                 if policy == 'on_trigger' and not (error_result or status == 'triggered'
@@ -1502,9 +1506,12 @@ class FeishuService:
             if channel is None:
                 return 'disabled'
             sid = run.get('target_session_id')
+            if job.get('job_kind') == 'async_watch':
+                sid = sid or job.get('created_by_session_id')
             data = {key: run.get(key) for key in ('status', 'scheduled_for', 'trigger_source',
-                    'duration_ms', 'exit_code', 'summary', 'error', 'stdout_tail', 'stderr_tail')}
+                    'duration_ms', 'exit_code', 'summary', 'error', 'stdout_tail', 'stderr_tail', 'watch_trigger')}
             data.update(job_id=job.get('job_id'), job_name=job.get('name'),
+                        job_kind=job.get('job_kind'), watch_meta=job.get('watch_meta'),
                         target_kind=job.get('target_kind'), next_run_at=job.get('next_run_at'),
                         session_id=sid, auto_paused=paused,
                         url=target_url if target_url is not None else

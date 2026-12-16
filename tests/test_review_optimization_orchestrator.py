@@ -236,7 +236,6 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
         (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')
 
         coord_calls = {'n': 0}
-        review_calls = []
 
         def fake_exec(role, full_prompt, instr):
             if role['id'] == '3-1':
@@ -260,13 +259,14 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
                 (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(max(0, limit)))\n', encoding='utf-8')
                 (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return True\n', encoding='utf-8')
                 return '两处缺陷均已修复。\nRan 6 tests OK', 'coder-1'
-            binding = role.get('worker_binding_role_id')
-            review_calls.append((binding, instr, full_prompt))
+            worker_sid = 'review-backfetch' if 'backfetch' in instr else 'review-maintainer'
             if 'recheck-' in instr or '第 2 轮复审' in full_prompt:
-                return '<tower-verdict status="PASS">复审通过</tower-verdict>', f'w-{binding}'
-            return f'<tower-verdict status="REVISE">请修复 {instr}</tower-verdict>', f'w-{binding}'
+                return '<tower-verdict status="PASS">复审通过</tower-verdict>', worker_sid
+            return f'<tower-verdict status="REVISE">请修复 {instr}</tower-verdict>', worker_sid
 
-        with patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
+        with patch.object(team_orchestrator, '_record_review_history_entry',
+                          wraps=team_orchestrator._record_review_history_entry) as record_review, \
+             patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
              patch.object(final_gate, 'should_run_final_gate', return_value=True), \
              patch.object(final_gate, 'evaluate', return_value={
                  'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
@@ -277,19 +277,20 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
                 turn_user_text='并行审查并复审', worker_executor=fake_exec, stop_event=Event(),
             )
         self.assertEqual(status, 'completed')
+        review_calls = [call for call in record_review.call_args_list if call.args[1] is not None]
         self.assertEqual(len(review_calls), 4)
         # Wave 2 reviews must match the exact distinct batch slot bindings from Wave 1.
         workers = (teams.get_team_session(root_sid) or {}).get('workers') or {}
-        wave2_by_scope = {
-            ('backfetch' if 'backfetch' in instr else 'maintainer'): binding
-            for binding, instr, _ in review_calls[2:]
+        wave1_by_scope = {
+            call.kwargs['scope_paths'][0]: call.args[2]['worker_binding_role_id'] for call in review_calls[:2]
         }
-        self.assertEqual(set(wave2_by_scope), {'backfetch', 'maintainer'})
-        self.assertNotEqual(wave2_by_scope['backfetch'], wave2_by_scope['maintainer'])
-        self.assertIn(wave2_by_scope['backfetch'], workers)
-        self.assertIn(wave2_by_scope['maintainer'], workers)
-        self.assertTrue(wave2_by_scope['backfetch'].endswith(':1'))
-        self.assertTrue(wave2_by_scope['maintainer'].endswith(':2'))
+        wave2_by_scope = {
+            call.kwargs['scope_paths'][0]: call.args[2]['worker_binding_role_id'] for call in review_calls[2:]
+        }
+        self.assertEqual(set(wave2_by_scope), {'src/backfetch.py', 'src/maintainer.py'})
+        self.assertEqual(len(set(wave2_by_scope.values())), 2)
+        self.assertTrue(set(wave2_by_scope.values()).issubset(workers))
+        self.assertEqual(wave2_by_scope, wave1_by_scope)
         rev_entries = [
             e for e in teams.list_ledger_entries(root_sid)
             if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-2'
@@ -1307,6 +1308,125 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             self.assertEqual(std_on_ctx['step_role']['host'], 'antigravity')
             self.assertEqual(std_on_ctx['step_role']['model'], 'gemini-4-neon-medium')
             self.assertFalse(std_on_ctx['step_role'].get('review_aiden_offloaded'))
+
+
+class PlanBOrchestrationFixesTests(_ReviewOptTestCase):
+    def test_collect_review_objective_evidence_strips_delegate_blocks(self):
+        root_sid = 'strip-delegate-evidence-root'
+        self._init_tiered_session(root_sid)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '修复并审查')
+        teams.append_ledger_entry(
+            root_sid,
+            'role_reply',
+            (
+                '改动后脚本语法检查通过，等待取证与审查。\n'
+                '<tower-delegate to="operator" mode="ops" parallel="false">\n'
+                '请执行浏览器截图并回报控制台输出。\n'
+                '</tower-delegate>\n'
+                '<tower-delegate to="2-2" mode="review" parallel="false">\n'
+                '结论格式：给出 PASS 或 REVISE。REVISE 只列阻塞问题。\n'
+                '</tower-delegate>'
+            ),
+            role_id='2-2',
+            meta={'permission_mode': 'write', 'is_coordinator': True, 'delegated_to': ['operator', '2-2']},
+        )
+        ev = team_orchestrator._collect_review_objective_evidence(root_sid, turn_start_seq)
+        self.assertIn('改动后脚本语法检查通过', ev)
+        self.assertNotIn('结论格式：给出 PASS 或 REVISE', ev)
+
+    def test_review_prompt_handles_fallback_diff_mode_and_visual_reviewer_skills(self):
+        root_sid = 'fallback-visual-review-root'
+        cfg, roles = self._init_tiered_session(root_sid)
+        ui_reviewer = {
+            'id': 'ui-reviewer',
+            'mention': 'ui-reviewer',
+            'name': '视觉审查官',
+            'host': 'claude',
+            'harness': 'cli',
+            'model': 'opus',
+            'effort': 'high',
+            'level': '1-2',
+            'permission_mode': 'read_only',
+            'review_gate': True,
+            'can_delegate': False,
+            'action_mode': 'review',
+            'prompt': '可调用 jofun-app、ui-ux-pro-max 技能作为审查标准。',
+        }
+        fallback_prompt, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            ui_reviewer,
+            '审查动画截图',
+            action_mode='review',
+            review_diff_context='本单变更文件列表（未获取 git diff，按归因路径汇总）：\n- pelican-yu7.html',
+            review_diff_truncated=False,
+            review_diff_mode='fallback',
+            review_round=1,
+        )
+        self.assertNotIn('严禁读取任何外部技能手册', fallback_prompt)
+        self.assertNotIn('工具读取收敛：差异包已完整包含本片改动', fallback_prompt)
+        self.assertIn('非 Git 差异兜底边界', fallback_prompt)
+
+        # Standard code reviewer still retains skill prohibition and complete-diff convergence when not fallback
+        code_reviewer = dict(roles['2-2'], action_mode='review', permission_mode='read_only', review_gate=True)
+        code_prompt, _ = teams.build_worker_prompt_with_delta(
+            root_sid,
+            cfg,
+            code_reviewer,
+            '审查代码',
+            action_mode='review',
+            review_diff_context='代码差异（git diff --function-context）：\n+return 1',
+            review_diff_truncated=False,
+            review_diff_mode='function_context',
+            review_round=1,
+        )
+        self.assertIn('严禁读取任何外部技能手册', code_prompt)
+        self.assertIn('工具读取收敛：差异包已完整包含本片改动', code_prompt)
+
+    def test_serial_delegation_short_circuits_downstream_on_failed_prerequisite(self):
+        self._init_git_repo()
+        root_sid = 'serial-short-circuit-root'
+        cfg, roles = self._init_tiered_session(root_sid, gate_enabled=False)
+        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '串行取证并审查')
+
+        calls = []
+        coord_prompts = []
+
+        def fake_exec(role, full_prompt, instr, **kwargs):
+            calls.append(role['id'])
+            if role['id'] == '3-1':
+                coord_prompts.append(instr)
+                if len(coord_prompts) == 1:
+                    return (
+                        '<tower-delegate to="operator" mode="ops" slice="浏览器截图" parallel="false">先截图</tower-delegate>'
+                        '<tower-delegate to="2-2" mode="review" slice="视觉审查" parallel="false">再审查</tower-delegate>'
+                    ), 'coord-1'
+                if len(coord_prompts) == 2:
+                    # After short-circuit, retry operator (now ok) + review
+                    return (
+                        '<tower-delegate to="operator" mode="ops" slice="复测截图" parallel="false">复测截图</tower-delegate>'
+                        '<tower-delegate to="2-2" mode="review" slice="复审" parallel="false">复审</tower-delegate>'
+                    ), 'coord-1'
+                return '复测与复审全部通过。', 'coord-1'
+            if role['id'] == 'operator':
+                if '复测截图' in instr:
+                    return '截图已完成。\n<tower-step-status>ok</tower-step-status>', 'op-1'
+                return '页面打开失败，未产出截图。\n<tower-step-status>failed</tower-step-status>', 'op-1'
+            if role['id'] == '2-2':
+                return '<tower-verdict status="PASS">复审通过</tower-verdict>', 'rev-1'
+            return 'ok', 'other-1'
+
+        status = team_orchestrator._run_dynamic_flow(
+            self.board, root_sid, cfg, roles['3-1'], '串行取证并审查',
+            user_goal='串行取证并审查', turn_start_seq=turn_start_seq,
+            turn_user_text='串行取证并审查', worker_executor=fake_exec, stop_event=Event(),
+        )
+        self.assertEqual(status, 'completed')
+        # First wave: 3-1 -> operator (failed) -> short-circuits 2-2 -> back to 3-1;
+        # Second wave: 3-1 -> operator (ok) -> 2-2 (PASS) -> 3-1 final
+        self.assertEqual(calls, ['3-1', 'operator', '3-1', 'operator', '2-2', '3-1'])
+        self.assertIn('串行委派已熔断', coord_prompts[1])
+        self.assertIn('@2-2（视觉审查）', coord_prompts[1])
 
 
 if __name__ == '__main__':

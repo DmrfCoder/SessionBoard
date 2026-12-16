@@ -48,8 +48,9 @@ class ProbeProtocolTests(unittest.TestCase):
         )
         self.assertEqual(parsed, {
             'command': 'printf ready', 'expect': 'change', 'label': '待办 > 2 且 < 10',
-            'baseline': 'jobs < 8', 'interval': 5, 'timeout': 3600, 'cmd_timeout': 20,
+            'baseline': 'jobs < 8', 'interval': 5, 'timeout': 300, 'cmd_timeout': 20,
         })
+        self.assertEqual(teams.parse_probe_directive(PROBE)['timeout'], 180)
         parsed = teams.parse_probe_directive('<tower-probe interval=900 timeout=-1 cmd_timeout=120>true</tower-probe>')
         self.assertEqual(tuple(parsed[k] for k in ('interval', 'timeout', 'cmd_timeout')), (300, 10, 60))
 

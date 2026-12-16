@@ -197,6 +197,8 @@ class DispatchIntentTests(unittest.TestCase):
                 stack.enter_context(patch.object(followups, f'{provider}_waits', return_value=waits))
                 stack.enter_context(patch.object(followups, 'effective_antigravity_transport', return_value='cli'))
                 stack.enter_context(patch.object(followups, 'read_transcript', return_value={'messages': []}))
+                watch_context = '\n\n<tower-async-watch-paused>守望已暂停</tower-async-watch-paused>'
+                pause = stack.enter_context(patch.object(followups, '_manual_watch_context', return_value=watch_context))
                 events = []
                 def notify(board, sid, group, answers, **metadata):
                     self.assertFalse(board.lock.locked())
@@ -219,8 +221,9 @@ class DispatchIntentTests(unittest.TestCase):
                 handler._handle_cli_host_followup(SID, provider)
                 self.assertEqual(events, ['notify', 'resolve'])
                 send.assert_called_once()
+                pause.assert_called_once_with(self.board, SID, None)
                 self.assertTrue(handler.send_json.call_args.args[1]['answered_question'])
-                self.assertIn('__direct_followup__', waits.poll(ticket['id'])['result'])
+                self.assertTrue(waits.poll(ticket['id'])['result']['__direct_followup__'].endswith(watch_context))
 
     def test_native_codex_card_and_chat_notify_only_after_success(self):
         for direct in (False, True):

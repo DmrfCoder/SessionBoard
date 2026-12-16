@@ -933,7 +933,7 @@ def notify_codex_sync_question_answer(board, session_id, question_group, cleaned
                                     provider='codex', delivery_channel='app_server_sync', source=source)
 
 
-def answer_codex_bridge_question(board, session_id, bridge, payload, *, source='board'):
+def answer_codex_bridge_question(board, session_id, bridge, payload, *, source='board', receipt_answers=None):
     """Observe both the blocking tool reply and asynchronous steer of an App Server question."""
     fn = bridge.answer_question
     try:
@@ -949,12 +949,13 @@ def answer_codex_bridge_question(board, session_id, bridge, payload, *, source='
         except Exception:
             pass  # The bridge still owns validation and settlement.
     result = fn(payload, before_sync_reply=lambda question, answers: notify_codex_sync_question_answer(
-        board, session_id, question, answers, source=source,
+        board, session_id, question, answers if receipt_answers is None else receipt_answers, source=source,
     )) if accepts_cb else fn(payload)
     if group and isinstance(result, dict) and result.get('ok') is True:
         channel = 'app_server_async' if group.get('kind') == 'async' else 'codex_app_native' if not accepts_cb else None
         if channel:
-            notify_question_answered(board, session_id, group, payload.get('answers'), provider='codex', delivery_channel=channel, source=source)
+            answers = payload.get('answers') if receipt_answers is None else receipt_answers
+            notify_question_answered(board, session_id, group, answers, provider='codex', delivery_channel=channel, source=source)
     return result
 
 

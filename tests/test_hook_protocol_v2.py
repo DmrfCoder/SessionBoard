@@ -283,10 +283,12 @@ class HookProtocolTests(unittest.TestCase):
         server = self.server(receive)
         self.register_extension('v1', server)
         self.register_extension('v2', server, protocol_version=2)
+        host_answer = '方案 B\n\n<tower-async-watch-paused>守望已暂停</tower-async-watch-paused>'
         self.assertTrue(hook_bridge.answer_codex_bridge_question(
-            self.board, SID, bridge, {'question_id': GROUP['id'], 'answers': {'q0': '方案 B'}},
+            self.board, SID, bridge, {'question_id': GROUP['id'], 'answers': {'q0': host_answer}},
+            receipt_answers={'q0': '方案 B'},
         )['ok'])
-        self.assertEqual(bridge.question_reply.get_nowait(), {'q0': ['方案 B']})
+        self.assertEqual(bridge.question_reply.get_nowait(), {'q0': [host_answer]})
         self.assertEqual([name for name, _ in delivered], ['v2', 'v1'])
         new, legacy = (body for _, body in delivered)
         self.assertEqual(new['protocol_version'], 2)
@@ -295,6 +297,7 @@ class HookProtocolTests(unittest.TestCase):
         self.assertFalse(new['turn']['is_new_user_turn'])
         self.assertEqual(legacy['hook_event_name'], 'UserPromptSubmit')
         self.assertIn('<send_user_message_question_reply>', legacy['prompt'])
+        self.assertNotIn('tower-async-watch-paused', legacy['prompt'])
         self.assertNotIn('question_reply', legacy)
 
     def test_async_codex_delivers_after_steer_to_v2_only(self):

@@ -963,6 +963,13 @@ def schedule_card(data):
                 else 'green' if status == 'succeeded' else 'grey')
     title = ('⚠️ 定时任务已自动暂停' if paused else '🚨 定时任务异常' if status == 'failed'
              else '⏰ 定时任务完成' if status == 'succeeded' else '⏰ 定时任务结果')
+    watch = data.get('job_kind') == 'async_watch'
+    if watch:
+        if data.get('watch_trigger') == 'expired':
+            title = '⏰ 异步守望到期兜底' if status == 'succeeded' else '🚨 异步守望到期兜底异常'
+            template = 'orange' if status == 'succeeded' else template
+        else:
+            title = title.replace('定时任务', '异步守望')
     name = clip(data.get('job_name') or data.get('name') or data.get('job_id'), 60)
     elements = []
     if paused:
@@ -981,6 +988,13 @@ def schedule_card(data):
         details.append('退出码：%s' % clip(str(data['exit_code']), 16))
     if details:
         elements.append(_plain(' · '.join(details), 100))
+    if watch:
+        meta = data.get('watch_meta') or {}
+        if meta.get('summary'):
+            elements.extend([_label('外部任务摘要'), _plain(meta['summary'], 400)])
+        external_ids = meta.get('external_ids') or []
+        if external_ids:
+            elements.extend([_label('外部任务 ID'), _plain('、'.join(external_ids), 350)])
     for key, label, limit in (('summary', '结果摘要', 600), ('error', '错误原因', 500),
                               ('stdout_tail', '标准输出尾部', 350), ('stderr_tail', '错误输出尾部', 350)):
         if data.get(key):

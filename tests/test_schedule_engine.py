@@ -200,7 +200,8 @@ class ScheduleEngineTests(unittest.TestCase):
         run = self.engine.trigger_now(job['job_id'])
         self.assertTrue(self.dispatch_event.wait(2))
         _, spec = self.dispatched[0]
-        self.assertIn(f'<tower-schedule-run job_id="{job["job_id"]}" run_id="{run["run_id"]}" spawn_depth="0">', spec['prompt'])
+        self.assertIn(f'<tower-schedule-run job_id="{job["job_id"]}" run_id="{run["run_id"]}" spawn_depth="0" '
+                      f'root_run_id="{run["run_id"]}" job_kind="schedule"', spec['prompt'])
         self.assertEqual(store.get_run(run['run_id'])['status'], 'running')
         self.assertEqual(len(self.board.notices), 0)
         self.assertTrue(self.engine.is_session_scheduled_active('s-1'))
@@ -561,6 +562,110 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual((result['status'], result['triggered_condition'], result['target_session_id']),
                          ('triggered', True, 's-1'))
         self.assertEqual(result['summary'], '本轮真实回复')
+
+    def predicate(self, content, **fields):
+        return self.script_job(content, target={
+            'condition': 'exit_zero',
+            'escalate_target': {'target_kind': 'session_followup',
+                                'target_config': {'session_id': 's-1', 'prompt': '拉取结果'}},
+        }, job_kind='async_watch', schedule_kind='interval', watch_meta={
+            'external_ids': ['TQS-42'], 'artifact_paths': ['result.csv'], 'next_action': '复用结果',
+            'summary': '两路查询', 'parent_job_id': 'parent-job', 'parent_run_id': 'parent-run',
+        }, **fields)
+
+    def test_watch_predicate_records_checks_then_completes_before_dispatch(self):
+        self.session()
+        job = self.predicate('print("尚未出数")\nraise SystemExit(1)\n')
+        jid = job['job_id']
+        self.assertEqual(job['interval_seconds'], 120)
+        first = self.engine.trigger_now(jid)
+        self.assertEqual(self.settled(first)['status'], 'succeeded')
+        self.assertEqual(store.get_job(jid)['watch_meta']['check_count'], 1)
+        self.assertEqual(self.dispatched, [])
+        store.write_managed_script(jid, 'py', 'import os\nprint("出数", os.environ["TOWER_SCHEDULE_PARENT_RUN_ID"])\n')
+        second = self.engine.trigger_now(jid)
+        self.assertTrue(self.dispatch_event.wait(2))
+        finished = store.get_job(jid)
+        self.assertEqual((finished['status'], finished['enabled'], finished['next_run_at'], finished['wakeup_count']),
+                         ('completed', False, None, 1))
+        self.assertEqual(finished['watch_meta']['check_count'], 2)
+        self.assertIn('出数 parent-run', finished['watch_meta']['last_check_excerpt'])
+        prompt = self.dispatched[0][1]['prompt']
+        for label in ('TQS-42', 'result.csv', '复用结果', '两路查询', job['root_run_id'],
+                      '严禁重复提交已有外部作业', 'parent_job_id="parent-job"', 'job_kind="async_watch"'):
+            self.assertIn(label, prompt)
+        self.complete()
+        self.assertEqual(self.settled(second)['watch_trigger'], 'ready')
+        with self.assertRaises(store.ScheduleValidationError):
+            self.engine.trigger_now(jid)
+
+    def test_expired_watch_wakes_once_even_when_misfire_policy_would_skip(self):
+        self.session()
+        job = self.predicate('raise AssertionError("过期不执行脚本")\n', ttl_seconds=60)
+        self.wall += 2000
+        self.mono += 2000
+        with patch.object(self.engine, '_run_script') as script:
+            run, = self.engine.tick_once()
+            self.assertTrue(self.dispatch_event.wait(2))
+            script.assert_not_called()
+        self.assertIn('已达截止时间，禁止继续续挂', self.dispatched[0][1]['prompt'])
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
+        self.complete()
+        self.assertEqual(self.settled(run)['watch_trigger'], 'expired')
+        self.assertEqual(self.engine.tick_once(), [])
+
+    def test_relay_last_budget_and_restart_of_pending_watch_callback(self):
+        self.session()
+        job = self.job(job_kind='async_watch', max_wakeups=1)
+        run = store.create_manual_run(job['job_id'], now=self.wall)
+        store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
+        self.engine.start()
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.assertIn('最后一次唤醒，禁止继续续挂', self.dispatched[0][1]['prompt'])
+        with self.assertRaisesRegex(store.ScheduleValidationError, '预算'):
+            self.job(job_kind='async_watch', root_run_id=job['root_run_id'])
+        self.complete()
+        self.assertEqual(self.settled(run)['watch_trigger'], 'relay')
+        self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 1)
+
+    def test_session_pool_saturation_does_not_block_scripts_or_their_escalations(self):
+        self.session()
+        engine = self.make_engine(max_workers=1)
+        session_run = engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        watch = self.predicate('print("就绪")\n')
+        watch_run = engine.trigger_now(watch['job_id'])
+        self.until(lambda: store.get_job(watch['job_id'])['status'] == 'completed')
+        independent = engine.trigger_now(self.script_job()['job_id'])
+        self.assertEqual(self.settled(independent)['status'], 'succeeded')
+        self.assertEqual(len(self.dispatched), 1)
+        self.complete()
+        self.settled(session_run)
+        self.until(lambda: len(self.dispatched) == 2)
+        self.complete()
+        self.assertEqual(self.settled(watch_run)['watch_trigger'], 'ready')
+
+    def test_new_single_model_watch_suppresses_completion_notice(self):
+        self.session()
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.wall += 1
+        self.job(job_kind='async_watch', watch_meta={'external_ids': ['42']})
+        self.complete()
+        final = self.settled(run)
+        self.assertEqual((final['status'], final['notify_status']), ('succeeded', 'suppressed_handoff'))
+        self.assertEqual(self.board.notices, [])
+
+    def test_team_handoff_suppresses_completion_notice(self):
+        self.session()
+        self.use_patch(engine_mod.teams, 'get_team_session',
+                       Mock(return_value={'state': {'status': 'idle', 'last_turn_outcome': 'awaiting_async'}}))
+        run = self.engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.complete(team_turn=True)
+        final = self.settled(run)
+        self.assertEqual((final['status'], final['notify_status']), ('succeeded', 'suppressed_handoff'))
+        self.assertEqual(self.board.notices, [])
 
     def test_script_symlink_refused_and_notification_exception_is_nonfatal(self):
         job = self.script_job()

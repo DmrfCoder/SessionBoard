@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,17 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from tatai import paths
 from tatai.core import team_orchestrator as orchestrator, teams
 from tatai.core.prompts import quoted_followup
+from tatai.core.schedule_engine import ScheduleEngine
 from tatai.web.handlers import worktree
 
 
-class TeamStickyMentionTests(unittest.TestCase):
+class TeamTurnSandbox:
     sid = '57c6999d-b166-4bdf-bc44-c079b8cf1020'
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        workspace = Path(temp.name) / 'workspace'
-        workspace.mkdir()
+        self.workspace = Path(temp.name) / 'workspace'
+        self.workspace.mkdir()
         patches = ExitStack()
         self.addCleanup(patches.close)
         patches.enter_context(patch.object(paths, 'DATA_DIR', Path(temp.name) / 'data'))
@@ -41,7 +43,7 @@ class TeamStickyMentionTests(unittest.TestCase):
         )
         self.board = Mock(lock=threading.RLock(), followups={}, _feishu_service=None, worktree_dispatch_lock=None,
                           _hook_policy_diagnostics=[],
-                          sessions={self.sid: {'cwd': str(workspace), 'provider': 'antigravity'}})
+                          sessions={self.sid: {'cwd': str(self.workspace), 'provider': 'antigravity'}})
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
 
     def state(self):
@@ -56,7 +58,8 @@ class TeamStickyMentionTests(unittest.TestCase):
             self.assertEqual(info['sticky_role_id'], sticky)
             self.assertEqual(info['sticky_role_mention'], mention or sticky)
 
-    def run_turn(self, prompt, expected_roles, *, executor=None, initial_role=None, **options):
+    def run_turn(self, prompt, expected_roles, *, executor=None, initial_role=None,
+                 expected_outcome='completed', scheduled=False, **options):
         entries = teams.list_ledger_entries(self.sid)
         before_seq = entries[-1]['seq'] if entries else 0
         worker = Mock(side_effect=executor) if executor else Mock(return_value=('已答复。', None))
@@ -71,12 +74,25 @@ class TeamStickyMentionTests(unittest.TestCase):
         thread_api = Mock(wraps=threading)
         thread_api.Thread.side_effect = run_inline
         with patch.object(orchestrator, 'threading', thread_api):
-            orchestrator.start_team_turn(self.board, self.sid, prompt=prompt, worker_executor=worker, **options)
+            if scheduled:
+                engine = ScheduleEngine(self.board)
+                start = orchestrator.start_team_turn
+                with patch.object(engine, '_metadata'), patch.object(
+                    orchestrator, 'start_team_turn',
+                    side_effect=lambda *args, **kwargs: start(*args, worker_executor=worker, **kwargs),
+                ):
+                    self.assertTrue(engine._start_team(
+                        SimpleNamespace(), self.sid, {'prompt': prompt}, prompt, 'schedule_watch_test',
+                    ))
+            else:
+                orchestrator.start_team_turn(self.board, self.sid, prompt=prompt, worker_executor=worker, **options)
         state = self.state()
-        self.assertEqual(state['last_turn_outcome'], 'completed', state.get('last_error'))
+        self.assertEqual(state['last_turn_outcome'], expected_outcome, state.get('last_error'))
         self.assertEqual([call.args[0]['id'] for call in worker.call_args_list], expected_roles)
         return [e for e in teams.list_ledger_entries(self.sid, after_seq=before_seq) if e['entry_kind'] == 'role_reply']
 
+
+class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
     def test_manual_switch_persists_until_user_mentions_entry_again(self):
         for prompt, target, sticky in (
             ('请解释配置。', '2-2', None),
@@ -103,15 +119,38 @@ class TeamStickyMentionTests(unittest.TestCase):
         self.assertFalse(replies[0]['meta'].get('session_rotated', False))
         self.assertEqual(teams.get_team_session(self.sid)['workers']['2-1']['worker_session_id'], worker_sid)
 
-    def test_auto_escalation_leaves_default_at_entry(self):
+    def test_active_escalation_persists_for_followups_and_scheduled_wake_until_explicit_reset(self):
         def executor(role, prompt, instruction):
             if role['id'] == '2-2':
                 return '<tower-delegate to="3-1" escalate="true">进一步解释接口</tower-delegate>', None
             return '架构师答复。', None
 
         self.run_turn('如何理解这个接口？', ['2-2', '3-1'], executor=executor)
+        self.check_public_default('3-1', '3-1')
+        self.run_turn('还有哪些参数？', ['3-1'], initial_role='3-1')
+        self.run_turn('异步守望已触发，请处理外部结果。', ['3-1'], initial_role='3-1', scheduled=True)
+        self.run_turn('@2-2 回到首接。', ['2-2'], initial_role='2-2')
         self.check_public_default('2-2')
-        self.run_turn('还有哪些参数？', ['2-2'], initial_role='2-2')
+        self.run_turn('这个参数怎么设置？', ['2-2'], initial_role='2-2')
+
+    def test_mechanical_escalation_persists_for_followups_and_can_be_reset(self):
+        def executor(role, prompt, instruction):
+            if role['id'] == '2-2':
+                return '<tower-spec>一线草稿</tower-spec>', None
+            return '架构师完成对现状的核对。', None
+
+        self.run_turn('梳理接口改造。', ['2-2', '3-1'], executor=executor)
+        self.check_public_default('3-1', '3-1')
+        self.run_turn('继续说明取舍。', ['3-1'], initial_role='3-1')
+        self.run_turn('@2-2 进入快答。', ['2-2'], initial_role='2-2')
+        self.check_public_default('2-2')
+
+    def test_legacy_proposal_owner_is_promoted_before_proposal_fields_are_cleared(self):
+        teams.update_team_state(self.sid, last_turn_was_proposal=True, last_design_coordinator_role_id='3-1')
+        self.run_turn('1、2都采纳', ['3-1'], initial_role='3-1')
+        self.check_public_default('3-1', '3-1')
+        self.assertFalse(self.state()['last_turn_was_proposal'])
+        self.assertIsNone(self.state()['last_design_coordinator_role_id'])
 
     def test_quoted_mention_keeps_reference_context(self):
         display = '@3-1 请解释上一条结论。'

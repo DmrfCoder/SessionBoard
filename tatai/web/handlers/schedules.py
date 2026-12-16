@@ -48,10 +48,18 @@ def _job_preview(job):
     if first is None:
         return []
     zone, _ = schedule_cron.resolve_timezone(job['timezone'])
-    return [
+    preview = [
         {'scheduled_for': first, 'local_iso': datetime.fromtimestamp(first, zone).isoformat()},
         *schedule_cron.preview_next_runs(job, now_ts=first, count=4),
     ]
+    expires_at = job.get('expires_at')
+    if expires_at is not None:
+        if job['schedule_kind'] == 'once':
+            return preview[:1]
+        preview = [item for item in preview if item['scheduled_for'] < expires_at]
+        if len(preview) < 5:
+            preview.append({'scheduled_for': expires_at, 'local_iso': datetime.fromtimestamp(expires_at, zone).isoformat()})
+    return preview
 
 
 def _preview(payload):
@@ -69,17 +77,30 @@ def _preview(payload):
     return {'next_runs': schedule_cron.preview_next_runs(spec, now_ts=now, count=count), 'timezone': spec['timezone']}
 
 
-def _inherit_spawn_depth(payload):
+def _inherit_spawn_depth(payload, board):
     sid = payload.get('created_by_session_id')
+    if sid is None and payload.get('job_kind') == 'async_watch':
+        config = payload.get('target_config')
+        if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
+            escalation = config.get('escalate_target')
+            config = escalation.get('target_config') if isinstance(escalation, dict) else None
+        if isinstance(config, dict):
+            sid = config.get('session_id')
     depth = payload.get('spawn_depth', 0)
     if not isinstance(sid, str) or not sid or type(depth) is not int or depth < 0:
-        return
+        return {}
+    with board.lock:
+        request_id = (board.followups.get(sid) or {}).get('client_request_id')
+    lineage = {}
     for run in schedule_store.list_running_runs():
-        if run['target_session_id'] == sid:
+        if run['target_session_id'] == sid and (not request_id or run['request_id'] == request_id):
             parent = schedule_store.get_job(run['job_id'])
             if parent is not None:
                 depth = max(depth, parent['spawn_depth'] + 1)
+                payload['root_run_id'] = parent['root_run_id'] or run['run_id']
+                lineage = {'parent_job_id': parent['job_id'], 'parent_run_id': run['run_id']}
     payload['spawn_depth'] = depth
+    return lineage
 
 
 class ScheduleHandlers:
@@ -114,7 +135,7 @@ class ScheduleHandlers:
 
     def get_schedule_jobs(self, path, match):
         with self._schedule_errors():
-            params = _query(self.path, 'session_id', 'status')
+            params = _query(self.path, 'session_id', 'status', 'job_kind', 'root_run_id')
             self.send_json(200, {
                 'jobs': schedule_store.list_jobs(**params),
                 'summary': schedule_store.summary_counts(),
@@ -124,8 +145,8 @@ class ScheduleHandlers:
     def post_schedule_job(self, path, match):
         with self._schedule_errors():
             payload = self._read_schedule_json(_MAX_JOB_BODY)
-            _inherit_spawn_depth(payload)
-            job = schedule_store.create_job(payload)
+            lineage = _inherit_spawn_depth(payload, self.server)
+            job = schedule_store.create_job(payload, **lineage)
             self._schedule_changed()
             self.send_json(201, {'job': job, 'next_runs': _job_preview(job)})
 

@@ -42,7 +42,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, hook_protocol, runtime_updater, worktree_integrator
+from tatai.core import archive_bridge, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -473,9 +473,26 @@ def _notify_board_changed(server):
         bump()
 
 
+def _serialize_session_watch(job):
+    """Small, stable public watch view; never expose scripts or continuation prompts."""
+    meta = job.get('watch_meta') or {}
+    view = {key: job.get(key) for key in (
+        'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
+    )}
+    view.update(mode=job.get('mode') or ('predicate' if job.get('target_kind') == 'script_check' else 'relay'),
+                wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
+                max_wakeups=job.get('max_wakeups', 6))
+    view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
+    view.update(external_ids=list(meta.get('external_ids') or []), check_count=meta.get('check_count', 0),
+                last_check_at=meta.get('last_check_at'),
+                last_check_excerpt=str(meta.get('last_check_excerpt') or '')[:240],
+                paused_reason=meta.get('paused_reason'), paused_by=meta.get('paused_by'))
+    return view
+
+
 def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False,
                           include_questions=False, slim=False, readonly=None, project_roots=None,
-                          antigravity_bridge_ready=None):
+                          antigravity_bridge_ready=None, include_watches=False):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -538,7 +555,17 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     question_views = []
     if not summaries:
         return []
+    watches = {}
+    if include_questions or include_watches:
+        try:
+            watches = schedule_store.list_watches_by_session(include_paused=True)
+        except Exception as exc:
+            _LOG.warning('Unable to load session watches (%s)', type(exc).__name__)
     for task in summaries:
+        # Rebuild from the authorized snapshot, including for share-guest views.
+        task.pop('async_watches', None)
+        if watches.get(task['session_id']):
+            task['async_watches'] = [_serialize_session_watch(job) for job in watches[task['session_id']]]
         if task.get('is_repo_integrator'):
             task['supports_mid_turn_followup'] = False
             task['content_stamp'] = content_stamp(
@@ -838,7 +865,7 @@ def _session_list_generation(server):
     wt_cache = getattr(server, '_worktree_snapshot_cache', None)
     wt_generation = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
     return (wt_generation, store.write_revision(), db_and_wal_signature(storage.db_path(store.data_dir)),
-            teams._db_fingerprint(teams._db_file()))
+            teams._db_fingerprint(teams._db_file()), db_and_wal_signature(paths.DATA_DIR / 'schedules.sqlite3'))
 
 
 def _session_list_inputs(server, include_known_computers):
@@ -864,7 +891,7 @@ def _session_list_inputs(server, include_known_computers):
     # metadata and runtime controls that may change without changing a transcript.
     fingerprint = sha256(repr((
         signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
-        generation[0], generation[-1], project_roots, agy_bridge_ready, payload,
+        generation[0], generation[-2:], project_roots, agy_bridge_ready, payload,
     )).encode('utf-8', errors='backslashreplace')).digest()
     return fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready, memory_stamp, generation
 

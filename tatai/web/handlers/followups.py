@@ -79,6 +79,37 @@ _GUEST_READONLY_GUIDANCE = (
 )
 
 
+def _pause_watches_for_manual_followup(board, sid):
+    from tatai.core.team_orchestrator import pause_associated_watches
+
+    jobs = pause_associated_watches(
+        board, sid, reason='用户手动追问，已自动暂停等待确认', paused_by='user_followup',
+    )
+    if not jobs:
+        return ''
+    details = []
+    for job in jobs:
+        meta = job['watch_meta']
+        details.append({
+            'job_id': job['job_id'], 'name': job['name'], 'external_ids': meta['external_ids'],
+            'check_count': meta['check_count'],
+        })
+    return (
+        '\n\n<tower-async-watch-paused>\n'
+        '用户发来追问，关联异步守望已暂停。下列 JSON 只记录守望信息。\n'
+        + json.dumps(details, ensure_ascii=False).replace('<', '\\u003c') +
+        '\n处理完用户追问后确认各守望的处置。已处理完毕时用 tower-schedule delete <job_id> 注销，'
+        '仍需继续等待时用 tower-schedule resume <job_id> 恢复。\n</tower-async-watch-paused>'
+    )
+
+
+def _manual_watch_context(board, sid, request_sid=None):
+    context = _pause_watches_for_manual_followup(board, sid)
+    if request_sid and request_sid != sid:
+        context += _pause_watches_for_manual_followup(board, request_sid)
+    return context
+
+
 def _decorate_guest_prompt(prompt, guest_name):
     label = (guest_name or '访客').strip() or '访客'
     prefix = f'[访客 · {label}]'
@@ -391,10 +422,12 @@ class FollowupHandlers:
             session_id = active_deploy_child(self.server, session_id) or session_id
         if teams.is_team_session(session_id):
             payload = {}
+            valid_payload = False
             try:
                 raw_payload = self.read_browser_json(1024)
                 if isinstance(raw_payload, dict):
                     payload = raw_payload
+                    valid_payload = True
             except PermissionError:
                 self.send_json(403, {'error': 'origin'})
                 return
@@ -407,18 +440,48 @@ class FollowupHandlers:
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'canceled': True, 'notice': '已取消停止请求。'})
                 return
-            res = team_orchestrator.interrupt_team_session(self.server, session_id, force=payload.get('force') is True)
+            res = team_orchestrator.interrupt_team_session(
+                self.server, session_id, force=payload.get('force') is True,
+                manual=valid_payload and self._guest_followup_context(session_id) is None,
+            )
             self.send_json(200, res)
             return
+        request_sid = session_id
         session_id = teams.resolve_single_model_target(session_id) or session_id
+
+        def pause_watches():
+            if self._guest_followup_context(request_sid) is not None:
+                return []
+            paused = team_orchestrator.pause_associated_watches(
+                self.server, session_id, reason=team_orchestrator._WATCH_STOP_REASON, paused_by='user_stop',
+            )
+            if request_sid != session_id:
+                paused += team_orchestrator.pause_associated_watches(
+                    self.server, request_sid, reason=team_orchestrator._WATCH_STOP_REASON, paused_by='user_stop',
+                )
+            return paused
+
         provider = session_hosts.owner(session_id)['provider']
-        if provider == 'claude':
-            self.handle_claude_stop(session_id)
-            return
-        if provider == 'antigravity':
-            self.handle_antigravity_stop(session_id)
+        if provider in {'claude', 'antigravity'}:
+            send = self.send_json
+
+            def send_stop(status, body):
+                if 200 <= status < 300 and body.get('ok') and not body.get('canceled'):
+                    pause_watches()
+                elif status == 409 and body.get('error') == '当前没有正在执行的任务' and pause_watches():
+                    status, body = 200, {'ok': True, 'notice': '已暂停关联异步守望。'}
+                send(status, body)
+
+            self.send_json = send_stop
+            try:
+                stop = self.handle_claude_stop if provider == 'claude' else self.handle_antigravity_stop
+                stop(session_id)
+            finally:
+                self.send_json = send
             return
         if provider == 'trae':
+            if self.valid_write_origin():
+                pause_watches()
             now = time.time()
             try:
                 session_hosts.close_open_turns(session_id)
@@ -455,15 +518,22 @@ class FollowupHandlers:
             self.send_json(404, {'error': '任务未被看板收录'})
             return
         expected = payload.get('turn_id')
+        if payload.get('cancel') is True:
+            self.send_json(409, {'error': '当前没有可取消的停止请求'})
+            return
         if _is_app_bridge(bridge):
             if isinstance(expected, str) and expected and turn_id and expected not in {turn_id, bridge.active_turn_id}:
                 self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
                 return
             if bridge.interrupt():
+                pause_watches()
                 if stop_req_id:
                     followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
                 self.send_json(202, {'ok': True, 'status': 'interrupting', 'notice': '正在停止当前 CLI 任务…'})
                 return
+        if status != 'running' and (not expected or expected == turn_id) and pause_watches():
+            self.send_json(200, {'ok': True, 'notice': '已暂停关联异步守望。'})
+            return
         if not isinstance(expected, str) or not expected:
             self.send_json(409, {'error': '页面缺少运行轮次，请刷新看板后重试'})
             return
@@ -473,6 +543,7 @@ class FollowupHandlers:
         if status != 'running' or not turn_id:
             self.send_json(409, {'error': '当前没有可中断的运行回合'})
             return
+        pause_watches()
         if origin == 'cli':
             self.send_json(409, {'error': CODEX_CLI_NATIVE_STOP_HINT})
             return
@@ -626,6 +697,7 @@ class FollowupHandlers:
             self.send_json(400, {'error': str(exc)})
             return
 
+        question += snapshot.get('paused_watch_prompt') or ''
         restating = snapshot.get('stage') == 'restating'
         req_prompt = make_confirmation_prompt(question) if restating else question
         send_prompt = req_prompt
@@ -748,6 +820,17 @@ class FollowupHandlers:
                         or fstate.get('confirmation_stage') == 'restating'):
                     self.send_json(409, {'error': '这条追问需要单独开启一轮，请等待当前任务结束'})
                     return
+            if not spec.get('guest_name') and not spec.get('workflow'):
+                context = _manual_watch_context(board, session_id, request_session_id)
+                if context:
+                    def attach_watch_context(item):
+                        item['paused_watch_prompt'] = (item.get('paused_watch_prompt') or '') + context
+                        for key in ('prompt', 'raw_prompt'):
+                            if isinstance(item.get(key), str):
+                                item[key] += context
+
+                    spec = update_queued_cli_followup(board, session_id, req_id, attach_watch_context)
+            if mid_turn:
                 in_flight[session_id] = req_id
                 bridge = fstate.get('bridge')
             else:
@@ -989,6 +1072,7 @@ class FollowupHandlers:
         sidecar_cwd = None
         sidecar_envelope = None
         resolved_q = False
+        paused_watch_prompt = ''
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
@@ -1026,9 +1110,12 @@ class FollowupHandlers:
                             live['resolving'] = True
                             claimed.append(live)
         if claimed:
-            direct_payload = {'__direct_followup__': question}
             group_for = antigravity_queue.question_group if provider == 'antigravity' else claude_queue.question_group
             try:
+                if not guest_ctx:
+                    paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
+                    question += paused_watch_prompt
+                direct_payload = {'__direct_followup__': question}
                 for ticket in claimed:
                     group = group_for(ticket)
                     direct_answers = {item['id']: intent_text for item in group['questions']}
@@ -1087,12 +1174,16 @@ class FollowupHandlers:
             if len(queued_followups_list(self.server, session_id)) >= MAX_QUEUED_FOLLOWUPS:
                 self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
                 return
+            confirmation = workflow is None and not guest_ctx and read_enabled(session_id)
+            if confirmation and pending_board_request(session_id):
+                self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                return
+            if workflow is None and not guest_ctx and not paused_watch_prompt:
+                paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
+                question += paused_watch_prompt
             stage = None
             request_prompt = question
-            if workflow is None and not guest_ctx and read_enabled(session_id):
-                if pending_board_request(session_id):
-                    self.send_json(409, {'error': '请先确认或取消上一次需求'})
-                    return
+            if confirmation:
                 request_prompt, stage = make_confirmation_prompt(question), 'restating'
                 begin_board_request(session_id, question)
             now = time.time()
@@ -1133,6 +1224,7 @@ class FollowupHandlers:
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
                     'intent_text': intent_text,
+                    'paused_watch_prompt': paused_watch_prompt,
                     'referenced_sessions': references,
                     'quote': quote,
                     'model': None,
@@ -1203,6 +1295,7 @@ class FollowupHandlers:
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
                     'intent_text': intent_text,
+                    'paused_watch_prompt': paused_watch_prompt,
                     'referenced_sessions': references,
                     'quote': quote,
                     'model': model,
@@ -1392,22 +1485,26 @@ class FollowupHandlers:
                 prompt = payload.get('prompt') or ''
                 image_ids = payload.get('image_ids', [])
                 if not isinstance(prompt, str):
-                    raise ValueError('prompt')
+                    raise ValueError('追问内容格式无效')
                 prompt = prompt.strip()
-                if not isinstance(image_ids, list) or len(image_ids) > 4 or any(not isinstance(x, str) for x in image_ids):
-                    raise ValueError('image_ids')
+                if (not isinstance(image_ids, list)
+                        or any(not isinstance(x, str) for x in image_ids)
+                        or len(set(image_ids)) != len(image_ids)):
+                    raise ValueError('图片参数格式无效')
+                if len(image_ids) > MAX_MESSAGE_IMAGES:
+                    raise ValueError(f'单次最多附 {MAX_MESSAGE_IMAGES} 张图片')
                 image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
                 resume_cp = bool(payload.get('resume_checkpoint'))
                 if not prompt and not image_paths and not resume_cp:
-                    raise ValueError('prompt')
+                    raise ValueError('请输入追问内容或附带图片')
                 if len(prompt) > MAX_PROMPT_CHARS:
-                    raise ValueError('prompt')
+                    raise ValueError(f'追问内容不能超过 {MAX_PROMPT_CHARS} 字')
                 intent_text = prompt
                 if guest_ctx and prompt:
                     prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
                 if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', request_id):
-                    raise ValueError('client_request_id')
+                    raise ValueError('请求标识格式无效')
                 quote = payload.get('quote')
                 effective_prompt = quoted_followup(prompt, quote)
                 if len(effective_prompt) > MAX_QUESTION_CHARS:
@@ -1433,6 +1530,13 @@ class FollowupHandlers:
                             or task.get('status') == 'running'
                             or team_orchestrator.is_team_run_active(session_id)
                         )
+                        if queued and len(pending) >= MAX_QUEUED_FOLLOWUPS:
+                            self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
+                            return
+                        paused_watch_prompt = ''
+                        if not guest_ctx and (prompt or image_paths):
+                            paused_watch_prompt = _pause_watches_for_manual_followup(self.server, session_id)
+                            effective_prompt += paused_watch_prompt
                         if not queued:
                             try:
                                 request_id = team_orchestrator.start_team_turn(
@@ -1458,6 +1562,7 @@ class FollowupHandlers:
                                 'prompt': effective_prompt,
                                 'clean_prompt': prompt,
                                 'intent_text': intent_text,
+                                'paused_watch_prompt': paused_watch_prompt,
                                 'referenced_sessions': references,
                                 'image_paths': [str(p) for p in image_paths],
                                 'image_ids': list(image_ids),
@@ -1487,7 +1592,12 @@ class FollowupHandlers:
             except SessionRefError as exc:
                 self.send_json(exc.status, {'error': exc.message})
             except ValueError as exc:
-                self.send_json(400, {'error': str(exc)[:300] or '无效的协同追问'})
+                msg = str(exc)[:300]
+                if msg == 'image id':
+                    msg = '图片标识格式无效'
+                elif msg == 'image missing':
+                    msg = '部分图片已失效，请重新上传后再试'
+                self.send_json(400, {'error': msg or '无效的协同追问'})
             except RuntimeError as exc:
                 self.send_json(409, {'error': str(exc)[:300]})
             except Exception as exc:
@@ -1702,10 +1812,8 @@ class FollowupHandlers:
                 if pending_board_request(session_id):
                     self.send_json(409, {'error': '请先确认或取消上一次需求'})
                     return
-                request_prompt = make_confirmation_prompt(request_question)
                 confirmation_stage = 'restating'
             else:
-                request_prompt = request_question
                 confirmation_stage = None
             with self.server.lock:
                 task = self.server.sessions.get(session_id)
@@ -1716,8 +1824,13 @@ class FollowupHandlers:
                 if not task or task.get('status') != 'completed' or (previous and previous['status'] in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}):
                     self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
                     return
+                if workflow is None and not guest_ctx:
+                    request_question += _manual_watch_context(self.server, session_id, request_session_id)
                 if confirmation_stage == 'restating':
+                    request_prompt = make_confirmation_prompt(request_question)
                     begin_board_request(session_id, request_question)
+                else:
+                    request_prompt = request_question
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
@@ -1757,6 +1870,7 @@ class FollowupHandlers:
             return
 
         launch_now = False
+        paused_watch_prompt = ''
         codex_direct_q = None
         codex_bridge_ref = None
         with self.server.lock:
@@ -1788,15 +1902,20 @@ class FollowupHandlers:
             answer_text = request_question if codex_bridge_ref is not None else (intent_text or request_question)
             ans_map = {str(q['id']): answer_text for q in codex_direct_q['questions'] if isinstance(q, dict) and q.get('id')}
             if ans_map:
+                if not guest_ctx:
+                    paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
                 ans_payload = {
                     'question_id': codex_direct_q.get('id'),
                     'turn_id': codex_direct_q.get('turn_id'),
-                    'answers': ans_map,
+                    'answers': {key: value + paused_watch_prompt for key, value in ans_map.items()},
                     'client_request_id': request_id,
                 }
                 try:
                     if codex_bridge_ref is not None:
-                        hook_bridge.answer_codex_bridge_question(self.server, session_id, codex_bridge_ref, ans_payload)
+                        receipt_answers = dict.fromkeys(ans_map, intent_text or request_question)
+                        hook_bridge.answer_codex_bridge_question(
+                            self.server, session_id, codex_bridge_ref, ans_payload, receipt_answers=receipt_answers,
+                        )
                         ans_ok = True
                     else:
                         ans_res = self.server.questions.answer(session_id, ans_payload)
@@ -1853,10 +1972,16 @@ class FollowupHandlers:
             if len(queued_followups_list(self.server, session_id)) >= MAX_QUEUED_FOLLOWUPS:
                 self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
                 return
-            if workflow is None and not guest_ctx and read_enabled(session_id):
-                if pending_board_request(session_id):
-                    self.send_json(409, {'error': '请先确认或取消上一次需求'})
-                    return
+            confirmation = workflow is None and not guest_ctx and read_enabled(session_id)
+            if confirmation and pending_board_request(session_id):
+                self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                return
+            if workflow is None and not guest_ctx:
+                paused_watch_prompt = paused_watch_prompt or _manual_watch_context(
+                    self.server, session_id, request_session_id,
+                )
+                request_question += paused_watch_prompt
+            if confirmation:
                 request_prompt = make_confirmation_prompt(request_question)
                 confirmation_stage = 'restating'
                 begin_board_request(session_id, request_question)
@@ -1875,6 +2000,7 @@ class FollowupHandlers:
                 'raw_prompt': request_prompt,
                 'clean_prompt': prompt,
                 'intent_text': intent_text,
+                'paused_watch_prompt': paused_watch_prompt,
                 'referenced_sessions': references,
                 'quote': quote,
                 'model': model,

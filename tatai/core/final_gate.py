@@ -412,9 +412,11 @@ def classify_gate_mode(team_cfg, turn_ctx):
 
 def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
     """Return the binary final gate mode (`'skip'` or `'light'`) and selection reason."""
+    ctx = turn_ctx or {}
+    if ctx.get('async_handoff_verified') is True:
+        return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
-    ctx = turn_ctx or {}
     has_delivery_activity = bool(
         ctx.get('has_delivery_activity')
         or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))

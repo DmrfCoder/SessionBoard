@@ -17,7 +17,7 @@ import session_hosts
 
 from scripts import claude_launch
 from tatai import paths
-from tatai.core import teams, worktree, worktree_guard, worktree_integrator, worktree_queue
+from tatai.core import schedule_store, teams, worktree, worktree_guard, worktree_integrator, worktree_queue
 from tatai.core.followup_state import queued_followups_list, session_busy
 from tatai.core.uploads import draft_images
 from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
@@ -1265,6 +1265,8 @@ def _classify_auto_merge_turn(board, sid, *, inputs=None):
         outcome = state.get('last_turn_outcome')
         if status == 'running' or worktree_integrator._active_service_restart_checkpoint(state):
             return 'running', None
+        if outcome == 'awaiting_async':
+            return 'waiting_input', None
         is_fuse_warning = 'fuse_warning' in {status, outcome}
         team_err = state.get('last_error')
         gate_err = isinstance(team_err, str) and team_err.startswith('终验门禁')
@@ -1301,6 +1303,12 @@ def _classify_auto_merge_turn(board, sid, *, inputs=None):
             or followup.get('status') in _FOLLOWUP_RUNNING):
         return 'running', None
     if task.get('status') != 'completed' or task.get('status_pending'):
+        return 'waiting_input', None
+    try:
+        if schedule_store.has_active_watch(sid):
+            return 'waiting_input', None
+    except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+        _LOG.warning('Unable to verify async watches for Worktree session %s', sid, exc_info=True)
         return 'waiting_input', None
     approvals = getattr(board, 'approvals', None)
     cached_questions = getattr(getattr(board, 'questions', None), 'cache', {}).get(sid)

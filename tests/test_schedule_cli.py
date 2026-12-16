@@ -123,5 +123,88 @@ class ScheduleCliTests(unittest.TestCase):
             skills.append((plugin/'skills/tower-schedule/SKILL.md').read_bytes())
         self.assertEqual(skills[0],skills[1]);self.assertEqual(skills[0],skills[2])
 
+    def watch_request(self, *options, **env):
+        with patch.dict(os.environ, env, clear=True):
+            return cli.command_request(cli.parser().parse_args(['watch', *options]))
+
+    def test_watch_predicate_defaults_and_overrides(self):
+        script = self.folder / 'check.py'
+        script.write_text('print("ready")')
+        method, path, data = self.watch_request('--script-file', str(script), '--session-id', 'original',
+            '--prompt', '拉取已有作业', '--summary', '等待结果', '--external-ids', ' a,b,a, ,b ',
+            '--artifact-paths', ' /tmp/a, ,/tmp/b ', '--stage', 'query', '--next-action', 'fetch', '--dedupe-key', 'query')
+        self.assertEqual((method, path), ('POST', '/api/schedules'))
+        self.assertEqual((data['job_kind'], data['target_kind'], data['schedule_kind']), ('async_watch', 'script_check', 'interval'))
+        self.assertEqual((data['interval_seconds'], data['ttl_seconds'], data['max_wakeups']), (120, 14400, 6))
+        config = data['target_config']
+        self.assertEqual((config['script_type'], config['condition']), ('py', 'exit_zero'))
+        self.assertNotIn('session_id', config)
+        self.assertEqual(config['escalate_target'], {'target_kind': 'session_followup', 'target_config': {'session_id': 'original', 'prompt': '拉取已有作业'}})
+        self.assertEqual(data['watch_meta']['external_ids'], ['a', 'b'])
+        self.assertEqual(data['watch_meta']['artifact_paths'], ['/tmp/a', '/tmp/b'])
+        _, _, data = self.watch_request('--script-type', 'sh', '--session-id', 's', '--prompt', 'p', '--every', '5m',
+            '--condition', 'stdout_regex', '--pattern', 'ready', '--timeout-seconds', '10', '--cwd', '/tmp', '--ttl', '2h', '--max-wakeups', '4')
+        self.assertEqual((data['interval_seconds'], data['ttl_seconds'], data['max_wakeups']), (300, 7200, 4))
+        self.assertEqual(data['target_config']['pattern'], 'ready')
+        self.assertEqual(data['target_config']['timeout_seconds'], 10)
+        self.assertEqual(data['target_config']['cwd'], '/tmp')
+        _, _, data = self.watch_request('--json', json.dumps({'script_content': 'exit 0',
+            'target_config': {'script_type': 'sh', 'escalate_target': {'target_kind': 'session_followup',
+                'target_config': {'session_id': 's', 'prompt': 'p'}}}}))
+        self.assertEqual(data['interval_seconds'], 120)
+        self.assertEqual(data['target_config']['condition'], 'exit_zero')
+
+    def test_watch_relay_json_and_causal_inheritance(self):
+        raw = {'spawn_depth': 8, 'root_run_id': 'json-root', 'ttl_seconds': 3600,
+               'max_wakeups': 3, 'watch_meta': {'parent_job_id': 'wrong'},
+               'target_config': {'session_id': 's', 'prompt': 'p'}}
+        method, path, data = self.watch_request('--json', json.dumps(raw), '--in', '10m', '--root-run-id', 'explicit',
+            TOWER_SCHEDULE_ROOT_RUN_ID='chain', TOWER_SCHEDULE_SPAWN_DEPTH='2',
+            TOWER_SCHEDULE_JOB_ID=JOB, TOWER_SCHEDULE_RUN_ID='srun_0123456789abcdef')
+        self.assertEqual((method, path), ('POST', '/api/schedules'))
+        self.assertEqual((data['target_kind'], data['schedule_kind'], data['delay_seconds']), ('session_followup', 'once', 600))
+        self.assertEqual((data['root_run_id'], data['spawn_depth']), ('chain', 8))
+        self.assertEqual((data['ttl_seconds'], data['max_wakeups']), (3600, 3))
+        self.assertEqual(data['watch_meta']['parent_job_id'], JOB)
+        self.assertEqual(data['watch_meta']['parent_run_id'], 'srun_0123456789abcdef')
+        p = self.folder / 'watch.json'; p.write_text(json.dumps(raw))
+        _, _, data = self.watch_request('--json-file', str(p), '--at', '2030-01-01T00:00:00Z', '--root-run-id', 'explicit')
+        self.assertEqual(data['root_run_id'], 'explicit')
+        _, _, data = self.watch_request('--json', json.dumps(raw), '--in', '1m', '--spawn-depth', '1', TOWER_SCHEDULE_SPAWN_DEPTH='4')
+        self.assertEqual(data['spawn_depth'], 4)
+
+    def test_watch_invalid_modes_and_budgets(self):
+        for options in ([], ['--every', '2m'], ['--in', '2m', '--target-kind', 'new_session'],
+                        ['--in', '2m', '--ttl', '30s'], ['--in', '2m', '--ttl', '2d'],
+                        ['--in', '2m', '--max-wakeups', '0'], ['--in', '2m', '--max-wakeups', '21'],
+                        ['--script-type', 'py', '--in', '1m'], ['--in', '1m', '--json', '{"watch_meta":[]}']):
+            with self.subTest(options=options), self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, '--session-id', 's', '--prompt', 'p')
+
+    def test_watch_receipt_and_list_filters(self):
+        self.response['job'].update(root_run_id='chain', expires_at=1700014400)
+        code, out, _ = self.run_cli('watch', '--in', '2m', '--session-id', 's', '--prompt', 'p')
+        self.assertEqual(code, 0)
+        for key in ('job_id', 'root_run_id', 'next_run_at', 'expires_at'):
+            self.assertIn(key + '=', out)
+        code, out, _ = self.run_cli('watch', '--in', '2m', '--session-id', 's', '--prompt', 'p', '--format', 'json')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['job']['job_id'], JOB)
+        valid = dict(self.response['job'])
+        for key, value in (('job_id', 'bad'), ('next_run_at', None), ('next_run_at', True),
+                           ('expires_at', float('inf')), ('expires_at', float('nan')), ('expires_at', False)):
+            self.response = {'job': dict(valid, **{key: value})}
+            with self.subTest(key=key, value=value):
+                self.assertEqual(self.run_cli('watch', '--in', '2m', '--session-id', 's', '--prompt', 'p', '--format', 'json')[0], 1)
+        self.response = {'job': {k: v for k, v in valid.items() if k != 'expires_at'}}
+        self.assertEqual(self.run_cli('watch', '--in', '2m', '--session-id', 's', '--prompt', 'p')[0], 1)
+        self.assertEqual(self.run_cli('list', '--job-kind', 'async_watch', '--root-run-id', 'chain')[0], 0)
+        self.assertEqual(self.calls[-1][1], '/api/schedules?job_kind=async_watch&root_run_id=chain')
+
+    def test_exit_zero_available_for_create_and_update(self):
+        for command, options in (('create', []), ('update', [JOB])):
+            args = cli.parser().parse_args([command, *options, '--condition', 'exit_zero'])
+            self.assertEqual(cli.command_request(args)[2]['target_config']['condition'], 'exit_zero')
+
 
 if __name__=='__main__':unittest.main()
