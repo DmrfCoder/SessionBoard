@@ -209,6 +209,20 @@ test('mobile worktree detail folds into top disclosure except integrator and wai
   assert.equal(toggle.firstElementChild.textContent, '信息');
 
   delete worktree.dataset.waiting;
+  const watches = add(detail, 'detail-watches');
+  watches.matchesForTest = {'.async-watch-tag[data-tone="watching"]': {}};
+  mutate(detail, 'childList');
+  assert.match(toggle.getAttribute('aria-controls'), /\bdetail-watches\b/);
+  assert.equal(toggle.firstElementChild.textContent, '守望中');
+  assert.equal(toggle.dataset.tone, 'watching');
+
+  watches.matchesForTest = {};
+  mutate(watches, 'childList');
+  assert.equal(toggle.firstElementChild.textContent, '守望已暂停');
+  assert.equal(toggle.dataset.tone, 'paused');
+
+  watches.hidden = true;
+  mutate(watches, 'attributes', 'hidden');
   const flow = add(detail, 'team-flow-bar');
   flow.dataset.tone = 'running';
   mutate(detail, 'childList');

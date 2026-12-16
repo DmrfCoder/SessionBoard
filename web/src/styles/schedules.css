@@ -201,6 +201,8 @@
   max-block-size: min(240px, 30dvh);
   overflow: auto;
   padding: 6px clamp(8px, 2vw, 20px);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
 .detail-watches[hidden], .tatai-share-guest .detail-watches { display: none }
 .detail-watch-card {
