@@ -283,7 +283,7 @@ class AntigravityQuestionAnsweredTests(unittest.TestCase):
         self.assertEqual(events[-1]['prompt'], envelope)
         self.assertEqual(events[-1]['turn']['turn_id'], second['turn']['turn_id'])
 
-    def test_native_input_cannot_be_reclaimed_by_an_older_app_dispatch(self):
+    def test_running_app_dispatch_establishes_missing_baseline_then_yields_to_native_input(self):
         events = self.capture_policy_events()
         native_input = '<USER_REQUEST>原生首轮</USER_REQUEST>'
         sid = self.hook('PreInvocation', lastUserInput=native_input, executionNum=1)['session_id']
@@ -293,11 +293,15 @@ class AntigravityQuestionAnsweredTests(unittest.TestCase):
                                                    request_id=request_id, raw_text=text,
                                                    delivered_prompt=delivery_text(text, request_id))
         with self.board.lock:
+            self.board.sessions[sid].pop('_last_hook_raw_input_fp', None)
             self.board.followups[sid] = dict(provider='antigravity', transport='app_sidecar', status='running',
                                              client_request_id='req_regular_1', mid_turn_request_ids=['req_mid_turn_2'])
         self.hook('PreInvocation', lastUserInput=native_input, executionNum=2)
         self.assertEqual(events[-1]['user_input']['request_id'], 'req_mid_turn_2')
         self.assertEqual(events[-1]['user_input']['text'], '1')
+        self.assertEqual(events[-1]['user_input']['resolution'], 'registry_request_id')
+        self.assertEqual(self.board.sessions[sid]['_last_hook_raw_input_fp'],
+                         hook_protocol.prompt_fingerprint(native_input))
 
         new_native_input = '<USER_REQUEST>桌面上的新发言</USER_REQUEST>'
         for invocation in (1, 2):
@@ -311,6 +315,48 @@ class AntigravityQuestionAnsweredTests(unittest.TestCase):
         self.hook('PreInvocation', lastUserInput='<USER_REQUEST>结束后从桌面发言</USER_REQUEST>', executionNum=4)
         self.assertEqual(events[-1]['user_input']['resolution'], 'host_native')
         self.assertEqual(events[-1]['user_input']['text'], '结束后从桌面发言')
+
+    def test_native_desktop_mid_turn_restores_frozen_input_until_stop(self):
+        set_antigravity_transport_mode('app', self.data)
+        self.app_ready()
+        events = self.capture_policy_events()
+        native_input = '<USER_REQUEST>原生首轮</USER_REQUEST>'
+        sid = self.hook('PreInvocation', lastUserInput=native_input, executionNum=1)['session_id']
+        original_turn = events[-1]['turn']['turn_id']
+        request_id = 'req_native_mid_turn'
+        self.assertNotIn(sid, self.board.followups)
+        path = f'/api/sessions/{sid}/followup'
+        with patch.object(followups, 'direct_bridge_available', return_value=True):
+            status, response = self.browser('POST', path, {
+                'prompt': '插话原文', 'client_request_id': request_id,
+            })
+        self.assertEqual(status, 202, response)
+        self.assertTrue(response['queued'])
+
+        with patch.object(followups, 'antigravity_mid_turn_bridge_ready', return_value=True), \
+                patch.object(app, 'direct_bridge_available', return_value=True), \
+                patch.object(app, 'run_direct_agentapi_job', return_value={'ok': True}) as send:
+            status, response = self.browser('POST', path, {'send_now': request_id})
+        self.assertEqual(status, 200, response)
+        self.assertTrue(response['mid_turn'])
+        send.assert_called_once()
+        self.assertEqual(self.board.sessions[sid]['_mid_turn_request_id'], request_id)
+        self.assertNotIn(sid, self.board.followups)
+
+        self.hook('PreInvocation', lastUserInput=native_input, executionNum=1, invocationNum=2)
+        mid_turn = events[-1]
+        self.assertEqual(mid_turn['user_input']['request_id'], request_id)
+        self.assertEqual(mid_turn['user_input']['text'], '插话原文')
+        self.assertEqual(mid_turn['user_input']['resolution'], 'registry_request_id')
+        self.assertTrue(mid_turn['turn']['is_new_user_turn'])
+        self.assertNotEqual(mid_turn['turn']['turn_id'], original_turn)
+
+        self.hook('Stop', lastUserInput=native_input, executionNum=1)
+        self.assertNotIn('_mid_turn_request_id', self.board.sessions[sid])
+        self.hook('PreInvocation', lastUserInput='<USER_REQUEST>桌面下一轮</USER_REQUEST>', executionNum=2)
+        self.assertEqual(events[-1]['user_input']['text'], '桌面下一轮')
+        self.assertEqual(events[-1]['user_input']['resolution'], 'host_native')
+        self.assertIsNone(events[-1]['user_input']['request_id'])
 
     def test_question_receipt_transport_failures_are_diagnosed_and_release_the_live_ticket(self):
         sid, path = self.desktop_question()

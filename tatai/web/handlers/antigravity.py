@@ -146,22 +146,24 @@ def _correlate_antigravity_app_input(board, event, root_sid):
         if task is not None:
             task['_last_hook_raw_input_fp'] = fingerprint
     fstate = board.followups.get(root_sid) or {}
-    status = fstate.get('status')
-    if fstate.get('transport') != 'app_sidecar' or status not in {'starting', 'running', 'waiting_relay'}:
-        if task is not None and name == 'PreInvocation':
-            task.pop('_native_input_displaced_request_id', None)
+    if fstate.get('transport') == 'app_sidecar' and fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+        mid_turn = fstate.get('mid_turn_request_ids') or ()
+        request_id = mid_turn[-1] if mid_turn else fstate.get('client_request_id')
+    elif task is not None and task.get('status') == 'running':
+        request_id = task.get('_mid_turn_request_id')
+    else:
+        if task is not None:
+            task.pop('_mid_turn_request_id', None)
+            if name == 'PreInvocation':
+                task.pop('_native_input_displaced_request_id', None)
         return
-    mid_turn = fstate.get('mid_turn_request_ids') or ()
-    request_id = mid_turn[-1] if mid_turn else fstate.get('client_request_id')
     if not request_id:
         return
     envelope_id = hook_protocol.extract_leading_request_id(raw) or hook_protocol.extract_leading_request_id(
         event.get('protocol_prompt'),
     )
     displaced = (task or {}).get('_native_input_displaced_request_id')
-    if name == 'PreInvocation' and fingerprint and not envelope_id and (
-        (previous and fingerprint != previous) or (not previous and status == 'running')
-    ):
+    if name == 'PreInvocation' and fingerprint and previous and fingerprint != previous and not envelope_id:
         # A subsequent heartbeat with the same native input must not reclaim this dispatch.
         displaced = request_id
         if task is not None:
@@ -1221,6 +1223,7 @@ class AntigravityHandlers:
                 task.pop('current_turn_tokens', None)
                 task.pop('current_turn_usage', None)
                 task.pop('desktop_awaiting_question', None)
+                task.pop('_mid_turn_request_id', None)
                 task.update(status='completed', status_pending=False, last_event='board_stopped',
                             updated_at=now, completed_at=now)
                 if followup and followup.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'}:
@@ -2310,6 +2313,7 @@ class AntigravityHandlers:
                         current.pop('desktop_awaiting_question', None)
                         current.pop('answered_desktop_question_step', None)
                         current.pop('board_driven_turn', None)
+                        current.pop('_mid_turn_request_id', None)
                         current.pop('standby_until', None)
                         current.pop('active_subagents', None)
                         if team_root_busy:
