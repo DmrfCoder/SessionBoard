@@ -1350,21 +1350,25 @@ class FollowupHandlers:
                 prompt = payload.get('prompt') or ''
                 image_ids = payload.get('image_ids', [])
                 if not isinstance(prompt, str):
-                    raise ValueError('prompt')
+                    raise ValueError('追问内容格式无效')
                 prompt = prompt.strip()
-                if not isinstance(image_ids, list) or len(image_ids) > 4 or any(not isinstance(x, str) for x in image_ids):
-                    raise ValueError('image_ids')
+                if (not isinstance(image_ids, list)
+                        or any(not isinstance(x, str) for x in image_ids)
+                        or len(set(image_ids)) != len(image_ids)):
+                    raise ValueError('图片参数格式无效')
+                if len(image_ids) > MAX_MESSAGE_IMAGES:
+                    raise ValueError(f'单次最多附 {MAX_MESSAGE_IMAGES} 张图片')
                 image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
                 resume_cp = bool(payload.get('resume_checkpoint'))
                 if not prompt and not image_paths and not resume_cp:
-                    raise ValueError('prompt')
+                    raise ValueError('请输入追问内容或附带图片')
                 if len(prompt) > MAX_PROMPT_CHARS:
-                    raise ValueError('prompt')
+                    raise ValueError(f'追问内容不能超过 {MAX_PROMPT_CHARS} 字')
                 if guest_ctx and prompt:
                     prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
                 if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', request_id):
-                    raise ValueError('client_request_id')
+                    raise ValueError('请求标识格式无效')
                 quote = payload.get('quote')
                 effective_prompt = quoted_followup(prompt, quote)
                 if len(effective_prompt) > MAX_QUESTION_CHARS:
@@ -1443,7 +1447,12 @@ class FollowupHandlers:
             except SessionRefError as exc:
                 self.send_json(exc.status, {'error': exc.message})
             except ValueError as exc:
-                self.send_json(400, {'error': str(exc)[:300] or '无效的协同追问'})
+                msg = str(exc)[:300]
+                if msg == 'image id':
+                    msg = '图片标识格式无效'
+                elif msg == 'image missing':
+                    msg = '部分图片已失效，请重新上传后再试'
+                self.send_json(400, {'error': msg or '无效的协同追问'})
             except RuntimeError as exc:
                 self.send_json(409, {'error': str(exc)[:300]})
             except Exception as exc:
