@@ -25,11 +25,17 @@ from tatai.core.transcript_cache import (
     _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
 )
 from tatai.core.turn_metrics import parse_timestamp_seconds
+from tatai.core.worktree_guard import POST_DEPLOY_REPORT_TAG
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
 
 WORKTREE_CONFLICT_PROMPT = '【Tower 内部任务】解冲突并复测'
+_POST_DEPLOY_REPORT_TRIGGER = re.compile(rf'(?m)^<{POST_DEPLOY_REPORT_TAG}(?=[\s>])')
+
+
+def _is_post_deploy_report_trigger(message):
+    return message.get('role') == 'user' and bool(_POST_DEPLOY_REPORT_TRIGGER.search(message.get('text') or ''))
 
 
 def is_worktree_conflict_request(meta):
@@ -288,7 +294,8 @@ def read_raw_host_transcript(board, session_id):
                     put_transcript_snapshot(board, 'host', session_id, stamp, result,
                                             image_entry=image_entry, content_stamp=wire_stamp)
     if followup_outbox.has_unlanded(session_id):
-        landed = [message for message in result.get('messages') or [] if not is_worktree_conflict_trigger(message)]
+        landed = [message for message in result.get('messages') or []
+                  if not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
         followup_outbox.reconcile(session_id, landed)
     result = dict(result, messages=list(result['messages']))
     if 'current_turn_metrics' in result:
@@ -467,6 +474,10 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
         board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
     )
     result = _with_worktree_conflict_messages(board, session_id, result)
+    messages = result.get('messages') or []
+    visible = [message for message in messages if not _is_post_deploy_report_trigger(message)]
+    if len(visible) != len(messages):
+        result = dict(result, messages=visible)
     record = worktree.deployment_records(board).get(session_id)
     if not record:
         return result
@@ -549,7 +560,8 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
         )
     else:
         snapshot = get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
-    if snapshot and any(is_worktree_conflict_trigger(message) for message in snapshot['result']['messages']):
+    if snapshot and any(is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
+                        for message in snapshot['result']['messages']):
         return None
     return snapshot
 

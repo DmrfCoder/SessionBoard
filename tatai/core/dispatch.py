@@ -270,7 +270,8 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     )
 
     continuation = spec.get('internal_worktree_task') == 'post_deploy_continue'
-    record = bound_worktree(board, session_id)
+    reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
+    record = bound_worktree(board, session_id, include_inactive=True) if reporting else bound_worktree(board, session_id)
     if continuation and (not record or not record['managed_by_tower']
                          or record['worktree_path'] == record['repo_root']):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
@@ -284,11 +285,12 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     internal = bool((spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
                     or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'
                     or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'} or spec.get('workflow_read_only'))
-    prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
+    prompt = antigravity_queue.delivery_text(raw if reporting else antigravity_worktree_prompt(raw, record), request_id)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
-        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                request_id=request_id, **({'continuation': True} if continuation else {}))
+        if not reporting:
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                    request_id=request_id, **({'continuation': True} if continuation else {}))
         return result
 
     # The App sender resolves the project ID from cwd. Keep the real session
@@ -313,8 +315,9 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
                 'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
             ) if spec.get(key)},
         })
-        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                request_id=request_id, **({'continuation': True} if continuation else {}))
+        if not reporting:
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                    request_id=request_id, **({'continuation': True} if continuation else {}))
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
         board, job_id=job_id, session_id=session_id, native_session_id=native,
@@ -429,7 +432,8 @@ def launch_cli_followup_spec(board, session_id, spec):
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
 
     with worktree_gc_admission(board, session_id):
-        restore_cleaned_worktree_cwd(board, session_id)
+        if spec.get('internal_worktree_task') != 'post_deploy_report':
+            restore_cleaned_worktree_cwd(board, session_id)
         return _launch_cli_followup_spec(board, session_id, spec)
 
 
@@ -442,7 +446,9 @@ def _launch_cli_followup_spec(board, session_id, spec):
     effort = spec.get('effort')
     stage = spec.get('stage')
     guest_tool_policy = spec.get('guest_tool_policy')
-    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or bool(spec.get('workflow_read_only'))
+    reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
+    workflow_read_only = reporting or bool(spec.get('workflow_read_only'))
+    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or workflow_read_only
     continuation = spec.get('internal_worktree_task') == 'post_deploy_continue'
     internal = bool(read_only or guest_tool_policy == 'owner_approval'
                     or (spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
@@ -466,17 +472,21 @@ def _launch_cli_followup_spec(board, session_id, spec):
     def readonly_denial(_sid, _native, tool, tool_input):
         return evaluate_main_readonly_guard(tool, tool_input, repo_root=readonly_root)['reason']
 
-    record = bound_worktree(board, session_id)
+    record = bound_worktree(board, session_id, include_inactive=True) if reporting else bound_worktree(board, session_id)
     if continuation and (not record or not record['managed_by_tower'] or readonly_root
                          or record['worktree_path'] == record['repo_root']):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
     cwd = readonly_root or (record['worktree_path'] if record else task.get('cwd'))
-    prompt = worktree_deploy_prompt(prompt, record)
+    if reporting:
+        if record and not Path(record['worktree_path']).is_dir():
+            cwd = record['repo_root']
+    else:
+        prompt = worktree_deploy_prompt(prompt, record)
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)
     armed_at_admission = False
-    if record:
+    if record and not reporting:
         with board.lock:
             followup = board.followups.get(session_id) or {}
             if internal or (followup.get('client_request_id') == request_id and followup.get('status') == 'starting'):
@@ -494,19 +504,19 @@ def _launch_cli_followup_spec(board, session_id, spec):
         runner = launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            guest_tool_policy=guest_tool_policy, workflow_read_only=workflow_read_only,
             read_only_shell=vet_main_tools, read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     elif provider == 'antigravity':
         runner = launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            guest_tool_policy=guest_tool_policy, workflow_read_only=workflow_read_only,
             read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     else:
         raise ValueError(f'unsupported CLI continuation provider: {provider}')
-    if record and not armed_at_admission:
+    if record and not reporting and not armed_at_admission:
         arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
                                 request_id=request_id, **({'continuation': True} if continuation else {}))
     return runner
@@ -518,7 +528,7 @@ class WorktreeFollowupBusy(RuntimeError):
 
 def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_kind='resolve_conflict'):
     """Run an internal Worktree turn through the session's existing host transport."""
-    continuing = task_kind == 'post_deploy_continue'
+    reporting = task_kind == 'post_deploy_report'
     reservation = None
     with board.lock:
         task = dict(board.sessions.get(sid) or {})
@@ -526,7 +536,7 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
         if not task:
             raise RuntimeError('任务未被看板收录')
         provider = task.get('provider') or 'codex'
-        if continuing:
+        if reporting or task_kind == 'post_deploy_continue':
             if session_busy(board, sid):
                 raise WorktreeFollowupBusy('当前会话正在执行或等待继续')
             previous = board.followups.get(sid)
@@ -539,6 +549,8 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
             board.followups[sid] = reservation
     spec = {'provider': provider, 'request_id': request_id, 'prompt': prompt, 'clean_prompt': prompt,
             'internal_worktree_task': task_kind}
+    if reporting:
+        spec['workflow_read_only'] = True
     try:
         if provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app':
             return dispatch_antigravity_sidecar_followup(board, sid, spec)

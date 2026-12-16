@@ -11,6 +11,7 @@ WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
 WORKTREE_STATUS_MARKER = '<tower-worktree-status>'
 WORKTREE_STATUS_END = '</tower-worktree-status>'
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
+POST_DEPLOY_REPORT_TAG = 'tower-post-deploy-report'
 LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
     '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
@@ -19,6 +20,12 @@ LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
 DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
     '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
     '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+)
+_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
+    '交接时只需简述隔离区验证，标签摘要仅写主干部署与基础健康核验。部署提交后仍在等待结果，请勿宣称已上线。'
+    'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
+    '若部署后还需继续评测或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
 WORKTREE_DEPLOY_INTRO = '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
@@ -340,7 +347,7 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
         '严禁在隔离区内直接覆盖安装本机应用或同步发布线上生产环境。'
         '如需部署，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
-        f'{DEPLOY_HANDOFF_GUIDANCE}\n'
+        f'{_CONTEXT_DEPLOY_HANDOFF_GUIDANCE}\n'
         '</tower-worktree-context>'
     )
 
