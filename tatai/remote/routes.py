@@ -147,7 +147,8 @@ S = '/api/sessions/' + UUID
 ROUTES = (
     # Native schedules: owner devices only; deliberately absent from share_routes_for.
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
-          Param('status', 'active|paused|paused_error|completed')]),
+          Param('status', 'active|paused|paused_error|completed'),
+          Param('job_kind', 'schedule|async_watch'), Param('root_run_id', '[A-Za-z0-9][A-Za-z0-9_-]{0,127}')]),
     Route('GET', '/api/schedules/runs', params=[Param('limit', NUMBER)]),
     Route('GET', '/api/schedules/' + SCHED_ID, params=[
           Param('include_script', '0|1|true|false'), Param('limit', NUMBER)]),

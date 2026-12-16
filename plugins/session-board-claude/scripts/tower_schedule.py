@@ -103,7 +103,7 @@ def parser():
     common.add_argument('--format', choices=('text', 'json'), default='text')
     p = argparse.ArgumentParser(description=__doc__, parents=[common])
     subs = p.add_subparsers(dest='command', required=True)
-    for name in ('create', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview'):
+    for name in ('create', 'watch', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview'):
         sub = subs.add_parser(name)
         for action in common._actions:
             if action.dest != 'help':
@@ -117,11 +117,13 @@ def parser():
         if name in ('list',):
             sub.add_argument('--session-id')
             sub.add_argument('--status')
+            sub.add_argument('--job-kind', choices=('schedule', 'async_watch'))
+            sub.add_argument('--root-run-id')
         if name in ('get', 'runs'):
             sub.add_argument('--limit', type=int, default=50)
         if name == 'get': sub.add_argument('--include-script', action='store_true')
         if name == 'pause': sub.add_argument('--reason')
-        if name in ('create', 'update', 'preview'):
+        if name in ('create', 'watch', 'update', 'preview'):
             source = sub.add_mutually_exclusive_group()
             source.add_argument('--json', dest='json_text')
             source.add_argument('--json-file')
@@ -144,6 +146,11 @@ def parser():
                 sub.add_argument('--notify-policy', choices=('always', 'on_trigger', 'on_error', 'never'))
                 sub.add_argument('--overlap-policy', choices=('queue', 'skip', 'cancel_prev'))
                 sub.add_argument('--misfire-policy', choices=('run_once', 'run_latest', 'skip'))
+                if name == 'watch':
+                    for option in ('summary', 'external-ids', 'stage', 'artifact-paths', 'next-action', 'dedupe-key', 'root-run-id'):
+                        sub.add_argument('--' + option)
+                    sub.add_argument('--ttl', type=duration)
+                    sub.add_argument('--max-wakeups', type=int)
     return p
 
 
@@ -177,6 +184,65 @@ def payload_for(args):
             depth = int(inherited)
             if depth < 0: raise ScheduleError('spawn_depth 不可为负数')
             data['spawn_depth'] = max(depth, int(data.get('spawn_depth', 0)))
+    return watch_payload(args, data) if args.command == 'watch' else data
+
+
+def watch_payload(args, data):
+    """Normalize a bounded watch while preserving explicit JSON settings."""
+    data['job_kind'] = 'async_watch'
+    for attr, field, default in (('ttl', 'ttl_seconds', 14400), ('max_wakeups', 'max_wakeups', 6)):
+        value = getattr(args, attr)
+        if value is not None:
+            data[field] = value
+        else:
+            data.setdefault(field, default)
+    if type(data['ttl_seconds']) is not int or not 60 <= data['ttl_seconds'] <= 86400:
+        raise ScheduleError('ttl_seconds 必须为 60–86400 秒')
+    if type(data['max_wakeups']) is not int or not 1 <= data['max_wakeups'] <= 20:
+        raise ScheduleError('max_wakeups 必须为 1–20')
+    meta = data.get('watch_meta', {})
+    if not isinstance(meta, dict): raise ScheduleError('watch_meta 必须为对象')
+    meta = dict(meta)
+    for key in ('summary', 'external_ids', 'stage', 'artifact_paths', 'next_action'):
+        value = getattr(args, key)
+        if value is not None:
+            meta[key] = list(dict.fromkeys(part.strip() for part in value.split(',') if part.strip())) if key in ('external_ids', 'artifact_paths') else value
+    for env, key in (('TOWER_SCHEDULE_JOB_ID', 'parent_job_id'), ('TOWER_SCHEDULE_RUN_ID', 'parent_run_id')):
+        if os.environ.get(env): meta[key] = os.environ[env]
+    data['watch_meta'] = meta
+    for key in ('dedupe_key', 'root_run_id'):
+        if getattr(args, key) is not None: data[key] = getattr(args, key)
+    if os.environ.get('TOWER_SCHEDULE_ROOT_RUN_ID'):
+        data['root_run_id'] = os.environ['TOWER_SCHEDULE_ROOT_RUN_ID']
+    config = dict(data.get('target_config') or {})
+    predicate = bool(args.script_file or args.script_type or config.get('script_type') or 'script_content' in data or data.get('target_kind') == 'script_check')
+    if predicate:
+        if data.get('schedule_kind') not in (None, 'interval'):
+            raise ScheduleError('条件守望仅支持 --every 周期检查')
+        if data.get('target_kind') not in (None, 'script_check'):
+            raise ScheduleError('条件守望目标必须为 script_check')
+        data.update(target_kind='script_check', schedule_kind='interval')
+        data.setdefault('interval_seconds', 120)
+        if args.script_file and not config.get('script_type'):
+            config['script_type'] = 'py' if Path(args.script_file).suffix == '.py' else 'sh'
+        config.setdefault('condition', 'exit_zero')
+        escalate = config.get('escalate_target', {})
+        if not isinstance(escalate, dict) or not isinstance(escalate.get('target_config', {}), dict):
+            raise ScheduleError('escalate_target 必须为对象且包含对象 target_config')
+        if escalate.get('target_kind') not in (None, 'session_followup'):
+            raise ScheduleError('守望只能唤醒原会话')
+        target = dict(escalate.get('target_config') or {})
+        for key in ('session_id', 'prompt'):
+            if key in config: target[key] = config.pop(key)
+        config['escalate_target'] = {'target_kind': 'session_followup', 'target_config': target}
+    else:
+        if data.get('target_kind') not in (None, 'session_followup') or data.get('schedule_kind') != 'once':
+            raise ScheduleError('接力守望须使用 --in / --at，且仅可唤醒原会话')
+        data['target_kind'] = 'session_followup'
+        target = config
+    if not isinstance(target.get('session_id'), str) or not target['session_id'].strip() or not isinstance(target.get('prompt'), str) or not target['prompt'].strip():
+        raise ScheduleError('守望须提供原会话 session_id 与续跑 prompt')
+    data['target_config'] = config
     return data
 
 
@@ -184,13 +250,13 @@ def command_request(args):
     cmd, job = args.command, getattr(args, 'job_id', None)
     if job and not JOB_ID.fullmatch(job): raise ScheduleError('无效的定时任务 ID')
     base = '/api/schedules'
-    if cmd in ('create', 'update', 'preview'):
+    if cmd in ('create', 'watch', 'update', 'preview'):
         return ('PUT' if cmd == 'update' else 'POST', base + ('/' + job if cmd == 'update' else '/preview' if cmd == 'preview' else ''), payload_for(args))
     if cmd in ('pause', 'resume', 'delete', 'run-now'):
         return 'POST', base + '/' + job + '/' + cmd, {'reason': args.reason} if cmd == 'pause' and args.reason else {}
     query = {}
     if cmd == 'list':
-        query = {key: getattr(args, key) for key in ('session_id', 'status') if getattr(args, key)}
+        query = {key: getattr(args, key) for key in ('session_id', 'status', 'job_kind', 'root_run_id') if getattr(args, key)}
         path = base
     elif cmd == 'get':
         path = base + '/' + job
@@ -207,7 +273,7 @@ def text_result(data):
         return '\n'.join(text_result({'job': x}) for x in rows) or '暂无记录'
     item = data.get('job') or data.get('run')
     if isinstance(item, dict):
-        return ' · '.join('%s=%s' % (key, item[key]) for key in ('job_id', 'run_id', 'name', 'status', 'next_run_at', 'scheduled_for', 'local_iso') if key in item)
+        return ' · '.join('%s=%s' % (key, item[key]) for key in ('job_id', 'run_id', 'name', 'status', 'root_run_id', 'next_run_at', 'expires_at', 'scheduled_for', 'local_iso') if key in item)
     return json.dumps(data, ensure_ascii=False)
 
 
@@ -218,10 +284,12 @@ def main(argv=None):
         if not 1 <= port <= 65535: raise ScheduleError('端口必须为 1–65535')
         method, path, payload = command_request(args)
         data = request(port, method, path, payload, data_directories(args.data_dir))
-        if args.command == 'create':
+        if args.command in ('create', 'watch'):
             job = data.get('job') or {}
-            if not JOB_ID.fullmatch(str(job.get('job_id') or '')) or isinstance(job.get('next_run_at'), bool) or not isinstance(job.get('next_run_at'), (int, float)) or not math.isfinite(job['next_run_at']):
-                raise ScheduleError('任务注册未获有效 job_id 与下次触发时间，不可宣称创建成功')
+            times = ('next_run_at', 'expires_at') if args.command == 'watch' else ('next_run_at',)
+            if not isinstance(job, dict) or not JOB_ID.fullmatch(str(job.get('job_id') or '')) or any(type(job.get(key)) not in (int, float) or not math.isfinite(job[key]) for key in times):
+                fields = 'job_id、next_run_at 与 expires_at' if args.command == 'watch' else 'job_id 与下次触发时间'
+                raise ScheduleError('任务注册未获有效 %s，不可宣称创建成功' % fields)
         print(json.dumps(data, ensure_ascii=False) if args.format == 'json' else text_result(data))
         return 0
     except (ScheduleError, OSError, ValueError, TypeError) as exc:

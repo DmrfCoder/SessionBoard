@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import logging
+import sqlite3
 import math
 import os
 from pathlib import Path
@@ -40,7 +41,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, step_state_sensor, team_policy, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
@@ -123,6 +124,8 @@ _active_runs = {}  # root_session_id -> _TeamRunContext
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
 _PROBE_REJECTION_LIMIT = 2
+_ASYNC_HANDOFF_REJECTION_LIMIT = 2
+_WATCH_STOP_REASON = '用户手动停止会话，已自动暂停关联守望'
 _CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
 _PROBE_OPEN_SCAN_RE = re.compile(
     r'(?P<opening><tower-probe(?=[\s/>]|\Z))|' + teams._INLINE_CODE_PATTERN, re.DOTALL | re.IGNORECASE,
@@ -6141,6 +6144,8 @@ def _execute_role_attempt(
     )
     step_status, step_progress, reply_without_status = teams.extract_and_strip_step_status_details(reply_without_confirm)
     control_reply = teams.strip_acceptance_tags(reply_without_status)
+    control_reply, async_handoff = teams.extract_async_handoff_directive(control_reply)
+    raw_reply, _ = teams.extract_async_handoff_directive(raw_reply)
     delegation_reply = teams.strip_probe_tags(control_reply)
     verdict, verdict_reason = (None, '')
     if expect_verdict:
@@ -6336,6 +6341,7 @@ def _execute_role_attempt(
         'blocked_escalations': blocked_escalations,
         'probe_directive': probe_directive,
         'probe_error': probe_error,
+        'async_handoff': async_handoff,
         'cancel_tasks': cancel_tasks,
         'worker_sid': worker_sid,
         'actual_harness': actual_harness,
@@ -6367,7 +6373,11 @@ def _execute_role_attempt(
     _check_step_cancellation(stop_event)
     if cancel_event is not None and cancel_event.is_set():
         raise _SubtaskCanceledByCoordinator(reply_meta)
-    if not defer_commit and not blocked_escalation_draft and not (defer_terminal_commit and terminal_reply):
+    defer_handoff = (async_handoff is not None and dynamic_controller and is_coordinator
+                     and not turn_read_only and not delegations)
+    if not defer_commit and not blocked_escalation_draft and not defer_handoff and not (
+        defer_terminal_commit and terminal_reply
+    ):
         _commit_role_reply(
             board, root_sid, role, result, clear_active_worker=not update_slot,
             allow_mermaid=allow_terminal_mermaid or not terminal_reply,
@@ -9853,6 +9863,31 @@ def _maybe_schedule_async_code_review(
         return prev_sig
 
 
+def _verified_async_handoff(root_sid, directive, turn_started_at):
+    if directive is not None:
+        watch_id = directive.get('watch_id', '')
+        if not re.fullmatch(r'sched_[0-9a-f]{12}', watch_id):
+            return None
+        query = {'job_id': watch_id}
+    else:
+        query = {'created_after': turn_started_at}
+    try:
+        for job in schedule_store.has_active_watch(root_sid, **query):
+            meta = job['watch_meta']
+            summary = ((directive or {}).get('summary') or '').strip()
+            stored_summary = (meta.get('summary') or '').strip()
+            if not (meta.get('external_ids') or stored_summary):
+                if not summary:
+                    continue
+                job = schedule_store.update_job(job['job_id'], {'watch_meta': {'summary': summary}})
+                if job['status'] != 'active':
+                    continue
+            return {'watch_id': job['job_id'], 'summary': summary or stored_summary}
+    except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+        _LOG.warning('Unable to verify an async watch for %s', root_sid, exc_info=True)
+    return None
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -9924,6 +9959,8 @@ def _run_dynamic_flow(
     stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
     stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, []) or time.time()
+    async_handoff_rejects = 0
     review_history = {
         str(k): dict(v)
         for k, v in ((frame or {}).get('review_history') or {}).items()
@@ -10572,23 +10609,6 @@ def _run_dynamic_flow(
             coordinator_images = image_paths if first_step else probe_followup_images or None
             probe_followup_images = []
             consumed_probe_mid_turn_prompts, probe_mid_turn_prompts = probe_mid_turn_prompts, []
-            existing_coord_worker = (
-                ((teams.get_team_session(root_sid) or {}).get('workers') or {})
-                .get(current_role['id'], {})
-                .get('worker_session_id')
-            )
-            archive_preflight_pending = bool(
-                not initial_state.get('turn_read_only')
-                and _should_call_archive_bridge(worker_executor)
-                and teams.supports_interactive_archive_binding(
-                    current_role.get('host'), active_override or current_role.get('harness'),
-                )
-                and (
-                    not existing_coord_worker
-                    or (str(current_role.get('host') or ''), str(existing_coord_worker))
-                    not in archive_preflight_checked_workers
-                )
-            )
             coord_t0 = time.monotonic()
             allow_probe = probe_rejections < _PROBE_REJECTION_LIMIT
             try:
@@ -10609,9 +10629,7 @@ def _run_dynamic_flow(
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
-                    defer_terminal_commit=bool(
-                        gate_enabled or mermaid_guard_bounces < 1 or design_gate_active or archive_preflight_pending
-                    ),
+                    defer_terminal_commit=True,
                     allow_terminal_mermaid=allow_mermaid,
                     turn_start_seq=turn_start_seq,
                     direct_user_target=bool(direct_mention and first_step),
@@ -10676,6 +10694,48 @@ def _run_dynamic_flow(
             ]
             if not delegations:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
+                handoff_directive = res.get('async_handoff')
+                if (res['seq'] is None and current_role['id'] in {coord_id, entry_id}
+                        and not initial_state.get('turn_read_only')
+                        and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+                        and (handoff_directive is not None or not (directive or probe_error))):
+                    handoff = _verified_async_handoff(root_sid, handoff_directive, turn_started_at)
+                    if handoff:
+                        archive_retry_prompt = _maybe_archive_entry_preflight(res, closing=True)
+                        if archive_retry_prompt:
+                            current_prompt = archive_retry_prompt
+                            pending_coordinator_summary = True
+                            step_harness_override = active_override
+                            continue
+                        _check_step_cancellation(stop_event)
+                        _, reason = final_gate.explain_gate_mode(team_cfg, {'async_handoff_verified': True})
+                        res['reply_meta'].update(
+                            is_intermediate=False, async_handoff=handoff, final_gate_skip_reason=reason,
+                        )
+                        res['raw_reply'] = res['clean_reply'] or (
+                            f'已登记异步守望 {handoff["watch_id"]}，等待外部结果。'
+                        )
+                        _commit_role_reply(
+                            board, root_sid, current_role, res,
+                            clear_active_worker=True, allow_mermaid=allow_mermaid,
+                        )
+                        return 'awaiting_async'
+                    if handoff_directive is not None:
+                        if async_handoff_rejects >= _ASYNC_HANDOFF_REJECTION_LIMIT:
+                            raise RuntimeError('异步交接未通过核验，主控未提供可验证的原会话守望。')
+                        async_handoff_rejects += 1
+                        current_prompt = (
+                            '异步交接已退回。请先真实调用 tower-schedule watch 为原编队会话注册异步守望，'
+                            '确认任务为 active，并保存外部作业 ID 或摘要。'
+                            '注册成功后用返回的 watch_id 重新交接。若无法注册，请报告实际阻塞。'
+                        )
+                        teams.append_ledger_entry(
+                            root_sid, 'system', current_prompt, role_id=current_role['id'],
+                            meta={'kind': 'async_handoff_rejected', 'bounce_count': async_handoff_rejects},
+                        )
+                        pending_coordinator_summary = True
+                        board.bump_event_seq()
+                        continue
                 if directive or probe_error:
                     from tatai.web.handlers.worktree import bound_worktree
 
@@ -12276,7 +12336,8 @@ def start_team_turn(
         and clean_text
     ):
         design_reply_intent = teams.classify_design_confirm_reply(
-            clean_text, has_pending_wave=bool(checkpoint.get('has_pending_wave')),
+            clean_text.split('\n\n<tower-async-watch-paused>', 1)[0],
+            has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
     if not resume_checkpoint and not is_design_cp_reply:
@@ -13016,7 +13077,7 @@ def start_team_turn(
                     if outcome == 'stopped' and not err_msg:
                         err_msg = '这条协同任务已在看板上停止'
                     updates = {
-                        'status': 'idle' if outcome == 'completed' else outcome,
+                        'status': 'idle' if outcome in {'completed', 'awaiting_async'} else outcome,
                         'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
                         'turn_read_only': outcome == 'paused_checkpoint' and turn_read_only,
                         'turn_id': None,
@@ -13049,7 +13110,7 @@ def start_team_turn(
                     updates['inflight_checkpoint'] = None
                     if is_worktree_conflict:
                         updates['final_gate_state'] = state.get('final_gate_state')
-                    if outcome in {'completed', 'stopped'}:
+                    if outcome in {'completed', 'awaiting_async', 'stopped'}:
                         updates['restart_recovery_attempts'] = []
                     if outcome != 'paused_checkpoint':
                         updates['checkpoint'] = None
@@ -13067,7 +13128,7 @@ def start_team_turn(
                     _settle_team_board_session(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
-                        unread=outcome in {'completed', 'paused_checkpoint'},
+                        unread=outcome in {'completed', 'awaiting_async', 'paused_checkpoint'},
                         preserve_business_activity=is_worktree_conflict,
                     )
                     fstate = board.followups.get(root_session_id)
@@ -13113,7 +13174,7 @@ def start_team_turn(
                         wake_worktree_waiters(board)
                     except Exception:
                         _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
-                elif outcome == 'completed' and not gate_warning and not post_stop_readonly_query:
+                elif outcome in {'completed', 'awaiting_async'} and not gate_warning and not post_stop_readonly_query:
                     try:
                         from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
                         dispatch_ready_worktree_auto_merges(board)
@@ -13134,7 +13195,7 @@ def start_team_turn(
                     _notify_feishu(board)
                 except Exception:
                     pass
-            if outcome in {'completed', 'stopped'}:
+            if outcome in {'completed', 'awaiting_async', 'stopped'}:
                 _dispatch_next_team_followup(board, root_session_id)
 
     try:
@@ -13350,10 +13411,23 @@ def _abort_single_worker(board, worker_sid, *, force=False):
     return False
 
 
-def interrupt_team_session(board, root_session_id, *, force=False):
+def pause_associated_watches(board, sid, *, reason, paused_by):
+    try:
+        paused = schedule_store.pause_session_watches(sid, reason=reason, paused_by=paused_by)
+    except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+        _LOG.warning('Unable to pause async watches for %s', sid, exc_info=True)
+        return []
+    if paused:
+        board.bump_event_seq()
+    return paused
+
+
+def interrupt_team_session(board, root_session_id, *, force=False, manual=False):
     """Stop the active Team Orchestrator loop AND interrupt its currently executing host worker(s)."""
     now = time.time()
     reason = '这条协同任务已在看板上强制结束' if force else '这条协同任务已在看板上停止'
+    if manual:
+        pause_associated_watches(board, root_session_id, reason=_WATCH_STOP_REASON, paused_by='user_stop')
     request_id = None
     with board.lock, _active_runs_lock:
         ev = _active_stop_events.get(root_session_id)

@@ -2,11 +2,16 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
+const vm = require('node:vm');
 const {setTimeout: wait} = require('node:timers/promises');
 const {legacy, page} = require('./harness/frontend.cjs');
 
 const FIRST = 'sched_0123456789ab';
 const SCRIPT = 'sched_bcdef0123456';
+const WATCH = 'sched_abcdef012345';
+const PRIOR = 'sched_ffffffffffff';
+const ROOT = 'watch_0123456789ab';
+const UNSAFE = '<img src=x onerror=alert(1)>';
 const RUN = 'srun_0123456789abcdef';
 const SESSION = '00000000-0000-4000-8000-000000000001';
 const TRAE = '00000000-0000-4000-8000-000000000002';
@@ -40,6 +45,7 @@ function fixtureDocument() {
       this.append(...children);
     }
 
+    set innerHTML(value) { assert.ok(!value.includes(UNSAFE), 'unsafe content reached an HTML sink'); }
     set textContent(text) { this.replaceChildren(); this.text = String(text); }
     get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join(''); }
     get firstElementChild() { return this.children[0]; }
@@ -83,13 +89,13 @@ function fixtureDocument() {
   doc.createElement = tag => new Element(tag);
   doc.createTextNode = text => Object.assign(new Element('text'), {text});
   doc.getElementById = id => doc.matches(node => node.id === id)[0] || null;
-  for (const id of ['open-schedules', 'schedules-badge', 'session-schedule-btn', 'console-modal-root']) {
+  for (const id of ['open-schedules', 'schedules-badge', 'session-schedule-btn', 'detail-watches', 'console-modal-root']) {
     doc.body.append(Object.assign(new Element('fixture'), {id}));
   }
   return doc;
 }
 
-async function fixture(t, {guest = false} = {}) {
+async function fixture(t, {guest = false, withWatches = false} = {}) {
   const {createSchedules} = await import('../web/src/schedules/index.js');
   const {createI18n} = await import('../web/src/i18n/index.js');
   const doc = fixtureDocument();
@@ -110,6 +116,16 @@ async function fixture(t, {guest = false} = {}) {
       target_config: {script_type: 'py', timeout_seconds: 10, condition: 'stderr_regex', pattern: 'error', cwd: '/jobs'},
       script_content: 'print("hello")'},
   ];
+  if (withWatches) {
+    const watch = {...common, job_id: WATCH, name: UNSAFE, root_run_id: ROOT,
+      target_kind: 'script_check', job_kind: 'async_watch', created_by_session_id: SESSION,
+      created_at: 2, expires_at: future, max_wakeups: 6, wakeup_count: 0,
+      target_config: {escalate_target: {target_config: {session_id: SESSION}}},
+      watch_meta: {stage: '阶段 B', external_ids: [UNSAFE, 'B2', 'B3', 'B4', 'B5'],
+        check_count: 7, last_check_excerpt: UNSAFE, paused_reason: UNSAFE}};
+    jobs.push(watch, {...watch, job_id: PRIOR, name: '第一阶段', created_at: 1, status: 'completed',
+      wakeup_count: 1, watch_meta: {stage: '阶段 A'}});
+  }
   const runs = [{
     run_id: RUN, status: 'running', trigger_source: 'manual', scheduled_for: future, duration_ms: 2400,
     notify_status: 'sent', summary: '巡检输出', stdout_tail: '<b>stdout</b>', stderr_tail: 'stderr', target_session_id: SESSION,
@@ -117,6 +133,7 @@ async function fixture(t, {guest = false} = {}) {
   const summary = () => ({
     active: jobs.filter(job => job.status === 'active').length,
     paused_error: jobs.filter(job => job.status === 'paused_error').length,
+    watching: jobs.filter(job => job.status === 'active' && job.job_kind === 'async_watch').length,
   });
   const respond = (payload, status = 200) => ({ok: status < 400, status, json: async () => structuredClone(payload)});
   const net = {
@@ -148,7 +165,11 @@ async function fixture(t, {guest = false} = {}) {
       if (opts.method === 'PUT') return respond({job: Object.assign(job, data)});
       if (opts.method === 'POST') return respond({job: data}, 201);
       if (job) return respond({job, next_runs: []});
-      return respond({jobs, timezone: 'UTC', summary: summary()});
+      const query = new URLSearchParams(path.split('?')[1]);
+      if (query.has('root_run_id')) assert.equal(query.get('root_run_id'), ROOT);
+      const matching = jobs.filter(job => (!query.has('job_kind') || job.job_kind === query.get('job_kind')) &&
+        (!query.has('root_run_id') || job.root_run_id === query.get('root_run_id')));
+      return respond({jobs: matching, timezone: 'UTC', summary: summary()});
     },
   };
   const module = createSchedules({net, i18n: createI18n(), document: doc, previewDelay: 1});
@@ -171,7 +192,11 @@ async function fixture(t, {guest = false} = {}) {
     }
     assert.ok(predicate(), display());
   };
-  return {module, doc, $, find, button, field, display, poll, calls, opened, tasks};
+  const watchTask = () => ({...tasks[0], async_watches: jobs.filter(job =>
+    job.job_kind === 'async_watch' && job.status !== 'completed').map(job => ({
+    ...job, ...job.watch_meta, watch_meta: undefined, mode: 'predicate', chain_wakeups: 2,
+  }))});
+  return {module, doc, $, find, button, field, display, poll, calls, opened, tasks, jobs, watchTask};
 }
 
 test('lists and filters jobs and applies the summary error badge', async t => {
@@ -335,4 +360,100 @@ test('guards guests and ineligible sessions, and wires both mount points', async
   assert.match(page(), /id="session-schedule-btn"[^>]*aria-haspopup="dialog"/);
   assert.match(legacy('draft-composer.js'), /\$\('session-schedule-btn'\)\.hidden=true/);
   assert.match(legacy('detail-bindings.js'), /schedules\.open\(\{sessionId:selected\}\)/);
+});
+
+test('shows task kinds, watch details and stages in a focused chain, and clears the filter', async t => {
+  const f = await fixture(t, {withWatches: true});
+  f.tasks[0] = f.watchTask();
+  await f.poll(() => f.$('open-schedules').title.includes('守望中 1'));
+  await f.module.open();
+  assert.match(f.display(), /每日报告定时任务/);
+  assert.match(f.display(), /异步守望.*阶段 B.*已查 7 次 · 预算 2\/6 · 剩余/s);
+  assert.equal(f.find(node => node.dataset.jobId === WATCH).textContent.includes(UNSAFE), true);
+  assert.equal(f.doc.matches(node => node.tag === 'img').length, 0);
+
+  await f.button('查看链路', f.find(node => node.dataset.jobId === WATCH)).click();
+  const url = new URL(f.calls.at(-1).path, 'https://tower.test');
+  assert.equal(url.searchParams.get('root_run_id'), ROOT);
+  assert.equal(url.searchParams.get('job_kind'), 'async_watch');
+  assert.match(f.display(), /守望链路.*阶段 A.*阶段 B/s);
+  assert.doesNotMatch(f.display(), /每日报告/);
+  await f.button('查看全部').click();
+  assert.match(f.display(), /每日报告/);
+  assert.equal(f.calls.at(-1).path, '/api/schedules');
+});
+
+test('renders both session-row watch badges while keeping the title and time on their own line', () => {
+  const doc = fixtureDocument();
+  const scope = vm.createContext({
+    document: doc, selected: SESSION, boardPath: path => path, cleanTaskTitle: task => task.title,
+    dateTime: {format: () => '12:00'}, latestServerMessageMs: () => 0, STALE_RUNNING_SECONDS: 180,
+    activeSubagentsOf: () => [], hostIcon: () => doc.createElement('i'),
+  });
+  vm.runInContext(legacy('task-row.js'), scope);
+  const make = (status, statuses) => scope.taskRow({
+    session_id: SESSION, status, status_pending: true, title: '任务标题',
+    async_watches: statuses.map(status => ({status, check_count: 3, external_ids: [UNSAFE]})),
+  });
+  const active = make('idle', ['active', 'paused']);
+  assert.equal(active.children[0].textContent, '任务标题12:00');
+  const badge = active.matches(node => node.textContent === '守望中' && node.tag === 'span')[0];
+  assert.equal(badge.dataset.tone, 'watching');
+  assert.equal(badge.title, '已查 3 次 · 1 个外部任务');
+  assert.doesNotMatch(make('running', ['active', 'paused']).textContent, /守望/);
+  assert.match(make('idle', ['paused', 'paused_error']).textContent, /守望已暂停/);
+  assert.doesNotMatch(make('idle', []).textContent, /守望/);
+  assert.match(legacy('task-list.js'), /JSON\.stringify\(taskWatchBadge\(x\)\)/);
+});
+
+test('renders and updates detail watches with safe text and all four actions', async t => {
+  const f = await fixture(t, {withWatches: true});
+  const detail = f.$('detail-watches');
+  const watch = () => f.jobs.find(job => job.job_id === WATCH);
+  let refreshes = 0;
+  const refresh = () => {
+    refreshes++;
+    f.module.syncSessionWatches(f.watchTask(), refresh);
+  };
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  assert.equal(detail.hidden, false);
+  assert.match(detail.textContent, /条件守望守望中阶段 B.*另有 1 个B5.*已查 7 次 · 预算 2\/6 · 剩余/s);
+  assert.equal(detail.matches(node => node.tag === 'img').length, 0);
+  assert.equal(detail.matches(node => node.tag === 'strong')[0].textContent, UNSAFE);
+  assert.match(page(), /<\/header><section class="detail-watches" id="detail-watches"/);
+  assert.match(legacy('task-view.js'), /syncSessionWatches\?\.\(draft\?null:task/);
+  f.module.syncSessionWatches(f.tasks[1], refresh);
+  assert.equal(detail.hidden, true);
+  assert.equal(detail.textContent, '');
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  await f.button('立即复查', detail).click();
+  assert.equal(refreshes, 1);
+
+  watch().status = 'paused';
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  assert.match(detail.textContent, /已暂停/);
+  assert.equal(detail.matches(node => node.className === 'async-watch-excerpt')[0].textContent, UNSAFE);
+  await f.button('恢复守望', detail).click();
+  assert.equal(refreshes, 2);
+  assert.ok(f.button('立即复查', detail));
+
+  await f.button('查看链路', detail).click();
+  assert.ok(f.calls.some(call => call.path.includes(`root_run_id=${ROOT}`)));
+  f.module.close();
+  watch().root_run_id = null;
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  await f.button('查看链路', detail).click();
+  assert.equal(f.field('session_filter').value, SESSION);
+  assert.equal(f.calls.at(-1).path, '/api/schedules?job_kind=async_watch');
+  f.module.close();
+  await f.button('取消守望', detail).click();
+  assert.equal(refreshes, 3);
+  assert.equal(detail.hidden, true);
+  assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => [call.path, call.body]),
+    ['run-now', 'resume', 'delete'].map(action => [`/api/schedules/${WATCH}/${action}`, '{}']));
+
+  const guest = await fixture(t, {guest: true, withWatches: true});
+  guest.module.syncSessionWatches(guest.watchTask(), () => assert.fail('guest refresh'));
+  assert.equal(guest.$('detail-watches').hidden, true);
+  assert.deepEqual(guest.calls, []);
 });

@@ -224,6 +224,100 @@ class ScheduleStoreTests(unittest.TestCase):
             self.assertIsNone(store.get_job(job['job_id']))
         self.assertEqual(store.get_job(job['job_id']), job)
 
+    def test_v1_database_migrates_with_existing_jobs_runs_and_partially_added_columns(self):
+        self.data.mkdir()
+        schema = store._SCHEMA.replace(
+            ",\n    " + ", ".join(f"{key} {value}" for key, value in store._WATCH_COLUMNS.items()), "",
+        ).replace(",\n    watch_trigger TEXT", "")
+        with sqlite3.connect(self.data / 'schedules.sqlite3') as conn:
+            conn.executescript(schema)
+            fields = store._stored_job_fields(store.validate_job_payload(self.payload()))
+            fields.pop('job_kind')
+            legacy_id = 'sched_123456789abc'
+            store._insert(conn, 'schedule_jobs', dict(fields, job_id=legacy_id, status='active',
+                                                       created_at=self.now, updated_at=self.now))
+            run = store._new_run(legacy_id, self.now, 'manual', 'succeeded', self.now)
+            store._insert(conn, 'schedule_runs', run)
+            conn.execute('ALTER TABLE schedule_jobs ADD COLUMN root_run_id TEXT')
+            conn.execute('PRAGMA user_version=1')
+        for _ in range(2):
+            self.assertEqual(store.get_job(legacy_id)['job_kind'], 'schedule')
+            self.assertEqual(store.get_run(run['run_id'])['status'], 'succeeded')
+            with store._connection() as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertTrue(set(store._WATCH_COLUMNS) <= {
+                    row['name'] for row in conn.execute('PRAGMA table_info(schedule_jobs)')
+                })
+
+    def watch(self, **fields):
+        return self.payload(**dict({'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 30},
+                                   **fields))
+
+    def test_watch_chain_limits_survive_delete_and_reject_exhausted_or_expired_registration(self):
+        first = store.create_job(self.watch(ttl_seconds=60, max_wakeups=2), now=self.now)
+        root = first['root_run_id']
+        self.assertEqual(root, 'watch_' + first['job_id'])
+        self.assertEqual(store.consume_watch_wakeup(first['job_id'], now=self.now + 30)['remaining_wakeups'], 1)
+        store.delete_job(first['job_id'])
+        second = store.create_job(self.watch(root_run_id=root, delay_seconds=180, spawn_depth=9,
+                                           ttl_seconds=86400, max_wakeups=20), now=self.now + 30)
+        self.assertEqual((second['expires_at'], second['next_run_at'], second['max_wakeups']),
+                         (self.now + 60, self.now + 60, 2))
+        self.assertEqual(store.consume_watch_wakeup(second['job_id'], now=self.now + 50)['remaining_wakeups'], 0)
+        self.assertIsNone(store.consume_watch_wakeup(second['job_id'], now=self.now + 51))
+        self.assertEqual(store.watch_chain_state(root)['chain_wakeups'], 2)
+        with self.assertRaisesRegex(store.ScheduleValidationError, '预算'):
+            store.create_job(self.watch(root_run_id=root), now=self.now + 59)
+        with self.assertRaisesRegex(store.ScheduleValidationError, '截止'):
+            store.create_job(self.watch(root_run_id=root), now=self.now + 60)
+
+    def test_watch_capacity_dedupe_and_manual_pause_preserve_counters(self):
+        jobs = [store.create_job(self.watch(dedupe_key=f'q-{i}', ttl_seconds=120), now=self.now)
+                for i in range(3)]
+        self.assertEqual(store.summary_counts()['watching'], 3)
+        with self.assertRaisesRegex(store.ScheduleValidationError, '3 个'):
+            store.create_job(self.watch(), now=self.now)
+        first = jobs[0]
+        jid = first['job_id']
+        store.record_watch_check(jid, checked_at=self.now + 3, excerpt='尚未就绪')
+        active = store.create_job(self.watch(dedupe_key='q-0', watch_meta={'external_ids': [42]}), now=self.now + 5)
+        self.assertEqual((active['job_id'], active['watch_meta']['external_ids']), (jid, ['42']))
+        self.assertEqual(len(store.has_active_watch('abc-123', job_id=jid)), 1)
+        self.assertEqual(len(store.pause_session_watches('abc-123', reason='人工追问', now=self.now + 10)), 3)
+        updated = store.create_job(self.watch(dedupe_key='q-0', watch_meta={'summary': '改为拉取结果'}),
+                                   now=self.now + 15)
+        self.assertEqual((updated['job_id'], updated['status'], updated['expires_at']),
+                         (jid, 'paused', self.now + 120))
+        self.assertEqual(updated['watch_meta']['check_count'], 1)
+        self.assertEqual(updated['watch_meta']['paused_reason'], '人工追问')
+        self.assertEqual(store.list_watches_by_session()['abc-123'][0]['mode'], 'relay')
+        self.assertEqual(store.list_active_watches('abc-123'), [])
+        resumed = store.resume_job(jid, now=self.now + 20)
+        self.assertIsNone(resumed['watch_meta']['paused_reason'])
+        self.assertIsNone(resumed['watch_meta']['paused_by_user_at'])
+        self.assertEqual(store.list_jobs(job_kind='async_watch', root_run_id=first['root_run_id']), [resumed])
+
+    def test_watch_validates_target_interval_and_budget_and_consumes_atomically(self):
+        escalation = {'target_kind': 'session_followup', 'target_config': {'session_id': 's-1', 'prompt': '回访'}}
+        base = self.payload(job_kind='async_watch', target_kind='script_check', interval_seconds=30,
+                            target_config={'script_type': 'sh', 'condition': 'exit_zero',
+                                           'escalate_target': escalation})
+        for invalid in (
+            {'ttl_seconds': 59}, {'ttl_seconds': 86401}, {'interval_seconds': 29}, {'interval_seconds': 3601},
+            {'max_wakeups': 21}, {'target_kind': 'new_session'}, {'target_config': {'script_type': 'sh'}},
+            {'created_by_session_id': 'wrong-session'},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(store.ScheduleValidationError):
+                store.create_job(dict(base, **invalid), now=self.now)
+        first = store.create_job(dict(base, max_wakeups=1), now=self.now)
+        second = store.create_job(dict(base, root_run_id=first['root_run_id']), now=self.now)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = [first['job_id'], second['job_id']] * 4
+            results = list(pool.map(lambda jid: store.consume_watch_wakeup(jid, now=self.now + 30), ids))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        self.assertEqual(store.watch_chain_state(first['root_run_id'])['remaining_wakeups'], 0)
+        self.assertTrue(all(store.get_job(job['job_id'])['status'] == 'completed' for job in (first, second)))
+
     def test_crud_and_manual_runs(self):
         job = store.create_job(self.payload(created_by_session_id='creator'), now=self.now)
         job_id = job['job_id']
@@ -236,7 +330,8 @@ class ScheduleStoreTests(unittest.TestCase):
         with patch.object(store.time, 'time', return_value=self.now + 1):
             paused = store.pause_job(job_id, reason='维护')
         self.assertEqual((paused['status'], paused['last_error']), ('paused', '维护'))
-        self.assertEqual(store.summary_counts(), {'active': 0, 'paused': 1, 'paused_error': 0, 'running': 0})
+        self.assertEqual(store.summary_counts(), {'active': 0, 'paused': 1, 'paused_error': 0, 'running': 0,
+                                                  'watching': 0})
         changed = store.update_job(job_id, {'interval_seconds': 120, 'target_config': {'prompt': '检查新数据'}},
                                    now=self.now + 5)
         self.assertEqual(changed['target_config'], {'session_id': 'abc-123', 'prompt': '检查新数据'})
