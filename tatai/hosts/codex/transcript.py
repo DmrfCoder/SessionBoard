@@ -19,8 +19,8 @@ from tatai.core.prompts import (
 )
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
-    _transcript_lock,
     get_formatted_transcript,
+    iter_transcript_lines,
     publish_transcript_images,
     put_formatted_transcript,
     transcript_file_cache,
@@ -313,8 +313,7 @@ def _sync_codex_file_entry(board, cache_key, path):
     if path is None:
         return None
     file_caches = transcript_file_cache(board, '_codex_file_caches')
-    with _transcript_lock(board):
-        entry = file_caches.get(cache_key)
+    entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
         entry = {
             'path': path, 'offset': 0, 'items': [], 'file_source': None,
@@ -324,219 +323,219 @@ def _sync_codex_file_entry(board, cache_key, path):
             'model': None, 'context_tokens': None, 'context_limit': None,
             'compaction_count': 0, 'last_compaction_at': None, '_context_limit_from_info': False,
         }
-        with _transcript_lock(board):
-            file_caches[cache_key] = entry
     try:
         stamp = transcript_file_stamp(path)
-        if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
-            entry.update(
-                offset=0, items=[], file_source=None, turn_source=None,
-                originator=None, source=None, total_usage=None,
-                turn_baseline=None, turn_started_at=None, turn_usage=None,
-                turn_duration_ms=None, turn_last_asst_idx=None,
-                model=None, context_tokens=None, context_limit=None,
-                compaction_count=0, last_compaction_at=None, _context_limit_from_info=False,
-            )
-            entry['gen'] = entry.get('gen', 0) + 1
-        entry['file_stamp'] = stamp
-        if stamp[2] > entry['offset']:
-            with path.open('rb') as stream:
-                stream.seek(entry['offset'])
-                data = stream.read()
-            last_newline = data.rfind(b'\n')
-            if last_newline >= 0:
-                entry['gen'] = entry.get('gen', 0) + 1
-                line_offset = entry['offset']
-                for raw in data[:last_newline + 1].splitlines(keepends=True):
-                    current_offset = line_offset
-                    line_offset += len(raw)
-                    try:
-                        record = json.loads(raw)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        continue
-                    when = rollout_time(record.get('timestamp'))
-                    kind = record.get('type')
-                    if kind == 'compacted':
-                        update_codex_context_stats(entry, record, when)
-                        continue
-                    payload = record.get('payload') or {}
-                    if not isinstance(payload, dict):
-                        continue
-                    if kind == 'session_meta':
-                        if not is_subagent_meta(payload) and entry.get('file_source') is None:
-                            originator = payload.get('originator')
-                            source = payload.get('source')
-                            if isinstance(originator, str) and originator.strip():
-                                entry['originator'] = originator.strip()
-                                entry['file_source'] = 'app' if originator.strip() == 'Codex Desktop' else 'cli'
-                            if isinstance(source, str) and source.strip():
-                                entry['source'] = source.strip()
-                                if entry.get('file_source') is None and source == 'vscode':
-                                    entry['file_source'] = 'app'
-                        continue
-                    if kind == 'turn_context':
-                        update_codex_context_stats(entry, record, when)
-                        continue
-                    if kind == 'event_msg':
-                        ev_type = payload.get('type')
-                        update_codex_context_stats(entry, record, when)
-                        if ev_type == 'task_started':
-                            entry['turn_baseline'] = dict(entry['total_usage']) if isinstance(entry.get('total_usage'), dict) else {}
-                            entry['turn_started_at'] = when
-                            entry['turn_usage'] = None
-                            entry['turn_duration_ms'] = None
-                            entry['turn_last_asst_idx'] = None
-                        elif ev_type == 'token_count':
-                            total_u = (payload.get('info') or {}).get('total_token_usage')
-                            if isinstance(total_u, dict):
-                                entry['total_usage'] = dict(total_u)
-                                if entry.get('turn_baseline') is not None:
-                                    delta_u = subtract_usage(total_u, entry['turn_baseline'], codex_style=True)
-                                    if delta_u is not None:
-                                        entry['turn_usage'] = delta_u
-                                        asst_idx = entry.get('turn_last_asst_idx')
-                                        if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
-                                            cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
-                                            cur_m['usage'] = dict(delta_u)
-                                            if entry.get('turn_started_at') is not None:
-                                                cur_m['started_at'] = entry['turn_started_at']
-                                            entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
-                        elif ev_type in {'task_complete', 'turn_aborted'}:
-                            dur = payload.get('duration_ms')
-                            if not isinstance(dur, (int, float)) and isinstance(entry.get('turn_started_at'), float) and when is not None:
-                                dur = max(0, round((when - entry['turn_started_at']) * 1000))
-                            if isinstance(dur, (int, float)) and dur >= 0:
-                                entry['turn_duration_ms'] = round(dur)
-                            asst_idx = entry.get('turn_last_asst_idx')
-                            if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
-                                cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
-                                if entry.get('turn_started_at') is not None:
-                                    cur_m['started_at'] = entry['turn_started_at']
-                                if entry.get('turn_duration_ms') is not None:
-                                    cur_m['duration_ms'] = entry['turn_duration_ms']
-                                if isinstance(entry.get('turn_usage'), dict):
-                                    cur_m['usage'] = dict(entry['turn_usage'])
-                                if cur_m:
-                                    entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
-                                if ev_type == 'task_complete':
-                                    last_item = entry['items'][asst_idx]
-                                    if (
-                                        last_item.get('kind') == 'message'
-                                        and last_item.get('role') == 'assistant'
-                                        and not last_item.get('phase')
-                                        and not last_item.get('tool_steps')
-                                        and (last_item.get('text') or last_item.get('raw_images'))
-                                    ):
-                                        last_item['phase'] = 'final_answer'
-                        continue
-                    if kind != 'response_item':
-                        continue
-                    delegation = delegated_prompt(payload)
-                    if delegation is not None:
-                        entry['turn_source'] = 'app'
-                        entry['items'].append({
-                            'kind': 'delegation',
-                            'text': delegation,
-                            'timestamp': record.get('timestamp'),
-                            '_path': path,
-                        })
-                        continue
-                    if payload.get('type') in {'function_call', 'custom_tool_call', 'web_search_call'}:
-                        step = _codex_tool_step(payload)
-                        if step is not None:
-                            reply_source = (
-                                'cli'
-                                if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
-                                else 'app'
-                            )
-                            prev = entry['items'][-1] if entry['items'] else None
-                            if (
-                                prev is not None
-                                and prev.get('kind') == 'message'
-                                and prev.get('role') == 'assistant'
-                                and prev.get('phase') != 'final_answer'
-                                and prev.get('reply_source') == reply_source
-                            ):
-                                _merge_tool_step(prev.setdefault('tool_steps', []), step)
-                                entry['turn_last_asst_idx'] = len(entry['items']) - 1
-                            else:
-                                tool_msg = {
-                                    'kind': 'message',
-                                    'role': 'assistant',
-                                    'phase': 'commentary',
-                                    'text': '',
-                                    'timestamp': record.get('timestamp'),
-                                    'raw_images': [],
-                                    'reply_source': reply_source,
-                                    'tool_steps': [step],
-                                    '_path': path,
-                                }
-                                if entry.get('turn_usage') is not None or entry.get('turn_started_at') is not None:
-                                    cm = {}
+    except OSError:
+        return entry
+    if entry.get('file_stamp') == stamp and not entry.get('retry_read'):
+        return entry
+    file_caches.pop(cache_key, None)
+    if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
+        entry.update(
+            offset=0, items=[], file_source=None, turn_source=None,
+            originator=None, source=None, total_usage=None,
+            turn_baseline=None, turn_started_at=None, turn_usage=None,
+            turn_duration_ms=None, turn_last_asst_idx=None,
+            model=None, context_tokens=None, context_limit=None,
+            compaction_count=0, last_compaction_at=None, _context_limit_from_info=False,
+        )
+        entry['gen'] = entry.get('gen', 0) + 1
+    initial_offset = entry['offset']
+    try:
+        for current_offset, raw in iter_transcript_lines(path, initial_offset, stamp[2]):
+            entry['offset'] = current_offset + len(raw)
+            try:
+                record = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            when = rollout_time(record.get('timestamp'))
+            kind = record.get('type')
+            if kind == 'compacted':
+                update_codex_context_stats(entry, record, when)
+                continue
+            payload = record.get('payload') or {}
+            if not isinstance(payload, dict):
+                continue
+            if kind == 'session_meta':
+                if not is_subagent_meta(payload) and entry.get('file_source') is None:
+                    originator = payload.get('originator')
+                    source = payload.get('source')
+                    if isinstance(originator, str) and originator.strip():
+                        entry['originator'] = originator.strip()
+                        entry['file_source'] = 'app' if originator.strip() == 'Codex Desktop' else 'cli'
+                    if isinstance(source, str) and source.strip():
+                        entry['source'] = source.strip()
+                        if entry.get('file_source') is None and source == 'vscode':
+                            entry['file_source'] = 'app'
+                continue
+            if kind == 'turn_context':
+                update_codex_context_stats(entry, record, when)
+                continue
+            if kind == 'event_msg':
+                ev_type = payload.get('type')
+                update_codex_context_stats(entry, record, when)
+                if ev_type == 'task_started':
+                    entry['turn_baseline'] = dict(entry['total_usage']) if isinstance(entry.get('total_usage'), dict) else {}
+                    entry['turn_started_at'] = when
+                    entry['turn_usage'] = None
+                    entry['turn_duration_ms'] = None
+                    entry['turn_last_asst_idx'] = None
+                elif ev_type == 'token_count':
+                    total_u = (payload.get('info') or {}).get('total_token_usage')
+                    if isinstance(total_u, dict):
+                        entry['total_usage'] = dict(total_u)
+                        if entry.get('turn_baseline') is not None:
+                            delta_u = subtract_usage(total_u, entry['turn_baseline'], codex_style=True)
+                            if delta_u is not None:
+                                entry['turn_usage'] = delta_u
+                                asst_idx = entry.get('turn_last_asst_idx')
+                                if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
+                                    cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
+                                    cur_m['usage'] = dict(delta_u)
                                     if entry.get('turn_started_at') is not None:
-                                        cm['started_at'] = entry['turn_started_at']
-                                    if isinstance(entry.get('turn_usage'), dict):
-                                        cm['usage'] = dict(entry['turn_usage'])
-                                    if cm:
-                                        tool_msg['_codex_turn_metrics'] = cm
-                                entry['items'].append(tool_msg)
-                                entry['turn_last_asst_idx'] = len(entry['items']) - 1
-                        continue
-                    if payload.get('type') != 'message':
-                        continue
-                    role = payload.get('role')
-                    if role not in {'user', 'assistant'}:
-                        continue
-                    content = message_text(payload)
-                    raw_images = []
-                    if role == 'user':
-                        raw_texts = []
-                        for (part_index, part) in enumerate(payload.get('content', [])):
-                            if not isinstance(part, dict):
-                                continue
-                            if part.get('type') == 'input_text' and isinstance(part.get('text'), str):
-                                raw_texts.append(part['text'])
-                            elif part.get('type') == 'input_image':
-                                image_url = part.get('image_url')
-                                if not isinstance(image_url, str) or not re.match('^data:image/(?:png|jpeg|webp|gif);base64,', image_url):
-                                    continue
-                                raw_images.append((path, current_offset, len(raw), part_index))
-                        if any(marker in raw_text for raw_text in raw_texts for marker in _CODEX_CLI_USER_MARKERS):
-                            entry['turn_source'] = 'cli'
-                        elif content or raw_images:
-                            entry['turn_source'] = entry.get('file_source') or 'app'
-                    if content or raw_images:
-                        raw_phase = payload.get('phase') if role == 'assistant' else None
-                        item_dict = {
+                                        cur_m['started_at'] = entry['turn_started_at']
+                                    entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
+                elif ev_type in {'task_complete', 'turn_aborted'}:
+                    dur = payload.get('duration_ms')
+                    if not isinstance(dur, (int, float)) and isinstance(entry.get('turn_started_at'), float) and when is not None:
+                        dur = max(0, round((when - entry['turn_started_at']) * 1000))
+                    if isinstance(dur, (int, float)) and dur >= 0:
+                        entry['turn_duration_ms'] = round(dur)
+                    asst_idx = entry.get('turn_last_asst_idx')
+                    if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
+                        cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
+                        if entry.get('turn_started_at') is not None:
+                            cur_m['started_at'] = entry['turn_started_at']
+                        if entry.get('turn_duration_ms') is not None:
+                            cur_m['duration_ms'] = entry['turn_duration_ms']
+                        if isinstance(entry.get('turn_usage'), dict):
+                            cur_m['usage'] = dict(entry['turn_usage'])
+                        if cur_m:
+                            entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
+                        if ev_type == 'task_complete':
+                            last_item = entry['items'][asst_idx]
+                            if (
+                                last_item.get('kind') == 'message'
+                                and last_item.get('role') == 'assistant'
+                                and not last_item.get('phase')
+                                and not last_item.get('tool_steps')
+                                and (last_item.get('text') or last_item.get('raw_images'))
+                            ):
+                                last_item['phase'] = 'final_answer'
+                continue
+            if kind != 'response_item':
+                continue
+            delegation = delegated_prompt(payload)
+            if delegation is not None:
+                entry['turn_source'] = 'app'
+                entry['items'].append({
+                    'kind': 'delegation',
+                    'text': delegation,
+                    'timestamp': record.get('timestamp'),
+                    '_path': path,
+                })
+                continue
+            if payload.get('type') in {'function_call', 'custom_tool_call', 'web_search_call'}:
+                step = _codex_tool_step(payload)
+                if step is not None:
+                    reply_source = (
+                        'cli'
+                        if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
+                        else 'app'
+                    )
+                    prev = entry['items'][-1] if entry['items'] else None
+                    if (
+                        prev is not None
+                        and prev.get('kind') == 'message'
+                        and prev.get('role') == 'assistant'
+                        and prev.get('phase') != 'final_answer'
+                        and prev.get('reply_source') == reply_source
+                    ):
+                        _merge_tool_step(prev.setdefault('tool_steps', []), step)
+                        entry['turn_last_asst_idx'] = len(entry['items']) - 1
+                    else:
+                        tool_msg = {
                             'kind': 'message',
-                            'role': role,
-                            'phase': raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
-                            'text': content,
+                            'role': 'assistant',
+                            'phase': 'commentary',
+                            'text': '',
                             'timestamp': record.get('timestamp'),
-                            'raw_images': raw_images,
+                            'raw_images': [],
+                            'reply_source': reply_source,
+                            'tool_steps': [step],
                             '_path': path,
                         }
-                        if role == 'assistant':
-                            item_dict['reply_source'] = (
-                                'cli'
-                                if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
-                                else 'app'
-                            )
+                        if entry.get('turn_usage') is not None or entry.get('turn_started_at') is not None:
                             cm = {}
                             if entry.get('turn_started_at') is not None:
                                 cm['started_at'] = entry['turn_started_at']
                             if isinstance(entry.get('turn_usage'), dict):
                                 cm['usage'] = dict(entry['turn_usage'])
-                            if entry.get('turn_duration_ms') is not None:
-                                cm['duration_ms'] = entry['turn_duration_ms']
                             if cm:
-                                item_dict['_codex_turn_metrics'] = cm
-                        entry['items'].append(item_dict)
-                        if role == 'assistant':
-                            entry['turn_last_asst_idx'] = len(entry['items']) - 1
-                entry['offset'] += last_newline + 1
+                                tool_msg['_codex_turn_metrics'] = cm
+                        entry['items'].append(tool_msg)
+                        entry['turn_last_asst_idx'] = len(entry['items']) - 1
+                continue
+            if payload.get('type') != 'message':
+                continue
+            role = payload.get('role')
+            if role not in {'user', 'assistant'}:
+                continue
+            content = message_text(payload)
+            raw_images = []
+            if role == 'user':
+                raw_texts = []
+                for (part_index, part) in enumerate(payload.get('content', [])):
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get('type') == 'input_text' and isinstance(part.get('text'), str):
+                        raw_texts.append(part['text'])
+                    elif part.get('type') == 'input_image':
+                        image_url = part.get('image_url')
+                        if not isinstance(image_url, str) or not re.match('^data:image/(?:png|jpeg|webp|gif);base64,', image_url):
+                            continue
+                        raw_images.append((path, current_offset, len(raw), part_index))
+                if any(marker in raw_text for raw_text in raw_texts for marker in _CODEX_CLI_USER_MARKERS):
+                    entry['turn_source'] = 'cli'
+                elif content or raw_images:
+                    entry['turn_source'] = entry.get('file_source') or 'app'
+            if content or raw_images:
+                raw_phase = payload.get('phase') if role == 'assistant' else None
+                item_dict = {
+                    'kind': 'message',
+                    'role': role,
+                    'phase': raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
+                    'text': content,
+                    'timestamp': record.get('timestamp'),
+                    'raw_images': raw_images,
+                    '_path': path,
+                }
+                if role == 'assistant':
+                    item_dict['reply_source'] = (
+                        'cli'
+                        if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
+                        else 'app'
+                    )
+                    cm = {}
+                    if entry.get('turn_started_at') is not None:
+                        cm['started_at'] = entry['turn_started_at']
+                    if isinstance(entry.get('turn_usage'), dict):
+                        cm['usage'] = dict(entry['turn_usage'])
+                    if entry.get('turn_duration_ms') is not None:
+                        cm['duration_ms'] = entry['turn_duration_ms']
+                    if cm:
+                        item_dict['_codex_turn_metrics'] = cm
+                entry['items'].append(item_dict)
+                if role == 'assistant':
+                    entry['turn_last_asst_idx'] = len(entry['items']) - 1
     except OSError:
-        pass
+        entry['retry_read'] = True
+    else:
+        entry.pop('retry_read', None)
+    entry['file_stamp'] = stamp
+    if entry['offset'] != initial_offset:
+        entry['gen'] += 1
+    file_caches.touch(cache_key, entry)
     return entry
 
 
@@ -802,6 +801,7 @@ def _read_codex_transcript(board, session_id):
                 cli_id,
                 child_entry['offset'],
                 len(child_entry['items']),
+                child_entry.get('file_stamp'),
                 child_entry.get('gen', 0),
                 start,
                 end,
@@ -831,6 +831,7 @@ def _read_codex_transcript(board, session_id):
             str(root_path) if root_path else '',
             root_entry['offset'] if root_entry else 0,
             len(root_entry['items']) if root_entry else 0,
+            root_entry.get('file_stamp') if root_entry else None,
             root_entry.get('gen', 0) if root_entry else 0,
         )
         open_turn = bool(task.get('status') == 'running')
@@ -847,7 +848,6 @@ def _read_codex_transcript(board, session_id):
         )
         cached = get_formatted_transcript(board, session_id, cache_key)
         if cached is not None:
-            publish_transcript_images(board, session_id, root_path, cached['formatted'], cached['images_map'])
             res = {'messages': list(cached['formatted']), 'revision': cached['revision']}
             if cached.get('current_turn_metrics'):
                 res['current_turn_metrics'] = dict(cached['current_turn_metrics'])

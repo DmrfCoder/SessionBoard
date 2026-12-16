@@ -67,6 +67,13 @@ _OBSERVER_NOTIFY_KEYS = frozenset({
     'last_activity_at', 'updated_at', 'title', 'observed_by_board',
     'created_by_board', 'provider', 'project_name', 'cwd',
 })
+_EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
+    'session_id', 'endpoint', 'subagent_activity_at', 'active_subagents', 'app_unread', 'unread',
+    'status_pending', 'stop_requested', 'launch_id', 'worktree_deploy_source', 'is_team_worker',
+    'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
+    'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
+    'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
+})
 
 
 class _TrackedSessionRow(dict):
@@ -190,6 +197,7 @@ class _TrackedSessionsMap(dict):
         self._pending_sids = {}
         self._unread_sids = {}
         self._observers = []
+        self._event_observer = None
         self._aliased_sids = set()
         if initial:
             self.update(initial)
@@ -240,6 +248,8 @@ class _TrackedSessionsMap(dict):
         self._sync_aliases(detach=True)
 
     def _on_row_mutated(self, sid, key, value, *, deleted=False):
+        if self._event_observer is not None and key in _EVENT_ROW_KEYS:
+            self._event_observer(sid)
         should_dirty = key in _PERSISTABLE_KEYS
         notify = key in _OBSERVER_NOTIFY_KEYS
         update_status = key == 'status'
@@ -284,6 +294,8 @@ class _TrackedSessionsMap(dict):
                     pass
 
     def _on_row_replaced(self, sid, row, *, existed):
+        if self._event_observer is not None:
+            self._event_observer(sid)
         observers = None
         is_dict = isinstance(row, dict)
         provider = (row.get('provider') or 'codex') if is_dict else 'codex'
@@ -316,6 +328,8 @@ class _TrackedSessionsMap(dict):
                     pass
 
     def _on_row_removed(self, sid):
+        if self._event_observer is not None:
+            self._event_observer(sid)
         observers = None
         with self._dirty_lock:
             self._aliased_sids.discard(sid)
@@ -609,6 +623,73 @@ class _BoardLock:
         self.release()
 
 
+class _EventSessionMap(dict):
+    """Report keyed changes without copying data or wrapping existing follow-up rows."""
+
+    def __init__(self, initial, mark):
+        super().__init__(initial)
+        self._mark = mark
+
+    def __setitem__(self, sid, value):
+        previous = self.get(sid)
+        super().__setitem__(sid, value)
+        if value is not previous:
+            self._mark(sid)
+
+    def __delitem__(self, sid):
+        super().__delitem__(sid)
+        self._mark(sid)
+
+    def pop(self, sid, *default):
+        existed = sid in self
+        result = super().pop(sid, *default)
+        if existed:
+            self._mark(sid)
+        return result
+
+    def popitem(self):
+        sid, value = super().popitem()
+        self._mark(sid)
+        return sid, value
+
+    def clear(self):
+        if self:
+            super().clear()
+            self._mark(None)
+
+    def update(self, *args, **kwargs):
+        for sid, value in dict(*args, **kwargs).items():
+            self[sid] = value
+
+    def setdefault(self, sid, default=None):
+        if sid not in self:
+            self[sid] = default
+        return self[sid]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+
+_EVENT_SESSION_MAPS = (
+    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers',
+    'archived_sessions', 'custom_titles', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
+)
+
+
+class _BoardEventStreams(threading.Condition):
+    """Count SSE streams while they are waiting for a change or heartbeat."""
+
+    waiting = 0
+
+    def wait(self, timeout=None):
+        self.waiting += 1
+        try:
+            return super().wait(timeout)
+        finally:
+            self.waiting -= 1
+
+
 class Board(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -617,7 +698,7 @@ class Board(ThreadingHTTPServer):
         self._client_disconnect_count = 0
         self._client_disconnect_lock = threading.Lock()
         self.booted_at = time.time()
-        self.events = threading.Condition()
+        self.events = _BoardEventStreams()
         self.event_seq = 0
         self.lock = _BoardLock()
         self._scheduler_lock = threading.RLock()
@@ -794,6 +875,7 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             vars(self).setdefault('custom_titles', {})
             vars(self).setdefault('pinned_sessions', {})
+        self._init_event_tracking()
         try:
             restore_queued_cli_followups(self)
         except Exception:
@@ -1582,6 +1664,9 @@ class Board(ThreadingHTTPServer):
                 return
             state.update(values)
             state['updated_at'] = time.time()
+            mark_event_dirty = getattr(self, 'mark_event_dirty', None)
+            if mark_event_dirty is not None:
+                mark_event_dirty(session_id)
             task = self.sessions.get(session_id)
             if task and cleaned_model:
                 task['model'] = cleaned_model
@@ -1783,11 +1868,60 @@ class Board(ThreadingHTTPServer):
 
     # ----- remote relay connector lifecycle -----------------------------------------------------------------
 
-    def bump_event_seq(self):
+    def _init_event_tracking(self):
+        self.event_wake = threading.Event()
+        self._event_stop = threading.Event()
+        self._event_dirty_lock = threading.Lock()
+        self._event_signature_lock = threading.Lock()
+        self._event_dirty_sids = set()
+        self._event_hot_sids = set()
+        self._event_full_dirty = True
+        self._event_revision = 0
+        self.sessions._event_observer = self.mark_event_dirty
+        for name in _EVENT_SESSION_MAPS:
+            value = getattr(self, name, None)
+            mark = self.mark_session_hot if name == 'followups' else self.mark_event_dirty
+            setattr(self, name, _EventSessionMap(value or {}, mark))
+
+    def mark_event_dirty(self, sid=None):
+        """Record a session change or an explicit full invalidation and wake the watcher."""
+        with self._event_dirty_lock:
+            if sid is None:
+                self._event_full_dirty = True
+            else:
+                self._event_dirty_sids.add(sid)
+            self._event_revision += 1
+        self.event_wake.set()
+
+    def mark_session_hot(self, sid):
+        """Keep a session eligible for immediate transcript probes after an explicit touch."""
+        if sid is None:
+            self.mark_event_dirty()
+            return
+        with self._event_dirty_lock:
+            self._event_hot_sids.add(sid)
+            self._event_dirty_sids.add(sid)
+            self._event_revision += 1
+        self.event_wake.set()
+
+    def _take_event_changes(self):
+        with self._event_dirty_lock:
+            changes = (self._event_dirty_sids, self._event_hot_sids, self._event_full_dirty, self._event_revision)
+            self._event_dirty_sids = set()
+            self._event_hot_sids = set()
+            self._event_full_dirty = False
+        return changes
+
+    def bump_event_seq(self, sid=None):
         """Advance event_seq and wake all /api/events SSE streams."""
+        wake = getattr(self, 'event_wake', None)
+        if wake is not None and sid is not None:
+            self.mark_event_dirty(sid)
         with self.events:
             self.event_seq += 1
             self.events.notify_all()
+        if wake is not None and sid is None:
+            wake.set()
 
     def _on_relay_event(self, kind, data):
         """Connector-thread callback: non-blocking notification to wake SSE clients."""
@@ -2282,6 +2416,9 @@ class Board(ThreadingHTTPServer):
                        datetime.now(timezone.utc).isoformat(timespec='milliseconds'), client_address)
 
     def server_close(self):
+        if hasattr(self, '_event_stop'):
+            self._event_stop.set()
+            self.event_wake.set()
         try:
             self.stop_scheduler()
         except Exception:

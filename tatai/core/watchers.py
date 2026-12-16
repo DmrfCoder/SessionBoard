@@ -20,11 +20,26 @@ def sync_antigravity_sessions(board, gemini_home=None):
     return changed
 
 
+def _antigravity_poll_interval(board, changed, idle_ticks):
+    with board.lock:
+        active = any(
+            task.get('provider') == 'antigravity' and (
+                task.get('status') in ('running', 'launching') or task.get('status_pending')
+                or bool(board.followups.get(sid))
+            ) for sid, task in board.sessions.items()
+        )
+    idle_ticks = 0 if changed or active else idle_ticks + 1
+    return min(6.0, max(2.0, idle_ticks * 2.0)), idle_ticks
+
+
 def refresh_antigravity_metadata(board):
+    idle_ticks = 0
     while True:
+        changed = False
         try:
-            sync_antigravity_sessions(board)
+            changed = sync_antigravity_sessions(board)
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} antigravity: {type(exc).__name__}: {exc}\n')
-        time.sleep(2)
+        delay, idle_ticks = _antigravity_poll_interval(board, changed, idle_ticks)
+        time.sleep(delay)

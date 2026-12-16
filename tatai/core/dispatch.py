@@ -781,10 +781,33 @@ def wake_worktree_waiters(board):
         guard.release()
 
 
+def _waiting_followups_active(board):
+    with board.lock:
+        return any(
+            state.get('status') in ('waiting', 'queued', 'starting', 'running', 'launching')
+            for state in board.followups.values()
+        ) or any(
+            task.get('status') in ('running', 'launching') or task.get('status_pending')
+            for task in board.sessions.values()
+        )
+
+
+def _worktree_queue_tick(board, now):
+    # Explicit wake_worktree_waiters calls remain immediate and unthrottled.
+    from tatai.web.handlers.worktree import worktree_store
+    pending = bool(worktree_store(board).list_waiters(status='waiting'))
+    due = now - getattr(board, '_worktree_queue_gc_at', float('-inf')) >= 30.0
+    if pending or due:
+        board._worktree_queue_gc_at = now
+        wake_worktree_waiters(board)
+    return pending
+
+
 def watch_waiting_followups(board):
     while True:
-        wake_worktree_waiters(board)
+        pending = False
         try:
+            pending = _worktree_queue_tick(board, time.monotonic())
             retry_waiting_followups(board)
             from tatai.hosts.claude.turns import end_orphaned_cli_turns
             end_orphaned_cli_turns(board)
@@ -793,4 +816,4 @@ def watch_waiting_followups(board):
         except Exception as exc:
             with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} retry: {type(exc).__name__}: {exc}\n')
-        time.sleep(1.5)
+        time.sleep(1.5 if pending or _waiting_followups_active(board) else 5.0)
