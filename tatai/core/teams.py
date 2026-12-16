@@ -123,6 +123,10 @@ _RUNBOOK_TAIL_CONTROL_RE = re.compile(r'</?tower-[a-z][a-z0-9-]*', re.IGNORECASE
 _RUNBOOK_NOTE_LIMIT = 768
 _RUNBOOK_REPLY_LIMIT = 8
 USER_MENTION_PREFIX_RE = re.compile(r'^\s*@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?:[\s:：,，]+|$)(.*)$', re.DOTALL)
+USER_MENTION_INLINE_RE = re.compile(
+    r'(?:^|(?<=[\s,，。；;：:！!？?（(【\[「『"\'、]))@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?=$|[\s:：,，。；;！!？?）)】\]」』"\'、])'
+)
+_USER_MENTION_CODE_RE = re.compile(r'```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`')
 
 HOST_HARNESS_HINTS = {
     'codex': {
@@ -5549,18 +5553,57 @@ def parse_prompt_role_assignments(prompt, roles):
 
 
 def parse_user_mention(prompt, roles):
-    """If user prompt starts with `@mention` or `@角色名`, return `(role_dict, stripped_prompt)`."""
+    """Resolve an explicit `@mention` or `@角色名` in the user prompt.
+
+    1) Leading `@role ...` routes to that role and strips the leading mention prefix.
+    2) Otherwise, if the body (outside code blocks/inline code and emails) mentions
+       exactly one unique known role, route to that role while keeping the full prompt.
+       If multiple distinct roles are mentioned, return `(None, prompt)` so multi-role
+       coordination handles the turn.
+    """
     if not isinstance(prompt, str):
         return (None, '')
+    cleaned = prompt.strip()
+    role_list = list(roles or [])
+    if not cleaned or not role_list:
+        return (None, cleaned)
+
+    def _find_role(token):
+        tok = token.strip().lower()
+        if not tok:
+            return None
+        for r in role_list:
+            keys = {
+                str(r.get('mention') or '').strip().lower(),
+                str(r.get('id') or '').strip().lower(),
+                str(r.get('name') or '').strip().lower(),
+            }
+            keys.discard('')
+            if tok in keys:
+                return r
+        return None
+
     m = USER_MENTION_PREFIX_RE.match(prompt)
-    if not m:
-        return (None, prompt.strip())
-    token = m.group(1).strip().lower()
-    rest = m.group(2).strip()
-    for r in roles or []:
-        if token in {r['mention'].lower(), r['id'].lower(), r['name'].lower()}:
-            return (r, rest or prompt.strip())
-    return (None, prompt.strip())
+    if m:
+        hit = _find_role(m.group(1))
+        if hit is not None:
+            rest = m.group(2).strip()
+            return (hit, rest or cleaned)
+
+    scan_text = _USER_MENTION_CODE_RE.sub(' ', prompt)
+    matched = []
+    seen_ids = set()
+    for match in USER_MENTION_INLINE_RE.finditer(scan_text):
+        hit = _find_role(match.group(1))
+        if hit is None:
+            continue
+        rid = hit.get('id') or hit.get('mention') or hit.get('name')
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            matched.append(hit)
+    if len(matched) == 1:
+        return (matched[0], cleaned)
+    return (None, cleaned)
 
 
 MAX_DELTA_CHARS = 14000
@@ -5832,7 +5875,7 @@ _LEVEL_DISCIPLINES = {
     '1-2': '按工单范围快速执行，优先完成明确的小修、只读调研或既定验证，遇到跨模块决策交还主控。',
     '2-1': '独立负责分配模块的实现与复杂排障，遵守接口契约并提供变更和检测证据。',
     '2-2': '首接轻问答、查证和局部小修，方案及大改交架构总控。受委派时只读查证或独立审查。',
-    '3-1': '从第一性原理亲定大改方案及系统契约，统筹执行并核对原始验收证据。',
+    '3-1': '从第一性原理亲定方案与契约；严禁亲自修改源码、提交或远程运维，点名也须派单验收。',
 }
 _ACTION_DISCIPLINES = {
     'research': '只读调查指定范围；坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手，严禁发散深挖无关源码或假设），仅按「1 句结论 + 3–5 条关键事实 + 证据坐标」精简回传。',
@@ -6224,11 +6267,11 @@ def build_worker_prompt_with_delta(
         senior_m = senior_role['mention'] if senior_role else '2-1'
         entry_m = entry['mention']
         parts.append(
-            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用交棒事实与边界统筹至交付'
-            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研）。'
-            '大改与机制变更由你从第一性原理亲自定方案，界定问题本质、核心不变量、根治机制与补丁取舍及契约边界，禁照搬一线局部补丁。'
+            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用事实与边界统筹交付'
+            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研；禁改码/提交/SSH）。'
+            '大改由你从第一性原理亲自定方案，界定问题本质、核心不变量、根治机制与补丁取舍及契约边界，禁照搬一线局部补丁。'
             f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
-            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12 文件/≥3 阶段）先验 Milestone 1 再开下阶段。'
+            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12文件/≥3阶段）先验 Milestone 1 再开下阶段。'
             f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )

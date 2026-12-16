@@ -2876,7 +2876,7 @@ def _launch_or_resume_codex_worker(
     dispatch_intent=None,
 ):
     bind_role_id = binding_role_id or role['id']
-    read_only = role.get('permission_mode') == 'read_only'
+    read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
     model, effort = codex_options if codex_options is not None else _normalize_codex_model_effort(
         board, role.get('model') or None, role.get('effort') or None,
     )
@@ -3135,11 +3135,15 @@ def _launch_or_resume_claude_worker(
     if cwd and not claude_launch.is_trusted(cwd) and not claude_launch.auto_trust_folder(cwd):
         raise RuntimeError(f'Claude 只能在个人目录下的项目中运行：{cwd}')
     bind_role_id = binding_role_id or role['id']
-    read_only = role.get('permission_mode') == 'read_only'
+    read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
     workflow_read_only = bool(role.get('workflow_read_only'))
-    # Read-only team roles (reviewers, researchers) keep a vetted Bash for git diff / status / tests
-    # instead of losing the shell entirely; file-writing tools stay blocked.
+    # Read-only team roles (reviewers, researchers) and delegate-only top-level coordinators keep a
+    # vetted Bash for git diff / status / tests instead of losing the shell entirely; file-writing
+    # tools and mutating/remote shell commands stay blocked.
     read_only_shell = read_only and not workflow_read_only
+    read_only_shell_denied_message = (
+        cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED if role.get('coordinator_delegate_only') else None
+    )
     model = role.get('model') or None
     effort = role.get('effort') or None
     try:
@@ -3203,6 +3207,7 @@ def _launch_or_resume_claude_worker(
             read_only=read_only,
             read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
             read_only_shell=read_only_shell,
+            read_only_shell_denied_message=read_only_shell_denied_message,
             permission_tier=tier,
             stdio_control=use_stdio,
             approval_store=approvals,
@@ -3273,6 +3278,7 @@ def _launch_or_resume_claude_worker(
         task=wtask_copy,
         workflow_read_only=workflow_read_only,
         read_only_shell=read_only_shell,
+        read_only_shell_denied_message=read_only_shell_denied_message,
     )
     return worker_sid, baseline_count, 'cli'
 
@@ -3306,7 +3312,7 @@ def _launch_or_resume_antigravity_worker(
         if team_action_mode == 'review' and scope_paths
         else []
     )
-    read_only = team_permission_mode == 'read_only'
+    read_only = team_permission_mode == 'read_only' or bool(role.get('coordinator_delegate_only'))
     workflow_read_only = bool(role.get('workflow_read_only'))
     model = role.get('model') or None
     effort = role.get('effort') or None
@@ -7203,7 +7209,7 @@ def _is_mid_turn_progress_query(prompts, role_list):
 
 _MANUAL_STOP_NOTICES = {
     'query': '上一轮已被用户手动停止 · 本轮仅作答不续跑。可以只读查证，请直接回答并结束，禁止委派、挂探针或继续旧任务。',
-    'new_task': '上一轮已被用户手动停止，本轮请仅响应用户的新指令，未经明确要求勿自行续跑旧任务。',
+    'new_task': '上一轮已被用户手动停止，本轮请仅响应用户的新指令，未经明确要求勿自行续跑旧任务（架构总控仍须按编队规范派单执行，勿亲自下场写码）。',
 }
 _MANUAL_RESUME_RE = re.compile(
     r'(?:^|[，,。；;！!\n])\s*(?:(?:请|现在|直接|那就)\s*)*'
@@ -10670,12 +10676,25 @@ def _run_dynamic_flow(
                     or current_role['id'] == coord_id
                 )
             )
+            has_downward_writer = any(
+                r.get('id') != current_role['id'] and r.get('permission_mode') == 'write'
+                for r in roles_by_id.values()
+            )
+            coordinator_delegate_only = bool(
+                can_del
+                and current_role['id'] == coord_id
+                and entry_id != coord_id
+                and has_downward_writer
+                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+            )
             exec_role = (
                 dict(current_role, action_mode='escalate', phase_label='升级总控')
                 if pending_escalation_takeover else current_role
             )
             if coordinator_design_confirm_mode:
                 exec_role = dict(exec_role, permission_mode='read_only')
+            elif coordinator_delegate_only:
+                exec_role = dict(exec_role, coordinator_delegate_only=True)
             _save_inflight_checkpoint(root_sid, {
                 'dynamic_resume_role_id': current_role['id'],
                 'dynamic_coordinator_role_id': None,
@@ -13852,11 +13871,20 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
         has_prior_handoff = any(entries[k].get('entry_kind') == 'handoff' for k in range(turn_user_idx + 1, idx))
         if not has_prior_handoff:
             user_clean = teams.sanitize_team_user_message(entries[turn_user_idx].get('text') or '') or ''
-            m_user = teams.USER_MENTION_PREFIX_RE.match(user_clean)
-            if m_user:
-                tok = m_user.group(1).strip().lower()
-                role_name = str(meta.get('role_name') or '').strip().lower()
-                if tok in {role_id.lower(), mention.lower(), role_name}:
+            role_name = str(meta.get('role_name') or '').strip()
+            candidate_roles = (teams.active_roles(cfg) or cfg.get('roles')) if cfg else None
+            if not candidate_roles:
+                candidate_roles = [{'id': role_id, 'mention': mention or role_id, 'name': role_name}]
+            mentioned_role, _ = teams.parse_user_mention(user_clean, candidate_roles)
+            if mentioned_role:
+                m_keys = {
+                    str(mentioned_role.get('id') or '').strip().lower(),
+                    str(mentioned_role.get('mention') or '').strip().lower(),
+                    str(mentioned_role.get('name') or '').strip().lower(),
+                }
+                m_keys.discard('')
+                self_keys = {k for k in (role_id.lower(), mention.lower(), role_name.lower()) if k}
+                if m_keys & self_keys:
                     return False, delegated_to
     return True, delegated_to
 
