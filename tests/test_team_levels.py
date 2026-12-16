@@ -796,10 +796,30 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
+        arch = self.roles['3-1']
         patterns = teams._role_match_patterns(self.cfg['roles'])
         self.assertEqual(teams._match_roles_in_text('请 @1-2 处理', patterns), [light])
         self.assertEqual(teams._match_roles_in_text('请看 @3-1-2 或 1-2-extra', patterns), [])
         self.assertEqual(teams.parse_user_mention('@1-2，请调研', self.cfg['roles']), (light, '请调研'))
+
+        # Inline / later-paragraph @mention of a single role routes to that role and preserves full text
+        multi_para = '图1 这里有几个问题...\n图2 还有其他问题...\n@3-1 上述问题请你从第一性原理统一修复'
+        self.assertEqual(teams.parse_user_mention(multi_para, self.cfg['roles']), (arch, multi_para))
+        repeated = '先看下问题，@3-1 帮忙分析，@3-1 统一给出方案'
+        self.assertEqual(teams.parse_user_mention(repeated, self.cfg['roles']), (arch, repeated))
+
+        # Multiple distinct roles -> do not force single-role routing
+        multi_roles = '先让 @3-1 定方案，再让 @2-2 实现'
+        self.assertEqual(teams.parse_user_mention(multi_roles, self.cfg['roles']), (None, multi_roles))
+
+        # Ignore code blocks, inline code, emails, and partial tokens
+        for ignored in (
+            '参考 `@3-1` 的写法',
+            '```\n@3-1 测试代码\n```\n请帮忙看下',
+            '联系邮箱 user@3-1.com 处理',
+            '请看 @3-1-2 的说明',
+        ):
+            self.assertEqual(teams.parse_user_mention(ignored, self.cfg['roles']), (None, ignored.strip()), ignored)
 
     def test_v4_adds_routing_without_changing_legacy_tuples(self):
         text = (

@@ -13705,11 +13705,20 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
         has_prior_handoff = any(entries[k].get('entry_kind') == 'handoff' for k in range(turn_user_idx + 1, idx))
         if not has_prior_handoff:
             user_clean = teams.sanitize_team_user_message(entries[turn_user_idx].get('text') or '') or ''
-            m_user = teams.USER_MENTION_PREFIX_RE.match(user_clean)
-            if m_user:
-                tok = m_user.group(1).strip().lower()
-                role_name = str(meta.get('role_name') or '').strip().lower()
-                if tok in {role_id.lower(), mention.lower(), role_name}:
+            role_name = str(meta.get('role_name') or '').strip()
+            candidate_roles = (teams.active_roles(cfg) or cfg.get('roles')) if cfg else None
+            if not candidate_roles:
+                candidate_roles = [{'id': role_id, 'mention': mention or role_id, 'name': role_name}]
+            mentioned_role, _ = teams.parse_user_mention(user_clean, candidate_roles)
+            if mentioned_role:
+                m_keys = {
+                    str(mentioned_role.get('id') or '').strip().lower(),
+                    str(mentioned_role.get('mention') or '').strip().lower(),
+                    str(mentioned_role.get('name') or '').strip().lower(),
+                }
+                m_keys.discard('')
+                self_keys = {k for k in (role_id.lower(), mention.lower(), role_name.lower()) if k}
+                if m_keys & self_keys:
                     return False, delegated_to
     return True, delegated_to
 

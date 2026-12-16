@@ -123,6 +123,10 @@ _RUNBOOK_TAIL_CONTROL_RE = re.compile(r'</?tower-[a-z][a-z0-9-]*', re.IGNORECASE
 _RUNBOOK_NOTE_LIMIT = 768
 _RUNBOOK_REPLY_LIMIT = 8
 USER_MENTION_PREFIX_RE = re.compile(r'^\s*@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?:[\s:：,，]+|$)(.*)$', re.DOTALL)
+USER_MENTION_INLINE_RE = re.compile(
+    r'(?:^|(?<=[\s,，。；;：:！!？?（(【\[「『"\'、]))@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?=$|[\s:：,，。；;！!？?）)】\]」』"\'、])'
+)
+_USER_MENTION_CODE_RE = re.compile(r'```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`')
 
 HOST_HARNESS_HINTS = {
     'codex': {
@@ -5521,18 +5525,57 @@ def parse_prompt_role_assignments(prompt, roles):
 
 
 def parse_user_mention(prompt, roles):
-    """If user prompt starts with `@mention` or `@角色名`, return `(role_dict, stripped_prompt)`."""
+    """Resolve an explicit `@mention` or `@角色名` in the user prompt.
+
+    1) Leading `@role ...` routes to that role and strips the leading mention prefix.
+    2) Otherwise, if the body (outside code blocks/inline code and emails) mentions
+       exactly one unique known role, route to that role while keeping the full prompt.
+       If multiple distinct roles are mentioned, return `(None, prompt)` so multi-role
+       coordination handles the turn.
+    """
     if not isinstance(prompt, str):
         return (None, '')
+    cleaned = prompt.strip()
+    role_list = list(roles or [])
+    if not cleaned or not role_list:
+        return (None, cleaned)
+
+    def _find_role(token):
+        tok = token.strip().lower()
+        if not tok:
+            return None
+        for r in role_list:
+            keys = {
+                str(r.get('mention') or '').strip().lower(),
+                str(r.get('id') or '').strip().lower(),
+                str(r.get('name') or '').strip().lower(),
+            }
+            keys.discard('')
+            if tok in keys:
+                return r
+        return None
+
     m = USER_MENTION_PREFIX_RE.match(prompt)
-    if not m:
-        return (None, prompt.strip())
-    token = m.group(1).strip().lower()
-    rest = m.group(2).strip()
-    for r in roles or []:
-        if token in {r['mention'].lower(), r['id'].lower(), r['name'].lower()}:
-            return (r, rest or prompt.strip())
-    return (None, prompt.strip())
+    if m:
+        hit = _find_role(m.group(1))
+        if hit is not None:
+            rest = m.group(2).strip()
+            return (hit, rest or cleaned)
+
+    scan_text = _USER_MENTION_CODE_RE.sub(' ', prompt)
+    matched = []
+    seen_ids = set()
+    for match in USER_MENTION_INLINE_RE.finditer(scan_text):
+        hit = _find_role(match.group(1))
+        if hit is None:
+            continue
+        rid = hit.get('id') or hit.get('mention') or hit.get('name')
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            matched.append(hit)
+    if len(matched) == 1:
+        return (matched[0], cleaned)
+    return (None, cleaned)
 
 
 MAX_DELTA_CHARS = 14000
