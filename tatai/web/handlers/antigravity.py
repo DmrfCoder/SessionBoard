@@ -116,6 +116,8 @@ def _desktop_question_is_current(board, session_id, task, step_index):
 
 
 def _antigravity_board_driven_turn(board, event, root_sid, task):
+    if 'board_driven_turn' in event:
+        return event['board_driven_turn']
     fstate = board.followups.get(root_sid) or {}
     if (event.get('cli_runner') or event.get('is_child_continuation') or task.get('board_driven_turn')
             or (fstate.get('transport') == 'app_sidecar'
@@ -128,6 +130,48 @@ def _antigravity_board_driven_turn(board, event, root_sid, task):
         tpath = event.get('transcript_path') or (getattr(board, 'antigravity_transcripts', None) or {}).get(root_sid)
         return bool(tpath and antigravity_sessions.last_turn_is_board_followup(tpath))
     return False
+
+
+def _correlate_antigravity_app_input(board, event, root_sid):
+    """Use an active App dispatch when the host is still reporting an older input. Caller holds board.lock."""
+    if event.get('is_child_continuation') or event.get('cli_runner'):
+        return
+    task = board.sessions.get(root_sid)
+    raw = event.get('raw_last_user_input') or ''
+    fingerprint = hook_protocol.prompt_fingerprint(raw) if raw.strip() else None
+    previous = (task or {}).get('_last_hook_raw_input_fp')
+    name = event['hook_event_name']
+    if name in {'SessionStart', 'PreInvocation'} and fingerprint:
+        event['_hook_raw_input_fp'] = fingerprint
+        if task is not None:
+            task['_last_hook_raw_input_fp'] = fingerprint
+    fstate = board.followups.get(root_sid) or {}
+    status = fstate.get('status')
+    if fstate.get('transport') != 'app_sidecar' or status not in {'starting', 'running', 'waiting_relay'}:
+        if task is not None and name == 'PreInvocation':
+            task.pop('_native_input_displaced_request_id', None)
+        return
+    mid_turn = fstate.get('mid_turn_request_ids') or ()
+    request_id = mid_turn[-1] if mid_turn else fstate.get('client_request_id')
+    if not request_id:
+        return
+    envelope_id = hook_protocol.extract_leading_request_id(raw) or hook_protocol.extract_leading_request_id(
+        event.get('protocol_prompt'),
+    )
+    displaced = (task or {}).get('_native_input_displaced_request_id')
+    if name == 'PreInvocation' and fingerprint and not envelope_id and (
+        (previous and fingerprint != previous) or (not previous and status == 'running')
+    ):
+        # A subsequent heartbeat with the same native input must not reclaim this dispatch.
+        displaced = request_id
+        if task is not None:
+            task['_native_input_displaced_request_id'] = request_id
+    if displaced == request_id and envelope_id == request_id and task is not None:
+        task.pop('_native_input_displaced_request_id', None)
+    if displaced == request_id and envelope_id != request_id:
+        event.update(source='desktop_native', board_driven_turn=False)
+    elif not fingerprint or envelope_id or fingerprint == previous or not previous:
+        event.update(dispatch_request_id=request_id, board_driven_turn=True)
 
 
 def _is_board_owned_antigravity_question(board, event, root_sid, task, *, board_driven):
@@ -1571,6 +1615,7 @@ class AntigravityHandlers:
                     bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
             delegation = None
             with self.server.lock:
+                _correlate_antigravity_app_input(self.server, event, root_sid)
                 launches = antigravity_launches(self.server)
                 launch_info = launches.get(launch_id) if launch_id else next(
                     (item for item in launches.values()
@@ -2153,6 +2198,8 @@ class AntigravityHandlers:
                         return None
                     self.server.sessions[sid] = {'session_id': sid, 'created_at': now, 'title': title or 'Antigravity 任务'}
                     current = self.server.sessions[sid]
+                    if event.get('_hook_raw_input_fp'):
+                        current['_last_hook_raw_input_fp'] = event['_hook_raw_input_fp']
                 else:
                     prev_snap = _observed_persist_snapshot(current)
                     if current.get('title') == 'Antigravity 任务':
@@ -2214,7 +2261,9 @@ class AntigravityHandlers:
                             and fstate.get('status') in {'starting', 'running', 'waiting_relay'}
                         )
                         if name == 'PreInvocation':
-                            if takeover or is_board_input or is_sidecar_active or cli_runner:
+                            if event.get('board_driven_turn') is False:
+                                current.pop('board_driven_turn', None)
+                            elif event.get('board_driven_turn') or takeover or is_board_input or is_sidecar_active or cli_runner:
                                 current['board_driven_turn'] = True
                             elif event.get('invocation_num') in {None, 1}:
                                 current.pop('board_driven_turn', None)

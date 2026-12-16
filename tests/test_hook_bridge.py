@@ -477,9 +477,9 @@ class HookBridgeTests(unittest.TestCase):
     def test_prompt_entry_timeout_stays_long_until_first_success_and_after_degradation(self):
         for provider, name in (('antigravity', 'PreInvocation'), ('codex', 'UserPromptSubmit')):
             with self.subTest(provider=provider), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
-                def request(timeout, response, event_name=name, prompt='检查拓扑'):
+                def request(timeout, response, event_name=name, prompt='检查拓扑', **extra):
                     post.return_value = response
-                    self.request(event_name, provider=provider, prompt=prompt)
+                    self.request(event_name, provider=provider, prompt=prompt, **extra)
                     self.assertEqual(post.call_args.kwargs['timeout'], timeout)
                     self.assertEqual(post.call_args.args[1]['client_timeout_ms'], int(timeout * 1000))
 
@@ -493,12 +493,12 @@ class HookBridgeTests(unittest.TestCase):
                 request(5.0, {'additionalContext': '档案上下文'})
                 self.assertFalse(guard.entry_degraded)
                 self.assertTrue(guard.initial_prompt_entry_settled)
-                request(1.2, allow, prompt='下一轮')
-                request(1.2, None, prompt='再下一轮')
+                request(3.5, allow, prompt='下一轮')
+                request(3.5, None, prompt='再下一轮')
                 self.assertTrue(guard.entry_degraded)
-                request(5.0, {'additionalContext': '已恢复'})
+                request(5.0, {'additionalContext': '已恢复'}, prompt='再下一轮', entry_policy_degraded=True)
                 self.assertFalse(guard.entry_degraded)
-                request(1.2, allow)
+                request(3.5, allow)
 
     def test_needs_entry_policy_preflight_checks_worker_guard_without_creating_it(self):
         def needs():
@@ -1093,6 +1093,8 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = None
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
+            # An identical UserPromptSubmit is a new user turn, so its fuse starts fresh.
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
             self.assertEqual(self.request('Stop'), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'ok': True, 'output': {}}
@@ -1188,7 +1190,7 @@ class HookBridgeTests(unittest.TestCase):
 
                 def respond(extension, payload):
                     if payload['hook_event_name'] == entry:
-                        if payload['client_timeout_ms'] == 1000:
+                        if payload['client_timeout_ms'] == 2500:
                             started.set()
                             if not release.wait(3):
                                 raise AssertionError('JIT did not release')
@@ -1215,7 +1217,7 @@ class HookBridgeTests(unittest.TestCase):
                     self.assertTrue(guard.initial_prompt_entry_settled)
                     self.assertFalse(guard.entry_degraded)
                     jit_calls = [call.args[1] for call in post.call_args_list
-                                 if call.args[1]['client_timeout_ms'] == 1000]
+                                 if call.args[1]['client_timeout_ms'] == 2500]
                     self.assertEqual(len(jit_calls), 1)
                     self.assertEqual(jit_calls[0]['prompt'], '原始用户请求')
                     self.assertIsNone(jit_calls[0]['tool_input'])
@@ -1242,7 +1244,7 @@ class HookBridgeTests(unittest.TestCase):
                 def respond(extension, payload):
                     if payload['client_timeout_ms'] == 5000:
                         return timeout
-                    if payload['client_timeout_ms'] == 1000:
+                    if payload['client_timeout_ms'] == 2500:
                         self.request(next_event, execution_num=2, **fields)
                         return {'additionalContext': '旧回合上下文'}
                     return {'ok': True, 'output': {}}
@@ -1269,7 +1271,7 @@ class HookBridgeTests(unittest.TestCase):
             self.request('PreToolUse')
             self.request('PreToolUse')
         self.assertEqual([call.args[1]['client_timeout_ms'] for call in post.call_args_list],
-                         [5000, 1500, 1500, 1000, 1500, 1500])
+                         [5000, 1500, 1500, 2500, 1500, 1500])
         rows = hook_bridge.get_policy_diagnostics(self.board)
         self.assertEqual([row['kind'] for row in rows], ['entry_failure', 'jit_entry_failure'])
         for key, value in vars(transport).items():

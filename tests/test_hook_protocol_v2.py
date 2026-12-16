@@ -220,6 +220,43 @@ class HookProtocolTests(unittest.TestCase):
                 self.assertIs(receipt['answers'][0]['is_custom'], custom)
                 self.assertEqual(receipt['delivery_channel'], 'direct_followup')
 
+    def test_matching_uses_normalized_keys_but_receipt_preserves_original_option_text(self):
+        label = '绑定 1 · tower系统建设（本目录）：续办'
+        question = dict(QUESTION, options=['  （推荐）' + label + '  ', '另选'], multi=True)
+        variant = label.replace('（', '(').replace('）', ')').replace('：', ':')
+        self.assertEqual(protocol.canonical_question_key([question]), protocol.canonical_question_key([
+            dict(question, options=[variant, '另选']),
+        ]))
+        for value, selected in (
+            ('(Recommended) ' + label, [label]),
+            (variant + ' (推荐)', [label]),
+            (variant + '、另选', [label, '另选']),
+        ):
+            with self.subTest(value=value):
+                row = protocol.build_question_reply('q-group', [question], {'q0': value}, 'live_ticket')['answers'][0]
+                self.assertEqual(row['selected_options'], selected)
+                self.assertFalse(row['is_custom'])
+
+    def test_registry_bounds_delivered_prompt_in_bytes_without_changing_fingerprint(self):
+        delivered = '实' * 30000
+        protocol.register_dispatch_intent(self.board, session_id=SID, raw_text='1', delivered_prompt=delivered)
+        entry = self.event('PreInvocation', cli_runner=True)
+        value, record = protocol.resolve_user_input(self.board, entry, host_root=SID, raw_prompt_text=delivered)
+        self.assertEqual((value['resolution'], value['text']), ('registry_fingerprint', '1'))
+        self.assertEqual(record['delivered_prompt'], '实' * ((64 * 1024) // 3))
+
+    def test_legacy_extension_gets_current_prompt_when_host_reports_old_request(self):
+        server = self.server()
+        self.register_extension('legacy', server)
+        delivered = delivery_text('1', REQUEST_ID)
+        protocol.register_dispatch_intent(self.board, request_id=REQUEST_ID, session_id=SID,
+                                          raw_text='1', delivered_prompt=delivered, provider='antigravity')
+        stale = delivery_text('首轮', 'req_original_launch')
+        hook_bridge.request_policy(self.board, self.event('PreInvocation', prompt=stale, dispatch_request_id=REQUEST_ID))
+        payload = server.requests[-1]['body']
+        self.assertNotIn('protocol_version', payload)
+        self.assertEqual(payload['prompt'], delivered)
+
     def test_inflight_question_reservation_wakes_waiters_and_rejects_stale_release(self):
         registry = protocol.in_flight_question_registry(self.board)
         key = (SID, 'tool-call')

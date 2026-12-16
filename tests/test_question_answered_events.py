@@ -1,16 +1,19 @@
 """Antigravity's HTTP hook and answer paths with a protocol v2 extension."""
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+from antigravity_followups import delivery_text
 from tests import test_antigravity_desktop_question_takeover as fixtures
-from tatai.core import archive_bridge, hook_bridge, hook_protocol
+from tatai.core import archive_bridge, hook_bridge, hook_protocol, worktree_guard
 from tatai.hosts.antigravity import app, watch
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, set_antigravity_transport_mode
 from tatai.web import routes
 from tatai.web.handlers import antigravity as handler
+from tatai.web.handlers import followups
 
 
 class AntigravityQuestionAnsweredTests(unittest.TestCase):
@@ -32,9 +35,8 @@ class AntigravityQuestionAnsweredTests(unittest.TestCase):
 
         def request(_extension, payload):
             events.append(payload)
-            if before_reply:
-                before_reply(payload)
-            return {'ok': True, 'output': {}}
+            response = before_reply(payload) if before_reply else None
+            return response if response is not None else {'ok': True, 'output': {}}
 
         self.patches.enter_context(patch.object(hook_bridge, '_hook_bridge_disabled', return_value=False))
         self.patches.enter_context(patch.object(archive_bridge, 'hook_extensions', return_value=[extension]))
@@ -209,3 +211,132 @@ class AntigravityQuestionAnsweredTests(unittest.TestCase):
         self.assertEqual(payload['user_input']['text'], raw)
         self.assertEqual(payload['user_input']['resolution'], 'registry_request_id')
         self.assertTrue(payload['user_input']['request_id'].startswith('launch_'))
+
+    def test_app_followup_replaces_frozen_launch_prompt_through_jit_and_continuation(self):
+        set_antigravity_transport_mode('app', self.data)
+        launch_prompt = []
+
+        def respond(payload):
+            if payload['hook_event_name'] == 'PreInvocation' and payload['client_timeout_ms'] == 3500:
+                return archive_bridge.TransportResult(error_kind='timeout', elapsed_ms=3500, retryable=True)
+
+        events = self.capture_policy_events(respond)
+
+        def launch(job, *, timeout):
+            launch_prompt.append(job['prompt'])
+            self.hook('PreInvocation', lastUserInput=job['prompt'], invocationNum=1, executionNum=1)
+            return {'ok': True, 'conversation_id': self.native}
+
+        with patch.object(handler, 'direct_bridge_available', return_value=True), \
+                patch.object(handler, 'run_direct_agentapi_job', side_effect=launch):
+            status, response = self.browser('POST', '/api/threads', {
+                'host': 'antigravity', 'chat': True, 'prompt': '首轮原始请求',
+            })
+        self.assertEqual(status, 201, response)
+        sid = response['threadId']
+        self.hook('Stop', lastUserInput=launch_prompt[0], executionNum=1)
+        guard = self.board._hook_policy_guard[(('antigravity', sid), 'test-receipt')]
+        old_generation = guard.entry_generation
+        request_id = 'req_second_app_turn'
+
+        with patch.object(followups, 'direct_bridge_available', return_value=True), \
+                patch.object(followups, 'start_direct_antigravity_send') as send:
+            status, response = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                'prompt': '1', 'client_request_id': request_id,
+            })
+        self.assertEqual(status, 202, response)
+        send.assert_called_once()
+        envelope = send.call_args.kwargs['prompt']
+        # Exercise the compatibility view with the same Worktree wrapper used on managed launches.
+        hook_protocol.register_dispatch_intent(
+            self.board, session_id=sid, provider='antigravity', request_id=request_id, raw_text='1',
+            delivered_prompt=worktree_guard.WORKTREE_DEPLOY_CONSTRAINT + '\n\n' + envelope,
+        )
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            self.hook('PreInvocation', lastUserInput=launch_prompt[0], invocationNum=1, executionNum=2)
+        second = events[-1]
+        self.assertEqual(second['user_input']['text'], '1')
+        self.assertEqual(second['user_input']['request_id'], request_id)
+        self.assertEqual(second['user_input']['resolution'], 'registry_request_id')
+        self.assertTrue(second['turn']['is_new_user_turn'])
+        self.assertEqual(second['turn']['turn_seq'], 2)
+        self.assertEqual(second['client_timeout_ms'], 3500)
+        self.assertEqual(second['prompt'], envelope)
+        self.assertIn('entry_failure', stderr.getvalue())
+        self.assertGreater(guard.entry_generation, old_generation)
+        self.assertEqual(guard.entry_retry_prompt, envelope)
+        self.assertEqual(guard.unsettled_entry_prompt, envelope)
+
+        self.hook('PreToolUse', lastUserInput=launch_prompt[0], executionNum=2, toolCall={'name': 'read_file'})
+        jit = next(event for event in events if event['client_timeout_ms'] == 2500)
+        self.assertEqual(jit['prompt'], envelope)
+        self.assertEqual(jit['user_input']['text'], '1')
+        self.assertEqual(jit['turn']['phase'], 'recovery')
+        self.assertEqual(jit['turn']['turn_id'], second['turn']['turn_id'])
+        self.hook('PreInvocation', lastUserInput=launch_prompt[0], invocationNum=2, executionNum=2)
+        continuation = events[-1]
+        self.assertEqual(continuation['client_timeout_ms'], 1200)
+        self.assertEqual(continuation['prompt'], envelope)
+        self.assertEqual(continuation['turn']['phase'], 'continuation')
+        self.assertEqual(continuation['turn']['turn_id'], second['turn']['turn_id'])
+        self.hook('PreInvocation', lastUserInput='', invocationNum=3, executionNum=2)
+        self.assertEqual(events[-1]['prompt'], envelope)
+        self.assertEqual(events[-1]['turn']['turn_id'], second['turn']['turn_id'])
+
+    def test_native_input_cannot_be_reclaimed_by_an_older_app_dispatch(self):
+        events = self.capture_policy_events()
+        native_input = '<USER_REQUEST>原生首轮</USER_REQUEST>'
+        sid = self.hook('PreInvocation', lastUserInput=native_input, executionNum=1)['session_id']
+        self.hook('Stop', lastUserInput=native_input, executionNum=1)
+        for request_id, text in (('req_regular_1', '看板追问'), ('req_mid_turn_2', '1')):
+            hook_protocol.register_dispatch_intent(self.board, session_id=sid, provider='antigravity',
+                                                   request_id=request_id, raw_text=text,
+                                                   delivered_prompt=delivery_text(text, request_id))
+        with self.board.lock:
+            self.board.followups[sid] = dict(provider='antigravity', transport='app_sidecar', status='running',
+                                             client_request_id='req_regular_1', mid_turn_request_ids=['req_mid_turn_2'])
+        self.hook('PreInvocation', lastUserInput=native_input, executionNum=2)
+        self.assertEqual(events[-1]['user_input']['request_id'], 'req_mid_turn_2')
+        self.assertEqual(events[-1]['user_input']['text'], '1')
+
+        new_native_input = '<USER_REQUEST>桌面上的新发言</USER_REQUEST>'
+        for invocation in (1, 2):
+            self.hook('PreInvocation', lastUserInput=new_native_input, executionNum=3, invocationNum=invocation)
+            self.assertEqual(events[-1]['user_input']['source'], 'desktop_native')
+            self.assertIsNone(events[-1]['user_input']['request_id'])
+            self.assertEqual(events[-1]['user_input']['text'], '桌面上的新发言')
+            self.assertIs(events[-1]['turn']['is_new_user_turn'], invocation == 1)
+        with self.board.lock:
+            self.board.followups[sid]['status'] = 'completed'
+        self.hook('PreInvocation', lastUserInput='<USER_REQUEST>结束后从桌面发言</USER_REQUEST>', executionNum=4)
+        self.assertEqual(events[-1]['user_input']['resolution'], 'host_native')
+        self.assertEqual(events[-1]['user_input']['text'], '结束后从桌面发言')
+
+    def test_question_receipt_transport_failures_are_diagnosed_and_release_the_live_ticket(self):
+        sid, path = self.desktop_question()
+        failure = None
+
+        def respond(payload):
+            if payload['hook_event_name'] == 'QuestionAnswered':
+                return failure
+
+        events = self.capture_policy_events(respond)
+        for error_kind, http_status in (('timeout', None), ('http_status', 503)):
+            with self.subTest(error=error_kind), patch('sys.stderr', new_callable=StringIO) as stderr:
+                failure = archive_bridge.TransportResult(error_kind=error_kind, http_status=http_status, retryable=True)
+                ticket = self.open_live_question(sid, path)
+                self.assertEqual(self.answer(sid, ticket)[0], 200)
+                self.assertTrue(self.poll_wait(ticket)['done'])
+                self.assertEqual(events[-1]['client_timeout_ms'], 4000)
+                record, = hook_bridge.get_policy_diagnostics(self.board, session_id=sid, clear=True)
+                self.assertEqual((record['hook_event_name'], record['error_kind']), ('QuestionAnswered', error_kind))
+                self.assertIn('[hook-policy] WARNING:', stderr.getvalue())
+                self.assertIn('hook_event_name=QuestionAnswered', stderr.getvalue())
+
+        with patch.object(hook_bridge, 'request_policy', side_effect=OSError), \
+                patch('sys.stderr', new_callable=StringIO) as stderr:
+            self.assertEqual(hook_bridge.notify_question_answered(
+                self.board, sid, {'id': 'question-1', 'questions': fixtures.QUESTIONS}, {'q0': '方案 B'},
+                provider='antigravity', delivery_channel='live_ticket',
+            ), {})
+            self.assertIn('QuestionAnswered notification failed', stderr.getvalue())
