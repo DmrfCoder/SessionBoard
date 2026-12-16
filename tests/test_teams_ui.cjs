@@ -300,6 +300,88 @@ vm.runInContext(composerSrc, sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/message-cache.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), 'utf8'), sandbox);
 
+test('dynamic mention bar tracks sticky defaults and restores the configured entry', () => {
+  const nodes = new Map(['composer-card', 'team-mention-menu', 'prompt'].map(id => [id, makeEl()]));
+  const ctx = vm.createContext({...sandbox, $: id => nodes.get(id)});
+  vm.runInContext(teamsSrc, ctx);
+  const team = {enabled: true, mode: 'dynamic', entry_role: '2-2', coordinator_role: '2-2',
+    default_role: '3-1', sticky_role_id: 'architect', sticky_role_mention: '3-1', roles: [
+      {id: 'lead', mention: '2-2', name: '主控'},
+      {id: 'architect', mention: '3-1', name: '架构师', host: 'codex', model: 'test-model', prompt: '职责提示'},
+      {id: 'disabled', mention: '1-2', enabled: false},
+    ]};
+  const bar = nodes.get('team-mention-menu');
+  const render = value => {
+    ctx.renderTeamMentionBar({team: value});
+    return collectButtons(bar);
+  };
+  const [lead, architect] = render(team);
+  assert.equal(bar.children[0].textContent, '当前默认 @3-1（点击 @ 可切换）：');
+  assert.equal(lead.dataset.defaultTarget, undefined);
+  assert.equal(architect.className, 'team-mention-item');
+  assert.equal(architect.dataset.defaultTarget, 'true');
+  assert.equal(architect.dataset.stickyTarget, 'true');
+  assert.equal(architect.children.at(-1).className, 'team-mention-default-badge');
+  assert.equal(architect.children.at(-1).textContent, '当前默认');
+  assert.equal(architect.title, '架构师 · Codex / test-model\n职责提示\n当前默认处理角色，点击其他 @ 角色可切换');
+  for (const field of ['sticky_role_id', 'sticky_role_mention', 'default_role']) {
+    assert.notEqual(ctx.sessionTeamStateSignature(team), ctx.sessionTeamStateSignature({...team, [field]: null}));
+  }
+  assert.equal(render({...team, sticky_role_id: 'legacy-id'})[1].dataset.stickyTarget, 'true');
+  assert.equal(render({...team, sticky_role_mention: null})[1].dataset.stickyTarget, 'true');
+  const restored = {...team, sticky_role_id: null, sticky_role_mention: null, default_role: '2-2'};
+  const restoredChips = render(restored);
+  assert.equal(bar.children[0].textContent, '协同成员（输入 @ 或点击插入）：');
+  assert.equal(restoredChips[0].dataset.defaultTarget, 'true');
+  assert.equal(restoredChips[0].dataset.stickyTarget, undefined);
+  assert.equal(restoredChips[0].children.at(-1).textContent, '默认');
+  assert.equal(restoredChips[1].dataset.defaultTarget, undefined);
+  assert.equal(render({...restored, default_role: null})[0].dataset.defaultTarget, 'true');
+  assert.equal(render({...restored, default_role: null, entry_role: null})[0].dataset.defaultTarget, 'true');
+  const invalid = {...team, sticky_role_id: 'disabled', sticky_role_mention: '1-2', default_role: '2-2'};
+  assert.equal(render(invalid)[0].dataset.defaultTarget, 'true');
+  assert.equal(bar.children[0].textContent, '协同成员（输入 @ 或点击插入）：');
+  for (const chip of render({...team, mode: 'pipeline'})) {
+    assert.equal(chip.dataset.defaultTarget, undefined);
+    assert.equal(chip.dataset.stickyTarget, undefined);
+    assert.equal(findAllElements(chip, el => el.className === 'team-mention-default-badge').length, 0);
+  }
+  assert.equal(bar.children[0].textContent, '流水线成员（输入 @ 或点击插入）：');
+});
+
+test('sticky composer placeholder is confined to idle dynamic team input', () => {
+  const nodes = new Map();
+  const getEl = id => {
+    if (!nodes.has(id)) nodes.set(id, makeEl());
+    return nodes.get(id);
+  };
+  const ctx = vm.createContext({...sandbox, $: getEl, questionGroups: [], pendingPhotos: []});
+  vm.runInContext(composerSrc, ctx);
+  ctx.currentQueuedItems = () => [];
+  const task = {session_id: 'sticky-composer', provider: 'codex', status: 'completed',
+    team: {enabled: true, status: 'idle', mode: 'dynamic', sticky_role_mention: '@3-1'}};
+  const render = value => {
+    ctx.renderClaudeComposer(value, getEl('send'));
+    return getEl('prompt').placeholder;
+  };
+  assert.equal(render(task), '当前默认由 @3-1 处理，输入消息继续追问（输入 @ 可切换）…');
+  assert.equal(render({...task, team: {...task.team, sticky_role_mention: null}}), '输入消息，继续追问…');
+  assert.equal(render({...task, team: {...task.team, mode: 'pipeline'}}), '输入消息，继续追问…');
+  assert.equal(render({...task, status: 'running'}), '协同执行中，发送将自动排队…');
+  ctx.currentQueuedItems = () => [{}];
+  assert.equal(render(task), '继续输入可追加下一条排队消息…');
+  ctx.currentQueuedItems = () => [];
+  ctx.followup = {confirmation_pending: true};
+  assert.equal(render(task), '请先确认上方需求，可先写好下一条…');
+  ctx.followup = null;
+  ctx.questionGroups = [{}];
+  assert.equal(render(task), '可回答上方问题，也可以输入追问…');
+  ctx.questionGroups = [];
+  assert.match(render({...task, team: {...task.team, status: 'paused_checkpoint', checkpoint: {kind: 'design_confirm'}}}), /^方案待确认：/);
+  ctx.followup = {status: 'waiting_session'};
+  assert.equal(render(task), '输入消息，继续追问…');
+});
+
 test('service restart recovery appears only for the current paused checkpoint', () => {
   const ctx = vm.createContext({document: sandbox.document});
   vm.runInContext(teamsSrc, ctx);

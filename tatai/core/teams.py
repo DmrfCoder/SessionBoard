@@ -2413,6 +2413,22 @@ def entry_role_id(config):
     return role_id or coordinator_role_id(config)
 
 
+def sticky_role_id(config, state=None):
+    cfg = config or {}
+    raw = (state or {}).get('sticky_role_id')
+    if cfg.get('mode', 'dynamic') == 'pipeline' or not raw:
+        return None
+    role_id = _role_id_for_key(cfg, raw)
+    if role_id == entry_role_id(cfg):
+        return None
+    return next((r['id'] for r in cfg.get('roles') or []
+                 if r['id'] == role_id and r.get('enabled', True)), None)
+
+
+def resolve_default_role_id(config, state=None):
+    return sticky_role_id(config, state) or entry_role_id(config or {})
+
+
 def resolve_single_model_target(session_id, data_dir=None):
     return _cached_team_field('single_targets', data_dir).get(session_id)
 
@@ -3782,6 +3798,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
     cfg = info['config']
     st = info['state']
     roles = cfg.get('roles') or []
+    sticky_id = sticky_role_id(cfg, st)
+    sticky_mention = next((r['mention'] for r in roles if r['id'] == sticky_id), None)
     active_role_id = st.get('active_role_id')
     active_role = next((r for r in roles if r['id'] == active_role_id or r['mention'] == active_role_id), None)
     gate_state = st.get('final_gate_state')
@@ -3825,6 +3843,9 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'mode': cfg.get('mode', 'dynamic'),
         'coordinator_role': cfg.get('coordinator_role'),
         'entry_role': cfg.get('entry_role') or cfg.get('coordinator_role'),
+        'sticky_role_id': sticky_id,
+        'sticky_role_mention': sticky_mention,
+        'default_role': sticky_mention or cfg.get('entry_role') or cfg.get('coordinator_role'),
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
@@ -3921,6 +3942,8 @@ def enable_team_session(
                 state['enabled'] = True
                 state.pop('disabled_at', None)
                 state.pop('single_model_baseline_count', None)
+            if sticky_role_id(clean_cfg, state) is None:
+                state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
@@ -4036,8 +4059,13 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             ).fetchone()
             if not row:
                 raise KeyError(root_session_id)
-            if omitted or roles_without_prompt:
+            state = json.loads(row['state_json'])
+            sticky_id = sticky_role_id(clean_cfg, state)
+            check_entry_change = sticky_id is not None and 'entry_role' in team_config
+            if omitted or roles_without_prompt or check_entry_change:
                 previous = _resolve_session_config(conn, json.loads(row['config_json']))
+                if check_entry_change and entry_role_id(previous) != entry_role_id(clean_cfg):
+                    sticky_id = None
                 for key in omitted:
                     clean_cfg[key] = previous[key]
                 previous_roles = _role_index(previous)
@@ -4045,7 +4073,8 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
                     old_role = previous_roles.get(role['id'])
                     if old_role is not None:
                         role['prompt'] = old_role['prompt']
-            state = json.loads(row['state_json'])
+            if sticky_id is None:
+                state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
@@ -4300,7 +4329,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
                 phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
-                inflight_checkpoint=None, restart_recovery_attempts=[],
+                inflight_checkpoint=None, restart_recovery_attempts=[], sticky_role_id=None,
                 single_model_role_id=coordinator_role_id(config),
             )
             if baseline_count is not None:

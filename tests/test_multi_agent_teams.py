@@ -2240,7 +2240,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                         team_orchestrator.start_team_turn(self.board, sid, prompt=f'@{mention} 执行第 {n} 组', worker_executor=worker)
                         self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     team_orchestrator.start_team_turn(
-                        self.board, sid, prompt='回测过没？',
+                        self.board, sid, prompt='@lead 回测过没？',
                         worker_executor=lambda *args: ('记录中有待核对的回执。', None),
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))

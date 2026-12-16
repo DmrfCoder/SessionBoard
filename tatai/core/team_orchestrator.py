@@ -12186,6 +12186,15 @@ def _workflow_entry_role_id(info, actor_sid):
     return coordinator_id
 
 
+def _dynamic_turn_default_role_id(cfg, state, *, internal_repair):
+    role_id = teams.resolve_default_role_id(cfg, state)
+    if internal_repair and role_id != teams.coordinator_role_id(cfg):
+        role = next((r for r in teams.active_roles(cfg) if r['id'] == role_id), None)
+        if not (role and role.get('can_delegate')):
+            return teams.entry_role_id(cfg)
+    return role_id
+
+
 def start_team_turn(
     board,
     root_session_id,
@@ -12253,12 +12262,20 @@ def start_team_turn(
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
+    worktree_task = (user_meta or {}).get('internal_worktree_task')
+    internal_repair = bool(
+        is_worktree_conflict or (user_meta or {}).get('gate_rework') or (user_meta or {}).get('async_review_fix')
+    )
+    is_internal_turn = bool(
+        resume_checkpoint or not record_user_entry or internal_repair or worktree_task or req_id.startswith('workflow_')
+    )
     now = time.time()
     clean_text = (prompt or '').strip()
     user_text = (clean_text if display_text is None else display_text).strip()
     active_cfg_roles = teams.active_roles(team_cfg) or roles
-    pre_mentioned_role, pre_stripped_text = teams.parse_user_mention(clean_text, active_cfg_roles)
+    pre_mentioned_role, _ = teams.parse_user_mention(clean_text, active_cfg_roles)
     intent_role, intent_prompt = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
+    explicit_mentioned_role = None if is_internal_turn else (pre_mentioned_role or intent_role)
     post_stop_intent = (
         _classify_post_stop_turn(intent_prompt, active_cfg_roles)
         if _manual_stop_is_active(state) and not resume_checkpoint and not is_worktree_conflict else None
@@ -12266,7 +12283,8 @@ def start_team_turn(
     post_stop_turn = state.get('post_stop_turn') if resume_checkpoint else post_stop_intent
     post_stop_readonly_query = post_stop_turn == 'query'
     cp_coord_id = checkpoint.get('design_coordinator_role_id') or checkpoint.get('dynamic_coordinator_role_id')
-    has_other_mention = bool(pre_mentioned_role is not None and pre_mentioned_role.get('id') != cp_coord_id)
+    design_mentioned_role = explicit_mentioned_role or pre_mentioned_role
+    has_other_mention = bool(design_mentioned_role and design_mentioned_role['id'] != cp_coord_id)
     design_reply_intent = None
     if (
         not resume_checkpoint
@@ -12340,7 +12358,6 @@ def start_team_turn(
             if (resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
-        worktree_task = (user_meta or {}).get('internal_worktree_task')
         is_post_deploy_continue = (
             worktree_task == 'post_deploy_continue'
             and not turn_read_only
@@ -12427,13 +12444,15 @@ def start_team_turn(
             }
         elif clean_text or state.get('last_user_prompt'):
             cfg = current['config']
-            entry_rid = (
-                _workflow_entry_role_id(current, workflow_actor_sid)
-                if cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
-                else teams.entry_role_id(cfg)
-            )
-            if post_stop_readonly_query and intent_role:
-                entry_rid = intent_role['id']
+            mentioned = pre_mentioned_role or explicit_mentioned_role
+            if post_stop_readonly_query:
+                entry_rid = mentioned['id'] if mentioned else teams.resolve_default_role_id(cfg, state)
+            elif cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_'):
+                entry_rid = _workflow_entry_role_id(current, workflow_actor_sid)
+            elif mentioned:
+                entry_rid = mentioned['id']
+            else:
+                entry_rid = _dynamic_turn_default_role_id(cfg, state, internal_repair=internal_repair)
             initial_inflight = {
                 'dynamic_resume_role_id': entry_rid if post_stop_readonly_query or cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
@@ -12452,6 +12471,9 @@ def start_team_turn(
                          'final_gate_state': preserved_gate_state,
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': 'resolve_conflict' if is_worktree_conflict else None}
+        if explicit_mentioned_role is not None and team_cfg.get('mode') != 'pipeline':
+            role_id = explicit_mentioned_role['id']
+            state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
         state_updates['post_stop_turn'] = post_stop_turn if post_stop_turn in _MANUAL_STOP_NOTICES else None
         if post_stop_intent:
             state_updates['manual_stop_active'] = post_stop_readonly_query
@@ -12583,6 +12605,9 @@ def start_team_turn(
             coordinated_workflow = cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
             actor_sid = st.get('workflow_actor_sid') if coordinated_workflow else None
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)
+            if mentioned_role is None and not is_internal_turn and intent_role is not None:
+                mentioned_role = next((r for r in cur_roles if r['id'] == intent_role['id']), None)
+                stripped_prompt = clean_text
             prior_goals = [
                 dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
                 for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != user_entry_seq
@@ -12601,7 +12626,7 @@ def start_team_turn(
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
             retry_upgrade = None
-            if not record_user_entry and not resume_checkpoint and not actor_sid:
+            if not record_user_entry and not resume_checkpoint and not coordinated_workflow:
                 retry_upgrade = next((
                     entry for entry in reversed(prior_entries)
                     if entry['seq'] > turn_start_seq and entry['entry_kind'] == 'handoff' and entry['meta'].get('escalated')
@@ -12611,9 +12636,9 @@ def start_team_turn(
             ) if retry_upgrade else None
             # An explicitly bound workflow actor owns the turn even if its prompt mentions another role.
             if post_stop_readonly_query:
-                entry_id = teams.entry_role_id(cfg)
+                entry_id = teams.resolve_default_role_id(cfg, st)
                 target_id = (checkpoint.get('dynamic_resume_role_id') if resume_checkpoint else
-                             (intent_role or {}).get('id')) or entry_id
+                             (mentioned_role or {}).get('id')) or entry_id
                 target_role = next((role for role in cur_roles if role['id'] == target_id), cur_roles[0])
                 instruction = (checkpoint.get('pending_instruction') if resume_checkpoint else
                                stripped_prompt or clean_text) or '请查看上传的图片。'
@@ -12709,7 +12734,8 @@ def start_team_turn(
                     stop_event=stop_event,
                     worker_executor=worker_executor,
                 )
-            elif not resume_checkpoint and design_reply_intent != 'approve' and not actor_sid and (mentioned_role is not None or retry_architect):
+            elif (not resume_checkpoint and design_reply_intent != 'approve' and not coordinated_workflow
+                  and (mentioned_role is not None or retry_architect)):
                 retry_frame = None
                 instruction = stripped_prompt
                 if retry_architect:
@@ -12952,8 +12978,9 @@ def start_team_turn(
                 else:
                     entry_id = (
                         _workflow_entry_role_id(fresh_info, actor_sid)
-                        if coordinated_workflow else teams.entry_role_id(cfg)
+                        if coordinated_workflow else _dynamic_turn_default_role_id(cfg, st, internal_repair=internal_repair)
                     )
+                    pinned_id = teams.sticky_role_id(cfg, st)
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
                     outcome = _run_dynamic_flow(
                         board,
@@ -12970,6 +12997,7 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
+                        direct_mention=bool(pinned_id and pinned_id == entry_id and not (coordinated_workflow or internal_repair)),
                         design_gate_state=fresh_design_state,
                     )
             if outcome == 'completed' and not stop_event.is_set() and not post_stop_readonly_query:

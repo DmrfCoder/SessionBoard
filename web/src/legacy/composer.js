@@ -808,7 +808,9 @@ function renderClaudeComposer(task,action){
   const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
   const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
   if(task?.team?.enabled||designConfirmPaused){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+    const stickyMention=task?.team?.mode!=='pipeline'?String(task?.team?.sticky_role_mention||'').trim().replace(/^@/,''):'';
+    const idlePlaceholder=stickyMention&&!waiting&&!needsApproval?`当前默认由 @${stickyMention} 处理，输入消息继续追问（输入 @ 可切换）…`:'输入消息，继续追问…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{

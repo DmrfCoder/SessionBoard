@@ -975,7 +975,7 @@ class TeamLevelTests(unittest.TestCase):
             gate.assert_not_called()
             self._start_turn(board, worker, prompt='@3-1 请解释接口')
             gate.assert_not_called()
-            self._start_turn(board, worker, prompt='修复局部参数')
+            self._start_turn(board, worker, prompt='@2-2 修复局部参数')
             gate.assert_called_once()
             self.assertEqual(gate.call_args.args[0]['host'], 'codex')
 

@@ -2300,6 +2300,10 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-mention-hint{flex:none;white-space:nowrap;font-size:11px;color:var(--text-tertiary,#71717A);margin-right:2px}
 .team-mention-item{flex:none;white-space:nowrap;border:1px solid var(--border-default,#E4E4E7);background:var(--bg-surface,#FFFFFF);color:var(--text-primary,#18181B);border-radius:999px;padding:2.5px 10px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;transition:border-color .12s ease,background .12s ease,color .12s ease}
 .team-mention-item:hover,.team-mention-item.is-selected{border-color:var(--accent-ink,#18181B);background:var(--accent-ink,#18181B);color:#FFFFFF;font-weight:600}
+.team-mention-item[data-default-target="true"]{border-color:var(--text-secondary,#52525B);background:var(--bg-muted,#F4F4F5);font-weight:600}
+.team-mention-item[data-sticky-target="true"]{border-color:var(--status-run,#2563EB);color:var(--status-run,#2563EB)}
+.team-mention-default-badge{flex:none;border-radius:999px;padding:1px 5px;font-size:10px;line-height:1.4;background:var(--bg-canvas,#F7F8FA);color:var(--text-secondary,#52525B)}
+.team-mention-item[data-default-target="true"]:hover,.team-mention-item[data-default-target="true"].is-selected{border-color:var(--accent-ink,#18181B);background:var(--accent-ink,#18181B);color:#FFFFFF}
 @media(max-width:760px){
   .team-mention-menu{padding:6px 12px;gap:6px;border-radius:0;background:var(--bg-surface)}
   .team-mention-hint{font-size:0}
@@ -23674,6 +23678,7 @@ function sessionTeamStateSignature(team) {
   if (!team?.enabled) return '';
   return JSON.stringify([
     team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.sticky_role_id, team.sticky_role_mention, team.default_role,
     team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
     team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
     Boolean(team.active_probe), team.active_probe?.ticks, team.active_probe?.label,
@@ -26547,9 +26552,18 @@ function renderTeamMentionBar(task) {
     return;
   }
   bar.hidden = false;
+  const dynamic = task.team.mode !== 'pipeline';
+  const roles = task.team.roles.filter(r => r.enabled !== false && teamRoleMention(r));
+  const matchMention = value => value ? roles.find(r => teamRoleMention(r) === normalizeTeamMention(value)) : null;
+  const stickyRole = dynamic && Boolean(task.team.sticky_role_id)
+    ? roles.find(r => r.id === task.team.sticky_role_id) || matchMention(task.team.sticky_role_mention)
+    : null;
+  const defaultRole = dynamic ? stickyRole || matchMention(task.team.default_role) ||
+    matchMention(task.team.entry_role) || matchMention(task.team.coordinator_role) : null;
   const hint = document.createElement('span');
   hint.className = 'team-mention-hint';
   hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（输入 @ 或点击插入）：' : '协同成员（输入 @ 或点击插入）：';
+  if (stickyRole) hint.textContent = `当前默认 @${teamRoleMention(stickyRole)}（点击 @ 可切换）：`;
   bar.replaceChildren(hint);
 
   for (const r of task.team.roles) {
@@ -26564,6 +26578,15 @@ function renderTeamMentionBar(task) {
     if (r.host) chip.append(hostIcon(r.host));
     chip.append(document.createTextNode(`@${mention} ${name}`));
     appendTeamLevelBadge(chip, r.level);
+    if (r === defaultRole) {
+      chip.dataset.defaultTarget = 'true';
+      if (stickyRole) chip.dataset.stickyTarget = 'true';
+      const badge = document.createElement('span');
+      badge.className = 'team-mention-default-badge';
+      badge.textContent = stickyRole ? '当前默认' : '默认';
+      chip.append(badge);
+      chip.title += stickyRole ? '\n当前默认处理角色，点击其他 @ 角色可切换' : '\n默认处理角色';
+    }
     chip.addEventListener('mousedown', (ev) => { ev.preventDefault(); });
     chip.addEventListener('click', () => {
       const input = $('prompt');
@@ -32078,7 +32101,9 @@ function renderClaudeComposer(task,action){
   const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
   const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
   if(task?.team?.enabled||designConfirmPaused){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+    const stickyMention=task?.team?.mode!=='pipeline'?String(task?.team?.sticky_role_mention||'').trim().replace(/^@/,''):'';
+    const idlePlaceholder=stickyMention&&!waiting&&!needsApproval?`当前默认由 @${stickyMention} 处理，输入消息继续追问（输入 @ 可切换）…`:'输入消息，继续追问…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
