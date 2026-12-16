@@ -103,6 +103,18 @@ def _observed_persist_snapshot(task):
         task.get('origin'),
     )
 
+
+def _desktop_question_is_current(board, session_id, task, step_index):
+    live = board.sessions.get(session_id)
+    return bool(
+        live and all(live.get(key) == task.get(key) for key in ('native_session_id', 'turn_id', 'prompt_at'))
+        and live.get('answered_desktop_question_step') != step_index
+        and session_id not in antigravity_stops(board)
+        and live.get('last_event') != 'board_stopped'
+        and not active_antigravity_desktop_takeover(board, session_id)
+    )
+
+
 _ANTIGRAVITY_READONLY_TOOLS = frozenset({
     'read_file', 'view_file', 'view_file_outline', 'view_code_item',
     'grep_search', 'find_by_name', 'list_dir', 'search_web', 'read_url_content',
@@ -193,14 +205,21 @@ class AntigravityHandlers:
             return
         waits = antigravity_waits(self.server)
         req_qid = payload.get('question_id')
-        ticket = next((t for t in waits.pending(session_id, 'question') if t['id'] == req_qid), None)
+        pending = waits.pending(session_id, 'question')
+        ticket = next((t for t in pending if t['id'] == req_qid), None)
+        desktop_match = None
         if ticket is None:
             if isinstance(req_qid, str) and req_qid.startswith('desktop-'):
-                self._handle_antigravity_desktop_answer(session_id, payload, answers)
+                if pending:
+                    desktop_match = self._match_live_desktop_question(session_id, payload, answers, pending)
+                if desktop_match is None:
+                    self._handle_antigravity_desktop_answer(session_id, payload, answers)
+                    return
+                ticket, _, _ = desktop_match
+            else:
+                self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
                 return
-            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
-            return
-        if payload.get('turn_id', ticket['id']) != ticket['id']:
+        if desktop_match is None and payload.get('turn_id', ticket['id']) != ticket['id']:
             self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
             return
         group = antigravity_queue.question_group(ticket)
@@ -209,7 +228,20 @@ class AntigravityHandlers:
             return
         originals = ticket['detail']['questions']
         result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
-        if not waits.resolve(session_id, 'question', ticket['id'], result):
+        with self.server.lock:
+            if desktop_match is not None:
+                _, task, step_index = desktop_match
+                resolved = _desktop_question_is_current(self.server, session_id, task, step_index) and waits.resolve(
+                    session_id, 'question', ticket['id'], result,
+                )
+                if resolved:
+                    # A duplicate submit must not fall back to canceling the desktop invocation.
+                    live = self.server.sessions[session_id]
+                    live['answered_desktop_question_step'] = step_index
+                    live.pop('desktop_awaiting_question', None)
+            else:
+                resolved = waits.resolve(session_id, 'question', ticket['id'], result)
+        if not resolved:
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
         try:
@@ -230,22 +262,56 @@ class AntigravityHandlers:
             svc.notify_question_answered(session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Antigravity 接收'})
 
-    def _handle_antigravity_desktop_answer(self, session_id, payload, answers):
-        """Answer a pending desktop `ask_question` from the board by continuing the session with the user's choices."""
-        req_qid = payload.get('question_id') or ''
+    def _desktop_question_snapshot(self, session_id):
         with self.server.lock:
             task = dict(self.server.sessions.get(session_id) or {})
             tpath_hint = (getattr(self.server, 'antigravity_transcripts', None) or {}).get(session_id)
         if not task:
+            return task, None
+        tpath = tpath_hint or antigravity_sessions.find_transcript(task.get('native_session_id'))
+        return task, antigravity_sessions.pending_desktop_question(tpath) if tpath else None
+
+    def _matches_desktop_card(self, session_id, payload, step_index):
+        req_qid = payload.get('question_id')
+        qid = f'desktop-{step_index}'
+        return payload.get('turn_id', req_qid) == req_qid and (
+            req_qid == f'{qid}:{session_id}'
+            or (req_qid == qid and not getattr(self, '_routed_antigravity_desktop_question', False))
+        )
+
+    def _match_live_desktop_question(self, session_id, payload, answers, pending):
+        task, desktop = self._desktop_question_snapshot(session_id)
+        if not task or (desktop is None and len(pending) != 1):
+            return None
+        if desktop is None:
+            try:
+                step_index = int(payload['question_id'][len('desktop-'):].split(':', 1)[0])
+            except ValueError:
+                return None
+        else:
+            step_index = desktop['step_index']
+        if not self._matches_desktop_card(session_id, payload, step_index):
+            return None
+        desktop_questions = None
+        if desktop is not None:
+            group = antigravity_queue.question_group({'id': payload['question_id'], 'detail': desktop})
+            desktop_questions = {q['id']: q['question'] for q in group['questions']}
+        matches = []
+        for ticket in pending:
+            group = antigravity_queue.question_group(ticket)
+            questions = {q['id']: q['question'] for q in group['questions']}
+            if answers.keys() == questions.keys() and (desktop_questions is None or questions == desktop_questions):
+                matches.append(ticket)
+        return (matches[0], task, step_index) if len(matches) == 1 else None
+
+    def _handle_antigravity_desktop_answer(self, session_id, payload, answers):
+        """Answer a pending desktop `ask_question` from the board by continuing the session with the user's choices."""
+        req_qid = payload.get('question_id') or ''
+        task, pending_q = self._desktop_question_snapshot(session_id)
+        if not task:
             self.send_json(404, {'error': '任务未被看板收录'})
             return
-        tpath = tpath_hint or antigravity_sessions.find_transcript(task.get('native_session_id'))
-        pending_q = antigravity_sessions.pending_desktop_question(tpath) if tpath else None
-        qid = f"desktop-{pending_q['step_index']}" if pending_q else None
-        allowed_qids = {f'{qid}:{session_id}'}
-        if not getattr(self, '_routed_antigravity_desktop_question', False):
-            allowed_qids.add(qid)
-        if not pending_q or req_qid not in allowed_qids or payload.get('turn_id', req_qid) != req_qid:
+        if not pending_q or not self._matches_desktop_card(session_id, payload, pending_q['step_index']):
             self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
             return
         group = antigravity_queue.question_group({'id': req_qid, 'detail': pending_q})
@@ -266,18 +332,12 @@ class AntigravityHandlers:
             request_id = 'ans_' + uuid.uuid4().hex[:16]
         now = time.time()
         step_index = pending_q['step_index']
+        qid = f'desktop-{step_index}'
         native_id = task.get('native_session_id')
         use_app = antigravity_desktop_bridge_ready(self.server, native_id)
         takeover = None
         with self.server.lock:
-            live_task = self.server.sessions.get(session_id)
-            if (not live_task or live_task.get('native_session_id') != native_id
-                    or live_task.get('turn_id') != task.get('turn_id')
-                    or live_task.get('prompt_at') != task.get('prompt_at')
-                    or live_task.get('answered_desktop_question_step') == step_index
-                    or session_id in antigravity_stops(self.server)
-                    or live_task.get('last_event') == 'board_stopped'
-                    or active_antigravity_desktop_takeover(self.server, session_id)
+            if (not _desktop_question_is_current(self.server, session_id, task, step_index)
                     or antigravity_waits(self.server).pending(session_id, 'question')):
                 self.send_json(409, {'error': '问题已处理或会话状态已变化，请刷新看板'})
                 return
