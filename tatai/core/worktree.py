@@ -344,7 +344,17 @@ def preflight_worktree(repo_root, *, base_ref=None, active_sessions=None, store=
         return {'is_git_repo': False, 'default_enable_worktree': False, 'main_concurrency_warning': False}
     store = store if store is not None else get_worktree_store(data_dir)
     ref = base_ref or 'HEAD'
-    commit = _commit(root, ref)
+    if base_ref is None:
+        commit = _commit(root, ref, check=False)
+        if not commit:
+            return {
+                'is_git_repo': False,
+                'unborn_head': True,
+                'default_enable_worktree': False,
+                'main_concurrency_warning': False,
+            }
+    else:
+        commit = _commit(root, ref)
     file_count, size_bytes = _estimate_checkout(root, commit)
     disk_free = _disk_free(_worktrees_root(data_dir, store))
     managed_total = store.managed_total_bytes()
@@ -725,7 +735,12 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
 
         ref = base_ref or 'HEAD'
         try:
-            commit = _commit(root, ref)
+            if base_ref is None:
+                commit = _commit(root, ref, check=False)
+                if not commit:
+                    return {'ok': False, 'error': '所选 Git 仓库尚无任何提交，无法创建 Worktree'}
+            else:
+                commit = _commit(root, ref)
             file_count, size_bytes = _estimate_checkout(root, commit)
             branch = _unique_branch(root, session_id, title)
         except WorktreeError as exc:

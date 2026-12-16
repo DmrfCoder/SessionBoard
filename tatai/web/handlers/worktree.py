@@ -2734,6 +2734,8 @@ class WorktreeLaunch:
         if not preflight['host_support']['supported']:
             raise WorktreeRequestError(preflight['host_support']['reason'])
         if not root:
+            if preflight.get('unborn_head'):
+                raise WorktreeRequestError('所选 Git 仓库尚无任何提交，暂不支持 Worktree 隔离')
             raise WorktreeRequestError('所选目录不属于 Git 仓库')
         if mode == 'wait_main':
             if worktree._checkout_roots(cwd)[1] != root:
