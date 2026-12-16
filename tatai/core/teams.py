@@ -123,6 +123,10 @@ _RUNBOOK_TAIL_CONTROL_RE = re.compile(r'</?tower-[a-z][a-z0-9-]*', re.IGNORECASE
 _RUNBOOK_NOTE_LIMIT = 768
 _RUNBOOK_REPLY_LIMIT = 8
 USER_MENTION_PREFIX_RE = re.compile(r'^\s*@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?:[\s:：,，]+|$)(.*)$', re.DOTALL)
+USER_MENTION_INLINE_RE = re.compile(
+    r'(?:^|(?<=[\s,，。；;：:！!？?（(【\[「『"\'、]))@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?=$|[\s:：,，。；;！!？?）)】\]」』"\'、])'
+)
+_USER_MENTION_CODE_RE = re.compile(r'```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`')
 
 HOST_HARNESS_HINTS = {
     'codex': {
@@ -764,6 +768,13 @@ _TIERED_DEV_PRE_V9_FACTORY_PROMPTS = {
     '3-1': (_TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT, _TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT,
             _TIERED_DEV_V8_FACTORY_ARCHITECT_PROMPT),
 }
+_TIERED_DEV_V9_FACTORY_PROMPTS = {
+    '2-2': (
+        '负责一线首接与任务分流。受委派时按工单权限执行只读规划（mode="plan"）或独立审查（mode="review"）。'
+        + _TIERED_DEV_COMPACT_REVIEW
+    ),
+    '3-1': '负责复杂任务与升级任务的全局架构、接口契约、跨端统筹与最终验收，直到交付。',
+}
 
 
 def tiered_dev_preset():
@@ -778,12 +789,12 @@ def tiered_dev_preset():
     roles['qa']['prompt'] = _TIERED_DEV_QA_PROMPT
     preset['description'] = '@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。'
     roles['3-1']['prompt'] = (
-        '负责复杂任务与升级任务的全局架构、接口契约、跨端统筹与最终验收，直到交付。'
+        '亲自制定大改方案，统筹接口契约、跨端协作与最终验收，直到交付。'
     )
     roles['2-2'].update(
         permission_mode='write', can_delegate=True, archive_mode='auto', session_policy='auto',
         prompt=(
-            '负责一线首接与任务分流。受委派时按工单权限执行只读规划（mode="plan"）或独立审查（mode="review"）。'
+            '负责一线答疑、查证和局部小修。受委派时限于局部只读调研（mode="research"）或独立审查（mode="review"）。'
             + _TIERED_DEV_COMPACT_REVIEW
         ),
     )
@@ -1155,6 +1166,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_v7',
     'seed_tiered_dev_v8',
     'seed_tiered_dev_v9',
+    'seed_tiered_dev_v10',
     'seed_tiered_dev_research_role_v1',
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
@@ -1315,6 +1327,14 @@ def ensure_seeded(data_dir=None):
                         missing_fields={'research_route': factory['research_route']},
                     )
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v9', '1')")
+                if 'seed_tiered_dev_v10' not in applied:
+                    factory = tiered_dev_preset()
+                    replacements = {
+                        role['id']: ({' '.join(_TIERED_DEV_V9_FACTORY_PROMPTS[role['id']].split())}, role['prompt'])
+                        for role in factory['roles'] if role['id'] in _TIERED_DEV_V9_FACTORY_PROMPTS
+                    }
+                    _upgrade_preset_role_prompts(conn, factory['id'], replacements, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v10', '1')")
                 if 'seed_tiered_dev_research_role_v1' not in applied:
                     _migrate_tiered_dev_research_role_v1(conn, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
@@ -2178,8 +2198,10 @@ def _legacy_session_overrides(config, baseline, snapshot):
         **_TIERED_DEV_PRE_V9_FACTORY_PROMPTS,
         'operator': (_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT, _DAILY_DEV_OPERATOR_PROMPT),
         '2-2': (_TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED, _TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT,
-                _TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT, *_TIERED_DEV_PRE_V9_FACTORY_PROMPTS['2-2']),
-        '3-1': (_TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT, *_TIERED_DEV_PRE_V9_FACTORY_PROMPTS['3-1']),
+                _TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT, *_TIERED_DEV_PRE_V9_FACTORY_PROMPTS['2-2'],
+                _TIERED_DEV_V9_FACTORY_PROMPTS['2-2']),
+        '3-1': (_TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT, *_TIERED_DEV_PRE_V9_FACTORY_PROMPTS['3-1'],
+                _TIERED_DEV_V9_FACTORY_PROMPTS['3-1']),
     } if tiered else {
         'lead': (*_DAILY_DEV_LEGACY_LEAD_PROMPTS, _DAILY_DEV_V3_FACTORY_LEAD_PROMPT,
                  _DAILY_DEV_V4_FACTORY_LEAD_PROMPT, _DAILY_DEV_V6_FACTORY_LEAD_PROMPT,
@@ -2416,6 +2438,32 @@ def entry_role_id(config):
     key = config.get('entry_role')
     role_id = _role_id_for_key(config, key) if key else None
     return role_id or coordinator_role_id(config)
+
+
+def sticky_role_id(config, state=None):
+    cfg = config or {}
+    raw = (state or {}).get('sticky_role_id')
+    if cfg.get('mode', 'dynamic') == 'pipeline' or not raw:
+        return None
+    role_id = _role_id_for_key(cfg, raw)
+    if role_id == entry_role_id(cfg):
+        return None
+    return next((r['id'] for r in cfg.get('roles') or []
+                 if r['id'] == role_id and r.get('enabled', True)), None)
+
+
+def resolve_default_role_id(config, state=None):
+    cfg = config or {}
+    current_state = state or {}
+    sticky = sticky_role_id(cfg, current_state)
+    if sticky:
+        return sticky
+    proposal_key = current_state.get('last_design_coordinator_role_id')
+    if proposal_key and cfg.get('mode') != 'pipeline' and current_state.get('last_turn_was_proposal'):
+        proposal_role = _role_id_for_key(cfg, proposal_key)
+        if any(r['id'] == proposal_role and r.get('enabled', True) for r in cfg.get('roles') or ()):
+            return proposal_role
+    return entry_role_id(cfg)
 
 
 def resolve_single_model_target(session_id, data_dir=None):
@@ -3787,6 +3835,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
     cfg = info['config']
     st = info['state']
     roles = cfg.get('roles') or []
+    sticky_id = sticky_role_id(cfg, st)
+    sticky_mention = next((r['mention'] for r in roles if r['id'] == sticky_id), None)
     active_role_id = st.get('active_role_id')
     active_role = next((r for r in roles if r['id'] == active_role_id or r['mention'] == active_role_id), None)
     gate_state = st.get('final_gate_state')
@@ -3830,6 +3880,9 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'mode': cfg.get('mode', 'dynamic'),
         'coordinator_role': cfg.get('coordinator_role'),
         'entry_role': cfg.get('entry_role') or cfg.get('coordinator_role'),
+        'sticky_role_id': sticky_id,
+        'sticky_role_mention': sticky_mention,
+        'default_role': sticky_mention or cfg.get('entry_role') or cfg.get('coordinator_role'),
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
         'max_role_cycles': cfg.get('max_role_cycles', 3),
@@ -3926,6 +3979,8 @@ def enable_team_session(
                 state['enabled'] = True
                 state.pop('disabled_at', None)
                 state.pop('single_model_baseline_count', None)
+            if sticky_role_id(clean_cfg, state) is None:
+                state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
@@ -4041,8 +4096,13 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
             ).fetchone()
             if not row:
                 raise KeyError(root_session_id)
-            if omitted or roles_without_prompt:
+            state = json.loads(row['state_json'])
+            sticky_id = sticky_role_id(clean_cfg, state)
+            check_entry_change = sticky_id is not None and 'entry_role' in team_config
+            if omitted or roles_without_prompt or check_entry_change:
                 previous = _resolve_session_config(conn, json.loads(row['config_json']))
+                if check_entry_change and entry_role_id(previous) != entry_role_id(clean_cfg):
+                    sticky_id = None
                 for key in omitted:
                     clean_cfg[key] = previous[key]
                 previous_roles = _role_index(previous)
@@ -4050,7 +4110,8 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
                     old_role = previous_roles.get(role['id'])
                     if old_role is not None:
                         role['prompt'] = old_role['prompt']
-            state = json.loads(row['state_json'])
+            if sticky_id is None:
+                state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
@@ -4305,7 +4366,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
                 phase_label=None, active_probe=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
-                inflight_checkpoint=None, restart_recovery_attempts=[],
+                inflight_checkpoint=None, restart_recovery_attempts=[], sticky_role_id=None,
                 single_model_role_id=coordinator_role_id(config),
             )
             if baseline_count is not None:
@@ -5492,18 +5553,57 @@ def parse_prompt_role_assignments(prompt, roles):
 
 
 def parse_user_mention(prompt, roles):
-    """If user prompt starts with `@mention` or `@角色名`, return `(role_dict, stripped_prompt)`."""
+    """Resolve an explicit `@mention` or `@角色名` in the user prompt.
+
+    1) Leading `@role ...` routes to that role and strips the leading mention prefix.
+    2) Otherwise, if the body (outside code blocks/inline code and emails) mentions
+       exactly one unique known role, route to that role while keeping the full prompt.
+       If multiple distinct roles are mentioned, return `(None, prompt)` so multi-role
+       coordination handles the turn.
+    """
     if not isinstance(prompt, str):
         return (None, '')
+    cleaned = prompt.strip()
+    role_list = list(roles or [])
+    if not cleaned or not role_list:
+        return (None, cleaned)
+
+    def _find_role(token):
+        tok = token.strip().lower()
+        if not tok:
+            return None
+        for r in role_list:
+            keys = {
+                str(r.get('mention') or '').strip().lower(),
+                str(r.get('id') or '').strip().lower(),
+                str(r.get('name') or '').strip().lower(),
+            }
+            keys.discard('')
+            if tok in keys:
+                return r
+        return None
+
     m = USER_MENTION_PREFIX_RE.match(prompt)
-    if not m:
-        return (None, prompt.strip())
-    token = m.group(1).strip().lower()
-    rest = m.group(2).strip()
-    for r in roles or []:
-        if token in {r['mention'].lower(), r['id'].lower(), r['name'].lower()}:
-            return (r, rest or prompt.strip())
-    return (None, prompt.strip())
+    if m:
+        hit = _find_role(m.group(1))
+        if hit is not None:
+            rest = m.group(2).strip()
+            return (hit, rest or cleaned)
+
+    scan_text = _USER_MENTION_CODE_RE.sub(' ', prompt)
+    matched = []
+    seen_ids = set()
+    for match in USER_MENTION_INLINE_RE.finditer(scan_text):
+        hit = _find_role(match.group(1))
+        if hit is None:
+            continue
+        rid = hit.get('id') or hit.get('mention') or hit.get('name')
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            matched.append(hit)
+    if len(matched) == 1:
+        return (matched[0], cleaned)
+    return (None, cleaned)
 
 
 MAX_DELTA_CHARS = 14000
@@ -5774,8 +5874,8 @@ def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_
 _LEVEL_DISCIPLINES = {
     '1-2': '按工单范围快速执行，优先完成明确的小修、只读调研或既定验证，遇到跨模块决策交还主控。',
     '2-1': '独立负责分配模块的实现与复杂排障，遵守接口契约并提供变更和检测证据。',
-    '2-2': '聚焦子方向方案和独立代码审查，核对风险、边界与复验证据，遵守本单权限。',
-    '3-1': '负责全局架构、接口契约和验收，按复杂度派单并核对原始证据。',
+    '2-2': '首接轻问答、查证和局部小修，方案及大改交架构总控。受委派时只读查证或独立审查。',
+    '3-1': '从第一性原理亲定方案与契约；严禁亲自修改源码、提交或远程运维，点名也须派单验收。',
 }
 _ACTION_DISCIPLINES = {
     'research': '只读调查指定范围；坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手，严禁发散深挖无关源码或假设），仅按「1 句结论 + 3–5 条关键事实 + 证据坐标」精简回传。',
@@ -5851,6 +5951,7 @@ def build_worker_prompt_with_delta(
     review_round=1,
     prior_review_findings=None,
     review_diff_truncated=False,
+    review_diff_mode=None,
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     manual_stop_notice='',
@@ -5863,6 +5964,7 @@ def build_worker_prompt_with_delta(
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
     is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
+    is_architect = is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
@@ -5871,7 +5973,8 @@ def build_worker_prompt_with_delta(
         f"- @{r['mention']}（{r['name']} · {HOST_HARNESS_HINTS.get(r['host'], {}).get('label', r['host'])}"
         + (f" / {r['model']}" if r.get('model') else '')
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
-        + f"）：{(r.get('prompt') or '')[:roster_prompt_limit]}"
+        + '）'
+        + ('' if is_first_line or is_architect else f"：{(r.get('prompt') or '')[:roster_prompt_limit]}")
         for r in roles
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
@@ -5981,7 +6084,7 @@ def build_worker_prompt_with_delta(
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
-    if is_coordinator and design_confirm_mode:
+    if is_coordinator and design_confirm_mode and not is_first_line:
         parts.append(
             "【方案确认门禁 · 本步只读规划】本步允许自由委派只读调研或规划（mode=\"research\" / mode=\"plan\"），严禁修改源码或直接启动编码波次。\n"
             "• 若本轮是问答、复盘、诊断或纯方案探讨，直接清晰回答并结束本轮即可（无需附带任何确认标签）；\n"
@@ -5995,18 +6098,29 @@ def build_worker_prompt_with_delta(
     )
     clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if is_review_step:
+        is_visual_reviewer = base_role_id(role_spec.get('id') or '') == 'ui-reviewer'
+        skill_guard_clause = (
+            ""
+            if is_visual_reviewer
+            else "严禁读取任何外部技能手册（`SKILL.md` 等业务技能文档）或宿主全局配置目录；"
+        )
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
             "切片审查只检查工单所列 scope 的差异与关联测试，严格锚定 git diff 改动块与直接关联用例，严禁读取无关大文件或扫全仓，"
             "沿用对应代码未变时同波全绿回归的原始回执。"
             "仅针对新发现的疑似漏洞或边界风险执行最小针对性复现验证。"
-            "严禁读取任何外部技能手册（`SKILL.md` 等业务技能文档）或宿主全局配置目录；"
+            f"{skill_guard_clause}"
             "当差异包已内置完整函数级上下文且未截断时，优先直接基于差异包与前置客观验证回执一次给出结论，严禁整文件反复分段通读或跨片读取无关文件。"
             "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
         )
+        diff_mode_norm = str(review_diff_mode or role_spec.get('review_diff_mode') or '').strip().lower()
         if review_diff_truncated:
             parts.append(
                 "差异包截断边界：严禁通读整文件源码，仅可按上方 git diff --stat 统计定向读取被截断的具体代码块（hunk）行区间。"
+            )
+        elif diff_mode_norm == 'fallback':
+            parts.append(
+                "非 Git 差异兜底边界：当前工作区未获取到 git diff（差异包仅含变更文件清单），请按工单 scope 定向读取改动文件与相关截图完成审查，严禁扫全仓。"
             )
         elif clean_review_diff:
             parts.append(
@@ -6108,56 +6222,66 @@ def build_worker_prompt_with_delta(
     if is_first_line and not suppress_acceptance_block:
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
+        ) or next(
+            (r for r in downward_roles if r.get('level') == '1-2'), None,
         )
         light_m = researcher['mention'] if researcher else '1-2'
         senior = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('level') == '2-1'), None,
+        ) or next(
             (r for r in downward_roles if r.get('permission_mode') == 'write'), None,
         )
         senior_m = senior['mention'] if senior else '2-1'
         coord = next((r for r in roles if r['id'] == coord_id), None)
         coord_m = coord['mention'] if coord else coord_id
         first_line_protocol = (
-            '一线首接协议：按 A/B/C 扁平路由：'
-            f'A 档直通：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
-            f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）热步自测收口；根因明确 1–2 文件小修允许写入时直接改完自测收口。'
-            f'B 档不升级：常规功能及 ≤8 源码文件的多模块修 Bug（跨 1–2 模块）由你直推：最多 1 波只读摸底，直接派 @{senior_m} 1–3 路均衡并行编码'
-            f'（标 slice/scope，热步自跑定向单测；单片禁塞 >2–3 大核源码；核心/并发/安全/返修用 high，常规明确定点可设 effort="medium"，低风险/测试派 @{light_m}）。'
+            '一线首接协议：'
+            f'快通道闭环：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
+            f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）；根因唯一、单模块 ≤2–3 源码文件的局部小修可直改，或派 @{senior_m} 单路编码'
+            '（标 slice/scope，单片禁塞 >2–3 大核源码，可设 effort="medium"）；写入后热步定向自测收口。'
+            '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码。'
         )
-        if not allow_escalation:
-            first_line_protocol += f'C 档禁升级：本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单，由你全程统筹或说明阻塞。'
-        elif allow_delegation and coord:
+        if allow_escalation and allow_delegation and coord:
             first_line_protocol += (
-                f'C 档仅架构级才升 @{coord_m}：仅新建独立子系统/架构选型、跨系统协议或 Schema 破坏性重构、'
-                f'≥3 耦合子系统高危并发/安全大改（或点名 @{coord_m}）才升；多文件修 Bug 或拆并行编码禁升。'
-                '最多 1 步只读摸底（禁先派编码或同身份审查），带齐事实/路径/边界末尾单发 '
+                f'方案与大改必升 @{coord_m}：新方案、机制/状态机/策略/协议/高敏核心变更、跨模块或需 ≥2 路并行编码、'
+                '复盘定治理路线、终验暴露系统性缺陷。最多 1 步只读摸底，带齐事实/路径/边界末尾单发 '
                 f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
-                '（仅遇重大架构分歧/前提翻转/不可逆高风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."，常规推进勿附，'
-                f'禁承诺“马上再回复”）；@{coord_m} 接管至交付并按需派你 mode="review"。'
+                '（重大取舍或不可逆风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."）。'
             )
+        elif not allow_escalation:
+            first_line_protocol += f'本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单；遇到超界任务说明阻塞。'
         parts.append(first_line_protocol)
-    elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id and not suppress_acceptance_block:
+    elif is_architect and not suppress_acceptance_block:
         entry = next(r for r in roles if r['id'] == entry_id)
         light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
+        ) or next(
+            (r for r in downward_roles if r.get('level') == '1-2' and r['id'] != entry_id), None,
         )
         senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('level') == '2-1' and r['id'] != entry_id), None,
+        ) or next(
             (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
         )
         light_m = light_role['mention'] if light_role else '1-2'
         senior_m = senior_role['mention'] if senior_role else '2-1'
         entry_m = entry['mention']
         parts.append(
-            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用交棒事实与边界统筹至交付'
-            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研）。'
-            f'可派 @{entry_m}（mode="plan"）或 @{entry_m}（mode="review"）只读规划/独立审查。'
-            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12 文件/≥3 阶段）先验 Milestone 1 再开下阶段。'
+            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用事实与边界统筹交付'
+            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研；禁改码/提交/SSH）。'
+            '大改由你从第一性原理亲自定方案，界定问题本质、核心不变量、根治机制与补丁取舍及契约边界，禁照搬一线局部补丁。'
+            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
+            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12文件/≥3阶段）先验 Milestone 1 再开下阶段。'
             f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
         )
 
     if is_coordinator and not suppress_acceptance_block:
-        entry_review = next((r for r in roles if r['id'] == '2-2'), None)
-        if entry_review is not None:
+        entry_review_id = entry_id if entry_id != coord_id else '2-2'
+        entry_review = next((r for r in other_roles if r['id'] == entry_review_id), None)
+        if is_architect and entry_review is not None:
+            review_target_hint = f'（显式审查派 @{entry_review["mention"]} mode="review"）'
+        elif entry_review is not None:
             review_target_hint = f'（如用户明确要求审查，优先 <tower-delegate to="{entry_review["mention"]}" mode="review">）'
         else:
             rev_role = next((r for r in downward_roles if r['id'] in {'reviewer', 'code-reviewer'}), None)
@@ -6176,15 +6300,22 @@ def build_worker_prompt_with_delta(
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
-        parts.append(
-            '预计 3 分钟内完成的工作可用回合内探针，默认 180 秒，上限 300 秒。'
-            '等待探针请用单行白名单只读命令，可用 |、&&、||、2>&1 和 >/dev/null。'
-            '禁用 ;、$(...)、写操作和 Worktree 主仓路径，探针勿与委派或裁决同发。'
-            '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
-            '（expect 选一项，change 可加 baseline）。'
-            '例如 <tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>。'
-            '也可用 waiting + progress 回报外部状态。'
-        )
+        if is_first_line or is_architect:
+            parts.append(
+                '回合内探针默认 180 秒、最长 300 秒，只用单行白名单只读命令，禁 Worktree 主仓路径和与派单/裁决同发。'
+                '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
+                '（expect 选一项，change 可加 baseline）。也可用 waiting + progress 回报。'
+            )
+        else:
+            parts.append(
+                '预计 3 分钟内完成的工作可用回合内探针，默认 180 秒，上限 300 秒。'
+                '等待探针请用单行白名单只读命令，可用 |、&&、||、2>&1 和 >/dev/null。'
+                '禁用 ;、$(...)、写操作和 Worktree 主仓路径，探针勿与委派或裁决同发。'
+                '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
+                '（expect 选一项，change 可加 baseline）。'
+                '例如 <tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>。'
+                '也可用 waiting + progress 回报外部状态。'
+            )
     if allow_delegation and downward_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
         extra_hints = ''
@@ -6209,19 +6340,21 @@ def build_worker_prompt_with_delta(
         else:
             coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
+        spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
         parts.append(
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
             f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
             'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
-            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。多文件编码先出 <tower-spec> 按里程碑推进。'
-            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
+            + spec_hint
+            + '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
             '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
             + extra_hints
         )
-        if is_coordinator and not design_confirm_mode:
+        if is_coordinator and not design_confirm_mode and not is_first_line:
             parts.append(
                 '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 <tower-design-confirm/>。'
             )

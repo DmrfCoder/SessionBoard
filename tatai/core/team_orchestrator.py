@@ -46,8 +46,10 @@ from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anc
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
+    _EVIDENCE_CANDIDATE_RE,
     _FAILURE_SIGNAL_RE,
     _PASSING_VERIFICATION_RE,
+    _TOWER_TRACE_TAG_RE,
     _without_ephemeral_doc_fetch_changes,
     extract_failure_signature,
     external_progress_fingerprint as _external_progress_fingerprint,
@@ -61,7 +63,8 @@ from tatai.core.convergence_guard import (
     step_has_stall_signal as _step_has_stall_signal,
     step_status_and_progress as _step_status_and_progress,
 )
-from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
+from tatai.core import hook_protocol
+from tatai.core.dispatch import cli_dispatch_prompt, dispatch_antigravity_sidecar_followup, register_followup_intent
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
@@ -441,14 +444,16 @@ def _inject_team_coordinator(board, worker_sid, spec):
         bridge = (board.followups.get(worker_sid) or {}).get('bridge')
     if provider == 'antigravity':
         from tatai.hosts.antigravity.app import send_antigravity_mid_turn_followup
-        return send_antigravity_mid_turn_followup(
-            board, worker_sid, dict(spec, prompt=image_prompt(
-                spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths') or [], tool='read_file',
-            )),
-        )
+        prompt = image_prompt(spec.get('prompt') or spec.get('clean_prompt') or '',
+                              spec.get('image_paths') or [], tool='read_file')
+        prompt = antigravity_queue.delivery_text(prompt, spec['request_id'])
+        register_followup_intent(board, worker_sid, dict(spec, provider=provider, intent_source='team'), prompt)
+        return send_antigravity_mid_turn_followup(board, worker_sid, dict(spec, prompt=prompt))
     if provider == 'codex' and callable(getattr(bridge, 'steer', None)):
         try:
-            return bridge.steer(spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths'))
+            prompt = spec.get('prompt') or spec.get('clean_prompt') or ''
+            register_followup_intent(board, worker_sid, dict(spec, provider=provider, intent_source='team'), prompt)
+            return bridge.steer(prompt, spec.get('image_paths'))
         except BridgeError as exc:
             raise RuntimeError(str(exc)) from exc
     raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
@@ -1807,8 +1812,7 @@ def _collect_review_objective_evidence(root_sid, since_seq, *, max_chars=900) ->
             or _receipts_have_failure_signal([entry])
         ):
             continue
-        _, clean_text = teams.extract_and_strip_step_status(str(entry.get('text') or ''))
-        clean_text = clean_text.strip()
+        clean_text = teams.clean_display_reply(str(entry.get('text') or '')).strip()
         if not clean_text:
             continue
         role_id = str(entry.get('role_id') or meta.get('mention') or 'worker').strip()
@@ -2830,6 +2834,32 @@ def _normalize_codex_model_effort(board, model, effort):
     return model or None, effort or None
 
 
+def _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, *, is_entry):
+    entry_intent = None
+    if is_entry:
+        _, entry_intent = hook_protocol.resolve_user_input(
+            board, {'dispatch_request_id': root_req_id}, host_root=root_sid, raw_prompt_text='',
+        )
+    input_kind = entry_intent['input_kind'] if entry_intent else 'team_internal'
+    user_input = input_kind == 'human'
+    return {
+        'intent_text': entry_intent['raw_text'] if entry_intent and input_kind in {'human', 'scheduled'} else instruction_text,
+        'input_kind': input_kind,
+        'intent_source': 'schedule' if input_kind == 'scheduled' else 'team',
+        'quote': True if entry_intent and entry_intent['quote_present'] else None,
+        'team_meta': {'user_input': user_input, 'role_id': role['id'], 'root_session_id': root_sid},
+    }
+
+
+def _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, intent):
+    return {
+        'provider': role['host'], 'clean_prompt': clean_prompt, 'image_paths': image_paths,
+        'intent_source': 'team', 'input_kind': 'team_internal',
+        'team_meta': {'user_input': False, 'role_id': role['id'], 'root_session_id': root_sid},
+        **(intent or {}),
+    }
+
+
 def _launch_or_resume_codex_worker(
     board,
     root_sid,
@@ -2843,9 +2873,10 @@ def _launch_or_resume_codex_worker(
     harness_override=None,
     codex_options=None,
     binding_role_id=None,
+    dispatch_intent=None,
 ):
     bind_role_id = binding_role_id or role['id']
-    read_only = role.get('permission_mode') == 'read_only'
+    read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
     model, effort = codex_options if codex_options is not None else _normalize_codex_model_effort(
         board, role.get('model') or None, role.get('effort') or None,
     )
@@ -2880,6 +2911,8 @@ def _launch_or_resume_codex_worker(
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or []))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     worker_sid = (existing_worker or {}).get('worker_session_id')
 
     if not worker_sid:
@@ -2964,6 +2997,7 @@ def _launch_or_resume_codex_worker(
                     'original_prompt': clean_prompt,
                     'bridge': bridge,
                 }
+            register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
             bridge.start()
             return worker_sid, baseline_count, 'app'
 
@@ -3025,6 +3059,7 @@ def _launch_or_resume_codex_worker(
                 'bridge': bridge,
             }
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid, app_model=model or None)
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         bridge.proceed.set()
         return worker_sid, 0, 'cli'
 
@@ -3057,6 +3092,7 @@ def _launch_or_resume_codex_worker(
                 'original_prompt': clean_prompt,
                 'bridge': bridge,
             }
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         bridge.start()
         return worker_sid, baseline_count, 'app'
 
@@ -3064,6 +3100,8 @@ def _launch_or_resume_codex_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+    prompt_with_imgs = cli_dispatch_prompt(board, 'codex', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_codex_followup(
         board,
         worker_sid,
@@ -3092,15 +3130,20 @@ def _launch_or_resume_claude_worker(
     *,
     harness_override=None,
     binding_role_id=None,
+    dispatch_intent=None,
 ):
     if cwd and not claude_launch.is_trusted(cwd) and not claude_launch.auto_trust_folder(cwd):
         raise RuntimeError(f'Claude 只能在个人目录下的项目中运行：{cwd}')
     bind_role_id = binding_role_id or role['id']
-    read_only = role.get('permission_mode') == 'read_only'
+    read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
     workflow_read_only = bool(role.get('workflow_read_only'))
-    # Read-only team roles (reviewers, researchers) keep a vetted Bash for git diff / status / tests
-    # instead of losing the shell entirely; file-writing tools stay blocked.
+    # Read-only team roles (reviewers, researchers) and delegate-only top-level coordinators keep a
+    # vetted Bash for git diff / status / tests instead of losing the shell entirely; file-writing
+    # tools and mutating/remote shell commands stay blocked.
     read_only_shell = read_only and not workflow_read_only
+    read_only_shell_denied_message = (
+        cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED if role.get('coordinator_delegate_only') else None
+    )
     model = role.get('model') or None
     effort = role.get('effort') or None
     try:
@@ -3109,6 +3152,8 @@ def _launch_or_resume_claude_worker(
         model, effort = None, None
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or [], tool='Read'))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     worker_sid = (existing_worker or {}).get('worker_session_id')
 
     if not worker_sid:
@@ -3162,6 +3207,7 @@ def _launch_or_resume_claude_worker(
             read_only=read_only,
             read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
             read_only_shell=read_only_shell,
+            read_only_shell_denied_message=read_only_shell_denied_message,
             permission_tier=tier,
             stdio_control=use_stdio,
             approval_store=approvals,
@@ -3203,6 +3249,7 @@ def _launch_or_resume_claude_worker(
                 'original_prompt': clean_prompt,
                 'bridge': runner,
             }
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         runner.start()
         return worker_sid, 0, 'cli'
 
@@ -3213,6 +3260,8 @@ def _launch_or_resume_claude_worker(
             wtask['worker_status'] = 'running'
         wtask_copy = dict(wtask or {})
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
+    prompt_with_imgs = cli_dispatch_prompt(board, 'claude', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_claude_followup(
         board,
         worker_sid,
@@ -3229,6 +3278,7 @@ def _launch_or_resume_claude_worker(
         task=wtask_copy,
         workflow_read_only=workflow_read_only,
         read_only_shell=read_only_shell,
+        read_only_shell_denied_message=read_only_shell_denied_message,
     )
     return worker_sid, baseline_count, 'cli'
 
@@ -3250,6 +3300,7 @@ def _launch_or_resume_antigravity_worker(
     is_coordinator=False,
     team_mode='dynamic',
     scope_paths=None,
+    dispatch_intent=None,
 ):
     from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
 
@@ -3261,7 +3312,7 @@ def _launch_or_resume_antigravity_worker(
         if team_action_mode == 'review' and scope_paths
         else []
     )
-    read_only = team_permission_mode == 'read_only'
+    read_only = team_permission_mode == 'read_only' or bool(role.get('coordinator_delegate_only'))
     workflow_read_only = bool(role.get('workflow_read_only'))
     model = role.get('model') or None
     effort = role.get('effort') or None
@@ -3297,6 +3348,8 @@ def _launch_or_resume_antigravity_worker(
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or [], tool='read_file'))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     record = bound_worktree(board, root_sid) if use_app else None
     worker_sid = (existing_worker or {}).get('worker_session_id')
     team_role_spec = {
@@ -3358,6 +3411,7 @@ def _launch_or_resume_antigravity_worker(
                     'excluded_conv_ids': excluded_conv_ids,
                     **({'model': model} if model else {}),
                 }
+            register_followup_intent(board, None, dict(intent, request_id=launch_req_id), envelope)
             sidecar.register_launch_request(launch_req_id, launch_id)
             if direct:
                 result = run_direct_agentapi_job(
@@ -3504,6 +3558,7 @@ def _launch_or_resume_antigravity_worker(
             if sid != root_sid and native_id:
                 schedule_hide_background_conversation(native_id, force=True)
 
+        prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
         env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=paths.DATA_DIR, port=paths.PORT)
         if _use_legacy_agy_cli():
             cmd = cli_turn_runner.build_antigravity_command(
@@ -3547,6 +3602,7 @@ def _launch_or_resume_antigravity_worker(
                 **({'team_review_scope': norm_review_scope} if norm_review_scope else {}),
                 'runner': runner,
             }
+        register_followup_intent(board, None, intent, prompt_with_imgs)
         runner.start()
         runner.session_ready.wait(timeout=15.0)
         for _ in range(20):
@@ -3598,17 +3654,16 @@ def _launch_or_resume_antigravity_worker(
     if app_followup:
         envelope = antigravity_queue.delivery_text(prompt_with_imgs, request_id=req_id)
         spec = {
+            **intent,
             'provider': 'antigravity',
             'transport': 'app_sidecar',
             'internal_team_step': True,
             'request_id': req_id,
             'prompt': envelope,
             'raw_prompt': prompt_with_imgs,
-            'clean_prompt': clean_prompt,
             'model': model,
             'effort': effort,
             'stage': None,
-            'image_paths': image_paths or [],
             **({'team_step_model': app_model} if app_model else {}),
         }
         dispatch_antigravity_sidecar_followup(board, worker_sid, spec)
@@ -3616,6 +3671,8 @@ def _launch_or_resume_antigravity_worker(
             schedule_hide_background_conversation(native, force=True)
         return worker_sid, baseline_count, 'app'
 
+    prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_antigravity_followup(
         board,
         worker_sid,
@@ -3637,11 +3694,12 @@ def _launch_or_resume_antigravity_worker(
     return worker_sid, baseline_count, 'cli'
 
 
-def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
+def _resume_trae_coordinator(board, sid, prompt, clean_prompt, dispatch_intent):
     from trae_native_bridge import TraeNativeBridge
     baseline = len(read_raw_host_transcript(board, sid).get('messages') or [])
     request_id = f'team_{uuid.uuid4().hex[:16]}'
-    bridge = TraeNativeBridge(sid, with_reply_language(prompt), board.update_followup, request_id=request_id)
+    delivered_prompt = with_reply_language(prompt)
+    bridge = TraeNativeBridge(sid, delivered_prompt, board.update_followup, request_id=request_id)
     with board.lock:
         task = board.sessions[sid]
         task['worker_status'] = 'running'
@@ -3649,6 +3707,9 @@ def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
             'provider': 'trae', 'internal_team_step': True, 'status': 'starting', 'updated_at': time.time(),
             'client_request_id': request_id, 'original_prompt': clean_prompt, 'bridge': bridge,
         }
+    register_followup_intent(board, sid, {
+        **dispatch_intent, 'provider': 'trae', 'request_id': request_id, 'clean_prompt': clean_prompt,
+    }, delivered_prompt)
     bridge.start()
     return sid, baseline, 'app'
 
@@ -5319,6 +5380,7 @@ def _execute_role_attempt(
     review_round=1,
     prior_review_findings=None,
     review_diff_truncated=False,
+    review_diff_mode=None,
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     cancel_event=None,
@@ -5327,6 +5389,7 @@ def _execute_role_attempt(
     mid_turn_inject_guard=None,
     initial_user_step=False,
     probe_followup_prompts=(),
+    human_dispatch=None,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     _check_step_cancellation(stop_event, cancel_event)
@@ -5635,6 +5698,8 @@ def _execute_role_attempt(
         review_prompt_kw['prior_review_findings'] = prior_review_findings or None
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_truncated'):
         review_prompt_kw['review_diff_truncated'] = bool(review_diff_truncated)
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_mode'):
+        review_prompt_kw['review_diff_mode'] = review_diff_mode or role.get('review_diff_mode')
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_snapshot_incremental'):
         review_prompt_kw['review_snapshot_incremental'] = bool(review_snapshot_incremental)
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_probe'):
@@ -5648,6 +5713,14 @@ def _execute_role_attempt(
         review_prompt_kw['design_confirm_mode'] = bool(design_confirm_mode)
     if manual_stop_notice:
         review_prompt_kw.update(manual_stop_notice=manual_stop_notice, suppress_acceptance_block=post_stop_readonly_query)
+    is_entry = bool(initial_user_step or (step_index == 1 and original and instruction_text in {original, mentioned_prompt}))
+    dispatch_intent = _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, is_entry=is_entry)
+    if human_dispatch is not None:
+        dispatch_intent.update(
+            intent_text=human_dispatch.get('intent_text', human_dispatch.get('clean_prompt', '')),
+            input_kind='human', intent_source='team', quote=human_dispatch.get('quote'),
+        )
+        dispatch_intent['team_meta']['user_input'] = True
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -5665,7 +5738,7 @@ def _execute_role_attempt(
         is_coordinator=is_coordinator,
         is_root_worker=is_root_worker,
         turn_read_only=turn_read_only,
-        user_input=step_index == 1 and bool(original) and instruction_text in {original, mentioned_prompt},
+        user_input=dispatch_intent['team_meta']['user_input'],
         verify_mode=effective_verify,
         parallel_scope_note=parallel_scope_note,
         allow_async_wait=planned_async_wait,
@@ -5886,12 +5959,12 @@ def _execute_role_attempt(
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
                     harness_override=harness_override, codex_options=codex_options,
-                    binding_role_id=binding_role_id,
+                    binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
                 )
             elif host == 'claude':
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_claude_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
-                    harness_override=harness_override, binding_role_id=binding_role_id,
+                    harness_override=harness_override, binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
                 )
             elif host == 'antigravity':
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_antigravity_worker(
@@ -5899,11 +5972,12 @@ def _execute_role_attempt(
                     harness_override=harness_override, override_app_model=override_app_model,
                     binding_role_id=binding_role_id, archive_mode=archive_mode,
                     is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
+                    dispatch_intent=dispatch_intent,
                     **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
                 )
             elif host == 'trae' and coordinated_workflow and is_coordinator:
                 worker_sid, baseline_count, actual_harness = _resume_trae_coordinator(
-                    board, existing_worker['worker_session_id'], full_prompt, instruction_text,
+                    board, existing_worker['worker_session_id'], full_prompt, instruction_text, dispatch_intent,
                 )
             else:
                 raise RuntimeError(f'不支持的角色宿主：{host}')
@@ -6180,8 +6254,9 @@ def _execute_role_attempt(
             delegations = allowed
     elif delegations:
         delegations = [item for item in delegations if not item[7].get('escalate')]
+    frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
-        if spec_text:
+        if spec_text and not frontline:
             teams.append_ledger_entry(
                 root_sid,
                 'spec',
@@ -6380,10 +6455,15 @@ def _execute_role_attempt(
     if not defer_commit and not blocked_escalation_draft and not defer_handoff and not (
         defer_terminal_commit and terminal_reply
     ):
-        _commit_role_reply(
-            board, root_sid, role, result, clear_active_worker=not update_slot,
-            allow_mermaid=allow_terminal_mermaid or not terminal_reply,
-        )
+        if (frontline and dynamic_controller and defer_terminal_commit and not turn_read_only
+                and state.get('active_internal_worktree_task') != 'resolve_conflict'):
+            # The dynamic controller must evaluate the whole wave before exposing its draft.
+            result['frontline_reply_deferred'] = True
+        else:
+            _commit_role_reply(
+                board, root_sid, role, result, clear_active_worker=not update_slot,
+                allow_mermaid=allow_terminal_mermaid or not terminal_reply,
+            )
     if worker_sid == root_sid and not callable(worker_executor):
         # The live transcript must keep its final phase until the reply is in the ledger.
         now_reset = time.time()
@@ -6793,6 +6873,14 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
             meta={'kind': 'design_confirm_dismissed', 'checkpoint_id': cp.get('checkpoint_id')},
         )
         coord_rid = cp.get('design_coordinator_role_id') or cp.get('dynamic_coordinator_role_id')
+        cfg = info['config']
+        proposal_owner = (
+            {'sticky_role_id': coord_rid}
+            if cfg.get('mode') != 'pipeline' and not cp.get('workflow_turn_id')
+            and coord_rid != teams.entry_role_id(cfg)
+            and any(r['id'] == coord_rid and r.get('enabled', True) for r in teams.active_roles(cfg))
+            else {}
+        )
         teams.update_team_state(
             root_sid,
             status='idle',
@@ -6806,6 +6894,7 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
             last_error=None,
             last_turn_was_proposal=True,
             **({'last_design_coordinator_role_id': coord_rid} if coord_rid else {}),
+            **proposal_owner,
         )
         now = time.time()
         _settle_team_board_session(board, root_sid, now=now, event='team_design_dismissed', unread=False)
@@ -7121,7 +7210,7 @@ def _is_mid_turn_progress_query(prompts, role_list):
 
 _MANUAL_STOP_NOTICES = {
     'query': '上一轮已被用户手动停止 · 本轮仅作答不续跑。可以只读查证，请直接回答并结束，禁止委派、挂探针或继续旧任务。',
-    'new_task': '上一轮已被用户手动停止，本轮请仅响应用户的新指令，未经明确要求勿自行续跑旧任务。',
+    'new_task': '上一轮已被用户手动停止，本轮请仅响应用户的新指令，未经明确要求勿自行续跑旧任务（架构总控仍须按编队规范派单执行，勿亲自下场写码）。',
 }
 _MANUAL_RESUME_RE = re.compile(
     r'(?:^|[，,。；;！!\n])\s*(?:(?:请|现在|直接|那就)\s*)*'
@@ -10392,7 +10481,7 @@ def _run_dynamic_flow(
                 role_mandates=role_mandates, root_req_id=root_req_id, stop_event=stop_event,
                 worker_executor=worker_executor, defer_terminal_commit=False, allow_terminal_mermaid=allow_mermaid,
                 turn_start_seq=turn_start_seq, state_lock=state_lock, preserve_active_roles=True,
-                slot_id=f"mid-turn:{coordinator['id']}",
+                slot_id=f"mid-turn:{coordinator['id']}", human_dispatch=spec,
             )
         except (_HarnessUnavailablePause, RuntimeError) as exc:
             unanswered_followups.append(image_prompt(question, spec.get('image_paths') or []))
@@ -10588,12 +10677,25 @@ def _run_dynamic_flow(
                     or current_role['id'] == coord_id
                 )
             )
+            has_downward_writer = any(
+                r.get('id') != current_role['id'] and r.get('permission_mode') == 'write'
+                for r in roles_by_id.values()
+            )
+            coordinator_delegate_only = bool(
+                can_del
+                and current_role['id'] == coord_id
+                and entry_id != coord_id
+                and has_downward_writer
+                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+            )
             exec_role = (
                 dict(current_role, action_mode='escalate', phase_label='升级总控')
                 if pending_escalation_takeover else current_role
             )
             if coordinator_design_confirm_mode:
                 exec_role = dict(exec_role, permission_mode='read_only')
+            elif coordinator_delegate_only:
+                exec_role = dict(exec_role, coordinator_delegate_only=True)
             _save_inflight_checkpoint(root_sid, {
                 'dynamic_resume_role_id': current_role['id'],
                 'dynamic_coordinator_role_id': None,
@@ -10694,7 +10796,34 @@ def _run_dynamic_flow(
                 _normalize_delegation_tuple(item, include_routing=True)
                 for item in (res['delegations'] or [])
             ]
-            if not delegations:
+            auto_escalation_reason = ''
+            if (
+                effective_allow_escalation and entry_id != coord_id and current_role['id'] == entry_id
+                and not initial_state.get('turn_read_only')
+                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+                and not any(item[7].get('escalate') for item in delegations)
+            ):
+                mutating_delegations = []
+                for target, brief, _, _, _, _, parallel_meta, routing in delegations:
+                    if _is_mutating_delegation(target, routing, brief):
+                        mutating_delegations.append({
+                            'role_id': target['id'],
+                            'role_level': routing.get('level') or target.get('level'),
+                            'action_mode': teams.normalize_action_mode(routing.get('action_mode') or target.get('action_mode')),
+                            'scope_paths': _extract_micro_code_scope_paths(parallel_meta, brief),
+                        })
+                escalate, esc_code, esc_message = team_policy.should_auto_escalate_frontline_step(
+                    has_spec=bool(res.get('spec_text')),
+                    design_confirm_requested=bool(res.get('design_confirm_requested')),
+                    mutating_delegations=mutating_delegations,
+                    prior_written_files=turn_written_files,
+                    gate_rejects=gate_rejects,
+                )
+                if escalate:
+                    auto_escalation_reason = esc_code
+            if res.get('frontline_reply_deferred') and not auto_escalation_reason:
+                _commit_role_reply(board, root_sid, current_role, res, clear_active_worker=True)
+            if not delegations and not auto_escalation_reason:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
                 handoff_directive = res.get('async_handoff')
                 if (res['seq'] is None and current_role['id'] in {coord_id, entry_id}
@@ -10878,6 +11007,9 @@ def _run_dynamic_flow(
                         root_sid,
                         last_turn_was_proposal=True,
                         last_design_coordinator_role_id=current_role['id'],
+                        **({'sticky_role_id': current_role['id']}
+                           if current_role['id'] != entry_id and team_cfg.get('mode') != 'pipeline'
+                           and not coordinated_workflow else {}),
                     )
                     return 'completed'
                 async_review_launched_sig = _maybe_schedule_async_code_review(
@@ -10955,7 +11087,7 @@ def _run_dynamic_flow(
                 continue
             probe_rejections = 0
             if (
-                isinstance(res, dict)
+                not auto_escalation_reason
                 and res.get('design_confirm_requested')
                 and not design_confirmed_by_checkpoint
                 and not initial_state.get('turn_read_only')
@@ -10963,16 +11095,22 @@ def _run_dynamic_flow(
                 design_confirmation_required = True
                 design_confirmed = False
                 design_gate_reason = design_gate_reason or 'explicit_confirm_design'
-            delegations = _expand_oversized_review_delegations(
-                delegations,
-                root_sid=root_sid,
-                turn_start_seq=turn_start_seq,
-                cwd=gate_cwd,
-                turn_start_head=turn_start_head,
-                review_history=review_history,
-                write_role_ids=write_role_ids,
-            )
-            target, brief, *_, routing = delegations[0]
+            if auto_escalation_reason:
+                target, brief = roles_by_id[coord_id], esc_message
+                routing = {'escalate': True}
+                if auto_escalation_reason == 'frontline_design_confirm':
+                    routing.update(confirm_design=True, escalation_reason=auto_escalation_reason)
+            else:
+                delegations = _expand_oversized_review_delegations(
+                    delegations,
+                    root_sid=root_sid,
+                    turn_start_seq=turn_start_seq,
+                    cwd=gate_cwd,
+                    turn_start_head=turn_start_head,
+                    review_history=review_history,
+                    write_role_ids=write_role_ids,
+                )
+                target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
                 if (
                     routing.get('confirm_design') is True
@@ -10987,13 +11125,26 @@ def _run_dynamic_flow(
                 )
                 teams.append_ledger_entry(
                     root_sid, 'handoff', brief[:280], role_id=current_role['id'],
-                    meta=dict(meta, escalated=True),
+                    meta=dict(meta, escalated=True, **(
+                        {'auto_escalated': True, 'auto_escalation_reason': auto_escalation_reason}
+                        if auto_escalation_reason else {}
+                    )),
                 )
+                if not coordinated_workflow and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id:
+                    teams.update_team_state(root_sid, sticky_role_id=target['id'])
                 escalation_prompt = (
                     f"一线角色 @{current_role['mention']} 已将本轮升级给你。请接管本轮统筹、执行和验收直至交付。\n"
                     f"升级原因与摸底交接：\n{brief}\n"
                     f"一线执行反馈：\n{_format_delegation_feedback(current_role, res)}"
                 )
+                if auto_escalation_reason:
+                    orders = '\n'.join(f"- @{item[0]['mention']}：{item[1][:280]}" for item in delegations[:8])
+                    draft = res.get('spec_text') or res.get('design_confirm_summary') or ''
+                    escalation_prompt += (
+                        '\n以上是待核实的交接材料。请从第一性原理重新定方案，明确问题本质、核心不变量与契约边界，禁照搬一线局部补丁。'
+                        + (f'\n被拦截的草案摘要：\n{draft[:1000]}' if draft else '')
+                        + (f'\n被拦截的拟派工单：\n{orders}' if orders else '')
+                    )
                 _maybe_emit_stage_duration_notice(target['mention'])
                 stage_budget_reached = _stage_budget_reached()
                 if budget_hops >= hop_budget or stage_budget_reached:
@@ -11710,6 +11861,7 @@ def _run_dynamic_flow(
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
                         review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_diff_mode=rev_ctx.get('review_diff_mode'),
                         review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
@@ -11771,6 +11923,24 @@ def _run_dynamic_flow(
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
                 last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
+                sub_status, _ = _step_status_and_progress(
+                    sub_res.get('raw_reply') or sub_res.get('clean_reply') or '',
+                    sub_res.get('reply_meta'),
+                )
+                if sub_status in {'failed', 'blocked'} and batch_end < len(delegations):
+                    skipped_labels = []
+                    for rem in delegations[batch_end:]:
+                        rem_role = rem[0]
+                        rem_pmeta = rem[6] if len(rem) > 6 and isinstance(rem[6], dict) else {}
+                        rem_mention = rem_role.get('mention') or rem_role.get('id') or 'worker'
+                        rem_slice = str(rem_pmeta.get('slice') or '').strip()
+                        skipped_labels.append(f"@{rem_mention}（{rem_slice}）" if rem_slice else f"@{rem_mention}")
+                    feedback_blocks.append(
+                        f"【串行委派已熔断】前置步骤 @{step_role['mention']} 回报状态为 `{sub_status}`，"
+                        f"已跳过后续依赖工单（{'、'.join(skipped_labels)}）并立即交回主控决策。"
+                    )
+                    pos = len(delegations)
+                    break
                 pos = batch_end
                 _maybe_append_auto_chain()
                 continue
@@ -12006,6 +12176,7 @@ def _run_dynamic_flow(
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
                         review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_diff_mode=rev_ctx.get('review_diff_mode'),
                         review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
@@ -12248,6 +12419,15 @@ def _workflow_entry_role_id(info, actor_sid):
     return coordinator_id
 
 
+def _dynamic_turn_default_role_id(cfg, state, *, internal_repair):
+    role_id = teams.resolve_default_role_id(cfg, state)
+    if internal_repair and role_id != teams.coordinator_role_id(cfg):
+        role = next((r for r in teams.active_roles(cfg) if r['id'] == role_id), None)
+        if not (role and role.get('can_delegate')):
+            return teams.entry_role_id(cfg)
+    return role_id
+
+
 def start_team_turn(
     board,
     root_session_id,
@@ -12321,12 +12501,19 @@ def start_team_turn(
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
+    internal_repair = bool(
+        is_worktree_conflict or (user_meta or {}).get('gate_rework') or (user_meta or {}).get('async_review_fix')
+    )
+    is_internal_turn = bool(
+        resume_checkpoint or not record_user_entry or internal_repair or worktree_task or req_id.startswith('workflow_')
+    )
     now = time.time()
     clean_text = (prompt or '').strip()
     user_text = (clean_text if display_text is None else display_text).strip()
     active_cfg_roles = teams.active_roles(team_cfg) or roles
-    pre_mentioned_role, pre_stripped_text = teams.parse_user_mention(clean_text, active_cfg_roles)
+    pre_mentioned_role, _ = teams.parse_user_mention(clean_text, active_cfg_roles)
     intent_role, intent_prompt = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
+    explicit_mentioned_role = None if is_internal_turn else (pre_mentioned_role or intent_role)
     post_stop_intent = (
         _classify_post_stop_turn(intent_prompt, active_cfg_roles)
         if _manual_stop_is_active(state) and not (resume_checkpoint or is_worktree_conflict or is_post_deploy_report) else None
@@ -12334,7 +12521,8 @@ def start_team_turn(
     post_stop_turn = state.get('post_stop_turn') if resume_checkpoint else post_stop_intent
     post_stop_readonly_query = post_stop_turn == 'query'
     cp_coord_id = checkpoint.get('design_coordinator_role_id') or checkpoint.get('dynamic_coordinator_role_id')
-    has_other_mention = bool(pre_mentioned_role is not None and pre_mentioned_role.get('id') != cp_coord_id)
+    design_mentioned_role = explicit_mentioned_role or pre_mentioned_role
+    has_other_mention = bool(design_mentioned_role and design_mentioned_role['id'] != cp_coord_id)
     design_reply_intent = None
     if (
         not resume_checkpoint
@@ -12496,13 +12684,15 @@ def start_team_turn(
             }
         elif clean_text or state.get('last_user_prompt'):
             cfg = current['config']
-            entry_rid = (
-                _workflow_entry_role_id(current, workflow_actor_sid)
-                if cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
-                else teams.entry_role_id(cfg)
-            )
-            if post_stop_readonly_query and intent_role:
-                entry_rid = intent_role['id']
+            mentioned = pre_mentioned_role or explicit_mentioned_role
+            if post_stop_readonly_query:
+                entry_rid = mentioned['id'] if mentioned else teams.resolve_default_role_id(cfg, state)
+            elif cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_'):
+                entry_rid = _workflow_entry_role_id(current, workflow_actor_sid)
+            elif mentioned:
+                entry_rid = mentioned['id']
+            else:
+                entry_rid = _dynamic_turn_default_role_id(cfg, state, internal_repair=internal_repair)
             initial_inflight = {
                 'dynamic_resume_role_id': entry_rid if post_stop_readonly_query or cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
@@ -12522,6 +12712,9 @@ def start_team_turn(
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': worktree_task if is_post_deploy_report else
                          ('resolve_conflict' if is_worktree_conflict else None)}
+        if explicit_mentioned_role is not None and team_cfg.get('mode') != 'pipeline':
+            role_id = explicit_mentioned_role['id']
+            state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
         state_updates['post_stop_turn'] = post_stop_turn if post_stop_turn in _MANUAL_STOP_NOTICES else None
         if post_stop_intent:
             state_updates['manual_stop_active'] = post_stop_readonly_query
@@ -12535,6 +12728,11 @@ def start_team_turn(
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
+            if (not is_internal_turn and explicit_mentioned_role is None and team_cfg.get('mode') != 'pipeline'
+                    and not state.get('sticky_role_id') and state.get('last_turn_was_proposal')):
+                proposal_role = teams.resolve_default_role_id(team_cfg, state)
+                if proposal_role != teams.entry_role_id(team_cfg):
+                    state_updates['sticky_role_id'] = proposal_role
             state_updates['last_turn_was_proposal'] = False
             state_updates['last_design_coordinator_role_id'] = None
         with board.lock:
@@ -12628,6 +12826,17 @@ def start_team_turn(
                 now=now,
             )
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
+        _, scheduled_intent = hook_protocol.resolve_user_input(
+            board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
+        )
+        scheduled = bool(scheduled_intent and scheduled_intent['input_kind'] == 'scheduled')
+        human = not (scheduled or is_internal_turn)
+        hook_protocol.register_dispatch_intent(
+            board, request_id=req_id, session_id=root_session_id,
+            raw_text=scheduled_intent['raw_text'] if scheduled else user_text if human else clean_text,
+            delivered_prompt=clean_text, input_kind='scheduled' if scheduled else 'human' if human else 'team_internal',
+            source='schedule' if scheduled else 'team', has_images=bool(image_paths), quote_present=quote is not None,
+        )
         board.bump_event_seq()
     except Exception as exc:
         _abort_team_start(board, root_session_id, req_id, stop_event, exc,
@@ -12656,6 +12865,9 @@ def start_team_turn(
             coordinated_workflow = cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
             actor_sid = st.get('workflow_actor_sid') if coordinated_workflow else None
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)
+            if mentioned_role is None and not is_internal_turn and intent_role is not None:
+                mentioned_role = next((r for r in cur_roles if r['id'] == intent_role['id']), None)
+                stripped_prompt = clean_text
             prior_goals = [
                 dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
                 for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != user_entry_seq
@@ -12674,7 +12886,7 @@ def start_team_turn(
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
             retry_upgrade = None
-            if not record_user_entry and not resume_checkpoint and not actor_sid:
+            if not record_user_entry and not resume_checkpoint and not coordinated_workflow:
                 retry_upgrade = next((
                     entry for entry in reversed(prior_entries)
                     if entry['seq'] > turn_start_seq and entry['entry_kind'] == 'handoff' and entry['meta'].get('escalated')
@@ -12689,7 +12901,7 @@ def start_team_turn(
                 record = bound_worktree(board, root_session_id, include_inactive=True) or {}
                 handoff = (record.get('meta') or {}).get('deploy_handoff') or {}
                 preferred = (handoff.get('request') or {}).get('role_id')
-                entry_id = teams.entry_role_id(cfg)
+                entry_id = teams.resolve_default_role_id(cfg, st)
                 by_role = {role['id']: role for role in cur_roles}
                 target_role = by_role.get(preferred) or by_role.get(entry_id) or cur_roles[0]
                 _execute_role_step(
@@ -12701,9 +12913,9 @@ def start_team_turn(
                     turn_start_seq=turn_start_seq,
                 )
             elif post_stop_readonly_query:
-                entry_id = teams.entry_role_id(cfg)
+                entry_id = teams.resolve_default_role_id(cfg, st)
                 target_id = (checkpoint.get('dynamic_resume_role_id') if resume_checkpoint else
-                             (intent_role or {}).get('id')) or entry_id
+                             (mentioned_role or {}).get('id')) or entry_id
                 target_role = next((role for role in cur_roles if role['id'] == target_id), cur_roles[0])
                 instruction = (checkpoint.get('pending_instruction') if resume_checkpoint else
                                stripped_prompt or clean_text) or '请查看上传的图片。'
@@ -12799,7 +13011,8 @@ def start_team_turn(
                     stop_event=stop_event,
                     worker_executor=worker_executor,
                 )
-            elif not resume_checkpoint and design_reply_intent != 'approve' and not actor_sid and (mentioned_role is not None or retry_architect):
+            elif (not resume_checkpoint and design_reply_intent != 'approve' and not coordinated_workflow
+                  and (mentioned_role is not None or retry_architect)):
                 retry_frame = None
                 instruction = stripped_prompt
                 if retry_architect:
@@ -13042,8 +13255,9 @@ def start_team_turn(
                 else:
                     entry_id = (
                         _workflow_entry_role_id(fresh_info, actor_sid)
-                        if coordinated_workflow else teams.entry_role_id(cfg)
+                        if coordinated_workflow else _dynamic_turn_default_role_id(cfg, st, internal_repair=internal_repair)
                     )
+                    pinned_id = teams.sticky_role_id(cfg, st)
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
                     outcome = _run_dynamic_flow(
                         board,
@@ -13060,6 +13274,7 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
+                        direct_mention=bool(pinned_id and pinned_id == entry_id and not (coordinated_workflow or internal_repair)),
                         design_gate_state=fresh_design_state,
                     )
             if outcome == 'completed' and not stop_event.is_set() and not post_stop_readonly_query:
@@ -13706,11 +13921,20 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
         has_prior_handoff = any(entries[k].get('entry_kind') == 'handoff' for k in range(turn_user_idx + 1, idx))
         if not has_prior_handoff:
             user_clean = teams.sanitize_team_user_message(entries[turn_user_idx].get('text') or '') or ''
-            m_user = teams.USER_MENTION_PREFIX_RE.match(user_clean)
-            if m_user:
-                tok = m_user.group(1).strip().lower()
-                role_name = str(meta.get('role_name') or '').strip().lower()
-                if tok in {role_id.lower(), mention.lower(), role_name}:
+            role_name = str(meta.get('role_name') or '').strip()
+            candidate_roles = (teams.active_roles(cfg) or cfg.get('roles')) if cfg else None
+            if not candidate_roles:
+                candidate_roles = [{'id': role_id, 'mention': mention or role_id, 'name': role_name}]
+            mentioned_role, _ = teams.parse_user_mention(user_clean, candidate_roles)
+            if mentioned_role:
+                m_keys = {
+                    str(mentioned_role.get('id') or '').strip().lower(),
+                    str(mentioned_role.get('mention') or '').strip().lower(),
+                    str(mentioned_role.get('name') or '').strip().lower(),
+                }
+                m_keys.discard('')
+                self_keys = {k for k in (role_id.lower(), mention.lower(), role_name.lower()) if k}
+                if m_keys & self_keys:
                     return False, delegated_to
     return True, delegated_to
 

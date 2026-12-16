@@ -594,7 +594,8 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                 coord_turn['n'] += 1
                 if coord_turn['n'] == 1:
                     self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', full_prompt)
-                    self.assertIn('<tower-delegate to="2-2" mode="review">', full_prompt)
+                    self.assertIn('派独立只读审查 mode="review"', full_prompt)
+                    self.assertNotIn('<tower-delegate to="2-2" mode="review">', full_prompt)
                     self.assertNotIn('结单前必须显式派出独立只读审查', full_prompt)
                     return '<tower-delegate to="2-1" mode="code" scope="app.py">修改缓存保护</tower-delegate>', 'coord-2-2'
                 if coord_turn['n'] == 2:
@@ -772,7 +773,8 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             self.board, sid, cfg, dict(roles['2-1'], action_mode='code'), '修改并提交',
             turn_start_seq=start, worker_executor=worker,
         )
-        self.assertEqual(result['reply_meta']['changed_files'], [])
+        self.assertEqual(result['reply_meta']['changed_files'], ['app.py'])
+        self.assertEqual(result['reply_meta']['commit_deltas'][0]['files'], ['app.py'])
         self.assertEqual(git('status', '--short'), '')
         self.assertNotEqual(git('rev-parse', 'HEAD'), base_head)
         after = teams.list_ledger_entries(sid, after_seq=start)

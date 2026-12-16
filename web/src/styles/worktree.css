@@ -153,7 +153,7 @@
 .worktree-detail[data-integrator="true"] ~ #composer-area :is(
   #photo-picker, #settings-toggle,
   #mobile-composer-tools-toggle, .compose-bar-left, .compose-note,
-  #settings-panel, #quote-preview, #pending-photos, #relay-state, #retry-turn-btn, .composer-toolbar-controls
+  #settings-panel, #quote-preview, #pending-photos, #relay-state, #retry-turn-btn, #carry-over-btn, .composer-toolbar-controls
 ) { display: none; }
 .worktree-detail[data-integrator="true"] ~ #composer-area .compose-bar { justify-content: flex-end; }
 #shell.mobile-detail .worktree-detail[data-integrator="true"] ~ #composer-area .composer-toolbar:has(.followup-state:not(:empty)) {

@@ -21,7 +21,7 @@ import antigravity_followups
 import followup_outbox
 
 from tatai import paths
-from tatai.core import dispatch, schedule_cron, schedule_store, team_orchestrator, teams, transcripts
+from tatai.core import dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts
 from tatai.core.followup_state import session_busy
 from tatai.core.permissions import scheduled_session_launch
 from tatai.hosts.antigravity.app import cancel_antigravity_invocation
@@ -500,6 +500,10 @@ class ScheduleEngine:
     def _start_team(self, entry, sid, config, prompt, request_id):
         self._metadata(entry, target_session_id=sid, request_id=request_id)
         entry.active_sid = sid
+        hook_protocol.register_dispatch_intent(
+            self.board, session_id=sid, request_id=request_id, raw_text=config['prompt'],
+            delivered_prompt=prompt, input_kind='scheduled', source='schedule',
+        )
         try:
             accepted = team_orchestrator.start_team_turn(
                 self.board, sid, prompt=prompt, display_text=config['prompt'], request_id=request_id, require_idle=True,
@@ -530,6 +534,7 @@ class ScheduleEngine:
             'provider': provider, 'request_id': request_id, 'clean_prompt': config['prompt'],
             'raw_prompt': prompt, 'prompt': antigravity_followups.delivery_text(prompt, request_id) if sidecar else prompt,
             'model': config.get('model'), 'effort': config.get('effort'),
+            'input_kind': 'scheduled', 'intent_source': 'schedule',
         }
         if sidecar:
             spec.update(transport='app_sidecar', model=None, effort=None)
@@ -538,6 +543,7 @@ class ScheduleEngine:
             self._check(entry)
             entry.active_sid = sid
             if self.followup_dispatcher is not None:
+                dispatch.register_followup_intent(board, sid, spec, spec['prompt'])
                 self.followup_dispatcher(board, sid, spec)
             else:
                 followup_outbox.upsert(request_id, sid, provider, config['prompt'], state='delivered')
@@ -576,7 +582,23 @@ class ScheduleEngine:
             payload.update(team_id=team_id, presetId=team_id, team=selected)
         launch = WorktreeLaunch(self.board, payload)
         launch_id = launch.reservation_id
-        self._metadata(entry, request_id='launch_' + launch_id)
+        request_id = 'launch_' + launch_id
+        self._metadata(entry, request_id=request_id)
+        # The session is not bound yet. Carry the correlation ID through the
+        # launcher's worktree, language and host-specific wrappers.
+        delivered_prompt = f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
+        launch.payload = {**payload, 'prompt': delivered_prompt}
+        hook_protocol.register_dispatch_intent(
+            self.board, request_id=request_id, raw_text=config['prompt'], delivered_prompt=delivered_prompt,
+            input_kind='scheduled', source='schedule',
+        )
+        if payload['host'] == 'antigravity':
+            sidecar_request_id = 'launch_' + launch_id.replace('-', '')
+            hook_protocol.register_dispatch_intent(
+                self.board, request_id=sidecar_request_id, provider='antigravity', raw_text=config['prompt'],
+                delivered_prompt=antigravity_followups.delivery_text(delivered_prompt, sidecar_request_id),
+                input_kind='scheduled', source='schedule',
+            )
         with scheduled_session_launch():
             handler = self.session_launcher(self.board)
             if not callable(getattr(handler, 'current_principal', None)):

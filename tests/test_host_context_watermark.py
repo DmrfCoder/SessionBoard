@@ -661,6 +661,28 @@ class TeamContextInheritanceHTTPTests(unittest.TestCase):
         self.assertEqual(row2['context_source_role'], 'researcher')
         self.assertEqual(row2['last_activity_at'], 340.0)
 
+    def test_claude_1m_models_and_over_200k_context_report_1m_limit(self):
+        self.assertEqual(claude_sessions._claude_context_limit('claude-opus-5-5'), 1_000_000)
+        self.assertEqual(claude_sessions._claude_context_limit('claude-fable-5-2'), 1_000_000)
+        self.assertEqual(claude_sessions._claude_context_limit('claude-sonnet-4-5'), 200_000)
+        self.assertEqual(claude_sessions._claude_context_limit('claude-sonnet-4-5', 260_000), 1_000_000)
+
+        p = self.folder / 'opus55.jsonl'
+        _write_jsonl(p, [
+            {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': '2026-12-15T01:00:00Z', 'message': {'role': 'user', 'content': 'hi'}},
+            {
+                'type': 'assistant', 'timestamp': '2026-12-15T01:00:05Z',
+                'message': {
+                    'id': 'm1', 'model': 'claude-opus-5-5',
+                    'content': [{'type': 'text', 'text': 'ok'}],
+                    'usage': {'input_tokens': 10, 'cache_read_input_tokens': 540000, 'cache_creation_input_tokens': 18000, 'output_tokens': 200},
+                },
+            },
+        ])
+        summary = claude_sessions.turn_metrics_summary(p)
+        self.assertEqual(summary['context_tokens'], 558010)
+        self.assertEqual(summary['context_limit'], 1_000_000)
+
 
 if __name__ == '__main__':
     unittest.main()

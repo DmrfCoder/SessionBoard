@@ -28,6 +28,7 @@ from tatai.web.handlers import followups as followup_handlers
 import session_hosts
 from tatai.core import board as core_board
 from tatai.core import prompts as core_prompts
+from tatai.core import team_orchestrator
 from tatai.core import teams
 from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core import uploads as core_uploads
@@ -799,6 +800,36 @@ class BoardHTTPTest(unittest.TestCase):
             st,raw=self.call(f'/api/sessions/{claude_sid}/followup','POST',
                 {'prompt':'Claude九图','image_ids':claude_ids,'client_request_id':'http-photo-9-claude'})
             self.assertEqual(st,400,raw)
+
+        # 4) Team collaboration followup accepts 8 images, rejects 9 and duplicates with readable error
+        team_sid='44444444-5555-4666-8777-888888888888'
+        self.board.sessions[team_sid]={'session_id':team_sid,'provider':'team','title':'协同会话',
+            'status':'completed','updated_at':1,'last_activity_at':1,'cwd':str(self.folder)}
+        team_ids=[]
+        for _ in range(9):
+            st,raw=self.call(f'/api/sessions/{team_sid}/uploads','POST',PNG,'image/png')
+            self.assertEqual(st,201,raw)
+            team_ids.append(json.loads(raw)['image_id'])
+        with patch.object(teams,'is_team_session',side_effect=lambda sid: sid==team_sid), \
+             patch.object(teams,'get_team_session',return_value={'state':{'status':'completed'}}), \
+             patch.object(team_orchestrator,'is_team_run_active',return_value=False), \
+             patch.object(team_orchestrator,'start_team_turn',return_value='http-photo-8-team') as start_team:
+            st,raw=self.call(f'/api/sessions/{team_sid}/followup','POST',
+                {'prompt':'协同八图','image_ids':team_ids[:8],'client_request_id':'http-photo-8-team'})
+            self.assertEqual(st,202,raw)
+            start_team.assert_called_once()
+            self.assertEqual(len(start_team.call_args.kwargs['image_ids']),8)
+            self.assertEqual(len(start_team.call_args.kwargs['image_paths']),8)
+
+            st,raw=self.call(f'/api/sessions/{team_sid}/followup','POST',
+                {'prompt':'协同九图','image_ids':team_ids,'client_request_id':'http-photo-9-team'})
+            self.assertEqual(st,400,raw)
+            self.assertEqual(json.loads(raw)['error'],'单次最多附 8 张图片')
+
+            st,raw=self.call(f'/api/sessions/{team_sid}/followup','POST',
+                {'prompt':'协同重复图','image_ids':[team_ids[0],team_ids[0]],'client_request_id':'http-photo-dup-team'})
+            self.assertEqual(st,400,raw)
+            self.assertEqual(json.loads(raw)['error'],'图片参数格式无效')
 
     def test_preview_frame_root_and_nested_paths(self):
         from tatai.web import auth as web_auth

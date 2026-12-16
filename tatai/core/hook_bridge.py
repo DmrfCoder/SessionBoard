@@ -10,14 +10,16 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import sys
 from time import monotonic, sleep
+from uuid import uuid4
 
 import cli_continuations
 import followup_outbox
 import session_hosts
 
-from tatai.core import archive_bridge, teams
+from tatai.core import archive_bridge, hook_protocol, teams
 from tatai.core.write_attribution import is_readonly_shell_command
 
 INITIAL_ENTRY_TIMEOUT = 5.0
@@ -25,17 +27,20 @@ ENTRY_TIMEOUT = 1.2
 BLOCKING_TIMEOUT = 1.5
 JIT_ENTRY_TIMEOUT = 1.0
 
-_PROMPT_ENTRY_EVENTS = frozenset({'UserPromptSubmit', 'PreInvocation'})
+_PROMPT_ENTRY_EVENTS = hook_protocol.PROMPT_ENTRY_EVENTS
+_QUESTION_ANSWERED = hook_protocol.EVENT_QUESTION_ANSWERED
+_V2_FIELDS = frozenset({'protocol_version', 'event_id', 'turn', 'user_input', 'workspace', 'team',
+                        'assistant_output', 'question_reply'})
 _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
 _TURN_FIELDS = ('turn_id', 'prompt_id', 'execution_num')
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
-_EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt'}
+_EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt', _QUESTION_ANSWERED}
 _GUARD_LIMIT = 512
 _DIAGNOSTIC_LIMIT = 512
 _CONTEXT_LIMIT = 16000
 _FIELDS = (
     'cwd', 'prompt', 'tool_name', 'tool_input', 'last_assistant_message',
-    'model', 'transcript_path', 'source', 'tool_use_id', 'tool_call_id', 'step_idx',
+    'model', 'transcript_path', 'source', 'tool_use_id', 'tool_call_id', 'step_idx', 'tool_response',
 )
 _FILE_MUTATING_TOOLS = frozenset({
     'applypatch', 'edit', 'editfile', 'multiedit', 'notebookedit', 'write',
@@ -268,6 +273,59 @@ def _root_native_candidates(provider, host_root, *, turn_native, root_task_nativ
             yield row.get('native_session_id')
 
 
+def _workspace_payload(board, event, payload, task_cwd):
+    from tatai import paths
+    from tatai.web.handlers import worktree
+
+    workspace = {'cwd': task_cwd or payload['cwd'], 'mode': 'direct'}
+    store = getattr(board, '__dict__', {}).get('worktree_store')
+    if store is None and not (paths.DATA_DIR / 'board-state.sqlite3').is_file():
+        return workspace
+    ids = (payload['session_id'], payload['host_session_id'], payload['root_session_id'])
+    launch_id = event.get('launch_id')
+    try:
+        record = worktree.bound_worktree(board, *ids, launch_id=launch_id)
+        readonly_root = worktree.main_readonly_root(board, *ids, launch_id)
+    except (OSError, sqlite3.DatabaseError):
+        return workspace
+    if record:
+        workspace.update({field: record.get(field) for field in ('repo_root', 'worktree_path', 'branch_name', 'managed_by_tower')})
+        workspace['mode'] = 'worktree'
+    if readonly_root:
+        workspace.update(mode='main_readonly', repo_root=readonly_root)
+    return workspace
+
+
+def _turn_payload(board, event, provider, host_root):
+    key = (provider, host_root, event['session_id']) if event.get('subagent') else (provider, host_root)
+    tracker = hook_protocol.turn_state_tracker(board)
+    name = event['hook_event_name']
+    raw = event.get('protocol_prompt')
+    if not isinstance(raw, str):
+        raw = event.get('prompt')
+    with board.lock:
+        previous = tracker.current_user_input(key)
+        intent = None
+        if name in _PROMPT_ENTRY_EVENTS and not event.get('_legacy_question_reply'):
+            user_input, intent = hook_protocol.resolve_user_input(board, event, host_root=host_root, raw_prompt_text=raw)
+            if event.get('entry_policy_degraded') is True and previous is not None:
+                user_input = previous
+            turn = tracker.observe_prompt(key, provider=provider, event=event, user_input=user_input)
+            if previous is not None and turn['phase'] == 'continuation':
+                user_input = previous
+        elif name == _QUESTION_ANSWERED or event.get('_legacy_question_reply'):
+            user_input, _ = hook_protocol.resolve_user_input(board, event, host_root=host_root, raw_prompt_text='')
+            turn = tracker.current_turn(key, event=event, phase_override='question_answer')
+            turn['is_human_input'] = user_input['is_human']
+        else:
+            user_input = previous
+            if name == 'Interrupt' or (name == 'Stop' and event.get('fully_idle') is not False):
+                turn = tracker.close_turn(key, event=event, interrupted=name == 'Interrupt')
+            else:
+                turn = tracker.current_turn(key, event=event)
+    return turn, user_input, intent
+
+
 def _payload(board, event, provider, host_root):
     sid = event['session_id']
     team_root = (
@@ -357,6 +415,7 @@ def _payload(board, event, provider, host_root):
             permission = role_spec.get('permission_mode')
     with board.lock:
         task = board.sessions.get(host_root) or {}
+        task_cwd = task.get('cwd')
         followup = getattr(board, 'followups', {}).get(host_root) or {}
         native_id = event.get('native_session_id') or task.get('native_session_id') or sid
         root_task_native = task.get('native_session_id')
@@ -367,12 +426,17 @@ def _payload(board, event, provider, host_root):
             followup.get('client_request_id') if active else None
         )
         payload = {name: event.get(name) for name in _FIELDS}
-        payload['cwd'] = payload['cwd'] or task.get('cwd')
+        payload['cwd'] = payload['cwd'] or task_cwd
         payload['model'] = payload['model'] or task.get('model')
         workflow_read_only = (
             followup.get('workflow_read_only')
             and followup.get('status') in {'starting', 'running', 'needs_approval'}
         )
+    if event['hook_event_name'] in _PROMPT_ENTRY_EVENTS and isinstance(payload['prompt'], str) and payload['prompt']:
+        payload['prompt'] = hook_protocol.strip_hook_worktree_prefixes(payload['prompt'])
+    payload['tool_response'] = (
+        hook_protocol.bounded_tool_response(payload['tool_response']) if event['hook_event_name'] == 'PostToolUse' else None
+    )
     workflow_read_only = workflow_read_only or any(
         event.get(flag) is True for flag in ('enforce_workflow_read_only', 'workflow_read_only')
     )
@@ -442,6 +506,27 @@ def _payload(board, event, provider, host_root):
             'snapshot_step': recovery['snapshot']['step_index'] if recovery['snapshot'] else None,
             'latest_goal_at': recovery['latest_goal_at'],
         }
+    turn, user_input, intent = _turn_payload(board, event, provider, host_root)
+    team_payload = None
+    if team:
+        team_payload = dict(
+            root_session_id=team_root, mode=config.get('mode'), role_id=role_id,
+            role_mention=(role_spec or {}).get('mention'), is_coordinator=coordinator,
+            permission_mode=permission or (role_spec or {}).get('permission_mode'),
+            archive_mode=payload.get('archive_mode'), turn_read_only=team_turn_read_only,
+            worker_read_only=payload['team_worker_read_only'], role_read_only=payload['team_role_read_only'],
+        )
+    if intent and isinstance(intent.get('team_meta'), dict):
+        team_payload = dict(intent['team_meta'], **(team_payload or {}))
+    assistant = None
+    if payload['last_assistant_message'] is not None or payload['tool_response'] is not None:
+        assistant = dict(text=payload['last_assistant_message'], tool_response=payload['tool_response'], model=payload['model'])
+    payload.update(
+        protocol_version=hook_protocol.PROTOCOL_VERSION, event_id=event.get('event_id') or uuid4().hex,
+        turn=turn, user_input=user_input, workspace=_workspace_payload(board, event, payload, task_cwd),
+        team=team_payload, assistant_output=assistant,
+        question_reply=event.get('question_reply') or (intent or {}).get('question_reply'),
+    )
     return payload
 
 
@@ -775,67 +860,103 @@ def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id,
     return request_policy(board, probe_event)
 
 
-def notify_codex_sync_question_answer(board, session_id, question_group, cleaned_answers) -> dict:
-    """Forward a synchronous Codex `request_user_input` answer to prompt-entry hooks before resuming the tool call."""
-    if not session_id or not isinstance(question_group, dict) or not isinstance(cleaned_answers, dict):
-        return {}
-    if question_group.get('kind') == 'async':
-        return {}
-    questions = question_group.get('questions') or []
+def _legacy_question_prompt(questions, answers):
     replies = []
     for item in questions:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get('id') not in answers:
             continue
-        qid = item.get('id')
-        if qid not in cleaned_answers:
-            continue
-        raw_val = cleaned_answers[qid]
-        ans_text = ', '.join(str(x) for x in raw_val) if isinstance(raw_val, list) else str(raw_val)
-        replies.append({
-            'questionItemId': qid,
-            'question': item.get('question') or '',
-            'answer': ans_text,
-        })
+        qid = item['id']
+        value = answers[qid]
+        replies.append({'questionItemId': qid, 'question': item.get('question') or '',
+                        'answer': ', '.join(str(x) for x in value) if isinstance(value, list) else str(value)})
     if not replies:
+        return None
+    return '<send_user_message_question_reply>\n' + json.dumps(replies, ensure_ascii=False) + '\n</send_user_message_question_reply>'
+
+
+def notify_question_answered(board, session_id, question_group, cleaned_answers, *, provider=None,
+                             delivery_channel, source='board') -> dict:
+    """Synchronously report a structured question receipt through the policy bridge."""
+    if _hook_bridge_disabled() or not session_id or not isinstance(question_group, dict) or not isinstance(cleaned_answers, dict):
         return {}
-    reply_prompt = (
-        '<send_user_message_question_reply>\n'
-        + json.dumps(replies, ensure_ascii=False)
-        + '\n</send_user_message_question_reply>'
+    questions = question_group.get('questions') or []
+    answer = hook_protocol.build_question_reply(
+        question_group.get('id'), questions, cleaned_answers, delivery_channel, source=source,
     )
+    if not answer['answers']:
+        return {}
     with board.lock:
         task = dict(board.sessions.get(session_id) or {})
+    provider = provider or task.get('provider') or 'codex'
+    question_id = answer['question_id']
+    host_turn_id = question_group.get('turn_id')
+    identity = [provider, session_id, host_turn_id, question_id, answer['canonical_key']]
     event = {
-        'hook_event_name': 'UserPromptSubmit',
-        'provider': 'codex',
+        'hook_event_name': _QUESTION_ANSWERED,
+        'event_id': hook_protocol.prompt_fingerprint(json.dumps(identity)) if question_id else uuid4().hex,
+        'provider': provider,
         'session_id': session_id,
         'native_session_id': task.get('native_session_id') or session_id,
-        'prompt': reply_prompt,
+        'source': source,
+        'input_kind': 'question_answer',
+        'question_reply': answer,
         'cwd': task.get('cwd'),
-        'turn_id': question_group.get('turn_id'),
+        'turn_id': host_turn_id,
     }
-    try:
-        return request_policy(board, event)
-    except Exception:
+    extensions = archive_bridge.hook_extensions()
+    result = {}
+    if any(extension.supports_question_answered() for extension in extensions):
+        try:
+            result = request_policy(board, event)
+        except Exception:
+            pass  # A notification failure cannot invalidate the host answer.
+    if provider == 'codex' and delivery_channel == 'app_server_sync' and any(
+        extension.handles('UserPromptSubmit') and not extension.supports_question_answered() for extension in extensions
+    ):
+        prompt = _legacy_question_prompt(questions, cleaned_answers)
+        if prompt:
+            try:
+                legacy_result = request_policy(board, dict(
+                    event, hook_event_name='UserPromptSubmit', prompt=prompt, _legacy_question_reply=True,
+                ))
+                return legacy_result or result
+            except Exception:
+                pass
+    return result
+
+
+def notify_codex_sync_question_answer(board, session_id, question_group, cleaned_answers, *, source='board') -> dict:
+    """Compatibility entry point for synchronous Codex answers."""
+    if not isinstance(question_group, dict) or question_group.get('kind') == 'async':
         return {}
+    return notify_question_answered(board, session_id, question_group, cleaned_answers,
+                                    provider='codex', delivery_channel='app_server_sync', source=source)
 
 
-def answer_codex_bridge_question(board, session_id, bridge, payload):
-    """Answer a Codex AppServerBridge question and sync blocking answers to prompt-entry hooks first."""
+def answer_codex_bridge_question(board, session_id, bridge, payload, *, source='board', receipt_answers=None):
+    """Observe both the blocking tool reply and asynchronous steer of an App Server question."""
     fn = bridge.answer_question
     try:
         import inspect
         accepts_cb = 'before_sync_reply' in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         accepts_cb = False
-    if accepts_cb:
-        return fn(
-            payload,
-            before_sync_reply=lambda group, cleaned: notify_codex_sync_question_answer(
-                board, session_id, group, cleaned,
-            ),
-        )
-    return fn(payload)
+    read_pending = getattr(bridge, 'pending_questions', None)
+    group = None
+    if callable(read_pending) and isinstance(payload, dict):
+        try:
+            group = next((g for g in read_pending() if g.get('id') == payload.get('question_id')), None)
+        except Exception:
+            pass  # The bridge still owns validation and settlement.
+    result = fn(payload, before_sync_reply=lambda question, answers: notify_codex_sync_question_answer(
+        board, session_id, question, answers if receipt_answers is None else receipt_answers, source=source,
+    )) if accepts_cb else fn(payload)
+    if group and isinstance(result, dict) and result.get('ok') is True:
+        channel = 'app_server_async' if group.get('kind') == 'async' else 'codex_app_native' if not accepts_cb else None
+        if channel:
+            answers = payload.get('answers') if receipt_answers is None else receipt_answers
+            notify_question_answered(board, session_id, group, answers, provider='codex', delivery_channel=channel, source=source)
+    return result
 
 
 def _dictionary(value):
@@ -906,6 +1027,8 @@ def mark_board_stop(board, event, stops):
 
 
 def _request_extension(extension, payload):
+    if extension.protocol_version < hook_protocol.PROTOCOL_VERSION and payload.get('hook_event_name') != _QUESTION_ANSWERED:
+        payload = {key: value for key, value in payload.items() if key not in _V2_FIELDS}
     timeout = payload['client_timeout_ms'] / 1000
     start = monotonic()
     options = {'disabled': False, 'extension': extension}
@@ -1086,6 +1209,11 @@ def _recover_entry(board, extension, request, guard, generation):
     return []
 
 
+def _recovery_turn(payload):
+    is_human = bool((payload['user_input'] or {}).get('is_human'))
+    return dict(payload['turn'], phase='recovery', is_new_user_turn=is_human, is_human_input=is_human)
+
+
 def request_policy(board, event, *, require_response=False):
     """Apply local read-only rules and evaluate the subscribed extension policies."""
     name = event['hook_event_name']
@@ -1101,6 +1229,9 @@ def request_policy(board, event, *, require_response=False):
     disabled = _hook_bridge_disabled()
     extensions = [extension for extension in archive_bridge.hook_extensions()
                   if 'hook_policy' in extension.capabilities] if not disabled else []
+    if event.get('_legacy_question_reply'):
+        extensions = [extension for extension in extensions if not extension.supports_question_answered()]
+    payload = _payload(board, event, *key[:2])
     if name == 'PostToolUse':
         with board.lock:
             for extension in extensions:
@@ -1108,7 +1239,6 @@ def request_policy(board, event, *, require_response=False):
         # Only registered extensions subscribed to this event need an HTTP request.
         if not any(extension.id is not None and extension.handles(name) for extension in extensions):
             return {}
-    payload = _payload(board, event, *key[:2])
     is_deploy = _is_worktree_deploy_session(
         board,
         (
@@ -1121,6 +1251,8 @@ def request_policy(board, event, *, require_response=False):
     )
     if is_deploy:
         payload['archive_mode'] = 'skip_context'
+        if payload['team'] is not None:
+            payload['team']['archive_mode'] = 'skip_context'
     read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
     worker_read_only = payload['team_worker_read_only'] or payload['team_role_read_only']
     enforce = require_response or read_only or worker_read_only or event.get('enforce') is True
@@ -1138,7 +1270,7 @@ def request_policy(board, event, *, require_response=False):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
     enforce = bool(enforce or local_block or fail_closed)
-    prompt_entry = name in _PROMPT_ENTRY_EVENTS
+    prompt_entry = name in _PROMPT_ENTRY_EVENTS and not event.get('_legacy_question_reply')
     jit_event = _prompt_entry_event(payload['provider'])
     allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy
     calls = []
@@ -1162,6 +1294,8 @@ def request_policy(board, event, *, require_response=False):
                     payload, hook_event_name=jit_event, entry_policy_degraded=True,
                     prompt=guard.entry_retry_prompt or payload['prompt'], tool_name=None, tool_input=None,
                     last_assistant_message=None, tool_use_id=None, tool_call_id=None, step_idx=None,
+                    tool_response=None, assistant_output=None,
+                    event_id=uuid4().hex, turn=_recovery_turn(payload),
                     client_timeout_ms=int(round(min(JIT_ENTRY_TIMEOUT, INITIAL_ENTRY_TIMEOUT) * 1000)),
                 )
             if subscribed or jit_request is not None:
@@ -1187,6 +1321,8 @@ def request_policy(board, event, *, require_response=False):
                 )
             ):
                 request['entry_policy_degraded'] = True
+                if prompt_entry:
+                    request['turn'] = _recovery_turn(payload)
         transport = _transport_result(_request_extension(extension, request))
         with board.lock:
             same_turn = guard.entry_generation == generation

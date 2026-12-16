@@ -69,6 +69,7 @@ function sessionTeamStateSignature(team) {
   if (!team?.enabled) return '';
   return JSON.stringify([
     team.preset_id, team.name, team.mode, team.coordinator_role, team.entry_role,
+    team.sticky_role_id, team.sticky_role_mention, team.default_role,
     team.status, team.phase_label, team.active_role_id, team.active_role_name, team.active_role_host,
     team.active_harness, team.active_task_brief, team.active_worker_sid, team.active_roles || [],
     Boolean(team.active_probe), team.active_probe?.ticks, team.active_probe?.label,
@@ -2942,9 +2943,18 @@ function renderTeamMentionBar(task) {
     return;
   }
   bar.hidden = false;
+  const dynamic = task.team.mode !== 'pipeline';
+  const roles = task.team.roles.filter(r => r.enabled !== false && teamRoleMention(r));
+  const matchMention = value => value ? roles.find(r => teamRoleMention(r) === normalizeTeamMention(value)) : null;
+  const stickyRole = dynamic && Boolean(task.team.sticky_role_id)
+    ? roles.find(r => r.id === task.team.sticky_role_id) || matchMention(task.team.sticky_role_mention)
+    : null;
+  const defaultRole = dynamic ? stickyRole || matchMention(task.team.default_role) ||
+    matchMention(task.team.entry_role) || matchMention(task.team.coordinator_role) : null;
   const hint = document.createElement('span');
   hint.className = 'team-mention-hint';
   hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（输入 @ 或点击插入）：' : '协同成员（输入 @ 或点击插入）：';
+  if (stickyRole) hint.textContent = `当前默认 @${teamRoleMention(stickyRole)}（点击 @ 可切换）：`;
   bar.replaceChildren(hint);
 
   for (const r of task.team.roles) {
@@ -2959,6 +2969,15 @@ function renderTeamMentionBar(task) {
     if (r.host) chip.append(hostIcon(r.host));
     chip.append(document.createTextNode(`@${mention} ${name}`));
     appendTeamLevelBadge(chip, r.level);
+    if (r === defaultRole) {
+      chip.dataset.defaultTarget = 'true';
+      if (stickyRole) chip.dataset.stickyTarget = 'true';
+      const badge = document.createElement('span');
+      badge.className = 'team-mention-default-badge';
+      badge.textContent = stickyRole ? '当前默认' : '默认';
+      chip.append(badge);
+      chip.title += stickyRole ? '\n当前默认处理角色，点击其他 @ 角色可切换' : '\n默认处理角色';
+    }
     chip.addEventListener('mousedown', (ev) => { ev.preventDefault(); });
     chip.addEventListener('click', () => {
       const input = $('prompt');
