@@ -225,6 +225,9 @@
   #shell.mobile-detail.mobile-chrome-ready #composer-area:not(.mobile-composer-tools-open) .composer-toolbar:has(.followup-state.error,#retry-turn-btn:not([hidden]),#reopen-question-btn:not([hidden])){
     display:flex!important;flex-wrap:nowrap;min-width:0;padding:4px 8px;overflow-wrap:anywhere
   }
+  #shell.mobile-detail.mobile-chrome-ready #composer-area:not(.mobile-composer-tools-open) .composer-toolbar:has(#carry-over-btn:not([hidden])){
+    display:flex!important;flex-wrap:nowrap;min-width:0;padding:4px 8px
+  }
   #shell.mobile-detail #composer-area:not(.mobile-composer-tools-open) .followup-state.error{flex:1 1 0}
   #shell.mobile-detail.mobile-chrome-ready #form{
     display:grid;grid-template-columns:auto auto minmax(0,1fr) auto auto;align-items:center;gap:4px 6px;padding-bottom:8px

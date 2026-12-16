@@ -5880,6 +5880,7 @@ def build_worker_prompt_with_delta(
     review_round=1,
     prior_review_findings=None,
     review_diff_truncated=False,
+    review_diff_mode=None,
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     manual_stop_notice='',
@@ -6024,18 +6025,29 @@ def build_worker_prompt_with_delta(
     )
     clean_review_diff = review_diff_context.strip() if isinstance(review_diff_context, str) else ''
     if is_review_step:
+        is_visual_reviewer = base_role_id(role_spec.get('id') or '') == 'ui-reviewer'
+        skill_guard_clause = (
+            ""
+            if is_visual_reviewer
+            else "严禁读取任何外部技能手册（`SKILL.md` 等业务技能文档）或宿主全局配置目录；"
+        )
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
             "切片审查只检查工单所列 scope 的差异与关联测试，严格锚定 git diff 改动块与直接关联用例，严禁读取无关大文件或扫全仓，"
             "沿用对应代码未变时同波全绿回归的原始回执。"
             "仅针对新发现的疑似漏洞或边界风险执行最小针对性复现验证。"
-            "严禁读取任何外部技能手册（`SKILL.md` 等业务技能文档）或宿主全局配置目录；"
+            f"{skill_guard_clause}"
             "当差异包已内置完整函数级上下文且未截断时，优先直接基于差异包与前置客观验证回执一次给出结论，严禁整文件反复分段通读或跨片读取无关文件。"
             "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
         )
+        diff_mode_norm = str(review_diff_mode or role_spec.get('review_diff_mode') or '').strip().lower()
         if review_diff_truncated:
             parts.append(
                 "差异包截断边界：严禁通读整文件源码，仅可按上方 git diff --stat 统计定向读取被截断的具体代码块（hunk）行区间。"
+            )
+        elif diff_mode_norm == 'fallback':
+            parts.append(
+                "非 Git 差异兜底边界：当前工作区未获取到 git diff（差异包仅含变更文件清单），请按工单 scope 定向读取改动文件与相关截图完成审查，严禁扫全仓。"
             )
         elif clean_review_diff:
             parts.append(

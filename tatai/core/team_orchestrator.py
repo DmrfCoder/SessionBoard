@@ -1806,8 +1806,7 @@ def _collect_review_objective_evidence(root_sid, since_seq, *, max_chars=900) ->
             or _receipts_have_failure_signal([entry])
         ):
             continue
-        _, clean_text = teams.extract_and_strip_step_status(str(entry.get('text') or ''))
-        clean_text = clean_text.strip()
+        clean_text = teams.clean_display_reply(str(entry.get('text') or '')).strip()
         if not clean_text:
             continue
         role_id = str(entry.get('role_id') or meta.get('mention') or 'worker').strip()
@@ -5318,6 +5317,7 @@ def _execute_role_attempt(
     review_round=1,
     prior_review_findings=None,
     review_diff_truncated=False,
+    review_diff_mode=None,
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     cancel_event=None,
@@ -5634,6 +5634,8 @@ def _execute_role_attempt(
         review_prompt_kw['prior_review_findings'] = prior_review_findings or None
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_truncated'):
         review_prompt_kw['review_diff_truncated'] = bool(review_diff_truncated)
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_diff_mode'):
+        review_prompt_kw['review_diff_mode'] = review_diff_mode or role.get('review_diff_mode')
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_snapshot_incremental'):
         review_prompt_kw['review_snapshot_incremental'] = bool(review_snapshot_incremental)
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'allow_probe'):
@@ -11708,6 +11710,7 @@ def _run_dynamic_flow(
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
                         review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_diff_mode=rev_ctx.get('review_diff_mode'),
                         review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
@@ -11769,6 +11772,24 @@ def _run_dynamic_flow(
                 observe_completed_wave([(step_role, brief, parallel_meta, sub_res, rev_ctx)])
                 feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=single_slice))
                 last_wave_steps = [(step_role, brief, parallel_meta, sub_res, rev_ctx)]
+                sub_status, _ = _step_status_and_progress(
+                    sub_res.get('raw_reply') or sub_res.get('clean_reply') or '',
+                    sub_res.get('reply_meta'),
+                )
+                if sub_status in {'failed', 'blocked'} and batch_end < len(delegations):
+                    skipped_labels = []
+                    for rem in delegations[batch_end:]:
+                        rem_role = rem[0]
+                        rem_pmeta = rem[6] if len(rem) > 6 and isinstance(rem[6], dict) else {}
+                        rem_mention = rem_role.get('mention') or rem_role.get('id') or 'worker'
+                        rem_slice = str(rem_pmeta.get('slice') or '').strip()
+                        skipped_labels.append(f"@{rem_mention}（{rem_slice}）" if rem_slice else f"@{rem_mention}")
+                    feedback_blocks.append(
+                        f"【串行委派已熔断】前置步骤 @{step_role['mention']} 回报状态为 `{sub_status}`，"
+                        f"已跳过后续依赖工单（{'、'.join(skipped_labels)}）并立即交回主控决策。"
+                    )
+                    pos = len(delegations)
+                    break
                 pos = batch_end
                 _maybe_append_auto_chain()
                 continue
@@ -12004,6 +12025,7 @@ def _run_dynamic_flow(
                         review_round=rev_ctx['review_round'],
                         prior_review_findings=rev_ctx['prior_review_findings'],
                         review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                        review_diff_mode=rev_ctx.get('review_diff_mode'),
                         review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),

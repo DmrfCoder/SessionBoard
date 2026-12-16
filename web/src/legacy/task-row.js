@@ -69,12 +69,25 @@ function cleanTaskTitle(task){
   return title||uiText('sidebar.untitledTask','未命名任务')
 }
 
+function compactRowContextAlert(task){
+  if(!task||task.status!=='completed'||taskRowError(task)||task.team?.enabled)return null;
+  if(typeof taskContextHealth!=='function')return null;
+  const health=taskContextHealth(task);
+  return health&&(health.level==='warning'||health.level==='danger')?health:null;
+}
+
 function compactRowUsage(task){
   if(!task||task.status!=='completed')return '';
   if(taskRowError(task))return '出错结束';
   const bits=[];
   const m=task.provider==='claude'&&typeof claudeModelName==='function'?claudeModelName(task.model):task.provider==='antigravity'&&typeof antigravityModelName==='function'?antigravityModelName(task.model):'';
   if(m&&!m.includes('默认'))bits.push(m.replace(/^Gemini\s+/,''));
+  const ctxAlert=compactRowContextAlert(task);
+  if(ctxAlert){
+    const short=typeof contextTokensShort==='function'?contextTokensShort(ctxAlert.tokens):Math.round(ctxAlert.tokens/1000)+'K';
+    bits.push('上下文 '+short+(ctxAlert.coldCache?' · 已冷':''));
+    return bits.join(' · ')
+  }
   if(Number.isFinite(task.last_turn_tokens)&&typeof compactTokens==='function')bits.push(compactTokens(task.last_turn_tokens));
   else if(Number.isFinite(task.last_turn_tokens))bits.push(String(task.last_turn_tokens)+' tok');
   if(bits.length<2&&Number.isFinite(task.last_turn_duration_ms)&&typeof durationText==='function')bits.push(durationText(task.last_turn_duration_ms));
@@ -340,9 +353,14 @@ function taskRow(task,searchHit,searchQuery){
     if(!isActionState&&compactMeta){
       const meta=document.createElement('span');
       const error=taskRowError(task);
-      meta.className='task-meta-info'+(error?' has-error':'');
+      const ctxAlert=error?null:compactRowContextAlert(task);
+      meta.className='task-meta-info'+(error?' has-error':ctxAlert?(ctxAlert.level==='danger'?' is-context-danger':' is-context-warning'):'');
       meta.textContent=compactMeta;
       if(error)meta.title=String(error);
+      else if(ctxAlert){
+        const short=typeof contextTokensShort==='function'?contextTokensShort(ctxAlert.tokens):Math.round(ctxAlert.tokens/1000)+'K';
+        meta.title='当前上下文 '+short+(ctxAlert.coldCache?'（缓存已过期，续聊将触发全量冷写）':'（上下文较高）')+'，建议进入后点击「新会话接力」';
+      }
       bottom.append(meta)
     }
   }

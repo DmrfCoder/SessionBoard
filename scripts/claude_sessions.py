@@ -569,9 +569,16 @@ def _parse_iso_ts(value):
         return None
 
 
-def _claude_context_limit(model):
+def _claude_context_limit(model, context_tokens=None):
     low = (model or '').lower()
     if '[1m]' in low or '1m' in low:
+        return 1_000_000
+    if (
+        'opus-5' in low
+        or 'fable-5' in low
+        or 'sonnet-5' in low
+        or (isinstance(context_tokens, int) and not isinstance(context_tokens, bool) and context_tokens > 200_000)
+    ):
         return 1_000_000
     return 200_000
 
@@ -650,7 +657,7 @@ def turn_metrics_summary(path):
         if norm is not None and message.get('id'):
             usage_by_id[message['id']] = norm
     result = {
-        'context_limit': _claude_context_limit(model),
+        'context_limit': _claude_context_limit(model, context_tokens),
         'compaction_count': compaction_count,
     }
     if context_tokens is not None:

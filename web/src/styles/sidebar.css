@@ -64,6 +64,8 @@
 .state-tag.done-with-meta{display:none}
 .task-meta-info{order:4;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
 .task-meta-info.has-error{color:var(--status-err)}
+.task-meta-info.is-context-warning{color:#B45309;font-weight:600}
+.task-meta-info.is-context-danger{color:#B91C1C;font-weight:600}
 .archived-tag{order:5;flex:none;border-radius:4px;background:var(--bg-muted);color:var(--text-secondary);padding:1px 5px;font-size:10px;font-weight:650}
 
 /* Floating translucent row action bar on hover/selection — never shifts or jumps metadata */

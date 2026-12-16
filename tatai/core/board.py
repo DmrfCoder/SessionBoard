@@ -1645,11 +1645,27 @@ class Board(ThreadingHTTPServer):
         if dispatch_queued_next:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
-            stats = dict(claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path))
+            stats_mod = claude_sessions if stats_provider == 'claude' else antigravity_sessions
+            stats = dict(stats_mod.turn_stats(stats_path))
+            detail_fn = getattr(stats_mod, 'turn_metrics_summary', None)
+            detail = dict(detail_fn(stats_path)) if callable(detail_fn) else {}
             if 'model' in stats:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
+            ctx_tokens = detail.get('context_tokens')
+            ctx_limit = detail.get('context_limit')
+            if isinstance(ctx_tokens, int) and not isinstance(ctx_tokens, bool) and ctx_tokens > 0:
+                stats['context_tokens'] = ctx_tokens
+                if isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+                    stats['context_limit'] = ctx_limit
+            compactions = detail.get('compaction_count')
+            if isinstance(compactions, int) and not isinstance(compactions, bool) and compactions > 0:
+                stats['compaction_count'] = compactions
+                if detail.get('last_compaction_at') is not None:
+                    stats['last_compaction_at'] = detail['last_compaction_at']
+                if 'context_limit' not in stats and isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+                    stats['context_limit'] = ctx_limit
             if stats:
                 with self.lock:
                     task = self.sessions.get(session_id)

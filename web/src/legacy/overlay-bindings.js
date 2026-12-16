@@ -391,6 +391,7 @@ document.addEventListener('click',dismissDetailMoreIfOutside,true);
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
 $('queued-toggle')?.addEventListener('click',()=>{if(typeof toggleQueuedPanelCollapsed==='function')toggleQueuedPanelCollapsed()});
 $('retry-turn-btn')?.addEventListener('click',()=>{if(typeof retryFailedTurn==='function')retryFailedTurn()});
+$('carry-over-btn')?.addEventListener('click',()=>{if(typeof carryOverToFreshSession==='function')carryOverToFreshSession()});
 $('reopen-question-btn')?.addEventListener('click',()=>{
   if($('reopen-question-btn')?.dataset?.mode==='nudge-question'){
     if(typeof nudgeMissingQuestionCard==='function')nudgeMissingQuestionCard();
