@@ -42,7 +42,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, runtime_updater, worktree_integrator
+from tatai.core import archive_bridge, hook_protocol, runtime_updater, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -1521,6 +1521,9 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         return None
     if task.get('status') != 'running' and not task.get('desktop_awaiting_question'):
         return None
+    inflight = hook_protocol.in_flight_question_registry(server)
+    if inflight.get(sid) is not None:
+        return None
     state = _board_state(server)
     fstate = _board_dict(state, 'followups').get(sid)
     if not isinstance(fstate, dict):
@@ -1533,7 +1536,12 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         if native:
             tpath = antigravity_sessions.find_transcript(native)
     pending_q = antigravity_sessions.pending_desktop_question(tpath) if tpath else None
-    if pending_q is not None and pending_q.get('step_index') == task.get('answered_desktop_question_step'):
+    # The hook may have reserved or opened the live question during the transcript read.
+    if (pending_q is not None and (
+        pending_q.get('step_index') == task.get('answered_desktop_question_step')
+        or inflight.get(sid) is not None
+        or _pending_wait_questions(state.get('antigravity_waits'), sid)
+    )):
         return None
     return pending_q
 

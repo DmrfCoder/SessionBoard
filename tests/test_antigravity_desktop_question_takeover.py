@@ -102,7 +102,8 @@ class AntigravityDesktopTakeoverTests(unittest.TestCase):
         sid, path = self.desktop_question()
         self.app_ready()
         other_question = {'question': '是否采用另一份计划？', 'options': ['好']}
-        for questions in ([other_question], QUESTIONS + [other_question]):
+        for questions in ([other_question], QUESTIONS + [other_question],
+                          [dict(QUESTIONS[0], options=['其他方案'])]):
             with self.subTest(questions=questions):
                 live_ask = {'name': 'ask_question', 'args': {'questions': questions}}
                 ticket_id = self.open_live_question(sid, path, live_ask)
@@ -111,6 +112,16 @@ class AntigravityDesktopTakeoverTests(unittest.TestCase):
                 self.assertEqual(status, 409, result)
                 self.assertIsNone(antigravity_waits(self.board).poll(ticket_id)['result'])
                 cancel.assert_not_called()
+
+    def test_same_questions_at_another_step_do_not_consume_live_wait(self):
+        sid, path = self.desktop_question()
+        self.app_ready()
+        self.board.sessions[sid]['created_by_board'] = True
+        wait = self.hook('PreToolUse', transcriptPath=str(path), toolCall=ASK, stepIdx=2)['wait']
+        with patch.object(handler, 'cancel_antigravity_invocation') as cancel:
+            self.assertEqual(self.answer(sid, 'desktop-1')[0], 409)
+        self.assertIsNone(antigravity_waits(self.board).poll(wait['ticket'])['result'])
+        cancel.assert_not_called()
 
     def test_stale_desktop_card_cannot_consume_live_wait_after_takeover_claim(self):
         sid, path = self.desktop_question()

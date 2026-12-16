@@ -59,7 +59,8 @@ from tatai.core.convergence_guard import (
     step_has_stall_signal as _step_has_stall_signal,
     step_status_and_progress as _step_status_and_progress,
 )
-from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
+from tatai.core import hook_protocol
+from tatai.core.dispatch import cli_dispatch_prompt, dispatch_antigravity_sidecar_followup, register_followup_intent
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
@@ -437,14 +438,16 @@ def _inject_team_coordinator(board, worker_sid, spec):
         bridge = (board.followups.get(worker_sid) or {}).get('bridge')
     if provider == 'antigravity':
         from tatai.hosts.antigravity.app import send_antigravity_mid_turn_followup
-        return send_antigravity_mid_turn_followup(
-            board, worker_sid, dict(spec, prompt=image_prompt(
-                spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths') or [], tool='read_file',
-            )),
-        )
+        prompt = image_prompt(spec.get('prompt') or spec.get('clean_prompt') or '',
+                              spec.get('image_paths') or [], tool='read_file')
+        prompt = antigravity_queue.delivery_text(prompt, spec['request_id'])
+        register_followup_intent(board, worker_sid, dict(spec, provider=provider, intent_source='team'), prompt)
+        return send_antigravity_mid_turn_followup(board, worker_sid, dict(spec, prompt=prompt))
     if provider == 'codex' and callable(getattr(bridge, 'steer', None)):
         try:
-            return bridge.steer(spec.get('prompt') or spec.get('clean_prompt') or '', spec.get('image_paths'))
+            prompt = spec.get('prompt') or spec.get('clean_prompt') or ''
+            register_followup_intent(board, worker_sid, dict(spec, provider=provider, intent_source='team'), prompt)
+            return bridge.steer(prompt, spec.get('image_paths'))
         except BridgeError as exc:
             raise RuntimeError(str(exc)) from exc
     raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
@@ -2826,6 +2829,32 @@ def _normalize_codex_model_effort(board, model, effort):
     return model or None, effort or None
 
 
+def _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, *, is_entry):
+    entry_intent = None
+    if is_entry:
+        _, entry_intent = hook_protocol.resolve_user_input(
+            board, {'dispatch_request_id': root_req_id}, host_root=root_sid, raw_prompt_text='',
+        )
+    input_kind = entry_intent['input_kind'] if entry_intent else 'team_internal'
+    user_input = input_kind == 'human'
+    return {
+        'intent_text': entry_intent['raw_text'] if entry_intent and input_kind in {'human', 'scheduled'} else instruction_text,
+        'input_kind': input_kind,
+        'intent_source': 'schedule' if input_kind == 'scheduled' else 'team',
+        'quote': True if entry_intent and entry_intent['quote_present'] else None,
+        'team_meta': {'user_input': user_input, 'role_id': role['id'], 'root_session_id': root_sid},
+    }
+
+
+def _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, intent):
+    return {
+        'provider': role['host'], 'clean_prompt': clean_prompt, 'image_paths': image_paths,
+        'intent_source': 'team', 'input_kind': 'team_internal',
+        'team_meta': {'user_input': False, 'role_id': role['id'], 'root_session_id': root_sid},
+        **(intent or {}),
+    }
+
+
 def _launch_or_resume_codex_worker(
     board,
     root_sid,
@@ -2839,6 +2868,7 @@ def _launch_or_resume_codex_worker(
     harness_override=None,
     codex_options=None,
     binding_role_id=None,
+    dispatch_intent=None,
 ):
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only'
@@ -2876,6 +2906,8 @@ def _launch_or_resume_codex_worker(
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or []))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     worker_sid = (existing_worker or {}).get('worker_session_id')
 
     if not worker_sid:
@@ -2960,6 +2992,7 @@ def _launch_or_resume_codex_worker(
                     'original_prompt': clean_prompt,
                     'bridge': bridge,
                 }
+            register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
             bridge.start()
             return worker_sid, baseline_count, 'app'
 
@@ -3021,6 +3054,7 @@ def _launch_or_resume_codex_worker(
                 'bridge': bridge,
             }
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid, app_model=model or None)
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         bridge.proceed.set()
         return worker_sid, 0, 'cli'
 
@@ -3053,6 +3087,7 @@ def _launch_or_resume_codex_worker(
                 'original_prompt': clean_prompt,
                 'bridge': bridge,
             }
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         bridge.start()
         return worker_sid, baseline_count, 'app'
 
@@ -3060,6 +3095,8 @@ def _launch_or_resume_codex_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+    prompt_with_imgs = cli_dispatch_prompt(board, 'codex', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_codex_followup(
         board,
         worker_sid,
@@ -3088,6 +3125,7 @@ def _launch_or_resume_claude_worker(
     *,
     harness_override=None,
     binding_role_id=None,
+    dispatch_intent=None,
 ):
     if cwd and not claude_launch.is_trusted(cwd) and not claude_launch.auto_trust_folder(cwd):
         raise RuntimeError(f'Claude 只能在个人目录下的项目中运行：{cwd}')
@@ -3105,6 +3143,8 @@ def _launch_or_resume_claude_worker(
         model, effort = None, None
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or [], tool='Read'))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     worker_sid = (existing_worker or {}).get('worker_session_id')
 
     if not worker_sid:
@@ -3199,6 +3239,7 @@ def _launch_or_resume_claude_worker(
                 'original_prompt': clean_prompt,
                 'bridge': runner,
             }
+        register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
         runner.start()
         return worker_sid, 0, 'cli'
 
@@ -3209,6 +3250,8 @@ def _launch_or_resume_claude_worker(
             wtask['worker_status'] = 'running'
         wtask_copy = dict(wtask or {})
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
+    prompt_with_imgs = cli_dispatch_prompt(board, 'claude', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_claude_followup(
         board,
         worker_sid,
@@ -3246,6 +3289,7 @@ def _launch_or_resume_antigravity_worker(
     is_coordinator=False,
     team_mode='dynamic',
     scope_paths=None,
+    dispatch_intent=None,
 ):
     from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
 
@@ -3293,6 +3337,8 @@ def _launch_or_resume_antigravity_worker(
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or [], tool='read_file'))
+    intent = _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, dispatch_intent)
+    intent['request_id'] = req_id
     record = bound_worktree(board, root_sid) if use_app else None
     worker_sid = (existing_worker or {}).get('worker_session_id')
     team_role_spec = {
@@ -3354,6 +3400,7 @@ def _launch_or_resume_antigravity_worker(
                     'excluded_conv_ids': excluded_conv_ids,
                     **({'model': model} if model else {}),
                 }
+            register_followup_intent(board, None, dict(intent, request_id=launch_req_id), envelope)
             sidecar.register_launch_request(launch_req_id, launch_id)
             if direct:
                 result = run_direct_agentapi_job(
@@ -3500,6 +3547,7 @@ def _launch_or_resume_antigravity_worker(
             if sid != root_sid and native_id:
                 schedule_hide_background_conversation(native_id, force=True)
 
+        prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
         env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=paths.DATA_DIR, port=paths.PORT)
         if _use_legacy_agy_cli():
             cmd = cli_turn_runner.build_antigravity_command(
@@ -3543,6 +3591,7 @@ def _launch_or_resume_antigravity_worker(
                 **({'team_review_scope': norm_review_scope} if norm_review_scope else {}),
                 'runner': runner,
             }
+        register_followup_intent(board, None, intent, prompt_with_imgs)
         runner.start()
         runner.session_ready.wait(timeout=15.0)
         for _ in range(20):
@@ -3594,17 +3643,16 @@ def _launch_or_resume_antigravity_worker(
     if app_followup:
         envelope = antigravity_queue.delivery_text(prompt_with_imgs, request_id=req_id)
         spec = {
+            **intent,
             'provider': 'antigravity',
             'transport': 'app_sidecar',
             'internal_team_step': True,
             'request_id': req_id,
             'prompt': envelope,
             'raw_prompt': prompt_with_imgs,
-            'clean_prompt': clean_prompt,
             'model': model,
             'effort': effort,
             'stage': None,
-            'image_paths': image_paths or [],
             **({'team_step_model': app_model} if app_model else {}),
         }
         dispatch_antigravity_sidecar_followup(board, worker_sid, spec)
@@ -3612,6 +3660,8 @@ def _launch_or_resume_antigravity_worker(
             schedule_hide_background_conversation(native, force=True)
         return worker_sid, baseline_count, 'app'
 
+    prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', worker_sid, prompt_with_imgs, req_id)
+    register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     launch_antigravity_followup(
         board,
         worker_sid,
@@ -3633,11 +3683,12 @@ def _launch_or_resume_antigravity_worker(
     return worker_sid, baseline_count, 'cli'
 
 
-def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
+def _resume_trae_coordinator(board, sid, prompt, clean_prompt, dispatch_intent):
     from trae_native_bridge import TraeNativeBridge
     baseline = len(read_raw_host_transcript(board, sid).get('messages') or [])
     request_id = f'team_{uuid.uuid4().hex[:16]}'
-    bridge = TraeNativeBridge(sid, with_reply_language(prompt), board.update_followup, request_id=request_id)
+    delivered_prompt = with_reply_language(prompt)
+    bridge = TraeNativeBridge(sid, delivered_prompt, board.update_followup, request_id=request_id)
     with board.lock:
         task = board.sessions[sid]
         task['worker_status'] = 'running'
@@ -3645,6 +3696,9 @@ def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
             'provider': 'trae', 'internal_team_step': True, 'status': 'starting', 'updated_at': time.time(),
             'client_request_id': request_id, 'original_prompt': clean_prompt, 'bridge': bridge,
         }
+    register_followup_intent(board, sid, {
+        **dispatch_intent, 'provider': 'trae', 'request_id': request_id, 'clean_prompt': clean_prompt,
+    }, delivered_prompt)
     bridge.start()
     return sid, baseline, 'app'
 
@@ -5323,6 +5377,7 @@ def _execute_role_attempt(
     mid_turn_inject_guard=None,
     initial_user_step=False,
     probe_followup_prompts=(),
+    human_dispatch=None,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     _check_step_cancellation(stop_event, cancel_event)
@@ -5644,6 +5699,14 @@ def _execute_role_attempt(
         review_prompt_kw['design_confirm_mode'] = bool(design_confirm_mode)
     if manual_stop_notice:
         review_prompt_kw.update(manual_stop_notice=manual_stop_notice, suppress_acceptance_block=post_stop_readonly_query)
+    is_entry = bool(initial_user_step or (step_index == 1 and original and instruction_text in {original, mentioned_prompt}))
+    dispatch_intent = _step_dispatch_intent(board, root_sid, role, instruction_text, root_req_id, is_entry=is_entry)
+    if human_dispatch is not None:
+        dispatch_intent.update(
+            intent_text=human_dispatch.get('intent_text', human_dispatch.get('clean_prompt', '')),
+            input_kind='human', intent_source='team', quote=human_dispatch.get('quote'),
+        )
+        dispatch_intent['team_meta']['user_input'] = True
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -5661,7 +5724,7 @@ def _execute_role_attempt(
         is_coordinator=is_coordinator,
         is_root_worker=is_root_worker,
         turn_read_only=turn_read_only,
-        user_input=step_index == 1 and bool(original) and instruction_text in {original, mentioned_prompt},
+        user_input=dispatch_intent['team_meta']['user_input'],
         verify_mode=effective_verify,
         parallel_scope_note=parallel_scope_note,
         allow_async_wait=planned_async_wait,
@@ -5882,12 +5945,12 @@ def _execute_role_attempt(
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
                     harness_override=harness_override, codex_options=codex_options,
-                    binding_role_id=binding_role_id,
+                    binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
                 )
             elif host == 'claude':
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_claude_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
-                    harness_override=harness_override, binding_role_id=binding_role_id,
+                    harness_override=harness_override, binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
                 )
             elif host == 'antigravity':
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_antigravity_worker(
@@ -5895,11 +5958,12 @@ def _execute_role_attempt(
                     harness_override=harness_override, override_app_model=override_app_model,
                     binding_role_id=binding_role_id, archive_mode=archive_mode,
                     is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
+                    dispatch_intent=dispatch_intent,
                     **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
                 )
             elif host == 'trae' and coordinated_workflow and is_coordinator:
                 worker_sid, baseline_count, actual_harness = _resume_trae_coordinator(
-                    board, existing_worker['worker_session_id'], full_prompt, instruction_text,
+                    board, existing_worker['worker_session_id'], full_prompt, instruction_text, dispatch_intent,
                 )
             else:
                 raise RuntimeError(f'不支持的角色宿主：{host}')
@@ -10353,7 +10417,7 @@ def _run_dynamic_flow(
                 role_mandates=role_mandates, root_req_id=root_req_id, stop_event=stop_event,
                 worker_executor=worker_executor, defer_terminal_commit=False, allow_terminal_mermaid=allow_mermaid,
                 turn_start_seq=turn_start_seq, state_lock=state_lock, preserve_active_roles=True,
-                slot_id=f"mid-turn:{coordinator['id']}",
+                slot_id=f"mid-turn:{coordinator['id']}", human_dispatch=spec,
             )
         except (_HarnessUnavailablePause, RuntimeError) as exc:
             unanswered_followups.append(image_prompt(question, spec.get('image_paths') or []))
@@ -12577,6 +12641,17 @@ def start_team_turn(
                 now=now,
             )
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
+        _, scheduled_intent = hook_protocol.resolve_user_input(
+            board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
+        )
+        scheduled = bool(scheduled_intent and scheduled_intent['input_kind'] == 'scheduled')
+        human = not (scheduled or is_internal_turn)
+        hook_protocol.register_dispatch_intent(
+            board, request_id=req_id, session_id=root_session_id,
+            raw_text=scheduled_intent['raw_text'] if scheduled else user_text if human else clean_text,
+            delivered_prompt=clean_text, input_kind='scheduled' if scheduled else 'human' if human else 'team_internal',
+            source='schedule' if scheduled else 'team', has_images=bool(image_paths), quote_present=quote is not None,
+        )
         board.bump_event_seq()
     except Exception as exc:
         _abort_team_start(board, root_session_id, req_id, stop_event, exc,

@@ -1219,6 +1219,14 @@ class HookBridgeTests(unittest.TestCase):
                     self.assertEqual(len(jit_calls), 1)
                     self.assertEqual(jit_calls[0]['prompt'], '原始用户请求')
                     self.assertIsNone(jit_calls[0]['tool_input'])
+                    initial = post.call_args_list[0].args[1]
+                    recovery = jit_calls[0]
+                    self.assertNotEqual(recovery['event_id'], initial['event_id'])
+                    self.assertEqual(recovery['user_input'], initial['user_input'])
+                    self.assertEqual(recovery['turn']['turn_id'], initial['turn']['turn_id'])
+                    self.assertEqual(recovery['turn']['turn_seq'], initial['turn']['turn_seq'])
+                    self.assertEqual(recovery['turn']['phase'], 'recovery')
+                    self.assertTrue(recovery['turn']['is_new_user_turn'])
                     self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
                     if provider == 'antigravity':
                         self.assertEqual(guard.pending_recovery_context, ('登记上下文',))

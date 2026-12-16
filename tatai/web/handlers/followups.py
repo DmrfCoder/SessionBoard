@@ -21,10 +21,10 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import teams
+from tatai.core import hook_bridge, teams
 from tatai.core.dispatch import (
     dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups, launch_cli_followup_spec,
-    resolve_session_confirmation,
+    register_followup_intent, resolve_session_confirmation,
 )
 from tatai.core.followup_state import (
     MAX_QUEUED_FOLLOWUPS,
@@ -152,6 +152,12 @@ def _queued_send_state(board, sid, task, state, team_state, *, team_active):
     if task.get('status') in {'completed', 'idle', 'stopped', 'failed'}:
         return 'idle', None
     return 'blocked', MID_TURN_UNSUPPORTED
+
+
+def _native_question_groups(board, session_id):
+    result = board.questions.get(session_id)
+    pending = result.get('pending') if isinstance(result, dict) else None
+    return [group for group in pending if isinstance(group, dict)] if isinstance(pending, list) else []
 
 
 def _set_waiting_followup_head(state, head):
@@ -316,7 +322,6 @@ class FollowupHandlers:
                         (q for q in pending_bridge_qs if isinstance(q, dict) and q.get('id') == req_qid),
                         pending_bridge_qs[0] if isinstance(pending_bridge_qs[0], dict) else None,
                     )
-                    from tatai.core import hook_bridge
                     result = hook_bridge.answer_codex_bridge_question(self.server, session_id, bridge, payload)
                     try:
                         teams.record_user_question_confirmation(
@@ -341,18 +346,19 @@ class FollowupHandlers:
                     raise BridgeError('此问题已回答或已过期，请刷新看板')
             matched_native_q = None
             try:
-                req_qid = payload.get('question_id') if isinstance(payload, dict) else None
-                native_res = self.server.questions.for_session(session_id)
-                native_qs = native_res.get('questions') if isinstance(native_res, dict) else []
-                if isinstance(native_qs, list) and native_qs:
-                    matched_native_q = next(
-                        (q for q in native_qs if isinstance(q, dict) and q.get('id') == req_qid),
-                        native_qs[0] if isinstance(native_qs[0], dict) else None,
-                    )
+                matched_native_q = next((
+                    group for group in _native_question_groups(self.server, session_id)
+                    if group.get('id') == payload.get('question_id') and group.get('turn_id') == payload.get('turn_id')
+                ), None)
             except Exception:
                 matched_native_q = None
             result = self.server.questions.answer(session_id, payload)
             if result.get('ok'):
+                if matched_native_q is not None:
+                    hook_bridge.notify_question_answered(
+                        self.server, session_id, matched_native_q, payload['answers'],
+                        provider='codex', delivery_channel='codex_app_native', source='board',
+                    )
                 try:
                     teams.record_user_question_confirmation(
                         session_id,
@@ -649,7 +655,7 @@ class FollowupHandlers:
                     referenced_sessions=references, now=snapshot.get('created_at'),
                 )
             update_queued_cli_followup(self.server, session_id, req_id, lambda spec: spec.update(
-                clean_prompt=cleaned, raw_prompt=req_prompt, prompt=send_prompt, referenced_sessions=references,
+                clean_prompt=cleaned, intent_text=new_prompt.strip(), raw_prompt=req_prompt, prompt=send_prompt, referenced_sessions=references,
             ))
             state = self.server.followups.get(session_id)
             if state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
@@ -752,11 +758,13 @@ class FollowupHandlers:
                 if provider == 'team':
                     result = team_orchestrator.send_team_mid_turn_followup(board, session_id, spec)
                 elif provider == 'codex':
+                    register_followup_intent(board, session_id, spec, spec['prompt'])
                     result = bridge.steer(spec['prompt'], image_paths=spec.get('image_paths'))
                 else:
                     agy_spec = spec
                     if spec.get('transport') != 'app_sidecar':
                         agy_spec = dict(spec, prompt=antigravity_queue.delivery_text(spec['prompt'], req_id))
+                    register_followup_intent(board, session_id, agy_spec, agy_spec['prompt'])
                     result = send_antigravity_mid_turn_followup(board, session_id, agy_spec)
                 if not result.get('ok'):
                     raise RuntimeError('宿主未确认收到追问')
@@ -893,6 +901,7 @@ class FollowupHandlers:
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > max_prompt:
                 raise ValueError('prompt')
             prompt = prompt.strip()
+            intent_text = prompt
             if guest_ctx:
                 prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
             quote = payload.get('quote')
@@ -1005,19 +1014,49 @@ class FollowupHandlers:
             # send a direct follow-up without pressing Stop first by answering the wait immediately.
             q_waits = antigravity_waits(self.server) if provider == 'antigravity' else claude_waits(self.server)
             pending_q = q_waits.pending(session_id, 'question') if q_waits is not None else []
+            claimed = []
             if pending_q and workflow is None:
-                direct_payload = {'__direct_followup__': question}
-                for ticket in pending_q:
-                    if q_waits.resolve(session_id, 'question', ticket['id'], direct_payload):
-                        resolved_q = True
-                if resolved_q:
-                    now_q = time.time()
-                    task['needs_input'] = False
-                    task['last_activity_at'] = now_q
-                    task['updated_at'] = now_q
-                    self.server.record_followup_request(session_id, request_id)
-                    if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
-                        self.server.set_archived(session_id, False)
+                with q_waits.lock:
+                    live_tickets = [q_waits.tickets.get(ticket['id']) for ticket in pending_q]
+                    if any(live and live.get('resolving') for live in live_tickets):
+                        self.send_json(409, {'error': '问题正在提交，请刷新看板'})
+                        return
+                    for live in live_tickets:
+                        if live and live['result'] is None and time.time() <= live['deadline']:
+                            live['resolving'] = True
+                            claimed.append(live)
+        if claimed:
+            direct_payload = {'__direct_followup__': question}
+            group_for = antigravity_queue.question_group if provider == 'antigravity' else claude_queue.question_group
+            try:
+                for ticket in claimed:
+                    group = group_for(ticket)
+                    direct_answers = {item['id']: intent_text for item in group['questions']}
+                    hook_bridge.notify_question_answered(
+                        self.server, session_id, group, direct_answers, provider=provider,
+                        delivery_channel='direct_followup', source='board',
+                    )
+                with self.server.lock:
+                    live_task = self.server.sessions.get(session_id)
+                    for ticket in claimed:
+                        if q_waits.resolve(session_id, 'question', ticket['id'], direct_payload):
+                            resolved_q = True
+                            step_index = ticket['detail'].get('step_index')
+                            if live_task is not None and provider == 'antigravity' and step_index is not None:
+                                live_task['answered_desktop_question_step'] = step_index
+                                live_task.pop('desktop_awaiting_question', None)
+                    if resolved_q:
+                        if live_task is not None:
+                            now_q = time.time()
+                            live_task.update(needs_input=False, last_activity_at=now_q, updated_at=now_q)
+                        self.server.record_followup_request(session_id, request_id)
+                        if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
+                            self.server.set_archived(session_id, False)
+            finally:
+                with self.server.lock:
+                    with q_waits.lock:
+                        for ticket in claimed:
+                            ticket.pop('resolving', None)
         if resolved_q:
             svc = getattr(self.server, '_feishu_service', None)
             if svc is not None:
@@ -1093,6 +1132,7 @@ class FollowupHandlers:
                     'prompt': sidecar_envelope,
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'intent_text': intent_text,
                     'referenced_sessions': references,
                     'quote': quote,
                     'model': None,
@@ -1162,6 +1202,7 @@ class FollowupHandlers:
                     'prompt': request_prompt,
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'intent_text': intent_text,
                     'referenced_sessions': references,
                     'quote': quote,
                     'model': model,
@@ -1243,6 +1284,7 @@ class FollowupHandlers:
             )
         if launch_now:
             if use_app_sidecar:
+                register_followup_intent(self.server, session_id, spec, sidecar_envelope)
                 if direct_app:
                     start_direct_antigravity_send(
                         self.server,
@@ -1360,6 +1402,7 @@ class FollowupHandlers:
                     raise ValueError('prompt')
                 if len(prompt) > MAX_PROMPT_CHARS:
                     raise ValueError('prompt')
+                intent_text = prompt
                 if guest_ctx and prompt:
                     prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
@@ -1394,7 +1437,7 @@ class FollowupHandlers:
                             try:
                                 request_id = team_orchestrator.start_team_turn(
                                     self.server, session_id,
-                                    prompt=effective_prompt, display_text=prompt,
+                                    prompt=effective_prompt, display_text=intent_text,
                                     user_meta={'referenced_sessions': references} if references else None,
                                     image_paths=image_paths, image_ids=image_ids, quote=quote,
                                     request_id=request_id, resume_checkpoint=resume_cp,
@@ -1414,6 +1457,7 @@ class FollowupHandlers:
                                 'request_id': request_id,
                                 'prompt': effective_prompt,
                                 'clean_prompt': prompt,
+                                'intent_text': intent_text,
                                 'referenced_sessions': references,
                                 'image_paths': [str(p) for p in image_paths],
                                 'image_ids': list(image_ids),
@@ -1546,6 +1590,7 @@ class FollowupHandlers:
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > max_prompt:
                 raise ValueError('prompt')
             prompt = prompt.strip()
+            intent_text = prompt
             if guest_ctx:
                 prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
             quote = payload.get('quote')
@@ -1676,7 +1721,7 @@ class FollowupHandlers:
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
-                self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'referenced_sessions': references, 'bridge': bridge, **workflow_policy}
+                self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'intent_text': intent_text, 'referenced_sessions': references, 'bridge': bridge, **workflow_policy}
                 self.server.record_followup_request(session_id, request_id)
                 if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
                     self.server.set_archived(session_id, False)
@@ -1697,6 +1742,10 @@ class FollowupHandlers:
                     workflow=workflow,
                     now=now,
                 )
+            register_followup_intent(self.server, session_id, {
+                'provider': 'trae', 'request_id': request_id, 'clean_prompt': intent_text,
+                'image_paths': image_paths, 'quote': quote,
+            }, request_prompt)
             bridge.start()
             public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
             self.send_json(202, {
@@ -1728,16 +1777,16 @@ class FollowupHandlers:
                 if isinstance(bpq, list) and bpq:
                     codex_bridge_ref = cand_bridge
                     codex_direct_q = bpq[0]
-            if workflow is None and codex_direct_q is None and getattr(self.server, 'questions', None) is not None:
-                try:
-                    spq_res = self.server.questions.for_session(session_id)
-                    spq = spq_res.get('questions') if isinstance(spq_res, dict) else []
-                except Exception:
-                    spq = []
-                if isinstance(spq, list) and spq:
-                    codex_direct_q = spq[0]
+        if workflow is None and codex_direct_q is None and getattr(self.server, 'questions', None) is not None:
+            try:
+                spq = _native_question_groups(self.server, session_id)
+            except (QuestionError, OSError, ValueError):
+                spq = []
+            if spq:
+                codex_direct_q = spq[0]
         if codex_direct_q is not None and isinstance(codex_direct_q, dict) and codex_direct_q.get('questions'):
-            ans_map = {str(q['id']): request_question for q in codex_direct_q['questions'] if isinstance(q, dict) and q.get('id')}
+            answer_text = request_question if codex_bridge_ref is not None else (intent_text or request_question)
+            ans_map = {str(q['id']): answer_text for q in codex_direct_q['questions'] if isinstance(q, dict) and q.get('id')}
             if ans_map:
                 ans_payload = {
                     'question_id': codex_direct_q.get('id'),
@@ -1747,7 +1796,6 @@ class FollowupHandlers:
                 }
                 try:
                     if codex_bridge_ref is not None:
-                        from tatai.core import hook_bridge
                         hook_bridge.answer_codex_bridge_question(self.server, session_id, codex_bridge_ref, ans_payload)
                         ans_ok = True
                     else:
@@ -1756,6 +1804,11 @@ class FollowupHandlers:
                 except Exception:
                     ans_ok = False
                 if ans_ok:
+                    if codex_bridge_ref is None:
+                        hook_bridge.notify_question_answered(
+                            self.server, session_id, codex_direct_q, ans_map, provider='codex',
+                            delivery_channel='codex_app_native', source='board',
+                        )
                     try:
                         teams.record_user_question_confirmation(
                             session_id,
@@ -1821,6 +1874,7 @@ class FollowupHandlers:
                 'prompt': request_prompt,
                 'raw_prompt': request_prompt,
                 'clean_prompt': prompt,
+                'intent_text': intent_text,
                 'referenced_sessions': references,
                 'quote': quote,
                 'model': model,

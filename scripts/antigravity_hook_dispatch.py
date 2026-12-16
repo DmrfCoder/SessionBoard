@@ -14,6 +14,7 @@ import threading
 import cli_continuations
 from observed_sessions import clean_model_name
 import session_hosts
+from tatai.core.hook_protocol import bounded_tool_response
 
 EVENTS = frozenset({'SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop'})
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
@@ -41,6 +42,16 @@ def clean_user_input(raw_input):
         return value[:16000] if value else None
     cleaned = cli_continuations.strip_handoff(STRIP_TAGS_RE.sub('', raw_input)).strip()
     return cleaned[:16000] if cleaned else None
+
+
+def _protocol_user_input(raw_input):
+    if not isinstance(raw_input, str):
+        return None
+    remainder = raw_input
+    while prefix := STRIP_TAGS_RE.match(remainder.lstrip()):
+        remainder = prefix.string[prefix.end():]
+    request = USER_REQUEST_RE.match(remainder.lstrip())
+    return request.group(1) if request else remainder
 
 
 def allowed_brain_roots(gemini_home=None):
@@ -177,6 +188,11 @@ def normalize(raw, *, gemini_home=None):
     tool_args = tool_call.get('args') if isinstance(tool_call.get('args'), dict) else None
     if tool_args is not None and len(json.dumps(tool_args, ensure_ascii=False)) > 256 * 1024:
         tool_args = None
+    tool_response = None
+    if name == 'PostToolUse':
+        value = next((raw[key] for key in ('toolResponse', 'toolResult', 'toolOutput', 'tool_response') if key in raw),
+                     tool_call.get('result'))
+        tool_response = bounded_tool_response(value)
     termination = _text(raw.get('terminationReason'), 80) or ''
     raw_error = _text(raw.get('error'), 500)
     error = None
@@ -216,6 +232,7 @@ def normalize(raw, *, gemini_home=None):
         'cwd': cwd,
         'model': clean_model_name(_text(raw.get('modelName'), 150)),
         'prompt': prompt,
+        'protocol_prompt': _protocol_user_input(raw.get('lastUserInput')) if name == 'PreInvocation' else None,
         'turn_id': _text(raw.get('turnId'), 100),
         'last_assistant_message': last_assistant,
         'annotation_title': ann_title,
@@ -224,6 +241,7 @@ def normalize(raw, *, gemini_home=None):
         'raw_last_user_input': _text(raw.get('lastUserInput'), 32000),
         'tool_name': tool_name,
         'tool_input': tool_args,
+        'tool_response': tool_response,
         'step_idx': step_idx,
         'invocation_num': invocation_num,
         'execution_num': execution_num,

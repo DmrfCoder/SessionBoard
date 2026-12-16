@@ -16,7 +16,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import teams
+from tatai.core import hook_protocol, teams
 from tatai.core.followup_state import (
     _is_cli_runner, _set_followup_state, pending_cli_followups, persist_queued_cli_followups,
     pop_next_cli_followup, queued_followups_list, session_busy,
@@ -34,6 +34,37 @@ from tatai.hosts.codex.turns import launch_codex_followup
 from tatai.hosts.codex.watch import retry_waiting_followups
 from tatai.hosts.origins import resolve_session_origin
 from tatai.hosts import registry as host_registry
+
+
+def register_followup_intent(board, session_id, spec, delivered_prompt):
+    """Register a prepared dispatch after its final queue and workspace wrapping."""
+    internal = spec.get('internal_worktree_task') or spec.get('internal_team_step')
+    raw_text = spec.get('intent_text', spec.get('clean_prompt'))
+    if raw_text is None:
+        raw_text = editable_prompt(delivered_prompt)
+    return hook_protocol.register_dispatch_intent(
+        board, request_id=spec.get('request_id'), session_id=session_id,
+        raw_text=raw_text,
+        delivered_prompt=delivered_prompt,
+        input_kind=spec.get('input_kind', 'system' if internal else 'human'),
+        source=spec.get('intent_source', 'board'), provider=spec['provider'],
+        has_images=bool(spec.get('image_paths')), quote_present=spec.get('quote') is not None,
+        team_meta=spec.get('team_meta'), question_reply=spec.get('question_reply'),
+    )
+
+
+def cli_dispatch_prompt(board, provider, session_id, prompt, request_id):
+    # Host launchers may prepend a handoff after registration. Keep an exact
+    # correlation ID inside that handoff; plain CLI prompts use the fingerprint.
+    leading_id = hook_protocol.extract_leading_request_id(prompt)
+    if leading_id == request_id:
+        return prompt
+    _, previous = hook_protocol.resolve_user_input(
+        board, {'provider': provider, 'cli_runner': True}, host_root=session_id, raw_prompt_text=prompt,
+    )
+    if provider == 'antigravity' or leading_id or cli_continuations.get(session_id) or previous:
+        return f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
+    return prompt
 
 
 def mark_awaiting_confirmation(session_id, restatement=''):
@@ -102,6 +133,7 @@ def resolve_session_confirmation(
             if not task or task.get('status') != 'completed' or not state or not state.get('confirmation_pending'):
                 cancel_board_request(session_id)
                 return 409, {'error': '任务状态已变化，请稍后重试'}
+            clean_prompt = state.get('intent_text', state.get('original_prompt', editable_prompt(original)))
             from trae_native_bridge import TraeNativeBridge
             bridge = TraeNativeBridge(
                 session_id,
@@ -124,6 +156,9 @@ def resolve_session_confirmation(
                 updated_at=time.time(),
             )
             board.record_followup_request(session_id, execution_request_id)
+        register_followup_intent(board, session_id, {
+            'provider': owner_provider, 'request_id': execution_request_id, 'clean_prompt': clean_prompt,
+        }, request_prompt)
         bridge.start()
         _bump_board_events(board)
         return 202, {'ok': True, 'decision': 'confirm'}
@@ -135,6 +170,7 @@ def resolve_session_confirmation(
             cancel_board_request(session_id)
             return 409, {'error': '任务状态已变化，请稍后重试'}
         task_snap = dict(task)
+        clean_prompt = state.get('intent_text', state.get('original_prompt', editable_prompt(original)))
         agy_hint = getattr(board, 'antigravity_transcripts', {}).get(session_id) if owner_provider == 'antigravity' else None
         saved_model = state.get('model')
         saved_effort = state.get('effort')
@@ -168,7 +204,7 @@ def resolve_session_confirmation(
                 'request_id': execution_request_id,
                 'prompt': envelope,
                 'raw_prompt': request_prompt,
-                'clean_prompt': editable_prompt(request_prompt),
+                'clean_prompt': clean_prompt,
                 'model': None,
                 'effort': None,
                 'stage': 'executing',
@@ -179,7 +215,7 @@ def resolve_session_confirmation(
                 'provider': owner_provider,
                 'request_id': execution_request_id,
                 'prompt': request_prompt,
-                'clean_prompt': editable_prompt(request_prompt),
+                'clean_prompt': clean_prompt,
                 'model': saved_model,
                 'effort': saved_effort,
                 'stage': 'executing',
@@ -277,6 +313,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     if not record:
         if main_readonly_root(board, session_id):
             spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
+        register_followup_intent(board, session_id, spec, spec['prompt'])
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt'], keep_worktree_context=True) or ''
@@ -285,6 +322,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
                     or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'
                     or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'} or spec.get('workflow_read_only'))
     prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
+    register_followup_intent(board, session_id, spec, prompt)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
         arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
@@ -484,6 +522,10 @@ def _launch_cli_followup_spec(board, session_id, spec):
                                         request_id=request_id, **({'continuation': True} if continuation else {}))
                 armed_at_admission = True
 
+    if provider in {'codex', 'claude', 'antigravity'}:
+        prompt = cli_dispatch_prompt(board, provider, session_id, prompt, request_id)
+        register_followup_intent(board, session_id, spec, prompt)
+
     if provider == 'codex':
         runner = launch_codex_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
@@ -585,7 +627,7 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
             # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
             prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
         team_orchestrator.start_team_turn(
-            board, sid, prompt=prompt, display_text=head.get('clean_prompt'),
+            board, sid, prompt=prompt, display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
         )

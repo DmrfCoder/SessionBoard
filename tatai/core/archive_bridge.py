@@ -22,6 +22,8 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urlencode, urlsplit
 
+from tatai.core.hook_protocol import EVENT_QUESTION_ANSWERED, PROTOCOL_VERSION
+
 DEFAULT_BACKEND_URL = 'http://127.0.0.1:50541'
 DEFAULT_TIMEOUT = 0.8
 DEFAULT_BINDING_TIMEOUT = 0.35
@@ -69,10 +71,18 @@ class HookExtension:
     policy_path: str = _POLICY_PATH
     archive_bridge_paths: dict[str, str] = field(default_factory=dict)
     events: frozenset[str] | None = None
+    protocol_version: int = 1
 
     def handles(self, event):
+        if event == EVENT_QUESTION_ANSWERED:
+            return self.supports_question_answered()
         events = _DEFAULT_POLICY_EVENTS if self.events is None else self.events
         return 'hook_policy' in self.capabilities and event in events
+
+    def supports_question_answered(self):
+        return self.id is not None and 'hook_policy' in self.capabilities and (
+            self.protocol_version >= PROTOCOL_VERSION or EVENT_QUESTION_ANSWERED in (self.events or ())
+        )
 
     def read_token(self):
         return _read_token() if self.token_file is None else _read_token(self.token_file)
@@ -167,8 +177,10 @@ def _read_extension(path):
         archive_paths = data.get('archive_bridge_paths', {})
         capabilities = data.get('capabilities')
         events = data.get('events', [])
+        version = data.get('protocol_version', 1)
         if not (
             isinstance(name, str) and type(enabled) is bool and type(priority) is int
+            and type(version) is int and version in (1, PROTOCOL_VERSION)
             and _validate_backend_url(backend) and isinstance(token, str) and token.strip()
             and _valid_route(policy_path) and isinstance(archive_paths, dict)
             and all(key in _ARCHIVE_PATHS and _valid_route(route) for key, route in archive_paths.items())
@@ -184,6 +196,7 @@ def _read_extension(path):
             backend_url=backend.rstrip('/'), token_file=token_file, policy_path=policy_path,
             capabilities=frozenset(capabilities), archive_bridge_paths=archive_paths,
             events=frozenset(events) if 'events' in data else None,
+            protocol_version=version,
         )
     except (OSError, ValueError, RuntimeError):
         return None
