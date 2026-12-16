@@ -20,7 +20,8 @@ from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                            read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
-                           read_only_shell=False, read_only_tool_denial=None):
+                           read_only_shell=False, read_only_tool_denial=None,
+                           read_only_shell_denied_message=None):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
@@ -153,6 +154,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         read_only=effective_read_only,
         read_only_tool_denial=read_only_tool_denial or (workflow_tool_denial if workflow_read_only else None),
         read_only_shell=read_only_shell,
+        read_only_shell_denied_message=read_only_shell_denied_message,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,

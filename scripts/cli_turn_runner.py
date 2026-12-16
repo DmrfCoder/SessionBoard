@@ -69,6 +69,7 @@ CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS = frozenset({
     'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'Skill', 'ToolSearch',
 })
 READ_ONLY_SHELL_DENIED = '当前为只读角色：禁止修改文件；Bash 仅放行只读查询命令（git diff/status/log/show、ls、cat、rg、grep、find 等）与测试命令，请改用只读方式核对。'
+COORDINATOR_DELEGATE_ONLY_DENIED = '架构总控角色严禁亲自修改源码、提交代码或执行写入/远程运维命令；请使用 <tower-delegate> 将编码、设计与取证任务派发给下级执行角色（如 @2-1 / @1-2 / @designer / @ops）。'
 
 _RO_PLAIN_COMMANDS = frozenset({
     'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'pwd', 'echo', 'printf', 'stat', 'file',
@@ -602,6 +603,7 @@ class CliTurnRunner:
         cancel_grace=2.5,
         read_only_tool_denial=None,
         read_only_shell=False,
+        read_only_shell_denied_message=None,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -613,6 +615,7 @@ class CliTurnRunner:
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
         self.read_only_shell = bool(read_only_shell)
+        self.read_only_shell_denied_message = read_only_shell_denied_message or READ_ONLY_SHELL_DENIED
         self.active_turn_id = turn_id or f'{provider}-{uuid.uuid4().hex[:12]}'
         self.data_dir = Path(data_dir) if data_dir else None
         self.on_change = on_change or (lambda *a, **k: None)
@@ -833,7 +836,7 @@ class CliTurnRunner:
                 self._send_control_response(
                     request_id,
                     {'behavior': 'allow', 'updatedInput': tool_input} if allowed
-                    else {'behavior': 'deny', 'message': READ_ONLY_SHELL_DENIED},
+                    else {'behavior': 'deny', 'message': self.read_only_shell_denied_message},
                 )
             except RuntimeError:
                 pass

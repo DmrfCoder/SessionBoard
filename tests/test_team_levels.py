@@ -1817,6 +1817,62 @@ class TeamLevelTests(unittest.TestCase):
         self.assertNotIn('契约一', delta)
         self.assertNotIn('契约二', delta)
 
+    def test_top_level_architect_enforces_delegate_only_guardrail(self):
+        import cli_turn_runner
+
+        board, repo = self._flow_fixture()
+        seen = []
+
+        # First-line entry (2-2) keeps direct write capability (not delegate-only)
+        self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
+        self.assertEqual(seen, [('2-2', False)])
+
+        seen.clear()
+
+        def worker(role, full_prompt, _instruction):
+            seen.append((role['id'], role.get('permission_mode'), bool(role.get('coordinator_delegate_only')), full_prompt))
+            if role['id'] == '3-1' and sum(1 for item in seen if item[0] == '3-1') == 1:
+                return ('<tower-delegate to="2-1" mode="code">实现修复</tower-delegate>', 'w-31')
+            return ('已完成', f"w-{role['id']}")
+
+        self._start_turn(board, worker, prompt='@3-1 你来完成这个任务')
+        self.assertEqual([(r, pm, d) for r, pm, d, _ in seen], [
+            ('3-1', 'write', True),
+            ('2-1', 'write', False),
+            ('3-1', 'write', True),
+        ])
+        self.assertIn('严禁亲自修改源码', seen[0][3])
+
+        # CliTurnRunner physically denies Write/Edit/git commit/ssh for delegate-only coordinator
+        responses = []
+        runner = cli_turn_runner.CliTurnRunner(
+            'claude',
+            root_session_id='w-31',
+            cwd=str(repo),
+            command=['/bin/claude'],
+            env={},
+            target_native_id='n-31',
+            clean_prompt='@3-1 你来完成这个任务',
+            read_only=True,
+            read_only_shell=True,
+            read_only_shell_denied_message=cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED,
+        )
+        runner._send_control_response = lambda req_id, body: responses.append((req_id, body))
+        for idx, (tool, inp) in enumerate([
+            ('Read', {'file_path': 'a.py'}),
+            ('Bash', {'command': 'git status'}),
+            ('Write', {'file_path': 'a.py', 'content': 'x'}),
+            ('Edit', {'file_path': 'a.py', 'old_string': 'a', 'new_string': 'b'}),
+            ('Bash', {'command': 'git commit -m test'}),
+            ('Bash', {'command': 'ssh prod ls'}),
+        ]):
+            runner._handle_can_use_tool(f'r{idx}', {'tool_name': tool, 'input': inp})
+        self.assertEqual(responses[0][1]['behavior'], 'allow')
+        self.assertEqual(responses[1][1]['behavior'], 'allow')
+        for denied_idx in (2, 3, 4, 5):
+            self.assertEqual(responses[denied_idx][1]['behavior'], 'deny')
+            self.assertEqual(responses[denied_idx][1]['message'], cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED)
+
 
 if __name__ == '__main__':
     unittest.main()
