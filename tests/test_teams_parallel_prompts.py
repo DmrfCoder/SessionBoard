@@ -263,15 +263,15 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         sid = 'p-prompt-001'
         teams.enable_team_session(sid, cfg, data_dir=self.data)
 
-        # Coordinator prompt documents slice/scope/parallel without worktree
+        # Delegation stays in the shared workspace. Probe restrictions are a separate protocol.
         p_lead, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, by_id['lead'], '拆分多需求', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        proto = p_lead.split('委派协议')[1]
+        proto = p_lead.split('主控拆解与委派协议', 1)[1].split('\n\n', 1)[0]
         self.assertIn('slice="简短需求名"', proto)
         self.assertIn('scope="路径1,路径2"', proto)
         self.assertIn('parallel="false"', proto)
-        self.assertNotIn('worktree', p_lead.lower())
+        self.assertNotIn('worktree', proto.lower())
 
         # Parallel coder receives parallel_scope_note before instruction and strips cleanly
         p_coder, _ = teams.build_worker_prompt_with_delta(
@@ -808,7 +808,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                 dict(by_id['3-1'], id='lead-arch', mention='lead-arch'),
                 dict(by_id['2-2'], id='triage-lead', mention='triage-lead'),
                 dict(by_id['2-1'], id='senior-dev', mention='senior-dev'),
-                dict(by_id['1-2'], id='researcher', mention='scout'),
+                dict(by_id['1-2'], id='support-dev', mention='scout'),
             ],
         }
         p_custom, _ = teams.build_worker_prompt_with_delta(
@@ -817,6 +817,15 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertIn('收到 @triage-lead 升级交棒或点名后', p_custom)
         self.assertIn('@senior-dev 编码分片', p_custom)
         self.assertIn('@scout mode="research" 分片调研', p_custom)
+        self.assertIn('@triage-lead 仅做局部只读调研', p_custom)
+        p_custom_first, _ = teams.build_worker_prompt_with_delta(
+            sid, custom_cfg, custom_cfg['roles'][1], '处理首接请求',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn('方案与大改必升 @lead-arch', p_custom_first)
+        self.assertIn('<tower-delegate to="lead-arch" escalate="true">', p_custom_first)
+        self.assertIn('查证派 @scout', p_custom_first)
+        self.assertIn('派 @senior-dev 单路编码', p_custom_first)
 
     def test_v8_upfront_evidence_and_compact_review_prompts(self):
         tiered = teams.tiered_dev_preset()
@@ -993,10 +1002,10 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
 
-        # Flat-first B-tier ownership without over-escalation contradiction
-        self.assertIn('B 档不升级', p_first)
-        self.assertIn('多文件修 Bug 或拆并行编码禁升', p_first)
-        self.assertNotIn('可拆 ≥2 路并行编码切片', p_first)
+        self.assertIn('快通道闭环', p_first)
+        self.assertIn('方案与大改必升 @3-1', p_first)
+        self.assertIn('跨模块或需 ≥2 路并行编码', p_first)
+        self.assertNotIn('B 档不升级', p_first)
         self.assertNotIn('四象限', p_first)
 
         # All coordinators enforce Option B + async review, pure-test re-review skip, and anti-blind-rerun (once without bloat)

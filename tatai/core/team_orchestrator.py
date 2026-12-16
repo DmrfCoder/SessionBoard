@@ -45,8 +45,10 @@ from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anc
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
+    _EVIDENCE_CANDIDATE_RE,
     _FAILURE_SIGNAL_RE,
     _PASSING_VERIFICATION_RE,
+    _TOWER_TRACE_TAG_RE,
     _without_ephemeral_doc_fetch_changes,
     extract_failure_signature,
     external_progress_fingerprint as _external_progress_fingerprint,
@@ -6181,8 +6183,9 @@ def _execute_role_attempt(
             delegations = allowed
     elif delegations:
         delegations = [item for item in delegations if not item[7].get('escalate')]
+    frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
-        if spec_text:
+        if spec_text and not frontline:
             teams.append_ledger_entry(
                 root_sid,
                 'spec',
@@ -6380,10 +6383,15 @@ def _execute_role_attempt(
     if not defer_commit and not blocked_escalation_draft and not defer_handoff and not (
         defer_terminal_commit and terminal_reply
     ):
-        _commit_role_reply(
-            board, root_sid, role, result, clear_active_worker=not update_slot,
-            allow_mermaid=allow_terminal_mermaid or not terminal_reply,
-        )
+        if (frontline and dynamic_controller and defer_terminal_commit and not turn_read_only
+                and state.get('active_internal_worktree_task') != 'resolve_conflict'):
+            # The dynamic controller must evaluate the whole wave before exposing its draft.
+            result['frontline_reply_deferred'] = True
+        else:
+            _commit_role_reply(
+                board, root_sid, role, result, clear_active_worker=not update_slot,
+                allow_mermaid=allow_terminal_mermaid or not terminal_reply,
+            )
     if worker_sid == root_sid and not callable(worker_executor):
         # The live transcript must keep its final phase until the reply is in the ledger.
         now_reset = time.time()
@@ -6793,6 +6801,14 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
             meta={'kind': 'design_confirm_dismissed', 'checkpoint_id': cp.get('checkpoint_id')},
         )
         coord_rid = cp.get('design_coordinator_role_id') or cp.get('dynamic_coordinator_role_id')
+        cfg = info['config']
+        proposal_owner = (
+            {'sticky_role_id': coord_rid}
+            if cfg.get('mode') != 'pipeline' and not cp.get('workflow_turn_id')
+            and coord_rid != teams.entry_role_id(cfg)
+            and any(r['id'] == coord_rid and r.get('enabled', True) for r in teams.active_roles(cfg))
+            else {}
+        )
         teams.update_team_state(
             root_sid,
             status='idle',
@@ -6806,6 +6822,7 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
             last_error=None,
             last_turn_was_proposal=True,
             **({'last_design_coordinator_role_id': coord_rid} if coord_rid else {}),
+            **proposal_owner,
         )
         now = time.time()
         _settle_team_board_session(board, root_sid, now=now, event='team_design_dismissed', unread=False)
@@ -10694,7 +10711,34 @@ def _run_dynamic_flow(
                 _normalize_delegation_tuple(item, include_routing=True)
                 for item in (res['delegations'] or [])
             ]
-            if not delegations:
+            auto_escalation_reason = ''
+            if (
+                effective_allow_escalation and entry_id != coord_id and current_role['id'] == entry_id
+                and not initial_state.get('turn_read_only')
+                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+                and not any(item[7].get('escalate') for item in delegations)
+            ):
+                mutating_delegations = []
+                for target, brief, _, _, _, _, parallel_meta, routing in delegations:
+                    if _is_mutating_delegation(target, routing, brief):
+                        mutating_delegations.append({
+                            'role_id': target['id'],
+                            'role_level': routing.get('level') or target.get('level'),
+                            'action_mode': teams.normalize_action_mode(routing.get('action_mode') or target.get('action_mode')),
+                            'scope_paths': _extract_micro_code_scope_paths(parallel_meta, brief),
+                        })
+                escalate, esc_code, esc_message = team_policy.should_auto_escalate_frontline_step(
+                    has_spec=bool(res.get('spec_text')),
+                    design_confirm_requested=bool(res.get('design_confirm_requested')),
+                    mutating_delegations=mutating_delegations,
+                    prior_written_files=turn_written_files,
+                    gate_rejects=gate_rejects,
+                )
+                if escalate:
+                    auto_escalation_reason = esc_code
+            if res.get('frontline_reply_deferred') and not auto_escalation_reason:
+                _commit_role_reply(board, root_sid, current_role, res, clear_active_worker=True)
+            if not delegations and not auto_escalation_reason:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
                 handoff_directive = res.get('async_handoff')
                 if (res['seq'] is None and current_role['id'] in {coord_id, entry_id}
@@ -10878,6 +10922,9 @@ def _run_dynamic_flow(
                         root_sid,
                         last_turn_was_proposal=True,
                         last_design_coordinator_role_id=current_role['id'],
+                        **({'sticky_role_id': current_role['id']}
+                           if current_role['id'] != entry_id and team_cfg.get('mode') != 'pipeline'
+                           and not coordinated_workflow else {}),
                     )
                     return 'completed'
                 async_review_launched_sig = _maybe_schedule_async_code_review(
@@ -10955,7 +11002,7 @@ def _run_dynamic_flow(
                 continue
             probe_rejections = 0
             if (
-                isinstance(res, dict)
+                not auto_escalation_reason
                 and res.get('design_confirm_requested')
                 and not design_confirmed_by_checkpoint
                 and not initial_state.get('turn_read_only')
@@ -10963,16 +11010,22 @@ def _run_dynamic_flow(
                 design_confirmation_required = True
                 design_confirmed = False
                 design_gate_reason = design_gate_reason or 'explicit_confirm_design'
-            delegations = _expand_oversized_review_delegations(
-                delegations,
-                root_sid=root_sid,
-                turn_start_seq=turn_start_seq,
-                cwd=gate_cwd,
-                turn_start_head=turn_start_head,
-                review_history=review_history,
-                write_role_ids=write_role_ids,
-            )
-            target, brief, *_, routing = delegations[0]
+            if auto_escalation_reason:
+                target, brief = roles_by_id[coord_id], esc_message
+                routing = {'escalate': True}
+                if auto_escalation_reason == 'frontline_design_confirm':
+                    routing.update(confirm_design=True, escalation_reason=auto_escalation_reason)
+            else:
+                delegations = _expand_oversized_review_delegations(
+                    delegations,
+                    root_sid=root_sid,
+                    turn_start_seq=turn_start_seq,
+                    cwd=gate_cwd,
+                    turn_start_head=turn_start_head,
+                    review_history=review_history,
+                    write_role_ids=write_role_ids,
+                )
+                target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
                 if (
                     routing.get('confirm_design') is True
@@ -10987,13 +11040,26 @@ def _run_dynamic_flow(
                 )
                 teams.append_ledger_entry(
                     root_sid, 'handoff', brief[:280], role_id=current_role['id'],
-                    meta=dict(meta, escalated=True),
+                    meta=dict(meta, escalated=True, **(
+                        {'auto_escalated': True, 'auto_escalation_reason': auto_escalation_reason}
+                        if auto_escalation_reason else {}
+                    )),
                 )
+                if not coordinated_workflow and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id:
+                    teams.update_team_state(root_sid, sticky_role_id=target['id'])
                 escalation_prompt = (
                     f"一线角色 @{current_role['mention']} 已将本轮升级给你。请接管本轮统筹、执行和验收直至交付。\n"
                     f"升级原因与摸底交接：\n{brief}\n"
                     f"一线执行反馈：\n{_format_delegation_feedback(current_role, res)}"
                 )
+                if auto_escalation_reason:
+                    orders = '\n'.join(f"- @{item[0]['mention']}：{item[1][:280]}" for item in delegations[:8])
+                    draft = res.get('spec_text') or res.get('design_confirm_summary') or ''
+                    escalation_prompt += (
+                        '\n以上是待核实的交接材料。请从第一性原理重新定方案，明确问题本质、核心不变量与契约边界，禁照搬一线局部补丁。'
+                        + (f'\n被拦截的草案摘要：\n{draft[:1000]}' if draft else '')
+                        + (f'\n被拦截的拟派工单：\n{orders}' if orders else '')
+                    )
                 _maybe_emit_stage_duration_notice(target['mention'])
                 stage_budget_reached = _stage_budget_reached()
                 if budget_hops >= hop_budget or stage_budget_reached:
@@ -12570,6 +12636,11 @@ def start_team_turn(
             state_updates['last_user_prompt'] = clean_text
             state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
+            if (not is_internal_turn and explicit_mentioned_role is None and team_cfg.get('mode') != 'pipeline'
+                    and not state.get('sticky_role_id') and state.get('last_turn_was_proposal')):
+                proposal_role = teams.resolve_default_role_id(team_cfg, state)
+                if proposal_role != teams.entry_role_id(team_cfg):
+                    state_updates['sticky_role_id'] = proposal_role
             state_updates['last_turn_was_proposal'] = False
             state_updates['last_design_coordinator_role_id'] = None
         with board.lock:

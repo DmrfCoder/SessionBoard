@@ -453,6 +453,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         st1 = teams.get_team_session(sid, data_dir=self.data)['state']
         self.assertTrue(st1['last_turn_was_proposal'])
         self.assertEqual(st1['last_design_coordinator_role_id'], '3-1')
+        self.assertEqual(st1['sticky_role_id'], '3-1')
         self.assertEqual([(c[0], c[1]) for c in calls], [('2-2', 'write'), ('3-1', 'read_only')])
 
         # Turn 2: plan choice execution -> zero double-confirm pause!
@@ -461,7 +462,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         pub2 = self._wait_settled(sid)
         self.assertEqual(pub2['status'], 'idle')
         self.assertIsNone(pub2['checkpoint'])
-        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-1', '3-1'])
+        self.assertEqual([c[0] for c in calls], ['3-1', '2-1', '3-1'])
 
     def test_scenario_e_colloquial_b7996874_and_legacy_plan_only_restart_never_false_pause(self):
         # 1) Real-world colloquial prompt from b7996874 ("开始做...你想做啥就做啥...") must NEVER false-pause!
@@ -733,7 +734,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         done = self._wait_settled(sid)
         self.assertEqual(done['status'], 'idle')
         self.assertIsNone(done['checkpoint'])
-        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '2-2', '3-1', '2-1', '3-1'])
+        self.assertEqual([c[0] for c in calls], ['2-2', '3-1', '3-1', '2-1', '3-1'])
 
         # 2) Mixed [research, code] batch in same coordinator reply preserves research feedback across pause
         sid_mix = 'dc-mix-0001-4000-8000-000000000001'
