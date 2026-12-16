@@ -1,4 +1,5 @@
 const assert=require('node:assert/strict'),vm=require('node:vm');
+const test=require('node:test');
 const {legacy,page}=require('./harness/frontend.cjs');
 const html=page();
 const code=legacy('conversation-scroll.js');
@@ -15,9 +16,17 @@ function fixture(){
   for(const n of [a,b])n.getBoundingClientRect=()=>({top:n.absoluteTop-view.scrollTop,bottom:n.absoluteTop+n.height-view.scrollTop});
   // Browsers clamp assignments at the scrollable maximum.
   let top=0,writes=0;Object.defineProperty(view,'scrollTop',{get:()=>top,set:value=>{writes++;top=Math.max(0,Math.min(value,view.scrollHeight-view.clientHeight))}});
-  const content={children:[a,b],addEventListener:()=>{},getBoundingClientRect:()=>({height:view.scrollHeight})};
+  const contentEvents={};
+  const content={children:[a,b],addEventListener:(name,fn)=>contentEvents[name]=fn,
+    getBoundingClientRect:()=>({height:view.scrollHeight})};
   const c=env.createConversationScroller(view,content),flush=()=>{for(const [id,fn] of [...frames]){frames.delete(id);fn()}};
-  return {c,view,a,b,events,flush,writes:()=>writes,resize:()=>{resize();flush()},button,
+  function block(tagName,absoluteTop,height,children=[]){
+    return {tagName,absoluteTop,height,children,getBoundingClientRect(){
+      const top=this.absoluteTop-view.scrollTop;
+      return {top,bottom:top+this.height,height:this.height}
+    }}
+  }
+  return {c,view,a,b,events,content,contentEvents,block,flush,writes:()=>writes,resize:()=>{resize();flush()},button,
     hasNew:()=>classes.has('has-new'),buttonUpdates:()=>buttonUpdates,advanceTime:ms=>{now+=ms},
     observe:()=>resize(),pendingFrames:()=>frames.size,moveTopTo:value=>{top=value},
     userScrollTo:value=>{top=value;events.scroll()}};
@@ -258,7 +267,9 @@ for(const jitter of [0,4,-4]){
   assert.equal(hasNew(),false,'content shrinking while away must not indicate new messages');
   view.scrollHeight+=200;
   resize();
-  assert.equal(hasNew(),true,'actual content growth must still indicate new messages');
+  assert.equal(hasNew(),false,'layout growth while away is not a message');
+  c.afterRender({hasNewMessages:true});
+  assert.equal(hasNew(),true,'an explicit message signal must update the button immediately');
 }
 for(const preserveViewport of [false,true]){
   const {c,view,flush,resize,pendingFrames,userScrollTo,hasNew}=fixture();
@@ -270,6 +281,8 @@ for(const preserveViewport of [false,true]){
   view.scrollHeight+=200;
   resize();
   assert.equal(view.scrollTop,1100,'history navigation must stay at the chosen message');
+  assert.equal(hasNew(),false,'detaching must not turn layout growth into a message');
+  c.afterRender({hasNewMessages:true});
   assert.equal(hasNew(),true,'detaching must also clear temporary viewport preservation');
 }
 {
@@ -356,10 +369,13 @@ for(const preserveViewport of [false,true]){
   assert.equal(classes.has('has-new'),false);
   assert.equal(labelEl.hidden,true);
 
-  // New reply grows content while scrolled away -> morphs to dark pill with 有新消息
+  // Layout growth leaves the arrow unchanged. The render signal turns it into a pill.
   view.scrollHeight=2700;
   resize();flush();
   assert.equal(btnEl.hidden,false);
+  assert.equal(classes.has('has-new'),false);
+  assert.equal(labelEl.hidden,true);
+  c.afterRender({hasNewMessages:true});
   assert.equal(classes.has('has-new'),true);
   assert.equal(labelEl.hidden,false);
   assert.equal(labelEl.textContent,'有新消息');
@@ -381,6 +397,183 @@ for(const preserveViewport of [false,true]){
   assert.equal(btnEl.hidden,true);
   view.scrollTo=origScrollTo;
 }
+for(const [source,notify] of [['懒图表','observe'],['懒图片','load'],['图片失败占位','error'],['折叠展开','observe']]){
+  test(source+'在阅读锚点上方增高时同帧补偿，后续观测不重复补偿',()=>{
+    const h=fixture();
+    h.c.afterRender();h.flush();h.resize();
+    h.events.wheel({deltaY:-200});h.userScrollTo(1100);
+    const offset=h.b.getBoundingClientRect().top,count=h.writes();
+    h.a.height+=270;h.b.absoluteTop+=270;h.view.scrollHeight+=270;
+    if(notify==='observe')h.observe();else h.contentEvents[notify]();
+    assert.equal(h.b.getBoundingClientRect().top,offset);
+    assert.equal(h.writes(),count+1);
+    h.resize();
+    assert.equal(h.writes(),count+1);
+    assert.equal(h.hasNew(),false);
+  });
+}
+
+test('拖动和松手保留用户位移，触摸期间同步显示新消息提示',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.events.touchstart(touchAt(100));h.events.touchmove(touchAt(150));
+  h.userScrollTo(1350);
+  const count=h.writes();
+  h.a.height+=220;h.b.absoluteTop+=220;h.view.scrollHeight+=220;
+  h.userScrollTo(1300);
+  assert.equal(h.view.scrollTop,1520);
+  h.observe();
+  assert.equal(h.writes(),count+1);
+  assert.equal(h.hasNew(),false);
+  h.c.beforeRender();h.view.scrollHeight+=120;h.c.afterRender({hasNewMessages:true});
+  assert.equal(h.hasNew(),true);
+  assert.equal(h.writes(),count+1);
+  h.a.height+=160;h.b.absoluteTop+=160;h.view.scrollHeight+=160;
+  h.events.touchend({touches:[]});
+  assert.equal(h.view.scrollTop,1680,'touchend 必须补偿尚未交付的布局变化');
+  h.resize();
+  assert.equal(h.writes(),count+2);
+});
+
+test('惯性 scroll 早于 ResizeObserver 时保留惯性位移和上方增高',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.events.touchstart(touchAt(100));h.events.touchmove(touchAt(140));
+  h.userScrollTo(1330);h.events.touchend({touches:[]});
+  const count=h.writes(),offset=h.b.getBoundingClientRect().top;
+  h.a.height+=190;h.b.absoluteTop+=190;h.view.scrollHeight+=190;
+  h.userScrollTo(1250);
+  assert.equal(h.b.getBoundingClientRect().top,offset+80);
+  assert.equal(h.view.scrollTop,1440);
+  h.observe();
+  assert.equal(h.writes(),count+1);
+  assert.equal(h.hasNew(),false);
+});
+
+test('近底部阅读时，上方收起引发浏览器钳制只补偿剩余位移',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-100});h.userScrollTo(1400);
+  const offset=h.b.getBoundingClientRect().top,count=h.writes();
+  h.a.height-=300;h.b.absoluteTop-=300;h.view.scrollHeight-=300;
+  h.moveTopTo(1200); // 浏览器在 ResizeObserver 通知前已限制到新的最大值
+  h.observe();
+  assert.equal(h.view.scrollTop,1100);
+  assert.equal(h.b.getBoundingClientRect().top,offset);
+  assert.equal(h.writes(),count+1);
+  assert.equal(h.hasNew(),false);
+});
+
+test('非贴底阅读时仅工具栏高度交替变化，视口重排也严格零写入',()=>{
+  const h=fixture();
+  const rect=h.b.getBoundingClientRect;
+  h.b.getBoundingClientRect=()=>{
+    const {top,bottom}=rect();
+    const shift=h.view.clientHeight===450?20:0;
+    return {top:top+shift,bottom};
+  };
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-400});h.userScrollTo(1100);
+  const count=h.writes();
+  for(let i=0;i<20;i++){
+    h.view.clientHeight=i%2?500:450;
+    h.resize();
+    assert.equal(h.view.scrollTop,1100);
+  }
+  assert.equal(h.writes(),count);
+  assert.equal(h.hasNew(),false);
+});
+
+test('长消息内部以首个可见段落锚定，异步增高及渲染前后均可补偿',()=>{
+  const h=fixture();
+  const intro=h.block('TOWER-VISUAL-HOST',1000,140);
+  const paragraph=h.block('P',1140,600);
+  const body=h.block('DIV',1000,1000,[intro,paragraph]);
+  h.b.children=[body];
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-300});h.userScrollTo(1200);
+  const offset=paragraph.getBoundingClientRect().top;
+  intro.height+=240;paragraph.absoluteTop+=240;body.height+=240;h.b.height+=240;h.view.scrollHeight+=240;
+  h.observe();
+  assert.equal(paragraph.getBoundingClientRect().top,offset);
+  intro.height+=50;paragraph.absoluteTop+=50;body.height+=50;h.b.height+=50;h.view.scrollHeight+=50;
+  h.c.beforeRender();
+  assert.equal(paragraph.getBoundingClientRect().top,offset,'beforeRender 保存快照前补偿待交付的布局变化');
+  intro.height+=90;paragraph.absoluteTop+=90;body.height+=90;h.b.height+=90;h.view.scrollHeight+=90;
+  h.c.afterRender();
+  assert.equal(paragraph.getBoundingClientRect().top,offset);
+  assert.equal(h.hasNew(),false);
+});
+
+test('折叠隐藏深层锚点时回退顶层坐标，零高度 rect 不会把视口拉回顶部',()=>{
+  const h=fixture();
+  const paragraph=h.block('P',1130,600);
+  const details=h.block('DETAILS',1100,630,[h.block('SUMMARY',1100,30),paragraph]);
+  h.b.children=[details];
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-300});h.userScrollTo(1200);
+  const count=h.writes();
+  paragraph.getBoundingClientRect=()=>({top:0,bottom:0,height:0});
+  details.height=30;h.b.height-=260;h.view.scrollHeight-=260;
+  h.observe();
+  assert.equal(h.view.scrollTop,1200);
+  assert.equal(h.writes(),count);
+  h.a.height+=170;h.b.absoluteTop+=170;details.absoluteTop+=170;h.view.scrollHeight+=170;
+  h.observe();
+  assert.equal(h.view.scrollTop,1370,'之后仍可用顶层锚点补偿');
+});
+
+test('替换无键锚点时不会匹配其它无键节点',()=>{
+  const h=fixture();
+  delete h.a.dataset;delete h.b.dataset;
+  h.c.afterRender();h.flush();h.resize();
+  h.events.wheel({deltaY:-300});h.userScrollTo(1200);
+  const count=h.writes();
+  h.c.beforeRender();
+  h.content.children[1]=h.block('DIV',1400,1000);
+  h.view.scrollHeight+=400;
+  h.c.afterRender();
+  assert.equal(h.view.scrollTop,1200);
+  assert.equal(h.writes(),count);
+});
+
+test('贴底静止触摸补偿上方增高，下方增高在松手前零写入',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.events.touchstart(touchAt(100));
+  const count=h.writes(),offset=h.b.getBoundingClientRect().top;
+  h.a.height+=200;h.b.absoluteTop+=200;h.view.scrollHeight+=200;
+  h.observe();
+  assert.equal(h.b.getBoundingClientRect().top,offset);
+  assert.equal(h.writes(),count+1);
+  h.b.height+=300;h.view.scrollHeight+=300;
+  h.resize();
+  assert.equal(h.view.scrollTop,1700);
+  assert.equal(h.writes(),count+1);
+  assert.equal(h.hasNew(),false);
+  h.events.touchend({touches:[]});h.flush();
+  assert.equal(h.view.scrollTop,2000);
+});
+
+for(const [boundary,first,second,resting] of [['顶部',-42,-16,0],['底部',1542,1516,1500]]){
+  test('iOS '+boundary+'橡皮筋回弹的纯滚动零写入',()=>{
+    const h=fixture();
+    h.c.afterRender();h.flush();h.resize();
+    h.c.detach();h.moveTopTo(first);h.events.touchstart(touchAt(100));
+    const count=h.writes();
+    h.userScrollTo(second);h.observe();
+    assert.equal(h.view.scrollTop,second);
+    h.userScrollTo(resting);h.events.touchend({touches:[]});h.resize();
+    assert.equal(h.view.scrollTop,resting);
+    assert.equal(h.writes(),count);
+    assert.equal(h.hasNew(),false);
+    h.moveTopTo(second);
+    h.c.beforeRender();h.c.afterRender({preserveViewport:true});
+    assert.equal(h.view.scrollTop,second,'视口保留重绘也不会截断原始回弹坐标');
+    assert.equal(h.writes(),count);
+  });
+}
+
 assert.ok(html.includes('<div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn"'),'scroll-bottom button must be anchored directly inside composer-area');
 assert.ok(html.includes('.scroll-bottom-btn{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%)'),'scroll-bottom button must sit horizontally centered directly above composer bar');
 assert.ok(html.includes("if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages("),'old-selection responses must be rejected');

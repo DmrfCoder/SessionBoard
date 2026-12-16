@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Gemini产物预览：Chrome断网小恐龙游戏">
+
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>像素恐龙快跑</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            background-color: #f7f7f7;
+            font-family: 'Courier New', Courier, monospace;
+            user-select: none;
+        }
+        h1 {
+            color: #535353;
+            margin-bottom: 10px;
+        }
+        p {
+            color: #777;
+            margin-top: 0;
+            margin-bottom: 20px;
+        }
+        canvas {
+            background-color: #ffffff;
+            border-bottom: 2px solid #535353;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+    </style>
+</head>
+<body>
+
+    <h1>小方块快跑</h1>
+    <p>按 [空格键]、[方向键上] 或 [点击屏幕] 跳跃</p>
+    <canvas id="gameCanvas" width="800" height="250"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // 游戏全局变量
+        let score = 0;
+        let highScore = 0;
+        let gameSpeed = 5;
+        let isGameOver = false;
+        let animationId;
+        let frames = 0;
+
+        // 恐龙（玩家）属性
+        const dino = {
+            x: 50,
+            y: 200,
+            width: 30,
+            height: 30,
+            color: '#535353',
+            dy: 0, // 垂直速度
+            jumpForce: 12,
+            gravity: 0.6,
+            grounded: true,
+            
+            draw: function() {
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+                
+                // 画个小眼睛，让它看起来像个生物
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(this.x + 20, this.y + 5, 5, 5);
+            },
+            
+            jump: function() {
+                if (this.grounded) {
+                    this.dy = -this.jumpForce;
+                    this.grounded = false;
+                }
+            },
+            
+            update: function() {
+                // 应用重力
+                this.y += this.dy;
+                if (this.y + this.height < canvas.height) {
+                    this.dy += this.gravity;
+                    this.grounded = false;
+                } else {
+                    this.dy = 0;
+                    this.grounded = true;
+                    this.y = canvas.height - this.height; // 确保不掉出地面
+                }
+                this.draw();
+            }
+        };
+
+        // 障碍物（仙人掌）数组
+        let obstacles = [];
+
+        class Obstacle {
+            constructor() {
+                this.width = 15 + Math.random() * 15; // 随机宽度 15-30
+                this.height = 30 + Math.random() * 20; // 随机高度 30-50
+                this.x = canvas.width;
+                this.y = canvas.height - this.height;
+                this.color = '#e74c3c'; // 红色障碍物
+            }
+
+            draw() {
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+            }
+
+            update() {
+                this.x -= gameSpeed;
+                this.draw();
+            }
+        }
+
+        // 生成障碍物管理
+        let spawnTimer = 0;
+        function handleObstacles() {
+            spawnTimer--;
+            if (spawnTimer <= 0) {
+                obstacles.push(new Obstacle());
+                // 随机生成间隔，随游戏速度微调
+                spawnTimer = Math.floor(60 + Math.random() * 60 - gameSpeed * 2);
+                if (spawnTimer < 30) spawnTimer = 30; // 最小间隔保护
+            }
+
+            for (let i = 0; i < obstacles.length; i++) {
+                obstacles[i].update();
+
+                // 碰撞检测
+                if (
+                    dino.x < obstacles[i].x + obstacles[i].width &&
+                    dino.x + dino.width > obstacles[i].x &&
+                    dino.y < obstacles[i].y + obstacles[i].height &&
+                    dino.y + dino.height > obstacles[i].y
+                ) {
+                    gameOver();
+                }
+
+                // 移除超出屏幕的障碍物
+                if (obstacles[i].x + obstacles[i].width < 0) {
+                    obstacles.splice(i, 1);
+                    i--;
+                }
+            }
+        }
+
+        // 绘制分数
+        function drawScore() {
+            ctx.fillStyle = '#535353';
+            ctx.font = '20px Courier New';
+            ctx.textAlign = 'right';
+            ctx.fillText(`HI: ${Math.floor(highScore)}  SCORE: ${Math.floor(score)}`, canvas.width - 20, 30);
+        }
+
+        // 游戏结束处理
+        function gameOver() {
+            isGameOver = true;
+            cancelAnimationFrame(animationId);
+            
+            if (score > highScore) {
+                highScore = score;
+            }
+
+            // 绘制游戏结束文字
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            ctx.fillStyle = '#fff';
+            ctx.font = '30px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText('G A M E   O V E R', canvas.width / 2, canvas.height / 2 - 10);
+            ctx.font = '16px Courier New';
+            ctx.fillText('按 [空格键] 或 [点击] 重新开始', canvas.width / 2, canvas.height / 2 + 25);
+        }
+
+        // 重置游戏
+        function resetGame() {
+            score = 0;
+            gameSpeed = 5;
+            isGameOver = false;
+            obstacles = [];
+            dino.y = canvas.height - dino.height;
+            dino.dy = 0;
+            spawnTimer = 0;
+            animate();
+        }
+
+        // 游戏主循环
+        function animate() {
+            animationId = requestAnimationFrame(animate);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 更新分数和速度
+            score += 0.1;
+            gameSpeed += 0.001; // 游戏逐渐变快
+
+            dino.update();
+            handleObstacles();
+            drawScore();
+        }
+
+        // 事件监听（控制跳跃和重开）
+        function handleInput(e) {
+            if ((e.type === 'keydown' && (e.code === 'Space' || e.code === 'ArrowUp')) || e.type === 'touchstart' || e.type === 'mousedown') {
+                // 防止按空格键时网页向下滚动
+                if(e.code === 'Space') e.preventDefault(); 
+                
+                if (isGameOver) {
+                    resetGame();
+                } else {
+                    dino.jump();
+                }
+            }
+        }
+
+        window.addEventListener('keydown', handleInput);
+        window.addEventListener('touchstart', handleInput);
+        window.addEventListener('mousedown', handleInput);
+
+        // 启动游戏
+        animate();
+    </script>
+</body>
+</html>

@@ -1,0 +1,217 @@
+"""HTTP management of Tower's native schedules."""
+
+from contextlib import contextmanager
+from datetime import datetime
+import logging
+import re
+import sqlite3
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from tatai.core import schedule_cron, schedule_store
+
+_LOG = logging.getLogger(__name__)
+_MAX_JOB_BODY = 1024 * 1024
+_MAX_PREVIEW_BODY = 16 * 1024
+_MAX_ACTION_BODY = 8 * 1024
+_PREVIEW_FIELDS = frozenset({
+    'schedule_kind', 'run_at', 'delay_seconds', 'cron_expr', 'interval_seconds', 'timezone', 'quiet_hours',
+})
+
+
+def _query(path, *allowed):
+    try:
+        params = parse_qs(urlsplit(path).query, keep_blank_values=True, max_num_fields=16)
+    except ValueError as exc:
+        raise schedule_store.ScheduleValidationError('无效的查询参数') from exc
+    if params.keys() - set(allowed) or any(len(values) != 1 for values in params.values()):
+        raise schedule_store.ScheduleValidationError('查询参数未知或重复')
+    return {key: values[0] for key, values in params.items()}
+
+
+def _run_limit(params):
+    value = params.get('limit', '50')
+    if not re.fullmatch(r'[0-9]{1,3}', value) or not 1 <= int(value) <= 200:
+        raise schedule_store.ScheduleValidationError('limit 必须是 1–200 之间的整数')
+    return int(value)
+
+
+def _job_or_404(job_id, *, include_script=False):
+    job = schedule_store.get_job(job_id, include_script=include_script)
+    if job is None:
+        raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
+    return job
+
+
+def _job_preview(job):
+    first = job.get('next_run_at')
+    if first is None:
+        return []
+    zone, _ = schedule_cron.resolve_timezone(job['timezone'])
+    preview = [
+        {'scheduled_for': first, 'local_iso': datetime.fromtimestamp(first, zone).isoformat()},
+        *schedule_cron.preview_next_runs(job, now_ts=first, count=4),
+    ]
+    expires_at = job.get('expires_at')
+    if expires_at is not None:
+        if job['schedule_kind'] == 'once':
+            return preview[:1]
+        preview = [item for item in preview if item['scheduled_for'] < expires_at]
+        if len(preview) < 5:
+            preview.append({'scheduled_for': expires_at, 'local_iso': datetime.fromtimestamp(expires_at, zone).isoformat()})
+    return preview
+
+
+def _preview(payload):
+    count = payload.pop('count', 5)
+    if type(count) is not int or not 1 <= count <= 20:
+        raise schedule_store.ScheduleValidationError('count 必须是 1–20 之间的整数')
+    if payload.keys() - _PREVIEW_FIELDS:
+        raise schedule_store.ScheduleValidationError('预览仅接受定时规则字段')
+    if payload.get('schedule_kind') not in ('once', 'cron', 'interval'):
+        raise schedule_store.ScheduleValidationError('schedule_kind 必须是 once、cron 或 interval')
+    now = time.time()
+    spec = dict(payload)
+    # Share creation's timing validation without inventing a target for the preview.
+    schedule_store._validate_timing(spec, payload, existing=None, now=now)
+    return {'next_runs': schedule_cron.preview_next_runs(spec, now_ts=now, count=count), 'timezone': spec['timezone']}
+
+
+def _inherit_spawn_depth(payload, board):
+    sid = payload.get('created_by_session_id')
+    if sid is None and payload.get('job_kind') == 'async_watch':
+        config = payload.get('target_config')
+        if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
+            escalation = config.get('escalate_target')
+            config = escalation.get('target_config') if isinstance(escalation, dict) else None
+        if isinstance(config, dict):
+            sid = config.get('session_id')
+    depth = payload.get('spawn_depth', 0)
+    if not isinstance(sid, str) or not sid or type(depth) is not int or depth < 0:
+        return {}
+    with board.lock:
+        request_id = (board.followups.get(sid) or {}).get('client_request_id')
+    lineage = {}
+    for run in schedule_store.list_running_runs():
+        if run['target_session_id'] == sid and (not request_id or run['request_id'] == request_id):
+            parent = schedule_store.get_job(run['job_id'])
+            if parent is not None:
+                depth = max(depth, parent['spawn_depth'] + 1)
+                payload['root_run_id'] = parent['root_run_id'] or run['run_id']
+                lineage = {'parent_job_id': parent['job_id'], 'parent_run_id': run['run_id']}
+    payload['spawn_depth'] = depth
+    return lineage
+
+
+class ScheduleHandlers:
+    @contextmanager
+    def _schedule_errors(self):
+        try:
+            yield
+        except schedule_store.ScheduleValidationError as exc:
+            self.send_json(exc.status, {'error': str(exc)})
+        except (OSError, sqlite3.DatabaseError, UnicodeError) as exc:
+            _LOG.warning('Schedule request failed (%s)', type(exc).__name__)
+            self.send_json(503, {'error': '定时任务存储暂不可用'})
+
+    def _read_schedule_json(self, limit, *, allow_empty=False):
+        if not self.valid_write_origin():
+            raise schedule_store.ScheduleValidationError('请求来源无效', status=403)
+        if self.headers.get('Transfer-Encoding') is not None:
+            raise schedule_store.ScheduleValidationError('无效的请求体编码')
+        if allow_empty and self.headers.get('Content-Length', '0') == '0':
+            return {}
+        try:
+            body = self.read_browser_json(limit)
+        except (ValueError, RecursionError) as exc:
+            raise schedule_store.ScheduleValidationError('请求体必须为有效的 JSON 对象，且不得超过大小限制') from exc
+        if not isinstance(body, dict):
+            raise schedule_store.ScheduleValidationError('请求体必须为 JSON 对象')
+        return body
+
+    def _schedule_changed(self):
+        self.server.scheduler_engine().notify_changed()
+        self.server.bump_event_seq()
+
+    def get_schedule_jobs(self, path, match):
+        with self._schedule_errors():
+            params = _query(self.path, 'session_id', 'status', 'job_kind', 'root_run_id')
+            self.send_json(200, {
+                'jobs': schedule_store.list_jobs(**params),
+                'summary': schedule_store.summary_counts(),
+                'timezone': schedule_cron.resolve_timezone()[1],
+            })
+
+    def post_schedule_job(self, path, match):
+        with self._schedule_errors():
+            payload = self._read_schedule_json(_MAX_JOB_BODY)
+            lineage = _inherit_spawn_depth(payload, self.server)
+            job = schedule_store.create_job(payload, **lineage)
+            self._schedule_changed()
+            self.send_json(201, {'job': job, 'next_runs': _job_preview(job)})
+
+    def post_schedule_preview(self, path, match):
+        with self._schedule_errors():
+            self.send_json(200, _preview(self._read_schedule_json(_MAX_PREVIEW_BODY)))
+
+    def get_schedule_runs(self, path, match):
+        with self._schedule_errors():
+            limit = _run_limit(_query(self.path, 'limit'))
+            job_id = match.group(1) if isinstance(match, re.Match) else None
+            if job_id is not None:
+                _job_or_404(job_id)
+            self.send_json(200, {'runs': schedule_store.list_runs(job_id, limit=limit)})
+
+    def get_schedule_job(self, path, match):
+        with self._schedule_errors():
+            params = _query(self.path, 'include_script', 'limit')
+            include_script = params.get('include_script', '0')
+            if include_script not in ('0', '1'):
+                raise schedule_store.ScheduleValidationError('include_script 必须为 0 或 1')
+            limit = _run_limit(params)
+            job_id = match.group(1)
+            job = _job_or_404(job_id, include_script=include_script == '1')
+            self.send_json(200, {
+                'job': job, 'runs': schedule_store.list_runs(job_id, limit=limit), 'next_runs': _job_preview(job),
+            })
+
+    def put_schedule_job(self, path, match):
+        with self._schedule_errors():
+            job = schedule_store.update_job(match.group(1), self._read_schedule_json(_MAX_JOB_BODY))
+            self._schedule_changed()
+            self.send_json(200, {'job': job, 'next_runs': _job_preview(job)})
+
+    def post_schedule_action(self, path, match):
+        with self._schedule_errors():
+            job_id, action = match.groups()
+            payload = self._read_schedule_json(_MAX_ACTION_BODY, allow_empty=True)
+            if action == 'pause':
+                reason = payload.get('reason')
+                if payload.keys() - {'reason'} or (reason is not None and not isinstance(reason, str)):
+                    raise schedule_store.ScheduleValidationError('暂停请求仅接受文本 reason')
+                job = schedule_store.pause_job(job_id, reason=reason)
+                body = {'job': job}
+            elif payload:
+                raise schedule_store.ScheduleValidationError('此操作仅接受空请求体或 {}')
+            elif action == 'delete':
+                if not schedule_store.delete_job(job_id):
+                    raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
+                body = {'ok': True, 'deleted': True, 'job_id': job_id}
+            elif action == 'resume':
+                job = schedule_store.resume_job(job_id)
+                body = {'job': job, 'next_runs': _job_preview(job)}
+            else:
+                run = self.server.scheduler_engine().trigger_now(job_id)
+                self.server.bump_event_seq()
+                self.send_json(202, {'run': run, 'job': _job_or_404(job_id)})
+                return
+            self._schedule_changed()
+            self.send_json(200, body)
+
+    def post_schedule_cancel_run(self, path, match):
+        with self._schedule_errors():
+            if self._read_schedule_json(_MAX_ACTION_BODY, allow_empty=True):
+                raise schedule_store.ScheduleValidationError('取消运行仅接受空请求体或 {}')
+            run = self.server.scheduler_engine().cancel_run(match.group(1))
+            self.server.bump_event_seq()
+            self.send_json(200, {'run': run})

@@ -78,14 +78,37 @@ async function readFollowup(job,id,epoch,generation){
   finally{if(followupFetch===job)followupFetch=null}
 }
 
-function reconcileOutbox(id,outbox,{onlyRequestId=null}={}){
+function outboxMessageTimeSec(value){
+  const numeric=typeof value==='string'&&value.trim()?Number(value):value;
+  if(typeof numeric==='number'&&Number.isFinite(numeric))return numeric>=1e11?numeric/1000:numeric;
+  if(typeof value==='string'&&value.trim()&&!Number.isFinite(numeric))return Date.parse(value)/1000;
+  return NaN
+}
+
+function acceptedOutboxWasSuperseded(id,item,messages){
+  if(!Array.isArray(messages)||!messages.length)return false;
+  const baseline=Number.isInteger(item.baselineCount)?item.baselineCount:0;
+  if(id===selected&&typeof followup!=='undefined'&&followup?.status==='completed'&&
+    followup.client_request_id===item.requestId&&messages.length>baseline)return true;
+  const itemSec=outboxMessageTimeSec(item.createdAt);
+  return itemSec>=1e9&&messages.some(message=>{
+    if(!message)return false;
+    const kind=message.team_meta?.kind||message.kind;
+    const finalAnswer=message.role==='assistant'&&!message.is_intermediate&&!message.team_meta?.is_intermediate&&
+      !String(kind||'').startsWith('probe_wait_')&&!String(message.kind||'').startsWith('probe_wait_')&&
+      (message.phase==='final_answer'||message.kind==='final_answer'||(!message.phase&&!message.kind));
+    return (message.role==='user'||finalAnswer)&&outboxMessageTimeSec(message.timestamp)>itemSec+1
+  })
+}
+
+function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===id&&typeof serverMessages!=='undefined'
+  ?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null)}={}){
   const list=optimisticItems(id);
-  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo]));
+  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions]));
   const before=snap(list);
   const byId=new Map(list.map(x=>[x.requestId,x]));
   const retryingIds=new Set(list.filter(x=>x.state==='sending'&&x.retryOf).map(x=>x.retryOf));
   const serverIds=new Set(),next=[];
-  const knownMessages=selected===id&&typeof serverMessages!=='undefined'?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null);
   for(const row of outbox){
     if(!row||!row.requestId||(onlyRequestId&&row.requestId!==onlyRequestId)||retryingIds.has(row.requestId)||
       (typeof isOutboxDismissed==='function'&&isOutboxDismissed(id,row.requestId)))continue;
@@ -107,6 +130,7 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null}={}){
         existing.imageIds=Array.isArray(row.imageIds)?row.imageIds.slice():(existing.imageIds||[]);
         existing.images=Array.isArray(row.images)?row.images:[];
         existing.quote=row.quote??null;
+        if(Array.isArray(row.referenced_sessions))existing.referenced_sessions=row.referenced_sessions;
         existing.model=row.model||'';
         existing.effort=row.effort||'';
         existing.state=row.state;
@@ -122,7 +146,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null}={}){
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed'})
+      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+        ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
     }
   }
   for(const item of list){
@@ -136,7 +161,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null}={}){
     // An immediate POST can be accepted into the outbox before the host starts it.
     const accepted=['sent','delivered'].includes(item.state)||(item.state==='queued'&&item.willQueue===false);
     const appeared=accepted&&itemAppearsInMessages(item,knownMessages);
-    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(accepted&&!appeared)||(activeAnswered&&!appeared)||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
+    const superseded=accepted&&!appeared&&(item.fromServer||item.fromOutbox)&&acceptedOutboxWasSuperseded(id,item,knownMessages);
+    const keepLocal=!superseded&&(item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(accepted&&!appeared)||(activeAnswered&&!appeared)||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId));
     if(keepLocal)next.push(item);else{
       if(appeared&&typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,knownMessages);
       if(typeof rememberSessionLocalPhotos==='function')rememberSessionLocalPhotos(id,item);
@@ -187,6 +213,8 @@ function reconcileTasksPendingOutbox(sessionList){
 
 async function sendFollowup(item){
   const id=item.sessionId,task=tasks.find(task=>task.session_id===id),provider=task?.provider;
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  if(isGuest&&(typeof shareGuestInfo!=='function'||shareGuestInfo()?.mode!=='chat'))return;
   const integrator=task?.is_repo_integrator===true,queuedHost=hookQueuedProvider(provider)&&!integrator;
   const key=followupSubmissionKey(id);
   const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
@@ -257,9 +285,14 @@ async function sendFollowup(item){
     if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
     if(item.sendingVisible&&isVisible())renderConversation();
     const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
+    if(!integrator&&!(typeof isShareGuest==='function'&&isShareGuest())&&item.referenced_sessions?.length){
+      body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
+    }
     if(item.quote)body.quote=item.quote;
-    if(item.model)body.model=item.model;
-    if(item.effort)body.effort=item.effort;
+    if(provider!=='trae'){
+      if(item.model)body.model=item.model;
+      if(item.effort)body.effort=item.effort;
+    }
     if(item.retryOf)body.retry_of=item.retryOf;
     postedFollowup=true;
     requestPending=true;

@@ -75,7 +75,24 @@ _NON_CONV_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
-TITLE_RE = re.compile(r'^[A-Za-z0-9._ -]{1,80}$')
+TITLE_RE = re.compile(r'^(?!-)[\w .@#·:：()（）\[\]【】+…,，、—–-]{1,80}$')
+_TITLE_DISALLOWED_CHAR_RE = re.compile(r'[^\w .@#·:：()（）\[\]【】+…,，、—–-]')
+_TITLE_TAG_RE = re.compile(r'<[^>]{1,120}>')
+
+
+def sanitize_title(raw_title, *, max_len=80):
+    """Normalize a board/worker title for `agentapi new-conversation --title=...`."""
+    if not isinstance(raw_title, str):
+        return None
+    text = _TITLE_TAG_RE.sub(' ', raw_title)
+    text = _TITLE_DISALLOWED_CHAR_RE.sub(' ', text)
+    text = ' '.join(text.split()).lstrip('-').strip()
+    if not text:
+        return None
+    limit = max(1, min(int(max_len or 80), 80))
+    if len(text) > limit:
+        text = text[: max(1, limit - 1)].rstrip() + '…'
+    return text if TITLE_RE.fullmatch(text) else None
 UNSUPPORTED_SEND_MODEL_FLAG_RE = re.compile(
     r'(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:(?:command.line)\s+)?'
     r'(?:flag|option|argument)s?\b|\bflag provided but not defined\b)'

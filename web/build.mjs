@@ -12,15 +12,15 @@
 // - the legacy scripts (web/src/legacy), concatenated into one classic <script>, so they keep sharing
 //   one scope exactly as before the split.
 //
-// Nothing is minified: the legacy scripts share one scope and must keep every name, and an unminified
-// page stays readable in the browser's developer tools and in diffs. The output depends only on the
-// sources and the pinned esbuild version (no timestamps, no absolute paths), so building twice gives
-// identical bytes.
+// The local page remains unminified and readable in browser developer tools and in diffs. The relay
+// shell minifies its assets while preserving the names shared by the legacy scripts. The output
+// depends only on the sources and the pinned esbuild version (no timestamps or absolute paths).
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 import {createHash} from 'node:crypto';
+import {gzipSync} from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const {assemble, readManifest, SRC, PLACEHOLDERS} = require('./tools/assemble.cjs');
@@ -39,7 +39,7 @@ async function loadEsbuild() {
 }
 
 // The modules under web/src as one IIFE. `entry` is bridge.js for the local page, shell.js for the relay shell.
-export async function bundleModules({src = SRC, entry = readManifest(src).modules} = {}) {
+export async function bundleModules({src = SRC, entry = readManifest(src).modules, minify = false} = {}) {
   const esbuild = await loadEsbuild();
   const result = await esbuild.build({
     entryPoints: [path.join(src, entry)],
@@ -53,7 +53,7 @@ export async function bundleModules({src = SRC, entry = readManifest(src).module
     // are a separate <script> and stay as they were).
     banner: {js: "'use strict';"},
     legalComments: 'none',
-    minify: false,
+    minify,
     sourcemap: false,
     write: false,
     logLevel: 'silent',
@@ -63,7 +63,7 @@ export async function bundleModules({src = SRC, entry = readManifest(src).module
 
 export async function build({src = SRC} = {}) {
   const manifest = readManifest(src);
-  const modules = manifest.modules ? await bundleModules({src, entry: manifest.modules}) : null;
+  const modules = manifest.modules ? await bundleModules({src, entry: manifest.modules, minify: false}) : null;
   return assemble({src, modules}).html;
 }
 
@@ -79,6 +79,7 @@ export async function build({src = SRC} = {}) {
 //   csp.txt                                        the shell's Content-Security-Policy header
 //   SHA256SUMS                         `sha256sum -c` format: every served file and its SHA-256
 //   files.json                         the same list with sizes, plus the CSP, for publishing hashes
+//   *.gz                                          precompressed variants of the canonical files
 // Building twice gives identical bytes.
 
 export const SHELL_CSP = [
@@ -100,6 +101,19 @@ function replaceOnce(text, find, replacement, what) {
   return text.slice(0, at) + replacement + text.slice(at + find.length);
 }
 
+export async function minifyClassicScript(source) {
+  const esbuild = await loadEsbuild();
+  const {code} = await esbuild.transform(source, {
+    minifyWhitespace: true,
+    minifySyntax: true,
+    minifyIdentifiers: false,
+    legalComments: 'none',
+    target: MODULE_TARGET,
+    charset: 'utf8',
+  });
+  return code;
+}
+
 // The shell's files as {path: Buffer}, plus the CSP. Pure: reads web/src and assets, writes nothing.
 export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vendor'), basePath = ''} = {}) {
   const manifest = readManifest(src);
@@ -116,18 +130,22 @@ export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vend
     return `${escapeHtmlAttribute(`${cleanBase}/${name}`)}" integrity="sha256-${integrity}`;
   };
 
-  const css = [page.styles, ...shell.styles.map((file) => fs.readFileSync(path.join(src, file), 'utf8').replace(/\n$/, ''))].join('\n') + '\n';
-  const js = await bundleModules({src, entry: shell.modules});
-  const legacy = page.legacy + '\n';
+  const styles = [page.styles, ...shell.styles.map((file) => fs.readFileSync(path.join(src, file), 'utf8').replace(/\n$/, ''))].join('\n') + '\n';
+  const esbuild = await loadEsbuild();
+  const [{code: css}, js, legacy] = await Promise.all([
+    esbuild.transform(styles, {loader: 'css', minify: true, legalComments: 'none', charset: 'utf8'}),
+    bundleModules({src, entry: shell.modules, minify: true}),
+    minifyClassicScript(page.legacy + '\n'),
+  ]);
+  const visualSandbox = fs.readFileSync(path.join(ASSETS, 'visual-sandbox.html'));
+  const visualSandboxName = hashedName('visual-sandbox', '.html', visualSandbox);
+  files.set('visual-sandbox.html', visualSandbox);
+  files.set(visualSandboxName, visualSandbox);
   let html = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
-  if (cleanBase) {
-    html = replaceOnce(
-      html,
-      '  <title>Tower</title>\n',
-      `  <meta name="board-base-path" content="${escapeHtmlAttribute(cleanBase)}">\n  <title>Tower</title>\n`,
-      'the <title> tag',
-    );
-  }
+  const baseMeta = cleanBase ? `  <meta name="board-base-path" content="${escapeHtmlAttribute(cleanBase)}">\n` : '';
+  const sandboxMeta = `  <meta name="board-visual-sandbox" content="${escapeHtmlAttribute(`${cleanBase}/${visualSandboxName}`)}">\n`;
+  const title = '  <title>Tower</title>\n';
+  html = replaceOnce(html, title, baseMeta + sandboxMeta + title, 'the <title> tag');
   const mermaid = fs.readFileSync(path.join(vendorDir, 'mermaid.min.js'));
   const mermaidFrameJs = fs.readFileSync(path.join(ASSETS, 'mermaid-frame.js'));
   const mermaidFrameCss = fs.readFileSync(path.join(ASSETS, 'mermaid-frame.css'));
@@ -161,7 +179,6 @@ export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vend
   files.set('favicon.ico', fs.readFileSync(path.join(ROOT, 'assets/favicon.ico')));
   files.set('apple-touch-icon.png', fs.readFileSync(path.join(ROOT, 'assets/apple-touch-icon.png')));
   files.set('preview-frame.html', fs.readFileSync(path.join(ROOT, 'web/src/preview-frame.html')));
-  files.set('visual-sandbox.html', fs.readFileSync(path.join(ASSETS, 'visual-sandbox.html')));
   html = replaceOnce(html, `<style>\n${PLACEHOLDERS.styles}\n</style>`, `<link rel="stylesheet" href="${add('assets/' + hashedName('board', '.css', css), css)}">`, 'the <style> placeholder');
   for (const [file, stem] of VENDOR) {
     const data = fs.readFileSync(path.join(vendorDir, file));
@@ -174,19 +191,33 @@ export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vend
   return {files: new Map([...files.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))), csp: SHELL_CSP};
 }
 
+export function gzipShellAsset(data) {
+  const compressed = gzipSync(data, {level: 9});
+  compressed.writeUInt32LE(0, 4); // MTIME
+  compressed[9] = 0x03; // Unix, independent of the build host
+  return compressed;
+}
+
 // Write the shell into `out` (emptied first), with csp.txt, SHA256SUMS and files.json.
 export async function writeShell(out, {basePath = ''} = {}) {
   const {files, csp} = await buildShell({basePath});
   fs.rmSync(out, {recursive: true, force: true});
   const list = [];
+  function write(name, bytes) {
+    const target = path.join(out, name);
+    fs.mkdirSync(path.dirname(target), {recursive: true});
+    fs.writeFileSync(target, bytes);
+    if (bytes.length >= 1024 && /\.(?:js|css|html|json|txt)$/.test(name)) {
+      fs.writeFileSync(target + '.gz', gzipShellAsset(bytes));
+    }
+  }
   for (const [name, data] of files) {
-    fs.mkdirSync(path.dirname(path.join(out, name)), {recursive: true});
-    fs.writeFileSync(path.join(out, name), data);
+    write(name, data);
     list.push({path: name, bytes: data.length, sha256: sha256(data)});
   }
-  fs.writeFileSync(path.join(out, 'csp.txt'), csp + '\n');
-  fs.writeFileSync(path.join(out, 'SHA256SUMS'), list.map((f) => `${f.sha256}  ${f.path}\n`).join(''));
-  fs.writeFileSync(path.join(out, 'files.json'), JSON.stringify({csp, files: list}, null, 2) + '\n');
+  write('csp.txt', Buffer.from(csp + '\n'));
+  write('SHA256SUMS', Buffer.from(list.map((f) => `${f.sha256}  ${f.path}\n`).join('')));
+  write('files.json', Buffer.from(JSON.stringify({csp, files: list}, null, 2) + '\n'));
   return list;
 }
 

@@ -55,6 +55,10 @@ public struct ServiceCommand: Equatable, Sendable {
         // A signed bundle is read-only: never write .pyc files next to the sources.
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["TOWER_APP_MODE"] = configuration.mode.rawValue
+        if let shellVersion = configuration.shellVersion, !shellVersion.isEmpty {
+            environment["TOWER_APP_SHELL_VERSION"] = shellVersion
+        }
         if !allowHookRegistration {
             environment["TATAI_ALLOW_HOOK_REGISTRATION"] = "0"
         }

@@ -8,6 +8,7 @@
     "base.css",
     "sidebar.css",
     "detail.css",
+    "messages.css",
     "composer.css",
     "controls.css",
     "file-preview.css",
@@ -20,6 +21,7 @@
     "shares.css",
     "computers.css",
     "worktree.css",
+    "schedules.css",
     "theme-peach-cat.css"
   ],
   "legacy": [
@@ -38,6 +40,7 @@
     "settings-bindings.js",
     "host-icons.js",
     "hosts.js",
+    "session-refs.js",
     "teams.js",
     "shares.js",
     "task-row.js",

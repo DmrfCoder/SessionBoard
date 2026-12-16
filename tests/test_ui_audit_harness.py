@@ -38,6 +38,88 @@ class BoardAuditTest(unittest.TestCase):
     def messages(self, sid):
         return self.get_json(f'/api/sessions/{sid}/messages?include_meta=1')
 
+    def post_json(self, path, payload, *, expected_status):
+        status, _, raw = ui_audit._http(
+            self.board.base_url + path, 'POST',
+            headers={'Cookie': self.cookie, 'Origin': self.board.base_url}, payload=payload,
+        )
+        self.assertEqual(status, expected_status, raw)
+        return json.loads(raw)
+
+    def test_schedules_scenario_real_api_lifecycle_and_script_execution(self):
+        fixture = self.board.seed_scenario('schedules')
+        self.assertEqual(self.board.seed_scenario('schedules'), fixture)
+        jobs = self.get_json('/api/schedules')['jobs']
+        self.assertEqual({job['job_id'] for job in jobs}, {fixture['job'],fixture['script_job']})
+        detail = self.get_json('/api/schedules/'+fixture['job'])
+        self.assertEqual(detail['runs'][0]['target_session_id'],fixture['session'])
+        self.assertEqual(detail['runs'][0]['status'],'succeeded')
+        preview=self.post_json('/api/schedules/preview',{'schedule_kind':'interval','interval_seconds':60},expected_status=200)
+        self.assertTrue(preview['next_runs'])
+        created=self.post_json('/api/schedules',{'name':'UI 创建测试','schedule_kind':'once','delay_seconds':3600,
+            'target_kind':'session_followup','target_config':{'session_id':fixture['session'],'prompt':'汇总'},
+            'notify_policy':'never'},expected_status=201)['job']
+        base='/api/schedules/'+created['job_id']
+        paused=self.post_json(base+'/pause',{},expected_status=200)['job']
+        self.assertEqual(paused['status'],'paused')
+        self.assertEqual(self.post_json(base+'/resume',{},expected_status=200)['job']['status'],'active')
+        launched=self.post_json('/api/schedules/'+fixture['script_job']+'/run-now',{},expected_status=202)
+        run_id=launched['run']['run_id']
+        end=time.monotonic()+8
+        while time.monotonic()<end:
+            runs=self.get_json('/api/schedules/'+fixture['script_job']+'/runs')['runs']
+            run=next(r for r in runs if r['run_id']==run_id)
+            if run['status']!='running':break
+            time.sleep(0.05)
+        self.assertEqual(run['status'],'succeeded',run)
+        self.assertIn('isolated schedule check',run['stdout_tail'])
+        self.assertEqual(self.post_json(base+'/delete',{},expected_status=200)['deleted'],True)
+        self.assertNotIn(created['job_id'],{j['job_id'] for j in self.get_json('/api/schedules')['jobs']})
+
+    def test_codex_followup_records_referenced_context_and_presents_clean_message(self):
+        history = '被引用会话独有的历史答复'
+        ref = self.board.seed_single_session(title='引用来源', messages=[
+            {'role': 'user', 'text': '请记录来源历史。'},
+            {'role': 'assistant', 'text': history, 'phase': 'final_answer'},
+        ])
+        sid = self.board.seed_single_session(title='接收引用')
+        prompt = '请使用引用会话的历史。'
+        self.post_json(f'/api/sessions/{sid}/followup', {
+            'prompt': prompt, 'referenced_sessions': [{'session_id': ref}],
+        }, expected_status=202)
+
+        captured, = self.board.captured_prompts()
+        self.assertEqual(captured['session_id'], sid)
+        self.assertTrue(captured['prompt'].startswith(prompt))
+        self.assertIn('<tower-referenced-sessions>', captured['prompt'])
+        self.assertIn(history, captured['prompt'])
+        captured['prompt'] = '本地修改'
+        self.assertIn(history, self.board.captured_prompts()[0]['prompt'])
+        payload = self.messages(sid)
+        user, assistant = payload['messages'][-2:]
+        self.assertEqual((user['role'], user['text']), ('user', prompt))
+        self.assertEqual(user['referenced_sessions'], [{
+            'session_id': ref, 'title': '引用来源', 'project_name': self.board.workspace.name, 'provider': 'codex',
+        }])
+        self.assertEqual((assistant['phase'], assistant['text']), ('final_answer', '隔离桩已收到消息。'))
+        self.assertEqual(payload['followup']['status'], 'completed')
+        self.assertEqual(self.sessions()[sid]['status'], 'completed')
+
+    def test_project_list_and_first_codex_turn_use_the_isolated_workspace(self):
+        project, = self.get_json('/api/projects')['projects']
+        self.assertEqual((project['name'], project['rootPath']),
+                         (self.board.workspace.name, str(self.board.workspace)))
+        prompt = '隔离项目新会话首条提示。'
+        result = self.post_json('/api/threads', {
+            'host': 'codex_cli', 'worktree_mode': 'direct',
+            'projectId': project['projectId'], 'prompt': prompt,
+        }, expected_status=201)
+        sid = result['threadId']
+        self.assertEqual(self.board.captured_prompts(), [{'session_id': sid, 'prompt': prompt}])
+        self.assertEqual([row['text'] for row in self.messages(sid)['messages']],
+                         [prompt, '隔离桩已收到消息。'])
+        self.assertEqual(self.sessions()[sid]['status'], 'completed')
+
     def test_real_bootstrap_is_single_use_and_permissions_are_preconfigured(self):
         base = self.board.base_url
         self.assertEqual(ui_audit._http(base + '/api/sessions')[0], 401)
@@ -92,9 +174,10 @@ class BoardAuditTest(unittest.TestCase):
         self.assertTrue(all(task['status'] == 'completed' for task in tasks.values()))
         team = tasks[fixture['team']]['team']
         self.assertEqual(team['final_gate_state']['status'], 'pass')
-        self.assertEqual(team['final_gate_state']['gate_verdict'], 'PASS')
         self.assertEqual(team['final_gate_state']['round'], 1)
-        self.assertEqual(team['acceptance_items'][0]['status'], 'passed')
+        detail = self.get_json(f"/api/sessions/{fixture['team']}/team")['team']
+        self.assertEqual(detail['final_gate_state']['gate_verdict'], 'PASS')
+        self.assertEqual(detail['acceptance_items'][0]['status'], 'passed')
         reply = [message for message in self.messages(fixture['team'])['messages']
                  if (message.get('team_meta') or {}).get('kind') == 'role_reply']
         planning, worker, final = [message['team_meta'] for message in reply]

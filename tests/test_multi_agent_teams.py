@@ -1720,7 +1720,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         for preset in (cfg, teams._tiered_dev_v1_preset(), teams.tiered_dev_preset(),
                        teams.load_default_team_catalog()['presets'][0]):
             self.assertEqual(preset['stage_budget_minutes'], 90)
-            self.assertEqual(preset['stage_budget_uncached_tokens'], 3_500_000)
+            self.assertEqual(preset['stage_budget_uncached_tokens'], 10_000_000)
 
         for value in (None, '', 'invalid', True, False, 1.5, [], {}):
             with self.subTest(value=value):
@@ -1728,7 +1728,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     cfg, stage_budget_minutes=value, stage_budget_uncached_tokens=value,
                 ))
                 self.assertEqual(validated['stage_budget_minutes'], 90)
-                self.assertEqual(validated['stage_budget_uncached_tokens'], 3_500_000)
+                self.assertEqual(validated['stage_budget_uncached_tokens'], 10_000_000)
 
         for minutes, tokens, expected in (
             (0, 0, (0, 0)), ('120', '5500000', (120, 5_500_000)),
@@ -1774,6 +1774,18 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(updated['description'], submitted['description'])
         self.assertEqual(updated['stage_budget_minutes'], 0)
         self.assertEqual(updated['stage_budget_uncached_tokens'], 5_500_000)
+
+    def test_stage_budget_soft_notice_migration_raises_only_factory_token_default(self):
+        teams.ensure_seeded(self.data)
+        daily = dict(teams.daily_dev_preset(), stage_budget_uncached_tokens=3_500_000)
+        tiered = dict(teams.tiered_dev_preset(), stage_budget_uncached_tokens=5_500_000)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_stage_budget_soft_notice_v1'")
+            db.execute("INSERT OR REPLACE INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(daily),))
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(tiered),))
+        presets = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(presets['daily-dev']['stage_budget_uncached_tokens'], 10_000_000)
+        self.assertEqual(presets['tiered-dev']['stage_budget_uncached_tokens'], 5_500_000)
 
     def test_daily_dev_v3_upgrades_only_factory_prompts_and_preserves_mention_conflicts(self):
         teams.ensure_seeded(self.data)
@@ -2228,7 +2240,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                         team_orchestrator.start_team_turn(self.board, sid, prompt=f'@{mention} 执行第 {n} 组', worker_executor=worker)
                         self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     team_orchestrator.start_team_turn(
-                        self.board, sid, prompt='回测过没？',
+                        self.board, sid, prompt='@lead 回测过没？',
                         worker_executor=lambda *args: ('记录中有待核对的回执。', None),
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
@@ -2676,6 +2688,42 @@ class MultiAgentTeamsTests(unittest.TestCase):
             root_sid, 'antigravity', leaked_file, native_session_id=root_sid, data_dir=self.data,
         ))
         self.assertNotIn(root_sid, teams.all_hidden_worker_session_ids(data_dir=self.data))
+
+    def test_team_turn_without_user_entry_suppresses_synthetic_outbox(self):
+        from tatai.core.outbox import build_session_outbox
+
+        sid = '71797210-2b7a-5ef4-8f12-3f1c55237d28'
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'codex', 'status': 'completed',
+            'cwd': str(self.workspace), 'updated_at': time.time(),
+        }
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        release = Event()
+
+        def fake_executor(*args):
+            release.wait(timeout=5)
+            return ('续跑完成', 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111')
+
+        try:
+            req_id = team_orchestrator.start_team_turn(
+                self.board, sid, prompt='继续处理发布回执', record_user_entry=False, worker_executor=fake_executor,
+            )
+            self.assertTrue(req_id.startswith('team_req_'))
+            with self.board.lock:
+                state = dict(self.board.followups[sid])
+            self.assertEqual(state['status'], 'running')
+            self.assertTrue(state['suppress_outbox'])
+            self.assertFalse(state.get('internal_team_step'))
+            self.assertFalse(any(entry['entry_kind'] == 'user' for entry in teams.list_ledger_entries(sid)))
+            self.assertEqual(build_session_outbox(self.board, sid, state, messages=[]), [])
+            state.pop('suppress_outbox')
+            self.assertEqual([row['requestId'] for row in build_session_outbox(self.board, sid, state, messages=[])],
+                             [req_id])
+        finally:
+            release.set()
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
     def test_internal_team_followups_excluded_from_outbox_and_sanitized_in_transcripts(self):
         from tatai.core.outbox import build_session_outbox

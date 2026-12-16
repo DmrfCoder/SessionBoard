@@ -52,6 +52,11 @@ $('detail-archive-btn')?.addEventListener('click',event=>{
 });
 
 $('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('session-schedule-btn')?.addEventListener('click',()=>{
+  if(typeof Tatai==='undefined'||!Tatai.schedules)return;
+  const task=tasks.find(x=>x.session_id===selected);
+  if(!draft&&Tatai.schedules.canScheduleSession(task))Tatai.schedules.open({sessionId:selected})
+});
 $('share-session-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionShareModal==='function')openSessionShareModal(selected)});
 $('team-mode-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionTeamModal==='function')openSessionTeamModal(selected)});
 $('detail-title')?.addEventListener('dblclick',()=>{if(!(typeof isShareGuest==='function'&&isShareGuest())&&typeof startTitleEdit==='function')startTitleEdit()});

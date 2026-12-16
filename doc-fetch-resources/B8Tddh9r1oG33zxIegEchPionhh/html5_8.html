@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Kimi K3 三维魔方原始作品预览；完整源码内嵌">
+
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>3D 魔方 · 打乱 / 自动求解</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; }
+  body {
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    background:radial-gradient(1200px 800px at 50% 32%, #27314f 0%, #141829 55%, #0a0d18 100%);
+    color:#e8ecf5; user-select:none; -webkit-user-select:none;
+  }
+  #scene { position:fixed; inset:0; }
+  #scene canvas { display:block; touch-action:none; }
+  .panel {
+    background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.12);
+    border-radius:14px; backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+    box-shadow:0 8px 30px rgba(0,0,0,.35);
+  }
+  #header { position:fixed; top:18px; left:20px; padding:12px 18px; z-index:10; }
+  #header h1 { font-size:20px; font-weight:700; letter-spacing:1px; }
+  #header p { font-size:12px; opacity:.6; margin-top:4px; }
+  #statusWrap { position:fixed; top:18px; right:20px; z-index:10; padding:10px 16px; text-align:right; }
+  #status { font-size:14px; font-weight:600; transition:color .2s; }
+  #status.solved { color:#5ef29a; }
+  #stats { font-size:12px; opacity:.65; margin-top:4px; font-variant-numeric:tabular-nums; }
+  #controls { position:fixed; left:50%; bottom:26px; transform:translateX(-50%); display:flex; gap:12px; padding:12px; z-index:10; }
+  .btn {
+    border:none; cursor:pointer; font-size:15px; font-weight:600; padding:12px 22px;
+    border-radius:12px; color:#0d1020; letter-spacing:.5px;
+    transition:transform .12s, filter .12s;
+  }
+  .btn:hover { transform:translateY(-2px); filter:brightness(1.08); }
+  .btn:active { transform:scale(.96); }
+  .btn:disabled { opacity:.35; cursor:not-allowed; transform:none; }
+  #btnScramble { background:linear-gradient(135deg,#ffb03a,#ff7a18); box-shadow:0 6px 18px rgba(255,140,40,.35); }
+  #btnSolve    { background:linear-gradient(135deg,#4be38a,#12b76a); box-shadow:0 6px 18px rgba(30,200,120,.35); }
+  #btnReset    { background:linear-gradient(135deg,#8d97b5,#5b6478); color:#fff; }
+  #moves {
+    position:fixed; right:20px; top:50%; transform:translateY(-50%); z-index:10;
+    padding:14px; display:grid; grid-template-columns:repeat(2,auto); gap:8px;
+    transition:opacity .2s;
+  }
+  #moves.disabled { opacity:.3; pointer-events:none; }
+  .mv {
+    width:48px; height:38px; border-radius:9px; border:1px solid rgba(255,255,255,.14);
+    background:rgba(255,255,255,.07); color:#dfe6f5; cursor:pointer;
+    font-family:ui-monospace,Menlo,Consolas,monospace; font-size:14px; font-weight:700;
+    transition:background .12s, transform .12s;
+  }
+  .mv:hover { background:rgba(255,255,255,.18); transform:scale(1.06); }
+  .mv:active { transform:scale(.94); }
+  #help { position:fixed; left:20px; bottom:20px; z-index:10; padding:10px 14px; font-size:12px; line-height:1.8; opacity:.85; max-width:320px; }
+  #solvedBadge {
+    position:fixed; left:50%; top:38%; transform:translate(-50%,-50%) scale(0); z-index:20;
+    font-size:32px; font-weight:800; padding:22px 42px; border-radius:20px;
+    background:rgba(16,28,22,.88); border:1px solid rgba(94,242,154,.5); color:#5ef29a;
+    box-shadow:0 0 60px rgba(94,242,154,.35); pointer-events:none; opacity:0;
+  }
+  #solvedBadge.show { animation:pop 2.2s ease forwards; }
+  @keyframes pop {
+    0%{transform:translate(-50%,-50%) scale(0); opacity:1;}
+    12%{transform:translate(-50%,-50%) scale(1.08);} 20%{transform:translate(-50%,-50%) scale(1);}
+    80%{opacity:1;} 100%{opacity:0; transform:translate(-50%,-50%) scale(1);}
+  }
+  @media (max-width:760px) {
+    #moves,#help,#header p { display:none; }
+    .btn { padding:10px 14px; font-size:13px; }
+  }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+
+<header id="header" class="panel">
+  <h1>🧊 3D 魔方</h1>
+  <p>拖动色块转动图层 · 拖动空白旋转视角 · 滚轮缩放</p>
+</header>
+
+<div id="statusWrap" class="panel">
+  <div id="status">就绪</div>
+  <div id="stats">移动次数 0 · 待还原 0 步</div>
+</div>
+
+<div id="controls" class="panel">
+  <button id="btnScramble" class="btn">🔀 打乱</button>
+  <button id="btnSolve" class="btn">🤖 自动求解</button>
+  <button id="btnReset" class="btn">↺ 重置</button>
+</div>
+
+<div id="moves" class="panel"></div>
+
+<div id="help" class="panel">
+  <b>手动操作</b><br>
+  · 直接拖动魔方上的色块 → 转动对应层<br>
+  · 右侧按钮或键盘 U D L R F B（按住 Shift 为逆时针）<br>
+  · 「自动求解」会逆序回放所有已执行的转动，因此无论怎么打乱都能还原
+</div>
+
+<div id="solvedBadge">🎉 已还原！</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+/* ================= 场景 ================= */
+const container = document.getElementById('scene');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, innerWidth/innerHeight, 0.1, 100);
+camera.position.set(5.4, 4.4, 6.6);
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+container.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x3a4160, 1.1));
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.8);
+keyLight.position.set(6, 10, 8); scene.add(keyLight);
+const fillLight = new THREE.DirectionalLight(0x9db8ff, 0.55);
+fillLight.position.set(-7, -4, -6); scene.add(fillLight);
+
+// 注意：自己的 pointerdown 必须先于 OrbitControls 注册，以便拦截色块拖动
+renderer.domElement.addEventListener('pointerdown', onPointerDown);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 4.5;
+controls.maxDistance = 18;
+controls.enablePan = false;
+
+/* ================= 构建魔方 ================= */
+const CUBE_COLORS = { U:0xf4f6f8, D:0xffd500, F:0x00a651, B:0x0051ba, R:0xcc2233, L:0xff5800 };
+
+function roundedRectGeometry(size, radius) {
+  const s = size/2, r = radius;
+  const sh = new THREE.Shape();
+  sh.moveTo(-s+r, -s);
+  sh.lineTo(s-r, -s);  sh.absarc(s-r, -s+r, r, -Math.PI/2, 0);
+  sh.lineTo(s, s-r);   sh.absarc(s-r, s-r, r, 0, Math.PI/2);
+  sh.lineTo(-s+r, s);  sh.absarc(-s+r, s-r, r, Math.PI/2, Math.PI);
+  sh.lineTo(-s, -s+r); sh.absarc(-s+r, -s+r, r, Math.PI, Math.PI*1.5);
+  return new THREE.ShapeGeometry(sh, 6);
+}
+
+const bodyGeo = new RoundedBoxGeometry(0.96, 0.96, 0.96, 4, 0.07);
+const bodyMat = new THREE.MeshStandardMaterial({ color:0x14161d, roughness:0.42, metalness:0.18 });
+const stickerGeo = roundedRectGeometry(0.84, 0.11);
+const stickerMats = {};
+for (const k in CUBE_COLORS)
+  stickerMats[k] = new THREE.MeshStandardMaterial({ color:CUBE_COLORS[k], roughness:0.3, metalness:0.02 });
+
+const FACE_DIRS = [
+  { key:'R', v:new THREE.Vector3(1,0,0),  rot:[0, Math.PI/2, 0] },
+  { key:'L', v:new THREE.Vector3(-1,0,0), rot:[0,-Math.PI/2, 0] },
+  { key:'U', v:new THREE.Vector3(0,1,0),  rot:[-Math.PI/2,0, 0] },
+  { key:'D', v:new THREE.Vector3(0,-1,0), rot:[ Math.PI/2,0, 0] },
+  { key:'F', v:new THREE.Vector3(0,0,1),  rot:[0, 0, 0] },
+  { key:'B', v:new THREE.Vector3(0,0,-1), rot:[0, Math.PI, 0] },
+];
+
+const cubies = [];
+for (let x=-1; x<=1; x++) for (let y=-1; y<=1; y++) for (let z=-1; z<=1; z++) {
+  const cubie = new THREE.Group();
+  cubie.position.set(x, y, z);
+  cubie.add(new THREE.Mesh(bodyGeo, bodyMat));
+  for (const d of FACE_DIRS) {
+    if (x*d.v.x + y*d.v.y + z*d.v.z !== 1) continue; // 只在外表面贴贴纸
+    const st = new THREE.Mesh(stickerGeo, stickerMats[d.key]);
+    st.position.set(d.v.x*0.485, d.v.y*0.485, d.v.z*0.485);
+    st.rotation.set(...d.rot);
+    cubie.add(st);
+  }
+  cubie.userData.home = new THREE.Vector3(x, y, z);
+  scene.add(cubie);
+  cubies.push(cubie);
+}
+
+/* ================= 转动引擎 ================= */
+// move = { axis:'x'|'y'|'z', layer:-1|0|1, turns:-1|1|2 }（turns = 绕轴正向的 90° 倍数）
+const pivot = new THREE.Group();
+scene.add(pivot);
+
+const moveQueue = [];
+let anim = null, inputLocked = false, mode = null;
+let history = [], totalMoves = 0;
+
+const layerCubies = (axis, layer) => cubies.filter(c => Math.round(c.position[axis]) === layer);
+const enqueueMove = (move, record, duration) => moveQueue.push({ move, record, duration });
+
+function startNextMove() {
+  const { move, record, duration } = moveQueue.shift();
+  pivot.rotation.set(0, 0, 0);
+  pivot.updateMatrixWorld(true);
+  const targets = layerCubies(move.axis, move.layer);
+  targets.forEach(c => pivot.attach(c));
+  anim = {
+    move, targets,
+    angle: move.turns * Math.PI / 2,
+    duration: duration * (Math.abs(move.turns) === 2 ? 1.4 : 1),
+    t: 0,
+  };
+  if (record) recordMove(move);
+  totalMoves++;
+  refreshStatus();
+  updateStats();
+}
+
+function finishMove() {
+  const { move, targets, angle } = anim;
+  pivot.rotation[move.axis] = angle;
+  pivot.updateMatrixWorld(true);
+  const rotM = new THREE.Matrix4();
+  targets.forEach(c => {
+    scene.attach(c);
+    c.position.round();                       // 吸附位置，消除浮点误差
+    rotM.makeRotationFromQuaternion(c.quaternion);
+    const e = rotM.elements;
+    for (let i = 0; i < 16; i++) e[i] = Math.round(e[i]); // 吸附朝向
+    c.quaternion.setFromRotationMatrix(rotM);
+  });
+  anim = null;
+  if (moveQueue.length === 0) {
+    inputLocked = false;
+    mode = null;
+    updateButtons();
+    if (isSolved()) {
+      history = [];
+      setStatus('已还原 ✓', true);
+      showSolvedBadge();
+    } else setStatus('就绪');
+    updateStats();
+  }
+}
+
+function isSolved() {
+  for (const c of cubies) {
+    const h = c.userData.home;
+    if (Math.round(c.position.x)!==h.x || Math.round(c.position.y)!==h.y || Math.round(c.position.z)!==h.z) return false;
+    if (c.children.length > 2 && Math.abs(c.quaternion.w) < 0.999) return false; // 角/棱块朝向也需正确
+  }
+  return true;
+}
+
+/* ================= 历史记录（用于自动求解） ================= */
+function normTurns(t) { t = ((t % 4) + 4) % 4; return t === 3 ? -1 : t; }
+function recordMove(m) {
+  const last = history[history.length - 1];
+  if (last && last.axis === m.axis && last.layer === m.layer) {
+    const t = normTurns(last.turns + m.turns);   // 同层连续转动合并/抵消
+    if (t === 0) history.pop(); else last.turns = t;
+  } else history.push({ axis:m.axis, layer:m.layer, turns:normTurns(m.turns) });
+}
+
+/* ================= UI ================= */
+const statusEl = document.getElementById('status');
+const statsEl = document.getElementById('stats');
+const movesPanel = document.getElementById('moves');
+const badge = document.getElementById('solvedBadge');
+const btnScramble = document.getElementById('btnScramble');
+const btnSolve = document.getElementById('btnSolve');
+const btnReset = document.getElementById('btnReset');
+
+function setStatus(t, solved=false) { statusEl.textContent = t; statusEl.classList.toggle('solved', solved); }
+function updateStats() { statsEl.textContent = `移动次数 ${totalMoves} · 待还原 ${history.length} 步`; }
+function refreshStatus() {
+  const n = moveQueue.length + (anim ? 1 : 0);
+  if (mode === 'scramble') setStatus(`打乱中… 剩余 ${n} 步`);
+  else if (mode === 'solve') setStatus(`求解中… 剩余 ${n} 步`);
+}
+function updateButtons() {
+  btnScramble.disabled = inputLocked;
+  btnSolve.disabled = inputLocked;
+  movesPanel.classList.toggle('disabled', inputLocked);
+}
+function showSolvedBadge() {
+  badge.classList.remove('show'); void badge.offsetWidth; badge.classList.add('show');
+}
+
+/* ---------- 打乱 ---------- */
+btnScramble.addEventListener('click', () => {
+  if (inputLocked || anim || moveQueue.length) return;
+  inputLocked = true; mode = 'scramble'; updateButtons();
+  const faces = [
+    {axis:'x',layer:1},{axis:'x',layer:-1},
+    {axis:'y',layer:1},{axis:'y',layer:-1},
+    {axis:'z',layer:1},{axis:'z',layer:-1},
+  ];
+  let prevAxis = null;
+  for (let i = 0; i < 22; i++) {
+    let f;
+    do { f = faces[(Math.random()*6)|0]; } while (f.axis === prevAxis);
+    prevAxis = f.axis;
+    const turns = [1,-1,2][(Math.random()*3)|0];
+    enqueueMove({ axis:f.axis, layer:f.layer, turns }, true, 95);
+  }
+  refreshStatus();
+});
+
+/* ---------- 自动求解（逆序回放所有已执行转动） ---------- */
+btnSolve.addEventListener('click', () => {
+  if (inputLocked || anim || moveQueue.length) return;
+  if (isSolved()) { history = []; updateStats(); setStatus('已经是还原状态 ✓', true); return; }
+  const seq = history.slice().reverse()
+    .map(m => ({ axis:m.axis, layer:m.layer, turns:normTurns(-m.turns) }));
+  if (!seq.length) return;
+  history = [];
+  inputLocked = true; mode = 'solve'; updateButtonsButtonsSafe();
+  seq.forEach(m => enqueueMove(m, false, 130));
+  refreshStatus();
+});
+function updateButtonsSafe(){ updateButtons(); }
+
+/* ---------- 重置 ---------- */
+btnReset.addEventListener('click', () => {
+  moveQueue.length = 0;
+  if (anim) { anim.targets.forEach(c => scene.attach(c)); anim = null; }
+  pivot.rotation.set(0, 0, 0);
+  cubies.forEach(c => {
+    if (c.parent !== scene) scene.attach(c);
+    c.position.copy(c.userData.home);
+    c.quaternion.identity();
+  });
+  history = []; inputLocked = false; mode = null;
+  setStatus('已重置'); updateStats(); updateButtons();
+});
+
+/* ---------- 手动：按钮 / 键盘 ---------- */
+const NOTATION = {
+  'R':{axis:'x',layer:1,turns:-1},  "R'":{axis:'x',layer:1,turns:1},
+  'L':{axis:'x',layer:-1,turns:1},  "L'":{axis:'x',layer:-1,turns:-1},
+  'U':{axis:'y',layer:1,turns:-1},  "U'":{axis:'y',layer:1,turns:1},
+  'D':{axis:'y',layer:-1,turns:1},  "D'":{axis:'y',layer:-1,turns:-1},
+  'F':{axis:'z',layer:1,turns:-1},  "F'":{axis:'z',layer:1,turns:1},
+  'B':{axis:'z',layer:-1,turns:1},  "B'":{axis:'z',layer:-1,turns:-1},
+};
+function doManual(not) {
+  if (inputLocked || moveQueue.length > 1) return;
+  enqueueMove({ ...NOTATION[not] }, true, 200);
+  setStatus('手动操作中');
+}
+['U',"U'",'D',"D'",'F',"F'",'B',"B'",'L',"L'",'R',"R'"].forEach(n => {
+  const b = document.createElement('button');
+  b.className = 'mv';
+  b.textContent = n.replace(/'/g, '′');
+  b.addEventListener('click', () => doManual(n));
+  movesPanel.appendChild(b);
+});
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const k = e.key.toUpperCase();
+  if (k.length !== 1 || !'UDLRFB'.includes(k)) return;
+  doManual(k + (e.shiftKey ? "'" : ''));
+});
+
+/* ---------- 手动：拖动色块 ---------- */
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const dragPlane = new THREE.Plane();
+let dragInfo = null;
+
+function castRay(e) {
+  ndc.set((e.clientX/innerWidth)*2 - 1, -(e.clientY/innerHeight)*2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+}
+function dominantAxis(v) {
+  const ax = Math.abs(v.x), ay = Math.abs(v.y), az = Math.abs(v.z);
+  if (ax >= ay && ax >= az) return { axis:'x', sign:Math.sign(v.x)||1 };
+  if (ay >= az)             return { axis:'y', sign:Math.sign(v.y)||1 };
+  return { axis:'z', sign:Math.sign(v.z)||1 };
+}
+function onPointerDown(e) {
+  if (inputLocked || anim || moveQueue.length) return;
+  castRay(e);
+  const hits = raycaster.intersectObjects(cubies, true);
+  if (!hits.length) return;
+  let cubie = hits[0].object;
+  while (cubie.parent && cubie.parent !== scene) cubie = cubie.parent;
+  const n = hits[0].face.normal.clone().transformDirection(hits[0].object.matrixWorld);
+  const dn = dominantAxis(n);
+  const normal = new THREE.Vector3();
+  normal[dn.axis] = dn.sign;
+  dragInfo = { cubie, normal, point:hits[0].point.clone(), done:false };
+  controls.enabled = false; // 拖动色块时禁用视角旋转
+}
+window.addEventListener('pointermove', e => {
+  if (!dragInfo || dragInfo.done) return;
+  castRay(e);
+  dragPlane.setFromNormalAndCoplanarPoint(dragInfo.normal, dragInfo.point);
+  const pt = new THREE.Vector3();
+  if (!raycaster.ray.intersectPlane(dragPlane, pt)) return;
+  const v = pt.sub(dragInfo.point);
+  if (v.length() < 0.28) return; // 拖动阈值
+  // 转轴 = 法线 × 拖动方向，方向符号即转动方向
+  const cross = new THREE.Vector3().crossVectors(dragInfo.normal, v);
+  const d = dominantAxis(cross);
+  const layer = Math.round(dragInfo.cubie.position[d.axis]);
+  dragInfo.done = true;
+  enqueueMove({ axis:d.axis, layer, turns:d.sign }, true, 200);
+  setStatus('手动操作中');
+});
+const endDrag = () => { if (dragInfo) { dragInfo = null; controls.enabled = true; } };
+window.addEventListener('pointerup', endDrag);
+window.addEventListener('pointercancel', endDrag);
+
+/* ================= 主循环 ================= */
+const clock = new THREE.Clock();
+function tick() {
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (!anim && moveQueue.length) startNextMove();
+  if (anim) {
+    anim.t += dt * 1000;
+    const t = Math.min(anim.t / anim.duration, 1);
+    const e = t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2; // easeInOutCubic
+    pivot.rotation[anim.move.axis] = anim.angle * e;
+    if (t >= 1) finishMove();
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+tick();
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+updateStats();
+updateButtons();
+</script>
+</body>
+</html>

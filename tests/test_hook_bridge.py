@@ -20,8 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import antigravity_hook_dispatch
 import session_hosts
+from antigravity_followups import delivery_text
 from tatai import paths
-from tatai.core import hook_bridge, team_orchestrator, teams, worktree_integrator
+from tatai.core import hook_bridge, team_orchestrator, teams, worktree_guard, worktree_integrator
 from tatai.core.board import Board
 from tatai.web.handler import Handler
 from tatai.web.handlers import antigravity as antigravity_handler
@@ -62,6 +63,16 @@ class HookBridgeTests(unittest.TestCase):
         _write_extension(self.data / 'extensions', extension_id,
                          server.url if server else 'http://127.0.0.1:41000', token, **fields)
         return token
+
+    def antigravity_hook_handler(self, *, decide=None):
+        handler = antigravity_handler.AntigravityHandlers()
+        handler.server = self.board
+        handler.read_plugin_json = Mock()
+        handler.send_json = Mock()
+        handler.antigravity_decide = decide or Mock(return_value=({}, None, False, None))
+        handler._record_antigravity_activity_locked = Mock()
+        handler._finish_antigravity_activity_io = Mock()
+        return handler
 
     def test_post_tool_use_requires_explicit_extension_subscription(self):
         server = _MockLarkAIServer()
@@ -425,12 +436,51 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertNotIn('injectSteps', out)
                 self.assertEqual(out, {'decision': 'allow'})
 
+    def test_prompt_entry_strips_worktree_prefixes_but_preserves_board_and_team_envelopes(self):
+        server = _MockLarkAIServer(handler_fn=lambda *_: (200, {'ok': True, 'output': {}}))
+        self.addCleanup(server.close)
+        self.register_extension('archive', server)
+        context = worktree_guard.build_worktree_prompt_context('/isolated checkout', '/example/main')
+        status = worktree_guard.build_worktree_status_block(['分支待合回'])
+        workspace = '请在工作目录 /isolated checkout 下处理以下任务：\n\n'
+        readonly = worktree_guard.MAIN_READONLY_REASON + '。\n\n'
+        legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE
+        team = (
+            '<tower-team-context>\n'
+            '<tower-archive-policy>{"archive_mode":"coordinator_write"}</tower-archive-policy>\n'
+            '</tower-team-context>\n\n'
+        )
+        new_prefix = '\n\n'.join((context, worktree_guard.WORKTREE_DEPLOY_CONSTRAINT, status)) + '\n\n'
+        for name, provider in (('PreInvocation', 'antigravity'), ('UserPromptSubmit', 'codex')):
+            for raw, expected in (
+                (new_prefix + team + '1', team + '1'),
+                (delivery_text(workspace + new_prefix + team + '1', 'req_board_123'),
+                 delivery_text(workspace + team + '1', 'req_board_123')),
+                (new_prefix + delivery_text(workspace + readonly + legacy + '\n\n' + team + '1', 'req_board_456'),
+                 delivery_text(workspace + team + '1', 'req_board_456')),
+            ):
+                with self.subTest(event=name, outer=raw.splitlines()[0]):
+                    self.request(name, provider=provider, prompt=raw)
+                    self.assertEqual(server.requests[-1]['body']['prompt'], expected)
+
+    def test_user_worktree_discussion_and_non_entry_prompt_are_preserved(self):
+        server = _MockLarkAIServer(handler_fn=lambda *_: (200, {'ok': True, 'output': {}}))
+        self.addCleanup(server.close)
+        self.register_extension('archive', server)
+        rules = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT
+        discussion = f'    请解释这段 Worktree 规则。\n\n{rules}\n\n{worktree_guard.MAIN_READONLY_REASON}。'
+        raw = rules + '\n\n' + discussion
+        for name, expected in (('UserPromptSubmit', discussion), ('PreToolUse', raw)):
+            with self.subTest(event=name):
+                self.request(name, prompt=raw)
+                self.assertEqual(server.requests[-1]['body']['prompt'], expected)
+
     def test_prompt_entry_timeout_stays_long_until_first_success_and_after_degradation(self):
         for provider, name in (('antigravity', 'PreInvocation'), ('codex', 'UserPromptSubmit')):
             with self.subTest(provider=provider), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
-                def request(timeout, response, event_name=name, prompt='检查拓扑'):
+                def request(timeout, response, event_name=name, prompt='检查拓扑', **extra):
                     post.return_value = response
-                    self.request(event_name, provider=provider, prompt=prompt)
+                    self.request(event_name, provider=provider, prompt=prompt, **extra)
                     self.assertEqual(post.call_args.kwargs['timeout'], timeout)
                     self.assertEqual(post.call_args.args[1]['client_timeout_ms'], int(timeout * 1000))
 
@@ -444,12 +494,12 @@ class HookBridgeTests(unittest.TestCase):
                 request(5.0, {'additionalContext': '档案上下文'})
                 self.assertFalse(guard.entry_degraded)
                 self.assertTrue(guard.initial_prompt_entry_settled)
-                request(1.2, allow, prompt='下一轮')
-                request(1.2, None, prompt='再下一轮')
+                request(3.5, allow, prompt='下一轮')
+                request(3.5, None, prompt='再下一轮')
                 self.assertTrue(guard.entry_degraded)
-                request(5.0, {'additionalContext': '已恢复'})
+                request(5.0, {'additionalContext': '已恢复'}, prompt='再下一轮', entry_policy_degraded=True)
                 self.assertFalse(guard.entry_degraded)
-                request(1.2, allow)
+                request(3.5, allow)
 
     def test_needs_entry_policy_preflight_checks_worker_guard_without_creating_it(self):
         def needs():
@@ -1044,6 +1094,8 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = None
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
+            # An identical UserPromptSubmit is a new user turn, so its fuse starts fresh.
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
             self.assertEqual(self.request('Stop'), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'ok': True, 'output': {}}
@@ -1139,7 +1191,7 @@ class HookBridgeTests(unittest.TestCase):
 
                 def respond(extension, payload):
                     if payload['hook_event_name'] == entry:
-                        if payload['client_timeout_ms'] == 1000:
+                        if payload['client_timeout_ms'] == 2500:
                             started.set()
                             if not release.wait(3):
                                 raise AssertionError('JIT did not release')
@@ -1166,10 +1218,18 @@ class HookBridgeTests(unittest.TestCase):
                     self.assertTrue(guard.initial_prompt_entry_settled)
                     self.assertFalse(guard.entry_degraded)
                     jit_calls = [call.args[1] for call in post.call_args_list
-                                 if call.args[1]['client_timeout_ms'] == 1000]
+                                 if call.args[1]['client_timeout_ms'] == 2500]
                     self.assertEqual(len(jit_calls), 1)
                     self.assertEqual(jit_calls[0]['prompt'], '原始用户请求')
                     self.assertIsNone(jit_calls[0]['tool_input'])
+                    initial = post.call_args_list[0].args[1]
+                    recovery = jit_calls[0]
+                    self.assertNotEqual(recovery['event_id'], initial['event_id'])
+                    self.assertEqual(recovery['user_input'], initial['user_input'])
+                    self.assertEqual(recovery['turn']['turn_id'], initial['turn']['turn_id'])
+                    self.assertEqual(recovery['turn']['turn_seq'], initial['turn']['turn_seq'])
+                    self.assertEqual(recovery['turn']['phase'], 'recovery')
+                    self.assertTrue(recovery['turn']['is_new_user_turn'])
                     self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
                     if provider == 'antigravity':
                         self.assertEqual(guard.pending_recovery_context, ('登记上下文',))
@@ -1185,7 +1245,7 @@ class HookBridgeTests(unittest.TestCase):
                 def respond(extension, payload):
                     if payload['client_timeout_ms'] == 5000:
                         return timeout
-                    if payload['client_timeout_ms'] == 1000:
+                    if payload['client_timeout_ms'] == 2500:
                         self.request(next_event, execution_num=2, **fields)
                         return {'additionalContext': '旧回合上下文'}
                     return {'ok': True, 'output': {}}
@@ -1212,13 +1272,116 @@ class HookBridgeTests(unittest.TestCase):
             self.request('PreToolUse')
             self.request('PreToolUse')
         self.assertEqual([call.args[1]['client_timeout_ms'] for call in post.call_args_list],
-                         [5000, 1500, 1500, 1000, 1500, 1500])
+                         [5000, 1500, 1500, 2500, 1500, 1500])
         rows = hook_bridge.get_policy_diagnostics(self.board)
         self.assertEqual([row['kind'] for row in rows], ['entry_failure', 'jit_entry_failure'])
         for key, value in vars(transport).items():
             if key != 'data':
                 self.assertEqual(stderr.getvalue().count(f'{key}={value!r}'), 2)
                 self.assertTrue(all(row[key] == value for row in rows))
+
+    def test_parallel_overlapping_pretool_denials_do_not_fuse_tightened_guard(self):
+        self.register_extension('policy')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=5000, detail='Request timed out',
+        )
+        denial = {'decision': 'deny', 'reason': '请先让用户完成问题档案绑定选择，选择前不执行原始请求。'}
+        both_in = threading.Barrier(2)
+        first_done = threading.Event()
+        call_seq = []
+        seq_lock = threading.Lock()
+
+        def respond(extension, payload):
+            if payload['hook_event_name'] == 'UserPromptSubmit':
+                return timeout
+            with seq_lock:
+                idx = len(call_seq)
+                call_seq.append(payload)
+            if idx < 2:
+                both_in.wait(timeout=3)
+                if idx == 1:
+                    first_done.wait(timeout=3)
+                return denial
+            return denial
+
+        with patch.object(hook_bridge, '_request_extension', side_effect=respond), \
+                patch('sys.stderr', StringIO()) as stderr, \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            self.request('UserPromptSubmit', prompt='原始首条请求', turn_id='turn-1')
+            fut1 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            fut2 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            res1 = fut1.result(timeout=3)
+            first_done.set()
+            res2 = fut2.result(timeout=3)
+            self.assertEqual(res1, {'block': denial['reason'], 'enforced': False})
+            self.assertEqual(res2, {'block': denial['reason'], 'enforced': False})
+            guard = self.board._hook_policy_guard[(('codex', ROOT), 'policy')]
+            self.assertFalse(guard.pretool_fused)
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            self.assertEqual(guard.same_reason_pretool_denies, 1)
+            # A sequential retry after the model has observed Denial #1 still respects the tightened fuse.
+            res3 = self.request('PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            self.assertEqual(res3, {})
+            self.assertTrue(guard.pretool_fused)
+            self.assertIn('released PreToolUse after repeated external blocks without progress', stderr.getvalue())
+
+    def test_pretool_timeout_does_not_credit_tool_progress(self):
+        self.register_extension('policy')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=1500, detail='Request timed out',
+        )
+        with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()):
+            post.return_value = {'decision': 'deny', 'reason': '先完成档案绑定'}
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {'block': '先完成档案绑定', 'enforced': False})
+            guard = self.board._hook_policy_guard[(('codex', ROOT), 'policy')]
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            post.return_value = timeout
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertFalse(guard.had_tool_progress)
+            self.assertEqual(guard.consecutive_pretool_denies, 1)
+            post.return_value = {'decision': 'allow'}
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertTrue(guard.had_tool_progress)
+            self.assertEqual(guard.consecutive_pretool_denies, 0)
+
+    def test_probe_entry_policy_replays_unsettled_prompt_and_turn_after_stop(self):
+        self._enable_tiered_team()
+        self.register_extension('ai-coding-doc')
+        timeout = hook_bridge.archive_bridge.TransportResult(
+            error_kind='timeout', retryable=True, elapsed_ms=5000, detail='Request timed out',
+        )
+        wrapped_prompt = '<tower-archive-policy mode="coordinator_write" harness="app" />\n看下b1573cf2会话'
+        with patch.object(hook_bridge, '_request_extension') as post, patch('sys.stderr', StringIO()):
+            post.return_value = timeout
+            self.assertEqual(
+                self.request('UserPromptSubmit', session_id=WORKER, team_root_session_id=ROOT,
+                             turn_id='turn-1', prompt=wrapped_prompt),
+                {},
+            )
+            post.return_value = {'ok': True, 'output': {}}
+            self.assertEqual(
+                self.request('Stop', session_id=WORKER, team_root_session_id=ROOT, turn_id='turn-1'),
+                {},
+            )
+            self.assertTrue(hook_bridge.needs_entry_policy_preflight(
+                self.board, 'codex', WORKER, root_session_id=ROOT,
+            ))
+            post.return_value = {'additionalContext': '这是新会话的首条消息，请让用户选择绑定档案。'}
+            result = hook_bridge.probe_entry_policy(
+                self.board, provider='codex', session_id=WORKER, root_session_id=ROOT,
+                role_id='2-2', cwd='/workspace', prompt='看下b1573cf2会话', model='aiden_gw/gemini-4-neon',
+            )
+        self.assertEqual(result, {'context': '这是新会话的首条消息，请让用户选择绑定档案。'})
+        probe_payload = post.call_args.args[1]
+        self.assertEqual(probe_payload['prompt'], wrapped_prompt)
+        self.assertEqual(probe_payload['turn_id'], 'turn-1')
+        self.assertTrue(probe_payload['entry_policy_degraded'])
+        self.assertEqual(probe_payload['client_timeout_ms'], 5000)
+        guard = self.board._hook_policy_guard[(('codex', WORKER), 'ai-coding-doc')]
+        self.assertTrue(guard.initial_prompt_entry_settled)
+        self.assertFalse(guard.entry_degraded)
+        self.assertIsNone(guard.unsettled_entry_prompt)
+        self.assertIsNone(guard.unsettled_entry_turn)
 
     def test_legacy_unconfigured_bridge_does_not_log_entry_failure(self):
         TransportResult = hook_bridge.archive_bridge.TransportResult
@@ -1601,11 +1764,7 @@ class HookBridgeTests(unittest.TestCase):
                 }
                 self.board.antigravity_launches = {'launch-id': launch}
                 calls = []
-                handler = SimpleNamespace(
-                    server=self.board, read_plugin_json=Mock(), send_json=Mock(),
-                    antigravity_decide=Mock(return_value=({}, None, False, None)),
-                    record_antigravity_activity=Mock(),
-                )
+                handler = self.antigravity_hook_handler()
 
                 def notify(*args, **kwargs):
                     self.assertFalse(self.board.lock.locked())
@@ -1668,10 +1827,7 @@ class HookBridgeTests(unittest.TestCase):
                         teams.record_worker_history(ROOT, sid)
                     return {}, None, False, None
 
-                handler = SimpleNamespace(
-                    server=self.board, read_plugin_json=Mock(), send_json=Mock(),
-                    antigravity_decide=decide, record_antigravity_activity=Mock(),
-                )
+                handler = self.antigravity_hook_handler(decide=decide)
                 with patch('antigravity_hook_dispatch.normalize') as normalize, \
                         patch.object(antigravity_handler.antigravity_sessions, 'subagent_parent_info', return_value=(None, None)), \
                         patch.object(antigravity_handler.antigravity_sessions, 'find_transcript', return_value=None), \
@@ -1720,11 +1876,7 @@ class HookBridgeTests(unittest.TestCase):
         }
         self.board.antigravity_launches = {launch_id: launch}
         self.board.lock = threading.Lock()
-        handler = SimpleNamespace(
-            server=self.board, read_plugin_json=Mock(), send_json=Mock(),
-            antigravity_decide=Mock(return_value=({}, None, False, None)),
-            record_antigravity_activity=Mock(),
-        )
+        handler = self.antigravity_hook_handler()
 
         with patch.object(session_hosts, 'DATA_DIR', self.data), \
              patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'), \
@@ -1933,11 +2085,7 @@ class HookBridgeTests(unittest.TestCase):
                       cwd=str(self.data), launch_req_id=request_id, **launch_fields)
         self.board.antigravity_launches = {launch_id: launch}
         native_id = '44ecdbcf-75a1-4cc4-bd7b-76beefb9e085'
-        handler = SimpleNamespace(
-            server=self.board, read_plugin_json=Mock(), send_json=Mock(),
-            antigravity_decide=Mock(return_value=({}, None, False, None)),
-            record_antigravity_activity=Mock(),
-        )
+        handler = self.antigravity_hook_handler()
         marker = antigravity_handler.antigravity_sessions.BOARD_MARKER
         prompt = f'{marker}\n<session-board-request>{request_id}</session-board-request>\n部署验收'
         with patch.object(session_hosts, 'DATA_DIR', self.data), \
@@ -2215,7 +2363,7 @@ class AntigravityDeployLaunchTests(GitWorktreeFixture):
         with patch.object(transport, 'run_direct_agentapi_job', side_effect=start) as direct, \
              patch.object(hook_bridge.archive_bridge, 'notify_worker_delegation') as notify:
             result = launch_job()
-            direct.assert_called_once()
+            self.assertEqual(direct.call_count, 1, result)
             notify.assert_not_called()
         self.assertEqual(len(checked), 1)
         return result, checked[0]
@@ -2233,7 +2381,7 @@ class AntigravityDeployLaunchTests(GitWorktreeFixture):
         launch = self._deployment('team')
         workers = []
 
-        def start_worker(board, root_sid, *, prompt, image_paths, image_ids):
+        def start_worker(board, root_sid, *, prompt, image_paths, **_):
             config = teams.get_team_session(root_sid)['config']
             role = next(role for role in teams.active_roles(config) if role['host'] == 'antigravity')
             full_prompt, _ = teams.build_worker_prompt_with_delta(

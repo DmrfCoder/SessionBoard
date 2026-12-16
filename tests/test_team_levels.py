@@ -13,7 +13,63 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import team_orchestrator as orchestrator, teams
+from tatai.core import team_orchestrator as orchestrator, team_policy, teams
+
+
+class FrontlineEscalationPolicyTests(unittest.TestCase):
+    def test_frontline_escalation_precedence_and_small_fix_boundary(self):
+        scoped = {'role_id': '2-1', 'action_mode': 'code', 'scope_paths': ['src/auth.py', 'src/a.py']}
+        unscoped = dict(scoped, scope_paths=[])
+        ops = dict(scoped, action_mode='ops')
+        documentation = dict(scoped, scope_paths=['README', 'docs/guide.md', 'theme.css', 'tests/test_auth.py'])
+        assets = dict(scoped, scope_paths=['assets/icon.svg', 'i18n/en.json'])
+        prior = ['src/b.py', 'src/c.py']
+        cases = (
+            ('spec', dict(has_spec=True, design_confirm_requested=True, mutating_delegations=[scoped]),
+             'frontline_spec_authored'),
+            ('design', dict(design_confirm_requested=True, mutating_delegations=[ops]), 'frontline_design_confirm'),
+            ('no mutating delegation', dict(prior_written_files=prior, gate_rejects=1), ''),
+            ('ops only', dict(mutating_delegations=[ops, ops], prior_written_files=prior, gate_rejects=1), ''),
+            ('low-risk exemption', dict(mutating_delegations=[documentation, assets, ops],
+                                        prior_written_files=['README', 'tests/test_b.py'], gate_rejects=1), ''),
+            ('empty scope cannot claim exemption', dict(mutating_delegations=[documentation, unscoped]),
+             'frontline_multi_slice_code'),
+            ('prior code disqualifies exemption', dict(mutating_delegations=[documentation],
+                                                       prior_written_files=prior, gate_rejects=1),
+             'frontline_post_gate_reject_rework'),
+            ('gate precedes slicing', dict(mutating_delegations=[scoped, unscoped], gate_rejects=1),
+             'frontline_post_gate_reject_rework'),
+            ('slicing precedes scope and risk', dict(mutating_delegations=[scoped, unscoped],
+                                                    prior_written_files=prior), 'frontline_multi_slice_code'),
+            ('scope precedes risk', dict(mutating_delegations=[scoped, ops], prior_written_files=prior),
+             'frontline_scope_exceeds_small_fix'),
+            ('exactly three deduplicated files', dict(mutating_delegations=[dict(
+                scoped, scope_paths=['./src/b.py', 'src/a.py', 'theme.css', 'tests/test_a.py'],
+            ), ops], prior_written_files=prior), ''),
+        )
+        self.assertEqual(team_policy.FRONTLINE_SMALL_FIX_MAX_FILES, 3)
+        for label, signals, expected in cases:
+            with self.subTest(label=label):
+                escalate, code, reason = team_policy.should_auto_escalate_frontline_step(**signals)
+                self.assertEqual((escalate, code, bool(reason)), (bool(expected), expected, bool(expected)))
+
+    def test_frontline_senior_risk_checks_declared_and_already_written_paths(self):
+        expected = 'frontline_senior_high_risk_code'
+        for role_id, level, scope, prior, reason in (
+            ('2-1#batch:1', '', ['tatai/core/team_orchestrator.py'], [], expected),
+            ('coder', '', [], ['src/authn.py'], expected),
+            ('custom', '2-1', ['src/main.py'], ['src/StateMachine.kt'], expected),
+            ('1-2', '1-2', ['tatai/core/team_orchestrator.py'], [], ''),
+            ('2-1', '2-1', ['src/author.py'], [], ''),
+        ):
+            with self.subTest(role_id=role_id, scope=scope, prior=prior):
+                escalate, code, detail = team_policy.should_auto_escalate_frontline_step(
+                    mutating_delegations=[{
+                        'role_id': role_id, 'role_level': level, 'action_mode': 'code', 'scope_paths': scope,
+                    }],
+                    prior_written_files=prior,
+                )
+                self.assertEqual((escalate, code, bool(detail)), (bool(reason), reason, bool(reason)))
 
 
 class TeamLevelTests(unittest.TestCase):
@@ -39,6 +95,19 @@ class TeamLevelTests(unittest.TestCase):
         roles = teams.public_session_info(self.sid)['roles']
         self.assertEqual({role['id']: role['level'] for role in roles},
                          {'3-1': '3-1', '2-2': '2-2', '2-1': '2-1', '1-2': '1-2', 'operator': '1-2', 'qa': '1-2'})
+
+    def test_default_route_keeps_proposal_owner_when_no_sticky_role(self):
+        proposal = {'last_turn_was_proposal': True, 'last_design_coordinator_role_id': '3-1'}
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '3-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='2-1')), '2-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, sticky_role_id='unknown')), '3-1')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_turn_was_proposal=False)), '2-2')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, dict(proposal, last_design_coordinator_role_id='x')), '2-2')
+        self.assertEqual(teams.resolve_default_role_id(self.cfg), '2-2')
+        pipeline = dict(self.cfg, mode='pipeline')
+        self.assertEqual(teams.resolve_default_role_id(pipeline, dict(proposal, sticky_role_id='2-1')), '2-2')
+        self.roles['3-1']['enabled'] = False
+        self.assertEqual(teams.resolve_default_role_id(self.cfg, proposal), '2-2')
 
     def _replace_tiered_baseline(self, **fields):
         catalog = teams.load_catalog()
@@ -451,7 +520,7 @@ class TeamLevelTests(unittest.TestCase):
                 if customization == 'none':
                     self.assertEqual(preset, self.cfg)
                     self.assertEqual((preset['stage_budget_minutes'], preset['stage_budget_uncached_tokens']),
-                                     (90, 3_500_000))
+                                     (90, 10_000_000))
                 elif customization == 'research-route':
                     self.assertEqual(preset, dict(self.cfg, research_route=legacy['research_route']))
                 elif customization == 'stage-budget':
@@ -463,7 +532,7 @@ class TeamLevelTests(unittest.TestCase):
                     legacy.setdefault('entry_role', legacy['coordinator_role'])
                     legacy.setdefault('research_route', teams.DEFAULT_RESEARCH_ROUTE)
                     legacy.setdefault('stage_budget_minutes', 90)
-                    legacy.setdefault('stage_budget_uncached_tokens', 3_500_000)
+                    legacy.setdefault('stage_budget_uncached_tokens', 10_000_000)
                     self.assertEqual(preset, legacy)
 
     def test_tiered_v1_factory_limit_and_entry_migrate_together(self):
@@ -667,7 +736,7 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(resolved['2-2'], triage['prompt'] if custom_triage else self.roles['2-2']['prompt'])
                 self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
 
-    def test_tiered_dev_v7_four_quadrant_topology_routing_prompts(self):
+    def test_tiered_dev_frontline_routing_prompts(self):
         teams.reset_seed_catalog()
         conn = teams._open_db()
         try:
@@ -682,10 +751,8 @@ class TeamLevelTests(unittest.TestCase):
         )
         first_line = p_first.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for phrase in (
-            '按 A/B/C 扁平路由',
-            'A 档直通',
-            'B 档不升级',
-            'C 档仅架构级才升 @3-1',
+            '快通道闭环',
+            '方案与大改必升 @3-1',
         ):
             self.assertIn(phrase, first_line)
             self.assertEqual(p_first.count(phrase), 1)
@@ -734,7 +801,7 @@ class TeamLevelTests(unittest.TestCase):
         for rule in (
             '已知事实/1–2 条只读轻查直接答零派单',
             '长日志/外部会话/跨仓查证派 @1-2（mode="research" 只读或 mode="ops" 取证，可并发）',
-            '1–3 路均衡并行编码',
+            '派 @2-1 单路编码',
         ):
             self.assertIn(rule, first_line)
         self.assertIn('禁止主控代跑终验取证', prompt)
@@ -760,21 +827,17 @@ class TeamLevelTests(unittest.TestCase):
         )
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
-            '零派单', '1–2 文件小修',
-            '≤8 源码文件的多模块修 Bug（跨 1–2 模块）', '1–3 路均衡并行编码',
-            '单片禁塞 >2–3 大核源码',
-            '用 high', '可设 effort="medium"',
-            '新建独立子系统/架构选型', '跨系统协议或 Schema 破坏性重构',
-            '≥3 耦合子系统高危并发/安全大改', '点名 @3-1',
-            '多文件修 Bug 或拆并行编码禁升',
-            '最多 1 步只读摸底', '禁先派编码或同身份审查',
+            '零派单', '纯文档/样式/文案/纯单测',
+            '根因唯一、单模块 ≤2–3 源码文件的局部小修', '单片禁塞 >2–3 大核源码', '可设 effort="medium"',
+            '新方案、机制/状态机/策略/协议/高敏核心变更', '跨模块或需 ≥2 路并行编码',
+            '复盘定治理路线、终验暴露系统性缺陷', '最多 1 步只读摸底',
+            '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码',
             '<tower-delegate to="3-1" escalate="true">',
             '事实/路径/边界', 'confirm_design="true"',
-            '按需派你 mode="review"',
         ):
             self.assertIn(rule, protocol)
-        self.assertNotIn('可拆 ≥2 路并行编码切片', protocol)
-        self.assertNotIn('只有边界明确、局限于既有单一模块且只需单路编码', protocol)
+        self.assertNotIn('多文件编码先出 <tower-spec>', prompt)
+        self.assertNotIn('附 <tower-design-confirm/>', prompt)
 
     def test_architect_prompt_flattens_waves_and_differentiates_tiers(self):
         architect = self.roles['3-1']
@@ -784,6 +847,10 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '禁重扫全仓',
+            '从第一性原理亲自定方案',
+            '问题本质、核心不变量、根治机制与补丁取舍及契约边界',
+            '禁照搬一线局部补丁',
+            '@2-2 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案',
             '均衡并发拆派 @2-1 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码',
             '并发派 @1-2 mode="research" 分片调研',
             '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
@@ -791,15 +858,36 @@ class TeamLevelTests(unittest.TestCase):
             '改点明确且非并发/安全可设 effort="medium"',
         ):
             self.assertIn(rule, protocol)
+        self.assertNotIn('@2-2（mode="plan"）', prompt)
         self.assertIn('除非用户明确要求代码审查，否则结单前无需派发同步审查', prompt)
         self.assertIn('系统自动触发非阻塞后台异构 diff 审查', prompt)
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
+        arch = self.roles['3-1']
         patterns = teams._role_match_patterns(self.cfg['roles'])
         self.assertEqual(teams._match_roles_in_text('请 @1-2 处理', patterns), [light])
         self.assertEqual(teams._match_roles_in_text('请看 @3-1-2 或 1-2-extra', patterns), [])
         self.assertEqual(teams.parse_user_mention('@1-2，请调研', self.cfg['roles']), (light, '请调研'))
+
+        # Inline / later-paragraph @mention of a single role routes to that role and preserves full text
+        multi_para = '图1 这里有几个问题...\n图2 还有其他问题...\n@3-1 上述问题请你从第一性原理统一修复'
+        self.assertEqual(teams.parse_user_mention(multi_para, self.cfg['roles']), (arch, multi_para))
+        repeated = '先看下问题，@3-1 帮忙分析，@3-1 统一给出方案'
+        self.assertEqual(teams.parse_user_mention(repeated, self.cfg['roles']), (arch, repeated))
+
+        # Multiple distinct roles -> do not force single-role routing
+        multi_roles = '先让 @3-1 定方案，再让 @2-2 实现'
+        self.assertEqual(teams.parse_user_mention(multi_roles, self.cfg['roles']), (None, multi_roles))
+
+        # Ignore code blocks, inline code, emails, and partial tokens
+        for ignored in (
+            '参考 `@3-1` 的写法',
+            '```\n@3-1 测试代码\n```\n请帮忙看下',
+            '联系邮箱 user@3-1.com 处理',
+            '请看 @3-1-2 的说明',
+        ):
+            self.assertEqual(teams.parse_user_mention(ignored, self.cfg['roles']), (None, ignored.strip()), ignored)
 
     def test_v4_adds_routing_without_changing_legacy_tuples(self):
         text = (
@@ -975,7 +1063,7 @@ class TeamLevelTests(unittest.TestCase):
             gate.assert_not_called()
             self._start_turn(board, worker, prompt='@3-1 请解释接口')
             gate.assert_not_called()
-            self._start_turn(board, worker, prompt='修复局部参数')
+            self._start_turn(board, worker, prompt='@2-2 修复局部参数')
             gate.assert_called_once()
             self.assertEqual(gate.call_args.args[0]['host'], 'codex')
 
@@ -1725,6 +1813,21 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(teams.load_catalog()['presets'][0], stored)
         self.assertNotIn('<tower-spec>', teams._TIERED_DEV_V8_FACTORY_ARCHITECT_PROMPT)
 
+    def test_tiered_v10_upgrades_factory_roles_without_replacing_custom_roles(self):
+        teams.reset_seed_catalog()
+        legacy = teams.validate_team_config(self.cfg)
+        legacy_prompts = teams._TIERED_DEV_V9_FACTORY_PROMPTS
+        prompts = {'2-2': legacy_prompts['2-2'], '3-1': legacy_prompts['3-1'] + ' 自定义职责'}
+        for role in legacy['roles']:
+            if role['id'] in prompts:
+                role['prompt'] = prompts[role['id']]
+        self._store_preset_before_migration(legacy, ('seed_tiered_dev_v10',))
+        self._store_legacy_config(legacy)
+        for config in (teams.load_catalog()['presets'][0], teams.get_team_session(self.sid)['config']):
+            updated = {role['id']: role['prompt'] for role in config['roles']}
+            self.assertEqual(updated['2-2'], self.roles['2-2']['prompt'])
+            self.assertEqual(updated['3-1'], prompts['3-1'])
+
     def test_tiered_research_role_migration_upgrades_legacy_default_and_preserves_custom(self):
         teams.reset_seed_catalog()
         marker = 'seed_tiered_dev_research_role_v1'
@@ -1796,6 +1899,62 @@ class TeamLevelTests(unittest.TestCase):
         self.assertIn('编码回执', delta)
         self.assertNotIn('契约一', delta)
         self.assertNotIn('契约二', delta)
+
+    def test_top_level_architect_enforces_delegate_only_guardrail(self):
+        import cli_turn_runner
+
+        board, repo = self._flow_fixture()
+        seen = []
+
+        # First-line entry (2-2) keeps direct write capability (not delegate-only)
+        self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
+        self.assertEqual(seen, [('2-2', False)])
+
+        seen.clear()
+
+        def worker(role, full_prompt, _instruction):
+            seen.append((role['id'], role.get('permission_mode'), bool(role.get('coordinator_delegate_only')), full_prompt))
+            if role['id'] == '3-1' and sum(1 for item in seen if item[0] == '3-1') == 1:
+                return ('<tower-delegate to="2-1" mode="code">实现修复</tower-delegate>', 'w-31')
+            return ('已完成', f"w-{role['id']}")
+
+        self._start_turn(board, worker, prompt='@3-1 你来完成这个任务')
+        self.assertEqual([(r, pm, d) for r, pm, d, _ in seen], [
+            ('3-1', 'write', True),
+            ('2-1', 'write', False),
+            ('3-1', 'write', True),
+        ])
+        self.assertIn('严禁亲自修改源码', seen[0][3])
+
+        # CliTurnRunner physically denies Write/Edit/git commit/ssh for delegate-only coordinator
+        responses = []
+        runner = cli_turn_runner.CliTurnRunner(
+            'claude',
+            root_session_id='w-31',
+            cwd=str(repo),
+            command=['/bin/claude'],
+            env={},
+            target_native_id='n-31',
+            clean_prompt='@3-1 你来完成这个任务',
+            read_only=True,
+            read_only_shell=True,
+            read_only_shell_denied_message=cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED,
+        )
+        runner._send_control_response = lambda req_id, body: responses.append((req_id, body))
+        for idx, (tool, inp) in enumerate([
+            ('Read', {'file_path': 'a.py'}),
+            ('Bash', {'command': 'git status'}),
+            ('Write', {'file_path': 'a.py', 'content': 'x'}),
+            ('Edit', {'file_path': 'a.py', 'old_string': 'a', 'new_string': 'b'}),
+            ('Bash', {'command': 'git commit -m test'}),
+            ('Bash', {'command': 'ssh prod ls'}),
+        ]):
+            runner._handle_can_use_tool(f'r{idx}', {'tool_name': tool, 'input': inp})
+        self.assertEqual(responses[0][1]['behavior'], 'allow')
+        self.assertEqual(responses[1][1]['behavior'], 'allow')
+        for denied_idx in (2, 3, 4, 5):
+            self.assertEqual(responses[denied_idx][1]['behavior'], 'deny')
+            self.assertEqual(responses[denied_idx][1]['message'], cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED)
 
 
 if __name__ == '__main__':

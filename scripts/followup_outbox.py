@@ -13,6 +13,7 @@ import threading
 import time
 
 import session_hosts
+from tatai.core.prompts import public_referenced_sessions
 
 ACTIVE_STATES = {'queued', 'delivered'}
 DISMISSABLE_STATES = {'failed', 'canceled'}
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS board_outbox(
   text TEXT NOT NULL,
   image_ids_json TEXT NOT NULL DEFAULT '[]',
   quote_json TEXT,
+  referenced_sessions_json TEXT NOT NULL DEFAULT '[]',
   model TEXT,
   effort TEXT,
   state TEXT NOT NULL,
@@ -60,6 +62,11 @@ def _writable_db():
     db = session_hosts.database()
     if not session_hosts._is_schema_initialized('followup_outbox', session_hosts.DB, conn=db):
         db.executescript(_SCHEMA)
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(board_outbox)')}
+            if 'referenced_sessions_json' not in columns:
+                db.execute("ALTER TABLE board_outbox ADD COLUMN referenced_sessions_json TEXT NOT NULL DEFAULT '[]'")
         session_hosts._mark_schema_initialized('followup_outbox', session_hosts.DB, conn=db)
     return db
 
@@ -137,6 +144,7 @@ def _clone_public(item):
         cloned['images'] = [dict(img) for img in cloned['images']]
     if isinstance(cloned.get('quote'), dict):
         cloned['quote'] = dict(cloned['quote'])
+    cloned['referenced_sessions'] = public_referenced_sessions(cloned.get('referenced_sessions'))
     return cloned
 
 
@@ -307,6 +315,7 @@ def format_public(row):
             for i, iid in enumerate(image_ids)
         ],
         'quote': quote,
+        'referenced_sessions': _row_references(row),
         'model': row.get('model') or '',
         'effort': row.get('effort') or '',
         'state': row['state'],
@@ -327,6 +336,7 @@ def upsert(
     *,
     image_ids=None,
     quote=None,
+    referenced_sessions=None,
     model=None,
     effort=None,
     state='delivered',
@@ -345,6 +355,7 @@ def upsert(
     ids = [iid for iid in (image_ids or []) if isinstance(iid, str) and iid]
     image_ids_json = json.dumps(ids, ensure_ascii=False)
     quote_json = json.dumps(quote, ensure_ascii=False) if isinstance(quote, dict) else None
+    refs_json = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
     stopped_int = 1 if stopped else 0
     err = str(error)[:800] if error else None
     with closing(_writable_db()) as db:
@@ -358,10 +369,10 @@ def upsert(
             )
         db.execute(
             'INSERT INTO board_outbox('
-            'request_id, session_id, provider, text, image_ids_json, quote_json, '
+            'request_id, session_id, provider, text, image_ids_json, quote_json, referenced_sessions_json, '
             'model, effort, state, stopped, error, baseline_count, baseline_matches, '
             'landed, created_at, updated_at) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) '
             'ON CONFLICT(request_id) DO UPDATE SET '
             'state=excluded.state, stopped=excluded.stopped, error=excluded.error, '
             'landed=0, updated_at=excluded.updated_at',
@@ -372,6 +383,7 @@ def upsert(
                 text or '',
                 image_ids_json,
                 quote_json,
+                refs_json,
                 model or None,
                 effort or None,
                 state,
@@ -397,6 +409,46 @@ def upsert(
     if workflow is not None:
         row['display_text'] = workflow['display_text']
     return format_public(row)
+
+
+def _row_references(row):
+    return public_referenced_sessions(_parse_json(row.get('referenced_sessions_json'), []))
+
+
+def edit_queued(session_id, request_id, text, referenced_sessions):
+    """Update the display content and references together while the receipt is queued."""
+    encoded = json.dumps(public_referenced_sessions(referenced_sessions), ensure_ascii=False)
+    with closing(_writable_db()) as db, db:
+        changed = db.execute(
+            "UPDATE board_outbox SET text=?, referenced_sessions_json=?, updated_at=? "
+            "WHERE session_id=? AND request_id=? AND state='queued' AND landed=0",
+            (text, encoded, time.time(), session_id, request_id),
+        ).rowcount
+    if changed:
+        _bump_cache()
+    return bool(changed)
+
+
+def references_for_team_messages(session_id, request_ids):
+    """Recover the reference chips for queued turns that have landed in the team ledger."""
+    refs = {}
+    for offset in range(0, len(request_ids), 500):
+        batch = request_ids[offset:offset + 500]
+        placeholders = ','.join('?' for _ in batch)
+        try:
+            rows = _readonly_rows(
+                'SELECT request_id, referenced_sessions_json FROM board_outbox '
+                f"WHERE session_id=? AND provider='team' AND request_id IN ({placeholders})",
+                (session_id, *batch),
+            )
+        except sqlite3.OperationalError as exc:
+            if 'no such column: referenced_sessions_json' in str(exc):
+                return refs
+            raise
+        for row in rows:
+            if public := _row_references(row):
+                refs[row['request_id']] = public
+    return refs
 
 
 def update_state(request_id, session_id, *, state, stopped=False, error=None, now=None):

@@ -8,11 +8,25 @@ import sys
 
 WORKTREE_CONTEXT_MARKER = '<tower-worktree-context>'
 WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
+WORKTREE_STATUS_MARKER = '<tower-worktree-status>'
+WORKTREE_STATUS_END = '</tower-worktree-status>'
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
-DEPLOY_HANDOFF_GUIDANCE = (
+POST_DEPLOY_REPORT_TAG = 'tower-post-deploy-report'
+LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
     '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
     '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
+)
+DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
+    '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
+    '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+)
+_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
+    '交接时只需简述隔离区验证，标签摘要仅写主干部署与基础健康核验。部署提交后仍在等待结果，请勿宣称已上线。'
+    'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
+    '若部署后还需继续评测或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
 WORKTREE_DEPLOY_INTRO = '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
 WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
@@ -21,14 +35,32 @@ WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
 )
 WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + DEPLOY_HANDOFF_GUIDANCE
 
-_HANDOFF_BLOCK = re.compile(
-    rf'<{DEPLOY_HANDOFF_TAG}>\s*([^<>]+?)\s*</{DEPLOY_HANDOFF_TAG}>', re.DOTALL,
+_HANDOFF_OPEN = re.compile(rf'<{DEPLOY_HANDOFF_TAG}(?=$|[^\w:-])', re.IGNORECASE)
+_HANDOFF_ATTRIBUTE = re.compile(
+    r"""(?P<name>[\w:-]+)[ \t]*=[ \t]*(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'=<>\x60]+)"""
 )
-_FENCED_OR_INLINE_CODE = re.compile(r'```[^\n]*\n.*?(?:```|\Z)|~~~[^\n]*\n.*?(?:~~~|\Z)|`[^`\n]*`', re.DOTALL)
+_HANDOFF_BLOCK = re.compile(
+    rf'<{DEPLOY_HANDOFF_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*>'
+    rf'(?P<summary>.*?)</{DEPLOY_HANDOFF_TAG}>',
+    re.IGNORECASE | re.DOTALL,
+)
+_NON_PROSE = re.compile(
+    r'^[ \t]{0,3}(?P<fence>(?P<fencechar>[\x60~])(?P=fencechar){2,})[^\n]*'
+    r'(?:\n.*?(?:^[ \t]{0,3}(?P=fence)(?P=fencechar)*[ \t]*(?=\r?$)|\Z)|\Z)'
+    r'|^[ \t]*>[^\n]*'
+    r'|^(?: {4}|[ ]{0,3}\t)[^\n]*'
+    r'|(?<!\x60)(?P<ticks>\x60+)(?!\x60)[^\n]*?(?<!\x60)(?P=ticks)(?!\x60)',
+    re.MULTILINE | re.DOTALL,
+)
+_HANDOFF_EXAMPLE = re.compile(
+    r'(?:示例|例如|样例|模板|\b(?:example|sample|template|placeholder)\b)[^。!?！？:：]{0,36}[:：]?\s*$'
+    r'|(?:格式|\bformat\b)\s*[:：]\s*$',
+    re.IGNORECASE,
+)
 _DEPLOY_ACTION = r'(?:部署|发布|上线|(?:覆盖|重新)?安装|\b(?:re-?deploy|deploy|publish|release|reinstall|install|go live)\b)'
 _DEPLOY_NEGATION = re.compile(
-    rf'(?:不要|暂不|先不|不必|无需|不需要|禁止|别|仅讨论|只讨论)\s*'
-    rf'(?:(?:实际|直接|自动|立即|先|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
+    rf'(?:不要|暂不|先不|不必|无需|不需要|不允许|拒绝|取消|禁止|别|仅讨论|只讨论)\s*'
+    rf'(?:(?:实际|直接|自动|立即|先|再|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
     rf'|\b(?:do not|don[’\']t|never|no need to|hold off on|avoid|without|skip|no|not)\s+'
     rf'(?:actually\s+|automatically\s+|yet\s+)?(?:{_DEPLOY_ACTION}|deploying|deployments?|publishing|installation)\b'
     rf'|{_DEPLOY_ACTION}[\s，,]*(?:先不|先别|暂缓|暂停|暂不|等我确认|需要我确认)'
@@ -75,24 +107,78 @@ _DEPLOY_DISCUSSION_INTRO = re.compile(
     r'explain|analyze|review|fix)\b[^.!?\n]{0,100}\b(?:deploy\w*|release\w*|publish\w*|install\w*)\b',
     re.IGNORECASE,
 )
+_DEPLOY_SENTENCE_BOUNDARY = re.compile(r'([。！？!?\n;；]|(?<=\S)\.(?=\s|$))')
+_ZH_POST_DEPLOY = re.compile(
+    r'^(?:请|麻烦|等到?|等待|待|在|由|他|她|你|我们|集成发布器|发布器|Tower|这次|本轮|先|\s)*'
+    r'(?:部署|发布|上线)(?:(?:到|至)(?:预发|测试|生产|线上|正式)(?:环境)?)?(?:'
+    r'(?:完毕|完成|结束|成功|完)(?:了)?(?:以后|之后|后)?|(?:以后|之后|后)|[，,\s]*(?:然后|再))'
+    r'(?:你|我们|请|麻烦|然后|再|由|回到原(?:隔离)?会话|[,，\s])*'
+    r'(?:继续|接着|接手|开始|恢复)?\s*(?:把|将)?'
+    r'(?:完成|跑|做|执行|处理|推进|跟进|验收|核验|评测|验证|迭代|回测|实测|测试|修复)',
+    re.IGNORECASE,
+)
+_EN_CONTINUE_ACTION = (
+    r'(?:continue|resume|carry on(?: with)?)\s+'
+    r'(?:with\s+)?(?:\w+\s+){0,4}'
+    r'(?:tests?|testing|validation|validating|verification|verifying|evaluation|evaluating|'
+    r'acceptance|iteration|iterating|work|tasks?|implementation|fix(?:es|ing)?)\b'
+)
+_EN_DEPLOY_EVENT = (
+    r'(?:(?:the\s+)?(?:deployment|release|rollout|publication)'
+    r'(?:\s+(?:is\s+complete|completes?|finishes?|succeeds?|ends?))?'
+    r'|(?:(?:it|this|the\s+(?:app|build|version))\s+(?:is\s+|has\s+been\s+))?(?:deployed|released|published))'
+)
+_EN_POST_DEPLOY = re.compile(
+    rf'^(?:(?:please|kindly|(?:can|could|would) you)\s+)?'
+    rf'(?:(?:after|once|when)\s+{_EN_DEPLOY_EVENT}[,\s]+(?:please\s+|you\s+)?{_EN_CONTINUE_ACTION}'
+    rf'|{_EN_CONTINUE_ACTION}\s+(?:after|once|when)\s+{_EN_DEPLOY_EVENT})',
+    re.IGNORECASE,
+)
 
 
 def _request_prose(prompt):
-    return _FENCED_OR_INLINE_CODE.sub(' ', re.sub(r'(?m)^\s*>[^\n]*', '', prompt))
+    # Preserve offsets and line boundaries so handoff text can be extracted from the original reply.
+    return _NON_PROSE.sub(lambda match: re.sub(r'[^\r\n]', ' ', match[0]), prompt)
 
 
 def worktree_deploy_declined(prompt):
-    return isinstance(prompt, str) and bool(_DEPLOY_NEGATION.search(_request_prose(prompt)))
+    return isinstance(prompt, str) and bool(_DEPLOY_NEGATION.search(_request_prose(prompt).replace('**', '')))
+
+
+def _worktree_deploy_prose(prompt):
+    if not isinstance(prompt, str):
+        return ''
+    prose = _request_prose(prompt).replace('**', '').strip()
+    if _DEPLOY_NEGATION.search(prose):
+        return ''
+    if _DEPLOY_DISCUSSION_INTRO.match(prose) and re.search(r'[:：]\s*\n|\n\s*(?:\d+[.)、]|[-*]\s)', prose):
+        return ''
+    return prose
+
+
+def _post_deploy_continue_sentence(prose):
+    parts = _DEPLOY_SENTENCE_BOUNDARY.split(prose)
+    for sentence, ending in zip(parts[::2], [*parts[1::2], '']):
+        sentence = re.sub(r'^\s*(?:[-*]\s+|\d+[.)、]\s*)?', '', sentence).strip()
+        if _DEPLOY_DISCUSSION.search(sentence):
+            continue
+        if ending in ('?', '？') and not re.match(r'^(?:can|could|would) you\b', sentence, re.IGNORECASE):
+            continue
+        if _ZH_POST_DEPLOY.match(sentence) or _EN_POST_DEPLOY.match(sentence):
+            return sentence
+    return ''
+
+
+def detect_worktree_post_deploy_continue(prompt):
+    """Recognize an explicit request to resume work once deployment finishes."""
+    return bool(_post_deploy_continue_sentence(_worktree_deploy_prose(prompt)))
 
 
 def detect_worktree_deploy_intent(prompt):
     """Recognize explicit requests to execute deployment, publication, or app installation."""
-    if not isinstance(prompt, str) or worktree_deploy_declined(prompt):
-        return {'requested': False}
-    prose = _request_prose(prompt).replace('**', '').strip()
-    if _DEPLOY_DISCUSSION_INTRO.match(prose) and re.search(r'[:：]\s*\n|\n\s*(?:\d+[.)、]|[-*]\s)', prose):
-        return {'requested': False}
-    for sentence in re.split(r'[。！？!?\n;；]|(?<=\S)\.(?=\s|$)', prose):
+    prose = _worktree_deploy_prose(prompt)
+    continuation = _post_deploy_continue_sentence(prose)
+    for sentence in _DEPLOY_SENTENCE_BOUNDARY.split(prose)[::2]:
         if _DEPLOY_DISCUSSION.search(sentence):
             continue
         clauses = re.split(
@@ -109,33 +195,65 @@ def detect_worktree_deploy_intent(prompt):
                 continue
             if action in {'安装', 'install', 'reinstall'} and not _APP_INSTALL_TARGET.search(tail):
                 continue
-            return {'requested': True, 'deploy_summary': sentence.strip()[:1200]}
+            return {'requested': True, 'deploy_summary': sentence.strip()[:1200],
+                    'continue_after_deploy': bool(continuation)}
+    if continuation:
+        return {'requested': True, 'deploy_summary': continuation[:1200], 'continue_after_deploy': True}
     return {'requested': False}
 
 
-def extract_worktree_deploy_handoff(text):
-    """Accept a single standalone, trailing declaration in an assistant reply."""
+def parse_worktree_deploy_handoff(text):
+    """Read a standalone trailing handoff and explain rejected protocol declarations."""
+    empty = {'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
-        return ''
-    prose = _request_prose(text).rstrip()
-    matches = list(_HANDOFF_BLOCK.finditer(prose))
-    if len(matches) != 1:
-        return ''
-    match = matches[0]
-    prefix = prose[:match.start()]
-    if match.end() != len(prose) or prefix.rsplit('\n', 1)[-1].strip():
-        return ''
-    if re.search(r'(?:示例|例如|样例|模板|格式|example|sample|template|placeholder)[^\n:：]*[:：]?\s*$',
-                 prefix, re.IGNORECASE):
-        return ''
-    summary = match.group(1).strip()
-    if summary.lower() in {'', '...', '…', '部署要求摘要', '部署摘要', 'summary', 'deployment summary'}:
-        return ''
-    return summary[:1200]
+        return empty
+    prose = _request_prose(text)
+    openings = list(_HANDOFF_OPEN.finditer(prose))
+    if not openings or all(_HANDOFF_EXAMPLE.search(prose[:item.start()].rstrip().rsplit('\n', 1)[-1].strip())
+                           for item in openings):
+        return empty
+
+    def rejected(reason, detail):
+        return {**empty, 'rejected_reason': reason, 'warning': f'发布交接未生效：{detail}'}
+
+    if len(openings) != 1:
+        return rejected('multiple_tags', '仅允许一处交接标签，且不能嵌套。')
+    match = _HANDOFF_BLOCK.match(prose, openings[0].start())
+    if not match:
+        return rejected('invalid_tag', '交接标签未闭合或属性格式有误。')
+    prefix = text[:match.start()]
+    if text[match.end():].strip() or prefix.rsplit('\n', 1)[-1].strip():
+        return rejected('not_trailing', '请将交接标签独立放在回复末尾。')
+    start, end = match.span('summary')
+    summary = text[start:end].strip()
+    if summary.strip('<>[]{}\x60 ').lower() in {'', '...', '…', '部署要求摘要', '部署摘要', 'summary', 'deployment summary'}:
+        return rejected('placeholder_summary', '请填写实际部署目标和要求。')
+    continuations = [attr['value'].strip('"\x27').lower() for attr in _HANDOFF_ATTRIBUTE.finditer(match['attrs'])
+                     if attr['name'].lower() == 'continue']
+    if len(continuations) > 1:
+        return rejected('duplicate_continue', 'continue 属性只能填写一次。')
+    return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continuations in (['true'], ['1'], ['yes'])}
+
+
+def extract_worktree_deploy_handoff(text):
+    return parse_worktree_deploy_handoff(text)['summary']
 
 
 def strip_worktree_deploy_handoff_tag(text):
-    return _HANDOFF_BLOCK.sub('', text).rstrip() if isinstance(text, str) else text
+    if not isinstance(text, str):
+        return text
+    for match in reversed(list(_HANDOFF_BLOCK.finditer(_request_prose(text)))):
+        text = text[:match.start()] + text[match.end():]
+    return text.rstrip()
+
+
+def build_worktree_status_block(lines):
+    content = '\n'.join(line.strip() for line in lines or () if isinstance(line, str) and line.strip())
+    if not content:
+        return ''
+    for marker in (WORKTREE_STATUS_MARKER, WORKTREE_STATUS_END):
+        content = content.replace(marker, '&lt;' + marker[1:])
+    return f'{WORKTREE_STATUS_MARKER}\n{content}\n{WORKTREE_STATUS_END}'
 
 
 _DIRECTORY_KEYS = {'cwd', 'workingdirectory', 'workdir'}
@@ -229,7 +347,7 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
         '严禁在隔离区内直接覆盖安装本机应用或同步发布线上生产环境。'
         '如需部署，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
-        f'{DEPLOY_HANDOFF_GUIDANCE}\n'
+        f'{_CONTEXT_DEPLOY_HANDOFF_GUIDANCE}\n'
         '</tower-worktree-context>'
     )
 

@@ -40,9 +40,11 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
     public var port: Int
     /// App bundle URL when running in `.bundled` mode (nil in `.development`).
     public var bundleURL: URL?
+    /// Native macOS shell version (`CFBundleShortVersionString`), used for OTA shell compatibility checks.
+    public var shellVersion: String?
 
     public init(mode: RunMode, identity: AppIdentity, pythonExecutable: URL, runtimeRoot: URL,
-                dataDirectory: URL, port: Int, bundleURL: URL? = nil) {
+                dataDirectory: URL, port: Int, bundleURL: URL? = nil, shellVersion: String? = nil) {
         self.mode = mode
         self.identity = identity
         self.pythonExecutable = pythonExecutable
@@ -50,6 +52,7 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
         self.dataDirectory = dataDirectory
         self.port = port
         self.bundleURL = bundleURL
+        self.shellVersion = shellVersion
     }
 
     public var serverScript: URL { runtimeRoot.appendingPathComponent("scripts/server.py") }
@@ -76,6 +79,13 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
         var copy = self
         copy.pythonExecutable = rollback.pythonExecutable
         copy.runtimeRoot = rollback.runtimeRoot
+        return copy
+    }
+
+    public func withPendingRuntimeSwitch(_ pending: PendingRuntimeSwitch) -> RuntimeConfiguration {
+        var copy = self
+        copy.pythonExecutable = URL(fileURLWithPath: pending.pythonExecutable).standardizedFileURL
+        copy.runtimeRoot = URL(fileURLWithPath: pending.runtimeRoot).standardizedFileURL
         return copy
     }
 

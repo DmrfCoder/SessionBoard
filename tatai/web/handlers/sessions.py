@@ -312,7 +312,61 @@ def set_custom_session_title(board, session_id, title):
         with events:
             board.event_seq = getattr(board, 'event_seq', 0) + 1
             events.notify_all()
+    effective_title = custom_title or auto_title
+    if effective_title and not os.environ.get('TATAI_TEST_GUARD_LOG'):
+        _schedule_codex_title_sync(board, session_id, effective_title)
     return True, custom_title, auto_title
+
+
+def _schedule_codex_title_sync(board, session_id, display_title):
+    """Best-effort async sync of Codex App thread titles when a board session is renamed."""
+    clean_base = ' '.join(str(display_title or '').split())[:120]
+    if not clean_base or not session_id:
+        return
+
+    def _run():
+        try:
+            from tatai.core import team_orchestrator, teams
+            requests = []
+            seen_threads = set()
+            with board.lock:
+                task = dict(board.sessions.get(session_id) or {})
+            if (task.get('provider') or 'codex') == 'codex' and not task.get('virtual_team_root'):
+                native = str(task.get('native_session_id') or session_id).strip()
+                if native and native not in seen_threads:
+                    seen_threads.add(native)
+                    requests.append(('thread/name/set', {'threadId': native, 'name': clean_base}))
+            team_info = teams.get_team_session(session_id, allow_migration=False)
+            if isinstance(team_info, dict):
+                roles_by_id = {r['id']: r for r in teams.active_roles(team_info.get('config') or {})}
+                for bind_key, worker in (team_info.get('workers') or {}).items():
+                    if not isinstance(worker, dict):
+                        continue
+                    if (worker.get('provider') or '').strip().lower() != 'codex':
+                        continue
+                    wsid = str(worker.get('worker_session_id') or '').strip()
+                    if not wsid or wsid == session_id:
+                        continue
+                    native = str(worker.get('native_session_id') or wsid).strip()
+                    if not native or native in seen_threads:
+                        continue
+                    seen_threads.add(native)
+                    base_id = teams.base_role_id(bind_key)
+                    role = roles_by_id.get(base_id) or {'id': base_id, 'mention': base_id, 'name': base_id}
+                    aligned = team_orchestrator._format_worker_app_title(
+                        board, session_id, role, binding_role_id=bind_key,
+                        board_title_override=clean_base, max_len=120,
+                    )
+                    requests.append(('thread/name/set', {'threadId': native, 'name': aligned}))
+            if requests:
+                query_app_server(requests, timeout=10)
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_run, daemon=True, name='sync-codex-titles').start()
+    except RuntimeError:
+        pass
 
 
 def load_pinned_sessions(board):

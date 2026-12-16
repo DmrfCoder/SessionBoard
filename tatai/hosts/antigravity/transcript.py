@@ -9,7 +9,10 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.goal_anchor import strip_goal_snapshots
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt, strip_prompt_prefixes
+from tatai.core.prompts import (
+    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, SESSION_REFS_START, extract_referenced_sessions,
+    presented_prompt, strip_prompt_prefixes,
+)
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -160,7 +163,7 @@ def _sync_antigravity_file_entry(board, cache_key, path):
             entry.update(
                 offset=0, items=[], pending_questions=None,
                 daemon_task_ids=set(), last_step_ts=0.0, last_reply_tool_less=False,
-                pending_calls=[], generic_idx=0,
+                pending_calls=[], generic_idx=0, in_scheduled_turn=False,
             )
             entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
@@ -325,7 +328,8 @@ def read_antigravity_transcript(board, session_id):
                 text = strip_goal_snapshots(text)
                 if not text and not item.get('tool_steps'):
                     continue
-            if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
+            refs = extract_referenced_sessions(text) if item['role'] == 'user' else []
+            if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or SESSION_REFS_START in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
             elif item['role'] == 'user':
@@ -356,6 +360,8 @@ def read_antigravity_transcript(board, session_id):
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]
+            if refs:
+                msg['referenced_sessions'] = refs
             if isinstance(item.get('_usage'), dict):
                 msg['_usage'] = dict(item['_usage'])
                 if item.get('_usage_key') is not None:
@@ -375,6 +381,8 @@ def read_antigravity_transcript(board, session_id):
                 msg['reply_source'] = 'cli' if is_cli else 'app'
             if item.get('workflow_trigger'):
                 msg['workflow_trigger'] = True
+            if item.get('scheduled_turn'):
+                msg['scheduled_turn'] = True
             if item.get('request_id'):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)

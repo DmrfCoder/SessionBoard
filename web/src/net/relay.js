@@ -179,7 +179,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   };
   let opened;
   try {
-    opened = await openStream(connection, {...parts, path, signal, prepareHeaders});
+    opened = await openStream(connection, {...parts, path, signal, prepareHeaders, priority: init?.priority});
   } catch (err) {
     if (signal?.aborted) throw abortError(signal);
     throw networkError(err);

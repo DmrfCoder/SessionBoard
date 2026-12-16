@@ -261,6 +261,75 @@ function syncQuestionReopenButton(task){
   reopenBtn.title=''
 }
 
+function syncCarryOverButton(task){
+  const btn=$('carry-over-btn');
+  if(!btn)return;
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  const isDrafting=typeof draft!=='undefined'&&!!draft;
+  const health=(!isGuest&&!isDrafting&&task&&typeof taskContextHealth==='function')?taskContextHealth(task):null;
+  if(!health||!health.suggestCarryOver||typeof startDraft!=='function'){
+    btn.hidden=true;
+    btn.classList.remove('is-danger');
+    btn.title='';
+    return
+  }
+  const short=typeof contextTokensShort==='function'?contextTokensShort(health.tokens):Math.round(health.tokens/1000)+'K';
+  btn.hidden=false;
+  btn.classList.toggle('is-danger',health.level==='danger');
+  btn.textContent=health.coldCache?'缓存已冷 · 新会话接力':'新会话接力';
+  btn.title='当前上下文 '+short+(health.coldCache?'（缓存已过期，续聊将触发全量冷写）':'（上下文较高）')
+    +'。点击新开同项目轻量会话，自动 @引用当前会话并带走输入框内容。'
+}
+
+function carryOverToFreshSession(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return false;
+  if(typeof startDraft!=='function')return false;
+  const id=typeof selected!=='undefined'?selected:'';
+  const task=id&&typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  if(!task)return false;
+  const promptEl=$('prompt');
+  const carriedText=promptEl?.value||'';
+  const carriedPhotos=(typeof pendingPhotos!=='undefined'&&Array.isArray(pendingPhotos))?pendingPhotos.slice():[];
+  const carriedRefs=typeof getActiveSessionRefs==='function'?getActiveSessionRefs().slice():[];
+  const rawCwd=String(task.worktree?.main_repo_root||task.cwd||'').trim();
+  const isPureChat=!rawCwd||rawCwd.endsWith('/纯聊天')||rawCwd==='__chat__';
+  const root=isPureChat?'__chat__':rawCwd;
+  const fallbackName=isPureChat?'纯聊天':(rawCwd.split('/').filter(Boolean).pop()||'新会话');
+  const name=String(task.project_name||'').trim()||fallbackName;
+  const allowedHosts=(typeof DRAFT_HOSTS!=='undefined'&&Array.isArray(DRAFT_HOSTS))?DRAFT_HOSTS:['codex','claude','antigravity','team','trae'];
+  const host=allowedHosts.includes(task.provider)?task.provider:'claude';
+  if(carriedText&&typeof promptDrafts!=='undefined'&&promptDrafts?.save)promptDrafts.save(task.session_id,'');
+  if(carriedPhotos.length&&typeof photoDrafts!=='undefined'&&photoDrafts?.clear)photoDrafts.clear(task.session_id);
+  if(carriedRefs.length&&typeof clearSessionRefsForKey==='function')clearSessionRefsForKey('session:'+task.session_id);
+  startDraft({root,name,host,target:isPureChat?{chat:true}:null});
+  if(carriedText.trim()&&promptEl){
+    const existing=promptEl.value||'';
+    const merged=!existing.trim()?carriedText:(existing.includes(carriedText.trim())?existing:existing.trimEnd()+'\n\n'+carriedText);
+    promptEl.value=merged;
+    if(typeof draft!=='undefined'&&draft&&typeof saveOpenDraftPrompt==='function')saveOpenDraftPrompt(draft,merged)
+  }
+  if(carriedPhotos.length&&typeof pendingPhotos!=='undefined'&&Array.isArray(pendingPhotos)){
+    const seen=new Set(pendingPhotos.map(p=>p?.id||p?.url||p?.name));
+    for(const ph of carriedPhotos){
+      const key=ph?.id||ph?.url||ph?.name;
+      if(!key||!seen.has(key)){pendingPhotos.push(ph);if(key)seen.add(key)}
+    }
+    if(typeof renderPendingPhotos==='function')renderPendingPhotos();
+    if(typeof draft!=='undefined'&&draft&&typeof openDraftPhotoStorage!=='undefined'&&openDraftPhotoStorage?.stash){
+      openDraftPhotoStorage.stash(draft.scope+'new:'+draft.root,pendingPhotos)
+    }
+  }
+  if(typeof addSessionRef==='function'){
+    addSessionRef(task);
+    for(const ref of carriedRefs)addSessionRef(ref)
+  }
+  if(typeof syncActiveDraftState==='function')syncActiveDraftState({saveContent:true,touch:true});
+  if(typeof schedulePromptResize==='function')schedulePromptResize();
+  if(globalThis.Tatai?.toast?.show)globalThis.Tatai.toast.show('已新开轻量会话并引用原会话上下文');
+  promptEl?.focus?.();
+  return true
+}
+
 function nudgeMissingQuestionCard(){
   const id=typeof selected!=='undefined'?selected:'';
   if(!id||composerSubmitBusy(id))return;
@@ -400,6 +469,7 @@ function currentQueuedItems(task){
       images:Array.isArray(row.images)?row.images:(Array.isArray(local?.images)?local.images:[]),
       localPhotos:Array.isArray(local?.photos)?local.photos:[],
       quote:row.quote||local?.quote||null,
+      referenced_sessions:row.referenced_sessions??local?.referenced_sessions,
       pendingSend:false,
     });
   }
@@ -414,6 +484,7 @@ function currentQueuedItems(task){
       images:Array.isArray(item.images)?item.images:[],
       localPhotos:Array.isArray(item.photos)?item.photos:[],
       quote:item.quote||null,
+      referenced_sessions:item.referenced_sessions,
       pendingSend:item.state!=='queued',
     });
   }
@@ -536,7 +607,7 @@ function renderQueuedPanel(task){
     supportsMidTurn,
     isTaskRunning,
     isPausedCheckpoint,
-    items.map(x=>[x.request_id,x.text,x.pendingSend,queuedActionFor(sid,x.request_id)?.until===0,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
+    items.map(x=>[x.request_id,x.text,x.pendingSend,queuedActionFor(sid,x.request_id)?.until===0,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url),x.referenced_sessions]),
   ]);
   if(panel.dataset.sig===sig)return true;
   panel.dataset.sig=sig;
@@ -600,7 +671,13 @@ function renderQueuedPanel(task){
       const display=entry.text||(entry.images.length||entry.localPhotos.length?'（仅图片消息）':'（空消息）');
       textWrap.textContent=display;
       textWrap.title=entry.text||display;
-      row.append(textWrap);
+      const refs=typeof sessionRefChipsNode==='function'?sessionRefChipsNode(entry.referenced_sessions):null;
+      if(refs){
+        const content=document.createElement('div');
+        content.className='queued-item-content';
+        content.append(refs,textWrap);
+        row.append(content)
+      }else row.append(textWrap);
       const actions=document.createElement('div');
       actions.className='queued-item-actions';
       const isBusy=entry.pendingSend||rowBusy;
@@ -800,7 +877,9 @@ function renderClaudeComposer(task,action){
   const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
   const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
   if(task?.team?.enabled||designConfirmPaused){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+    const stickyMention=task?.team?.mode!=='pipeline'?String(task?.team?.sticky_role_mention||'').trim().replace(/^@/,''):'';
+    const idlePlaceholder=stickyMention&&!waiting&&!needsApproval?`当前默认由 @${stickyMention} 处理，输入消息继续追问（输入 @ 可切换）…`:'输入消息，继续追问…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
@@ -860,6 +939,7 @@ function renderShareGuestComposer(task){
   if(viewOnly){
     syncRetryTurnButton(null);
     syncQuestionReopenButton(null);
+    syncCarryOverButton(null);
     return;
   }
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
@@ -904,6 +984,7 @@ function renderShareGuestComposer(task){
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
   syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
+  syncCarryOverButton(null);
 }
 
 function blockIntegratorImagePaste(event){
@@ -924,7 +1005,7 @@ function renderIntegratorComposer(task){
   const stopping=!!(stop?.busy||stop?.requested);
   for(const id of ['open-app','copy-screen','photo-picker','settings-panel','settings-toggle','permission-control',
     'permission-panel','permission-readonly-note','confirmation-review','approval','queued-panel','quote-preview',
-    'retry-turn-btn']){
+    'retry-turn-btn','carry-over-btn']){
     const element=$(id);
     if(element)element.hidden=true
   }
@@ -969,6 +1050,7 @@ function renderComposer(task){
   if($('photo-input'))$('photo-input').disabled=false;
   if(typeof isShareGuest==='function'&&isShareGuest()){
     renderShareGuestComposer(task);
+    if(typeof renderSessionRefBar==='function')renderSessionRefBar();
     return;
   }
   if($('share-readonly-footer'))$('share-readonly-footer').hidden=true;
@@ -980,7 +1062,11 @@ function renderComposer(task){
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
-  if(task?.is_repo_integrator===true){renderIntegratorComposer(task);return}
+  if(task?.is_repo_integrator===true){
+    renderIntegratorComposer(task);
+    if(typeof renderSessionRefBar==='function')renderSessionRefBar();
+    return
+  }
   const appLink=claude?claudeAppLink(task):'';
   $('open-app').hidden=isTeam||trae||agy||(claude&&!appLink);
   $('open-app').textContent=claude?'在 Claude 中打开 ↗':'在 Codex 中打开 ↗';
@@ -1036,12 +1122,15 @@ function renderComposer(task){
     state.textContent=stopNotice||(isFollowupError?(activeFollowup.error||activeFollowup.notice):'')||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
     renderClaudeComposer(task,action);
   }else if(trae){
-    const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
+    const submitting=composerSubmitBusy(task.session_id);
+    const active=task.status!=='completed'||waiting||confirmationPendingForComposer();
+    const actionBusy=running?!!stopAction?.busy:!!submitting;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
-    action.disabled=running?!!(stopAction?.busy||stopAction?.requested):true;
-    action.classList.toggle('is-action-busy',!!stopAction?.busy);
-    action.textContent=stopAction?.busy?stopAction.label:running?(stopAction?.requested?'正在停止…':'停止'):'发送';
+    action.disabled=running?!!(stopAction?.busy||stopAction?.requested):active||submitting;
+    action.classList.toggle('is-action-busy',actionBusy);
+    action.setAttribute('aria-busy',String(actionBusy));
+    action.textContent=running?(stopAction?.busy?stopAction.label:stopAction?.requested?'正在停止…':'停止'):(submitting?'发送中…':'发送');
     action.title=running?'将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 内同步停止）':'';
     $('prompt').placeholder=running?'任务正在执行，可点击右侧「停止」重置看板状态…':'输入消息，继续追问…';
     $('model-select').disabled=true;
@@ -1050,15 +1139,17 @@ function renderComposer(task){
     $('settings-panel').hidden=true;
     $('settings-toggle').hidden=true;
     $('settings-toggle').disabled=false;
-    $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
-    $('relay-state').title='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作';
+    $('relay-state').textContent='TRAE · 原对话';
+    $('relay-state').title='追问在 TRAE 原对话中执行，沿用该对话的模型与思考深度';
     $('relay-state').className='relay-state connected';
     $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError);
     if(running)state.textContent='在 TRAE 原对话中执行追问；任务正在运行，停止、批准与模型切换请在 TRAE 内操作。';
-    else if(activeFollowup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 原对话领取；停止与模型切换请在 TRAE 内操作。';
-    else state.textContent='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作。';
+    else if(submitting)state.textContent='正在提交 TRAE 追问…';
+    else if(waiting)state.textContent=activeFollowup.notice||'追问已登记，等待投递到 TRAE 原对话。';
+    else if(isFollowupError)state.textContent=activeFollowup.error||activeFollowup.notice||'TRAE 追问失败，请重试。';
+    else state.textContent='追问将在 TRAE 原对话中执行，沿用原对话的模型与思考深度。';
   }else if(claude||agy){
     const hostLabel=agy?'Antigravity':'Claude';
     if(agy&&!antigravityUsesCli()){
@@ -1129,7 +1220,9 @@ function renderComposer(task){
   }
   syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
+  syncCarryOverButton(task);
   syncSettingChips();
+  if(typeof renderSessionRefBar==='function')renderSessionRefBar();
 }
 
 function confirmationPendingForComposer(){
@@ -1160,7 +1253,7 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
   const visible=()=>selected===id&&composerEpoch()===epoch;
   if(!id||composerEpoch()!==epoch||previous?.busy)return;
   if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&current?.integrator?.status!=='deploying'&&!current?.team?.enabled&&
-    !hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
+    current?.provider!=='trae'&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
     reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
     return
   }

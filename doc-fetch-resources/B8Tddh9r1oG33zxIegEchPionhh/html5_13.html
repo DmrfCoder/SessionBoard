@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Kimi K3产物预览：Chrome断网小恐龙游戏">
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小恐龙跑酷</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #f5f5f5;
+    font-family: "Courier New", monospace;
+    color: #535353;
+    padding: 20px;
+  }
+  h1 { font-size: 22px; margin-bottom: 12px; }
+  #game {
+    background: #fff;
+    border: 2px solid #ddd;
+    border-radius: 10px;
+    width: min(800px, 94vw);
+    height: auto;
+    display: block;
+    box-shadow: 0 4px 16px rgba(0,0,0,.08);
+    touch-action: none; /* 手机端防止滑动页面 */
+  }
+  .hint { margin-top: 12px; font-size: 14px; color: #999; }
+</style>
+</head>
+<body>
+  <h1>🦖 小恐龙跑酷</h1>
+  <canvas id="game"></canvas>
+  <p class="hint">空格 / ↑ / 点击 = 跳跃（长按跳得更高）· 跳过仙人掌，躲开飞鸟！</p>
+
+<script>
+// ================= 基础设置 =================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 800, H = 300;
+// 高清屏适配（让画面在 Retina 屏上清晰）
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+canvas.width = W * DPR;
+canvas.height = H * DPR;
+ctx.scale(DPR, DPR);
+
+// ================= 游戏参数 =================
+const GROUND_Y = 250;    // 地面 y 坐标
+const GRAVITY = 0.65;    // 重力
+const JUMP_V = -12.5;    // 起跳速度
+const BASE_SPEED = 6;    // 初始速度
+const MAX_SPEED = 13;    // 最大速度
+const COLOR = '#535353';
+
+// ================= 游戏状态 =================
+let state = 'ready';     // ready | playing | over
+let frame = 0, score = 0, speed = BASE_SPEED;
+let highScore = loadHigh();
+
+function loadHigh() {
+  try { return +localStorage.getItem('dino-high') || 0; } catch (e) { return 0; }
+}
+function saveHigh() {
+  try { localStorage.setItem('dino-high', Math.floor(highScore)); } catch (e) {}
+}
+
+// ================= 小恐龙 =================
+const dino = { x: 60, y: GROUND_Y, w: 48, h: 57, vy: 0, onGround: true };
+let legFrame = 0, legTimer = 0;
+
+// 身体像素图（16×15，# 为实心，注意第 3 行中间的点是眼睛）
+const SPRITE = [
+  '...........####.',
+  '..........######',
+  '..........##.###',
+  '..........######',
+  '..........######',
+  '..........####..',
+  '..........#####.',
+  '#.........###...',
+  '##.......####...',
+  '###....######...',
+  '#####.########..',
+  '.############...',
+  '..##########....',
+  '...########.....',
+  '....######......',
+];
+const PX = 3;                 // 像素放大倍数
+const BODY_H = 15 * PX;       // 身体高 45
+const LEG_H = 12;             // 腿高
+
+function jump() {
+  if (dino.onGround) {
+    dino.vy = JUMP_V;
+    dino.onGround = false;
+  }
+}
+
+// ================= 障碍物 =================
+let obstacles = [];
+let distSinceObstacle = 0, nextGap = 500;
+
+function spawnObstacle() {
+  // 250 分之后才会出现飞鸟
+  if (score > 250 && Math.random() < 0.3) {
+    const ys = [GROUND_Y - 32, GROUND_Y - 95]; // 低位（要跳过）/ 高位（直接跑过）
+    obstacles.push({
+      type: 'bird',
+      x: W + 30,
+      y: ys[Math.floor(Math.random() * ys.length)],
+      w: 42, h: 30,
+    });
+  } else {
+    const large = Math.random() < 0.5;
+    const count = 1 + Math.floor(Math.random() * (large ? 3 : 2)); // 1~3 棵一丛
+    obstacles.push({
+      type: 'cactus',
+      x: W + 30,
+      y: GROUND_Y,
+      h: large ? 50 : 35,
+      count,
+      w: count * 18,
+    });
+  }
+}
+
+// ================= 云朵 & 地面装饰 =================
+let clouds = [{ x: 220, y: 60 }, { x: 520, y: 110 }, { x: 700, y: 45 }];
+let distSinceCloud = 0, nextCloudGap = 350;
+let bumps = [];
+for (let i = 0; i < 6; i++) bumps.push({ x: Math.random() * W, w: 15 + Math.random() * 40 });
+let distSinceBump = 0, nextBumpGap = 120;
+
+// ================= 更新逻辑 =================
+function update() {
+  frame++;
+  score += speed * 0.02;
+  speed = Math.min(MAX_SPEED, BASE_SPEED + score * 0.003); // 越跑越快
+  if (score > highScore) highScore = score;
+
+  // 恐龙物理：重力 + 落地
+  dino.vy += GRAVITY;
+  dino.y += dino.vy;
+  if (dino.y >= GROUND_Y) {
+    dino.y = GROUND_Y;
+    dino.vy = 0;
+    dino.onGround = true;
+  }
+
+  // 跑步腿部动画（按移动距离换腿）
+  legTimer += speed;
+  if (legTimer > 50) { legFrame ^= 1; legTimer = 0; }
+
+  // 按距离生成障碍物，间距随速度增加（保证一定能跳过）
+  distSinceObstacle += speed;
+  if (distSinceObstacle > nextGap) {
+    spawnObstacle();
+    distSinceObstacle = 0;
+    nextGap = 320 + speed * 22 + Math.random() * 380;
+  }
+  for (const o of obstacles) o.x -= o.type === 'bird' ? speed + 1.2 : speed;
+  obstacles = obstacles.filter(o => o.x + o.w > -30);
+
+  // 云（慢速移动，制造视差感）
+  distSinceCloud += speed;
+  if (distSinceCloud > nextCloudGap) {
+    clouds.push({ x: W + 40, y: 25 + Math.random() * 100 });
+    distSinceCloud = 0;
+    nextCloudGap = 300 + Math.random() * 500;
+  }
+  for (const c of clouds) c.x -= speed * 0.25;
+  clouds = clouds.filter(c => c.x > -70);
+
+  // 地面小突起
+  distSinceBump += speed;
+  if (distSinceBump > nextBumpGap) {
+    bumps.push({ x: W + 10, w: 15 + Math.random() * 40 });
+    distSinceBump = 0;
+    nextBumpGap = 80 + Math.random() * 200;
+  }
+  for (const b of bumps) b.x -= speed;
+  bumps = bumps.filter(b => b.x + b.w > 0);
+
+  // 碰撞检测
+  if (checkHit()) {
+    state = 'over';
+    saveHigh();
+  }
+}
+
+function checkHit() {
+  // 判定盒比图形略小一点，玩起来更宽容
+  const a = { x: dino.x + 8, y: dino.y - dino.h + 4, w: dino.w - 16, h: dino.h - 8 };
+  for (const o of obstacles) {
+    let b;
+    if (o.type === 'cactus') b = { x: o.x + 3, y: o.y - o.h + 2, w: o.w - 6, h: o.h - 2 };
+    else                     b = { x: o.x + 6, y: o.y + 8, w: o.w - 12, h: o.h - 16 };
+    if (a.x < b.x + b.w && a.x + a.w > b.x &&
+        a.y < b.y + b.h && a.y + a.h > b.y) return true;
+  }
+  return false;
+}
+
+// ================= 绘制 =================
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // 云
+  ctx.fillStyle = '#e6e6e6';
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 10, 0, Math.PI * 2);
+    ctx.arc(c.x + 13, c.y - 6, 12, 0, Math.PI * 2);
+    ctx.arc(c.x + 26, c.y, 10, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 地面线 + 小突起
+  ctx.strokeStyle = COLOR;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y + 1);
+  ctx.lineTo(W, GROUND_Y + 1);
+  ctx.stroke();
+  ctx.fillStyle = COLOR;
+  for (const b of bumps) ctx.fillRect(b.x, GROUND_Y + 7, b.w, 2);
+
+  // 障碍物
+  for (const o of obstacles) {
+    if (o.type === 'cactus') drawCactus(o);
+    else drawBird(o);
+  }
+
+  drawDino();
+  drawScore();
+
+  if (state === 'ready') drawCenterText('按 空格键 或 点击 开始游戏', 18, 140);
+  if (state === 'over') {
+    drawCenterText('G A M E  O V E R', 24, 110);
+    drawCenterText('按空格键重新开始', 15, 145);
+  }
+}
+
+function drawDino() {
+  const topY = dino.y - BODY_H - LEG_H;
+  ctx.fillStyle = COLOR;
+  // 身体（逐像素绘制）
+  for (let r = 0; r < SPRITE.length; r++) {
+    for (let c = 0; c < SPRITE[r].length; c++) {
+      if (SPRITE[r][c] === '#') {
+        ctx.fillRect(dino.x + c * PX, topY + r * PX, PX, PX);
+      }
+    }
+  }
+  // 眼睛（涂白更醒目）
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(dino.x + 12 * PX, topY + 2 * PX, PX, PX);
+  // 腿（跑动时交替抬起，空中时收起）
+  ctx.fillStyle = COLOR;
+  const legY = dino.y - LEG_H;
+  const l1 = dino.x + 4 * PX, l2 = dino.x + 7 * PX, lw = 2 * PX;
+  if (!dino.onGround) {
+    ctx.fillRect(l1, legY - 4, lw, LEG_H - 4);
+    ctx.fillRect(l2, legY - 4, lw, LEG_H - 7);
+  } else if (legFrame === 0) {
+    ctx.fillRect(l1, legY, lw, LEG_H);
+    ctx.fillRect(l2, legY, lw, LEG_H - 5);
+  } else {
+    ctx.fillRect(l1, legY, lw, LEG_H - 5);
+    ctx.fillRect(l2, legY, lw, LEG_H);
+  }
+}
+
+function drawCactus(o) {
+  ctx.fillStyle = COLOR;
+  for (let i = 0; i < o.count; i++) {
+    const h = o.h - (i % 2) * o.h * 0.18; // 一丛里高低错落
+    const x = o.x + i * 18, gy = GROUND_Y;
+    ctx.fillRect(x + 5, gy - h, 8, h);               // 主干
+    ctx.fillRect(x, gy - h * 0.72, 4, h * 0.3);      // 左臂（竖）
+    ctx.fillRect(x, gy - h * 0.46, 9, 4);            // 左臂（横）
+    ctx.fillRect(x + 14, gy - h * 0.6, 4, h * 0.26); // 右臂（竖）
+    ctx.fillRect(x + 9, gy - h * 0.38, 9, 4);        // 右臂（横）
+  }
+}
+
+function drawBird(o) {
+  const x = o.x, y = o.y;
+  ctx.fillStyle = COLOR;
+  ctx.fillRect(x + 6, y + 13, 26, 6);  // 身体
+  ctx.fillRect(x + 28, y + 8, 9, 9);   // 头
+  ctx.fillRect(x + 37, y + 11, 5, 3);  // 喙
+  // 翅膀上下扇动
+  if (Math.floor(frame / 10) % 2 === 0) ctx.fillRect(x + 14, y, 7, 14);
+  else                                  ctx.fillRect(x + 14, y + 18, 7, 12);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x + 33, y + 10, 2, 2);  // 眼睛
+}
+
+function drawScore() {
+  ctx.fillStyle = COLOR;
+  ctx.font = 'bold 16px "Courier New", monospace';
+  ctx.textAlign = 'right';
+  const cur = String(Math.floor(score)).padStart(5, '0');
+  const hi = String(Math.floor(highScore)).padStart(5, '0');
+  ctx.fillText(`HI ${hi}   ${cur}`, W - 20, 32);
+}
+
+function drawCenterText(text, size, y) {
+  ctx.fillStyle = COLOR;
+  ctx.font = `bold ${size}px "Courier New", monospace`;
+  ctx.textAlign = 'center';
+  ctx.fillText(text, W / 2, y);
+}
+
+// ================= 输入 =================
+function handleAction() {
+  if (state === 'ready') { state = 'playing'; jump(); }
+  else if (state === 'over') { reset(); }
+  else jump();
+}
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') {
+    e.preventDefault();
+    handleAction();
+  }
+});
+document.addEventListener('keyup', e => {
+  // 提前松开按键 → 跳得低（长按跳得高）
+  if ((e.code === 'Space' || e.code === 'ArrowUp') && dino.vy < -4) dino.vy = -4;
+});
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  handleAction();
+});
+
+// ================= 重新开始 =================
+function reset() {
+  obstacles = [];
+  clouds = [{ x: 220, y: 60 }, { x: 520, y: 110 }, { x: 700, y: 45 }];
+  bumps = [];
+  for (let i = 0; i < 6; i++) bumps.push({ x: Math.random() * W, w: 15 + Math.random() * 40 });
+  score = 0;
+  speed = BASE_SPEED;
+  frame = 0;
+  dino.y = GROUND_Y;
+  dino.vy = 0;
+  dino.onGround = true;
+  distSinceObstacle = 0;
+  nextGap = 500;
+  state = 'playing';
+}
+
+// ================= 主循环 =================
+function loop() {
+  if (state === 'playing') update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

@@ -13,7 +13,10 @@ from inline_images import capture_images
 
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, editable_prompt, presented_prompt
+from tatai.core.prompts import (
+    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, SESSION_REFS_START, editable_prompt,
+    extract_referenced_sessions, presented_prompt,
+)
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
     _transcript_lock,
@@ -222,6 +225,7 @@ def message_text(payload):
 _CODEX_CLI_USER_MARKERS = (
     REPLY_LANGUAGE_NOTE,
     BOARD_IMAGES_MARKER,
+    SESSION_REFS_START,
     '<待确认的用户需求>',
     '<session-board-context-handoff>',
 )
@@ -861,6 +865,7 @@ def _read_codex_transcript(board, session_id):
         for item in merged_items:
             message_index = len(formatted)
             if item.get('kind') == 'delegation':
+                refs = extract_referenced_sessions(item['text'])
                 (delegation, quote, stage, board_images) = presented_prompt(item['text'])
                 if not delegation and not board_images:
                     continue
@@ -874,6 +879,7 @@ def _read_codex_transcript(board, session_id):
                     'confirmation_stage': stage,
                     'from_board': True,
                     'via_cli': bool(item.get('via_cli')),
+                    **({'referenced_sessions': refs} if refs else {}),
                 })
                 continue
             role = item['role']
@@ -884,7 +890,9 @@ def _read_codex_transcript(board, session_id):
                 images_map[message_index, image_index] = ('codex', img_path, offset, length, part_index)
                 images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
             (quote, stage) = (None, None)
+            refs = []
             if role == 'user':
+                refs = extract_referenced_sessions(content)
                 (content, quote, stage, board_images) = presented_prompt(content)
                 images.extend(board_images)
             tool_steps = [dict(step) for step in (item.get('tool_steps') or ())]
@@ -906,6 +914,8 @@ def _read_codex_transcript(board, session_id):
             }
             if tool_steps:
                 msg['tool_steps'] = tool_steps
+            if refs:
+                msg['referenced_sessions'] = refs
             if isinstance(item.get('_codex_turn_metrics'), dict):
                 msg['_codex_turn_metrics'] = dict(item['_codex_turn_metrics'])
             if role == 'assistant':

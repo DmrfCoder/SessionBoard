@@ -15,7 +15,9 @@ from tatai import identity, paths
 from tatai.core import team_orchestrator, teams
 from tatai.core.observed import persist_observed
 from tatai.core.followup_state import session_busy, single_model_task_view
+from tatai.core.prompts import append_referenced_sessions_prompt
 from tatai.core.transcripts import read_raw_host_transcript
+from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
@@ -164,6 +166,11 @@ class TeamHandlers:
             respond(400, {'error': str(exc)[:300]})
             return
 
+        try:
+            resolved_refs = resolve_launch_references(self, payload, prompt, launch)
+        except SessionRefError as exc:
+            respond(exc.status, {'error': exc.message})
+            return
         uses_claude = any(r['host'] == 'claude' for r in team_cfg['roles'])
         lead_host = team_cfg['roles'][0]['host']
         title = (prompt or '查看图片').splitlines()[0][:120]
@@ -219,11 +226,14 @@ class TeamHandlers:
             persist_observed(self.server)
 
         try:
+            context_block, references = build_referenced_sessions_context(self.server, resolved_refs)
             teams.enable_team_session(session_id, team_cfg, virtual_root=True)
             team_orchestrator.start_team_turn(
                 self.server,
                 session_id,
-                prompt=prompt,
+                prompt=append_referenced_sessions_prompt(prompt, context_block),
+                display_text=prompt,
+                user_meta={'referenced_sessions': references} if references else None,
                 image_paths=adopted_paths,
                 image_ids=image_ids,
             )

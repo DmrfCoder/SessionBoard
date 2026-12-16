@@ -12,7 +12,7 @@ import followup_outbox
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.followup_state import _set_followup_state
-from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
+from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier, is_team_worker_session
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _sync_claude_file_entry
@@ -20,7 +20,8 @@ from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                            read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
-                           read_only_shell=False, read_only_tool_denial=None):
+                           read_only_shell=False, read_only_tool_denial=None,
+                           read_only_shell_denied_message=None):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
@@ -86,7 +87,9 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         use_stdio = True
         allowed_rules = ()
     else:
-        use_stdio = (tier != TIER_TURBO) or perms.configured
+        # Board sessions keep the control channel so AskUserQuestion stays available and shows as a
+        # question card (Turbo still auto-allows tools). Team workers run unattended as before.
+        use_stdio = (tier != TIER_TURBO) or perms.configured or not is_team_worker_session(session_id)
         allowed_rules = cli_turn_runner.claude_settings_allow_rules(
             approvals.rules,
             session_id,
@@ -110,6 +113,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         allowed_rules=allowed_rules,
         workflow_read_only=workflow_read_only,
         read_only_shell=read_only_shell,
+        deny_subagents=is_team_worker_session(session_id),
     )
     turn_id = f'claude-cli-{request_id[:16]}'
     if stage == 'restating':
@@ -150,6 +154,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         read_only=effective_read_only,
         read_only_tool_denial=read_only_tool_denial or (workflow_tool_denial if workflow_read_only else None),
         read_only_shell=read_only_shell,
+        read_only_shell_denied_message=read_only_shell_denied_message,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,

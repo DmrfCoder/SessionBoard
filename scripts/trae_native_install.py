@@ -31,9 +31,14 @@ def extension_version():
 def verify_contract():
     contract = json.loads((SOURCE/'contract.json').read_text())
     root = APP_ROOT/'node_modules/@byted-icube/ai-modules-chat/dist'
+    version_changed = 'TRAE 原生命令版本已变化，必须重新核验后再安装'
     for name, expected in contract['files'].items():
-        if hashlib.sha256((root/name).read_bytes()).hexdigest() != expected:
-            raise ValueError('TRAE 原生命令版本已变化，必须重新核验后再安装')
+        try:
+            content = (root/name).read_bytes()
+        except FileNotFoundError as error:
+            raise ValueError(version_changed) from error
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError(version_changed)
     return contract
 
 

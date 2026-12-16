@@ -25,6 +25,8 @@ from tatai.web.handlers import worktree
 
 SID = '9f073969-8d28-4a1d-8c03-e527f0d4c295'
 PROBE = '<tower-probe label="等待远端任务" expect="nonempty">printf ready</tower-probe>'
+MALFORMED_PROBE = PROBE.replace('nonempty', 'non-empty')
+REJECTED_PROBE = '<tower-probe>touch written</tower-probe>'
 FAST_LIMITS = {
     'PROBE_MIN_INTERVAL_SECS': 0.005, 'PROBE_DEFAULT_INTERVAL_SECS': 0.005,
     'PROBE_MIN_TIMEOUT_SECS': 0.07, 'PROBE_DEFAULT_TIMEOUT_SECS': 0.07,
@@ -33,6 +35,12 @@ FAST_LIMITS = {
 
 
 class ProbeProtocolTests(unittest.TestCase):
+    def test_probe_tag_trims_layout_without_masking_control_characters(self):
+        directive = teams.parse_probe_directive('<tower-probe>\r\n  test -f state.json\n\t</tower-probe>')
+        self.assertEqual(directive['command'], 'test -f state.json')
+        directive = teams.parse_probe_directive('<tower-probe>\n\x0btest -f state.json\n</tower-probe>')
+        self.assertIn('U+000B', probe_wait.validate_readonly_probe_command(directive['command'])[1])
+
     def test_limits_and_quoted_comparison(self):
         parsed = teams.parse_probe_directive(
             """<tower-probe interval="1" timeout='4000' cmd_timeout="inf" expect="change"
@@ -40,8 +48,9 @@ class ProbeProtocolTests(unittest.TestCase):
         )
         self.assertEqual(parsed, {
             'command': 'printf ready', 'expect': 'change', 'label': '待办 > 2 且 < 10',
-            'baseline': 'jobs < 8', 'interval': 5, 'timeout': 3600, 'cmd_timeout': 20,
+            'baseline': 'jobs < 8', 'interval': 5, 'timeout': 300, 'cmd_timeout': 20,
         })
+        self.assertEqual(teams.parse_probe_directive(PROBE)['timeout'], 180)
         parsed = teams.parse_probe_directive('<tower-probe interval=900 timeout=-1 cmd_timeout=120>true</tower-probe>')
         self.assertEqual(tuple(parsed[k] for k in ('interval', 'timeout', 'cmd_timeout')), (300, 10, 60))
 
@@ -111,6 +120,54 @@ class ProbeProtocolTests(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertFalse(probe_wait.validate_readonly_probe_command(f'python3 -c {shlex.quote(script)}')[0])
 
+    def test_readonly_composition_continuations_and_quoted_newlines(self):
+        for newline in ('\n', '\r\n'):
+            command = f" \t [ -f state.json ] && \\{newline}\tcat state.json | jq -e '.done' || pgrep -f runner  \n"
+            with self.subTest(newline=repr(newline)):
+                rendered, stages = probe_wait._probe_shell(command)
+                self.assertEqual(stages, [
+                    ['[', '-f', 'state.json', ']'], ['cat', 'state.json'],
+                    ['jq', '-e', '.done'], ['pgrep', '-f', 'runner'],
+                ])
+                self.assertEqual(rendered, "'[' -f state.json ']' && cat state.json | jq -e .done || pgrep -f runner")
+        for delim in ("'", '"'):
+            source = 'import json, sys\nif json.load(sys.stdin):\n    print(1)'
+            command = f'cat state.json | python3 -c {delim}{source}{delim}'
+            with self.subTest(delim=delim):
+                rendered, stages = probe_wait._probe_shell(command)
+                self.assertEqual(stages[-1], ['python3', '-c', source])
+                self.assertEqual(shlex.split(rendered.rsplit(' | ', 1)[1]),
+                                 [sys.executable, '-I', '-S', '-B', '-c', source])
+        rendered, stages = probe_wait._probe_shell("printf 'literal && || ; $(...) `...\u0060\ntext'")
+        self.assertEqual(shlex.split(rendered), stages[0])
+
+    def test_diagnostics_identify_rejected_syntax_and_parameters(self):
+        cases = (
+            ('echo ' + 'x' * 2000, '2000 字符上限'),
+            ('echo hi\x7f', 'U+007F'), ('printf ok\ncat state.json', '引号外裸换行'),
+            ('echo ok\\\\\ncat state.json', '引号外裸换行'),
+            ('echo ok; pwd', "';'"), ('echo ok & pwd', "'&'"),
+            ('echo ok |& wc', "'|&'"), ('echo ok >> /dev/null', "'>>'"),
+            ('cat < state.json', "'<'"), ('(pwd)', "'('"),
+            ('echo "$(pwd)"', '$(...)'), ('echo `pwd`', '`...`'),
+            ('echo $\\(pwd)', "')'"), ('printf "unfinished', '未闭合'),
+            ('echo ok &&', "'&&' 后缺少"), ('|| pwd', "'||' 前缺少"),
+            ('echo >&2', "'>&'"), ('echo > out.txt', '/dev/null'),
+            ('true && touch flag', "'touch'"), ('true || rm flag', "'rm'"),
+            ('true || git push', 'git push'), ('false && sort -oout.txt', '-oout.txt'),
+            ('[ -f state.json', '独立的 ]'), ('pgrep -F file', "'-F'"),
+            ('true || curl -X POST https://example.invalid/status', '-X'),
+            ("true && python3 -c 'import os\nprint(1)'", '禁止导入 os'),
+            ("python3 -c 'open(\"out\", \"w\")'", '禁止调用 open'),
+            ("python3 -c 'import sys\nsys.stdout.write(\"x\")'", '属性 write'),
+            ("python3 -c 'if True\n    print(1)'", '第 1 行语法错误'),
+        )
+        for command, expected in cases:
+            with self.subTest(command=command[:120]):
+                allowed, reason = probe_wait.validate_readonly_probe_command(command)
+                self.assertFalse(allowed)
+                self.assertIn(expected, reason)
+
     def test_uniq_probe_only_accepts_a_single_input_operand(self):
         for args in ('', '-c input.txt', '-cdi -f 2 -s3 input.txt', '-is2 -- -input',
                      '--count --repeated --unique --ignore-case --skip-fields=3 --skip-chars 1 input.txt',
@@ -138,7 +195,9 @@ class ProbeProtocolTests(unittest.TestCase):
                 f'cat "{main}-isolated/data.txt"', forbidden_root=main,
             )[0])
             for command in ('cat alias/data.txt', 'cat "../main repository/data.txt"',
-                            'git -C .. -C "main repository" rev-parse HEAD'):
+                            'git -C .. -C "main repository" rev-parse HEAD',
+                            'test -f isolated.txt && cat alias/data.txt',
+                            'true || git -C .. -C "main repository" rev-parse HEAD'):
                 with self.subTest(command=command):
                     self.assertFalse(probe_wait.validate_readonly_probe_command(
                         command, forbidden_root=main, cwd=isolated,
@@ -322,9 +381,9 @@ class DynamicProbeTests(unittest.TestCase):
             threading.Event().wait(0.01)
         self.fail('动态探针测试等待超时')
 
-    def start(self, executor):
+    def start(self, executor, prompt='执行现有任务'):
         teams.enable_team_session(SID, self.cfg)
-        orchestrator.start_team_turn(self.board, SID, prompt='执行现有任务', worker_executor=executor)
+        orchestrator.start_team_turn(self.board, SID, prompt=prompt, worker_executor=executor)
 
     def settled(self, outcome='completed'):
         self.wait_for(lambda: not orchestrator.is_team_run_active(SID))
@@ -351,6 +410,9 @@ class DynamicProbeTests(unittest.TestCase):
             with self.subTest(role=role['id'], mode=config['mode'], options=options):
                 prompt, _ = teams.build_worker_prompt_with_delta(SID, config, role, '验证', **options)
                 self.assertEqual('<tower-probe' in prompt, expected)
+                if expected:
+                    self.assertIn("test -f state.json && jq -e '.done' state.json", prompt)
+                    self.assertIn('禁用 ;、$(...)、写操作和 Worktree 主仓路径', prompt)
 
     def test_match_resumes_without_probe_time_tokens_or_hops(self):
         instructions, frames = [], []
@@ -387,6 +449,37 @@ class DynamicProbeTests(unittest.TestCase):
         self.assertEqual(replies[0]['meta']['probe_wait']['label'], '等待远端任务')
         self.assertFalse(replies[-1]['meta']['is_intermediate'])
 
+    def test_first_progress_reply_is_visible_with_probe_and_internal_retry_is_folded(self):
+        lead = next(role for role in self.cfg['roles'] if role['id'] == 'lead')
+        lead['mention'] = '3-1'
+        prompt = '@3-1 任务进展如何了，为啥这么久了还没收敛'
+        progress = '首批已完成，剩余样本正在复核。'
+        retry = '已改用有效的只读查询。'
+        final = '剩余样本已复核。'
+        cases = (
+            (f'{progress}\n{PROBE}', False, False),
+            (f'{progress}\n{MALFORMED_PROBE}', False, True),
+            (f'{progress}\n{REJECTED_PROBE}', False, True),
+            (PROBE, True, False),
+        )
+        for first_reply, first_intermediate, rejected in cases:
+            with self.subTest(first_reply=first_reply):
+                output = [first_reply, *([f'{retry}\n{PROBE}'] if rejected else []), final]
+                executor = Mock(side_effect=[(reply, SID) for reply in output])
+                with patch.object(probe_wait, 'run_probe_wait', return_value={'status': 'matched'}) as probe:
+                    self.start(executor, prompt)
+                    state = self.settled()
+                probe.assert_called_once()
+                entries = teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
+                replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
+                self.assertEqual([entry['text'] for entry in replies], output)
+                self.assertEqual([entry['meta']['is_intermediate'] for entry in replies],
+                                 [first_intermediate, *([True] if rejected else []), False])
+                self.assertFalse(replies[0]['meta'].get('is_mid_turn_reply'))
+                self.assertEqual(sum(entry['meta'].get('kind') == 'probe_wait_rejected' for entry in entries), int(rejected))
+                if rejected:
+                    self.assertIn('探针已退回', executor.call_args_list[1].args[2])
+
     def test_invalid_command_is_rejected_and_sent_back(self):
         instructions = []
 
@@ -399,6 +492,8 @@ class DynamicProbeTests(unittest.TestCase):
             state = self.settled()
         probe.assert_not_called()
         self.assertIn('只读查询', instructions[1])
+        self.assertIn("'touch'", instructions[1])
+        self.assertIn("test -f state.json && jq -e '.done' state.json", instructions[1])
         self.assertEqual(len(self.ledger('probe_wait_rejected')), 1)
         self.assertEqual((state['hop_count'], state['budget_hop_count']), (0, 0))
 
@@ -429,15 +524,52 @@ class DynamicProbeTests(unittest.TestCase):
                            if entry['entry_kind'] == 'role_reply']
                 self.assertEqual([entry['meta']['is_intermediate'] for entry in replies], [True, False])
 
-    def test_consecutive_malformed_probes_stop_after_two_rejections(self):
-        executor = Mock(return_value=('<tower-probe expect="changed">printf ready</tower-probe>', SID))
-        with patch.object(probe_wait, 'run_probe_wait') as probe:
-            self.start(executor)
-            state = self.settled('failed')
-        probe.assert_not_called()
-        self.assertEqual(executor.call_count, 2)
-        self.assertEqual(len(self.ledger('probe_wait_rejected')), 2)
-        self.assertIn('主控连续提交了无法执行的探针', state['last_error'])
+    def test_two_rejections_disable_probe_and_ordinary_reply_recovers(self):
+        for reply in ('常规只读检查已完成。', PROBE + '\n常规只读检查已完成。',
+                      '常规只读检查已完成。\n<tower-probe>printf ready'):
+            with self.subTest(reply=reply):
+                checkpoints = []
+                instructions = []
+
+                def executor(_role, _prompt, instruction):
+                    instructions.append(instruction)
+                    checkpoints.append(teams.get_team_session(SID)['state']['inflight_checkpoint'])
+                    replies = ('<tower-probe>printf ok; pwd</tower-probe>',
+                               '<tower-probe>touch out.txt</tower-probe>', reply)
+                    return replies[len(instructions) - 1], SID
+
+                before = len(self.ledger('probe_wait_rejected'))
+                with patch.object(probe_wait, 'run_probe_wait') as probe, \
+                        patch.object(teams, 'build_worker_prompt_with_delta', wraps=teams.build_worker_prompt_with_delta) as build:
+                    self.start(executor)
+                    state = self.settled()
+                probe.assert_not_called()
+                self.assertEqual([call.kwargs['allow_probe'] for call in build.call_args_list], [True, True, False])
+                self.assertIn("';'", instructions[1])
+                self.assertIn("'touch'", instructions[2])
+                self.assertIn('本步已禁用 <tower-probe>', instructions[2])
+                self.assertIn('常规只读手段', instructions[2])
+                self.assertEqual(checkpoints[-1]['dynamic_probe_rejections'], 2)
+                self.assertEqual(len(self.ledger('probe_wait_rejected')[before:]), 2)
+                replies = [entry for entry in teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
+                           if entry['entry_kind'] == 'role_reply']
+                self.assertEqual(replies[-1]['text'], '常规只读检查已完成。')
+                self.assertFalse(replies[-1]['meta']['is_intermediate'])
+
+    def test_consecutive_probe_only_output_stops_after_disabled_recovery_step(self):
+        for last_reply in (PROBE, '<tower-probe expect="changed">printf ready</tower-probe>',
+                           '<tower-probe>printf ready'):
+            with self.subTest(last_reply=last_reply):
+                invalid = '<tower-probe expect="changed">printf ready</tower-probe>'
+                executor = Mock(side_effect=[(invalid, SID), (invalid, SID), (last_reply, SID)])
+                before = len(self.ledger('probe_wait_rejected'))
+                with patch.object(probe_wait, 'run_probe_wait') as probe:
+                    self.start(executor)
+                    state = self.settled('failed')
+                probe.assert_not_called()
+                self.assertEqual(executor.call_count, 3)
+                self.assertEqual(len(self.ledger('probe_wait_rejected')[before:]), 3)
+                self.assertIn('禁用后仍未提供有效回复', state['last_error'])
 
     def test_unclosed_probe_examples_in_markdown_can_finish_the_turn(self):
         def executor(*_):
@@ -554,6 +686,92 @@ class DynamicProbeTests(unittest.TestCase):
         self.assertIn('running 42', instructions[1])
         self.assertEqual(self.ledger('probe_wait_done')[0]['meta']['status'], 'interrupted')
         self.assertEqual((state['hop_count'], state['budget_hop_count']), (0, 0))
+
+    def test_progress_followup_during_probe_publishes_reply_and_resumes_goal(self):
+        self.cfg['final_gate']['enabled'] = True
+        draft = 'Phase 1 已完成，Phase 2 正在运行中。'
+        final = '任务已全部完成并验收通过。'
+        resumed = threading.Event()
+        allow_completion = threading.Event()
+        self.addCleanup(allow_completion.set)
+
+        def executor(_role, _prompt, instruction):
+            if instruction == '执行现有任务':
+                return PROBE, SID
+            if '用户最新中途追问' in instruction:
+                self.assertIn('任务跑完了吗', instruction)
+                return draft, SID
+            self.assertIn('阶段进度回复已展示给用户', instruction)
+            resumed.set()
+            if not allow_completion.wait(5):
+                raise RuntimeError('测试没有释放续跑后的最终结单')
+            return final, SID
+
+        real_run = probe_wait.run_probe_wait
+
+        def run(**options):
+            return real_run(
+                **options, command_runner=lambda *_, **__: subprocess.CompletedProcess([], 1, 'running 42'),
+            )
+
+        with (
+            patch.object(probe_wait, 'run_probe_wait', side_effect=run),
+            patch.object(orchestrator, '_audit_closing_reply', return_value={'gate_verdict': 'PASS'}) as audit,
+        ):
+            self.start(executor)
+            self.wait_for(lambda: (teams.public_session_info(SID)['active_probe'] or {}).get('ticks') == 1)
+            sent = orchestrator.send_team_mid_turn_followup(
+                self.board, SID, {'request_id': 'probe-progress', 'prompt': '任务跑完了吗'},
+            )
+            self.assertEqual(sent['mode'], 'wake_coordinator')
+            self.assertTrue(resumed.wait(5))
+            entry, = [entry for entry in teams.list_ledger_entries(SID) if entry['meta'].get('is_mid_turn_reply')]
+            self.assertEqual(entry['text'], draft)
+            self.assertFalse(entry['meta']['is_intermediate'])
+            self.assertTrue(orchestrator.is_team_run_active(SID))
+            audit.assert_not_called()
+            allow_completion.set()
+            state = self.settled()
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.args[4]['clean_reply'], final)
+        self.assertEqual(self.ledger('probe_wait_done')[0]['meta']['status'], 'interrupted')
+        self.assertEqual((state['hop_count'], state['budget_hop_count']), (0, 0))
+
+    def test_progress_followup_during_probe_is_visible_when_attaching_another_probe(self):
+        progress = '已核对首批结果，剩余样本还有两组。'
+        retry = '已修正查询。'
+        final = '剩余样本已复核。'
+
+        def run_probe(*, wakeup_event, **_options):
+            if probe.call_count == 1:
+                self.assertTrue(wakeup_event.wait(5))
+                return {'status': 'interrupted'}
+            return {'status': 'matched'}
+
+        for followup_probe in (PROBE, MALFORMED_PROBE, REJECTED_PROBE):
+            with self.subTest(followup_probe=followup_probe):
+                rejected = followup_probe != PROBE
+                output = [PROBE, f'{progress}\n{followup_probe}', *([f'{retry}\n{PROBE}'] if rejected else []), final]
+                executor = Mock(side_effect=[(reply, SID) for reply in output])
+                with patch.object(probe_wait, 'run_probe_wait', side_effect=run_probe) as probe:
+                    self.start(executor)
+                    self.wait_for(lambda: teams.public_session_info(SID)['active_probe'])
+                    sent = orchestrator.send_team_mid_turn_followup(
+                        self.board, SID, {'request_id': 'probe-progress', 'prompt': '任务跑完了吗'},
+                    )
+                    self.assertEqual(sent['mode'], 'wake_coordinator')
+                    state = self.settled()
+                self.assertEqual(probe.call_count, 2)
+                entries = teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
+                replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
+                self.assertEqual([entry['text'] for entry in replies], output)
+                self.assertEqual([entry['meta']['is_intermediate'] for entry in replies],
+                                 [True, False, *([True] if rejected else []), False])
+                self.assertEqual([entry for entry in replies if entry['meta'].get('is_mid_turn_reply')], [replies[1]])
+                self.assertEqual([entry['meta']['status'] for entry in entries if entry['meta'].get('kind') == 'probe_wait_done'],
+                                 ['interrupted', 'matched'])
+                if rejected:
+                    self.assertIn('探针已退回', executor.call_args_list[2].args[2])
 
     def test_stop_clears_active_probe_and_leaves_no_coordinator_followup(self):
         worker = Mock(return_value=(PROBE, SID))

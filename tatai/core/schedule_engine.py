@@ -1,0 +1,971 @@
+"""Run the persisted Tower schedules through the board's existing host transports."""
+
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import datetime
+from html import escape
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+
+import antigravity_followups
+import followup_outbox
+
+from tatai import paths
+from tatai.core import dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts
+from tatai.core.followup_state import session_busy
+from tatai.core.permissions import scheduled_session_launch
+from tatai.hosts.antigravity.app import cancel_antigravity_invocation
+from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, effective_antigravity_transport
+from tatai.web.handlers.worktree import (
+    WorktreeLaunch, _session_launcher, bound_worktree, restore_cleaned_worktree_cwd, worktree_gc_admission,
+)
+
+_LOG = logging.getLogger(__name__)
+_TAIL_BYTES = 8192
+_SUMMARY_CHARS = 2400
+_SCRIPT_TERM_GRACE = 1.0
+_LIVE_FOLLOWUPS = frozenset({'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'})
+
+
+class _Stopped(Exception):
+    pass
+
+
+class _Canceled(Exception):
+    pass
+
+
+class _TurnFailed(RuntimeError):
+    pass
+
+
+@dataclass
+class _Execution:
+    job: dict
+    run: dict
+    cancel: threading.Event = field(default_factory=threading.Event)
+    future: object = None
+    active_sid: str = ''
+    predecessors: tuple = ()
+
+
+def _lineage(job, run):
+    meta = job.get('watch_meta') or {}
+    return {
+        'root_run_id': job.get('root_run_id') or run['run_id'],
+        'job_kind': job['job_kind'],
+        'parent_job_id': meta.get('parent_job_id') or '',
+        'parent_run_id': meta.get('parent_run_id') or '',
+    }
+
+
+def _marked_prompt(job, run, spawn_depth, prompt):
+    lineage = ' '.join(f'{key}="{escape(value, quote=True)}"' for key, value in _lineage(job, run).items())
+    return (
+        f'{prompt}\n\n<tower-schedule-run job_id="{job["job_id"]}" run_id="{run["run_id"]}" '
+        f'spawn_depth="{spawn_depth}" {lineage}>'
+        '\n此回合由 Tower 定时任务触发。\n</tower-schedule-run>'
+    )
+
+
+def _summary(value):
+    return value.strip()[:_SUMMARY_CHARS] if isinstance(value, str) else ''
+
+
+def _message_time(value, default):
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value).timestamp()
+        except (ValueError, OSError, OverflowError):
+            pass
+    return default
+
+
+def _signal_process_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _stop_process_group(proc):
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_SCRIPT_TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+    # The leader may already have exited while a child remains in the group.
+    _signal_process_group(proc, signal.SIGKILL)
+    proc.wait()
+
+
+def _read_tail(output):
+    output.seek(max(0, output.seek(0, os.SEEK_END) - _TAIL_BYTES))
+    tail = output.read().decode('utf-8', errors='replace').encode('utf-8')
+    return tail[-_TAIL_BYTES:].decode('utf-8', errors='ignore')
+
+
+def _matches_condition(config, exit_code, out, err):
+    condition = config.get('condition', 'exit_nonzero')
+    if condition == 'exit_nonzero':
+        return exit_code != 0
+    if condition == 'exit_zero':
+        return exit_code == 0
+    pattern = re.compile(config['pattern'])
+    if condition == 'output_regex':
+        out.seek(0)
+        err.seek(0)
+        return pattern.search((out.read() + b'\n' + err.read()).decode('utf-8', errors='replace')) is not None
+    output = out if condition == 'stdout_regex' else err
+    output.seek(0)
+    return pattern.search(output.read().decode('utf-8', errors='replace')) is not None
+
+
+class ScheduleEngine:
+    """Own the poller, bounded script and session pools, and lifecycle of schedule runs.
+
+    An injected session_launcher is a factory taking the board and returning a
+    WorktreeLaunch handler. An injected followup_dispatcher takes (board, sid, spec).
+    """
+
+    def __init__(self, board, *, tick_seconds=2.0, wake_grace_seconds=10.0, wake_jump_threshold=30.0,
+                 max_workers=4, turn_timeout_seconds=3600.0, clock=time.time, monotonic=time.monotonic,
+                 session_launcher=None, followup_dispatcher=None):
+        self.board = board
+        self.tick_seconds = tick_seconds
+        self.wake_grace_seconds = wake_grace_seconds
+        self.wake_jump_threshold = wake_jump_threshold
+        self.turn_timeout_seconds = turn_timeout_seconds
+        self.clock = clock
+        self.monotonic = monotonic
+        self.session_launcher = session_launcher or _session_launcher
+        self.followup_dispatcher = followup_dispatcher
+        self._max_workers = max_workers
+        self._lock = threading.RLock()
+        self._tick_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._script_pool = self._session_pool = None
+        self._thread = None
+        self._executions = {}
+        self._last_clock = (self.clock(), self.monotonic())
+        self._resume_at = None
+
+    def start(self):
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            if self._stopping.is_set() and self._executions:
+                raise RuntimeError('上一轮调度器仍在退出')
+            self._stopping.clear()
+            self._last_clock = self.clock(), self.monotonic()
+            self._resume_at = None
+            self._thread = threading.Thread(target=self._loop, name='tower-scheduler', daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout=5.0):
+        deadline = time.monotonic() + max(0, timeout)
+        with self._lock:
+            self._stopping.set()
+            self._wake.set()
+            thread, pools = self._thread, (self._script_pool, self._session_pool)
+            futures = [entry.future for entry in self._executions.values() if entry.future is not None]
+            self._script_pool = self._session_pool = None
+        for pool in pools:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(max(0, deadline - time.monotonic()))
+        unfinished = [future for future in futures if not future.done()]
+        if unfinished:
+            wait(unfinished, timeout=max(0, deadline - time.monotonic()))
+
+    def notify_changed(self):
+        self._wake.set()
+
+    def _loop(self):
+        try:
+            with self._tick_lock:
+                for run in schedule_store.list_running_runs():
+                    job = schedule_store.get_job(run['job_id'])
+                    if job:
+                        self._submit(job, run, recover=True)
+        except Exception as exc:
+            _LOG.error('Schedule recovery failed (%s)', type(exc).__name__)
+        while not self._stopping.is_set():
+            self._wake.clear()
+            try:
+                self.tick_once()
+            except Exception as exc:
+                _LOG.error('Schedule tick failed (%s)', type(exc).__name__)
+            self._wake.wait(self.tick_seconds)
+
+    def tick_once(self, now=None, *, bypass_wake_delay=False):
+        """Claim due jobs, enqueue execution and return the claimed run records."""
+        with self._tick_lock:
+            if self._stopping.is_set():
+                return []
+            wall = self.clock() if now is None else now
+            mono = self.monotonic()
+            prev_wall, prev_mono = self._last_clock
+            self._last_clock = wall, mono
+            if (wall - prev_wall) - (mono - prev_mono) >= self.wake_jump_threshold:
+                self._resume_at = mono + self.wake_grace_seconds
+            if self._resume_at is not None:
+                if mono >= self._resume_at:
+                    self._resume_at = None
+                elif not bypass_wake_delay:
+                    return []
+            claimed, recorded = schedule_store.claim_due_jobs(wall)
+            for job, run in claimed:
+                self._submit(job, run)
+            for job, run in recorded:
+                self._submit(job, run, terminal=True)
+            if claimed or recorded:
+                self._bump()
+            return [run for _, run in claimed]
+
+    def trigger_now(self, job_id):
+        with self._tick_lock:
+            if self._stopping.is_set():
+                raise schedule_store.ScheduleValidationError('调度器正在关闭', status=503)
+            job = schedule_store.get_job(job_id)
+            if job is None:
+                raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
+            run = schedule_store.create_manual_run(job_id, now=self.clock())
+            self._submit(job, run)
+            self._bump()
+            return run
+
+    def cancel_run(self, run_id):
+        with self._tick_lock:
+            run = schedule_store.get_run(run_id)
+            if run is None:
+                raise schedule_store.ScheduleValidationError('运行记录不存在', status=404)
+            if run['status'] != 'running':
+                return run
+            with self._lock:
+                execution = self._executions.get(run_id)
+                if execution is not None:
+                    execution.cancel.set()
+                    if not execution.future.cancel():
+                        return schedule_store.get_run(run_id) or run
+            job = schedule_store.get_job(run['job_id'])
+            if job is None:
+                raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
+        if execution is None and run.get('target_session_id'):
+            self._interrupt(run['target_session_id'], run.get('request_id'))
+        return self._finish(job, run, 'canceled', error='已取消定时运行')
+
+    def is_session_scheduled_active(self, session_id):
+        if not session_id or self._stopping.is_set():
+            return False
+        with self._lock:
+            owned_requests = {
+                entry.run.get('request_id')
+                for entry in self._executions.values()
+                if entry.active_sid == session_id and not entry.cancel.is_set()
+            }
+        with self.board.lock:
+            state = self.board.followups.get(session_id) or {}
+            return bool(state.get('client_request_id') and state['client_request_id'] in owned_requests
+                        and state.get('status') in _LIVE_FOLLOWUPS)
+
+    def _submit(self, job, run, *, recover=False, terminal=False):
+        with self._lock:
+            run_id = run['run_id']
+            if self._stopping.is_set() or run_id in self._executions:
+                return
+            predecessors = []
+            if not recover and not terminal and job['target_kind'] == 'script_check' and job['overlap_policy'] == 'cancel_prev':
+                for prior in self._executions.values():
+                    if prior.job['job_id'] == job['job_id'] and prior.run['status'] == 'running':
+                        prior.cancel.set()
+                        predecessors.append(prior.future)
+            entry = _Execution(job, run, predecessors=tuple(predecessors))
+            self._executions[run_id] = entry
+            watch = job['job_kind'] == 'async_watch'
+            script = (job['target_kind'] == 'script_check' and not terminal
+                      and (not recover or (watch and not run.get('watch_trigger')))
+                      and (not watch or self._watch_now(entry) < job['expires_at']))
+            self._enqueue(entry, self._execute, recover, terminal, script=script)
+
+    def _enqueue(self, entry, work, *args, script=False):
+        name = '_script_pool' if script else '_session_pool'
+        pool = getattr(self, name)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix=name[1:])
+            setattr(self, name, pool)
+        entry.future = pool.submit(work, entry, *args)
+        entry.future.add_done_callback(lambda future: self._discard(entry, future))
+
+    def _discard(self, entry, future):
+        with self._lock:
+            if entry.future is future:
+                self._executions.pop(entry.run['run_id'], None)
+
+    def _check(self, entry):
+        if self._stopping.is_set():
+            raise _Stopped
+        if entry.cancel.is_set():
+            raise _Canceled
+
+    def _pause(self, entry, seconds=None):
+        self._check(entry)
+        entry.cancel.wait(min(self.tick_seconds, 0.25) if seconds is None else seconds)
+        self._check(entry)
+
+    def _watch_now(self, entry):
+        return max(self.clock(), entry.run['started_at'])
+
+    def _execute(self, entry, recover, terminal):
+        self._run_execution(entry, self._execute_phase, recover, terminal)
+
+    def _run_execution(self, entry, action, *args):
+        job, run = entry.job, entry.run
+        try:
+            self._check(entry)
+            action(entry, *args)
+        except _Stopped:
+            # Host state remains eligible for recovery by the next engine instance.
+            pass
+        except _Canceled:
+            if entry.active_sid:
+                self._interrupt(entry.active_sid, run.get('request_id'))
+            self._finish(job, run, 'canceled', error='已取消定时运行')
+        except schedule_store.ScheduleValidationError as exc:
+            if exc.status != 404 or schedule_store.get_run(run['run_id']) is not None:
+                self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS])
+        except Exception as exc:
+            _LOG.warning('Schedule run %s failed (%s)', run['run_id'], type(exc).__name__)
+            self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS] or '定时任务执行失败')
+
+    def _execute_phase(self, entry, recover, terminal):
+        job, run = entry.job, entry.run
+        if terminal:
+            self._notify(job, run)
+            return
+        current = schedule_store.get_run(run['run_id'])
+        if not current or current['status'] != 'running':
+            return
+        if job['job_kind'] == 'async_watch':
+            if run.get('watch_trigger') and not run.get('request_id'):
+                self._watch_callback(entry)
+                return
+            if not run.get('watch_trigger'):
+                current_job = schedule_store.get_job(job['job_id'])
+                if not current_job or current_job['status'] != 'active':
+                    self._finish(job, run, 'skipped', summary='异步守望已暂停或注销')
+                    return
+                entry.job = job = current_job
+                if self._watch_now(entry) >= job['expires_at']:
+                    self._wake_watch(entry, 'expired')
+                elif job['target_kind'] == 'script_check':
+                    self._script(entry)
+                else:
+                    self._wake_watch(entry, 'relay')
+                return
+        if recover:
+            self._recover(entry)
+        elif job['target_kind'] == 'script_check':
+            self._script(entry)
+        else:
+            result = self._session(entry, job['target_kind'], job['target_config'], job['spawn_depth'])
+            self._finish(job, run, result.pop('status'), **result)
+
+    def _finish(self, job, run, status, **fields):
+        if fields.pop('handed_off', False):
+            status = 'succeeded'
+            fields['notify_status'] = 'suppressed_handoff'
+        try:
+            settled = schedule_store.finish_run(run['run_id'], status=status, now=self.clock(), **fields)
+        except schedule_store.ScheduleValidationError as exc:
+            if exc.status == 404:
+                return run
+            raise
+        if settled.get('notify_status') == 'suppressed_handoff':
+            self._bump()
+        return self._notify(job, settled, auto_paused=settled['auto_paused'])
+
+    def _notify(self, job, run, *, auto_paused=False):
+        if run.get('notify_status') is not None:
+            return run
+        status = 'disabled'
+        try:
+            factory = getattr(self.board, 'feishu_service', None)
+            service = factory() if callable(factory) else None
+            send = getattr(service, 'send_schedule_notice', None)
+            if callable(send):
+                quiet = job.get('quiet_hours')
+                silent = bool(quiet and quiet['action'] == 'silent' and any(
+                    schedule_cron.is_in_quiet_hours(ts, quiet, job.get('timezone'))
+                    for ts in (run['started_at'], self.clock())
+                ))
+                target = None
+                if run.get('target_session_id'):
+                    from tatai.integrations.feishu.service import session_url
+                    target = session_url(self.board, run['target_session_id'])
+                current_job = schedule_store.get_job(job['job_id']) or job
+                status = send(current_job, run, auto_paused=auto_paused, quiet_silent=silent, target_url=target)
+        except Exception as exc:
+            _LOG.warning('Schedule notification failed (%s)', type(exc).__name__)
+            status = 'failed'
+        try:
+            updated = schedule_store.update_run(run['run_id'], notify_status=status)
+        except schedule_store.ScheduleValidationError as exc:
+            if exc.status != 404:
+                raise
+            updated = run
+        finally:
+            self._bump()
+        return dict(updated, auto_paused=auto_paused)
+
+    def _bump(self):
+        try:
+            self.board.bump_event_seq()
+        except Exception as exc:
+            _LOG.warning('Schedule event publication failed (%s)', type(exc).__name__)
+
+    def _metadata(self, entry, **fields):
+        entry.run.update(schedule_store.update_run(entry.run['run_id'], **fields))
+
+    def _session(self, entry, target_kind, config, depth):
+        deadline = self.monotonic() + self.turn_timeout_seconds
+        prompt = _marked_prompt(entry.job, entry.run, depth, config['prompt'])
+        if target_kind == 'new_session':
+            self._launch_session(entry, config, prompt, deadline)
+        else:
+            skipped = self._followup(entry, config, prompt, deadline)
+            if skipped:
+                return skipped
+        return self._await_turn(entry, deadline)
+
+    def _check_deadline(self, entry, deadline):
+        self._check(entry)
+        if self.monotonic() >= deadline:
+            if entry.active_sid:
+                self._interrupt(entry.active_sid, entry.run.get('request_id'))
+            raise _TurnFailed('定时会话等待回合终态超时')
+
+    def _restore_worktree(self, sid, task):
+        record = bound_worktree(self.board, sid, native_id=task.get('native_session_id'), include_inactive=True)
+        if (record and record['managed_by_tower'] and record['status'] == 'cleaned'
+                and not Path(record['worktree_path']).exists()
+                and not restore_cleaned_worktree_cwd(self.board, sid, record=record)):
+            raise _TurnFailed('目标会话的托管 Worktree 已回收，恢复工作目录失败')
+
+    def _followup(self, entry, config, prompt, deadline):
+        board = self.board
+        root = config['session_id']
+        request_id = 'schedule_' + entry.run['run_id']
+        while True:
+            self._check_deadline(entry, deadline)
+            team = teams.is_team_session(root)
+            sid = root if team else teams.resolve_single_model_target(root) or root
+            with board.lock:
+                task = dict(board.sessions.get(sid) or {})
+                if not task:
+                    raise _TurnFailed('目标会话未被看板收录')
+                provider = task.get('provider') or 'codex'
+                if provider == 'trae':
+                    raise _TurnFailed('TRAE 会话不支持定时追问')
+                busy = session_busy(board, sid)
+            if entry.run.get('target_session_id') != sid:
+                self._metadata(entry, target_session_id=sid)
+            if not busy:
+                with worktree_gc_admission(board, sid):
+                    self._restore_worktree(sid, task)
+                    self._check_deadline(entry, deadline)
+                    if team:
+                        if self._start_team(entry, sid, config, prompt, request_id):
+                            return None
+                    elif self._start_host(entry, sid, provider, config, prompt, request_id):
+                        return None
+            if entry.job['overlap_policy'] != 'queue' and entry.job['job_kind'] != 'async_watch':
+                return {'status': 'skipped', 'summary': '目标会话正忙，按重叠策略跳过', 'target_session_id': sid}
+            self._pause(entry)
+
+    def _start_team(self, entry, sid, config, prompt, request_id):
+        self._metadata(entry, target_session_id=sid, request_id=request_id)
+        entry.active_sid = sid
+        hook_protocol.register_dispatch_intent(
+            self.board, session_id=sid, request_id=request_id, raw_text=config['prompt'],
+            delivered_prompt=prompt, input_kind='scheduled', source='schedule',
+        )
+        try:
+            accepted = team_orchestrator.start_team_turn(
+                self.board, sid, prompt=prompt, display_text=config['prompt'], request_id=request_id, require_idle=True,
+            )
+        except team_orchestrator.TeamBusyError:
+            entry.active_sid = ''
+            self._metadata(entry, request_id=None)
+            return False
+        if accepted and accepted != request_id:
+            self._metadata(entry, request_id=accepted)
+        return True
+
+    def _start_host(self, entry, sid, provider, config, prompt, request_id):
+        board = self.board
+        reservation = {
+            'provider': provider, 'client_request_id': request_id, 'status': 'starting',
+            'submitted_at': self.clock(), 'original_prompt': config['prompt'], '_schedule_admission': True,
+        }
+        with board.lock:
+            if sid not in board.sessions or session_busy(board, sid):
+                return False
+            task = dict(board.sessions[sid])
+            hint = (getattr(board, 'antigravity_transcripts', None) or {}).get(sid)
+            previous = board.followups.get(sid)
+            board.followups[sid] = reservation
+        sidecar = provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app'
+        spec = {
+            'provider': provider, 'request_id': request_id, 'clean_prompt': config['prompt'],
+            'raw_prompt': prompt, 'prompt': antigravity_followups.delivery_text(prompt, request_id) if sidecar else prompt,
+            'model': config.get('model'), 'effort': config.get('effort'),
+            'input_kind': 'scheduled', 'intent_source': 'schedule',
+        }
+        if sidecar:
+            spec.update(transport='app_sidecar', model=None, effort=None)
+        try:
+            self._metadata(entry, target_session_id=sid, request_id=request_id)
+            self._check(entry)
+            entry.active_sid = sid
+            if self.followup_dispatcher is not None:
+                dispatch.register_followup_intent(board, sid, spec, spec['prompt'])
+                self.followup_dispatcher(board, sid, spec)
+            else:
+                followup_outbox.upsert(request_id, sid, provider, config['prompt'], state='delivered')
+                board.record_followup_request(sid, request_id)
+                launch = dispatch.dispatch_antigravity_sidecar_followup if sidecar else dispatch.launch_cli_followup_spec
+                launch(board, sid, spec)
+        except Exception as exc:
+            with board.lock:
+                if board.followups.get(sid) is reservation and reservation.get('_schedule_admission'):
+                    if previous is None:
+                        board.followups.pop(sid, None)
+                    else:
+                        board.followups[sid] = previous
+            if self.followup_dispatcher is None:
+                followup_outbox.sync_from_followup(sid, request_id, status='failed', error=str(exc)[:300])
+            raise
+        return True
+
+    def _launch_session(self, entry, config, prompt, deadline):
+        team_id = config.get('team_id')
+        mode = config.get('worktree_mode') or 'direct'
+        if mode not in ('direct', 'worktree', 'readonly_main'):
+            raise _TurnFailed('定时新建会话需要可直接启动的 Worktree 模式')
+        payload = {
+            'host': 'team' if team_id or config.get('team') else config['host'],
+            'folderPath': config['cwd'], 'prompt': prompt,
+            'worktree_mode': mode,
+        }
+        for key in ('model', 'effort', 'team', 'referenced_sessions', 'worktree_base_ref', 'worktree_auto_merge'):
+            if key in config:
+                payload[key] = config[key]
+        if team_id:
+            selected = next((preset for preset in teams.load_catalog()['presets'] if preset['id'] == team_id), None)
+            if selected is None:
+                raise _TurnFailed('指定的协同编队模板不存在')
+            payload.update(team_id=team_id, presetId=team_id, team=selected)
+        launch = WorktreeLaunch(self.board, payload)
+        launch_id = launch.reservation_id
+        request_id = 'launch_' + launch_id
+        self._metadata(entry, request_id=request_id)
+        # The session is not bound yet. Carry the correlation ID through the
+        # launcher's worktree, language and host-specific wrappers.
+        delivered_prompt = f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
+        launch.payload = {**payload, 'prompt': delivered_prompt}
+        hook_protocol.register_dispatch_intent(
+            self.board, request_id=request_id, raw_text=config['prompt'], delivered_prompt=delivered_prompt,
+            input_kind='scheduled', source='schedule',
+        )
+        if payload['host'] == 'antigravity':
+            sidecar_request_id = 'launch_' + launch_id.replace('-', '')
+            hook_protocol.register_dispatch_intent(
+                self.board, request_id=sidecar_request_id, provider='antigravity', raw_text=config['prompt'],
+                delivered_prompt=antigravity_followups.delivery_text(delivered_prompt, sidecar_request_id),
+                input_kind='scheduled', source='schedule',
+            )
+        with scheduled_session_launch():
+            handler = self.session_launcher(self.board)
+            if not callable(getattr(handler, 'current_principal', None)):
+                handler.current_principal = lambda: SimpleNamespace(kind='local_tool', authenticated=True)
+            code, body = launch.run(handler)
+        if not isinstance(body, dict):
+            raise _TurnFailed('定时任务新建会话返回无效')
+        if code >= 400 or body.get('ok') is False:
+            raise _TurnFailed(str(body.get('error') or '定时任务新建会话失败'))
+        sid = body.get('threadId') or body.get('session_id')
+        if not sid and (body.get('pending') or body.get('launchId')):
+            sid = self._wait_launch(entry, body.get('launchId') or launch_id, deadline)
+        if not sid:
+            raise _TurnFailed('新建会话未返回会话 ID')
+        self._attach_new_turn(entry, sid)
+
+    def _find_launch(self, launch_id):
+        with self.board.lock:
+            pending = dict(antigravity_launches(self.board).get(launch_id) or {})
+            for sid, task in self.board.sessions.items():
+                if task.get('launch_id') == launch_id or (sid == launch_id and task.get('is_team_root')):
+                    return sid, pending
+        return pending.get('session_id'), pending
+
+    def _wait_launch(self, entry, launch_id, deadline):
+        while True:
+            sid, pending = self._find_launch(launch_id)
+            if sid:
+                return sid
+            runner = pending.get('runner')
+            error = pending.get('error') or getattr(runner, 'stream_error', None)
+            if error:
+                raise _TurnFailed(str(error))
+            try:
+                self._check_deadline(entry, deadline)
+                self._pause(entry)
+            except (_Canceled, _TurnFailed):
+                if callable(getattr(runner, 'interrupt', None)):
+                    runner.interrupt()
+                raise
+
+    def _attach_new_turn(self, entry, sid):
+        request_id = entry.run['request_id']
+        with self.board.lock:
+            followup = self.board.followups.get(sid)
+            if followup is not None:
+                request_id = followup.get('client_request_id') or request_id
+                if not followup.get('client_request_id'):
+                    followup['client_request_id'] = request_id
+        self._metadata(entry, target_session_id=sid, request_id=request_id)
+        entry.active_sid = sid
+
+    def _session_snapshot(self, sid, rid):
+        with self.board.lock:
+            task = dict(self.board.sessions.get(sid) or {})
+            state = dict(self.board.followups.get(sid) or {})
+        if state.get('client_request_id') != rid:
+            state = {}
+        return task, state
+
+    def _transcript_result(self, sid, run):
+        """Match this specific prompt and stop at the next user turn."""
+        try:
+            messages = transcripts.read_transcript(self.board, sid).get('messages') or ()
+        except Exception as exc:
+            _LOG.warning('Scheduled turn transcript unavailable (%s)', type(exc).__name__)
+            return False, '', False
+        matched, answer = False, ''
+        marker = f'run_id="{run["run_id"]}"'
+        for message in messages:
+            role = message.get('role')
+            text = message.get('text') or ''
+            if role == 'user':
+                if matched:
+                    return matched, answer, True
+                matched = bool(
+                    (run.get('request_id') and message.get('request_id') == run['request_id'])
+                    or (isinstance(text, str) and marker in text and '<tower-schedule-run' in text)
+                )
+            elif matched and role == 'assistant':
+                meta = message.get('team_meta') or {}
+                if message.get('phase') not in (None, 'final_answer'):
+                    continue
+                if meta.get('is_intermediate') or meta.get('kind') in ('checkpoint', 'system', 'plan', 'gate'):
+                    continue
+                answer = _summary(text) or answer
+        return matched, answer, False
+
+    def _turn_result(self, entry, *, recovering=False):
+        run = entry.run
+        sid, rid = run.get('target_session_id'), run.get('request_id')
+        if not sid or not rid:
+            return None, False
+        task, state = self._session_snapshot(sid, rid)
+        status = state.get('status')
+        is_team = bool(state.get('team_turn') or teams.is_team_session(sid))
+        flags = {}
+        live_team = bool(state.get('team_turn') and team_orchestrator.is_team_run_active(sid))
+        if is_team:
+            flags = (teams.get_team_session(sid) or {}).get('state') or {}
+            if (state or flags.get('turn_id') == rid) and flags.get('status') in {'running', 'paused_checkpoint'}:
+                return None, True
+        if live_team or status in _LIVE_FOLLOWUPS or state.get('confirmation_pending'):
+            return None, True
+        if status in {'failed', 'canceled'}:
+            return {
+                'status': 'canceled' if state.get('stopped') or status == 'canceled' else 'failed',
+                'error': state.get('error'),
+            }, False
+        if status == 'completed':
+            bridge = state.get('bridge')
+            summary = _summary(getattr(bridge, 'latest_agent_text', None)) or _summary(getattr(bridge, 'latest_text', None))
+            if not summary:
+                _, summary, _ = self._transcript_result(sid, run)
+            return self._successful_turn(run, summary, is_team, flags), False
+
+        outbox = followup_outbox.request_status(sid, rid)
+        if outbox and outbox['status'] in {'failed', 'canceled'}:
+            return {'status': outbox['status'], 'error': '定时会话投递未完成'}, False
+
+        # A native first turn may have no follow-up row. After restart always
+        # corroborate an existing session with this run's transcript marker.
+        launch_id = rid.removeprefix('launch_') if rid.startswith('launch_') else None
+        launch_matches = bool(launch_id and (
+            task.get('launch_id') == launch_id or (sid == launch_id and task.get('is_team_root'))
+        ))
+        if recovering or task.get('status') in {'running', 'completed', 'failed', 'canceled'}:
+            matched, answer, superseded = self._transcript_result(sid, run)
+            if superseded:
+                if answer:
+                    return self._successful_turn(run, answer, is_team, {}), False
+                return {'status': 'failed', 'error': '后续会话回合已开始，无法确认本次定时回合的终态'}, False
+            if matched or launch_matches:
+                if task.get('status') == 'running':
+                    return None, True
+                if is_team and flags.get('last_turn_outcome') == 'awaiting_async':
+                    return self._successful_turn(run, answer, is_team, flags), False
+                ended = _message_time(task.get('completed_at') or task.get('updated_at'), 0)
+                if ended >= run['started_at'] and task.get('status') in {'completed', 'failed', 'canceled'}:
+                    if task.get('last_error') or task['status'] == 'failed':
+                        return {'status': 'failed', 'error': task.get('last_error') or '宿主会话回合失败'}, False
+                    if task['status'] == 'canceled' or task.get('last_event') in ('board_stopped', 'stopped_by_board'):
+                        return {'status': 'canceled', 'error': '宿主会话回合已取消'}, False
+                    return self._successful_turn(run, answer, is_team, flags), False
+
+        return None, False
+
+    def _successful_turn(self, run, summary, is_team, flags):
+        handed_off = (
+            flags.get('last_turn_outcome') == 'awaiting_async' if is_team else
+            bool(schedule_store.has_active_watch(run['target_session_id'], created_after=run['started_at']))
+        )
+        return {'status': 'succeeded', 'summary': summary or None, 'handed_off': handed_off}
+
+    def _await_turn(self, entry, deadline):
+        while True:
+            self._check(entry)
+            result, _ = self._turn_result(entry)
+            if result is not None:
+                return result
+            self._check_deadline(entry, deadline)
+            self._pause(entry)
+
+    def _recover(self, entry):
+        job, run = entry.job, entry.run
+        rid = run.get('request_id') or ''
+        elapsed = max(0, self.clock() - run['started_at'])
+        deadline = self.monotonic() + max(0, self.turn_timeout_seconds - elapsed)
+        if not run.get('target_session_id') and rid.startswith('launch_'):
+            sid, pending = self._find_launch(rid.removeprefix('launch_'))
+            if not sid and pending:
+                sid = self._wait_launch(entry, rid.removeprefix('launch_'), deadline)
+            if sid:
+                self._attach_new_turn(entry, sid)
+        result, live = self._turn_result(entry, recovering=True)
+        if live:
+            entry.active_sid = run['target_session_id']
+            result = self._await_turn(entry, deadline)
+        if result is None:
+            result = {'status': 'failed', 'error': 'Tower 服务重启中断，未找到可恢复的执行回合'}
+        if run.get('triggered_condition') and not run.get('watch_trigger'):
+            if result['status'] not in ('succeeded', 'canceled'):
+                result['error'] = result.get('error') or '异常联动会话未执行完成'
+            if result['status'] != 'canceled':
+                result['status'] = 'triggered'
+        self._finish(job, run, result.pop('status'), **result)
+
+    def _interrupt(self, sid, rid):
+        if not rid:
+            return
+        try:
+            task, state = self._session_snapshot(sid, rid)
+            if not state:
+                return
+            if state.get('team_turn'):
+                team_orchestrator.interrupt_team_session(self.board, sid)
+            elif state.get('status') in _LIVE_FOLLOWUPS:
+                runner = state.get('bridge')
+                if callable(getattr(runner, 'interrupt', None)):
+                    runner.interrupt()
+                elif state.get('transport') == 'app_sidecar':
+                    job_id = state.get('sidecar_job_id')
+                    if not job_id or not antigravity_sidecar(self.board).cancel_unclaimed(job_id):
+                        cancel_antigravity_invocation(task.get('native_session_id') or sid)
+        except Exception as exc:
+            _LOG.warning('Scheduled turn interruption failed (%s)', type(exc).__name__)
+
+    def _script(self, entry):
+        job, run = entry.job, entry.run
+        config = job['target_config']
+        while any(not future.done() for future in entry.predecessors):
+            self._pause(entry)
+        try:
+            result = self._run_script(entry, config)
+        except (_Canceled, _Stopped):
+            raise
+        except Exception as exc:
+            if job['job_kind'] == 'async_watch':
+                self._record_check(entry, str(exc))
+                if self._watch_now(entry) >= job['expires_at']:
+                    self._wake_watch(entry, 'expired', from_script=True)
+                    return
+            raise
+        if job['job_kind'] == 'async_watch':
+            excerpt = '\n'.join(filter(None, (result['stdout_tail'], result['stderr_tail'], result['error'])))
+            self._record_check(entry, excerpt)
+            expired = self._watch_now(entry) >= job['expires_at']
+            if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
+                self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
+                               stderr_tail=result['stderr_tail'])
+                self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
+                return
+        if result['status'] == 'triggered' and config.get('escalate_target'):
+            self._metadata(entry, triggered_condition=True, exit_code=result['exit_code'],
+                           stdout_tail=result['stdout_tail'], stderr_tail=result['stderr_tail'])
+            self._queue_callback(entry, self._script_escalation)
+            return
+        self._finish(job, run, result.pop('status'), **result)
+
+    def _queue_callback(self, entry, callback):
+        with self._lock:
+            self._check(entry)
+            self._enqueue(entry, self._run_execution, callback)
+
+    def _script_escalation(self, entry):
+        job, run = entry.job, entry.run
+        escalation = job['target_config']['escalate_target']
+        target = dict(escalation['target_config'])
+        target['prompt'] += (
+            f'\n\n脚本巡检退出码：{run["exit_code"]}\n'
+            f'标准输出尾部：\n{run["stdout_tail"]}\n'
+            f'标准错误尾部：\n{run["stderr_tail"]}'
+        )
+        status, fields = 'triggered', {}
+        try:
+            followup = self._session(entry, escalation['target_kind'], target, job['spawn_depth'] + 1)
+            if followup['status'] == 'canceled':
+                status = 'canceled'
+            fields.update(summary=followup.get('summary'), handed_off=followup.get('handed_off'))
+            if followup['status'] != 'succeeded':
+                fields['error'] = followup.get('error') or '异常联动会话未执行完成'
+        except (_Canceled, _Stopped):
+            raise
+        except Exception as exc:
+            fields['error'] = str(exc)[:_SUMMARY_CHARS] or '异常联动会话执行失败'
+        self._finish(job, run, status, **fields)
+
+    def _record_check(self, entry, excerpt):
+        schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry), excerpt=excerpt)
+        self._bump()
+
+    def _wake_watch(self, entry, trigger, *, from_script=False):
+        self._check(entry)
+        now = self._watch_now(entry)
+        if now >= entry.job['expires_at']:
+            trigger = 'expired'
+        spent = schedule_store.consume_watch_wakeup(
+            entry.job['job_id'], now=now, run_id=entry.run['run_id'], trigger=trigger,
+        )
+        if spent is None:
+            self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销或用尽唤醒预算')
+            return
+        entry.job = spent
+        entry.run.update(watch_trigger=trigger, triggered_condition=True)
+        self._bump()
+        if from_script:
+            self._queue_callback(entry, self._watch_callback)
+        else:
+            self._watch_callback(entry)
+
+    def _watch_callback(self, entry):
+        job, run = entry.job, entry.run
+        meta = job['watch_meta']
+        target = dict(schedule_store._followup_config(job))
+        chain = schedule_store.watch_chain_state(job['root_run_id'])
+        remaining = chain['remaining_wakeups']
+        context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'summary')}
+        context.update(root_run_id=job['root_run_id'], remaining_wakeups=remaining,
+                       expires_at=job['expires_at'], watch_trigger=run['watch_trigger'],
+                       stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
+                       last_check_excerpt=meta['last_check_excerpt'])
+        instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
+        if run['watch_trigger'] == 'expired' or self._watch_now(entry) >= job['expires_at']:
+            instructions += '已达截止时间，禁止继续续挂，请核对当前外部任务状态并向用户汇报兜底报告。'
+        elif remaining == 0:
+            instructions += '本次是因果链的最后一次唤醒，禁止继续续挂，请核对当前外部任务状态并向用户汇报。'
+        target['prompt'] += (
+            '\n\n<tower-async-watch>\n' + instructions + '\n'
+            + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'
+        )
+        depth = job['spawn_depth'] + (job['target_kind'] == 'script_check')
+        result = self._session(entry, 'session_followup', target, depth)
+        self._finish(job, run, result.pop('status'), **result)
+
+    def _run_script(self, entry, config):
+        job_id = entry.job['job_id']
+        script_type = config['script_type']
+        source = schedule_store.read_managed_script(job_id, script_type)
+        if source is None:
+            raise _TurnFailed('托管巡检脚本不存在')
+        shell = script_type in ('sh', 'shell')
+        command = ['/bin/sh', '-s'] if shell else [sys.executable, '-B', '-']
+        cwd = Path(paths.DATA_DIR) / 'schedules' / 'scripts' / job_id
+        if config.get('cwd'):
+            custom_cwd = config['cwd']
+            if (not isinstance(custom_cwd, str) or '\0' in custom_cwd
+                    or not Path(custom_cwd).is_absolute() or not Path(custom_cwd).is_dir()):
+                raise _TurnFailed('脚本工作目录不存在')
+            cwd = Path(custom_cwd)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TOWER_SCHEDULE_JOB_ID=job_id,
+                   TOWER_SCHEDULE_RUN_ID=entry.run['run_id'],
+                   TOWER_SCHEDULE_SPAWN_DEPTH=str(entry.job['spawn_depth'] + 1))
+        env.update({f'TOWER_SCHEDULE_{key.upper()}': value for key, value in _lineage(entry.job, entry.run).items()})
+        with tempfile.TemporaryFile() as script, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            script.write(source.encode('utf-8'))
+            script.seek(0)
+            self._check(entry)
+            proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=script, stdout=out, stderr=err,
+                                    start_new_session=True)
+            timeout = config['timeout_seconds']
+            deadline = time.monotonic() + timeout
+            status, error = None, None
+            try:
+                while proc.poll() is None:
+                    if entry.cancel.is_set():
+                        status, error = 'canceled', '已取消托管脚本'
+                        _stop_process_group(proc)
+                        break
+                    self._check(entry)
+                    expires_at = entry.job['expires_at']
+                    if expires_at is not None and self._watch_now(entry) >= expires_at:
+                        status = 'skipped'
+                        _stop_process_group(proc)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        status, error = 'failed', f'托管脚本执行超时（{timeout} 秒），已终止进程组'
+                        _stop_process_group(proc)
+                        break
+                    entry.cancel.wait(min(0.1, remaining))
+            except BaseException:
+                if proc.poll() is None:
+                    _stop_process_group(proc)
+                raise
+            triggered = status is None and _matches_condition(config, proc.returncode, out, err)
+            return {
+                'status': status or ('triggered' if triggered else 'succeeded'),
+                'triggered_condition': triggered, 'exit_code': proc.returncode,
+                'stdout_tail': _read_tail(out), 'stderr_tail': _read_tail(err), 'error': error,
+            }

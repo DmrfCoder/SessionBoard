@@ -69,6 +69,7 @@ CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS = frozenset({
     'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'Skill', 'ToolSearch',
 })
 READ_ONLY_SHELL_DENIED = '当前为只读角色：禁止修改文件；Bash 仅放行只读查询命令（git diff/status/log/show、ls、cat、rg、grep、find 等）与测试命令，请改用只读方式核对。'
+COORDINATOR_DELEGATE_ONLY_DENIED = '架构总控角色严禁亲自修改源码、提交代码或执行写入/远程运维命令；请使用 <tower-delegate> 将编码、设计与取证任务派发给下级执行角色（如 @2-1 / @1-2 / @designer / @ops）。'
 
 _RO_PLAIN_COMMANDS = frozenset({
     'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'pwd', 'echo', 'printf', 'stat', 'file',
@@ -263,6 +264,9 @@ def claude_settings_allow_rules(session_rules, session_id, *, endpoint=None, cwd
     return out
 
 
+CLAUDE_SUBAGENT_TOOLS = ['Agent', 'Task']
+
+
 def build_claude_command(
     cwd,
     prompt,
@@ -284,6 +288,7 @@ def build_claude_command(
     allowed_rules=(),
     workflow_read_only=False,
     read_only_shell=False,
+    deny_subagents=False,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
@@ -339,12 +344,18 @@ def build_claude_command(
     else:
         raise ValueError(f'unsupported claude mode: {mode}')
 
+    denied = []
     if read_only:
         # With stdio permission control, Bash stays available and each call is vetted by the runner
         # (workflow policy, or the read-only shell allowlist for team roles); otherwise Bash is removed outright.
         shell_vetted = (workflow_read_only or read_only_shell) and use_stdio
-        denied_tools = 'Edit,Write,MultiEdit,NotebookEdit' if shell_vetted else 'Bash,Edit,Write,NotebookEdit'
-        command += ['--disallowedTools', denied_tools]
+        denied += ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'] if shell_vetted else ['Bash', 'Edit', 'Write', 'NotebookEdit']
+    if deny_subagents:
+        # A team role hands work to other roles with <tower-delegate>; Claude's own sub-agents would run
+        # outside the team's levels, research route, quota fallback and ledger.
+        denied += CLAUDE_SUBAGENT_TOOLS
+    if denied:
+        command += ['--disallowedTools', ','.join(denied)]
     if model:
         command += ['--model', model]
     if effort:
@@ -592,6 +603,7 @@ class CliTurnRunner:
         cancel_grace=2.5,
         read_only_tool_denial=None,
         read_only_shell=False,
+        read_only_shell_denied_message=None,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -603,6 +615,7 @@ class CliTurnRunner:
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
         self.read_only_shell = bool(read_only_shell)
+        self.read_only_shell_denied_message = read_only_shell_denied_message or READ_ONLY_SHELL_DENIED
         self.active_turn_id = turn_id or f'{provider}-{uuid.uuid4().hex[:12]}'
         self.data_dir = Path(data_dir) if data_dir else None
         self.on_change = on_change or (lambda *a, **k: None)
@@ -823,7 +836,7 @@ class CliTurnRunner:
                 self._send_control_response(
                     request_id,
                     {'behavior': 'allow', 'updatedInput': tool_input} if allowed
-                    else {'behavior': 'deny', 'message': READ_ONLY_SHELL_DENIED},
+                    else {'behavior': 'deny', 'message': self.read_only_shell_denied_message},
                 )
             except RuntimeError:
                 pass

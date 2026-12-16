@@ -173,15 +173,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let installer = SubprocessBundleRuntimeInstaller(inheritedEnvironment: environment, home: home)
         var installedRuntime: InstalledRuntime?
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        if configuration.mode == .bundled {
+            activeConfiguration.shellVersion = appVersion
+        }
         if configuration.mode == .bundled && !legacyInstallPresent() {
             let hadExistingRuntime = FileManager.default.fileExists(
                 atPath: configuration.dataDirectory.appendingPathComponent("runtime-location.json").path
             )
-            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
             do {
                 let installed = try installer.syncFromBundle(configuration: configuration, appVersion: appVersion)
                 installedRuntime = installed
                 activeConfiguration = configuration.withInstalledRuntime(installed)
+                activeConfiguration.shellVersion = appVersion
                 if !hadExistingRuntime && !options.headless {
                     shouldAutoOpenOnFirstHealthyStart = true
                 }
@@ -262,6 +266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self?.exitingForSignal == false { self?.refreshMenu() }
         }
         supervisor.onUpgradeRollback = { [weak self] _ in
+            self?.refreshMenu()
+        }
+        supervisor.onRuntimeSwitch = { [weak self] updated in
+            self?.activeConfiguration = updated
             self?.refreshMenu()
         }
         self.supervisor = supervisor
@@ -422,16 +430,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshMenu() {
         guard let supervisor else { return }
+        let phase: ServicePhase = startupInstallError.map { .failed(.launchFailed($0)) } ?? supervisor.phase
+        let isServiceRunning: Bool
+        if case .running = phase { isServiceRunning = true } else { isServiceRunning = false }
         let menuEnvironment = MenuEnvironment(
             appName: activeConfiguration.identity.displayName,
             mode: activeConfiguration.mode,
             launchAtLoginSupported: loginItem.isSupported,
             launchAtLoginEnabled: loginItem.isEnabled,
-            updatesAvailable: false,  // Sparkle arrives with M5-1
+            updatesAvailable: activeConfiguration.mode == .bundled && isServiceRunning,
             now: SystemClock().now,
             rolledBackFromUpgrade: supervisor.rolledBackFromUpgrade,
             locationAssessment: locationAssessment)
-        let phase: ServicePhase = startupInstallError.map { .failed(.launchFailed($0)) } ?? supervisor.phase
         let content = StatusReducer.reduce(phase: phase, summary: summary, environment: menuEnvironment)
         statusItem?.render(content, appName: activeConfiguration.identity.displayName)
         if content.statusLine != lastStatusLine {
@@ -490,7 +500,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 log("login item change failed: \(error)")
             }
         case .checkForUpdates:
-            break  // M5-1
+            if summary?.update?.shellUpgradeRequired == true,
+               let rawURL = summary?.update?.dmgURL,
+               let dmgURL = URL(string: rawURL),
+               dmgURL.scheme == "https" {
+                NSWorkspace.shared.open(dmgURL)
+                return
+            }
+            let client = http
+            Task { @MainActor [weak self] in
+                guard let self, let client else { return }
+                self.log("manual runtime update check triggered from menu")
+                do {
+                    _ = try await client.post("/internal/update/check", body: Data("{}".utf8))
+                } catch {
+                    self.log("manual runtime update check failed: \(error)")
+                }
+                await self.pollSummary()
+                self.scheduleTick(after: 0.2)
+            }
+            return
         case .quit:
             NSApp.terminate(nil)
         }

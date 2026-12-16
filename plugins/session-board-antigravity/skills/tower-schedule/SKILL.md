@@ -1,0 +1,50 @@
+---
+name: tower-schedule
+description: 创建和管理 Tower 原生定时任务与有界异步守望，释放长任务等待并查询真实注册和执行结果。
+---
+
+# Tower 原生定时任务
+
+定时提醒/巡检使用本插件脚本，不手搓 launchd/crontab，不在业务仓写调度脚本。可在隔离 Worktree 内直连正在运行的 Tower 注册并立即生效；这是控制面操作，无需合回业务代码。仅永久/周期定时任务首次创建须用户授权任务内容与频率，创建成功必须回传真实 `job_id` 和 `next_run_at`，不要把计划或 HTTP 请求发出当作已生效。
+
+将 `/path/to/plugin` 替换为本 Skill 所在目录向上两层的插件绝对路径。入口统一为：
+
+```sh
+/bin/sh "/path/to/plugin/scripts/run-python.sh" -B "/path/to/plugin/scripts/tower_schedule.py" list --format json
+```
+
+三种模式（以下命令均接在上述 Python 脚本路径后）：
+
+- 唤醒原会话：`create --name "检查实验" --in 10m --target-kind session_followup --session-id <UUID> --prompt "检查实验并总结"`
+- 新建独立会话：`create --name "每日分析" --cron "0 10 * * *" --timezone Asia/Shanghai --target-kind new_session --host codex --cwd /absolute/project --prompt "分析昨日结果"`
+- 托管轻量巡检：`create --name "服务巡检" --every 5m --target-kind script_check --script-type py --script-file /absolute/check.py --condition exit_nonzero --notify-policy on_trigger`
+
+脚本内容通过 API 托管到 Tower 数据目录，不依赖原脚本路径长期存活；仅提交可信脚本。复杂配置（静默时段、异常联动、模型/编队、引用会话）使用 `--json '{...}'` 或 `--json-file /absolute/job.json`，字段为原生 API 的 `target_config` 等结构。不要绕过 `TOWER_SCHEDULE_SPAWN_DEPTH` 的继承限制。
+
+管理：`get <job_id>`、`update <job_id> --name "新名称"`、`pause <job_id> --reason "暂停"`、`resume <job_id>`、`delete <job_id>`、`run-now <job_id>`、`runs [job_id] --limit 50`；预览：`preview --cron "0 10 * * *" --timezone Asia/Shanghai --count 5`。立即试跑、修改和删除前确认用户意图，发起后检查运行台账，不把触发成功当作真实执行终态。
+
+仅用本机 127.0.0.1 与安全 token 鉴权；`--data-dir` / `--port` 可指定实例，支持 TOWER/TATAI/BOARD 数据目录和端口环境变量。未连接或鉴权失败停止并报告，不转用系统定时器、不持续盲重试。远程分享访客不允许管理。
+
+## 外部长异步任务：提交 → 守望 → 释放回合
+
+统一以 **3 分钟**为时间尺度分界线：≤ 3 分钟可在回合内短等；> 3 分钟或耗时不可控的 Hive/Spark/TQS、CI、云真机、长构建等外部异步任务，禁止回合内干等、持续探针轮询或调用宿主定时器。提交后持久化已有外部作业 ID 与续跑动作，必须使用 `watch` 注册异步守望，确认真实回执后立即释放当前回合；不要重复提交外部作业。
+
+已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望默认 4 小时 TTL、6 次模型唤醒预算，链路共享预算不得绕过；TTL 硬上限 24 小时，命中或到期触发一次收口唤醒即自毁。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
+
+推荐条件守望（脚本退出码 0 表示已有作业全部就绪；未就绪用非零退出码）：
+
+```sh
+watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交查询" --external-ids "3047674,3047679" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "复用已有查询 ID 拉取结果并汇总，禁止重提 SQL" --dedupe-key query-result --ttl 4h --max-wakeups 6
+```
+
+兜底有界接力（仅当状态必须借助浏览器、MCP 或模型判断时使用）：
+
+```sh
+watch --name "查询结果复查" --session-id <UUID> --summary "复查已有查询" --external-ids "3047674" --in 10m --prompt "检查已有作业，未就绪在同一因果链续挂 watch，已就绪拉取结果" --dedupe-key query-result
+```
+
+上述示例接在统一 Python 脚本入口之后。支持 `--json` / `--json-file` 原生 API 配置；条件模式自动构造原会话 `escalate_target`，也可提供 `--stage`、`--artifact-paths`、`--next-action` 等交接信息。成功必须回传 `job_id`、`root_run_id`、`next_run_at`、`expires_at`，缺少合法回执不得宣称已注册。
+
+自动继承 `TOWER_SCHEDULE_ROOT_RUN_ID`、`TOWER_SCHEDULE_SPAWN_DEPTH`、`TOWER_SCHEDULE_JOB_ID`、`TOWER_SCHEDULE_RUN_ID`；环境因果链根优先于显式根标识，不得用新根逃逸预算。可用 `list --job-kind async_watch --root-run-id <root_run_id>` 查看链路。
+
+人工追问或停止会自动暂停关联守望。本轮收到 `<tower-async-watch-paused>` 后，模型必须结合用户意图确认是 `delete <job_id>` 注销还是 `resume <job_id>` 恢复，不得静默恢复或遗留多余唤醒；确认处理后执行并检查回执。

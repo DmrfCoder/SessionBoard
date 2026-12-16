@@ -911,6 +911,77 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 else:
                     probe.assert_not_called()
 
+    def test_direct_answer_preflights_before_closing_reply(self):
+        for index, (scenario, probe_reply, expect_bounce) in enumerate((
+            ('binding_context', {'context': '这是新会话的首条消息，请让用户选择绑定哪份问题档案。'}, True),
+            ('block', {'block': '请先完成问题档案绑定选择'}, True),
+            ('trivial_session_id', {'context': '当前 claude 原对话的正式会话 ID：abc-123。'}, False),
+            ('settled', {}, False),
+            ('empty_probe', {}, False),
+        ), start=1):
+            with self.subTest(scenario=scenario):
+                sid = f'71717171-8181-4191-81a1-{index:012x}'
+                worker_sid = f'71717171-8181-4191-81a2-{index:012x}'
+                cfg = teams.daily_dev_preset()
+                cfg.update(max_hops=1, final_gate={'enabled': False})
+                cfg['roles'] = [r for r in cfg['roles'] if r['id'] in {'lead', 'researcher'}]
+                cfg['roles'][0].update(host='codex', harness='cli', model='aiden_gw/gemini-4-neon')
+                cfg = teams.validate_team_config(cfg)
+                self._register_team_session(sid, cfg)
+                events = []
+
+                def executor(role, full_prompt, instruction):
+                    events.append(role['id'])
+                    if len(events) == 1:
+                        return '首次直答草稿', worker_sid
+                    self.assertIn('结单前补取到以下问题档案上下文', instruction)
+                    self.assertIn('结构化提问工具', instruction)
+                    # Premature draft reply must not have been committed before archive confirmation bounce.
+                    self.assertEqual([e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply'], [])
+                    return '已完成档案绑定并交付最终答复', worker_sid
+
+                def needs_preflight(*args, **kwargs):
+                    events.append('check')
+                    return scenario != 'settled'
+
+                def probe_policy(*args, **kwargs):
+                    events.append('probe')
+                    return probe_reply
+
+                with patch.dict(os.environ, {'LARKAI_BACKEND_URL': 'http://127.0.0.1'}), \
+                     patch.object(archive_bridge, 'notify_worker_delegation'), \
+                     patch.object(team_orchestrator.hook_bridge, 'needs_entry_policy_preflight',
+                                  side_effect=needs_preflight, create=True) as needs, \
+                     patch.object(team_orchestrator.hook_bridge, 'probe_entry_policy',
+                                  side_effect=probe_policy, create=True) as probe:
+                    outcome = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, cfg['roles'][0], '看下会话进度', user_goal='看下会话进度',
+                        turn_user_text='看下会话进度', worker_executor=executor,
+                    )
+
+                self.assertEqual(outcome, 'completed')
+                expected_events = (
+                    ['lead', 'check'] if scenario == 'settled'
+                    else (['lead', 'check', 'probe', 'lead'] if expect_bounce else ['lead', 'check', 'probe'])
+                )
+                self.assertEqual(events, expected_events)
+                replies = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply']
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(
+                    replies[0]['text'],
+                    '已完成档案绑定并交付最终答复' if expect_bounce else '首次直答草稿',
+                )
+                self.assertEqual(teams.get_team_session(sid)['state']['hop_count'], 0)
+                needs.assert_called_once_with(self.board, 'codex', worker_sid, root_session_id=sid)
+                if scenario == 'settled':
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once_with(
+                        self.board, provider='codex', session_id=worker_sid, root_session_id=sid,
+                        role_id='lead', cwd=str(self.workspace), prompt='看下会话进度', archive_mode='coordinator_write',
+                        is_coordinator=True, model='aiden_gw/gemini-4-neon',
+                    )
+
     def test_hook_diagnostics_ledger_keeps_failures_and_consecutive_blocks_separate(self):
         role = {'id': 'lead', 'mention': 'lead'}
         shared = {'extension_id': 'archive', 'hook_event_name': 'PreInvocation'}

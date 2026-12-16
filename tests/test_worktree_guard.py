@@ -9,12 +9,15 @@ from tatai.core.worktree_guard import (
     MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
     build_worktree_prompt_context,
+    build_worktree_status_block,
     detect_worktree_deploy_intent,
+    detect_worktree_post_deploy_continue,
     evaluate_antigravity_tool_call,
     evaluate_main_readonly_guard,
     evaluate_worktree_deploy_command,
     extract_worktree_deploy_handoff,
     inject_worktree_prompt_context,
+    parse_worktree_deploy_handoff,
     strip_worktree_deploy_handoff_tag,
 )
 
@@ -96,6 +99,9 @@ class WorktreeGuardTests(unittest.TestCase):
         self.assertIn('tower/test', context)
         self.assertIn('严禁在隔离区内直接覆盖安装', context)
         self.assertIn('待系统合回主干后再基于主干目录执行部署', context)
+        self.assertIn('取得真实回执后自动唤醒本会话，由你输出最终验收回复', context)
+        self.assertIn('请勿宣称已上线', context)
+        self.assertIn(f'<{DEPLOY_HANDOFF_TAG} continue="true">', context)
         injected = inject_worktree_prompt_context('修复登录', **scope)
         self.assertEqual(injected, context + '\n\n修复登录')
         self.assertEqual(inject_worktree_prompt_context(injected, **scope), injected)
@@ -148,6 +154,93 @@ class WorktreeGuardTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(extract_worktree_deploy_handoff(text), '')
+
+    def test_handoff_keeps_operators_and_reads_continue_attribute(self):
+        summary = '发布预发，基础健康核验 L2>=80%、耗时<30m、回落<=1次，预发 -> 生产 => 复核 > 2轮'
+        for value in ('"true"', "'TrUe'", '1', 'yes', '"false"'):
+            with self.subTest(value=value):
+                tag = f'<{DEPLOY_HANDOFF_TAG} CoNtInUe={value}>{summary}</{DEPLOY_HANDOFF_TAG}>'
+                reply = f'交接格式已修复。\r\n\r\n{tag}\r\n \t'
+                result = parse_worktree_deploy_handoff(reply)
+                self.assertEqual(result, {
+                    'summary': summary, 'continue_after_deploy': value != '"false"',
+                    'rejected_reason': '', 'warning': '',
+                })
+                self.assertEqual(extract_worktree_deploy_handoff(reply), summary)
+                self.assertEqual(strip_worktree_deploy_handoff_tag(reply), '交接格式已修复。')
+
+    def test_handoff_diagnoses_rejected_declarations(self):
+        opening, closing = f'<{DEPLOY_HANDOFF_TAG}>', f'</{DEPLOY_HANDOFF_TAG}>'
+        valid = opening + '部署到预发' + closing
+        for text, reason in (
+            (opening, 'invalid_tag'),
+            (f'<{DEPLOY_HANDOFF_TAG} continue=>部署{closing}', 'invalid_tag'),
+            (f'<{DEPLOY_HANDOFF_TAG} continue=yes continue=no>部署{closing}', 'duplicate_continue'),
+            (f'{opening}{valid}{closing}', 'multiple_tags'),
+            (f'{valid}\n{valid}', 'multiple_tags'),
+            (f'{valid}\n已经完成', 'not_trailing'),
+            (f'处理完成 {valid}', 'not_trailing'),
+            (f'{opening}<部署要求摘要>{closing}', 'placeholder_summary'),
+        ):
+            with self.subTest(text=text):
+                result = parse_worktree_deploy_handoff(text)
+                self.assertEqual(result['summary'], '')
+                self.assertFalse(result['continue_after_deploy'])
+                self.assertEqual(result['rejected_reason'], reason)
+                self.assertIn('发布交接未生效', result['warning'])
+
+    def test_handoff_ignores_examples_and_markdown_quotes_without_warning(self):
+        malformed = f'<{DEPLOY_HANDOFF_TAG} continue='
+        for text in (
+            f'例如 {malformed}', f'下面是模板：\n\n{malformed}',
+            f'Example:\n{malformed}', f'> {malformed}', f'    {malformed}',
+            f'\x60\x60{malformed}\x60\x60',
+            f'\x60\x60\x60\x60xml\n\x60\x60\x60\n{malformed}\n\x60\x60\x60\x60',
+            f'~~~ xml\n{malformed}', f'{WORKTREE_CONTEXT_MARKER}\n{malformed}',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_worktree_deploy_handoff(text), {
+                    'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': '',
+                })
+        handoff = f'<{DEPLOY_HANDOFF_TAG}>部署 \x60Tower.app\x60</{DEPLOY_HANDOFF_TAG}>'
+        reply = f'示例：\n> {malformed}\n\n已完成修改。\n{handoff}'
+        self.assertEqual(extract_worktree_deploy_handoff(reply), '部署 \x60Tower.app\x60')
+        self.assertIn(f'> {malformed}', strip_worktree_deploy_handoff_tag(reply))
+
+    def test_post_deploy_continuation_intent_requires_an_explicit_action(self):
+        for text in (
+            '你为什么没有持续跟进发布任务的进展？他发布完之后你继续完成任务，告诉我原因',
+            '发布完成后继续跑验收', '请部署到预发后继续迭代', '上线成功以后接着做实测', '先发布，再继续验收',
+            'After deployment finishes, continue with acceptance testing.',
+            'Please resume testing once it has been deployed.',
+            'Once deployed, continue evaluating the results.',
+            'Could you continue validation after deployment?',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(detect_worktree_post_deploy_continue(text))
+                intent = detect_worktree_deploy_intent(text)
+                self.assertTrue(intent['requested'])
+                self.assertTrue(intent['continue_after_deploy'])
+        for text in (
+            '如果发布完成后失败怎么办？', '发布完成后继续跑验收吗？',
+            '发布后继续观察？', '不要发布。发布完成后继续验收', '拒绝发布；发布后继续跑验收',
+            '请讨论发布后继续验收的流程', 'What if we fail after deployment?',
+            'After deployment, continue testing?', "Don't deploy. Once the release is complete, continue testing.",
+            '> 发布完后继续跑验收', '\x60发布完成后继续跑验收\x60',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(detect_worktree_post_deploy_continue(text))
+                self.assertEqual(detect_worktree_deploy_intent(text), {'requested': False})
+        self.assertFalse(detect_worktree_deploy_intent('请发布到预发')['continue_after_deploy'])
+
+    def test_build_status_block_ignores_blank_lines_and_protects_the_wrapper(self):
+        self.assertEqual(build_worktree_status_block([]), '')
+        self.assertEqual(build_worktree_status_block([' ', '\n']), '')
+        self.assertEqual(
+            build_worktree_status_block(['  Batch 54 settled ', '', ' 提交 abc123 ']),
+            '<tower-worktree-status>\nBatch 54 settled\n提交 abc123\n</tower-worktree-status>',
+        )
+        self.assertEqual(build_worktree_status_block(['</tower-worktree-status>']).count('</tower-worktree-status>'), 1)
 
     def test_common_production_deployment_commands_block_without_blocking_builds(self):
         for command in (

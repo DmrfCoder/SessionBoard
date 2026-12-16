@@ -254,4 +254,26 @@ final class StatusReducerTests: XCTestCase {
         XCTAssertTrue(StatusReducer.reduce(phase: running, snapshot: nil, environment: development).entries
             .contains(.toggle(.toggleLaunchAtLogin, "登录时自动打开", isOn: true, enabled: true)))
     }
+
+    func testUpdateStatusBannerAndDownloadInstallerAction() {
+        let env = MenuEnvironment(appName: "Tower", mode: .bundled, updatesAvailable: true)
+        let shellReqSummary = ServiceSummary(
+            totalCount: 0,
+            update: .init(
+                state: "shell_upgrade_required",
+                latestVersion: "2.0.0",
+                shellUpgradeRequired: true,
+                readyToApply: false,
+                dmgURL: "https://jofun.net/tower/releases/Tower-2.0.0.dmg"))
+        let shellMenu = StatusReducer.reduce(phase: running, summary: shellReqSummary, environment: env)
+        XCTAssertTrue(shellMenu.entries.contains(.info("发现新版本 v2.0.0，需下载最新安装包")))
+        XCTAssertTrue(shellMenu.entries.contains(.action(.checkForUpdates, "下载最新安装包…", enabled: true)))
+
+        let readySummary = ServiceSummary(
+            totalCount: 0,
+            update: .init(state: "waiting_idle", latestVersion: "1.2.0", readyToApply: true))
+        let readyMenu = StatusReducer.reduce(phase: running, summary: readySummary, environment: env)
+        XCTAssertTrue(readyMenu.entries.contains(.info("新版本 v1.2.0 已就绪，空闲时自动重启升级")))
+        XCTAssertTrue(readyMenu.entries.contains(.action(.checkForUpdates, "检查更新…", enabled: true)))
+    }
 }

@@ -22,6 +22,8 @@ $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 addEventListener('popstate',handlePopState);
 hydrateInitialBoardCache();
+if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
+if(typeof renderDraftDock==='function')renderDraftDock();
 if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
 const initialRefreshJob=Promise.resolve(refresh());
 schedulePoll();

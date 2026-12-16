@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping, Optional
 # completion: a session finished a turn.   question: the session waits for an answer.
 # approval: the session waits for a decision on an approval ticket.
 # confirmation: the session waits for requirement / checkpoint confirmation.   text: a plain message.
-NOTICE_KINDS = ('completion', 'question', 'approval', 'confirmation', 'text')
+NOTICE_KINDS = ('completion', 'question', 'approval', 'confirmation', 'text', 'schedule')
 REPLY_LEVELS = ('info', 'success', 'warning', 'error')
 
 

@@ -12,12 +12,13 @@ import vm from 'node:vm';
 import {createRequire} from 'node:module';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {gunzipSync} from 'node:zlib';
 import {rawTextElements} from '../web/tools/lib/html.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const {buildShell, writeShell, SHELL_CSP} = await import('../web/build.mjs');
-const {assemble} = require('../web/tools/assemble.cjs');
+const {buildShell, bundleModules, gzipShellAsset, minifyClassicScript, writeShell, SHELL_CSP} = await import('../web/build.mjs');
+const {assemble, readManifest} = require('../web/tools/assemble.cjs');
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 let skip = false;
@@ -91,7 +92,7 @@ test('the CSP is strict and matches specification 16.10', () => {
 test('hashed names match the content; the file list and hashes are stable', {skip}, async () => {
   const {files} = await shell();
   for (const [name, data] of files) {
-    const hashed = /-([0-9a-f]{16})\.(?:js|css)$/.exec(name);
+    const hashed = /-([0-9a-f]{16})\.(?:js|css|html)$/.exec(name);
     if (name.startsWith('assets/')) assert.ok(hashed, `${name} carries its hash`);
     if (hashed) assert.equal(hashed[1], sha256(data).slice(0, 16), name);
   }
@@ -113,6 +114,26 @@ test('hashed names match the content; the file list and hashes are stable', {ski
     assert.deepEqual(sums, lists[0].map((f) => `${f.sha256}  ${f.path}`));
     assert.deepEqual(JSON.parse(read(dirs[0], 'files.json')), {csp: SHELL_CSP, files: lists[0]});
     assert.equal(read(dirs[0], 'csp.txt').toString('utf8'), SHELL_CSP + '\n');
+
+    const sidecars = [];
+    for (const name of [...files.keys(), 'csp.txt', 'files.json', 'SHA256SUMS']) {
+      const data = read(dirs[0], name);
+      if (data.length < 1024 || !/\.(?:js|css|html|json|txt)$/.test(name)) {
+        for (const dir of dirs) assert.equal(fs.existsSync(path.join(dir, name + '.gz')), false, name);
+        continue;
+      }
+      const compressed = read(dirs[0], name + '.gz');
+      assert.deepEqual(compressed, read(dirs[1], name + '.gz'), `${name}: deterministic gzip`);
+      assert.deepEqual(compressed, gzipShellAsset(data));
+      assert.equal(compressed.readUInt32LE(4), 0, `${name}: gzip MTIME`);
+      assert.equal(compressed[9], 3, `${name}: gzip OS`);
+      assert.deepEqual(gunzipSync(compressed), data, `${name}: canonical bytes after decompression`);
+      assert.ok(!sums.some(line => line.endsWith(`  ${name}.gz`)), `${name}: only canonical bytes are listed`);
+      sidecars.push({name, size: compressed.length});
+    }
+    const scripts = sidecars.filter(({name}) => /^assets\/(?:shell|board)-[0-9a-f]+\.js$/.test(name));
+    assert.equal(scripts.length, 2);
+    assert.ok(scripts.reduce((total, {size}) => total + size, 0) < 512 * 1024, 'combined JS gzip fits the 512 KiB budget');
   } finally {
     for (const dir of dirs) fs.rmSync(dir, {recursive: true, force: true});
   }
@@ -148,17 +169,38 @@ test('the standalone Mermaid frame pins its three external assets with native SR
   }
 });
 
-test('the shell runs the same board code and styles as the local page', {skip}, async () => {
+test('the shell minifies the board while preserving its classic globals and styles', {skip}, async () => {
   const {files} = await shell();
   const page = assemble();
   const pick = (re) => [...files.entries()].find(([name]) => re.test(name))[1].toString('utf8');
-  assert.equal(pick(/^assets\/board-[0-9a-f]+\.js$/), page.legacy + '\n');
+  const board = pick(/^assets\/board-[0-9a-f]+\.js$/);
+  const shellScript = pick(/^assets\/shell-[0-9a-f]+\.js$/);
+  const {parse} = require('acorn');
+  const names = code => parse(code, {ecmaVersion: 'latest', sourceType: 'script'}).body
+    .flatMap(statement => statement.id?.name ?? statement.declarations?.map(({id}) => id.name) ?? []).sort();
+  assert.deepEqual(names(board), names(page.legacy), 'all classic top-level bindings retain their original names');
+  assert.doesNotThrow(() => new vm.Script(shellScript), 'the shell bundle parses as a classic script');
+  assert.ok(Buffer.byteLength(board) < Buffer.byteLength(page.legacy) * 0.9);
+  const shellManifest = readManifest().shell;
+  const unminifiedShell = await bundleModules({entry: shellManifest.modules});
+  assert.ok(Buffer.byteLength(shellScript) < Buffer.byteLength(unminifiedShell) * 0.8);
   const css = pick(/^assets\/board-[0-9a-f]+\.css$/);
-  assert.ok(css.startsWith(page.styles + '\n'), 'the page styles, then the shell\'s own');
+  const unminifiedCssSize = Buffer.byteLength(page.styles + '\n') + shellManifest.styles.reduce(
+    (sum, file) => sum + fs.statSync(path.join(ROOT, 'web/src', file)).size, 0);
+  assert.ok(Buffer.byteLength(css) < unminifiedCssSize);
+  assert.ok(css.includes('.visual-diagram-placeholder{min-height:220px}'));
   assert.ok(css.includes('.tatai-overlay'));
   assert.ok(files.get('assets/vendor/' + [...files.keys()].find((n) => n.includes('marked-')).split('/').pop())
     .equals(fs.readFileSync(path.join(ROOT, 'assets/vendor/marked.umd.js'))));
   for (const id of ['question-panel', 'composer-area', 'new-task-modal']) assert.match(files.get('index.html').toString('utf8'), new RegExp(`id="${id}"`));
+});
+
+test('the classic transform keeps lexical and global state shared between scripts', {skip}, async () => {
+  const code = await minifyClassicScript('const boardTitle = "Tower"; var counter = 1; function increment() { return ++counter; }');
+  const context = vm.createContext({});
+  vm.runInContext(code, context);
+  assert.equal(vm.runInContext('boardTitle + ":" + increment()', context), 'Tower:2');
+  assert.equal(context.counter, 2);
 });
 
 test('the local page carries the direct transport only', () => {

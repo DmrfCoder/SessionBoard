@@ -1,13 +1,38 @@
 // Markdown rendering with file and conversation references, carousels, alerts, and preview hooks.
 
+let boardMarkedRef=null,boardMarkedParser=null;
+
+function parseMarkdownHtml(source){
+  if(typeof marked==='undefined')return '';
+  if(typeof marked.Marked==='function'){
+    if(boardMarkedRef!==marked||!boardMarkedParser){
+      boardMarkedRef=marked;
+      // Disable GFM single-tilde strikethrough (~text~) so numeric ranges like "4~7 天 ... 4~7 天"
+      // are never misparsed as <del>, while preserving standard double-tilde ~~text~~ strikethrough.
+      boardMarkedParser=new marked.Marked({
+        gfm:true,
+        breaks:true,
+        tokenizer:{
+          del(src){
+            if(!src.startsWith('~~')||src.startsWith('~~~'))return;
+            return false;
+          }
+        }
+      });
+    }
+    return boardMarkedParser.parse(source);
+  }
+  return marked.parse(source,{gfm:true,breaks:true});
+}
+
 function renderMarkdown(element,source,inlineImages=[],options={}){
   if(typeof marked==='undefined'||typeof DOMPurify==='undefined'){element.textContent=source;return}
   const inPreview=!!options.inPreview,previewBase=options.previewBase||'',previewSid=options.sessionId||(typeof selected!=='undefined'?selected:null);
   const vis=preprocessCodexDirectives(source);
   const repaired=typeof Tatai!=='undefined'&&typeof Tatai?.visual?.closeUnclosedVisualFences==='function'
     ?Tatai.visual.closeUnclosedVisualFences(vis.source):vis.source;
-  const car=inPreview?unwrapCarouselMarkdown(repaired,part=>marked.parse(part,{gfm:true,breaks:true})):{source:repaired,blocks:[]};
-  let html=marked.parse(car.source,{gfm:true,breaks:true});
+  const car=inPreview?unwrapCarouselMarkdown(repaired,part=>parseMarkdownHtml(part)):{source:repaired,blocks:[]};
+  let html=parseMarkdownHtml(car.source);
   if(car.blocks.length)html=html.replace(/<p>\s*@@SB_CAROUSEL_(\d+)@@\s*<\/p>|@@SB_CAROUSEL_(\d+)@@/g,(_,a,b)=>car.blocks[Number(a??b)]||'');
   DOMPurify.addHook('beforeSanitizeAttributes',node=>{
     if(node.tagName==='A'){

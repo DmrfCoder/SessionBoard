@@ -10,17 +10,31 @@ from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path
 
 BOARD_IMAGES_MARKER = '\n\n<codex-board-images>\n'
 REPLY_LANGUAGE_NOTE = '\n\n<board-reply-language>请使用与上面用户追问相同的语言回复，过程中的进度说明也一样。</board-reply-language>'
+SESSION_REFS_START = '<tower-referenced-sessions>'
+SESSION_REFS_END = '</tower-referenced-sessions>'
+SESSION_REFS_META_START = '<tower-referenced-sessions-meta>'
+SESSION_REFS_META_END = '</tower-referenced-sessions-meta>'
+_SESSION_REFS_TAGS = re.compile(f'{SESSION_REFS_START}|{SESSION_REFS_END}')
+_SESSION_REF_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.IGNORECASE | re.ASCII)
 WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 _LINE_END = r'(?=[ \t]*(?:\r?\n|\Z))'
 _WORKTREE_PREFIX_RE = re.compile(
     rf'{re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER)}[ \t]*\r?\n.*?^</tower-worktree-context>{_LINE_END}'
+    rf'|{re.escape(worktree_guard.WORKTREE_STATUS_MARKER)}[ \t]*\r?\n'
+    rf'.*?^{re.escape(worktree_guard.WORKTREE_STATUS_END)}{_LINE_END}'
     rf'|{re.escape(worktree_guard.WORKTREE_DEPLOY_NOTICE)}'
-    rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
+    rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)}'
+    rf'|{re.escape(worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
     rf'|{re.escape(worktree_guard.MAIN_READONLY_REASON)}(?:。{_LINE_END}|(?=[ \t]*\r?\n))',
     re.DOTALL | re.MULTILINE,
 )
 _WORKTREE_TITLE_CONTEXT_RE = re.compile(
     re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER) + r'\s+' + re.escape(worktree_guard.WORKTREE_CONTEXT_INTRO)
+)
+_WORKTREE_TITLE_STATUS_RE = re.compile(
+    rf'{re.escape(worktree_guard.WORKTREE_STATUS_MARKER)}\s+.*?'
+    rf'{re.escape(worktree_guard.WORKTREE_STATUS_END)}\s*',
+    re.DOTALL,
 )
 
 
@@ -30,9 +44,95 @@ def _strip_worktree_prefixes(text):
     return text
 
 
+def normalize_session_ref_id(value):
+    return value.lower() if isinstance(value, str) and _SESSION_REF_ID.fullmatch(value) else None
+
+
+def public_referenced_sessions(refs):
+    """Keep only bounded fields that clients may show on a reference chip."""
+    if not isinstance(refs, list):
+        return []
+    result = []
+    seen = set()
+    for ref in refs:
+        sid = normalize_session_ref_id(ref.get('session_id')) if isinstance(ref, dict) else None
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        row = {'session_id': sid}
+        for key, limit in (('title', 160), ('project_name', 120), ('provider', 40)):
+            value = ref.get(key)
+            row[key] = ' '.join(value.split())[:limit] if isinstance(value, str) else ''
+        result.append(row)
+        if len(result) == 3:
+            break
+    return result
+
+
+def _referenced_sessions_spans(text):
+    start = depth = 0
+    for tag in _SESSION_REFS_TAGS.finditer(text):
+        if tag.group() == SESSION_REFS_START:
+            if not depth:
+                start = tag.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if not depth:
+                yield start, tag.end(), text[start + len(SESSION_REFS_START):tag.start()]
+    if depth:
+        yield start, len(text), None
+
+
+def strip_referenced_sessions_blocks(text):
+    if not isinstance(text, str) or SESSION_REFS_START not in text:
+        return text
+    parts = []
+    offset = 0
+    for start, end, _ in _referenced_sessions_spans(text):
+        before = text[offset:start]
+        for separator in ('\r\n\r\n', '\n\n'):
+            if before.endswith(separator):
+                before = before[:-len(separator)]
+                break
+            if start == offset == 0 and text.startswith(separator, end):
+                end += len(separator)
+                break
+        parts.append(before)
+        offset = end
+    parts.append(text[offset:])
+    return ''.join(parts)
+
+
+def append_referenced_sessions_prompt(question, context_block):
+    return question + '\n\n' + context_block if context_block else question
+
+
+def extract_referenced_sessions(content):
+    if not isinstance(content, str) or SESSION_REFS_START not in content:
+        return []
+    refs = []
+    for _, _, body in _referenced_sessions_spans(content):
+        if body is None:
+            continue
+        body = body.lstrip()
+        if not body.startswith(SESSION_REFS_META_START):
+            continue
+        payload, separator, _ = body[len(SESSION_REFS_META_START):].partition(SESSION_REFS_META_END)
+        if not separator or len(payload) > 12000:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, list):
+            refs.extend(parsed)
+    return public_referenced_sessions(refs)
+
+
 def strip_prompt_prefixes(text):
     """Peel off Tower's Worktree blocks on either side of the desktop workspace wrapper."""
-    text = _strip_worktree_prefixes(text)
+    text = _strip_worktree_prefixes(strip_referenced_sessions_blocks(text))
     if workspace := WORKSPACE_PREFIX_RE.match(text):
         text = _strip_worktree_prefixes(text[workspace.end():])
     return text
@@ -42,9 +142,16 @@ def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
+    if SESSION_REFS_START in title:
+        title = presented_prompt(title)[0]
     cleaned = strip_prompt_prefixes(title.strip()).strip()
+    if status := _WORKTREE_TITLE_STATUS_RE.match(cleaned):
+        cleaned = strip_prompt_prefixes(cleaned[status.end():]).strip()
     probe = re.sub(r'(?:…|\.{3})$', '', cleaned).rstrip()
     if (probe == worktree_guard.WORKTREE_CONTEXT_MARKER or _WORKTREE_TITLE_CONTEXT_RE.match(probe)
+            or probe == worktree_guard.WORKTREE_STATUS_MARKER
+            or (probe.startswith(worktree_guard.WORKTREE_STATUS_MARKER)
+                and ('\n' in probe or len(cleaned) >= 80 or probe != cleaned))
             or (probe.startswith(worktree_guard.WORKTREE_DEPLOY_INTRO)
                 and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(probe))):
         return ''
@@ -88,30 +195,44 @@ def presented_prompt(content, *, keep_worktree_context=False):
     """Keep the board transcript focused on the user's words, not relay instructions."""
     if not isinstance(content, str):
         return (content, None, None, [])
-    text = answer_display(content if keep_worktree_context else strip_prompt_prefixes(content))
-    stage = None
-    opening = '<待确认的用户需求>\n'
-    closing = '\n</待确认的用户需求>'
-    if text.startswith('请先理解并复述下面的用户需求') and opening in text and text.endswith(closing):
-        text = text.split(opening, 1)[1][:-len(closing)]
-        stage = 'preview'
-    if text.endswith(REPLY_LANGUAGE_NOTE):
-        text = text[:-len(REPLY_LANGUAGE_NOTE)]
+    text = strip_referenced_sessions_blocks(content) if keep_worktree_context else strip_prompt_prefixes(content)
     if keep_worktree_context:
         text = WORKSPACE_PREFIX_RE.sub('', text, count=1)
-    elif stage == 'preview':
-        text = strip_prompt_prefixes(text)
+    opening = '<待确认的用户需求>\n'
+    closing = '\n</待确认的用户需求>'
     quote_header = '用户新问题：\n'
     quote_separator = '\n\n引用消息（JSON 数据）：\n'
     quote = None
-    if text.startswith('请回答下面的用户新问题。') and quote_header in text and (quote_separator in text):
-        (question, raw_quote) = text.split(quote_header, 1)[1].rsplit(quote_separator, 1)
-        try:
-            parsed = json.loads(raw_quote)
+    stage = None
+    images = []
+    while True:
+        if text.endswith(REPLY_LANGUAGE_NOTE):
+            text = text[:-len(REPLY_LANGUAGE_NOTE)]
+            continue
+        if text.startswith('请先理解并复述下面的用户需求') and opening in text and text.endswith(closing):
+            text = text.split(opening, 1)[1][:-len(closing)]
+            text = (WORKSPACE_PREFIX_RE.sub('', text, count=1) if keep_worktree_context else strip_prompt_prefixes(text))
+            stage = 'preview'
+            continue
+        if text.startswith('请回答下面的用户新问题。') and quote_header in text and quote_separator in text:
+            question, raw_quote = text.split(quote_header, 1)[1].rsplit(quote_separator, 1)
+            try:
+                parsed = json.loads(raw_quote)
+            except (ValueError, RecursionError):
+                parsed = None
             if isinstance(parsed, dict) and parsed.get('role') in {'user', 'assistant'} and isinstance(parsed.get('text'), str):
-                (text, quote) = (question, parsed)
-        except ValueError:
-            pass
+                text = question if keep_worktree_context else strip_prompt_prefixes(question)
+                quote = quote or parsed
+                continue
+        visible, board_images = _presented_image_prompt(text)
+        if visible == text:
+            break
+        images.extend(board_images[:MAX_MESSAGE_IMAGES - len(images)])
+        text = visible if keep_worktree_context else strip_prompt_prefixes(visible)
+    return (answer_display(text), quote, stage, images)
+
+
+def _presented_image_prompt(text):
     images = []
     if BOARD_IMAGES_MARKER in text:
         (visible, attachment) = text.rsplit(BOARD_IMAGES_MARKER, 1)
@@ -125,6 +246,6 @@ def presented_prompt(content, *, keep_worktree_context=False):
                         if path == uploaded_image_path(session_id, item['id']):
                             images.append({'url': f"/api/sessions/{session_id}/uploads/{item['id']}", 'alt': f'图片 {len(images) + 1}'})
                     text = visible
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError):
                     pass
-    return (text, quote, stage, images)
+    return text, images

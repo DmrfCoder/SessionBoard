@@ -225,9 +225,13 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         self.assertEqual(status, 201)
         command = runner.call_args.kwargs['command']
         self.assertIn('-p', command)
-        self.assertIn('--permission-mode', command[:command.index('--')])
         position = command.index('--permission-mode')
         self.assertEqual(command[position + 1], 'bypassPermissions')
+        # Turbo keeps the stdio control channel so AskUserQuestion stays available as a board question
+        # card; the prompt then goes over stdin instead of after `--`.
+        self.assertEqual(command[command.index('--permission-prompt-tool') + 1], 'stdio')
+        self.assertNotIn('--', command)
+        self.assertEqual(runner.call_args.kwargs['prompt'].strip().splitlines()[-1], '修复登录')
 
     def upload_draft_image(self, draft_id, body=b'\x89PNG\r\n\x1a\n' + b'0' * 32):
         req = request.Request(f'http://127.0.0.1:{self.board.server_port}/api/drafts/{draft_id}/uploads', body,

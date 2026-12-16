@@ -81,7 +81,7 @@ class AntigravitySidecarQueue:
                 self.last_poll_at = time.time()
 
     def enqueue(self, kind, *, job_id=None, session_id=None, native_session_id=None, prompt='',
-                model=None, request_id=None, launch_id=None, launch_req_id=None, exclude_ids=None, now=None):
+                model=None, title=None, request_id=None, launch_id=None, launch_req_id=None, exclude_ids=None, now=None):
         jid = job_id or ('sc_' + secrets.token_hex(8))
         ts = time.time() if now is None else float(now)
         job = {
@@ -91,6 +91,7 @@ class AntigravitySidecarQueue:
             'native_session_id': native_session_id,
             'prompt': prompt,
             'model': model,
+            **({'title': title} if isinstance(title, str) and title.strip() else {}),
             'request_id': request_id,
             'launch_id': launch_id,
             'launch_req_id': launch_req_id,

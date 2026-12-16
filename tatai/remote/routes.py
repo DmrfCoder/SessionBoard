@@ -22,6 +22,8 @@ from urllib.parse import unquote, unquote_plus
 
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
+SCHED_ID = 'sched_[0-9a-f]{12}'
+SRUN_ID = 'srun_[0-9a-f]{16}'
 STAMP_PARAM = '[A-Za-z0-9._~%+:,-]{1,256}'
 ATTEMPT_ID = '[0-9a-f]{16}'
 SHARE_ID = '[A-Za-z0-9_-]{22}'
@@ -143,6 +145,22 @@ class Route:
 S = '/api/sessions/' + UUID
 
 ROUTES = (
+    # Native schedules: owner devices only; deliberately absent from share_routes_for.
+    Route('GET', '/api/schedules', params=[Param('session_id', UUID),
+          Param('status', 'active|paused|paused_error|completed'),
+          Param('job_kind', 'schedule|async_watch'), Param('root_run_id', '[A-Za-z0-9][A-Za-z0-9_-]{0,127}')]),
+    Route('GET', '/api/schedules/runs', params=[Param('limit', NUMBER)]),
+    Route('GET', '/api/schedules/' + SCHED_ID, params=[
+          Param('include_script', '0|1|true|false'), Param('limit', NUMBER)]),
+    Route('GET', '/api/schedules/' + SCHED_ID + '/runs', params=[Param('limit', NUMBER)]),
+    Route('POST', '/api/schedules', body=JSON, max_body=256 * KIB),
+    Route('POST', '/api/schedules/preview', body=JSON, max_body=16 * KIB),
+    Route('PUT', '/api/schedules/' + SCHED_ID, body=JSON, max_body=256 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/delete', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/pause', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/resume', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/run-now', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/runs/' + SRUN_ID + '/cancel', body=JSON, max_body=4 * KIB),
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),
     Route('GET', '/api/sessions', params=[Param('detail', 'full|slim')], note='会话列表'),

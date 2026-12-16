@@ -36,6 +36,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from tatai import identity, paths
+from tatai.web.static import VISUAL_SANDBOX_HASHED_NAME
 
 HEADER_BOARD_TOKEN = 'X-Board-Token'
 HEADER_CONNECTOR_TOKEN = 'X-Tatai-Connector-Token'
@@ -423,12 +424,11 @@ def is_mermaid_frame_path(path):
 
 
 def is_visual_sandbox_path(path):
-    return (
-        isinstance(path, str)
-        and path.startswith('/')
-        and not path.startswith(('/api/', '/internal/'))
-        and path.endswith('/visual-sandbox.html')
-    )
+    if not isinstance(path, str):
+        return False
+    prefix, sep, name = path.rpartition('/')
+    return bool(sep and name in ('visual-sandbox.html', VISUAL_SANDBOX_HASHED_NAME)
+                and (not prefix or _TASK_PAGE_RE.fullmatch(prefix)))
 
 
 def header_values(headers, name):

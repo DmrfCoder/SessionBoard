@@ -53,6 +53,14 @@ public enum L10n {
     public static let menuLaunchAtLogin = "登录时自动打开"
     public static let menuSettings = "设置…"
     public static let menuCheckForUpdates = "检查更新…"
+    public static let menuDownloadInstaller = "下载最新安装包…"
+    public static func menuUpdateShellRequired(_ version: String) -> String {
+        version.isEmpty ? "发现新版本，需下载最新安装包" : "发现新版本 v\(version)，需下载最新安装包"
+    }
+    public static func menuUpdateReady(_ version: String) -> String {
+        version.isEmpty ? "新版本已就绪，空闲时自动重启升级" : "新版本 v\(version) 已就绪，空闲时自动重启升级"
+    }
+    public static let menuUpdateRestarting = "正在切换至新版本…"
     public static func menuQuit(_ appName: String) -> String { "退出 \(appName)" }
     public static let menuDevelopmentBadge = "开发模式"
 

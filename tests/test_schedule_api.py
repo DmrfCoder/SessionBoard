@@ -1,0 +1,435 @@
+"""Exercise scheduling through the real authenticated loopback Board handler."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+import http.client
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(1, str(ROOT / 'scripts'))
+
+import session_hosts
+from tatai import identity, paths
+from tatai.core import board as core_board, schedule_store, teams
+from tatai.remote.routes import check_request, check_share_request
+from tatai.web import auth, summary
+from tatai.web.handler import Handler
+
+SID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+CHILD_SID = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+MISSING_JOB = 'sched_0123456789ab'
+MISSING_RUN = 'srun_0123456789abcdef'
+BASE = '/api/schedules'
+
+
+def _operations(job_id, run_id):
+    root = f'{BASE}/{job_id}'
+    return (
+        ('GET', BASE), ('GET', f'{BASE}/runs'), ('GET', root), ('GET', f'{root}/runs'),
+        ('POST', BASE), ('POST', f'{BASE}/preview'), ('PUT', root),
+        ('POST', f'{root}/delete'), ('POST', f'{root}/pause'), ('POST', f'{root}/resume'),
+        ('POST', f'{root}/run-now'), ('POST', f'{BASE}/runs/{run_id}/cancel'),
+    )
+
+
+class ScheduleHTTPTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        values = {
+            'DATA_DIR': self.data,
+            'READ_MARKERS_FILE': self.data / 'read-markers.json',
+            'ARCHIVED_FILE': self.data / 'archived-sessions.json',
+            'CREATED_THREADS_FILE': self.data / 'created-threads.json',
+            'FOLLOWUP_REQUESTS_FILE': self.data / 'followup-requests.json',
+            'UPLOADS_DIR': self.data / 'uploads',
+            'DRAFTS_DIR': self.data / 'uploads' / '.drafts',
+        }
+        for key, value in values.items():
+            self.use_patch(paths, key, value)
+        self.use_patch(session_hosts, 'DATA_DIR', self.data)
+        self.use_patch(session_hosts, 'DB', self.data / 'hosts.sqlite3')
+        self.use_patch(session_hosts, 'observed_sessions', Mock(return_value=[]))
+        self.use_patch(core_board, 'observation_boundary', Mock(return_value=1))
+        auth.set_auth_enforce(True, data_dir=self.data)
+        self.board = core_board.Board(('127.0.0.1', 0), Handler)
+        self.port = self.board.server_address[1]
+        self.use_patch(self.board, 'feishu_service', Mock(return_value=None))
+        self.board.sessions[SID] = {
+            'session_id': SID, 'provider': 'codex', 'status': 'running',
+            'title': '隔离测试会话', 'created_by_board': True, 'cwd': str(self.data),
+        }
+        self.origin = f'http://127.0.0.1:{self.port}'
+        self.tool = {'X-Board-Token': self.board.token}
+        self.browser = {
+            'Cookie': f'{identity.COOKIE_SESSION}={self.board.auth.issue_session_cookie_value()}',
+            'Origin': self.origin,
+        }
+        device_id = base64.urlsafe_b64encode(b'd' * 32).decode('ascii').rstrip('=')
+        self.remote = {
+            auth.HEADER_REMOTE_PRINCIPAL: auth.REMOTE_PRINCIPAL_VALUE,
+            auth.HEADER_REMOTE_DEVICE_ID: device_id,
+            auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+        }
+        self.thread = threading.Thread(target=self.board.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.close_board)
+
+    def use_patch(self, obj, key, value):
+        item = patch.object(obj, key, value)
+        item.start()
+        self.addCleanup(item.stop)
+
+    def close_board(self):
+        self.board.shutdown()
+        self.board.server_close()
+        self.thread.join(timeout=2)
+
+    def request(self, method, path, body=None, *, headers=None):
+        request_headers = dict(self.tool if headers is None else headers)
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode('utf-8') if not isinstance(body, bytes) else body
+            request_headers.setdefault('Content-Type', 'application/json')
+        with closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)) as connection:
+            connection.request(method, path, body=raw, headers=request_headers)
+            response = connection.getresponse()
+            data = response.read()
+            content_type = response.getheader('Content-Type', '')
+            if content_type.startswith('application/json'):
+                data = json.loads(data)
+            return response.status, data
+
+    def payload(self, **fields):
+        payload = {
+            'name': '会话回访', 'schedule_kind': 'interval', 'interval_seconds': 3600, 'timezone': 'UTC',
+            'target_kind': 'session_followup', 'target_config': {'session_id': SID, 'prompt': '检查本轮'},
+        }
+        payload.update(fields)
+        if payload['schedule_kind'] != 'interval':
+            payload.pop('interval_seconds')
+        return payload
+
+    def create(self, **fields):
+        status, response = self.request('POST', BASE, self.payload(**fields))
+        self.assertEqual(status, 201, response)
+        self.assertIsInstance(response['next_runs'], list)
+        return response['job']
+
+    def await_run(self, job_id, *, status):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            _, data = self.request('GET', f'{BASE}/{job_id}/runs')
+            if data['runs'] and data['runs'][0]['status'] == status:
+                return data['runs'][0]
+            threading.Event().wait(0.01)
+        self.fail(f'运行记录未达到状态 {status}')
+
+    def test_local_browser_tool_and_remote_device_authenticate_writes_and_reads(self):
+        for principal in (self.browser, self.tool, self.remote):
+            with self.subTest(principal=next(iter(principal))):
+                status, data = self.request('POST', BASE, self.payload(), headers=principal)
+                self.assertEqual(status, 201, data)
+                status, detail = self.request('GET', f'{BASE}/{data["job"]["job_id"]}', headers=principal)
+                self.assertEqual(status, 200)
+                self.assertEqual(detail['job'], data['job'])
+        self.assertEqual(self.request('GET', BASE)[1]['summary']['active'], 3)
+
+    def test_share_guest_and_unauthenticated_requests_cannot_reach_any_schedule_route(self):
+        job = self.create()
+        run = schedule_store.create_manual_run(job['job_id'])
+        share = self.board.share_store().create(SID, mode='chat', tool_policy='trusted')
+        scope = {
+            auth.HEADER_REMOTE_PRINCIPAL: auth.SHARE_GUEST_PRINCIPAL_VALUE,
+            auth.HEADER_SHARE_ID: share.share_id_str,
+            auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+        }
+        for method, path in _operations(job['job_id'], run['run_id']):
+            with self.subTest(method=method, path=path):
+                payload = None if method == 'GET' else {}
+                status, data = self.request(method, path, payload, headers=scope)
+                self.assertEqual((status, data['error']), (403, 'forbidden'))
+                status, data = self.request(method, path, payload, headers={})
+                self.assertEqual((status, data['error']), (401, 'authentication_required'))
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'active')
+        self.assertEqual(schedule_store.get_run(run['run_id'])['status'], 'running')
+        auth.set_auth_enforce(False, data_dir=self.data)
+        self.assertEqual(self.request('GET', BASE, headers={})[0], 401)
+        self.assertEqual(self.request('GET', BASE, headers=scope)[0], 403)
+
+    def test_schedule_reads_update_pause_resume_and_delete(self):
+        job = self.create(created_by_session_id=CHILD_SID)
+        self.create(name='其他任务', target_config={'session_id': CHILD_SID, 'prompt': '检查其他会话'})
+        path = f'{BASE}/{job["job_id"]}'
+        status, data = self.request('GET', f'{BASE}?session_id={SID}&status=active')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['jobs'], [job])
+        self.assertTrue(data['timezone'])
+        self.assertEqual((data['summary']['active'], data['summary']['running']), (2, 0))
+
+        status, changed = self.request('PUT', path, {'name': '更新回访', 'interval_seconds': 7200})
+        self.assertEqual(status, 200)
+        self.assertEqual(changed['job']['name'], '更新回访')
+        first = changed['next_runs'][0]['scheduled_for']
+        self.assertEqual(first, changed['job']['next_run_at'])
+        self.assertAlmostEqual(changed['next_runs'][1]['scheduled_for'] - first, 7200)
+        before_events = self.board.event_seq
+        engine = self.board.scheduler_engine()
+
+        with patch.object(engine, 'notify_changed', wraps=engine.notify_changed) as wake:
+            status, paused = self.request('POST', f'{path}/pause', {'reason': '例行维护'}, headers=self.browser)
+            self.assertEqual(status, 200)
+            self.assertEqual((paused['job']['status'], paused['job']['last_error']), ('paused', '例行维护'))
+            status, resumed = self.request('POST', f'{path}/resume', headers=self.remote)
+            self.assertEqual(status, 200)
+            self.assertEqual(resumed['next_runs'][0]['scheduled_for'], resumed['job']['next_run_at'])
+            status, deleted = self.request('POST', f'{path}/delete', {})
+            self.assertEqual(status, 200)
+            self.assertEqual(deleted, {'ok': True, 'deleted': True, 'job_id': job['job_id']})
+        self.assertEqual(wake.call_count, 3)
+        self.assertGreaterEqual(self.board.event_seq, before_events + 3)
+        self.assertEqual(self.request('GET', path), (404, {'error': '定时任务不存在'}))
+        self.assertEqual(self.request('POST', f'{path}/delete'), (404, {'error': '定时任务不存在'}))
+
+    def test_preview_normalizes_at_timezone_quiet_hours_and_bounds(self):
+        status, data = self.request('POST', f'{BASE}/preview', {
+            'schedule_kind': 'cron', 'cron_expr': '0 2 * * *', 'timezone': 'Asia/Shanghai', 'count': 20,
+            'quiet_hours': {'start': '22:00', 'end': '07:30', 'action': 'defer'},
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data['timezone'], 'Asia/Shanghai')
+        self.assertEqual(len(data['next_runs']), 20)
+        self.assertTrue(all(r['local_iso'].endswith('T07:30:00+08:00') for r in data['next_runs']))
+        status, data = self.request('POST', f'{BASE}/preview', {
+            'schedule_kind': 'once', 'run_at': '2099-01-01T03:30:00+02:00', 'timezone': 'UTC',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data['next_runs'], [{
+            'scheduled_for': datetime(2099, 1, 1, 1, 30, tzinfo=timezone.utc).timestamp(),
+            'local_iso': '2099-01-01T01:30:00+00:00',
+        }])
+        for invalid in ({'count': 21}, {'count': True}, {'timezone': 'no-such-zone'}, {'interval_seconds': 1},
+                        {'run_at': 'bad'}, {'name': '未知参数'}, {'quiet_hours': {}}, {'schedule_kind': 'instant'}):
+            with self.subTest(invalid=invalid):
+                status, error = self.request('POST', f'{BASE}/preview', {
+                    'schedule_kind': 'interval', 'interval_seconds': 60, **invalid,
+                })
+                self.assertEqual(status, 400, error)
+                self.assertTrue(error['error'])
+        self.assertIsNone(self.board.scheduler)
+
+    def test_script_content_requires_opt_in_on_detail(self):
+        job = self.create(target_kind='script_check', target_config={
+            'script_type': 'py', 'script_content': 'print("ok")\n',
+        })
+        url = f'{BASE}/{job["job_id"]}'
+        self.assertNotIn('script_content', self.request('GET', url)[1]['job'])
+        self.assertEqual(self.request('GET', f'{url}?include_script=1')[1]['job']['script_content'], 'print("ok")\n')
+        self.assertEqual(self.request('GET', f'{url}?include_script=2')[0], 400)
+
+    def test_run_now_runs_listing_and_cancel_owned_queue(self):
+        job = self.create()
+        job_path = f'{BASE}/{job["job_id"]}'
+        before = self.board.event_seq
+        status, data = self.request('POST', f'{job_path}/run-now', headers=self.tool)
+        self.assertEqual(status, 202, data)
+        self.assertEqual(data['job']['job_id'], job['job_id'])
+        run = data['run']
+        self.assertEqual((run['status'], run['trigger_source']), ('running', 'manual'))
+        self.assertRegex(run['run_id'], r'^srun_[0-9a-f]{16}$')
+        self.assertEqual(self.request('GET', f'{job_path}/runs?limit=1')[1]['runs'][0]['run_id'], run['run_id'])
+        self.assertEqual(self.request('GET', f'{BASE}/runs?limit=200')[1]['runs'][0]['run_id'], run['run_id'])
+        self.assertEqual(self.request('GET', f'{BASE}/{job["job_id"]}')[1]['runs'][0]['run_id'], run['run_id'])
+        status, data = self.request('POST', f'{BASE}/runs/{run["run_id"]}/cancel', {}, headers=self.remote)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['run']['run_id'], run['run_id'])
+        self.assertEqual(self.await_run(job['job_id'], status='canceled')['run_id'], run['run_id'])
+        self.assertGreaterEqual(self.board.event_seq, before + 2)
+
+    def test_action_origin_checks_run_for_both_empty_and_json_bodies(self):
+        job = self.create()
+        run = schedule_store.create_manual_run(job['job_id'])
+        actions = [f'{BASE}/{job["job_id"]}/{action}' for action in ('pause', 'resume', 'run-now', 'delete')]
+        actions.append(f'{BASE}/runs/{run["run_id"]}/cancel')
+        for path in actions:
+            for body in (None, {}):
+                with self.subTest(path=path, body=body):
+                    self.assertEqual(self.request('POST', path, body, headers={**self.browser, 'Origin': 'http://invalid.test'})[0], 403)
+        self.assertEqual(self.request('POST', actions[0], {'reason': 1})[0], 400)
+        self.assertEqual(self.request('POST', actions[1], {'ignored': True})[0], 400)
+        self.assertEqual(self.request('POST', actions[2], b'{')[0], 400)
+        self.assertEqual(self.request('POST', actions[2], b'null')[0], 400)
+        self.assertIsNotNone(schedule_store.get_job(job['job_id']))
+
+    def test_missing_resources_malformed_ids_and_limits(self):
+        for method, path, body in (
+            ('GET', f'{BASE}/{MISSING_JOB}', None), ('GET', f'{BASE}/{MISSING_JOB}/runs', None),
+            ('PUT', f'{BASE}/{MISSING_JOB}', {}), ('POST', f'{BASE}/{MISSING_JOB}/pause', None),
+            ('POST', f'{BASE}/{MISSING_JOB}/resume', None), ('POST', f'{BASE}/{MISSING_JOB}/run-now', None),
+            ('POST', f'{BASE}/runs/{MISSING_RUN}/cancel', None),
+        ):
+            with self.subTest(method=method, path=path):
+                status, data = self.request(method, path, body)
+                self.assertEqual(status, 404)
+                self.assertTrue(data['error'])
+        self.assertEqual(self.request('GET', f'{BASE}/sched_ABCDEF123456')[0], 404)
+        self.assertEqual(self.request('POST', f'{BASE}/runs/srun_abc/cancel')[0], 404)
+        for query in ('limit=0', 'limit=201', 'limit=oops', 'limit=1&limit=2'):
+            with self.subTest(query=query):
+                self.assertEqual(self.request('GET', f'{BASE}/runs?{query}')[0], 400)
+        self.assertEqual(self.request('GET', f'{BASE}?status=unknown')[0], 400)
+
+    def test_spawn_depth_inherited_from_actual_running_parents(self):
+        job = self.create()
+        parent_run = schedule_store.create_manual_run(job['job_id'])
+        schedule_store.update_run(parent_run['run_id'], target_session_id=SID)
+        cyclic = self.payload(created_by_session_id=SID, spawn_depth=0)
+        status, error = self.request('POST', BASE, cyclic)
+        self.assertEqual(status, 400)
+        self.assertIn('一次性', error['error'])
+        child = self.create(schedule_kind='once', delay_seconds=30, created_by_session_id=SID, spawn_depth=0)
+        self.assertEqual(child['spawn_depth'], 1)
+
+        child_run = schedule_store.create_manual_run(child['job_id'])
+        schedule_store.update_run(child_run['run_id'], target_session_id=SID)
+        grandchild = self.payload(schedule_kind='once', delay_seconds=30, created_by_session_id=SID)
+        status, error = self.request('POST', BASE, grandchild)
+        self.assertEqual(status, 400)
+        self.assertIn('2 层', error['error'])
+        schedule_store.finish_run(child_run['run_id'], status='succeeded')
+        saved = self.create(schedule_kind='once', delay_seconds=30, created_by_session_id=SID)
+        self.assertEqual(saved['spawn_depth'], 1)
+        self.assertEqual(self.request('POST', BASE, dict(grandchild, spawn_depth=True))[0], 400)
+
+    def test_watch_inherits_parent_lineage_and_resumes_only_before_deadline(self):
+        parent = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=300,
+                             spawn_depth=3, max_wakeups=2, ttl_seconds=120)
+        run = schedule_store.create_manual_run(parent['job_id'])
+        schedule_store.consume_watch_wakeup(parent['job_id'], run_id=run['run_id'], trigger='relay')
+        schedule_store.update_run(run['run_id'], target_session_id=SID, request_id='active-turn')
+        queued = schedule_store.create_manual_run(self.create()['job_id'])
+        schedule_store.update_run(queued['run_id'], target_session_id=SID)
+        with self.board.lock:
+            self.board.followups[SID] = {'client_request_id': 'active-turn'}
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=300, root_run_id='ignored')
+        self.assertEqual((job['spawn_depth'], job['root_run_id'], job['expires_at'], job['max_wakeups']),
+                         (4, parent['root_run_id'], parent['expires_at'], 2))
+        self.assertEqual(job['watch_meta']['parent_job_id'], parent['job_id'])
+        self.assertEqual(job['watch_meta']['parent_run_id'], run['run_id'])
+        url = f'{BASE}?job_kind=async_watch&root_run_id={parent["root_run_id"]}'
+        code, data = self.request('GET', url, headers=self.remote)
+        self.assertEqual(code, 200)
+        self.assertEqual({item['job_id'] for item in data['jobs']}, {job['job_id'], parent['job_id']})
+        endpoint = f'{BASE}/{job["job_id"]}/resume'
+        schedule_store.pause_session_watches(SID, reason='用户追问')
+        code, data = self.request('POST', endpoint, {})
+        self.assertEqual(code, 200)
+        self.assertIsNone(data['job']['watch_meta']['paused_by_user_at'])
+        self.assertIsNone(data['job']['watch_meta']['paused_reason'])
+        schedule_store.pause_session_watches(SID, reason='用户停止')
+        with patch.object(schedule_store, '_now', return_value=job['expires_at']):
+            self.assertEqual(self.request('POST', endpoint, {})[0], 409)
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'paused')
+
+    def test_remote_watch_filters_match_local_validation_and_stay_owner_only(self):
+        url = f'{BASE}?job_kind=async_watch&root_run_id=watch_sched_0123456789ab'
+        self.assertTrue(check_request('GET', url, [], 0, {}).allowed)
+        for mode in ('read', 'interact'):
+            grant = SimpleNamespace(session_id=SID, mode=mode)
+            self.assertFalse(check_share_request('GET', url, [], 0, grant).allowed)
+        for query in ('job_kind=bogus', 'root_run_id=..', 'root_run_id=', 'job_kind=schedule&job_kind=async_watch'):
+            with self.subTest(query=query):
+                self.assertEqual(check_request('GET', f'{BASE}?{query}', [], 0, {}).status, 400)
+                self.assertEqual(self.request('GET', f'{BASE}?{query}')[0], 400)
+
+    def test_summary_schedule_counts_and_degraded_storage(self):
+        job = self.create()
+        paused = self.create()
+        broken = self.create()
+        schedule_store.pause_job(paused['job_id'])
+        schedule_store.pause_job(broken['job_id'], is_error=True)
+        schedule_store.create_manual_run(job['job_id'])
+        status, data = self.request('GET', '/api/summary')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['schedules'], {'active': 1, 'paused': 1, 'paused_error': 1, 'running': 1, 'watching': 0})
+        with patch.object(summary.schedule_store, 'summary_counts', side_effect=OSError):
+            status, data = self.request('GET', '/api/summary')
+            self.assertEqual(status, 200)
+            self.assertEqual(data['schedules'], {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0})
+            self.assertIn('hosts', data)
+
+    def test_scheduler_is_lazy_thread_safe_and_starts_and_stops(self):
+        self.assertIsNone(self.board.scheduler)
+        self.assertIsNone(self.board.schedule_engine)
+        self.board.stop_scheduler()
+        self.assertIsNone(self.board.scheduler)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            engines = list(pool.map(lambda _: self.board.scheduler_engine(), range(12)))
+        engine = engines[0]
+        self.assertTrue(all(item is engine for item in engines))
+        self.assertIs(self.board.scheduler, engine)
+        self.assertIs(self.board.schedule_engine, engine)
+        self.assertIsNone(engine._thread)
+        job = self.create(schedule_kind='once', delay_seconds=0)
+        self.assertEqual(schedule_store.list_runs(job['job_id']), [])
+        self.board.start_scheduler()
+        self.board.start_scheduler()
+        run = self.await_run(job['job_id'], status='running')
+        self.assertEqual(run['trigger_source'], 'scheduled')
+        self.assertTrue(engine._thread.is_alive())
+        self.request('POST', f'{BASE}/runs/{run["run_id"]}/cancel')
+        self.await_run(job['job_id'], status='canceled')
+        self.board.stop_scheduler()
+        self.assertFalse(engine._thread.is_alive())
+
+    def test_team_workers_get_the_native_scheduling_rule(self):
+        team = teams.tiered_dev_preset()
+        teams.enable_team_session(SID, team, data_dir=self.data)
+        for role_id in ('2-1', '3-1'):
+            role = next(role for role in team['roles'] if role['id'] == role_id)
+            prompt, _ = teams.build_worker_prompt_with_delta(
+                SID, team, role, '设置巡检', is_coordinator=role_id == '3-1', data_dir=self.data,
+            )
+            self.assertIn('tower-schedule 并回传 job_id', prompt)
+            self.assertIn('禁手搓 launchd/crontab', prompt)
+
+
+class ScheduleServeLifecycleTests(unittest.TestCase):
+    def test_serve_stops_scheduler_before_dependencies_even_on_exit_error(self):
+        from tatai.web import app
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fake_board = Mock()
+        fake_board.__enter__ = Mock(return_value=fake_board)
+        fake_board.__exit__ = Mock(return_value=False)
+        served = Mock()
+        for name in ('start_scheduler', 'serve_forever', 'stop_scheduler', 'stop_feishu', 'stop_relay'):
+            served.attach_mock(getattr(fake_board, name), name)
+        fake_board.serve_forever.side_effect = RuntimeError('测试退出')
+        fake_threads = SimpleNamespace(Thread=Mock(), Timer=Mock(), Lock=threading.Lock)
+        with patch.object(paths, 'DATA_DIR', Path(temp.name)), patch.object(app, 'Board', return_value=fake_board), \
+                patch.object(app, 'threading', fake_threads), patch.object(app, 'write_private_text'), \
+                patch.object(app.faulthandler, 'register'), patch.object(app.runtime_updater, 'board_runtime_updater'), \
+                patch.object(app.runtime_updater, 'clear_pending_switch_if_active'), \
+                patch('trae_native_transport.start_worker'):
+            with self.assertRaisesRegex(RuntimeError, '测试退出'):
+                app.serve()
+        self.assertEqual([call[0] for call in served.mock_calls], [
+            'start_scheduler', 'serve_forever', 'stop_scheduler', 'stop_feishu', 'stop_relay',
+        ])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -109,35 +109,57 @@ async function loadMessages(){
   const controller=new AbortController();
   messagesAbort=controller;
   try{
-    const openingPrefetch=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    const inflight=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    let prefetched=null;
+    if(inflight?.incrementalOnly){
+      cancelMessagePrefetch(inflight);
+    }else if(inflight){
+      inflight.foreground=true;
+      if(typeof messagesLoading!=='undefined')messagesLoading=true;
+      if(currentTask()?.unread)showSync();
+      else Promise.resolve().then(()=>{
+        if(!controller.signal.aborted&&selected===id&&generation===selectionGeneration)showSync()
+      });
+      prefetched=waitForMessageSource(inflight.promise,controller.signal,isRemoteBoardTransport()?2500:1200);
+    }
     if(!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad?.id===id&&pendingCacheLoad.generation===generation){
-      const openingSource=openingPrefetch?Promise.race([pendingCacheLoad.promise,openingPrefetch.promise]):pendingCacheLoad.promise;
+      const openingSource=prefetched?Promise.race([pendingCacheLoad.promise,prefetched]):pendingCacheLoad.promise;
       await waitForMessageSource(openingSource,controller.signal,messageCacheWaitMs());
       if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
     }
-    if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
-    const stamp=currentTask()?.content_stamp;
-    const prefetch=!fullReload&&(findInflightPrefetch(id,stamp)||(openingPrefetch?.stamp===stamp?openingPrefetch:null));
-    let data=null;
-    if(prefetch){
-      const result=await waitForMessageSource(prefetch.promise,controller.signal);
+    if(selectedMessagesAreFresh(currentTask())){
+      if(prefetched)cancelMessagePrefetch(inflight);
+      finishCachedMessageSync();
+      return
+    }
+    let data=null,refreshAfterPrefetch=false;
+    if(prefetched){
+      const result=await prefetched;
       if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
       if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
-      if(result?.stamp&&result.stamp===currentTask()?.content_stamp)data=result;
+      const latestStamp=currentTask()?.content_stamp;
+      // Stamps are opaque. The response must match the list or advance the
+      // displayed snapshot, and only this adopted read can schedule a catch-up.
+      if(result?.stamp&&(result.stamp===latestStamp||result.stamp!==shownStamp)){
+        data=result;
+        refreshAfterPrefetch=!!latestStamp&&result.stamp!==latestStamp;
+      }else cancelMessagePrefetch(inflight);
     }
     if(!data){
       const have=fullReload?0:serverMessages.length;
       fullReload=false;
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
-      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal});
+      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'});
     }
+    if(controller.signal.aborted)return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
+    if(refreshAfterPrefetch)messagesAgain=true;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
     let metricsChanged=false;
@@ -159,16 +181,18 @@ async function loadMessages(){
       if(JSON.stringify(currentTurnMetrics)!==JSON.stringify(nextMetrics))metricsChanged=true;
       currentTurnMetrics=nextMetrics
     }
-    if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox)}
+    if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox,{knownMessages:merged})}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
-    if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
+    if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
+      const revisionChanged=data.revision!==shownRevision;
+      shownRevision=data.revision;
       const pruned=pruneOptimisticForSelected(id);
-      if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+      if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
       showSync();
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
       if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-      maybeMarkSelectedRead(true);
+      maybeMarkSelectedRead(!refreshAfterPrefetch);
       return
     }
     shownRevision=data.revision;
@@ -180,7 +204,7 @@ async function loadMessages(){
     showSync();
     renderConversation();
     if(typeof showTask==='function')showTask();
-    maybeMarkSelectedRead(true)
+    maybeMarkSelectedRead(!refreshAfterPrefetch)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
@@ -205,7 +229,7 @@ function syncText(){
   const initialPending=typeof sessionInitialSyncPending!=='undefined'&&!!sessionInitialSyncPending;
   const task=tasks.find(x=>x.session_id===selected);
   const stale=!!(task?.content_stamp&&task.content_stamp!==shownStamp);
-  if(loadingNow&&(initialPending||stale||shownRevision<0))return'正在加载最新消息…';
+  if((initialPending&&stale)||(loadingNow&&(initialPending||stale||shownRevision<0)))return'正在加载最新消息…';
   if(initialPending)return'';
   if(!stale){staleSince=0;return''}
   if(!staleSince){staleSince=Date.now();setTimeout(showSync,450)}
@@ -216,6 +240,12 @@ function showSync(){
   const el=$('sync-state');
   if(!el)return;
   const text=syncText(),hidden=!text;
+  const composer=$('composer-area');
+  if(!hidden&&composer?.contains?.(el)){
+    // Keep the status visible when mobile collapses the entire composer.
+    composer.before(el);
+    el.style.alignSelf='center'
+  }
   const textChanged=el.textContent!==text,visibilityChanged=el.hidden!==hidden;
   if(textChanged)el.textContent=text;
   if(visibilityChanged)el.hidden=hidden;
@@ -228,7 +258,18 @@ const inflightPrefetches=new Map();
 const pendingCompletedPrefetches=new Set();
 const CONVERSATION_PREFETCH_LIMIT=32;
 const RECENT_HISTORY_PREFETCH_LIMIT=24;
+const REMOTE_PREFETCH_LIMIT=2;
+const REMOTE_PREFETCH_CONCURRENCY=1;
+const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
+
+function isRemoteBoardTransport(){
+  return typeof Tatai!=='undefined'&&Boolean(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.())
+}
+
+function foregroundMessagesBusy(){
+  return typeof messagesBusy==='undefined'?null:messagesBusy
+}
 
 function prefetchComputerEpoch(){
   return typeof currentComputerEpoch==='function'?currentComputerEpoch():''
@@ -243,32 +284,67 @@ function findInflightPrefetch(id,stamp){
   return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
 }
 
-function prefetchSession(task,{scheduled=false}={}){
+function cancelMessagePrefetch(entry){
+  if(inflightPrefetches.get(entry.key)!==entry)return;
+  inflightPrefetches.delete(entry.key);
+  entry.controller?.abort()
+}
+
+function cancelOtherMessagePrefetches(id,{intentOnly=false}={}){
+  const keep=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
+  for(const entry of inflightPrefetches.values()){
+    if(entry.key===keep&&entry.epoch===epoch)continue;
+    if(!intentOnly||(entry.intent&&!entry.foreground))cancelMessagePrefetch(entry)
+  }
+}
+
+function canPrefetchRemoteDelta(task,cached){
+  return !!messageCache.openedAt?.(task.session_id)&&cached?.revision>=0
+    &&!!cached.messages?.length&&cached.stamp!==task.content_stamp
+}
+
+function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true,intent=false}={}){
   const id=task.session_id,stamp=task.content_stamp;
+  const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   const inflight=findInflightPrefetch(id,stamp);
-  if(inflight)return inflight.promise;
+  if(inflight&&!(intent&&inflight.incrementalOnly)){
+    if(intent)inflight.intent=true;
+    return inflight.promise
+  }
+  const previous=inflightPrefetches.get(key);
+  if(previous){
+    if(previous.foreground)return previous.promise;
+    cancelMessagePrefetch(previous)
+  }
   const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
+  if(incrementalOnly&&!canPrefetchRemoteDelta(task,peeked))return;
   if(peeked&&peeked.stamp===stamp&&peeked.revision>=0&&peeked.source===effectiveMessageCacheSource(peeked.source,source))return;
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
   if(releaseSlot===null)return;
-  const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
-  const entry={epoch,stamp,promise:null};
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const entry={key,epoch,stamp,controller,incrementalOnly,intent,foreground:false,promise:null};
   inflightPrefetches.set(key,entry);
-  const isCurrent=()=>epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
+  const signal=controller?.signal;
+  const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
+  const canFetch=()=>isCurrent()&&(entry.foreground||canRequest());
+  const fetchMessages=(path)=>waitForMessageSource(fetchBoardJson(path,{
+    signal,priority:entry.foreground?'high':undefined,
+  }),signal);
   entry.promise=(async()=>{
     try{
       const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
-        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),null,messageCacheWaitMs());
-      if(!isCurrent()||(cached?.stamp===stamp&&cached.revision>=0))return null;
+        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),signal,messageCacheWaitMs());
+      if(!canFetch()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
-      let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
-      if(!isCurrent())return null;
+      let data=await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
+      if(!data||!isCurrent())return null;
       let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
-        data=await fetchBoardJson(conversationMessagesPath(id,0));
-        if(!isCurrent())return null;
+        if(incrementalOnly||!canFetch())return null;
+        data=await fetchMessages(conversationMessagesPath(id,0));
+        if(!data||!isCurrent())return null;
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
@@ -277,10 +353,10 @@ function prefetchSession(task,{scheduled=false}={}){
         const latest=messageCache.peek(id);
         if(!latest||latest===cached||latest.stamp!==stamp){
           messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope});
-          if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
+          if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox,{knownMessages:merged})
         }
       }
-      return {...data,start:undefined,messages:merged}
+      return {...data,unchanged:false,start:undefined,messages:merged}
     }catch(e){return null}
     finally{
       releaseSlot?.();
@@ -294,7 +370,10 @@ function prefetchSessionIntent(id){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   if(id===selected||document.visibilityState==='hidden')return;
   const task=tasks.find(t=>t.session_id===id);
-  if(task?.content_stamp)return prefetchSession(task)
+  if(task?.content_stamp){
+    cancelOtherMessagePrefetches(id,{intentOnly:true});
+    return prefetchSession(task,{intent:true})
+  }
 }
 
 function prefetchActivity(task){
@@ -324,14 +403,24 @@ async function prefetchConversations(completedIds=[]){
   prefetching=true;
   try{
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
+    const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
+    const remote=isRemoteBoardTransport();
+    const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     do{
       prefetchAgain=false;
       await messageCache.syncSources?.(tasks);
+      // Desktop auto-selection starts its message request synchronously, without returning it.
+      while(canContinue()&&foregroundMessagesBusy())await foregroundMessagesBusy();
       if(!canContinue())break;
       if(prefetchAgain)continue;
       const byPriority=[[],[],[]];
       for(const task of tasks){
         if(!task?.session_id||task.session_id===selected||task.board_archived||!task.content_stamp)continue;
+        if(remote){
+          const cached=messageCache.peek?.(task.session_id);
+          if(canPrefetchRemoteDelta(task,cached))byPriority[0].push(task);
+          continue
+        }
         const priority=prefetchPriority(task);
         if(priority!==3||task.status==='completed')byPriority[priority-1].push(task);
       }
@@ -344,23 +433,25 @@ async function prefetchConversations(completedIds=[]){
       byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
       byPriority[2].splice(RECENT_HISTORY_PREFETCH_LIMIT);
       // Cap the window before checking freshness, so warm entries keep their slots across polls.
-      let remaining=CONVERSATION_PREFETCH_LIMIT;
+      let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
       for(const [priority,group] of byPriority.entries()){
         if(priority===1)remaining=Math.min(remaining,messageCache.prefetchSlots?.(activeConversationCacheScope())??remaining);
-        if(!remaining||!canContinue())break;
+        if(!remaining||!canRequest())break;
         const batch=group.slice(0,remaining);
         remaining-=batch.length;
         let next=0;
         async function worker(){
-          while(next<batch.length&&canContinue()){
+          while(next<batch.length&&canRequest()){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
-            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task,{scheduled:true})
+            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived){
+              await prefetchSession(task,{scheduled:true,incrementalOnly:remote,canRequest});
+            }
           }
         }
-        await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
+        await Promise.all(Array.from({length:Math.min(concurrency,batch.length)},worker));
       }
-    }while(canContinue()&&prefetchAgain)
+    }while(canRequest()&&prefetchAgain&&!remote)
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 

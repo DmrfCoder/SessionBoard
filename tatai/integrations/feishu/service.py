@@ -385,6 +385,7 @@ class FeishuService:
         self._question_by_ticket = {}     # ticket_key -> request_id
         self._confirmations = {}          # request_id -> confirmation record dict
         self._confirmation_by_key = {}    # ckey -> request_id
+        self._delivered_stage_notices = {}  # notice_key -> timestamp
         self._recent_board_answered = {}  # session_id -> timestamp
         self._test_cards = {}             # request_id -> test card record
         self._last_test_card = None
@@ -1475,6 +1476,54 @@ class FeishuService:
         self.board.bump_event_seq()
         return {'ok': True, 'status': self.status()}
 
+    def send_schedule_notice(self, job, run, *, auto_paused=False, quiet_silent=False, target_url=None) -> str:
+        """Send a schedule result without allowing notification failures to stop the scheduler."""
+        if run.get('notify_status') == 'suppressed_handoff':
+            return 'suppressed_handoff'
+        if quiet_silent:
+            return 'suppressed_quiet'
+        try:
+            policy = job.get('notify_policy', 'always')
+            status = run.get('status')
+            paused = bool(auto_paused) or status == 'auto_paused'
+            error_result = status in ('failed', 'missed') or run.get('watch_trigger') == 'expired'
+            if policy == 'never':
+                return 'skipped'
+            if not paused:
+                if job.get('job_kind') == 'async_watch' and status == 'succeeded' and not run.get('watch_trigger'):
+                    return 'skipped'
+                if policy == 'on_error' and not error_result:
+                    return 'skipped'
+                if policy == 'on_trigger' and not (error_result or status == 'triggered'
+                                                   or run.get('triggered_condition')):
+                    return 'skipped'
+                if policy == 'always' and status == 'skipped':
+                    return 'skipped'
+                if policy not in ('always', 'on_error', 'on_trigger'):
+                    return 'skipped'
+            with self._lock:
+                channel = self._ready_channel() if self._settings.get('enabled') else None
+            if channel is None:
+                return 'disabled'
+            sid = run.get('target_session_id')
+            if job.get('job_kind') == 'async_watch':
+                sid = sid or job.get('created_by_session_id')
+            data = {key: run.get(key) for key in ('status', 'scheduled_for', 'trigger_source',
+                    'duration_ms', 'exit_code', 'summary', 'error', 'stdout_tail', 'stderr_tail', 'watch_trigger')}
+            data.update(job_id=job.get('job_id'), job_name=job.get('name'),
+                        job_kind=job.get('job_kind'), watch_meta=job.get('watch_meta'),
+                        target_kind=job.get('target_kind'), next_run_at=job.get('next_run_at'),
+                        session_id=sid, auto_paused=paused,
+                        url=target_url if target_url is not None else
+                        session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))
+            channel.deliver(Notice('schedule', data), idempotency_key='sched:%s' % run['run_id'])
+            return 'sent'
+        except Exception as exc:
+            reason = re.sub(r'(?i)(access_token|app_secret|refresh_token)([\"\']?\s*[:=]\s*[\"\']?)[^\s\"\',}]+',
+                            r'\1\2***', scrub(exc, 200))
+            log.warning('schedule notice failed: %s', reason)
+            return 'failed'
+
     def send_test_card(self, overrides=None):
         """Send an interactive test (or email ``确认是我`` bind) card."""
         overrides = dict(overrides or {})
@@ -1915,16 +1964,42 @@ class FeishuService:
         source = record.get('source') or provider
         sid = record['session_id']
         ticket_id = record['ticket_id']
+        from tatai.core import hook_bridge
+        questions = record.get('q_specs') or (record.get('card_data') or {}).get('questions') or []
+        group = {'id': ticket_id, 'turn_id': record.get('turn_id'), 'questions': [
+            {**q, 'id': q.get('qid') or q.get('id') or f'q{i}',
+             'question': q.get('orig_question') or q.get('question') or ''}
+            for i, q in enumerate(questions) if isinstance(q, dict)
+        ]}
         resolved = False
-        if provider == 'claude':
-            waits = claude_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
-            if resolved:
+        if provider in ('claude', 'antigravity'):
+            waits = claude_waits(self.board) if provider == 'claude' else antigravity_waits(self.board)
+            with self.board.lock:
+                ticket = next((t for t in waits.pending(sid, 'question') if t['id'] == ticket_id), None)
+                with waits.lock:
+                    live = waits.tickets.get(ticket_id) if ticket else None
+                    if live is None or live.get('result') is not None or live.get('resolving'):
+                        return False
+                    live['resolving'] = True
+            try:
+                host_group = (claude_queue.question_group(ticket) if provider == 'claude'
+                              else antigravity_queue.question_group(ticket))
+                cleaned = {q['id']: answers_map[q['question']] for q in host_group['questions']
+                           if q['question'] in answers_map}
+                # Multi-select display titles may carry a suffix; use the original ticket text.
+                for i, q in enumerate(ticket['detail'].get('questions') or []):
+                    if q.get('question') in answers_map:
+                        cleaned[f'q{i}'] = answers_map[q['question']]
+                hook_bridge.notify_question_answered(
+                    self.board, sid, host_group, cleaned, provider=provider,
+                    delivery_channel='live_ticket', source='feishu',
+                )
                 with self.board.lock:
-                    _clear_settled_followup(self.board, sid)
-        elif provider == 'antigravity':
-            waits = antigravity_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+                    resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+            finally:
+                with self.board.lock, waits.lock:
+                    if waits.tickets.get(ticket_id) is live:
+                        live.pop('resolving', None)
             if resolved:
                 with self.board.lock:
                     _clear_settled_followup(self.board, sid)
@@ -1940,6 +2015,10 @@ class FeishuService:
                     })
                     resolved = bool(isinstance(res, dict) and res.get('ok'))
                     if resolved:
+                        hook_bridge.notify_question_answered(
+                            self.board, sid, group, answers_map, provider='codex',
+                            delivery_channel='codex_app_native', source='feishu',
+                        )
                         with self.board.lock:
                             _clear_settled_followup(self.board, sid)
                 except Exception:
@@ -1952,7 +2031,7 @@ class FeishuService:
                 try:
                     from tatai.core import hook_bridge
                     hook_bridge.answer_codex_bridge_question(
-                        self.board, sid, bridge, {'question_id': ticket_id, 'answers': answers_map},
+                        self.board, sid, bridge, {'question_id': ticket_id, 'answers': answers_map}, source='feishu',
                     )
                     resolved = True
                     with self.board.lock:
@@ -2385,6 +2464,8 @@ class FeishuService:
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
 
+            from tatai.web.handlers.worktree import deployment_records
+
             active_q_keys = set()
             active_c_keys = set()
 
@@ -2418,12 +2499,18 @@ class FeishuService:
                         self._scan_task_confirmations(task, settings, channel, active_c_keys)
                     except Exception as exc:
                         log.warning('feishu confirmation scan failed for %s: %s', sid, scrub(exc, 140))
+                    try:
+                        self._scan_task_stage_notices(task, settings, channel)
+                    except Exception as exc:
+                        log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
+                deploy_records = deployment_records(self.board) if c_sids else {}
                 for sid in c_sids:
                     task = visible_by_sid.get(sid)
                     if task is None:
                         continue
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags)
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
+                                                   deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
             else:
@@ -2431,6 +2518,7 @@ class FeishuService:
                     with self._candidate_lock:
                         self._dirty_candidates.clear()
                 sessions = self._visible_sessions()
+                deploy_records = deployment_records(self.board)
                 for task in sessions:
                     try:
                         self._scan_task_questions(task, settings, channel, active_q_keys)
@@ -2441,7 +2529,12 @@ class FeishuService:
                     except Exception as exc:
                         log.warning('feishu confirmation scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags)
+                        self._scan_task_stage_notices(task, settings, channel)
+                    except Exception as exc:
+                        log.warning('feishu stage notice scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                    try:
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
+                                                   deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                 if has_observer:
@@ -2803,6 +2896,70 @@ class FeishuService:
                 self._confirmations[request_id] = record
                 self._confirmation_by_key[ckey] = request_id
 
+    def _scan_task_stage_notices(self, task, settings, channel):
+        """Push non-blocking long-running stage duration reminders without pausing the team."""
+        sid = task['session_id']
+        try:
+            from tatai.core import teams
+            if not teams.is_team_session(sid):
+                return
+            tpub = teams.public_session_info(sid) or {}
+        except Exception:
+            return
+        if tpub.get('status') != 'running':
+            return
+        notice = tpub.get('stage_duration_notice')
+        if not isinstance(notice, dict):
+            return
+        notice_id = str(notice.get('notice_id') or '').strip()
+        notice_text = str(notice.get('text') or '').strip()
+        if not notice_id or not notice_text:
+            return
+        nkey = 'stage_notice:%s:%s' % (sid, notice_id)
+        with self._state_lock:
+            if nkey in self._delivered_stage_notices:
+                return
+        endpoint = _session_endpoint(self.board, sid, task)
+        allow_send = any(
+            should_notify(
+                settings,
+                category=cat,
+                endpoint=endpoint,
+                project_name=task.get('project_name'),
+                cwd=task.get('cwd'),
+            )
+            for cat in ('completion', 'question')
+        )
+        if not allow_send:
+            return
+        title = self._session_display_title(sid, task, fallback=sid[:8])
+        project = str(task.get('project_name') or '').strip()
+        device = self._card_device_label()
+        url = session_url(self.board, sid)
+        lines = [notice_text]
+        meta_parts = [p for p in (project, device) if p]
+        if meta_parts:
+            lines.append('来源：' + ' · '.join(meta_parts))
+        if url:
+            lines.append('看板直达：' + url)
+        try:
+            channel.deliver(
+                Notice('text', {
+                    'title': cards.clip('长任务进度提醒 · ' + title, 64),
+                    'text': '\n'.join(lines),
+                    'as_card': True,
+                }),
+                idempotency_key=nkey,
+            )
+        except Exception as exc:
+            log.warning('feishu stage notice deliver failed for %s: %s', sid, scrub(exc, 160))
+            return
+        with self._state_lock:
+            self._delivered_stage_notices[nkey] = self._clock()
+            if len(self._delivered_stage_notices) > 512:
+                oldest = next(iter(self._delivered_stage_notices))
+                self._delivered_stage_notices.pop(oldest, None)
+
     def _infer_checkpoint_resolution(self, record):
         if record.get('checkpoint_kind') != 'design_confirm':
             return 'confirmed'
@@ -3002,7 +3159,7 @@ class FeishuService:
                 return False
         return True
 
-    def _scan_task_completion(self, task, settings, channel, *, team_flags=None):
+    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, deploy_records=None):
         sid = task['session_id']
         try:
             from tatai.core import team_orchestrator
@@ -3012,6 +3169,11 @@ class FeishuService:
                 status = task.get('status')
         except Exception:
             status = task.get('status')
+        if status == 'completed':
+            from tatai.web.handlers.worktree import awaiting_post_deploy_report
+
+            if awaiting_post_deploy_report(self.board, sid, records=deploy_records):
+                status = 'running'
         if status == 'running':
             changed = False
             with self._state_lock:

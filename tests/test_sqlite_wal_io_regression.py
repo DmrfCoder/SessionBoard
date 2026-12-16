@@ -162,6 +162,7 @@ class SqliteWalIoRegressionTests(unittest.TestCase):
         with patch.object(sqlite3, 'connect', side_effect=AssertionError('missing database opened')):
             self.assertEqual(store.read_snapshot(), {
                 'worktrees': [], 'repo_integrators': [], 'integration_jobs': [], 'repo_leases': [],
+                'waiters': [], 'settings': store.get_settings(),
             })
         with patch.object(time, 'time', return_value=100):
             row = store.create_worktree(
@@ -184,6 +185,7 @@ class SqliteWalIoRegressionTests(unittest.TestCase):
         self.assertEqual(version.call_count, 1)
         self.assertEqual(snapshot, {
             'worktrees': [row], 'repo_integrators': [integrator], 'integration_jobs': [job], 'repo_leases': [active],
+            'waiters': [], 'settings': store.get_settings(),
         })
 
     def test_worktree_snapshot_upgrades_existing_schema_and_keeps_rows(self):

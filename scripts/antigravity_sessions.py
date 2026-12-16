@@ -55,6 +55,10 @@ PROMISED_QUESTION_CARD_RE = re.compile(
 )
 _MEANINGFUL_STEP_TYPES = frozenset({'PLANNER_RESPONSE', 'USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC', 'ERROR_MESSAGE'})
 SYSTEM_WRAPPER_RE = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*\n(.*?)\n?\s*</SYSTEM_MESSAGE>', re.DOTALL)
+SYSTEM_RESTART_NOTICE_RE = re.compile(
+    r'^\[Message\][^\n]*?\bsender=system\b[^\n]*?\bcontent='
+    r'\[Notice\] All your background tasks have been stopped due to server restart\b'
+)
 WORKFLOW_TRIGGER_RE = re.compile(
     r'<larkai-antigravity-native(?P<attrs>\s[^>]*)?>\s*(?P<body>.*?)</larkai-antigravity-native>',
     re.DOTALL,
@@ -727,7 +731,7 @@ def parse_line(record, pending_questions=None):
 
 
 def _mark_prev_assistant_turn_end(messages, state):
-    """Mark `turn_end = True` on the most recent non-tool-only assistant item before a scheduled wakeup."""
+    """Mark the most recent non-tool-only assistant item before a background wakeup."""
     prev_items = state.get('items') if isinstance(state, dict) and isinstance(state.get('items'), list) else ()
     for bucket in (messages, prev_items):
         for prev in reversed(bucket):
@@ -763,6 +767,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         if (not reset_state and isinstance(state, dict))
         else False
     )
+    in_scheduled_turn = bool(state.get('in_scheduled_turn')) if not reset_state and isinstance(state, dict) else False
     pending_calls = (
         list(state['pending_calls'])
         if (not reset_state and isinstance(state, dict) and isinstance(state.get('pending_calls'), list))
@@ -786,6 +791,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             daemon_task_ids = set()
             last_step_ts = 0.0
             last_reply_tool_less = False
+            in_scheduled_turn = False
             pending_calls = []
             generic_idx = 0
             if isinstance(state, dict):
@@ -793,6 +799,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
                 state['daemon_task_ids'] = set()
                 state['last_step_ts'] = 0.0
                 state['last_reply_tool_less'] = False
+                state['in_scheduled_turn'] = False
                 state['pending_calls'] = []
                 state['generic_idx'] = 0
         if size == offset:
@@ -813,12 +820,14 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if isinstance(record, dict) and _is_scheduled_turn_wakeup(
-            record, daemon_task_ids, last_step_ts, last_reply_tool_less,
+        if isinstance(record, dict) and (
+            _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less)
+            or _is_system_restart_wakeup(record, last_reply_tool_less)
         ):
             _mark_prev_assistant_turn_end(messages, state)
             last_reply_tool_less = False
             pending_questions = None
+            in_scheduled_turn = True
         item = parse_line(record, pending_questions=pending_questions)
         if isinstance(record, dict):
             step_type = record.get('type')
@@ -844,15 +853,18 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             elif step_type == 'USER_INPUT' and not _is_auto_nudge_content(record.get('content')):
                 pending_questions = None
                 last_reply_tool_less = False
+                in_scheduled_turn = False
             elif step_type == 'SYSTEM_MESSAGE' and item is not None and item.get('role') == 'user':
                 pending_questions = None
                 last_reply_tool_less = False
+                in_scheduled_turn = False
             elif step_type == 'GENERIC':
                 matched_call = pending_calls[generic_idx] if generic_idx < len(pending_calls) else None
                 generic_idx += 1
                 if item is not None and item.get('role') == 'user':
                     pending_questions = None
                     last_reply_tool_less = False
+                    in_scheduled_turn = False
                 content = record.get('content')
                 if record.get('status') == 'RUNNING' and isinstance(content, str):
                     bg_match = BACKGROUND_TASK_RE.search(content)
@@ -888,6 +900,8 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             if rec_ts is not None and rec_ts > 0:
                 last_step_ts = rec_ts
         if item:
+            if in_scheduled_turn and item['role'] == 'assistant':
+                item['scheduled_turn'] = True
             item['line'] = (start, len(raw))
             messages.append(item)
     if isinstance(state, dict):
@@ -895,6 +909,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         state['daemon_task_ids'] = daemon_task_ids
         state['last_step_ts'] = last_step_ts
         state['last_reply_tool_less'] = last_reply_tool_less
+        state['in_scheduled_turn'] = in_scheduled_turn
         state['pending_calls'] = pending_calls
         state['generic_idx'] = generic_idx
         if include_compactions:
@@ -1309,6 +1324,16 @@ def _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_
         and cur_ts > 0
         and last_step_ts > 0
         and (cur_ts - last_step_ts) >= 300
+    )
+
+
+def _is_system_restart_wakeup(record, last_reply_tool_less):
+    if not last_reply_tool_less or record.get('type') != 'SYSTEM_MESSAGE' or record.get('source') != 'SYSTEM':
+        return False
+    content = record.get('content')
+    return isinstance(content, str) and any(
+        SYSTEM_RESTART_NOTICE_RE.match(block.group(1).strip())
+        for block in SYSTEM_WRAPPER_RE.finditer(content)
     )
 
 

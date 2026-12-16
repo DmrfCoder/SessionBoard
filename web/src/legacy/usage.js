@@ -249,6 +249,33 @@ function contextTokensShort(tokens){
   return tokens>=1000?Math.round(tokens/1000)+'K':exactTokensText(tokens)
 }
 
+const CLAUDE_CTX_WARN_TOKENS=180000;
+const CLAUDE_CTX_DANGER_TOKENS=300000;
+const CLAUDE_COLD_CACHE_MIN_TOKENS=100000;
+const CLAUDE_COLD_CACHE_IDLE_SEC=55*60;
+
+function taskContextHealth(task,nowMs=Date.now()){
+  const tokens=task?.context_tokens,limit=task?.context_limit;
+  if(!Number.isFinite(tokens)||tokens<=0)return null;
+  const hasLimit=Number.isFinite(limit)&&limit>0;
+  const ratio=hasLimit?tokens/limit:0;
+  const isClaude=task?.provider==='claude';
+  const isTeam=!!task?.team?.enabled;
+  const isRunning=task?.status==='running'||task?.status==='launching'||task?.team?.status==='running';
+  const lastSec=Number(task?.last_activity_at||task?.updated_at||0);
+  const idleSec=(lastSec>0&&Number.isFinite(nowMs))?Math.max(0,Math.floor(nowMs/1000-lastSec)):0;
+  const coldCache=!!(isClaude&&!isTeam&&!isRunning&&tokens>=CLAUDE_COLD_CACHE_MIN_TOKENS&&idleSec>=CLAUDE_COLD_CACHE_IDLE_SEC);
+  let level='normal';
+  if(ratio>=0.85||(isClaude&&(tokens>=CLAUDE_CTX_DANGER_TOKENS||(coldCache&&tokens>=200000)))){
+    level='danger';
+  }else if(ratio>=0.7||(isClaude&&(tokens>=CLAUDE_CTX_WARN_TOKENS||coldCache))){
+    level='warning';
+  }
+  const suggestCarryOver=!isTeam&&!isRunning&&task?.is_repo_integrator!==true&&task?.is_draft_creating!==true&&
+    (level==='danger'||(isClaude&&(tokens>=200000||coldCache))||(!isClaude&&ratio>=0.75));
+  return {tokens,limit:hasLimit?limit:0,ratio,isClaude,coldCache,idleSec,level,suggestCarryOver};
+}
+
 let worktreeDeployUsageTimer=null;
 
 function syncWorktreeDeployUsageTimer(task){
@@ -289,13 +316,20 @@ function renderDetailUsage(task,nowMs=Date.now()){
   const tokens=task?.context_tokens,limit=task?.context_limit;
   badge.hidden=!Number.isFinite(tokens)||tokens<=0||!Number.isFinite(limit)||limit<=0;
   if(badge.hidden)return;
+  const health=taskContextHealth(task,nowMs);
   const ratio=tokens/limit,percent=Math.floor(ratio*100+1e-9);
   const compactions=Number.isFinite(task?.compaction_count)&&task.compaction_count>=0?Math.floor(task.compaction_count):0;
-  badge.className='context-usage'+(ratio>=0.85?' is-danger':ratio>=0.7?' is-warning':'');
-  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%) · 已压缩 '+compactions+' 次';
+  const level=health?.level||(ratio>=0.85?'danger':ratio>=0.7?'warning':'normal');
+  badge.className='context-usage'+(level==='danger'?' is-danger':level==='warning'?' is-warning':'');
+  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%) · 已压缩 '+compactions+' 次'
+    +(health?.coldCache?' · 缓存已冷':'');
   const sourceRole=(!task.team||task.team.enabled!==false)&&typeof task.context_source_role==='string'?task.context_source_role.trim():'';
+  const costHint=health?.coldCache
+    ?(' · 缓存已过期，续聊将触发约 '+contextTokensShort(tokens)+' 全量缓存重写')
+    :(health?.isClaude&&tokens>=CLAUDE_CTX_WARN_TOKENS?' · 上下文较高，建议点击「新会话接力」节省额度':'');
   badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token · 已压缩 '+compactions+' 次'
     +(sourceRole?' · 当前角色: '+sourceRole:'')
+    +costHint
 }
 
 function quotaWindowName(minutes,win=null){

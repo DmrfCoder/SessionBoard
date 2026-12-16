@@ -103,3 +103,124 @@ console.log('Zoomed keyboard cutout cleanup checks passed');
   assert.ok(desktopFolderNewIdx>=0&&lastMobile16Idx>desktopFolderNewIdx,'mobile 16px rule must appear after desktop .folder-new input rule');
 }
 console.log('Mobile CSS zoom-prevention checks passed');
+
+// Offscreen mirror measurement must never collapse a multi-line prompt to height:auto
+// (which would expand the flex conversation pane and clamp its scrollTop upward on every keystroke).
+{
+  const appended=[];
+  let mirrorEl=null;
+  const doc={
+    body:{
+      appendChild(el){
+        el.isConnected=true;
+        el.ownerDocument=doc;
+        appended.push(el);
+        return el;
+      }
+    },
+    createElement(tag){
+      assert.equal(tag,'textarea');
+      const el={
+        tagName:'TEXTAREA',
+        value:'',
+        style:{},
+        dataset:{},
+        attrs:{},
+        isConnected:false,
+        ownerDocument:doc,
+        setAttribute(k,v){this.attrs[k]=v},
+        get scrollHeight(){
+          const lines=String(this.value||'').split('\n').length;
+          return 17+lines*22;
+        }
+      };
+      mirrorEl=el;
+      return el;
+    }
+  };
+  let currentHeight='171px';
+  let conversationScrollTop=1500;
+  const conversationScrollHeight=2000;
+  const baseConversationHeight=500;
+  const heightWrites=[];
+  let keepBottomCalls=0;
+  const input={
+    value:'l1\nl2\nl3\nl4\nl5\nl6\nl7',
+    clientWidth:760,
+    offsetWidth:760,
+    scrollTop:0,
+    scrollHeight:171,
+    clientHeight:171,
+    ownerDocument:doc,
+    style:{}
+  };
+  Object.defineProperty(input.style,'height',{
+    get(){return currentHeight},
+    set(val){
+      heightWrites.push(val);
+      currentHeight=val;
+      // Simulate browser flex-column clamping when prompt collapses to auto/minHeight.
+      const numeric=val==='auto'?44:(parseFloat(val)||44);
+      const convHeight=baseConversationHeight+(171-numeric);
+      const maxScroll=Math.max(0,conversationScrollHeight-convHeight);
+      if(conversationScrollTop>maxScroll)conversationScrollTop=maxScroll;
+    }
+  });
+  const css={
+    minHeight:'44px',maxHeight:'220px',font:'14.25px sans-serif',fontFamily:'sans-serif',
+    fontSize:'14.25px',lineHeight:'21.66px',paddingTop:'11px',paddingRight:'14px',
+    paddingBottom:'6px',paddingLeft:'14px',borderTopWidth:'0px',borderBottomWidth:'0px',
+    borderLeftWidth:'0px',borderRightWidth:'0px',whiteSpace:'pre-wrap'
+  };
+  const env={
+    document:doc,
+    $:id=>id==='prompt'?input:null,
+    getComputedStyle:()=>css,
+    conversationScroller:{keepBottomIfNear(){keepBottomCalls++}},
+    JSON,Math,Number,parseFloat
+  };
+  vm.createContext(env);
+  vm.runInContext(resize,env);
+
+  // Typing characters on the same line (including IME composition) must not touch height or clamp scrollTop.
+  for(const text of [
+    "l1\nl2\nl3\nl4\nl5\nl6\nl7d",
+    "l1\nl2\nl3\nl4\nl5\nl6\nl7d'd",
+    "l1\nl2\nl3\nl4\nl5\nl6\nl7d'd'd'd'd",
+    "l1\nl2\nl3\nl4\nl5\nl6\nl7大大大大大"
+  ]){
+    input.value=text;
+    env.resizePrompt();
+  }
+  assert.equal(appended.length,1,'must reuse a single offscreen mirror textarea');
+  assert.equal(mirrorEl.attrs['aria-hidden'],'true');
+  assert.equal(mirrorEl.style.position,'fixed');
+  assert.deepEqual(heightWrites,[],'same-line typing must not write input.style.height at all');
+  assert.equal(conversationScrollTop,1500,'conversation scrollTop must never be clamped while typing');
+  assert.equal(keepBottomCalls,0,'unchanged prompt height must not schedule bottom scroll');
+
+  // Wrapping/adding a new line writes height once directly (never auto) and keeps bottom pinned.
+  input.value+='\nl8';
+  env.resizePrompt();
+  assert.deepEqual(heightWrites,['193px'],'adding a line must write the new pixel height once without auto');
+  assert.equal(conversationScrollTop,1500,'growing prompt must not clamp scrollTop upward');
+  assert.equal(keepBottomCalls,1,'growing prompt height must notify conversationScroller.keepBottomIfNear');
+
+  // Deleting one line shrinks smoothly by one line (never collapsing through auto to 44px).
+  input.value='l1\nl2\nl3\nl4\nl5\nl6\nl7';
+  env.resizePrompt();
+  assert.deepEqual(heightWrites,['193px','171px'],'shrinking one line must write directly without collapsing to auto');
+  assert.equal(conversationScrollTop,1500);
+
+  // Hidden prompt (width 0) must not measure or poison the signature cache.
+  input.clientWidth=0;
+  input.offsetWidth=0;
+  input.value='short';
+  env.resizePrompt();
+  assert.deepEqual(heightWrites,['193px','171px'],'zero-width hidden prompt must skip resizing');
+  input.clientWidth=760;
+  input.offsetWidth=760;
+  env.resizePrompt();
+  assert.deepEqual(heightWrites,['193px','171px','44px'],'once visible again, prompt must resize accurately');
+}
+console.log('Offscreen mirror prompt-resize anti-flicker checks passed');

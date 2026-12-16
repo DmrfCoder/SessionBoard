@@ -3,6 +3,24 @@
 .host-icon svg,.host-icon img{width:100%;height:100%;display:block}
 .host-label{display:inline-flex;align-items:center;gap:6px}
 .task-list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:8px 8px 16px;transition:opacity .15s ease}
+.draft-dock{display:flex;flex:0 1 auto;min-height:0;flex-direction:column;margin:0 10px 3px;padding-top:2px}
+.draft-dock-head{flex:none;margin:0 5px 5px;color:var(--text-secondary);font-size:11px;font-weight:620}
+.draft-dock-list{display:grid;gap:5px;max-height:min(180px,22dvh);min-height:0;overflow:auto;overscroll-behavior:contain}
+.draft-dock-row{display:flex;min-width:0;align-items:center;gap:4px;padding:1px 4px 1px 1px;border:1px dashed var(--border-strong);border-radius:9px;background:var(--bg-canvas)}
+.draft-dock-row:hover{background:var(--bg-surface)}
+.draft-dock-row.selected{border-color:var(--status-run);background:var(--blue-50)}
+.draft-dock-open,.draft-dock-close{border:0;background:transparent;color:inherit;cursor:pointer}
+.draft-dock-open{display:grid;flex:1;min-width:0;gap:3px;padding:5px 7px;border-radius:7px;text-align:left}
+.draft-dock-meta{display:flex;min-width:0;align-items:center;gap:5px;color:var(--text-secondary);font-size:11px}
+.draft-dock-badge{flex:none;padding:1px 5px;border-radius:4px;background:var(--bg-hover);font-size:10px;font-weight:620}
+.draft-dock-meta svg{flex:none;width:12px;height:12px}
+.draft-dock-project,.draft-dock-preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.draft-dock-preview{color:var(--text-primary);font-size:12px;line-height:1.4}
+.draft-dock-close{flex:none;min-width:28px;min-height:32px;border-radius:6px;color:var(--text-secondary);font-size:18px;line-height:1}
+.draft-dock-close:hover,.detail-head .draft-discard-btn:hover{background:var(--red-50);color:var(--status-err)}
+.draft-dock button:focus-visible,.detail-head .draft-discard-btn:focus-visible{outline:2px solid var(--status-run);outline-offset:-2px}
+.detail-head .draft-discard-btn{flex:none;margin-inline-start:auto}
+@media(max-width:760px){.draft-dock{margin-inline:12px}.draft-dock-close{min-width:40px;min-height:40px}}
 .sidebar-empty{padding:36px 20px;color:var(--text-tertiary);font-size:13px;line-height:1.7;text-align:center}
 .list-notice{margin:2px 5px 8px;padding:8px 10px;border-radius:9px;background:var(--red-50);border:1px solid #FECACA;color:var(--status-err);font-size:12px;line-height:1.5}
 
@@ -46,6 +64,8 @@
 .state-tag.done-with-meta{display:none}
 .task-meta-info{order:4;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
 .task-meta-info.has-error{color:var(--status-err)}
+.task-meta-info.is-context-warning{color:#B45309;font-weight:600}
+.task-meta-info.is-context-danger{color:#B91C1C;font-weight:600}
 .archived-tag{order:5;flex:none;border-radius:4px;background:var(--bg-muted);color:var(--text-secondary);padding:1px 5px;font-size:10px;font-weight:650}
 
 /* Floating translucent row action bar on hover/selection — never shifts or jumps metadata */
@@ -56,6 +76,17 @@
 .mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.45;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
+
+.recent-finished-group .task .row-actions{
+  position:static;transform:none;display:inline-flex;order:6;flex:none;margin-left:auto;padding:0;background:none
+}
+.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
+@media(max-width:760px){
+  .recent-finished-group .task .row-actions,.recent-finished-group .mark-read{display:inline-flex!important;align-items:center}
+}
+@media(max-width:760px),(pointer:coarse){
+  .recent-finished-group .mark-read{min-width:44px;min-height:36px;justify-content:center;font-size:12px}
+}
 
 .task.is-row-editing{cursor:default;background:var(--bg-surface);border-color:var(--border-strong);box-shadow:0 2px 8px rgba(15,23,42,.08);gap:6px;padding:8px 10px}
 .task.is-row-editing:hover{background:var(--bg-surface)}

@@ -2,6 +2,7 @@
 read/archive marks, restores them at start-up and persists them, plus the observation window."""
 from contextlib import nullcontext
 import copy
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 import json
 import logging
@@ -53,6 +54,7 @@ _INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
 _INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
 _INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
 _LOG = logging.getLogger(__name__)
+CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 _PERSISTABLE_KEYS = (
     frozenset(observed_sessions.TEXT_FIELDS)
@@ -612,10 +614,14 @@ class Board(ThreadingHTTPServer):
 
     def __init__(self, address, handler):
         super().__init__(address, handler)
+        self._client_disconnect_count = 0
+        self._client_disconnect_lock = threading.Lock()
         self.booted_at = time.time()
         self.events = threading.Condition()
         self.event_seq = 0
         self.lock = _BoardLock()
+        self._scheduler_lock = threading.RLock()
+        self._scheduler = None
         self._deferred_auto_merge_arms = {}
         self.observed_since = observation_boundary(self.booted_at)
         self.sessions = _TrackedSessionsMap(lock=self.lock)
@@ -1477,6 +1483,18 @@ class Board(ThreadingHTTPServer):
         expired_archive = None
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
+        is_deploy_report = waiting_for_deploy = False
+        if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
+            with self.lock:
+                task = self.sessions.get(session_id)
+                eligible = (session_id not in self.excluded_sessions and task
+                            and (not task.get('turn_id') or task['turn_id'] == turn_id)
+                            and when >= task.get('updated_at', 0))
+                followup = dict(self.followups.get(session_id) or {}) if eligible else {}
+            if eligible:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, followup, completed=event == 'task_complete',
+                )
         with self.lock:
             if session_id in self.excluded_sessions:
                 return
@@ -1512,6 +1530,8 @@ class Board(ThreadingHTTPServer):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        if waiting_for_deploy or is_deploy_report:
+                            current['app_unread'] = is_deploy_report and event == 'task_complete'
                         expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -1524,9 +1544,10 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
@@ -1546,6 +1567,15 @@ class Board(ThreadingHTTPServer):
                 values['model'] = cleaned_model
         if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
             values['error'] = _friendly_turn_error(values['error'])
+        is_deploy_report = waiting_for_deploy = False
+        if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
+            with self.lock:
+                pending_followup = dict(self.followups.get(session_id) or {})
+            if pending_followup:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, pending_followup,
+                    completed=values['status'] == 'completed' and not values.get('stopped'),
+                )
         with self.lock:
             state = self.followups.get(session_id)
             if state is None:
@@ -1590,7 +1620,7 @@ class Board(ThreadingHTTPServer):
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
                     task.update(observed_by_board=True, status_pending=False, status='completed',
-                                app_unread=(values.get('status') == 'completed'))
+                                app_unread=(values.get('status') == 'completed' and not waiting_for_deploy))
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1639,11 +1669,27 @@ class Board(ThreadingHTTPServer):
         if dispatch_queued_next:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
-            stats = dict(claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path))
+            stats_mod = claude_sessions if stats_provider == 'claude' else antigravity_sessions
+            stats = dict(stats_mod.turn_stats(stats_path))
+            detail_fn = getattr(stats_mod, 'turn_metrics_summary', None)
+            detail = dict(detail_fn(stats_path)) if callable(detail_fn) else {}
             if 'model' in stats:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
+            ctx_tokens = detail.get('context_tokens')
+            ctx_limit = detail.get('context_limit')
+            if isinstance(ctx_tokens, int) and not isinstance(ctx_tokens, bool) and ctx_tokens > 0:
+                stats['context_tokens'] = ctx_tokens
+                if isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+                    stats['context_limit'] = ctx_limit
+            compactions = detail.get('compaction_count')
+            if isinstance(compactions, int) and not isinstance(compactions, bool) and compactions > 0:
+                stats['compaction_count'] = compactions
+                if detail.get('last_compaction_at') is not None:
+                    stats['last_compaction_at'] = detail['last_compaction_at']
+                if 'context_limit' not in stats and isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+                    stats['context_limit'] = ctx_limit
             if stats:
                 with self.lock:
                     task = self.sessions.get(session_id)
@@ -1673,9 +1719,10 @@ class Board(ThreadingHTTPServer):
         if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
             self.bump_event_seq()
         if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
 
     def available_models(self):
@@ -2070,6 +2117,33 @@ class Board(ThreadingHTTPServer):
         if service is not None:
             service.set_runtime_options(**options)
 
+    @property
+    def scheduler(self):
+        """Return the attached scheduler without initializing it on a permission lookup."""
+        return getattr(self, '_scheduler', None)
+
+    # The permission hook uses this view without starting or creating a scheduler.
+    schedule_engine = scheduler
+
+    def scheduler_engine(self):
+        with self._scheduler_lock:
+            if self._scheduler is None:
+                from tatai.core.schedule_engine import ScheduleEngine
+                self._scheduler = ScheduleEngine(self)
+            return self._scheduler
+
+    def start_scheduler(self):
+        with self._scheduler_lock:
+            self.scheduler_engine().start()
+
+    def stop_scheduler(self):
+        lock = getattr(self, '_scheduler_lock', None)
+        if lock is None:
+            return
+        with lock:
+            if self._scheduler is not None:
+                self._scheduler.stop()
+
     def feishu_service(self):
         with self._feishu_lock:
             if self._feishu_service is None:
@@ -2196,7 +2270,22 @@ class Board(ThreadingHTTPServer):
         if hub is not None:
             hub.stop()
 
+    def record_client_disconnect(self):
+        with self._client_disconnect_lock:
+            self._client_disconnect_count += 1
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], CLIENT_DISCONNECT_ERRORS):
+            self.record_client_disconnect()
+            return
+        _LOG.exception('event=http_request_error at=%s client=%r',
+                       datetime.now(timezone.utc).isoformat(timespec='milliseconds'), client_address)
+
     def server_close(self):
+        try:
+            self.stop_scheduler()
+        except Exception:
+            _LOG.exception('Unable to stop the schedule engine')
         with self.lock:
             stop_resume = getattr(self, '_team_native_resume_stop', None)
             if stop_resume is not None:
@@ -2241,6 +2330,23 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
         super().server_close()
+
+
+def _settle_worktree_deploy_report(board, sid, followup, *, completed):
+    from tatai.core import team_orchestrator
+    from tatai.web.handlers import worktree
+
+    if team_orchestrator.is_team_run_active(sid):
+        return False, False
+    is_report = worktree.is_post_deploy_report_followup(followup)
+    try:
+        if is_report:
+            worktree.finish_post_deploy_report(board, sid, followup.get('client_request_id'), completed=completed)
+        elif completed and followup.get('confirmation_stage') != 'restating':
+            return False, worktree.prepare_post_deploy_report_wait(board, sid)
+    except Exception:
+        _LOG.exception('Unable to update deployment report state for %s', sid)
+    return is_report, False
 
 
 def _notify_feishu(board):

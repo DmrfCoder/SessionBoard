@@ -22,8 +22,8 @@ def followup_busy(board, sid):
 
 
 def _status(board, requested_sid):
+    sid = requested_sid
     with board.lock:
-        sid = requested_sid
         task = board.sessions.get(sid)
         if task is None:
             matches = [
@@ -33,30 +33,29 @@ def _status(board, requested_sid):
             if len(matches) == 1:
                 sid = matches[0]
                 task = board.sessions[sid]
-        provider = (task or {}).get('provider') or session_hosts.owner(sid)['provider']
-        root_sid = cli_continuations.root_for_child(sid, provider) or sid
-        root_sid = teams.root_for_worker_session(root_sid) or root_sid
-        team = teams.get_team_session(root_sid) if teams.is_team_session(root_sid) else None
-        target_sid = teams.resolve_single_model_target(sid)
-        if target_sid and target_sid != sid:
-            sid = target_sid
-            task = board.sessions.get(sid)
-        if team and root_sid != sid:
-            config = (team or {}).get('config') or {}
-            coordinator_worker = config.get('mode') == 'dynamic' and any(
-                team['workers'].get(role_id, {}).get('worker_session_id') == sid
-                for role_id in {teams.coordinator_role_id(config), teams.entry_role_id(config)}
-            )
-            if not coordinator_worker:
-                sid = root_sid
-                task = board.sessions.get(sid)
+        provider = (task or {}).get('provider')
+    provider = provider or session_hosts.owner(sid)['provider']
+    root_sid = cli_continuations.root_for_child(sid, provider) or sid
+    root_sid = teams.root_for_worker_session(root_sid) or root_sid
+    team = teams.get_team_session(root_sid, copy_result=False) if teams.is_team_session(root_sid) else None
+    sid = teams.resolve_single_model_target(sid) or sid
+    if team and root_sid != sid:
+        config = team.get('config') or {}
+        coordinator_worker = config.get('mode') == 'dynamic' and any(
+            team['workers'].get(role_id, {}).get('worker_session_id') == sid
+            for role_id in {teams.coordinator_role_id(config), teams.entry_role_id(config)}
+        )
+        if not coordinator_worker:
+            sid = root_sid
+    team_status = team['state'].get('status') if team else None
+    with board.lock:
+        task = board.sessions.get(sid)
         if task is None:
             return {'exists': False, 'session_id': sid}
-        team_status = team['state'].get('status') if team else None
-        return {
+        result = {
             'exists': True,
             'session_id': sid,
-            'provider': task.get('provider') or session_hosts.owner(sid)['provider'],
+            'provider': task.get('provider'),
             'native_session_id': task.get('native_session_id') or sid,
             'cwd': task.get('cwd'),
             'status': task.get('status'),
@@ -66,6 +65,9 @@ def _status(board, requested_sid):
             'team_status': team_status,
             **({'team_root_session_id': root_sid} if team else {}),
         }
+    if not result['provider']:
+        result['provider'] = session_hosts.owner(sid)['provider']
+    return result
 
 
 def _authorized(handler):
@@ -88,18 +90,19 @@ def session_status(handler, path, match):
         handler.send_json(400, {'ok': False, 'error': '缺少 session_id'})
         return
     request_id = query.get('request_id', [''])[0].strip()
-    with handler.server.lock:
-        result = _status(handler.server, sid)
-        if request_id and result['exists']:
-            delivery_id = _delivery_id(request_id)
-            target = result.get('team_root_session_id', result['session_id'])
-            receipt = followup_outbox.request_status(target, delivery_id)
-            current = handler.server.followups.get(target) or {}
-            if (current.get('client_request_id') == delivery_id
-                    and (receipt or {}).get('status') not in {'failed', 'canceled'}):
-                status = 'canceled' if current.get('stopped') else current.get('status')
-                receipt = dict(receipt or {}, status=status)
-            result['request'] = dict(receipt, client_request_id=delivery_id) if receipt else None
+    board = handler.server
+    result = _status(board, sid)
+    if request_id and result['exists']:
+        delivery_id = _delivery_id(request_id)
+        target = result.get('team_root_session_id', result['session_id'])
+        receipt = followup_outbox.request_status(target, delivery_id)
+        with board.lock:
+            current = dict(board.followups.get(target) or {})
+        if (current.get('client_request_id') == delivery_id
+                and (receipt or {}).get('status') not in {'failed', 'canceled'}):
+            status = 'canceled' if current.get('stopped') else current.get('status')
+            receipt = dict(receipt or {}, status=status)
+        result['request'] = dict(receipt, client_request_id=delivery_id) if receipt else None
     handler.send_json(200, result)
 
 

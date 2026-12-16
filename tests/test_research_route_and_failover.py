@@ -324,5 +324,28 @@ class ResearchExecutionTests(unittest.TestCase):
             send.assert_called_once()
 
 
+
+class TeamClaudeWorkerToolTests(unittest.TestCase):
+    def test_new_team_worker_cannot_use_claude_native_subagents(self):
+        captured = {}
+
+        def fake_build(cwd, prompt, **kw):
+            captured.update(kw)
+            raise RuntimeError('stop after build')
+
+        board = SimpleNamespace(lock=RLock(), sessions={}, followups={})
+        role = {'id': '2-2', 'name': '方向技术骨干', 'mention': '2-2', 'host': 'claude', 'model': 'fable',
+                'effort': 'medium', 'permission_mode': 'write'}
+        with tempfile.TemporaryDirectory() as data, ExitStack() as stack:
+            stack.enter_context(patch.object(paths, 'DATA_DIR', Path(data)))
+            stack.enter_context(patch.object(orchestrator.claude_launch, 'is_trusted', return_value=True))
+            stack.enter_context(patch.object(orchestrator.session_hosts, 'register', return_value='w-sid'))
+            stack.enter_context(patch.object(teams, 'bind_worker_session'))
+            stack.enter_context(patch.object(orchestrator.cli_turn_runner, 'build_claude_command', side_effect=fake_build))
+            with self.assertRaisesRegex(RuntimeError, 'stop after build'):
+                orchestrator._launch_or_resume_claude_worker(board, 'root-sid', role, data, '任务', '任务', [], None)
+        self.assertIs(captured.get('deny_subagents'), True)
+
+
 if __name__ == '__main__':
     unittest.main()

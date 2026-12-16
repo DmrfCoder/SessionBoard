@@ -17,13 +17,15 @@ import {createCapabilities} from './capabilities.js';
 import {createLocalComputerManager} from './computers/local-manager.js';
 import {mountComputerSwitcher} from './computers/switcher.js';
 import {createHealth} from './health/index.js';
-import {createI18n} from './i18n/index.js';
+import {createI18n, ZH_CN} from './i18n/index.js';
+import {EN_US} from './i18n/en-US.js';
 import { createMermaidRenderer } from './mermaid/index.js';
 import { createVisualRenderer } from './visual/index.js';
 import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
 import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
+import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import {createTabBadge} from './tab-badge.js';
@@ -57,7 +59,7 @@ const computers = createLocalComputerManager({
   storage: sessionStore,
 });
 
-const i18n = createI18n();
+const i18n = createI18n({locales: {'zh-CN': ZH_CN, 'en-US': EN_US}});
 const approvals = createApprovals({net, i18n, capabilities});
 const toast = createToast({document: doc});
 const settings = createSettings({
@@ -77,6 +79,7 @@ const health = createHealth({
   isRemote: () => computers.isActiveRemote(),
   capabilities,
 });
+const schedules = createSchedules({net, i18n, document: doc});
 const onboarding = createOnboarding({net, i18n, isRelay: false, onNotify: toast.show});
 const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
@@ -107,6 +110,7 @@ if (typeof globalThis.addEventListener === 'function') {
       settings.close();
       themes.dispose();
       health.destroy();
+      schedules.destroy();
       onboarding.close();
       toast.dispose();
     }
@@ -127,6 +131,7 @@ globalThis.Tatai = {
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
+  schedules,
   quotaUsage: createQuotaUsage({net, document: doc}),
   onboarding,
   tabBadge,

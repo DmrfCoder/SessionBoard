@@ -1,23 +1,36 @@
 {
   "files": {
-    "index.mjs": "09e25c60a5e66d2cabd2cf95d0bda9a5bd5fa8ed4e70d7d751ada3ebef243f99",
-    "6170.9a5e19ed.mjs": "c1ea7754d3c721252ef3411f0eb98fad6fee8e9a35668d135a46aca895a889b1",
-    "7841.72bf3ef2.mjs": "6d540b3e48cfeb152c96e5f801683bdda583358dd0583bc3221309d849178254"
+    "index.mjs": "c85792967c8909c18dc157566a1c4ae8ed45ef46c2033a8c6734ca314281ea48",
+    "200.f6d24e9e.mjs": "d1667b8bb4d2d754d42ba32d67af3221410a5df3405edcf8bfc2cce1b80afd41",
+    "262.48ffc6c7.mjs": "6bda72cfe8eb32406a4213f2a47371275b07044f5d9d0ad159094fb742aa51ea",
+    "1668.d36f03b5.mjs": "ca4f07505d410a9ba2458275f95497b41d3d4cb063fb60bdb9a54b16d857270a",
+    "2887.08580c6e.mjs": "0d444e8af007afb30e3933ebc69f69ff1c98e75bc9c24c5330f46ee21d4383c5",
+    "3026.6b9c1ead.mjs": "bf6273efd79cb7d93124978a7b4a1b1e26170e25615474e93e2eab8788d0f2f9",
+    "3032.78aaaaf7.mjs": "3f5344a4b41b604296cbfb09c4cc58bcb83effa81342b493b0d1aeb369dd4424",
+    "4033.71962f90.mjs": "cb41b8e2bfa38fa7b915283ad3dcaaf9ed5004241fd3b089d7ef019282fdedc7",
+    "4591.c96dff81.mjs": "19884c989144b881d3e7bcc43a9d09e9d49679b21505e5b4256a7ff889b7172a",
+    "5362.87dc3b42.mjs": "544c42a611ed68854642cdfbaef414bba67155276d4f40f1a04840ba236618ea",
+    "7774.74cf29cf.mjs": "f23c4cd760f3dd1655b085390760569d65db597becdff12396fcb3a598b07178",
+    "8501.118a042a.mjs": "c828d0c0649b9cbd3920793e169ad796315535a99dd5787dea926c659f594ef8",
+    "code-editor.mjs": "555346d72c4abf2acc6907ceaaa958042bafc6b1564f62d16cb22cc9741a8f48",
+    "lottie.mjs": "81021e07633282e268d6cb864274002498aa9d456a7157ceaa0e4c6269c3b303",
+    "marketplace.mjs": "26f8fd7df80cddcd1d3736427d5e1ee00b3d8eee49b3fac8f0c45ac7c6906cba"
   },
   "sendCommand": "workbench.action.chat.icube.send.internal",
   "selectionCommand": "icube.chat.localThread.readSelection",
   "idleCommand": "icube.chat.getWindowTaskState",
   "review": {
-    "app_version": "3.4.17",
-    "reviewed_on": "2026-11-10",
-    "method": "read-only inspection of installed native implementation",
+    "app_version": "3.4.30",
+    "reviewed_on": "2026-12-15",
+    "method": "read-only inspection of the installed command implementations, entry dependencies and required V2 bootstrap JavaScript chunks",
     "confirmed": [
-      "send.internal uses V2 when the host enables V2",
-      "explicit sessionId selects the original session without creating one",
-      "native per-session pending reservation and busy checks precede sendMessage",
-      "omitted agentName/agentId/modelName preserves the original selection",
-      "selection read returns threadId/connectionId/agentId/models including thinking",
-      "native send returns original sessionId plus requestMessageId and responseMessageId"
-    ]
+      "send.internal passes isV2Enabled() to H_(), which bootstraps V2 and calls sendToAgentInternal",
+      "explicit sessionId initializes and sends to that same session without calling createSession",
+      "native per-session reservation and target checks precede dispatch and retain all three exact relay notSent messages",
+      "omitting agentName/agentId/modelName skips overrides and uses the target session's native selection",
+      "readSelection returns code 0 with threadId, connectionId, nullable agentId and models, with thinking for manual models",
+      "send.internal returns the original sessionId, requestMessageId and correlated responseMessageId"
+    ],
+    "idle": "getWindowTaskState returns idle from the window running status map and V2 session, stream and pending-message state"
   }
 }

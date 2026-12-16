@@ -19,7 +19,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import hook_bridge
+from tatai.core import hook_bridge, hook_protocol
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
@@ -30,7 +30,8 @@ from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.prompts import append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
@@ -129,7 +130,25 @@ class ClaudeHandlers:
             return
         originals = ticket['detail']['questions']
         result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
-        if not waits.resolve(session_id, 'question', ticket['id'], result):
+        with self.server.lock, waits.lock:
+            live = waits.tickets.get(ticket['id'])
+            if live is None or live.get('result') is not None or live.get('resolving'):
+                self.send_json(409, {'error': '此问题已回答或正在提交，请刷新看板'})
+                return
+            live['resolving'] = True
+        resolved = False
+        try:
+            hook_bridge.notify_question_answered(
+                self.server, session_id, group, answers, provider='claude',
+                delivery_channel='live_ticket', source='board',
+            )
+            with self.server.lock:
+                resolved = waits.resolve(session_id, 'question', ticket['id'], result)
+        finally:
+            with self.server.lock, waits.lock:
+                if waits.tickets.get(ticket['id']) is live:
+                    live.pop('resolving', None)
+        if not resolved:
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
         try:
@@ -165,6 +184,11 @@ class ClaudeHandlers:
             respond(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
             return
         prompt = prompt.strip()
+        try:
+            resolved_refs = resolve_launch_references(self, payload, prompt, launch)
+        except SessionRefError as exc:
+            respond(exc.status, {'error': exc.message})
+            return
         model, effort = payload.get('model') or None, payload.get('effort') or None
         try:
             cli_turn_runner.validate_model_effort('claude', model, effort)
@@ -212,14 +236,27 @@ class ClaudeHandlers:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
-            full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='Read'), launch.record if launch else None)
+            context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
+            question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='Read'), context_block)
+            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None)
             readonly = bool(launch and launch.main_readonly)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)
+            hook_protocol.register_dispatch_intent(
+                self.server, session_id=session_id, request_id=(payload.get('client_request_id')
+                    or hook_protocol.extract_leading_request_id(prompt)),
+                raw_text=prompt, delivered_prompt=full_prompt, input_kind='human', source='board',
+                provider='claude', has_images=bool(paths),
+                preserve_classification=True,
+            )
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
             tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')
-            use_stdio = (tier != TIER_TURBO) or perms.configured
+            # Always keep the control channel: without it `claude -p` drops AskUserQuestion, so a
+            # question (e.g. which topic archive to bind) degrades to a numbered list to type back.
+            # Turbo still auto-allows every tool through the runner; only questions and safety-floor
+            # requests reach the board.
+            use_stdio = True
 
             def readonly_denial(_sid, _native, tool, tool_input):
                 return evaluate_main_readonly_guard(tool, tool_input, repo_root=root)['reason']

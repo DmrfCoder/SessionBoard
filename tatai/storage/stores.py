@@ -824,22 +824,25 @@ class WorktreeStore:
             return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
 
     def read_snapshot(self) -> dict:
-        """Read Worktree rows from a single SQLite snapshot, excluding expired leases."""
+        """Read Worktree rows and settings in one SQLite snapshot, excluding expired leases."""
         queries = {
             'worktrees': ('SELECT * FROM session_worktrees ORDER BY created_at, rowid', ()),
             'repo_integrators': ('SELECT * FROM worktree_repo_integrators ORDER BY created_at, rowid', ()),
             'integration_jobs': ('SELECT * FROM worktree_integration_jobs ORDER BY created_at, rowid', ()),
             'repo_leases': ('SELECT * FROM worktree_repo_leases WHERE expires_at>? ORDER BY repo_root', (time.time(),)),
+            'waiters': ('SELECT * FROM worktree_wait_queue ORDER BY created_at, rowid', ()),
         }
         with self._reader() as conn:
             if conn is None:
-                return {key: [] for key in queries}
+                return {**{key: [] for key in queries}, 'settings': self._SETTINGS_DEFAULTS.copy()}
             conn.execute('BEGIN')
             try:
-                return {
+                snapshot = {
                     key: [self._decode(row) for row in conn.execute(sql, params)]
                     for key, (sql, params) in queries.items()
                 }
+                snapshot['settings'] = self._settings_with_defaults(_read_kv(conn, self._SETTINGS_KEY))
+                return snapshot
             finally:
                 conn.execute('ROLLBACK')
 

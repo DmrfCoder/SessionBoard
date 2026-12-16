@@ -6,7 +6,7 @@ import re
 
 import followup_outbox
 
-from tatai.core.prompts import strip_prompt_prefixes
+from tatai.core.prompts import extract_referenced_sessions, public_referenced_sessions, strip_prompt_prefixes
 from tatai.core.transcripts import read_transcript
 
 _ISO_FRAC_RE = re.compile(r'\.(\d+)(?=(?:[+-]\d{2}:?\d{2})?$)')
@@ -73,14 +73,14 @@ def list_unlanded_by_session():
 
 def _is_internal_team_followup(state, req_id):
     """True for orchestrator-internal worker/feedback dispatches that must never surface as user bubbles."""
-    if state.get('internal_team_step'):
+    if state.get('internal_team_step') or state.get('suppress_outbox'):
         return True
     if isinstance(req_id, str) and req_id.startswith('team_') and not req_id.startswith('team_req_'):
         return True
     return False
 
 
-def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
+def build_session_outbox(board, session_id, state_snap=None, *, messages=None, include_references=True):
     """Return reconciled cross-device unlanded outbox items for `session_id`."""
     has_db_unlanded = followup_outbox.has_unlanded(session_id)
     synth_candidate = None
@@ -88,6 +88,7 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
         isinstance(state_snap, dict)
         and not state_snap.get('dismissed')
         and not state_snap.get('internal_team_step')
+        and not state_snap.get('suppress_outbox')
         and state_snap.get('original_prompt')
         and state_snap.get('status') in {'waiting_session', 'waiting_relay', 'starting', 'running', 'failed', 'canceled'}
     ):
@@ -130,6 +131,10 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
                             for i, iid in enumerate(image_ids)
                         ],
                         'quote': st.get('quote') if isinstance(st.get('quote'), dict) else None,
+                        'referenced_sessions': (
+                            public_referenced_sessions(st.get('referenced_sessions'))
+                            or extract_referenced_sessions(st.get('original_prompt'))
+                        ),
                         'model': st.get('model') or '',
                         'effort': st.get('effort') or '',
                         'state': m_state,
@@ -141,4 +146,7 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
                         'updatedAt': upd,
                     })
                     items.sort(key=lambda x: x.get('createdAt') or 0.0)
+    if not include_references:
+        for item in items:
+            item['referenced_sessions'] = []
     return items

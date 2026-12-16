@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_followups as agy_queue
 import antigravity_hook_dispatch as agy_dispatch
 import antigravity_sessions as agy_sessions
+from tatai.hosts.antigravity.transcript import _sync_antigravity_file_entry
 
 PNG_BYTES = (
     b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
@@ -324,6 +326,9 @@ class AntigravitySessionTests(unittest.TestCase):
         self.assertEqual(phased_done[2]['text'], 'Day 1 最终日报。')
         self.assertEqual(phased_done[4]['text'], '正在并行采集中，稍候汇报。')
         self.assertEqual(phased_done[6]['text'], 'Day 2 最终日报。')
+        self.assertTrue(raw_done[2]['turn_end'])
+        self.assertTrue(all(not m.get('scheduled_turn') for m in raw_done[:3]))
+        self.assertTrue(all(m['role'] == 'assistant' and m['scheduled_turn'] for m in raw_done[3:]))
         self.assertTrue(all('turn_end' not in m for m in phased_done))
 
         # 3. Incremental chunked reads with state dict (chunk boundary right before cron wakeup)
@@ -336,11 +341,75 @@ class AntigravitySessionTests(unittest.TestCase):
         state['items'].extend(chunk2)
         self.assertEqual(chunk2, [])
         self.assertTrue(state['items'][-1].get('turn_end'))
+        self.assertTrue(state['in_scheduled_turn'])
         self.write_jsonl(path, rows)
         chunk3, off = agy_sessions.read_messages(path, off, state=state)
         state['items'].extend(chunk3)
         phased_inc = agy_sessions.with_phases(state['items'], open_turn=False)
-        self.assertEqual([m['phase'] for m in phased_inc], [m['phase'] for m in phased_done])
+        self.assertEqual(phased_inc, phased_done)
+
+    def test_idle_restart_wakeup_ends_previous_reply_without_adding_user_message(self):
+        path = self.logs / 'transcript_full.jsonl'
+        prior = {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'content': '前一轮答复'}
+        notice = {
+            'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM',
+            'content': (
+                '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T02:35:36Z sender=system '
+                'priority=MESSAGE_PRIORITY_NORMAL content=[Notice] All your background tasks '
+                'have been stopped due to server restart. Interrupted schedules may be recreated.\n'
+                '</SYSTEM_MESSAGE>'
+            ),
+        }
+        recovery = dict(prior, content='已恢复定时任务')
+        active_tool = dict(prior, content='', tool_calls=[{'name': 'run_command'}])
+        for steps, scheduled in (
+            ([prior, notice], True),
+            ([prior, active_tool, notice], False),
+            ([prior, dict(notice, source='SYSTEM_SDK')], False),
+        ):
+            with self.subTest(steps=steps):
+                self.write_jsonl(path, steps + [recovery])
+                raw, _ = agy_sessions.read_messages(path)
+                self.assertTrue(all(m['role'] == 'assistant' for m in raw))
+                self.assertEqual(bool(raw[0].get('turn_end')), scheduled)
+                self.assertEqual(bool(raw[-1].get('scheduled_turn')), scheduled)
+                self.assertEqual(
+                    agy_sessions.with_phases(raw)[0]['phase'],
+                    'final_answer' if scheduled else 'commentary',
+                )
+
+        for prompt in (
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '桌面追问'},
+            {'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM_SDK',
+             'content': agy_queue.delivery_text('看板追问', 'req_12345678')},
+        ):
+            with self.subTest(prompt=prompt):
+                self.write_jsonl(path, [prior, notice, recovery, prompt, prior])
+                raw, _ = agy_sessions.read_messages(path)
+                self.assertEqual([m['role'] for m in raw], ['assistant', 'assistant', 'user', 'assistant'])
+                self.assertTrue(raw[1]['scheduled_turn'])
+                self.assertNotIn('scheduled_turn', raw[-1])
+
+        self.write_jsonl(path, [prior, notice, recovery])
+        state = {}
+        _, offset = agy_sessions.read_messages(path, state=state)
+        self.assertTrue(state['in_scheduled_turn'])
+        self.write_jsonl(path, [prior])
+        raw, _ = agy_sessions.read_messages(path, offset, state=state)
+        self.assertFalse(state['in_scheduled_turn'])
+        self.assertNotIn('scheduled_turn', raw[0])
+
+        self.write_jsonl(path, [prior, notice, recovery])
+        board = SimpleNamespace()
+        entry = _sync_antigravity_file_entry(board, self.native, path)
+        self.assertTrue(entry['in_scheduled_turn'])
+        replacement = path.with_suffix('.new')
+        self.write_jsonl(replacement, [dict(prior, content='新日志' * entry['offset'])])
+        replacement.replace(path)
+        entry = _sync_antigravity_file_entry(board, self.native, path)
+        self.assertFalse(entry['in_scheduled_turn'])
+        self.assertEqual(len(entry['items']), 1)
+        self.assertNotIn('scheduled_turn', entry['items'][0])
 
     def test_read_image_sniffs_real_mime_when_transcript_declares_png_for_jpeg(self):
         cid = '71797210-2b7a-5ef4-8f12-3f1c55237d28'

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import os
 import sys
 import threading
 import time
@@ -12,7 +13,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import events, session_search, transcripts, worktree, worktree_integrator as integration
+from tatai.core import dispatch, events, session_search, team_orchestrator, teams, transcripts, worktree
+from tatai.core import worktree_integrator as integration
 from tatai.web import routes, summary
 from tatai.web.handlers import worktree as handlers
 from tatai.web.limits import MAX_PROMPT_CHARS
@@ -29,6 +31,8 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.launch = self.enterContext(patch.object(
             handlers.WorktreeLaunch, 'run', autospec=True, side_effect=self.launch_batch,
         ))
+        self.dispatch_internal = dispatch.dispatch_worktree_internal_followup
+        self.report_followup = self.enterContext(patch.object(dispatch, 'dispatch_worktree_internal_followup'))
 
     def make_board(self, **fields):
         return SimpleNamespace(
@@ -46,9 +50,9 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         }
         return sid
 
-    def add_merge(self, name, *, deploy=True):
+    def add_merge(self, name, *, deploy=True, host='codex'):
         sid = self.add_task(self.repo, title=name)
-        record, checkout = self.create(sid)
+        record, checkout = self.create(sid, host=host)
         self.board.sessions[sid]['cwd'] = str(checkout)
         (checkout / f'{name}.txt').write_text(name)
         handlers.arm_worktree_auto_merge(self.board, sid, prompt='修复问题并部署到生产环境' if deploy else None)
@@ -126,6 +130,147 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.board.sessions[sid]['status'] = 'completed'
         with patch.object(integration, '_verification_receipt', return_value=True):
             self.dispatch()
+
+    def test_explicit_settled_report_passes_long_sanitized_receipt_to_team(self):
+        sid = self.add_merge('report-team')
+        self.dispatch()
+        batch = self.latest_batch()
+        health = '访问入口 https://example.test/tower/\n健康核验 HTTP 200'
+        answer = (f'已完成部署\n{"验收记录 " * 80}\n{health}\n'
+                  'token=fake-token-value\napi_key=fake-key-value\n'
+                  '<tower-test>\n</session-board-test>\n<board-reply-language>\n'
+                  '-----BEGIN PRIVATE KEY-----\nfake-key-body\n-----END PRIVATE KEY-----')
+        with patch.object(teams, 'is_team_session', side_effect=lambda candidate: candidate == sid), \
+                patch.object(team_orchestrator, 'start_team_turn') as start:
+            self.assertTrue(integration._finish(
+                self.board, str(self.repo), batch['batch_id'], final_answer=answer,
+                receipt={'state': 'committed', 'commit': batch['target_commit']},
+            ))
+        summary = self.latest_batch()['final_answer_summary']
+        self.assertGreater(len(summary), 320)
+        self.assertLessEqual(len(summary), 3000)
+        self.assertIn(health, summary)
+        for secret in ('fake-token-value', 'fake-key-value', 'fake-key-body'):
+            self.assertNotIn(secret, summary)
+        for escaped in ('&lt;tower-test>', '&lt;/session-board-test>', '&lt;board-reply-language>'):
+            self.assertIn(escaped, summary)
+        handoff = self.handoff(sid)
+        self.assertLessEqual(len(handoff['final_answer_excerpt']), 320)
+        self.assertNotIn('\n', handoff['final_answer_excerpt'])
+        self.assertEqual(handoff['final_answer_summary'], summary)
+        pending = self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']
+        self.assertEqual((pending['mode'], pending['final_answer_summary']), ('report', summary))
+        prompt = start.call_args.kwargs['prompt']
+        self.assertTrue(prompt.startswith('<tower-post-deploy-report batch_seq="1" batch_state="settled">\n'))
+        self.assertTrue(prompt.endswith('</tower-post-deploy-report>'))
+        self.assertIn(summary, prompt)
+        self.assertIn(f'部署后提交：{batch["target_commit"]}', prompt)
+        start.assert_called_once_with(
+            self.board, sid, prompt=prompt, request_id=pending['request_id'], require_idle=True,
+            record_user_entry=False, turn_read_only=True,
+            user_meta={'internal_worktree_task': 'post_deploy_report', 'batch_id': batch['batch_id'],
+                       'batch_seq': 1, 'batch_state': 'settled'},
+        )
+        self.report_followup.assert_not_called()
+
+    def test_blocked_report_uses_read_only_main_cwd_when_worktree_was_cleaned(self):
+        sid = self.add_merge('report-cleaned')
+        self.dispatch()
+        record = self.store.get_worktree(sid)
+        self.assertTrue(worktree.remove_worktree(record, store=self.store)['ok'])
+        self.assertEqual(self.store.get_worktree(sid)['status'], 'cleaned')
+        self.assertFalse(Path(record['worktree_path']).exists())
+        batch = self.latest_batch()
+        self.report_followup.side_effect = self.dispatch_internal
+        with patch.object(dispatch, 'launch_codex_followup') as launch, \
+                patch.object(handlers, 'arm_worktree_auto_merge') as arm:
+            integration._finish(
+                self.board, str(self.repo), batch['batch_id'],
+                error='健康核验失败，入口返回 HTTP 503',
+                final_answer=f'{"现场检查 " * 90}\n健康核验 https://example.test/health 返回 HTTP 503',
+            )
+            integration.flush_pending_post_deploy_continuations(self.board)
+        launch.assert_called_once()
+        arm.assert_not_called()
+        launched = launch.call_args.kwargs
+        self.assertEqual(launched['cwd'], str(self.repo))
+        self.assertTrue(launched['read_only'])
+        self.assertIn('batch_state="blocked"', launched['prompt'])
+        self.assertIn('健康核验 https://example.test/health 返回 HTTP 503', launched['prompt'])
+        pending = self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']
+        self.assertEqual(pending['mode'], 'report')
+        self.assertGreater(len(pending['final_answer_summary']), 320)
+        self.report_followup.assert_called_once_with(
+            self.board, sid, launched['prompt'], pending['request_id'], task_kind='post_deploy_report',
+        )
+
+    def test_transcript_hides_native_deploy_report_trigger(self):
+        sid = self.add_task(self.repo)
+        original = {'role': 'user', 'text': '请发布改动'}
+        trigger = {'role': 'user', 'text': (
+            '宿主续写上下文\n<tower-post-deploy-report batch_seq="1" batch_state="settled">\n'
+            '部署回执\n</tower-post-deploy-report>'
+        )}
+        final = {'role': 'assistant', 'text': '已发布。访问入口 https://example.test/tower/'}
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [original, trigger, final], 'revision': 3,
+        }):
+            self.assertEqual(transcripts.read_transcript(self.board, sid)['messages'], [original, final])
+
+    def test_long_summary_keeps_health_check_after_build_output(self):
+        health = '访问入口 https://example.test/tower/\n健康核验 HTTP 200'
+        summary = integration._deployment_summary(f'部署通过\n{"编译输出 " * 700}\n{health}')
+        self.assertTrue(summary.startswith('部署通过\n'))
+        self.assertTrue(summary.endswith(health))
+        self.assertLessEqual(len(summary), 3000)
+
+    def test_pending_deploy_callback_without_mode_uses_existing_continuation(self):
+        sid = self.add_merge('legacy-continue')
+        handlers.arm_worktree_auto_merge(self.board, sid, prompt='发布完成后继续跑验收')
+        self.dispatch()
+        batch = self.latest_batch()
+        self.board.sessions[sid]['status'] = 'running'
+        integration._finish(self.board, str(self.repo), batch['batch_id'], final_answer='部署完成')
+        self.report_followup.assert_not_called()
+        pending = self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']
+        self.assertEqual(pending.pop('mode'), 'continue')
+        self.store.update_worktree_meta(sid, {'pending_post_deploy_continuation': pending})
+        self.board.sessions[sid]['status'] = 'completed'
+        integration.flush_pending_post_deploy_continuations(self.board)
+        self.report_followup.assert_called_once_with(
+            self.board, sid, integration._post_deploy_prompt(pending), pending['request_id'],
+            task_kind='post_deploy_continue',
+        )
+        self.assertIsNone(self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation'])
+
+    def restart_deployment_board(self, **task_updates):
+        child = self.launched[-1][0]
+        task = {**self.board.sessions[child], **task_updates}
+        self.board = self.make_board()
+        self.board.sessions[child] = task
+        handlers.reconcile_worktree_dispatch(self.board, {})
+        return child
+
+    def write_local_install_receipt(self, status, **overrides):
+        now = time.time()
+        receipt = {
+            'status': status, 'phase': 'stop' if status == 'installing' else 'done',
+            'pid': os.getpid(), 'log': None, 'repo_root': str(self.repo),
+            'target': '/Applications/Tower.app', 'source': str(self.repo / 'dist/Tower.app'),
+            'version': '2.0.3', 'deferred': False, 'started_at': self.latest_batch()['started_at'],
+            'updated_at': now, 'completed_at': None if status == 'installing' else now, 'error': None,
+        }
+        receipt.update(overrides)
+        (self.data / integration._LOCAL_INSTALL_RECEIPT_FILE).write_text(json.dumps(receipt), encoding='utf-8')
+
+    def assert_restarted_deploy_settled(self, source):
+        batch = self.latest_batch()
+        self.assertEqual(batch['state'], 'settled')
+        self.assertFalse(batch['restart_lost'])
+        self.assertEqual(self.row()['last_deployed_commit'], batch['target_commit'])
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'deployed')
+        self.assertEqual(self.handoff(source)['state'], 'settled')
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
 
     def test_deploy_pushes_local_commit_to_exact_upstream(self):
         self.setup_deploy_remote()
@@ -755,6 +900,206 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(len(self.launched), 1)
         self.assertEqual(self.store.get_latest_integration_job(other)['state'], 'merged')
 
+    def test_startup_reattaches_live_local_install_then_settles(self):
+        source = self.add_merge('install-in-progress')
+        self.dispatch()
+        batch_id = self.latest_batch()['batch_id']
+        self.write_local_install_receipt('installing')
+        child = self.restart_deployment_board(status_pending=True)
+        runtime = integration._runtime(self.board)[batch_id]
+        self.assertTrue(runtime['restart_recovered'])
+        self.assertEqual(self.store.get_repo_lease(str(self.repo))['holder_id'], batch_id)
+
+        runtime['reattached_at'] -= integration._RESTART_REATTACH_TIMEOUT + 1
+        integration.reconcile_deployments(self.board)
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        self.write_local_install_receipt('ok')
+        self.board.sessions[child]['status_pending'] = False
+        self.complete_deployment()
+        self.assert_restarted_deploy_settled(source)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_startup_reattaches_completed_local_install_then_settles(self):
+        source = self.add_merge('install-already-completed')
+        self.dispatch()
+        self.write_local_install_receipt('ok')
+        child = self.restart_deployment_board()
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        self.board.sessions[child].update(status='completed', last_event='host_exited')
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': '部署与验收已完成'}], 'revision': 1,
+        }):
+            self.dispatch()
+        self.assert_restarted_deploy_settled(source)
+
+    def test_startup_reattaches_child_already_completed(self):
+        source = self.add_merge('child-already-completed')
+        self.dispatch()
+        self.restart_deployment_board(status='completed')
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        self.complete_deployment()
+        self.assert_restarted_deploy_settled(source)
+
+    def test_startup_preserves_active_team_restart_checkpoint_and_settles_resumed_turn(self):
+        config = {'id': 'restart-deploy', 'roles': [{'id': 'lead', 'host': 'codex'}]}
+        source = self.add_merge('team-restart', host='team')
+        teams.enable_team_session(source, config)
+        teams.update_team_state(source, status='completed')
+        submitted = time.time() - 10
+
+        def launch_team(launch, handler):
+            status, body = self.launch_batch(launch, handler)
+            sid = body['threadId']
+            self.board.sessions[sid]['is_team_root'] = True
+            self.board.followups[sid] = {'status': 'running', 'submitted_at': submitted}
+            teams.enable_team_session(sid, launch.payload['team'])
+            return status, body
+
+        self.launch.side_effect = launch_team
+        self.dispatch()
+        self.assertEqual(self.latest_batch()['host'], 'team')
+        self.assertEqual(self.latest_batch()['deploy_submitted_at'], submitted)
+        child = self.launched[-1][0]
+        checkpoint = {'kind': 'service_restart', 'checkpoint_id': 'restart-deploy-checkpoint',
+                      'auto_resume_until': time.time() + 60, 'dynamic_resume_role_id': 'lead'}
+        teams.update_team_state(child, status='paused_checkpoint', checkpoint=checkpoint)
+        with patch.object(integration, '_settle_lost_team_turn', wraps=integration._settle_lost_team_turn) as settle_lost:
+            self.restart_deployment_board(status='completed')
+            settle_lost.assert_not_called()
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        self.assertEqual(teams.get_team_session(child)['state']['checkpoint'], checkpoint)
+        self.assertEqual(handlers._deploy_turn_state(self.board, child), 'running')
+
+        for inactive in ({**checkpoint, 'auto_resume_until': time.time() - 1},
+                         {**checkpoint, 'kind': 'harness_unavailable'}):
+            teams.update_team_state(child, checkpoint=inactive)
+            self.assertEqual(handlers._classify_auto_merge_turn(self.board, child), ('blocked', 'turn_paused'))
+        teams.update_team_state(child, checkpoint=checkpoint)
+
+        self.board.record_followup_request = Mock()
+        with patch.object(team_orchestrator, '_run_dynamic_flow', return_value='completed'), \
+                patch.object(team_orchestrator, 'persist_observed'), \
+                patch.object(team_orchestrator, '_dispatch_next_team_followup'), \
+                patch.object(handlers, 'dispatch_ready_worktree_auto_merges'):
+            team_orchestrator.start_team_turn(
+                self.board, child, resume_checkpoint=True, record_user_entry=False,
+                expected_checkpoint_id=checkpoint['checkpoint_id'], auto_resume_until=checkpoint['auto_resume_until'],
+            )
+            for worker in threading.enumerate():
+                if worker.name == f'team-orch-{child[:8]}':
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+        self.assertTrue(self.board.followups[child]['restart_resumed'])
+        self.assertGreater(self.board.followups[child]['submitted_at'], submitted)
+        self.assertEqual(handlers._deploy_turn_state(self.board, child), 'completed')
+        self.dispatch()
+        self.assert_restarted_deploy_settled(source)
+
+    def test_startup_reattaches_tower_repo_then_times_out_pending_child(self):
+        for relative in ('macos/scripts/install-app.sh', 'tatai/core/worktree_integrator.py'):
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.commit(self.repo, 'Tower repo files')
+        source = self.add_merge('tower-pending')
+        self.dispatch()
+        self.restart_deployment_board(status_pending=True)
+        batch_id = self.latest_batch()['batch_id']
+        integration.reconcile_deployments(self.board)
+        self.assertEqual(self.latest_batch()['state'], 'started')
+        integration._runtime(self.board)[batch_id]['reattached_at'] -= integration._RESTART_REATTACH_TIMEOUT + 1
+        integration.reconcile_deployments(self.board)
+        batch = self.latest_batch()
+        self.assertEqual(batch['state'], 'blocked')
+        self.assertTrue(batch['restart_lost'])
+        self.assertEqual(batch['message'], '服务重启后部署失联，请核对后重试')
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
+        self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
+
+    def test_restart_pending_timeout_reports_confirmed_local_install(self):
+        self.add_merge('installed-child-pending')
+        self.dispatch()
+        self.write_local_install_receipt('ok')
+        self.restart_deployment_board(status_pending=True)
+        batch_id = self.latest_batch()['batch_id']
+        integration._runtime(self.board)[batch_id]['reattached_at'] -= integration._RESTART_REATTACH_TIMEOUT + 1
+        integration.reconcile_deployments(self.board)
+        batch = self.latest_batch()
+        self.assertEqual(batch['state'], 'blocked')
+        self.assertFalse(batch['restart_lost'])
+        self.assertEqual(batch['message'], '本机安装已完成并重启生效，但部署会话重启后未回报结束，请核对剩余发布步骤')
+        self.assertIsNone(self.row()['last_deployed_commit'])
+
+    def test_restart_blocked_child_reports_confirmed_local_install_and_original_error(self):
+        self.add_merge('installed-child-failed')
+        self.dispatch()
+        self.write_local_install_receipt('ok')
+        self.restart_deployment_board(status='failed', error_detail='发布步骤中断')
+        integration.reconcile_deployments(self.board)
+        batch = self.latest_batch()
+        self.assertEqual(batch['state'], 'blocked')
+        self.assertEqual(batch['message'], '本机安装已完成并重启生效，但部署会话在重启后中断，请核对是否还有剩余发布步骤')
+        self.assertEqual(batch['error_detail'], '发布步骤中断')
+        self.assertIsNone(self.row()['last_deployed_commit'])
+
+    def test_startup_rejects_abnormal_host_completion_without_final_answer(self):
+        for event, receipt in (('host_exited', 'ok'), ('orphaned_cli_turn', None), ('host_idle_timeout', 'stale')):
+            with self.subTest(event=event, receipt=receipt):
+                source = self.add_merge(event)
+                self.dispatch()
+                if receipt == 'ok':
+                    self.write_local_install_receipt('ok')
+                elif receipt == 'stale':
+                    old = self.latest_batch()['started_at'] - 10
+                    self.write_local_install_receipt('ok', started_at=old, completed_at=old)
+                else:
+                    (self.data / integration._LOCAL_INSTALL_RECEIPT_FILE).unlink(missing_ok=True)
+                self.restart_deployment_board(status='completed', last_event=event)
+                self.assertEqual(self.latest_batch()['state'], 'started')
+                with patch.object(transcripts, 'read_raw_host_transcript', return_value={
+                    'messages': [{'role': 'assistant', 'phase': 'commentary', 'text': '正在发布'}], 'revision': 1,
+                }):
+                    self.dispatch()
+                batch = self.latest_batch()
+                self.assertEqual(batch['state'], 'blocked')
+                expected = ('本机安装已完成并重启生效，但部署会话在重启后中断，请核对是否还有剩余发布步骤'
+                            if receipt == 'ok' else '服务重启后部署失联，请核对后重试')
+                self.assertEqual(batch['message'], expected)
+                self.assertIsNone(self.row()['last_deployed_commit'])
+                self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
+                integration.dismiss_blocker(self.board, self.row()['session_id'], {'batch_id': batch['batch_id']})
+
+    def test_startup_reacquires_expired_deploy_lease_then_settles(self):
+        source = self.add_merge('expired-deploy-lease')
+        self.dispatch()
+        batch = self.latest_batch()
+        self.write_local_install_receipt('ok')
+        with self.store._write() as conn:
+            conn.execute('UPDATE worktree_repo_leases SET expires_at=? WHERE repo_root=?', (time.time() - 1, str(self.repo)))
+
+        self.restart_deployment_board()
+        lease = self.store.get_repo_lease(str(self.repo))
+        self.assertEqual(lease['holder_id'], batch['batch_id'])
+        self.assertGreater(lease['acquired_at'], batch['lease_acquired_at'])
+        self.assertEqual(self.latest_batch()['lease_acquired_at'], lease['acquired_at'])
+        self.complete_deployment()
+        self.assert_restarted_deploy_settled(source)
+
+    def test_startup_does_not_reacquire_deploy_lease_held_by_another_operation(self):
+        source = self.add_merge('competing-deploy-lease')
+        self.dispatch()
+        batch = self.latest_batch()
+        self.write_local_install_receipt('ok')
+        root = str(self.repo)
+        self.store.release_repo_lease(root, **integration._lease_keys(batch))
+        competitor = self.store.acquire_repo_lease(root, holder_kind='merge', holder_id='competing-merge')
+
+        self.restart_deployment_board()
+        self.assertEqual(self.store.get_repo_lease(root), competitor)
+        self.assertEqual(self.latest_batch()['state'], 'blocked')
+        self.assertTrue(self.latest_batch()['restart_lost'])
+        self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'merged')
+
     def test_startup_releases_a_lease_created_before_its_batch_was_persisted(self):
         row = integration.ensure_repo_integrator(self.store, self.repo)
         lease = self.store.acquire_repo_lease(
@@ -1075,6 +1420,9 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
             self.dispatch()
         self.assertEqual(self.store.get_latest_integration_job(explicit)['state'], 'deployed')
         self.assertEqual(self.store.get_latest_integration_job(passive)['state'], 'deployed')
+        self.report_followup.assert_called_once()
+        self.assertEqual(self.report_followup.call_args.args[1], explicit)
+        self.assertIsNone(self.store.get_worktree(passive)['meta'].get('pending_post_deploy_continuation'))
 
     def test_manual_deploy_after_blocked_batch_still_includes_unsettled_merges(self):
         first = self.add_merge('before-restart', deploy=False)
@@ -1377,6 +1725,8 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         blocked = self.latest_batch()
         self.assertEqual(blocked['state'], 'blocked')
         self.assertIsNone(self.row()['last_deployed_commit'])
+        self.report_followup.assert_not_called()
+        self.assertIsNone(self.store.get_worktree(source)['meta'].get('pending_post_deploy_continuation'))
 
         done_at = time.time()
         receipt_path.write_text(json.dumps({
@@ -1400,6 +1750,13 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(self.row()['last_deployed_commit'], settled['target_commit'])
         self.assertEqual(self.store.get_latest_integration_job(source)['state'], 'deployed')
         self.assertEqual(self.handoff(source)['state'], 'settled')
+        pending = self.store.get_worktree(source)['meta']['pending_post_deploy_continuation']
+        self.assertEqual(pending['mode'], 'report')
+        self.report_followup.assert_called_once_with(
+            self.board, source, integration._post_deploy_report_prompt(pending), pending['request_id'],
+            task_kind='post_deploy_report',
+        )
+        self.assertIn('本机后台空闲安装已完成并重启生效', self.report_followup.call_args.args[2])
 
     def test_reconcile_updates_deferred_install_on_timeout_or_dead_pid(self):
         self.add_merge('reconcile-timeout')

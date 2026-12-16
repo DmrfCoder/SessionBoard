@@ -3,7 +3,7 @@
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
-const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert']);
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert','stage_duration_notice']);
 const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
@@ -1107,6 +1107,10 @@ function messageNode(item,msgKey='',renderContext=null){
       body.append(cited)
     }
     if(!questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
+    if(item.role==='user'&&typeof sessionRefChipsNode==='function'){
+      const refs=sessionRefChipsNode(item.referenced_sessions);
+      if(refs)body.append(refs)
+    }
     if(!questionCommentary||!isAutoToolSummaryText(item)){
       const content=document.createElement('div');
       const displayBody=guestParsed?(guestParsed.body||item.text):item.text;

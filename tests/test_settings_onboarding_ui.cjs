@@ -1055,8 +1055,32 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
   // G15: TRAE composer capability boundary
   scope.draft = null;
   scope.selected = 'trae-1';
-  scope.renderComposer({session_id: 'trae-1', provider: 'trae', status: 'completed'});
-  assert.match(controls.get('followup-state').textContent, /在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作/);
+  const trae = {session_id: 'trae-1', provider: 'trae', status: 'completed'};
+  const send = controls.get('send'), state = controls.get('followup-state');
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, false);
+  assert.equal(send.dataset.mode, 'send');
+  assert.match(state.textContent, /追问将在 TRAE 原对话中执行/);
+  assert.equal(controls.get('model-select').disabled, true);
+  assert.equal(controls.get('effort-select').disabled, true);
+
+  scope.followup = {status: 'completed', confirmation_pending: true};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, true);
+  assert.equal(controls.get('confirmation-review').hidden, false);
+  scope.followup = {status: 'waiting_session', notice: '等待原生通道投递'};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, true);
+  assert.equal(state.textContent, '等待原生通道投递');
+  scope.followup = {status: 'failed', error: '原对话离线'};
+  scope.renderComposer(trae);
+  assert.equal(send.disabled, false);
+  assert.equal(state.textContent, '原对话离线');
+  scope.renderComposer({...trae, status: 'running'});
+  assert.equal(send.dataset.mode, 'interrupt');
+  assert.equal(send.disabled, false);
+  assert.equal(send.textContent, '停止');
+  scope.followup = null;
 
   // G16: Question card isOther validation, custom focus, submission, and autoResolutionMs deadline hint
   scope.questionGroups = [{
@@ -1522,4 +1546,90 @@ test('Research route editor enables custom fields and retains persisted options'
   assert.equal(changed, 3);
   assert.deepEqual(normalizeResearchRoute({mode: 'invalid', harness: 'invalid', model: 42, effort: 'invalid'}), defaultResearchRoute());
   assert.equal(normalizeResearchRoute({model: 'a'.repeat(121)}).model.length, 120);
+});
+
+test('About tab renders signed OTA auto-update controls, toggle, check, apply, and HTTPS-only shell installer link', async () => {
+  const {createAboutTab} = await importWebModule('settings/about-tab.js');
+  const {doc} = createMockDocument();
+  let updateState = {
+    ok: true,
+    channel: 'stable',
+    state: 'up_to_date',
+    auto_update_enabled: true,
+    current_version: '1.0.0',
+    latest_version: '1.0.0',
+    ready_to_apply: false,
+    shell_upgrade_required: false,
+    dmg_url: '',
+    latest_notes: '',
+    busy_reason: null,
+    error: null,
+  };
+  const net = makeFakeNet({
+    'GET /api/admin/app-prefs': () => ({auto_open_at_login: true}),
+    'GET /api/admin/health': () => ({runtime: {version: '1.0.0', content_hash: 'abcdef1234567890', license: 'Apache-2.0'}}),
+    'GET /api/admin/update': () => updateState,
+    'PUT /api/admin/update/settings': (req) => {
+      updateState = {...updateState, auto_update_enabled: req.body.auto_update_enabled};
+      return updateState;
+    },
+    'POST /api/admin/update/check': () => {
+      updateState = {
+        ...updateState,
+        state: 'ready_to_apply',
+        latest_version: '1.2.0',
+        latest_notes: '修复多设备协同同步',
+        ready_to_apply: true,
+      };
+      return updateState;
+    },
+    'POST /api/admin/update/apply': () => {
+      updateState = {...updateState, state: 'restarting', ready_to_apply: false};
+      return updateState;
+    },
+  });
+
+  const container = doc.createElement('div');
+  doc.body.append(container);
+  const tab = createAboutTab({net, doc, isRelay: false});
+  await tab.mount(container);
+
+  assert.match(container.textContent, /自动更新（stable）/);
+  assert.match(container.textContent, /已是最新/);
+
+  // Toggle auto-update OFF
+  const toggle = container.querySelector('[data-field="auto-update-enabled"]');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  toggle.dispatchEvent({type: 'change', target: toggle});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/update/settings' && c.body.auto_update_enabled === false));
+
+  // Trigger manual check -> shows ready_to_apply and apply button
+  container.querySelector('[data-action="check-runtime-update"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(container.textContent, /修复多设备协同同步/);
+  const applyBtn = container.querySelector('[data-action="apply-runtime-update"]');
+  assert.ok(applyBtn);
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/update/apply'));
+  assert.match(container.textContent, /正在重启生效/);
+
+  // Shell upgrade required renders HTTPS link only (rejects javascript: URLs)
+  updateState = {
+    ...updateState,
+    state: 'shell_upgrade_required',
+    shell_upgrade_required: true,
+    shell_version: '1.0.0',
+    min_shell_version: '2.0.0',
+    dmg_url: 'javascript:alert(1)',
+  };
+  await tab.refresh();
+  assert.equal(container.querySelector('[data-action="download-shell-installer"]'), null);
+  updateState = {...updateState, dmg_url: 'https://jofun.net/tower/releases/Tower-2.0.0.dmg'};
+  await tab.refresh();
+  const link = container.querySelector('[data-action="download-shell-installer"]');
+  assert.ok(link);
+  assert.equal(link.getAttribute('href'), 'https://jofun.net/tower/releases/Tower-2.0.0.dmg');
 });

@@ -242,7 +242,16 @@ def _codex_cli_available():
         return False
 
 
-def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='light', allow_aiden_full=False):
+def resolve_gate_target(
+    team_cfg,
+    cwd,
+    *,
+    coordinator_host=None,
+    gate_mode='light',
+    allow_aiden_full=False,
+    session_aiden_degraded=False,
+    exclude_aiden_models=(),
+):
     config = teams.normalize_final_gate((team_cfg or {}).get('final_gate'))
     coordinator = (team_cfg or {}).get('coordinator_role')
     lead = next(
@@ -279,6 +288,8 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='ligh
         default_model=default_model,
         allow_aiden_full=allow_aiden_full,
         route_resolver=getattr(app_server_bridge, 'resolve_aiden_61_route', None),
+        session_degraded=bool(session_aiden_degraded),
+        exclude_models=exclude_aiden_models,
     )
     return {
         'host': host,
@@ -401,9 +412,11 @@ def classify_gate_mode(team_cfg, turn_ctx):
 
 def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
     """Return the binary final gate mode (`'skip'` or `'light'`) and selection reason."""
+    ctx = turn_ctx or {}
+    if ctx.get('async_handoff_verified') is True:
+        return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
-    ctx = turn_ctx or {}
     has_delivery_activity = bool(
         ctx.get('has_delivery_activity')
         or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))

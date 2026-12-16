@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from tatai import paths
-from tatai.core.board import Board
+from tatai.core.board import Board, CLIENT_DISCONNECT_ERRORS
 from tatai.web.auth import Principal, authorize_request, header_values, is_page_path, read_auth_enforce, resolve_principal
 from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
@@ -23,6 +23,7 @@ from tatai.web.handlers.followups import FollowupHandlers
 from tatai.web.handlers.peers import PeerHandlers
 from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
+from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.shares import ShareHandlers
 from tatai.web.handlers.teams import TeamHandlers
@@ -91,20 +92,35 @@ class BaseHandler(BaseHTTPRequestHandler):
     def log_message(self, format_string, *args):
         return
 
+    def _close_after_disconnect(self):
+        self.close_connection = True
+        record = getattr(getattr(self, 'server', None), 'record_client_disconnect', None)
+        if callable(record):
+            record()
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except CLIENT_DISCONNECT_ERRORS:
+            self._close_after_disconnect()
+
     def send_bytes(self, status, data, content_type, cache='no-store', extra_headers=None):
-        self.send_response(status)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', cache)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        for header_name, header_value in (extra_headers or {}).items():
-            self.send_header(header_name, header_value)
-        self.end_headers()
-        if getattr(self, 'command', 'GET') != 'HEAD':
-            self.wfile.write(data)
-            flush = getattr(self.wfile, 'flush', None)
-            if callable(flush):
-                flush()
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', cache)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            for header_name, header_value in (extra_headers or {}).items():
+                self.send_header(header_name, header_value)
+            self.end_headers()
+            if getattr(self, 'command', 'GET') != 'HEAD':
+                self.wfile.write(data)
+                flush = getattr(self.wfile, 'flush', None)
+                if callable(flush):
+                    flush()
+        except CLIENT_DISCONNECT_ERRORS:
+            self._close_after_disconnect()
 
     def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
@@ -115,13 +131,16 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.send_bytes(200, data, content_type, cache=cache, extra_headers={**(extra_headers or {}), 'ETag': tag})
 
     def _send_not_modified(self, tag, cache, extra_headers):
-        self.send_response(304)
-        self.send_header('Cache-Control', cache)
-        self.send_header('ETag', tag)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        for header_name, header_value in (extra_headers or {}).items():
-            self.send_header(header_name, header_value)
-        self.end_headers()
+        try:
+            self.send_response(304)
+            self.send_header('Cache-Control', cache)
+            self.send_header('ETag', tag)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            for header_name, header_value in (extra_headers or {}).items():
+                self.send_header(header_name, header_value)
+            self.end_headers()
+        except CLIENT_DISCONNECT_ERRORS:
+            self._close_after_disconnect()
 
     def stream_events(self):
         """Server-sent events: one tiny message whenever the board changes; the browser then fetches.
@@ -248,7 +267,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
-        denied = authorize_request(method, path, principal, self._auth_enforce())
+        schedule_api = path == '/api/schedules' or path.startswith('/api/schedules/')
+        denied = authorize_request(method, path, principal, schedule_api or self._auth_enforce())
         if denied is not None:
             self.send_auth_error(denied)
             return False
@@ -285,7 +305,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

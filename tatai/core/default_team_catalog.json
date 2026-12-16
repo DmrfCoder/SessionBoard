@@ -194,7 +194,7 @@
       "max_revisions": 2,
       "max_role_cycles": 3,
       "stage_budget_minutes": 90,
-      "stage_budget_uncached_tokens": 3500000,
+      "stage_budget_uncached_tokens": 10000000,
       "auto_resume_on_restart": true,
       "final_gate": {
         "enabled": true,
@@ -230,7 +230,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责复杂任务与升级任务的全局架构、接口契约、跨端统筹与最终验收，直到交付。"
+          "prompt": "亲自制定大改方案，统筹接口契约、跨端协作与最终验收，直到交付。"
         },
         {
           "id": "2-2",
@@ -250,7 +250,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责一线首接与任务分流。受委派时按工单权限执行只读规划（mode=\"plan\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。"
+          "prompt": "负责一线答疑、查证和局部小修。受委派时限于局部只读调研（mode=\"research\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。"
         },
         {
           "id": "2-1",

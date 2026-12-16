@@ -1115,3 +1115,134 @@ test('11. Aiden Gemini Neon 24h quota pill splits cleanly from Codex, stays hidd
   assert.match(neonWindows.children[0].textContent, /本地网关未启动/);
   assert.equal(neonWindows.children[1].textContent, '点此同步');
 });
+
+test('Claude high-context & cold-cache watermark, sidebar indicator, and one-click carry-over draft', () => {
+  const nowMs = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const nowSec = nowMs / 1000;
+  const target = makeEl('div', 'detail-usage');
+  const badge = makeEl('span', 'detail-context-usage');
+  const carryBtn = makeEl('button', 'carry-over-btn');
+  carryBtn.hidden = true;
+  const promptEl = makeEl('textarea', 'prompt');
+  promptEl.value = '帮我 commit 并 push';
+
+  const savedPrompts = [];
+  const addedRefs = [];
+  const startedDrafts = [];
+  const toasts = [];
+  const clearedRefKeys = [];
+
+  const heavyColdTask = {
+    session_id: '6184e7b0-7007-4300-8000-000000000001',
+    provider: 'claude',
+    model: 'claude-opus-5-5',
+    status: 'completed',
+    title: '吃饭有谱亲友点菜 UI 审查',
+    project_name: 'jofun_eat',
+    cwd: '/Users/test/jofun_eat',
+    context_tokens: 558000,
+    context_limit: 1000000,
+    compaction_count: 0,
+    last_turn_tokens: 900000,
+    last_activity_at: nowSec - 7200,
+  };
+  const teamHeavyTask = {
+    ...heavyColdTask,
+    session_id: 'e6dbe5a6-cc50-4bf7-8ccd-58cf5cf91624',
+    team: {enabled: true, status: 'idle', roles: []},
+  };
+  const normalTask = {
+    ...heavyColdTask,
+    session_id: '11111111-1111-4111-8111-111111111111',
+    context_tokens: 60000,
+    last_activity_at: nowSec - 120,
+  };
+
+  const els = {
+    'detail-usage': target,
+    'detail-context-usage': badge,
+    'carry-over-btn': carryBtn,
+    'prompt': promptEl,
+  };
+  const scope = {
+    Date,
+    Intl,
+    Math,
+    Set,
+    Array,
+    String,
+    Number,
+    Object,
+    numberFormat: new Intl.NumberFormat('zh-CN'),
+    $: (id) => els[id] || null,
+    selected: heavyColdTask.session_id,
+    tasks: [heavyColdTask, teamHeavyTask, normalTask],
+    draft: null,
+    pendingPhotos: [],
+    DRAFT_HOSTS: ['codex', 'claude', 'antigravity', 'team', 'trae'],
+    isShareGuest: () => false,
+    claudeModelName: (m) => (m === 'claude-opus-5-5' ? 'Opus 5.5' : ''),
+    promptDrafts: {save: (k, v) => savedPrompts.push([k, v])},
+    getActiveSessionRefs: () => [],
+    clearSessionRefsForKey: (k) => clearedRefKeys.push(k),
+    addSessionRef: (item) => { addedRefs.push(item); return true; },
+    startDraft: (preset) => {
+      startedDrafts.push(preset);
+      scope.selected = null;
+      scope.draft = {root: preset.root, scope: '', host: preset.host};
+      promptEl.value = '';
+    },
+    saveOpenDraftPrompt: (d, text) => savedPrompts.push(['new:' + d.root, text]),
+    syncActiveDraftState: () => {},
+    schedulePromptResize: () => {},
+    Tatai: {toast: {show: (msg) => toasts.push(msg)}},
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('usage.js'), scope);
+  vm.runInContext(legacy('task-row.js'), scope);
+  vm.runInContext(legacy('composer.js'), scope);
+
+  // 1. Detail context badge shows danger + cold cache warning even at 55% of 1M window
+  scope.renderDetailUsage(heavyColdTask, nowMs);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, 'context-usage is-danger');
+  assert.equal(badge.textContent, '上下文 558K/1000K (55%) · 已压缩 0 次 · 缓存已冷');
+  assert.match(badge.title, /全量缓存重写/);
+
+  // 2. Warm Claude at 190K shows warning; idle 60m at 130K shows warning + cold cache
+  scope.renderDetailUsage({...heavyColdTask, context_tokens: 190000, last_activity_at: nowSec - 60}, nowMs);
+  assert.equal(badge.className, 'context-usage is-warning');
+  assert.doesNotMatch(badge.textContent, /缓存已冷/);
+
+  scope.renderDetailUsage({...heavyColdTask, context_tokens: 130000, last_activity_at: nowSec - 3600}, nowMs);
+  assert.equal(badge.className, 'context-usage is-warning');
+  assert.match(badge.textContent, /缓存已冷/);
+
+  // 3. Sidebar compactRowUsage shows high context watermark instead of last_turn_tokens
+  assert.equal(scope.compactRowUsage(heavyColdTask), 'Opus 5.5 · 上下文 558K · 已冷');
+  assert.equal(scope.compactRowUsage(normalTask), 'Opus 5.5 · 900K tok');
+
+  // 4. Composer toolbar carry-over button shows on heavy single session, hides on team & normal sessions
+  scope.syncCarryOverButton(heavyColdTask);
+  assert.equal(carryBtn.hidden, false);
+  assert.equal(carryBtn.classList.contains('is-danger'), true);
+  assert.equal(carryBtn.textContent, '缓存已冷 · 新会话接力');
+
+  scope.syncCarryOverButton(teamHeavyTask);
+  assert.equal(carryBtn.hidden, true);
+  scope.syncCarryOverButton(normalTask);
+  assert.equal(carryBtn.hidden, true);
+
+  // 5. Clicking carryOverToFreshSession opens fresh same-project draft, migrates prompt, attaches @session ref
+  scope.selected = heavyColdTask.session_id;
+  scope.draft = null;
+  promptEl.value = '帮我 commit 并 push';
+  assert.equal(scope.carryOverToFreshSession(), true);
+  assert.equal(startedDrafts.length, 1);
+  assert.deepEqual({...startedDrafts[0]}, {root: '/Users/test/jofun_eat', name: 'jofun_eat', host: 'claude', target: null});
+  assert.equal(promptEl.value, '帮我 commit 并 push');
+  assert.equal(addedRefs.length, 1);
+  assert.equal(addedRefs[0].session_id, heavyColdTask.session_id);
+  assert.ok(savedPrompts.some(([k, v]) => k === heavyColdTask.session_id && v === ''));
+  assert.ok(toasts.some((msg) => msg.includes('新开轻量会话')));
+});

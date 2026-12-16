@@ -1,16 +1,53 @@
-// Settings Tab 6: 关于与更新 (M4-1)
-// Displays version, runtime hash, data directory, auto_open_at_login preference,
-// re-open first-run onboarding wizard button, Apache-2.0 license, and E2EE security summary.
+// Settings Tab 6: 关于与更新 (M4-1 + Signed OTA Auto-Update)
+// Displays version, runtime hash, data directory, signed runtime auto-update controls,
+// auto_open_at_login preference, onboarding trigger, Apache-2.0 license, and E2EE summary.
 
-import {createLatestSettingsLoad, fetchAdminHealth, fetchAppPrefs, saveAppPrefs} from './api.js';
+import {
+  applyAdminUpdate,
+  checkAdminUpdate,
+  createLatestSettingsLoad,
+  fetchAdminHealth,
+  fetchAdminUpdate,
+  fetchAppPrefs,
+  saveAdminUpdateSettings,
+  saveAppPrefs,
+} from './api.js';
 import {badge, clear, el, errorMessage, noticeBox} from './dom.js';
+
+function updateStateBadge(update) {
+  if (!update) return {text: '待检查', tone: 'neutral'};
+  switch (update.state) {
+    case 'up_to_date':
+      return {text: '已是最新', tone: 'ok'};
+    case 'checking':
+      return {text: '检查中…', tone: 'info'};
+    case 'downloading':
+      return {text: '下载校验中…', tone: 'info'};
+    case 'waiting_idle':
+      return {text: '等待任务空闲后自动升级', tone: 'warn'};
+    case 'ready_to_apply':
+      return {text: '新版本已就绪', tone: 'info'};
+    case 'restarting':
+      return {text: '正在重启生效…', tone: 'ok'};
+    case 'shell_upgrade_required':
+      return {text: '需更新桌面安装包', tone: 'warn'};
+    case 'unconfigured':
+      return {text: '未配置签名公钥', tone: 'neutral'};
+    case 'error':
+      return {text: '检查失败', tone: 'error'};
+    default:
+      return {text: '待检查', tone: 'neutral'};
+  }
+}
 
 export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) {
   let root = null;
   let runtime = null;
   let prefs = null;
+  let updateStatus = null;
   let loading = false;
   let saving = false;
+  let updateBusy = false;
   let feedback = null;
   let prefsSettledUntil = 0;
   const latestLoad = createLatestSettingsLoad();
@@ -25,13 +62,15 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
     loading = true;
     render();
     try {
-      const [pRes, hRes] = await Promise.all([
+      const [pRes, hRes, uRes] = await Promise.all([
         fetchAppPrefs(net, {signal}),
         fetchAdminHealth(net, {probe: false, signal}),
+        fetchAdminUpdate(net, {signal}).catch(() => ({ok: false, status: 0, data: {}})),
       ]);
       if (!isCurrent()) return;
       if (pRes.ok && Date.now() >= prefsSettledUntil) prefs = pRes.data.app_prefs || pRes.data;
       if (hRes.ok) runtime = hRes.data.runtime || null;
+      if (uRes && uRes.ok && uRes.data && typeof uRes.data === 'object') updateStatus = uRes.data;
     } catch (error) {
       if (isCurrent()) feedback = {text: error.message || '读取应用信息失败', tone: 'error'};
     } finally {
@@ -39,6 +78,87 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
         loading = false;
         render();
       }
+    }
+  }
+
+  async function toggleAutoUpdate(checked) {
+    if (isRelay || updateBusy) return;
+    const previous = updateStatus;
+    updateStatus = {...(updateStatus || {}), auto_update_enabled: Boolean(checked)};
+    updateBusy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await saveAdminUpdateSettings(net, {auto_update_enabled: Boolean(checked)});
+      if (!res.ok) throw new Error(errorMessage(res, '保存自动更新设置失败'));
+      updateStatus = res.data;
+      feedback = {
+        text: checked ? '已开启「空闲时自动静默升级」' : '已切换为手动触发重启升级（仍可随时检查更新）',
+        tone: 'ok',
+      };
+    } catch (error) {
+      updateStatus = previous;
+      feedback = {text: error.message || '保存自动更新设置失败', tone: 'error'};
+    } finally {
+      updateBusy = false;
+      if (feedback) onNotify?.(feedback.text, feedback.tone);
+      render();
+    }
+  }
+
+  async function runCheckUpdate() {
+    if (isRelay || updateBusy) return;
+    updateBusy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await checkAdminUpdate(net);
+      if (!res.ok) throw new Error(errorMessage(res, '检查更新失败'));
+      updateStatus = res.data;
+      if (res.data.state === 'up_to_date') {
+        feedback = {text: '当前已是最新版本', tone: 'ok'};
+      } else if (res.data.state === 'restarting') {
+        feedback = {text: `已切换到 v${res.data.latest_version || ''}，后台服务正在自动重启生效…`, tone: 'ok'};
+      } else if (res.data.state === 'shell_upgrade_required') {
+        feedback = {text: `发现新版本 v${res.data.latest_version || ''}，需要下载新版安装包覆盖安装`, tone: 'warn'};
+      } else if (res.data.state === 'waiting_idle') {
+        feedback = {text: res.data.busy_reason || '新版本已下载校验完成，将在空闲时自动切换升级', tone: 'info'};
+      } else if (res.data.state === 'ready_to_apply') {
+        feedback = {text: `新版本 v${res.data.latest_version || ''} 已下载并验证通过，可随时点击「立即重启升级」`, tone: 'info'};
+      } else if (res.data.error) {
+        feedback = {text: res.data.error, tone: 'error'};
+      }
+    } catch (error) {
+      feedback = {text: error.message || '检查更新失败', tone: 'error'};
+    } finally {
+      updateBusy = false;
+      if (feedback) onNotify?.(feedback.text, feedback.tone);
+      render();
+    }
+  }
+
+  async function runApplyUpdate() {
+    if (isRelay || updateBusy) return;
+    updateBusy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await applyAdminUpdate(net, {force: false});
+      if (res.status === 409) {
+        updateStatus = res.data || updateStatus;
+        feedback = {text: errorMessage(res, '当前仍有运行中的会话任务，待空闲后将自动升级'), tone: 'warn'};
+      } else if (!res.ok) {
+        throw new Error(errorMessage(res, '触发重启升级失败'));
+      } else {
+        updateStatus = res.data;
+        feedback = {text: '正在切换到新版本并重启后台服务，数秒后自动恢复连接…', tone: 'ok'};
+      }
+    } catch (error) {
+      feedback = {text: error.message || '触发重启升级失败', tone: 'error'};
+    } finally {
+      updateBusy = false;
+      if (feedback) onNotify?.(feedback.text, feedback.tone);
+      render();
     }
   }
 
@@ -116,6 +236,95 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
     );
 
     if (!isRelay) {
+      const uBadge = updateStateBadge(updateStatus);
+      const autoUpdateOn = updateStatus ? Boolean(updateStatus.auto_update_enabled) : true;
+      const dmgHref = updateStatus?.dmg_url && /^https:\/\//i.test(updateStatus.dmg_url) ? updateStatus.dmg_url : '';
+      root.append(
+        el(
+          doc,
+          'div',
+          {className: 'cn-card', dataset: {section: 'about-update'}},
+          el(
+            doc,
+            'div',
+            {className: 'cn-card-head'},
+            el(
+              doc,
+              'div',
+              {className: 'cn-card-title-group'},
+              el(doc, 'h4', {className: 'cn-card-title', text: '自动更新（stable）'}),
+              badge(doc, uBadge.text, uBadge.tone),
+              updateStatus?.latest_version
+                ? badge(doc, `最新 v${updateStatus.latest_version}`, 'neutral')
+                : null,
+            ),
+          ),
+          el(
+            doc,
+            'label',
+            {className: 'cn-check-row', attrs: {'aria-busy': String(updateBusy)}},
+            el(doc, 'input', {
+              type: 'checkbox',
+              checked: autoUpdateOn,
+              disabled: updateBusy,
+              dataset: {field: 'auto-update-enabled'},
+              on: {change: (e) => toggleAutoUpdate(e.target.checked)},
+            }),
+            el(doc, 'span', {text: '后台静默下载新版本，并在无在途会话任务时自动切换重启'}),
+          ),
+          el(doc, 'p', {
+            className: 'cn-muted',
+            text: '运行时更新包均经 Ed25519 数字签名与 SHA-256 双重校验；仅当没有多 Agent 编队或进行中会话时自动重启生效，启动异常自动回滚上一版本。',
+          }),
+          updateStatus?.busy_reason
+            ? noticeBox(doc, updateStatus.busy_reason, 'info')
+            : null,
+          updateStatus?.error && updateStatus.state === 'error'
+            ? noticeBox(doc, updateStatus.error, 'error')
+            : null,
+          updateStatus?.latest_notes
+            ? el(doc, 'p', {className: 'cn-muted', text: `更新说明：${updateStatus.latest_notes}`})
+            : null,
+          updateStatus?.shell_upgrade_required
+            ? noticeBox(
+                doc,
+                `当前桌面壳版本（${updateStatus.shell_version || '未知'}）低于新版本要求（v${updateStatus.min_shell_version || ''}），请下载最新安装包覆盖安装。`,
+                'warn',
+              )
+            : null,
+          el(
+            doc,
+            'div',
+            {className: 'cn-btn-row'},
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-secondary',
+              text: updateBusy ? '处理中…' : '立即检查更新',
+              disabled: updateBusy,
+              dataset: {action: 'check-runtime-update'},
+              on: {click: () => runCheckUpdate()},
+            }),
+            updateStatus?.ready_to_apply
+              ? el(doc, 'button', {
+                  type: 'button',
+                  className: 'cn-btn cn-btn-primary',
+                  text: '立即重启升级',
+                  disabled: updateBusy,
+                  dataset: {action: 'apply-runtime-update'},
+                  on: {click: () => runApplyUpdate()},
+                })
+              : null,
+            updateStatus?.shell_upgrade_required && dmgHref
+              ? el(doc, 'a', {
+                  className: 'cn-btn cn-btn-primary',
+                  text: '下载最新安装包',
+                  attrs: {href: dmgHref, target: '_blank', rel: 'noopener noreferrer'},
+                  dataset: {action: 'download-shell-installer'},
+                })
+              : null,
+          ),
+        ),
+      );
       root.append(
         el(
           doc,

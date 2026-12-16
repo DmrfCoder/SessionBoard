@@ -94,6 +94,17 @@ test('unknown native module version refuses execution', async t => {
   assert.equal(f.calls.length,0);
 });
 
+test('missing native chunk reports a version change and keeps the relay offline', async t => {
+  const f = fixture(t);
+  fs.unlinkSync(path.join(f.root,'fixture.mjs'));
+  const error = 'TRAE native command version changed; revalidation required';
+  const health = await f.relay.handle({...f.msg,method:'health'});
+  assert.equal(health.ready,false);
+  assert.equal(health.error,error);
+  assert.deepEqual(await f.relay.handle(f.msg),{notSent:true,offline:true,error});
+  assert.equal(f.calls.length,0);
+});
+
 test('builtin default Agent has null persisted ID and retains its original model selection', async t => {
   const f = fixture(t);
   const execute = f.commands.executeCommand;

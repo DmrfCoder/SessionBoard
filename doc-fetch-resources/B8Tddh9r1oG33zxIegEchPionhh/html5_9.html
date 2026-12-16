@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="Gemini 4 Argon 三维魔方原始作品预览；完整源码内嵌">
+
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 魔方模拟器</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #1a1a1a;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: white;
+            user-select: none;
+        }
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+            display: block;
+        }
+        #ui-container {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+        }
+        h1 {
+            margin: 0 0 10px 0;
+            font-size: 24px;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+        }
+        .main-controls {
+            pointer-events: auto;
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        button {
+            background: #4CAF50;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            font-size: 16px;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: background 0.2s, transform 0.1s;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        button:hover { background: #45a049; }
+        button:active { transform: scale(0.95); }
+        button:disabled { background: #555; cursor: not-allowed; }
+        
+        #btn-scramble { background: #ff9800; }
+        #btn-scramble:hover { background: #e68a00; }
+        
+        #btn-solve { background: #2196F3; }
+        #btn-solve:hover { background: #0b7dda; }
+
+        .manual-controls {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            padding: 15px;
+            border-radius: 10px;
+            display: grid;
+            grid-template-columns: repeat(6, 1fr);
+            gap: 8px;
+            pointer-events: auto;
+        }
+        .manual-controls button {
+            background: rgba(255, 255, 255, 0.2);
+            padding: 8px 12px;
+            font-size: 14px;
+            font-weight: bold;
+        }
+        .manual-controls button:hover {
+            background: rgba(255, 255, 255, 0.4);
+        }
+        .instructions {
+            font-size: 12px;
+            color: #aaa;
+            margin-top: 5px;
+            max-width: 250px;
+            line-height: 1.5;
+        }
+    </style>
+    <!-- 引入 Three.js 和 OrbitControls -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <div id="ui-container">
+        <h1>3D 魔方</h1>
+        <div class="main-controls">
+            <button id="btn-scramble" onclick="scrambleCube()">随机打乱</button>
+            <button id="btn-solve" onclick="solveCube()">自动还原</button>
+        </div>
+        <div class="instructions">
+            <b>操作说明：</b><br>
+            1. 鼠标左键/右键拖拽可旋转视角。<br>
+            2. 使用底部按钮进行手动旋转。<br>
+            3. (U:上, D:下, L:左, R:右, F:前, B:后，带 ' 为逆时针)
+        </div>
+    </div>
+
+    <div class="manual-controls">
+        <!-- 顺时针 -->
+        <button onclick="manualMove('U')">U (上)</button>
+        <button onclick="manualMove('D')">D (下)</button>
+        <button onclick="manualMove('L')">L (左)</button>
+        <button onclick="manualMove('R')">R (右)</button>
+        <button onclick="manualMove('F')">F (前)</button>
+        <button onclick="manualMove('B')">B (后)</button>
+        <!-- 逆时针 -->
+        <button onclick="manualMove('U\'')">U' (上逆)</button>
+        <button onclick="manualMove('D\'')">D' (下逆)</button>
+        <button onclick="manualMove('L\'')">L' (左逆)</button>
+        <button onclick="manualMove('R\'')">R' (右逆)</button>
+        <button onclick="manualMove('F\'')">F' (前逆)</button>
+        <button onclick="manualMove('B\'')">B' (后逆)</button>
+    </div>
+
+    <script>
+        // --- 初始化 Three.js 场景 ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        container.appendChild(renderer.domElement);
+
+        // 控制器
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enablePan = false;
+        controls.minDistance = 5;
+        controls.maxDistance = 20;
+        camera.position.set(6, 5, 8);
+        controls.update();
+
+        // 灯光
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+        dirLight.position.set(10, 20, 10);
+        scene.add(dirLight);
+
+        // --- 创建魔方 ---
+        const cubes = [];
+        const cubeSize = 1;
+        const spacing = 0.02; // 块之间的间隙（通过黑色边框纹理实现更好，这里直接缩小一点几何体）
+        
+        // 魔方标准配色 (右, 左, 上, 下, 前, 后)
+        const colors = [
+            0xb90000, // 右 - 红 (R)
+            0xff5900, // 左 - 橙 (L)
+            0xffffff, // 上 - 白 (U)
+            0xffd500, // 下 - 黄 (D)
+            0x009b48, // 前 - 绿 (F)
+            0x0045ad  // 后 - 蓝 (B)
+        ];
+
+        // 创建带黑边的材质
+        function createFaceMaterial(color) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 128;
+            canvas.height = 128;
+            const ctx = canvas.getContext('2d');
+            
+            // 黑色背景（边框）
+            ctx.fillStyle = '#111111';
+            ctx.fillRect(0, 0, 128, 128);
+            
+            // 颜色块（圆角矩形）
+            ctx.fillStyle = '#' + color.toString(16).padStart(6, '0');
+            const pad = 10;
+            ctx.beginPath();
+            ctx.roundRect(pad, pad, 128 - pad*2, 128 - pad*2, 15);
+            ctx.fill();
+
+            const texture = new THREE.CanvasTexture(canvas);
+            return new THREE.MeshLambertMaterial({ map: texture });
+        }
+
+        const baseMaterials = colors.map(c => createFaceMaterial(c));
+        const insideMaterial = new THREE.MeshLambertMaterial({ color: 0x111111 });
+
+        // 生成 27 个小方块
+        const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+        for (let x = -1; x <= 1; x++) {
+            for (let y = -1; y <= 1; y++) {
+                for (let z = -1; z <= 1; z++) {
+                    // 只有外部的面才上色，内部的面是黑色
+                    const materials = [
+                        x === 1 ? baseMaterials[0] : insideMaterial,
+                        x === -1 ? baseMaterials[1] : insideMaterial,
+                        y === 1 ? baseMaterials[2] : insideMaterial,
+                        y === -1 ? baseMaterials[3] : insideMaterial,
+                        z === 1 ? baseMaterials[4] : insideMaterial,
+                        z === -1 ? baseMaterials[5] : insideMaterial,
+                    ];
+
+                    const cube = new THREE.Mesh(geometry, materials);
+                    cube.position.set(x, y, z);
+                    scene.add(cube);
+                    cubes.push(cube);
+                }
+            }
+        }
+
+        // --- 魔方旋转逻辑 ---
+        let isAnimating = false;
+        const moveQueue = [];     // 待执行的动作队列
+        const moveHistory = [];   // 历史动作记录（用于还原）
+        const pivot = new THREE.Object3D(); // 用于旋转的辅助轴
+        scene.add(pivot);
+
+        // 定义动作参数 (旋转轴, 层坐标, 旋转方向)
+        // 注意：方向是根据右手定则确定的，确保符合魔方标准符号(U,D,L,R,F,B)
+        const MOVE_DEFS = {
+            'R':  { axis: 'x', layer:  1, dir: -1 },
+            'R\'':{ axis: 'x', layer:  1, dir:  1 },
+            'L':  { axis: 'x', layer: -1, dir:  1 },
+            'L\'':{ axis: 'x', layer: -1, dir: -1 },
+            'U':  { axis: 'y', layer:  1, dir: -1 },
+            'U\'':{ axis: 'y', layer:  1, dir:  1 },
+            'D':  { axis: 'y', layer: -1, dir:  1 },
+            'D\'':{ axis: 'y', layer: -1, dir: -1 },
+            'F':  { axis: 'z', layer:  1, dir: -1 },
+            'F\'':{ axis: 'z', layer:  1, dir:  1 },
+            'B':  { axis: 'z', layer: -1, dir:  1 },
+            'B\'':{ axis: 'z', layer: -1, dir: -1 }
+        };
+
+        // 获取反向动作
+        function getInverseMove(move) {
+            return move.includes("'") ? move.replace("'", "") : move + "'";
+        }
+
+        // 将动作加入队列并记录历史
+        function queueMove(moveStr, record = true, speed = 300) {
+            moveQueue.push({ moveStr, record, speed });
+            processQueue();
+        }
+
+        // 处理动作队列
+        function processQueue() {
+            if (isAnimating || moveQueue.length === 0) return;
+            
+            const currentTask = moveQueue.shift();
+            const def = MOVE_DEFS[currentTask.moveStr];
+            
+            if (currentTask.record) {
+                moveHistory.push(currentTask.moveStr);
+                optimizeHistory(); // 实时优化历史记录
+            }
+
+            animateRotation(def.axis, def.layer, def.dir, currentTask.speed);
+        }
+
+        // 优化历史记录 (例如：R 和 R' 抵消，3个 R 变成 1个 R')
+        function optimizeHistory() {
+            if (moveHistory.length < 2) return;
+            const last = moveHistory[moveHistory.length - 1];
+            const prev = moveHistory[moveHistory.length - 2];
+
+            // 互为逆运算，直接抵消
+            if (last === getInverseMove(prev)) {
+                moveHistory.pop();
+                moveHistory.pop();
+                return;
+            }
+
+            // 连续三次相同操作 = 一次逆操作
+            if (moveHistory.length >= 3) {
+                const prev2 = moveHistory[moveHistory.length - 3];
+                if (last === prev && prev === prev2) {
+                    moveHistory.pop();
+                    moveHistory.pop();
+                    moveHistory.pop();
+                    moveHistory.push(getInverseMove(last));
+                }
+            }
+        }
+
+        // 执行旋转动画
+        function animateRotation(axis, layer, dir, duration) {
+            isAnimating = true;
+
+            // 1. 找出需要旋转的方块
+            const activeCubes = cubes.filter(c => Math.round(c.position[axis]) === layer);
+
+            // 2. 重置枢轴并附加方块
+            pivot.rotation.set(0, 0, 0);
+            pivot.position.set(0, 0, 0);
+            activeCubes.forEach(c => pivot.attach(c));
+
+            const startTime = performance.now();
+            const targetAngle = (Math.PI / 2) * dir;
+
+            function step(currentTime) {
+                const elapsed = currentTime - startTime;
+                const progress = Math.min(elapsed / duration, 1);
+                
+                // 使用缓动函数让动画更平滑 (easeInOutQuad)
+                const ease = progress < 0.5 ? 2 * progress * progress : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+                
+                pivot.rotation[axis] = targetAngle * ease;
+
+                if (progress < 1) {
+                    requestAnimationFrame(step);
+                } else {
+                    // 动画结束，强制对齐到精确角度
+                    pivot.rotation[axis] = targetAngle;
+                    pivot.updateMatrixWorld();
+
+                    // 3. 将方块从枢轴脱离，放回主场景，并修正浮点数精度问题
+                    activeCubes.forEach(c => {
+                        scene.attach(c);
+                        c.position.x = Math.round(c.position.x);
+                        c.position.y = Math.round(c.position.y);
+                        c.position.z = Math.round(c.position.z);
+                        
+                        // 修正旋转角度精度
+                        c.rotation.x = Math.round(c.rotation.x / (Math.PI/2)) * (Math.PI/2);
+                        c.rotation.y = Math.round(c.rotation.y / (Math.PI/2)) * (Math.PI/2);
+                        c.rotation.z = Math.round(c.rotation.z / (Math.PI/2)) * (Math.PI/2);
+                        c.updateMatrixWorld();
+                    });
+
+                    isAnimating = false;
+                    processQueue(); // 继续下一个动作
+                }
+            }
+
+            requestAnimationFrame(step);
+        }
+
+        // --- 用户交互接口 ---
+
+        // 手动单步旋转
+        function manualMove(moveStr) {
+            // 如果队列太长（比如正在打乱），则忽略手动输入
+            if (moveQueue.length > 2) return; 
+            queueMove(moveStr, true, 250);
+        }
+
+        // 随机打乱
+        function scrambleCube() {
+            if (isAnimating || moveQueue.length > 0) return;
+            
+            const allMoves = Object.keys(MOVE_DEFS);
+            const scrambleLength = 20;
+            let lastAxis = '';
+
+            for (let i = 0; i < scrambleLength; i++) {
+                let randomMove;
+                let axis;
+                // 避免连续在同一个轴上产生无意义的反方向旋转
+                do {
+                    randomMove = allMoves[Math.floor(Math.random() * allMoves.length)];
+                    axis = MOVE_DEFS[randomMove].axis;
+                } while (axis === lastAxis);
+                
+                lastAxis = axis;
+                queueMove(randomMove, true, 100); // 打乱速度稍快
+            }
+        }
+
+        // 自动求解（逆序回放）
+        function solveCube() {
+            if (isAnimating || moveQueue.length > 0 || moveHistory.length === 0) return;
+
+            // 复制并清空历史
+            const historyToSolve = [...moveHistory];
+            moveHistory.length = 0; 
+
+            // 逆序推入反向动作
+            while (historyToSolve.length > 0) {
+                const lastMove = historyToSolve.pop();
+                const inverseMove = getInverseMove(lastMove);
+                queueMove(inverseMove, false, 150); // 还原时不记录历史
+            }
+        }
+
+        // --- 渲染循环与窗口自适应 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>

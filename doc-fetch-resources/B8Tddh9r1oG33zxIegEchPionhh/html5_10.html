@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="viewport">
+<meta name="description" content="GPT 6 Astra 三维魔方原始作品预览；完整源码内嵌">
+
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D 魔方实验室</title>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    :root {
+      color-scheme: dark;
+      font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      color: #ecf0ff;
+      background:
+        radial-gradient(ellipse at 50% 35%, #202b4a 0%, transparent 55%),
+        #0b1020;
+    }
+
+    .app {
+      max-width: 1100px;
+      margin: auto;
+      padding: 30px 24px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .eyebrow {
+      color: #879aff;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 3px;
+    }
+
+    h1 {
+      margin: 8px 0;
+      font-size: clamp(24px, 4vw, 34px);
+      letter-spacing: -1px;
+    }
+
+    .subtitle, .hint {
+      color: #929eb8;
+      font-size: 13px;
+      line-height: 1.7;
+    }
+
+    .badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 13px;
+      border: 1px solid #ffffff14;
+      border-radius: 30px;
+      background: #ffffff05;
+      white-space: nowrap;
+      font-size: 12px;
+      color: #b5c0d8;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      background: #5de0ae;
+      border-radius: 50%;
+      box-shadow: 0 0 12px #5de0ae66;
+    }
+
+    .stage {
+      position: relative;
+      height: clamp(340px, 56vh, 590px);
+      margin: 22px 0 0;
+      overflow: hidden;
+      border: 1px solid #ffffff0d;
+      border-radius: 24px;
+      background: linear-gradient(140deg, #ffffff04, #ffffff00);
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+
+    .stage-label {
+      position: absolute;
+      top: 20px;
+      left: 22px;
+      color: #71819e;
+      font-size: 11px;
+      letter-spacing: 2px;
+      pointer-events: none;
+    }
+
+    .stage-bottom {
+      position: absolute;
+      bottom: 18px;
+      left: 22px;
+      right: 22px;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      color: #94a3c0;
+      font-size: 12px;
+      pointer-events: none;
+    }
+
+    .panel {
+      position: relative;
+      margin: 16px auto 0;
+      padding: 22px;
+      border: 1px solid #ffffff10;
+      border-radius: 20px;
+      background: #141c30cc;
+    }
+
+    .actions {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    button {
+      border: 1px solid #ffffff16;
+      border-radius: 11px;
+      padding: 12px 20px;
+      background: #ffffff06;
+      color: #e8edff;
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+      transition: background .18s, transform .18s, opacity .18s;
+      user-select: none;
+    }
+
+    button:hover:not(:disabled) {
+      background: #ffffff12;
+      transform: translateY(-1px);
+    }
+
+    button:focus-visible {
+      outline: 2px solid #98a7ff;
+      outline-offset: 3px;
+    }
+
+    button:disabled {
+      opacity: .35;
+      cursor: not-allowed;
+    }
+
+    .primary {
+      background: #7484ff;
+      border-color: #94a0ff;
+      color: #fff;
+      box-shadow: 0 6px 22px #5267ff22;
+    }
+
+    .primary:hover:not(:disabled) { background: #8795ff; }
+
+    .secondary {
+      color: #84e2bc;
+      background: #49c99512;
+      border-color: #49c99530;
+    }
+
+    .secondary:hover:not(:disabled) { background: #49c99525; }
+
+    .divider {
+      height: 1px;
+      background: #ffffff09;
+      margin: 20px 0;
+    }
+
+    .face-heading {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: #9caac6;
+    }
+
+    .face-heading span:last-child { color: #6e7c97; }
+
+    .faces {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 10px;
+    }
+
+    .face-pair {
+      display: flex;
+      overflow: hidden;
+      border-radius: 9px;
+      border: 1px solid #ffffff12;
+    }
+
+    .face-pair button {
+      flex: 1;
+      min-width: 0;
+      padding: 11px 0;
+      border: 0;
+      border-radius: 0;
+      font-family: ui-monospace, monospace;
+      font-weight: 600;
+    }
+
+    .face-pair button + button { border-left: 1px solid #ffffff0d; }
+
+    .hint { text-align: center; margin: 17px 0 0; }
+
+    @media (max-width: 600px) {
+      .app { padding: 22px 14px; }
+      .badge { display: none; }
+      .panel { padding: 17px 14px; }
+      .faces { grid-template-columns: repeat(3, 1fr); }
+      .actions { gap: 8px; }
+      .actions button { padding: 12px 15px; }
+      .stage-bottom { font-size: 11px; left: 14px; right: 14px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      button { transition: none; }
+    }
+  </style>
+</head>
+
+<body>
+  <main class="app">
+    <header>
+      <div>
+        <div class="eyebrow">INTERACTIVE PLAYGROUND</div>
+        <h1>魔方实验室</h1>
+        <div class="subtitle">转动、探索，让每一种颜色回到原位。</div>
+      </div>
+      <div class="badge"><span class="dot"></span>3 × 3 经典魔方</div>
+    </header>
+
+    <section class="stage" id="stage" aria-label="交互式 3D 魔方">
+      <div class="stage-label">CUBE / 01</div>
+      <canvas id="canvas" aria-label="拖动色块拧动魔方；也可使用下方按钮"></canvas>
+      <div class="stage-bottom">
+        <span id="status" role="status" aria-live="polite">已还原 · 开始你的挑战</span>
+        <span id="count">操作 0 次</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="actions">
+        <button id="scramble" class="primary">⤨ 随机打乱</button>
+        <button id="solve" class="secondary" disabled>✦ 自动还原</button>
+        <button id="view">↺ 重置视角</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="face-heading">
+        <span>手动转动</span>
+        <span>正视该面：字母顺时针，′ 逆时针</span>
+      </div>
+      <div class="faces" id="faces"></div>
+    </section>
+
+    <p class="hint">
+      拖动色块拧动 · 拖动空白处 / 右键旋转视角 · 滚轮缩放<br>
+      自动还原基于本次操作记录，支持手动打乱后还原。
+    </p>
+  </main>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas');
+    const stage = $('stage');
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
+    const initialCamera = new THREE.Vector3(6.8, 5.4, 8.3);
+    camera.position.copy(initialCamera);
+
+    const renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      alpha: true
+    });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setClearColor(0x000000, 0);
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.09;
+    controls.enablePan = false;
+    controls.minDistance = 6;
+    controls.maxDistance = 17;
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE
+    };
+    controls.update();
+
+    scene.add(new THREE.HemisphereLight(0xddeaff, 0x37405b, 3));
+
+    const keyLight = new THREE.DirectionalLight(0xffffff, 4);
+    keyLight.position.set(4, 7, 6);
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0xa9baff, 2);
+    fillLight.position.set(-5, 2, -4);
+    scene.add(fillLight);
+
+    const cube = new THREE.Group();
+    scene.add(cube);
+
+    const axes = {
+      x: new THREE.Vector3(1, 0, 0),
+      y: new THREE.Vector3(0, 1, 0),
+      z: new THREE.Vector3(0, 0, 1)
+    };
+
+    const faceDefinitions = [
+      { name: 'R', axis: 'x', layer:  1, color: 0xf04b58, title: '右面' },
+      { name: 'L', axis: 'x', layer: -1, color: 0xff963b, title: '左面' },
+      { name: 'U', axis: 'y', layer:  1, color: 0xf3f6ff, title: '上面' },
+      { name: 'D', axis: 'y', layer: -1, color: 0xffd447, title: '下面' },
+      { name: 'F', axis: 'z', layer:  1, color: 0x39d99d, title: '前面' },
+      { name: 'B', axis: 'z', layer: -1, color: 0x408dff, title: '后面' }
+    ];
+
+    const cubies = [];
+    const stickers = [];
+
+    const bodyGeometry = new THREE.BoxGeometry(0.955, 0.955, 0.955);
+    const bodyMaterial = new THREE.MeshStandardMaterial({
+      color: 0x101626,
+      roughness: 0.36,
+      metalness: 0.12
+    });
+
+    // 圆角色块，避免相邻色块连成一整片。
+    function roundedSquare(size, radius) {
+      const s = new THREE.Shape();
+      const h = size / 2;
+      s.moveTo(-h + radius, -h);
+      s.lineTo(h - radius, -h);
+      s.quadraticCurveTo(h, -h, h, -h + radius);
+      s.lineTo(h, h - radius);
+      s.quadraticCurveTo(h, h, h - radius, h);
+      s.lineTo(-h + radius, h);
+      s.quadraticCurveTo(-h, h, -h, h - radius);
+      s.lineTo(-h, -h + radius);
+      s.quadraticCurveTo(-h, -h, -h + radius, -h);
+      return new THREE.ShapeGeometry(s);
+    }
+
+    const stickerGeometry = roundedSquare(0.835, 0.075);
+    const stickerMaterials = faceDefinitions.map(face =>
+      new THREE.MeshStandardMaterial({
+        color: face.color,
+        roughness: 0.3,
+        metalness: 0.03
+      })
+    );
+
+    for (let x = -1; x <= 1; x++) {
+      for (let y = -1; y <= 1; y++) {
+        for (let z = -1; z <= 1; z++) {
+          if (x === 0 && y === 0 && z === 0) continue;
+
+          const cubie = new THREE.Group();
+          cubie.position.set(x, y, z);
+          cubie.userData.grid = new THREE.Vector3(x, y, z);
+          cubie.add(new THREE.Mesh(bodyGeometry, bodyMaterial));
+
+          faceDefinitions.forEach((face, index) => {
+            if (cubie.position[face.axis] !== face.layer) return;
+
+            const normal = axes[face.axis].clone().multiplyScalar(face.layer);
+            const sticker = new THREE.Mesh(
+              stickerGeometry,
+              stickerMaterials[index]
+            );
+            sticker.position.copy(normal).multiplyScalar(0.481);
+            sticker.quaternion.setFromUnitVectors(
+              new THREE.Vector3(0, 0, 1),
+              normal
+            );
+            sticker.userData.cubie = cubie;
+            sticker.userData.color = index;
+
+            cubie.add(sticker);
+            stickers.push(sticker);
+          });
+
+          cube.add(cubie);
+          cubies.push(cubie);
+        }
+      }
+    }
+
+    let busy = false;
+    let operationCount = 0;
+    let history = [];
+    let activeTurn = null;
+    let gesture = null;
+
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function normalizedTurn(n) {
+      n = ((n % 4) + 4) % 4;
+      return n === 3 ? -1 : n;
+    }
+
+    // 仅合并相邻的同层转动，不改变实际操作顺序。
+    function recordMove(move) {
+      const last = history.at(-1);
+
+      if (last && last.axis === move.axis && last.layer === move.layer) {
+        last.turns = normalizedTurn(last.turns + move.turns);
+        if (!last.turns) history.pop();
+      } else {
+        const turns = normalizedTurn(move.turns);
+        if (turns) history.push({ ...move, turns });
+      }
+    }
+
+    // 按六个面是否分别为同色判断，不依赖历史是否为空。
+    function isSolved() {
+      cube.updateMatrixWorld(true);
+      const colorsByFace = new Map();
+
+      for (const sticker of stickers) {
+        const normal = new THREE.Vector3(0, 0, 1)
+          .transformDirection(sticker.matrixWorld);
+
+        const axis = ['x', 'y', 'z'].reduce((a, b) =>
+          Math.abs(normal[a]) > Math.abs(normal[b]) ? a : b
+        );
+        const key = axis + Math.sign(normal[axis]);
+        const color = sticker.userData.color;
+
+        if (!colorsByFace.has(key)) colorsByFace.set(key, color);
+        else if (colorsByFace.get(key) !== color) return false;
+      }
+
+      return true;
+    }
+
+    function refreshUI(message) {
+      const solved = !busy && isSolved();
+
+      // 若用户自己完成还原，就以这个已还原状态为新的记录起点。
+      if (solved) history = [];
+
+      $('scramble').disabled = busy;
+      $('solve').disabled = busy || solved || history.length === 0;
+      document.querySelectorAll('[data-face]').forEach(button => {
+        button.disabled = busy;
+      });
+
+      $('count').textContent = `操作 ${operationCount} 次`;
+      $('status').textContent = message || (
+        solved ? '已还原 · 每一面都归位了' : '自由探索 · 试着还原魔方'
+      );
+    }
+
+    function animateMove(move, duration) {
+      return new Promise(resolve => {
+        const pivot = new THREE.Group();
+        cube.add(pivot);
+        cube.updateMatrixWorld(true);
+
+        const selected = cubies.filter(cubie =>
+          cubie.userData.grid[move.axis] === move.layer
+        );
+
+        selected.forEach(cubie => pivot.attach(cubie));
+
+        activeTurn = {
+          move,
+          pivot,
+          selected,
+          start: performance.now(),
+          duration: reduceMotion ? 1 : duration,
+          resolve
+        };
+      });
+    }
+
+    async function runMoves(moves, label, duration = 220) {
+      if (busy || gesture || moves.length === 0) return;
+      busy = true;
+      refreshUI(label);
+
+      for (let i = 0; i < moves.length; i++) {
+        $('status').textContent = `${label} ${i + 1} / ${moves.length}`;
+        await animateMove(moves[i], duration);
+        recordMove(moves[i]);
+        operationCount++;
+        $('count').textContent = `操作 ${operationCount} 次`;
+      }
+
+      busy = false;
+      refreshUI();
+    }
+
+    function finishTurn(turn) {
+      turn.pivot.rotation[turn.move.axis] = turn.move.turns * Math.PI / 2;
+      turn.pivot.updateMatrixWorld(true);
+
+      for (const cubie of turn.selected) {
+        cube.attach(cubie);
+
+        // 每次转动后吸附回整数网格，避免浮点位置误差累积。
+        cubie.position.set(
+          Math.round(cubie.position.x),
+          Math.round(cubie.position.y),
+          Math.round(cubie.position.z)
+        );
+        cubie.userData.grid.copy(cubie.position);
+        cubie.quaternion.normalize();
+        cubie.updateMatrix();
+      }
+
+      cube.remove(turn.pivot);
+      activeTurn = null;
+      turn.resolve();
+    }
+
+    for (const name of ['U', 'D', 'L', 'R', 'F', 'B']) {
+      const face = faceDefinitions.find(item => item.name === name);
+      const pair = document.createElement('div');
+      pair.className = 'face-pair';
+
+      for (const inverse of [false, true]) {
+        const button = document.createElement('button');
+        button.textContent = name + (inverse ? '′' : '');
+        button.dataset.face = name;
+        button.title = `${face.title}${inverse ? '逆' : '顺'}时针 90°`;
+        button.setAttribute('aria-label', button.title);
+        button.addEventListener('click', () => {
+          runMoves([{
+            axis: face.axis,
+            layer: face.layer,
+            turns: -face.layer * (inverse ? -1 : 1)
+          }], '转动中');
+        });
+        pair.appendChild(button);
+      }
+
+      $('faces').appendChild(pair);
+    }
+
+    $('scramble').addEventListener('click', () => {
+      const moves = [];
+      let previousAxis = '';
+
+      for (let i = 0; i < 25; i++) {
+        // 相邻步骤避开同轴，减少简单抵消。
+        const candidates = faceDefinitions.filter(f => f.axis !== previousAxis);
+        const face = candidates[Math.floor(Math.random() * candidates.length)];
+        previousAxis = face.axis;
+
+        moves.push({
+          axis: face.axis,
+          layer: face.layer,
+          turns: Math.random() < 0.5 ? 1 : -1
+        });
+      }
+
+      runMoves(moves, '正在打乱', 105);
+    });
+
+    $('solve').addEventListener('click', () => {
+      const solution = history
+        .slice()
+        .reverse()
+        .map(move => ({ ...move, turns: -move.turns }));
+
+      runMoves(solution, '正在自动还原', 145);
+    });
+
+    $('view').addEventListener('click', () => {
+      controls.reset();
+      camera.position.copy(initialCamera);
+      controls.target.set(0, 0, 0);
+      controls.update();
+    });
+
+    // 手势：在色块上开始拖动时，由魔方接管；空白处交给 OrbitControls。
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    function pickSticker(event) {
+      const rect = canvas.getBoundingClientRect();
+      pointer.set(
+        ((event.clientX - rect.left) / rect.width) * 2 - 1,
+        -((event.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      scene.updateMatrixWorld(true);
+      raycaster.setFromCamera(pointer, camera);
+      return raycaster.intersectObjects(stickers, false)[0];
+    }
+
+    canvas.addEventListener('contextmenu', event => event.preventDefault());
+
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || gesture) return;
+
+      const hit = pickSticker(event);
+      if (!hit) return;
+
+      // 即使正在播放动画，也不要让色块拖动变成视角旋转。
+      event.stopImmediatePropagation();
+      if (busy) return;
+
+      controls.enabled = false;
+      canvas.setPointerCapture(event.pointerId);
+
+      const normal = new THREE.Vector3(0, 0, 1)
+        .transformDirection(hit.object.matrixWorld);
+
+      gesture = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        point: hit.point.clone(),
+        normal,
+        cubie: hit.object.userData.cubie
+      };
+
+      canvas.style.cursor = 'grabbing';
+    }, true);
+
+    function projectToScreen(point) {
+      const rect = canvas.getBoundingClientRect();
+      const projected = point.clone().project(camera);
+      return new THREE.Vector2(
+        (projected.x + 1) * rect.width / 2,
+        (-projected.y + 1) * rect.height / 2
+      );
+    }
+
+    function endGesture(event, cancelled = false) {
+      if (!gesture || gesture.id !== event.pointerId) return;
+
+      const start = gesture;
+      gesture = null;
+      controls.enabled = true;
+      canvas.style.cursor = '';
+
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+
+      if (cancelled || busy) return;
+
+      const drag = new THREE.Vector2(
+        event.clientX - start.x,
+        event.clientY - start.y
+      );
+      if (drag.length() < 14) return;
+      drag.normalize();
+
+      const originScreen = projectToScreen(start.point);
+      let best = null;
+
+      // 从色块所在面内的两个轴中选择最符合拖动方向的转轴。
+      for (const axis of ['x', 'y', 'z']) {
+        if (Math.abs(start.normal[axis]) > 0.8) continue;
+
+        const tangent = new THREE.Vector3()
+          .crossVectors(axes[axis], start.point);
+
+        const direction = projectToScreen(
+          start.point.clone().addScaledVector(tangent, 0.12)
+        ).sub(originScreen);
+
+        if (direction.lengthSq() < 0.0001) continue;
+
+        const alignment = direction.normalize().dot(drag);
+        const score = Math.abs(alignment);
+
+        if (!best || score > best.score) {
+          best = {
+            axis,
+            layer: start.cubie.userData.grid[axis],
+            turns: alignment >= 0 ? 1 : -1,
+            score
+          };
+        }
+      }
+
+      if (best) {
+        runMoves([{
+          axis: best.axis,
+          layer: best.layer,
+          turns: best.turns
+        }], '手动转动');
+      }
+    }
+
+    canvas.addEventListener('pointerup', event => endGesture(event));
+    canvas.addEventListener('pointercancel', event => endGesture(event, true));
+    canvas.addEventListener('lostpointercapture', event => endGesture(event, true));
+
+    canvas.addEventListener('pointermove', event => {
+      if (gesture || busy || event.buttons) return;
+      canvas.style.cursor = pickSticker(event) ? 'grab' : 'default';
+    });
+
+    function resize() {
+      const width = stage.clientWidth;
+      const height = stage.clientHeight;
+      camera.aspect = width / height;
+      // 窄屏扩大垂直视野，使魔方完整显示。
+      camera.fov = camera.aspect < 1 ? 48 : 38;
+      camera.updateProjectionMatrix();
+      renderer.setSize(width, height, false);
+    }
+
+    new ResizeObserver(resize).observe(stage);
+    resize();
+    refreshUI();
+
+    renderer.setAnimationLoop(now => {
+      if (activeTurn) {
+        const turn = activeTurn;
+        const progress = Math.min((now - turn.start) / turn.duration, 1);
+        const eased = progress * progress * (3 - 2 * progress);
+
+        turn.pivot.rotation[turn.move.axis] =
+          turn.move.turns * Math.PI / 2 * eased;
+
+        if (progress >= 1) finishTurn(turn);
+      }
+
+      if (controls.enabled) controls.update();
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>

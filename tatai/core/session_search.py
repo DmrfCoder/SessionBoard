@@ -19,7 +19,7 @@ import session_hosts
 from tatai.core import teams, worktree_guard
 from tatai.core.board import board_archived
 from tatai.core.followup_state import single_model_task_view
-from tatai.core.prompts import strip_prompt_prefixes
+from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.hosts.codex.transcript import _find_codex_rollout
 from tatai.hosts.registry import get_adapter
@@ -29,7 +29,11 @@ _CACHE_SESSIONS = 512
 _CACHE_TEXT_BUDGET = 16 * 1024 * 1024
 _ROLES = {'user', 'assistant'}
 _LEDGER_ROLES = {'user': 'user', 'role_reply': 'assistant'}
-_WORKTREE_TAGS = {worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1], worktree_guard.DEPLOY_HANDOFF_TAG}
+_WORKTREE_TAGS = {
+    worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1],
+    worktree_guard.WORKTREE_STATUS_MARKER[1:-1],
+    worktree_guard.DEPLOY_HANDOFF_TAG,
+}
 _PROTOCOL_TAG = re.compile(
     r'<(/?)(tower-[a-z][a-z0-9-]*|session-board-[a-z][a-z0-9-]*|board-reply-language|SYSTEM_MESSAGE)'
     r'(?=\s|/?>)(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>',
@@ -119,7 +123,7 @@ def _index_message(message, *, raw_prompt=False):
         user_text = teams.sanitize_team_user_message(text)
         if user_text is None:
             return None
-        if raw_prompt:
+        if raw_prompt or worktree_guard.WORKTREE_STATUS_MARKER in user_text:
             text = strip_prompt_prefixes(user_text)
     clean = _without_protocol(text, preserve_worktree_quotes=role == 'user')
     if not clean:
@@ -360,6 +364,13 @@ def _scan(board, cache, terms, limit, include_archived, deadline, output):
             if time.monotonic() >= deadline:
                 return
             if match is not None:
+                match.update(
+                    title=clean_automatic_title(task.get('custom_title')) or clean_automatic_title(task.get('title')),
+                    project_name=task.get('project_name') or '',
+                    provider=task.get('provider') or '',
+                )
+                if task.get('is_repo_integrator'):
+                    match['is_repo_integrator'] = True
                 output.put(match)
                 count += 1
                 if count == limit:

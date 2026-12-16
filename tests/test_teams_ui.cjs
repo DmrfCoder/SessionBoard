@@ -134,6 +134,27 @@ function collectText(node) {
   return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
 }
 
+test('probe system events do not supersede an accepted progress followup', () => {
+  const scope = vm.createContext({selected: 'probe-followup'});
+  vm.runInContext(legacy('followups.js'), scope);
+  const accepted = {createdAt: 1797000000, baselineCount: 0, requestId: 'progress-query'};
+  const later = {role: 'assistant', phase: 'final_answer', timestamp: accepted.createdAt + 2};
+  for (const kind of ['probe_wait_start', 'probe_wait_done', 'probe_wait_rejected']) {
+    for (const role of ['system', 'assistant']) {
+      for (const metadata of [{team_meta: {kind}}, {kind}, {kind, team_meta: {kind: 'role_reply'}}]) {
+        assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+          [{...later, role, ...metadata}]), false);
+      }
+    }
+  }
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{...later, team_meta: {kind: 'role_reply', is_intermediate: true}}]), false);
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{...later, team_meta: {kind: 'role_reply', is_intermediate: false, probe_wait: {label: '盯盘'}}}]), true);
+  assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted,
+    [{role: 'user', timestamp: later.timestamp}]), true);
+});
+
 test('list refresh keeps a ruling across stale snapshots and yields to a newer fuse', async () => {
   const sid = 'gate-session';
   const fuseError = '终验门禁熔断，待人工裁决。缺少移动端截图。';
@@ -278,6 +299,88 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/task-row.js'), '
 vm.runInContext(composerSrc, sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/message-cache.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), 'utf8'), sandbox);
+
+test('dynamic mention bar tracks sticky defaults and restores the configured entry', () => {
+  const nodes = new Map(['composer-card', 'team-mention-menu', 'prompt'].map(id => [id, makeEl()]));
+  const ctx = vm.createContext({...sandbox, $: id => nodes.get(id)});
+  vm.runInContext(teamsSrc, ctx);
+  const team = {enabled: true, mode: 'dynamic', entry_role: '2-2', coordinator_role: '2-2',
+    default_role: '3-1', sticky_role_id: 'architect', sticky_role_mention: '3-1', roles: [
+      {id: 'lead', mention: '2-2', name: '主控'},
+      {id: 'architect', mention: '3-1', name: '架构师', host: 'codex', model: 'test-model', prompt: '职责提示'},
+      {id: 'disabled', mention: '1-2', enabled: false},
+    ]};
+  const bar = nodes.get('team-mention-menu');
+  const render = value => {
+    ctx.renderTeamMentionBar({team: value});
+    return collectButtons(bar);
+  };
+  const [lead, architect] = render(team);
+  assert.equal(bar.children[0].textContent, '当前默认 @3-1（点击 @ 可切换）：');
+  assert.equal(lead.dataset.defaultTarget, undefined);
+  assert.equal(architect.className, 'team-mention-item');
+  assert.equal(architect.dataset.defaultTarget, 'true');
+  assert.equal(architect.dataset.stickyTarget, 'true');
+  assert.equal(architect.children.at(-1).className, 'team-mention-default-badge');
+  assert.equal(architect.children.at(-1).textContent, '当前默认');
+  assert.equal(architect.title, '架构师 · Codex / test-model\n职责提示\n当前默认处理角色，点击其他 @ 角色可切换');
+  for (const field of ['sticky_role_id', 'sticky_role_mention', 'default_role']) {
+    assert.notEqual(ctx.sessionTeamStateSignature(team), ctx.sessionTeamStateSignature({...team, [field]: null}));
+  }
+  assert.equal(render({...team, sticky_role_id: 'legacy-id'})[1].dataset.stickyTarget, 'true');
+  assert.equal(render({...team, sticky_role_mention: null})[1].dataset.stickyTarget, 'true');
+  const restored = {...team, sticky_role_id: null, sticky_role_mention: null, default_role: '2-2'};
+  const restoredChips = render(restored);
+  assert.equal(bar.children[0].textContent, '协同成员（输入 @ 或点击插入）：');
+  assert.equal(restoredChips[0].dataset.defaultTarget, 'true');
+  assert.equal(restoredChips[0].dataset.stickyTarget, undefined);
+  assert.equal(restoredChips[0].children.at(-1).textContent, '默认');
+  assert.equal(restoredChips[1].dataset.defaultTarget, undefined);
+  assert.equal(render({...restored, default_role: null})[0].dataset.defaultTarget, 'true');
+  assert.equal(render({...restored, default_role: null, entry_role: null})[0].dataset.defaultTarget, 'true');
+  const invalid = {...team, sticky_role_id: 'disabled', sticky_role_mention: '1-2', default_role: '2-2'};
+  assert.equal(render(invalid)[0].dataset.defaultTarget, 'true');
+  assert.equal(bar.children[0].textContent, '协同成员（输入 @ 或点击插入）：');
+  for (const chip of render({...team, mode: 'pipeline'})) {
+    assert.equal(chip.dataset.defaultTarget, undefined);
+    assert.equal(chip.dataset.stickyTarget, undefined);
+    assert.equal(findAllElements(chip, el => el.className === 'team-mention-default-badge').length, 0);
+  }
+  assert.equal(bar.children[0].textContent, '流水线成员（输入 @ 或点击插入）：');
+});
+
+test('sticky composer placeholder is confined to idle dynamic team input', () => {
+  const nodes = new Map();
+  const getEl = id => {
+    if (!nodes.has(id)) nodes.set(id, makeEl());
+    return nodes.get(id);
+  };
+  const ctx = vm.createContext({...sandbox, $: getEl, questionGroups: [], pendingPhotos: []});
+  vm.runInContext(composerSrc, ctx);
+  ctx.currentQueuedItems = () => [];
+  const task = {session_id: 'sticky-composer', provider: 'codex', status: 'completed',
+    team: {enabled: true, status: 'idle', mode: 'dynamic', sticky_role_mention: '@3-1'}};
+  const render = value => {
+    ctx.renderClaudeComposer(value, getEl('send'));
+    return getEl('prompt').placeholder;
+  };
+  assert.equal(render(task), '当前默认由 @3-1 处理，输入消息继续追问（输入 @ 可切换）…');
+  assert.equal(render({...task, team: {...task.team, sticky_role_mention: null}}), '输入消息，继续追问…');
+  assert.equal(render({...task, team: {...task.team, mode: 'pipeline'}}), '输入消息，继续追问…');
+  assert.equal(render({...task, status: 'running'}), '协同执行中，发送将自动排队…');
+  ctx.currentQueuedItems = () => [{}];
+  assert.equal(render(task), '继续输入可追加下一条排队消息…');
+  ctx.currentQueuedItems = () => [];
+  ctx.followup = {confirmation_pending: true};
+  assert.equal(render(task), '请先确认上方需求，可先写好下一条…');
+  ctx.followup = null;
+  ctx.questionGroups = [{}];
+  assert.equal(render(task), '可回答上方问题，也可以输入追问…');
+  ctx.questionGroups = [];
+  assert.match(render({...task, team: {...task.team, status: 'paused_checkpoint', checkpoint: {kind: 'design_confirm'}}}), /^方案待确认：/);
+  ctx.followup = {status: 'waiting_session'};
+  assert.equal(render(task), '输入消息，继续追问…');
+});
 
 test('service restart recovery appears only for the current paused checkpoint', () => {
   const ctx = vm.createContext({document: sandbox.document});
@@ -1961,7 +2064,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const modalMinutes = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_minutes');
   const modalTokens = findElement(policyModal, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
   assert.equal(modalMinutes.value, '90');
-  assert.equal(modalTokens.value, '3.5');
+  assert.equal(modalTokens.value, '10');
   modalMinutes.value = '0';
   modalMinutes.dispatch('input');
   modalTokens.value = '3.5';
@@ -2057,7 +2160,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const tabMinutes = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_minutes');
   const tabTokens = findElement(tabRoot, el => el.dataset?.teamField === 'stage_budget_uncached_tokens');
   assert.equal(tabMinutes.value, '90');
-  assert.equal(tabTokens.value, '3.5');
+  assert.equal(tabTokens.value, '10');
   for (const [input, value] of [[tabMinutes, '1441'], [tabTokens, '101']]) {
     input.value = value;
     input.dispatch('input');
@@ -2105,11 +2208,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   findElement(tabRootReload, el => el.dataset?.action === 'new-team-preset').click();
   assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_minutes').value, '90');
-  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '3.5');
+  assert.equal(findElement(tabRootReload, el => el.dataset?.teamField === 'stage_budget_uncached_tokens').value, '10');
   findElement(tabRootReload, el => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise(r => setTimeout(r, 15));
   assert.equal(savedSettingsBodies[2].presets[1].stage_budget_minutes, 90);
-  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 3500000);
+  assert.equal(savedSettingsBodies[2].presets[1].stage_budget_uncached_tokens, 10000000);
 
   // Wave 2 (5): Cold-cache snapshot & usage tooltip `context_source_role`
   const cacheEnv = {setTimeout};
@@ -2922,6 +3025,40 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(at(4).parentNode, messages);
     assert.equal(collectByClass(at(4), 'process-entry').length, 2);
 
+    // A progress answer stays visible even when it also schedules a probe.
+    const progressReply = {...event('role_reply', {
+      is_intermediate: false, is_mid_turn_reply: true, probe_wait: {label: '继续盯盘'},
+    }), text: '任务已完成 81%，接下来继续验证。'};
+    const rejectedProbe = {role: 'system', phase: 'final_answer', text: '探针已退回',
+      team_meta: {kind: 'probe_wait_rejected'}};
+    render([user, progressReply, rejectedProbe, step]);
+    const [probeCorrectionGroup] = collectByClass(messages, 'team-orchestration-group');
+    assert.deepEqual(messages.children, [at(0), at(1), probeCorrectionGroup]);
+    assert.doesNotMatch(at(1).className, /\bteam-step-folded\b/);
+    assert.equal(collectByClass(at(1), 'team-step-details').length, 0);
+    assert.ok(collectText(at(1)).includes(progressReply.text));
+    assert.deepEqual(probeCorrectionGroup.children[1].children, [at(2), at(3)]);
+    assert.match(collectText(probeCorrectionGroup.children[0]), /编排过程.*2 项/);
+    assert.equal(probeCorrectionGroup.open, false);
+
+    // Start/done remain visible; no probe event may close a live orchestration fold.
+    for (const kind of ['probe_wait_start', 'probe_wait_done', 'probe_wait_rejected']) {
+      for (const role of ['system', 'assistant']) {
+        for (const metadata of [{team_meta: {kind}}, {kind}, {kind, team_meta: {kind: 'role_reply'}}]) {
+          const probeEvent = {role, phase: 'final_answer', text: kind, ...metadata};
+          assert.equal(foldScope.hasTeamFinalReplyAfter([{items: [probeEvent]}], 0), false);
+        }
+      }
+    }
+    assert.equal(foldScope.hasTeamFinalReplyAfter([{items: [progressReply]}], 0), true);
+    task.team.status = 'running';
+    for (const kind of ['probe_wait_start', 'probe_wait_done']) {
+      render([user, handoff, step, event(kind)]);
+      assert.equal(at(3).parentNode, messages);
+      assert.equal(collectByClass(messages, 'team-orchestration-group')[0].open, true);
+    }
+    task.team.status = 'idle';
+
     vm.runInContext(legacy('task-row.js'), foldScope);
     const rulingBar = makeConversationEl('section');
     foldScope.$ = id => id === 'team-gate-ruling-bar' ? rulingBar : id === 'messages' ? messages : null;
@@ -3180,7 +3317,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const guardConfig = sandbox.defaultFallbackTeamConfig();
   assert.equal(guardConfig.max_role_cycles, 3);
   assert.equal(guardConfig.stage_budget_minutes, 90);
-  assert.equal(guardConfig.stage_budget_uncached_tokens, 3500000);
+  assert.equal(guardConfig.stage_budget_uncached_tokens, 10000000);
   const mergedBudgetDetail = {team: {enabled: true, slim: true, roles: []}};
   sandbox.mergeSessionTeamDetail(mergedBudgetDetail, {
     stamp: {content: null}, team: {enabled: true, roles: [], stage_budget_minutes: 0, stage_budget_uncached_tokens: 3500000},
@@ -3216,7 +3353,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   for (const [field, max, step, fallback, scale] of [
     ['stage_budget_minutes', '1440', '1', 90, 1],
-    ['stage_budget_uncached_tokens', '100', '0.5', 3500000, 1000000],
+    ['stage_budget_uncached_tokens', '100', '0.5', 10000000, 1000000],
   ]) {
     const input = findElement(guardEditor, el => el.dataset?.teamField === field);
     assert.equal(input.min, '0');
@@ -3457,11 +3594,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
         stage_exec_secs: 5406.1,
         stage_uncached_tokens: 1680525,
       },
-      title: '阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）· 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）· 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限（已执行 90 分钟，非缓存输入 1.68M，累计 8 波）并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
     {
       fields: {
@@ -3469,13 +3606,13 @@ test('service restart recovery appears only for the current paused checkpoint', 
         hop_count: 1,
         hop_limit: 20,
         stage_exec_secs: 15,
-        stage_uncached_tokens: 3500000,
+        stage_uncached_tokens: 10000000,
       },
-      title: '阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）· 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门（已执行 <1 分钟，非缓存输入 3.50M）并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限（已执行 <1 分钟，非缓存输入 10.00M）· 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限（已执行 <1 分钟，非缓存输入 10.00M）并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
     {
       fields: {
@@ -3483,11 +3620,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
         hop_count: 6,
         hop_limit: 20,
       },
-      title: '阶段执行已达预算闸门 · 确认是否继续（@coder）',
-      detail: '本阶段累计耗时或非缓存 Token 已达软闸门，已保留待派发任务等待你确认是否继续。',
-      summary: '本阶段执行已达预算闸门并已暂停',
-      subtext: '阶段闸门触发 · 待确认',
-      headline: '已暂停：本阶段执行已达预算闸门，待确认继续放行「编码工程师」',
+      title: '阶段非缓存输入已达兜底上限 · 确认是否继续（@coder）',
+      detail: '本阶段累计非缓存 Token 已达高额兜底上限，已保留待派发任务等待你确认是否继续。',
+      summary: '本阶段非缓存输入已达兜底上限并已暂停',
+      subtext: '高额 Token 兜底 · 待确认',
+      headline: '已暂停：本阶段非缓存输入已达高额兜底上限，待确认继续放行「编码工程师」',
     },
   ]) {
     const checkpoint = {...hopLimitTask.team.checkpoint, reason: '', ...scenario.fields};
@@ -3526,6 +3663,15 @@ test('service restart recovery appears only for the current paused checkpoint', 
     sandbox.formatTeamStageBudgetSummary({stage_exec_secs: 30, stage_uncached_tokens: 10000}),
     '已执行 1 分钟，非缓存输入 0.01M',
   );
+  const durationNoticeEl = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    text: '本阶段已持续执行 92 分钟（非缓存输入 1.20M），仍在继续推进。',
+    team_meta: {kind: 'stage_duration_notice', window: 1},
+  }, hopLimitTask.session_id);
+  assert.equal(durationNoticeEl.className, 'team-mode-divider team-duration-notice');
+  assert.equal(durationNoticeEl.dataset.noticeKind, 'stage_duration_notice');
+  assert.match(collectText(durationNoticeEl), /已持续执行 92 分钟/);
+  assert.equal(collectButtons(durationNoticeEl).length, 0);
 
   // Also verify role resolution via `next_role_id` when mention/name are omitted
   const hopByIdModel = sandbox.buildTeamFlowModel({
@@ -3575,6 +3721,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const stallTrace = [
     {round: 4, role_id: 'operator', role_mention: 'operator', outcome: 'fail', summary: '夹具缺少初始化数据'},
     {round: 5, role_id: 'operator', role_mention: 'operator', outcome: 'pass', summary: '桌面端核对通过'},
+    {round: 6, role_id: 'operator', role_mention: 'operator', outcome: 'partial', summary: '新增通过用例，剩余断言待修复'},
     {round: 7, role_id: 'operator', role_mention: 'operator', outcome: 'repeat', summary: '<img src=x> 无新截图'},
     {round: 8, outcome: 'unknown', summary: '无效条目'},
   ];
@@ -3588,8 +3735,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.deepEqual(rows.map((row) => row.children.map((child) => child.textContent)), [
       ['第 4 轮', '失败/阻塞', '夹具缺少初始化数据'],
       ['第 5 轮', '已通过', '桌面端核对通过'],
+      ['第 6 轮', '部分推进', '新增通过用例，剩余断言待修复'],
       ['第 7 轮', '重复空转', '<img src=x> 无新截图'],
     ]);
+    assert.equal(collectByClass(card, 'team-checkpoint-trace-status').find((node) => node.textContent === '部分推进').className,
+      'team-checkpoint-trace-status is-partial');
     assert.equal(findElement(card, (node) => node.tagName === 'IMG'), undefined);
   }
   for (const card of [renderTraceCard({...traceMeta, stall_trace: []}), renderTraceCard({...traceMeta, checkpoint_id: 'prior'})]) {
@@ -3804,6 +3954,34 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.equal(sandbox.buildTeamFlowModel(probeTask, []).nodes.find((node) => node.state === 'active').role_name,
     '编码工程师');
   sandbox.$ = originalDollar;
+
+  // Multi-badge step summary & handoff header wrapping/no-crush CSS contract + model tooltip.
+  const teamsCss = fs.readFileSync(path.join(__dirname, '..', 'web', 'src', 'styles', 'teams.css'), 'utf8');
+  assert.match(teamsCss, /\.team-action-badge\{[^}]*flex:none[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.msg-team-effort-tag\{[^}]*flex:none[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.team-handoff-head\{[^}]*flex-wrap:wrap/);
+  assert.match(teamsCss, /\.team-step-summary\{[^}]*flex-wrap:wrap/);
+  assert.match(teamsCss, /\.team-step-summary \.msg-team-model-tag\{[^}]*flex:0 0 auto[^}]*white-space:nowrap/);
+  assert.match(teamsCss, /\.team-step-summary \.msg-team-slice-tag\{[^}]*white-space:nowrap[^}]*text-overflow:ellipsis/);
+  assert.match(teamsCss, /\.team-handoff-head \.msg-team-slice-tag\{[^}]*white-space:nowrap[^}]*text-overflow:ellipsis/);
+  const richSummary = sandbox.document.createElement('summary');
+  sandbox.decorateTeamStepSummary(richSummary, {
+    role: 'assistant',
+    text: '修复完成',
+    team_meta: {
+      role_id: 'coder',
+      role_name: '独立研发',
+      mention: '2-1',
+      host: 'codex',
+      harness: 'cli',
+      model: 'aiden_gw/gemini-4-neon',
+      phase_label: '核心实现',
+      slice_label: 'v31-m3-fix-ingest-url-compaction',
+    },
+  });
+  const modelTag = collectByClass(richSummary, 'msg-team-model-tag')[0];
+  assert.ok(modelTag);
+  assert.equal(modelTag.title, modelTag.textContent);
 
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {

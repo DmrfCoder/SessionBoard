@@ -32,6 +32,8 @@ $('send').addEventListener('mousedown',event=>{if(!$('send').disabled)event.prev
 
 $('form').addEventListener('submit',event=>{
   event.preventDefault();
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  if(isGuest&&(typeof shareGuestInfo!=='function'||shareGuestInfo()?.mode!=='chat'))return;
   if($('send').disabled)return;
   if(draft&&!selected){sendDraft();return}
   if($('send').dataset.mode==='interrupt'){interruptCurrent();return}
@@ -40,13 +42,17 @@ $('form').addEventListener('submit',event=>{
   if($('send').dataset.mode==='cancel'){cancelQueued();return}
   const id=selected,prompt=$('prompt').value.trim();
   if(!id||(!prompt&&!pendingPhotos.length)||busy)return;
-  if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
-  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
   const currentTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const running=conversationIsRunning(currentTask,followup?.status)||currentTask?.team?.status==='running';
   const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&running);
   const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const refs=typeof getActiveSessionRefs==='function'?getActiveSessionRefs():[];
+  if(refs.length){
+    item.referenced_sessions=refs;
+    clearSessionRefsForKey('session:'+id)
+  }
+  if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   pendingPhotos=[];

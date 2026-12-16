@@ -29,9 +29,17 @@ function createRelay({workspace, data, socketPath, commands, appRoot, verifiedCo
   let reason = 'Native command contract has not been checked';
   function guard() {
     const root = path.join(appRoot, 'node_modules/@byted-icube/ai-modules-chat/dist');
+    const versionChanged = 'TRAE native command version changed; revalidation required';
     for (const [file, sha] of Object.entries(verifiedContract.files)) {
-      if (digest(fs.readFileSync(path.join(root,file))) !== sha) {
-        throw Error('TRAE native command version changed; revalidation required');
+      let content;
+      try {
+        content = fs.readFileSync(path.join(root,file));
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        throw Error(versionChanged, {cause: error});
+      }
+      if (digest(content) !== sha) {
+        throw Error(versionChanged);
       }
     }
   }

@@ -1,0 +1,6 @@
+.session-ref-chips{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 5px}
+.session-ref-message-chip{display:inline-flex;min-width:0;max-width:100%;align-items:center;gap:5px;padding:3px 7px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11px;line-height:1.35;text-align:left;cursor:pointer}
+.session-ref-message-chip:hover{background:var(--bg-hover);border-color:var(--border-strong)}
+.session-ref-chips .host-icon{flex:none}
+.session-ref-project{min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
+.queued-item-content{flex:1;min-width:0}

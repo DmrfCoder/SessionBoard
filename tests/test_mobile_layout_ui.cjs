@@ -7,145 +7,7 @@ const {test} = require('node:test');
 const vm = require('node:vm');
 const {legacy, page} = require('./harness/frontend.cjs');
 
-function fixture({mobile = true, tablet = false, observe = true, detailActions = true} = {}) {
-  const nodes = new Map();
-  const document = {activeElement: null};
-  const readyListeners = new Map();
-  let mutationObserver;
-
-  function element(tag, id = '', hidden = false) {
-    const classes = new Set();
-    const attributes = new Map();
-    const listeners = new Map();
-    const children = [];
-    return {
-      tag, hidden, children, dataset: {}, textContent: '',
-      set id(value) { nodes.set(value, this); id = value; },
-      get id() { return id; },
-      set className(value) { classes.clear(); value.split(' ').forEach(c => classes.add(c)); },
-      get firstElementChild() { return children[0]; },
-      get classList() {
-        return {
-          add: c => classes.add(c),
-          contains: c => classes.has(c),
-          toggle(c, force = !classes.has(c)) { if (force) classes.add(c); else classes.delete(c); }
-        };
-      },
-      setAttribute(name, value) { attributes.set(name, value); },
-      getAttribute(name) { return attributes.get(name); },
-      append(...items) { for (const item of items) this.insertBefore(item, null); },
-      prepend(item) { this.insertBefore(item, children[0]); },
-      insertBefore(item, sibling) {
-        item.parentElement = this;
-        children.splice(sibling ? children.indexOf(sibling) : children.length, 0, item);
-      },
-      contains(item) { return item === this || children.some(child => child.contains(item)); },
-      addEventListener(name, listener) {
-        if (!listeners.has(name)) listeners.set(name, []);
-        listeners.get(name).push(listener);
-      },
-      fire(name, event) { for (const listener of listeners.get(name) || []) listener(event); },
-      click() { if (!this.disabled) this.fire('click', {target: this}); },
-      focus() { document.activeElement = this; this.fire('focus'); },
-      blur() { document.activeElement = null; },
-      querySelector(selector) { return this.matchesForTest?.[selector] || null; },
-      closest(selector) {
-        if (selector.split(',').some(part => part.startsWith('.') && classes.has(part.slice(1)))) return this;
-        return this.parentElement?.closest(selector) || null;
-      }
-    };
-  }
-
-  function add(parent, id, hidden = false) {
-    const child = element('div', '', hidden);
-    child.id = id;
-    parent?.append(child);
-    return child;
-  }
-
-  const shell = add(null, 'shell');
-  shell.classList.add('mobile-detail');
-  const detail = add(shell, 'detail');
-  const head = add(detail, 'detail-head');
-  const detailId = add(head, 'detail-id');
-  if (detailActions) {
-    const actions = add(head, 'detail-actions');
-    head.matchesForTest = {'.detail-actions': actions};
-    add(actions, 'share-session-btn');
-  }
-  const convo = add(detail, 'conversation');
-  const area = add(detail, 'composer-area');
-  const inner = add(area, 'composer-inner');
-  add(inner, 'approval', true);
-  add(inner, 'confirmation-review', true);
-  add(inner, 'question-panel', true);
-  const queue = add(inner, 'queued-panel', true);
-  add(queue, 'queued-count').textContent = '0';
-  const card = add(inner, 'composer-card');
-  const toolbar = add(card, 'composer-toolbar');
-  add(toolbar, 'followup-state');
-  add(toolbar, 'retry-turn-btn', true);
-  add(toolbar, 'reopen-question-btn', true);
-  add(card, 'photo-error');
-  const form = add(card, 'form');
-  add(form, 'photo-input', true);
-  const prompt = add(form, 'prompt');
-  const composeBar = add(form, 'compose-bar');
-  const composeBarLeft = add(composeBar, 'compose-bar-left');
-  add(composeBarLeft, 'photo-picker');
-  add(composeBar, 'send');
-
-  const queries = {
-    mobile: '(max-width:760px)',
-    tablet: '(min-width:761px) and (any-pointer:coarse), (min-width:761px) and (hover:none)'
-  };
-  const media = new Map([[queries.mobile, mobile], [queries.tablet, tablet]].map(([query, matches]) => [query, {
-    matches,
-    addEventListener(name, listener) { assert.equal(name, 'change'); this.listener = listener; }
-  }]));
-  document.createElement = tag => element(tag);
-  document.createElementNS = (namespace, tag) => {
-    assert.equal(namespace, 'http://www.w3.org/2000/svg');
-    return element(tag);
-  };
-  document.querySelectorAll = () => [];
-  document.addEventListener = (name, listener) => readyListeners.set(name, listener);
-  class Observer {
-    constructor(callback) { this.callback = callback; this.targets = new Map(); mutationObserver = this; }
-    observe(target, options) { this.targets.set(target, options); }
-    disconnect() { this.targets.clear(); }
-  }
-  const scope = {
-    $: id => nodes.get(id),
-    document,
-    window: {},
-    addEventListener() {},
-    schedulePromptResize() {},
-    matchMedia: query => { assert.ok(media.has(query), query); return media.get(query); },
-    MutationObserver: observe ? Observer : undefined,
-    selected: 'session-a',
-    draft: null,
-    currentComputerEpoch: () => 'computer-a'
-  };
-  vm.runInNewContext(legacy('viewport-bindings.js'), scope);
-  readyListeners.get('DOMContentLoaded')();
-  return {
-    scope, document, shell, area, form, prompt, detail, detailId, inner, convo, nodes, add,
-    mediaChange(matches, mode = 'mobile') {
-      const query = media.get(queries[mode]);
-      query.matches = matches;
-      query.listener();
-    },
-    deliver(records) { mutationObserver.callback(records); },
-    mutate(target, type, attributeName) {
-      assert.ok([...mutationObserver.targets].some(([node, options]) => {
-        return (node === target || (options.subtree && node.contains(target))) &&
-          options[type] && (!attributeName || options.attributeFilter.includes(attributeName));
-      }), 'the changed node is observed for this mutation');
-      mutationObserver.callback([{target, type, attributeName}]);
-    }
-  };
-}
+const {fixture} = require('./test_sidebar_collapse_and_topbar_ui.cjs');
 
 test('top disclosures default to compact, report active flow and checklist, and restore focus', () => {
   const env = fixture();
@@ -347,6 +209,20 @@ test('mobile worktree detail folds into top disclosure except integrator and wai
   assert.equal(toggle.firstElementChild.textContent, '信息');
 
   delete worktree.dataset.waiting;
+  const watches = add(detail, 'detail-watches');
+  watches.matchesForTest = {'.async-watch-tag[data-tone="watching"]': {}};
+  mutate(detail, 'childList');
+  assert.match(toggle.getAttribute('aria-controls'), /\bdetail-watches\b/);
+  assert.equal(toggle.firstElementChild.textContent, '守望中');
+  assert.equal(toggle.dataset.tone, 'watching');
+
+  watches.matchesForTest = {};
+  mutate(watches, 'childList');
+  assert.equal(toggle.firstElementChild.textContent, '守望已暂停');
+  assert.equal(toggle.dataset.tone, 'paused');
+
+  watches.hidden = true;
+  mutate(watches, 'attributes', 'hidden');
   const flow = add(detail, 'team-flow-bar');
   flow.dataset.tone = 'running';
   mutate(detail, 'childList');
@@ -354,137 +230,36 @@ test('mobile worktree detail folds into top disclosure except integrator and wai
   assert.equal(toggle.dataset.tone, 'running');
 });
 
-test('tablet worktree defaults closed and opens from the first detail action', () => {
-  const {shell, detail, nodes, add, mutate, deliver} = fixture({mobile: false, tablet: true});
-  const toggle = nodes.get('tablet-worktree-toggle');
-  assert.equal(nodes.has('mobile-aux-toggle'), false);
-  assert.equal(shell.classList.contains('tablet-chrome-ready'), true);
-  assert.equal(nodes.get('detail-actions').firstElementChild, toggle);
-  assert.equal(toggle.type, 'button');
-  assert.equal(toggle.classList.contains('pill-toggle'), true);
-  assert.equal(toggle.classList.contains('tablet-only-ctrl'), true);
-  assert.equal(toggle.getAttribute('aria-controls'), 'worktree-detail');
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(toggle.firstElementChild.classList.contains('mobile-chrome-label'), true);
-  const icon = toggle.children[1];
-  assert.equal(icon.classList.contains('mobile-chrome-icon'), true);
-  assert.equal(icon.getAttribute('aria-hidden'), 'true');
-  assert.equal(icon.textContent, '⌄');
-  assert.equal(toggle.hidden, true);
-
-  const worktree = add(detail, 'worktree-detail');
-  mutate(detail, 'childList');
-  assert.equal(toggle.hidden, false);
-  assert.equal(toggle.firstElementChild.textContent, '隔离');
-  assert.equal(toggle.dataset.tone, '');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
-
-  toggle.click();
-  assert.equal(shell.classList.contains('tablet-worktree-open'), true);
-  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  const status = add(worktree, 'worktree-status');
-  worktree.matchesForTest = {'.worktree-auto-merge-blocked,.worktree-danger': status};
-  deliver([{target: toggle.firstElementChild, type: 'childList'}]);
-  assert.equal(toggle.firstElementChild.textContent, '隔离', 'ignore disclosure updates from the observer');
-  mutate(worktree, 'childList');
-  assert.equal(toggle.firstElementChild.textContent, '隔离受阻');
-  assert.equal(toggle.dataset.tone, 'paused');
-  assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'same-session refresh preserves expansion');
-
-  delete worktree.matchesForTest;
-  mutate(status, 'attributes', 'class');
-  assert.equal(toggle.firstElementChild.textContent, '隔离');
-  assert.equal(toggle.dataset.tone, '');
-  toggle.click();
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-});
-
-test('tablet worktree closes when the session, computer, or draft changes', () => {
-  const {scope, shell, detail, detailId, nodes, add, mutate} = fixture({mobile: false, tablet: true});
-  add(detail, 'worktree-detail');
-  mutate(detail, 'childList');
-  const toggle = nodes.get('tablet-worktree-toggle');
-  for (const [key, value] of [
-    ['selected', 'session-b'],
-    ['currentComputerEpoch', () => 'computer-b'],
-    ['draft', {id: 'draft-b'}]
-  ]) {
-    toggle.click();
-    assert.equal(toggle.getAttribute('aria-expanded'), 'true', key);
-    scope[key] = value;
-    mutate(detailId, 'childList');
-    assert.equal(toggle.hidden, false, key);
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false', key);
-    assert.equal(shell.classList.contains('tablet-worktree-open'), false, key);
-  }
-});
-
-test('tablet hides the toggle and closes it for integrator, waiting, and hidden worktree detail', () => {
-  const {shell, detail, nodes, add, mutate} = fixture({mobile: false, tablet: true});
-  const worktree = add(detail, 'worktree-detail');
-  mutate(detail, 'childList');
-  const toggle = nodes.get('tablet-worktree-toggle');
-  for (const view of ['integrator', 'waiting']) {
-    toggle.click();
-    worktree.dataset[view] = 'true';
-    mutate(worktree, 'attributes', 'data-' + view);
-    assert.equal(toggle.hidden, true, view);
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false', view);
-    assert.equal(shell.classList.contains('tablet-worktree-open'), false, view);
-    delete worktree.dataset[view];
-    mutate(worktree, 'attributes', 'data-' + view);
-    assert.equal(toggle.hidden, false, view);
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false', view);
-  }
-  toggle.click();
-  worktree.hidden = true;
-  mutate(worktree, 'attributes', 'hidden');
-  assert.equal(toggle.hidden, true);
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
-});
-
-test('tablet toggle mounts on viewport entry, falls back to the header, and closes on exit', () => {
-  const {shell, detail, nodes, add, mediaChange} = fixture({mobile: false, detailActions: false});
-  add(detail, 'worktree-detail');
-  assert.equal(nodes.has('tablet-worktree-toggle'), false);
-  assert.equal(shell.classList.contains('tablet-chrome-ready'), false);
-
+test('the unified wide bar mounts on viewport entry and mobile keeps its own disclosure', () => {
+  const {shell, detail, nodes, worktree, mediaChange} = fixture({
+    mobile: false, wide: false, staticWorktree: true, detailActions: false
+  });
+  worktree.hidden = false;
+  assert.equal(nodes.has('detail-info-bar'), false);
   mediaChange(true);
-  assert.equal(nodes.has('tablet-worktree-toggle'), false);
+  assert.equal(nodes.has('detail-info-bar'), false);
   assert.equal(nodes.has('mobile-aux-toggle'), true);
   mediaChange(false);
-  mediaChange(true, 'tablet');
-  const toggle = nodes.get('tablet-worktree-toggle');
-  assert.equal(nodes.get('detail-head').firstElementChild, toggle);
+  mediaChange(true, 'wide');
+  const toggle = nodes.get('detail-info-bar');
+  assert.equal(toggle.parentElement, detail);
+  assert.equal(toggle.nextElementSibling, worktree);
   assert.equal(toggle.hidden, false);
   toggle.click();
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
 
-  mediaChange(false, 'tablet');
+  mediaChange(false, 'wide');
+  mediaChange(true);
   assert.equal(toggle.hidden, true);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(shell.classList.contains('tablet-worktree-open'), false);
-  mediaChange(true, 'tablet');
-  assert.equal(nodes.get('tablet-worktree-toggle'), toggle);
+  assert.equal(shell.classList.contains('wide-info-open'), false);
+  nodes.get('mobile-aux-toggle').click();
+  assert.equal(shell.classList.contains('mobile-aux-open'), true);
+  mediaChange(false);
+  mediaChange(true, 'wide');
+  assert.equal(nodes.get('detail-info-bar'), toggle);
   assert.equal(toggle.hidden, false);
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-});
-
-test('tablet CSS scopes disclosure controls and scroll limits to wide touch or hoverless viewports', () => {
-  const css = readFileSync(resolve(__dirname, '../web/src/styles/mobile.css'), 'utf8');
-  const media = /@media\s*\(min-width:761px\) and \(any-pointer:coarse\),\s*\(min-width:761px\) and \(hover:none\)\{([\s\S]*?)\n\}/.exec(css)?.[1];
-  assert.match(css, /^\.tablet-only-ctrl\{display:none\}/m);
-  assert.ok(media);
-  assert.match(media, /#shell\.tablet-chrome-ready \.tablet-only-ctrl:not\(\[hidden\]\)\{display:inline-flex;align-items:center;gap:4px\}/);
-  assert.match(media, /#shell\.tablet-chrome-ready #detail-head\.is-editing-title #tablet-worktree-toggle\{display:none\}/);
-  assert.match(media, /#tablet-worktree-toggle\[data-tone="paused"\]::before\{[^}]*border-radius:50%;background:/);
-  assert.match(media, /#tablet-worktree-toggle\[aria-expanded="true"\]\{[^}]*background:[^}]*border-color:/);
-  assert.match(media, /#tablet-worktree-toggle\[aria-expanded="true"\] \.mobile-chrome-icon\{transform:rotate\(180deg\)\}/);
-  const ordinary = '#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"])';
-  assert.ok(media.includes(`#shell.tablet-chrome-ready:not(.tablet-worktree-open) ${ordinary}{display:none}`));
-  assert.ok(media.includes(`#shell.tablet-chrome-ready.tablet-worktree-open ${ordinary}{max-height:min(45dvh,340px);overflow-y:auto}`));
 });
 
 test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatible controls', () => {

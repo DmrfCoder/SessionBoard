@@ -132,10 +132,13 @@ class ConvergenceTrackerTests(unittest.TestCase):
                 'clean_reply': '完成', 'changed_files': files, 'reply_meta': {'step_status': 'ok'},
             }
             self.assertEqual(tracker.observe_wave([work, poll], 0), bool(files))
-            self.assertEqual(tracker.role_stall_counts['coder'], 0 if files else 1)
-            self.assertEqual(tracker.role_wait_stall_counts['coder'], 0 if files else 1)
-        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(poll[0], 'role_stall')],
-                         ['waiting', 'wait_stall', 'waiting', 'wait_stall'])
+            self.assertEqual(tracker.role_stall_counts['coder'], wave - 1)
+            self.assertEqual(tracker.role_wait_stall_counts['coder'], wave - 1)
+        self.assertIsNone(tracker.should_pause(poll[0], slice_label='code'))
+        self.assertEqual(tracker.should_pause(poll[0], slice_label='poll')[:2], ('external_wait_stall', 3))
+        self.assertEqual([entry['outcome'] for entry in tracker.stall_trace_for(
+            poll[0], 'external_wait_stall', slice_label='poll',
+        )], ['waiting', 'wait_stall', 'wait_stall', 'wait_stall'])
 
     def test_external_wait_fallback_is_empty_when_receipt_contains_only_noise(self):
         for text in ('2026/12/08 21:06 UTC+0800 第 7 次 已等待约 5 分钟',
@@ -304,14 +307,14 @@ class ConvergenceTrackerTests(unittest.TestCase):
         ], 0))
         self.assertEqual(tracker.role_stall_counts['coder'], 1)
 
-        # 2) Same role with two parallel slices: slice A succeeds, slice B empty write -> wave productive, role stall increments
+        # 2) The empty write stalls its own slice while the other slice advances.
         self.assertTrue(tracker.observe_wave([
             (coder, '实现切片 C', {'slice': 'C', 'scope': ['c.py']},
              {'changed_files': ['c.py'], 'clean_reply': '切片 C 完成'}),
             (coder, '实现切片 D', {'slice': 'D', 'scope': ['d.py']},
              {'changed_files': [], 'clean_reply': '切片 D 未改动'}),
         ], 0))
-        self.assertEqual(tracker.role_stall_counts['coder'], 2)
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
 
         # 3) All slices fail/empty -> wave NOT productive
         self.assertFalse(tracker.observe_wave([
@@ -320,7 +323,8 @@ class ConvergenceTrackerTests(unittest.TestCase):
             (coder, '实现切片 F', {'slice': 'F', 'scope': ['f.py']},
              {'changed_files': ['f.py'], 'clean_reply': '1 failed'}),
         ], 0))
-        self.assertEqual(tracker.role_stall_counts['coder'], 3)
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
+        self.assertIsNone(tracker.should_pause(coder, slice_label='F', scope_paths=['f.py']))
 
         # 4) review_gate REVISE forces wave non-productive even when another role progresses
         reviewer = dict(id='reviewer', name='审查', mention='reviewer', permission_mode='read_only', review_gate=True)
@@ -471,7 +475,10 @@ class ConvergenceTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.role_stall_counts['reviewer'], 0)
         tracker.observe_wave([review('src/anchors.py')], 0)
         tracker.observe_wave([review(*benchmark)], 0)
+        self.assertIsNone(tracker.should_pause(reviewer, scope_paths=benchmark))
+        tracker.observe_wave([review(*benchmark)], 0)
         self.assertEqual(tracker.should_pause(reviewer, scope_paths=benchmark)[:2], ('role_stall', 2))
+        tracker.observe_wave([review('src/anchors.py')], 0)
 
         tracker.observe_wave([(coder, '返修评测', {}, {
             'changed_files': ['src/benchmark.py'], 'clean_reply': '已修改',
@@ -1275,18 +1282,19 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('第一轮任务', seen_prompts['reviewer'][1])
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
-            # Mark coder session as cold + heavy context before Turn 2 -> rotates coder!
+            # P3 & P4: Idle cold cache below hard ceiling AND routine fresh="true" on healthy worker both reuse;
+            # hitting hard context ceiling (>= 260k fallback) rotates coder!
             coder_wsid_1 = worker_sessions_used['coder'][0]
             stale_ts = time.time() - 660.0
             self.board.sessions[coder_wsid_1].update(
-                context_tokens=190_000,
+                context_tokens=270_000,
                 last_activity_at=stale_ts,
                 updated_at=stale_ts,
             )
 
             lead_script = [
-                '<tower-delegate to="coder">跨轮冷缓存高上下文任务</tower-delegate>',
-                '<tower-delegate to="coder" fresh="true">同轮强制新开阶段</tower-delegate>',
+                '<tower-delegate to="coder">跨轮超硬上下文上限任务</tower-delegate>',
+                '<tower-delegate to="coder" fresh="true">同轮误带 fresh 的常规任务</tower-delegate>',
                 'Turn 2 结束',
             ]
             team_orchestrator.start_team_turn(self.board, sid, prompt='第二轮任务', worker_executor=fake_exec)
@@ -1296,28 +1304,28 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         coder_wsid_2 = worker_sessions_used['coder'][2]
         coder_wsid_3 = worker_sessions_used['coder'][3]
         self.assertEqual(seen_cursors['coder'][2], 0)
-        self.assertEqual(seen_cursors['coder'][3], 0)
+        self.assertGreater(seen_cursors['coder'][3], 0)
         self.assertNotEqual(coder_wsid_2, coder_wsid_1)
-        self.assertNotEqual(coder_wsid_3, coder_wsid_2)
+        self.assertEqual(coder_wsid_3, coder_wsid_2)
 
         entries = teams.list_ledger_entries(sid)
         coder_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'coder']
         reviewer_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'reviewer']
         self.assertFalse(coder_replies[1].get('session_rotated'))
         self.assertTrue(coder_replies[2].get('session_rotated'))
-        self.assertEqual(coder_replies[2].get('rotation_reason'), 'worker_cold_cache_expired')
-        self.assertTrue(coder_replies[3].get('session_rotated'))
-        self.assertEqual(coder_replies[3].get('rotation_reason'), 'delegate_fresh')
+        self.assertEqual(coder_replies[2].get('rotation_reason'), 'intra_turn_high_context')
+        self.assertFalse(coder_replies[3].get('session_rotated'))
+        self.assertIsNone(coder_replies[3].get('rotation_reason'))
         self.assertTrue(reviewer_replies[1].get('session_rotated'))
         self.assertEqual(reviewer_replies[1].get('rotation_reason'), 'role_fresh_policy')
-        fresh_handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('force_fresh')]
+        fresh_handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('requested_fresh')]
         self.assertEqual(len(fresh_handoffs), 1)
-        self.assertEqual(fresh_handoffs[0]['rotation_reason'], 'delegate_fresh')
+        self.assertFalse(fresh_handoffs[0].get('session_rotated'))
         # Lead stayed on root_sid without rotation
         lead_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead']
         self.assertTrue(all(not m.get('session_rotated') for m in lead_replies))
 
-        # Also verify real-launcher path passes existing_worker=None on rotation and existing_worker!=None on reuse!
+        # Also verify real-launcher path passes existing_worker!=None on healthy reuse and existing_worker=None on failed+fresh!
         seen_existing_arg = []
 
         def fake_codex_launcher(board, root_sid, role, cwd, full_prompt, clean_prompt, image_paths, existing_worker, **kw):
@@ -1330,8 +1338,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         with patch.object(team_orchestrator, '_launch_or_resume_codex_worker', side_effect=fake_codex_launcher), \
              patch.object(team_orchestrator, '_await_worker_reply', return_value='codex 执行完成'):
             team_orchestrator._execute_role_step(self.board, sid, cfg, coder_role, '同轮续写', turn_start_seq=0)
+            self.board.sessions['real-codex-1'] = {'session_id': 'real-codex-1', 'provider': 'codex', 'status': 'failed'}
             team_orchestrator._execute_role_step(
-                self.board, sid, cfg, coder_role, '强制新开', turn_start_seq=0, force_fresh=True,
+                self.board, sid, cfg, coder_role, '异常会话重置', turn_start_seq=0, force_fresh=True,
             )
         self.assertIsNotNone(seen_existing_arg[0])
         self.assertIsNone(seen_existing_arg[1])
@@ -2033,6 +2042,12 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def worker(role, full_prompt, instruction):
             if role['id'] == 'lead':
+                if '已向主控请求调整' in instruction:
+                    # The pending third check changes phase, so let the
+                    # coordinator reissue it after reading the feedback.
+                    return (''.join(
+                        f'<tower-delegate to="ops" parallel="false">{brief}</tower-delegate>' for brief in briefs[2:]
+                    ), sid)
                 if '执行反馈' in instruction:
                     return ('结单', sid)
                 return (''.join(
@@ -2121,17 +2136,24 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 )
                 self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                 cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+                # A recovered coordinator emits a fresh wave. Its duplicate is
+                # skipped until the coordinator sees the nudge and reissues it.
+                expected_runs = 2 if paused_step == 'coordinator' else 3
                 self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count']),
-                                 ('convergence_guard', 'role_stall', 3))
+                                 ('convergence_guard', 'role_stall', expected_runs))
                 self.assertEqual(cp['stall_trace'][:2], saved_trace)
-                self.assertEqual(cp['stall_trace'][-1], {
-                    'round': cp['dynamic_hops'], 'role_id': 'ops', 'role_mention': 'ops',
-                    'outcome': 'fail', 'summary': '检查失败：服务无法连接',
-                })
+                if expected_runs == 2:
+                    self.assertEqual(cp['stall_trace'], saved_trace)
+                    self.assertIn('再次派发同一工作', cp['reason'])
+                else:
+                    self.assertEqual(cp['stall_trace'][-1], {
+                        'round': cp['dynamic_hops'], 'role_id': 'ops', 'role_mention': 'ops',
+                        'outcome': 'fail', 'summary': '检查失败：服务无法连接',
+                    })
                 ledger_checkpoint = teams.list_ledger_entries(sid)[-1]
                 self.assertEqual(ledger_checkpoint['entry_kind'], 'checkpoint')
                 self.assertEqual(ledger_checkpoint['meta']['stall_trace'], cp['stall_trace'])
-                self.assertEqual(len(ops_calls), 3)
+                self.assertEqual(len(ops_calls), expected_runs)
 
     def test_initial_coordinator_harness_resume_receives_zero_hop_state(self):
         sid = '1b000023-0000-4000-8000-000000000023'
