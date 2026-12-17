@@ -798,6 +798,8 @@ def apply_antigravity_job_result(board, job, result):
                         task.update(updated_at=now, last_activity_at=now)
                         if state is None or state.get('status') != 'running':
                             task['mid_turn_sent_at'] = now
+                            if request_id:
+                                task['_mid_turn_request_id'] = request_id
                     if (
                         state is not None and state.get('status') == 'running'
                         and (state.get('submitted_at') or 0) <= (job.get('created_at') or now)

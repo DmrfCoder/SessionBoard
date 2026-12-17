@@ -356,13 +356,15 @@ def antigravity_transport_for_origin(origin_info, global_mode='app'):
     return 'cli' if global_mode == 'cli' else 'app'
 
 
-def effective_session_transport(task, *, antigravity_mode='app', transcript_path=None, rollout_path=None):
+def effective_session_transport(task, *, antigravity_mode='app', transcript_path=None, rollout_path=None,
+                                origin_info=None):
     """Return the effective board follow-up transport label for any session."""
     row = task if isinstance(task, dict) else {}
     provider = row.get('provider') if row.get('provider') in PROVIDERS else 'codex'
     if provider == 'antigravity':
-        info = resolve_session_origin(row, transcript_path=transcript_path)
-        return antigravity_transport_for_origin(info, global_mode=antigravity_mode)
+        if origin_info is None:
+            origin_info = resolve_session_origin(row, transcript_path=transcript_path)
+        return antigravity_transport_for_origin(origin_info, global_mode=antigravity_mode)
     if provider == 'claude':
         return 'cli'
     if provider == 'trae':

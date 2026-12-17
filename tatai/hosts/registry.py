@@ -91,6 +91,17 @@ class HostRegistry:
         caps = adapter.capabilities(board=board, data_dir=data_dir)
         return caps[endpoint]
 
+    def endpoint_permission_tiers(self, endpoint, *, board=None, data_dir=None):
+        """Read static permission tiers without loading a model catalog."""
+        adapter = self.for_endpoint(endpoint)
+        lookup = getattr(adapter, 'allowed_permission_tiers', None)
+        if 'capabilities' not in vars(adapter) and callable(lookup):
+            tiers = lookup(endpoint)
+            if tiers is not None:
+                return tiers
+        caps = self.endpoint_capabilities(endpoint, board=board, data_dir=data_dir)
+        return tuple(caps.get('permission_tiers') or ())
+
     def snapshot(
         self,
         *,

@@ -7,10 +7,14 @@ are editable starter seed data stored in `<DATA_DIR>/teams.sqlite3`.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from collections import OrderedDict
+from collections.abc import Mapping
+from contextlib import closing, contextmanager, nullcontext
 import copy
 import hashlib
+from itertools import chain
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,8 +27,11 @@ import unicodedata
 import uuid
 
 from tatai import paths
+from tatai.core import prompts
 from tatai.core.probe_wait import probe_limits
+from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.wal_keeper import (
+    discard_stale_wal_keeper,
     ensure_wal_keeper,
     harden_db_permissions,
     is_schema_initialized,
@@ -940,10 +947,13 @@ CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(roo
 _lock = threading.RLock()
 _write_rev = 0
 _default_catalog_cache = None
+_team_summary_rev = 0
+_session_stamp_rev = None
 _runtime_cache = {
     'db_path': None,
     'fingerprint': None,
     'team_ids': set(),
+    'active_team_ids': set(),
     'history_ids': set(),
     'single_targets': {},
     'hidden_workers': {},  # worker_sid -> root_sid
@@ -952,15 +962,23 @@ _ledger_stamp_cache = {
     'fingerprint': None,
     'stamps': {},
 }
+MAX_TEAM_SESSION_CACHE = 64
 _team_session_cache = {
     'db_path': None,
     'fingerprint': None,
     'seeded_fp': None,
-    'entries': {},
+    'entries': OrderedDict(),
+}
+_EMPTY_TEAM_SUMMARIES = MappingProxyType({})
+_team_summary_cache = {
+    'db_path': None,
+    'fingerprint': None,
+    'seeded_fp': None,
+    'entries': _EMPTY_TEAM_SUMMARIES,
 }
 _EMPTY_STAMP_META = MappingProxyType({})
 _session_stamp_cache = (None, _EMPTY_STAMP_META)
-_EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
+EMPTY_LEDGER_STAMP = _EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
 
 
 def _db_file(data_dir=None):
@@ -969,87 +987,124 @@ def _db_file(data_dir=None):
 
 
 def _open_db(data_dir=None, *, write=False):
-    global _write_rev
     db_path = _db_file(data_dir)
-    if not write and not db_path.is_file():
-        return None
-    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if write:
+        db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        st = os.lstat(str(db_path))
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise PermissionError('unsafe teams.sqlite3 path')
+        st = db_path.lstat()
     except FileNotFoundError:
-        pass
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
+        if not write:
+            close_pooled_connections(db_path)
+            return None
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError('unsafe teams.sqlite3 path')
+
+    def open_fn():
+        for suffix in ('-wal', '-shm', '-journal'):
+            try:
+                st = os.lstat(str(db_path) + suffix)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise PermissionError('unsafe teams.sqlite3 sidecar')
+        discard_stale_wal_keeper(db_path)
+        # Keep the writable VFS for WAL reads but refuse to create a database
+        # on a read if the file disappears after the safety check.
+        filename = str(db_path) if write else db_path.absolute().as_uri() + '?mode=rw'
+        conn = sqlite3.connect(filename, uri=not write, timeout=5.0, isolation_level=None,
+                               check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        if write:
-            with _lock:
-                _write_rev += 1
-            if not is_schema_initialized('teams', db_path, conn=conn):
-                harden_db_permissions(db_path)
-                conn.execute('PRAGMA journal_mode=WAL')
-                conn.executescript(_SCHEMA)
-                if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-                    conn.execute('BEGIN IMMEDIATE')
-                    with conn:
-                        if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-                            conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
-                            conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
-                if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                    conn.execute('BEGIN IMMEDIATE')
-                    with conn:
-                        if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                            conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
-                if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                    conn.execute('BEGIN IMMEDIATE')
-                    with conn:
-                        if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                            conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
-                harden_db_permissions(db_path)
-                mark_schema_initialized('teams', db_path, conn=conn)
+        try:
+            if write:
+                _prepare_teams_schema(conn, db_path)
             else:
-                harden_db_permissions(db_path)
+                conn.execute('PRAGMA query_only=ON')
             ensure_wal_keeper(db_path, harden_permissions=True)
-        else:
-            conn.execute('PRAGMA query_only=ON')
-            ensure_wal_keeper(db_path, harden_permissions=True)
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    with _lock if write else nullcontext():
+        return acquire_connection(db_path, readonly=not write, mode_tag='teams', open_fn=open_fn)
 
 
-def _invalidate_cache():
-    global _write_rev, _session_stamp_cache
+def _prepare_teams_schema(conn, db_path):
+    if is_schema_initialized('teams', db_path, conn=conn):
+        return
+    harden_db_permissions(db_path)
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.executescript(_SCHEMA)
+    if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+        conn.execute('BEGIN IMMEDIATE')
+        with conn:
+            if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+                conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
+                conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
+    if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+        conn.execute('BEGIN IMMEDIATE')
+        with conn:
+            if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
+    if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+        conn.execute('BEGIN IMMEDIATE')
+        with conn:
+            if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
+    for table in ('team_sessions', 'team_workers', 'team_presets', 'team_worker_history'):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            for action in ('INSERT', 'UPDATE', 'DELETE'):
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS sessions_rev_{table}_{action.lower()}
+                    AFTER {action} ON {table} BEGIN
+                    INSERT INTO team_meta(key, value) VALUES('__sessions_rev__', '1')
+                    ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT);
+                    END""")
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('__sessions_rev__', '0')")
+    harden_db_permissions(db_path)
+    mark_schema_initialized('teams', db_path, conn=conn)
+
+
+def _invalidate_cache(*, clear_detail_cache=True):
+    global _write_rev, _session_stamp_cache, _team_summary_rev
     with _lock:
         _write_rev += 1
         _runtime_cache['fingerprint'] = None
+        _runtime_cache['active_team_ids'] = set()
         _ledger_stamp_cache['fingerprint'] = None
         _ledger_stamp_cache['stamps'] = {}
         _session_stamp_cache = (None, _EMPTY_STAMP_META)
-        _team_session_cache.update(
-            db_path=None,
-            fingerprint=None,
-            seeded_fp=None,
-            entries={},
-        )
+        if clear_detail_cache:
+            _team_session_cache.update(
+                db_path=None,
+                fingerprint=None,
+                seeded_fp=None,
+                entries=OrderedDict(),
+            )
+        if _team_summary_cache['entries']:
+            _team_summary_rev += 1
+        _team_summary_cache.update(db_path=None, fingerprint=None, seeded_fp=None,
+                                   entries=_EMPTY_TEAM_SUMMARIES)
 
 
 def _db_fingerprint(db_path):
     """Return a stat+WAL+in-process-rev fingerprint for ``db_path``, or ``None`` if absent."""
     with _lock:
         try:
-            main = db_path.stat()
+            main = os.lstat(db_path)
         except OSError:
             return None
-        if not stat.S_ISREG(main.st_mode):
-            return None
+        if not stat.S_ISREG(main.st_mode) or main.st_uid != os.getuid():
+            raise PermissionError('unsafe teams.sqlite3 path')
         try:
-            wal = db_path.with_name(db_path.name + '-wal').stat()
+            wal = os.lstat(str(db_path) + '-wal')
+            if not stat.S_ISREG(wal.st_mode) or wal.st_uid != os.getuid():
+                raise PermissionError('unsafe teams.sqlite3 sidecar')
             wal_ino, wal_mtime_ns, wal_size = wal.st_ino, wal.st_mtime_ns, wal.st_size
         except FileNotFoundError:
             wal_ino, wal_mtime_ns, wal_size = 0, 0, 0
+        except PermissionError:
+            raise
         except OSError:
             return None
         return (
@@ -1065,14 +1120,303 @@ def _db_fingerprint(db_path):
         )
 
 
+class _LedgerStamps(Mapping):
+    """Immutable ledger index shared with the board signature reader."""
+
+    _LEAF_SIZE = 8
+    _HASH_BITS = 64
+
+    def __init__(self, stamps=None):
+        self._size = len(stamps) if stamps else 0
+        self._root = self._partition(stamps or {}, 0)
+
+    @classmethod
+    def _partition(cls, values, shift):
+        if len(values) <= cls._LEAF_SIZE or shift == cls._HASH_BITS:
+            return values
+        buckets = [{} for _ in range(16)]
+        for sid, stamp in values.items():
+            buckets[(hash(sid) >> shift) & 15][sid] = stamp
+        return tuple(cls._partition(bucket, shift + 4) for bucket in buckets)
+
+    def __getitem__(self, sid):
+        node, key, shift = self._root, hash(sid), 0
+        while isinstance(node, tuple):
+            node = node[(key >> shift) & 15]
+            shift += 4
+        return node[sid]
+
+    def __len__(self):
+        return self._size
+
+    def __iter__(self):
+        def keys(node):
+            if isinstance(node, tuple):
+                for child in node:
+                    yield from keys(child)
+            else:
+                yield from node
+        return keys(self._root)
+
+    def with_stamp(self, sid, value):
+        # Copy one bounded hash path. Older board snapshots keep their values.
+        node, key, shift = self._root, hash(sid), 0
+        parents = []
+        while isinstance(node, tuple):
+            digit = (key >> shift) & 15
+            parents.append((node, digit))
+            node = node[digit]
+            shift += 4
+        if node.get(sid) == value:
+            return self
+        updated = _LedgerStamps()
+        updated._size = self._size + (sid not in node)
+        branch = self._partition({**node, sid: value}, shift)
+        for parent, digit in reversed(parents):
+            branch = (*parent[:digit], branch, *parent[digit + 1:])
+        updated._root = branch
+        return updated
+
+
+@contextmanager
+def _session_commit(conn, data_dir, sid, *, session=False, workers=False, ledger=None, entry=False):
+    """Publish a provably local commit without relabelling intervening WAL writes."""
+    global _write_rev
+    if not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+    db_path = _db_file(data_dir)
+    before = _db_fingerprint(db_path)
+    version = conn.execute('PRAGMA data_version').fetchone()[0]
+    changes = conn.total_changes
+    previous_workers = (
+        {row[0] for row in conn.execute(
+            'SELECT worker_session_id FROM team_workers WHERE root_session_id=?', (sid,))}
+        if workers and _runtime_cache['fingerprint'] == before else set()
+    )
+    with conn:
+        yield
+    if conn.total_changes == changes:
+        return
+    _write_rev += 1
+    if before is None or before not in (
+        _runtime_cache['fingerprint'], _ledger_stamp_cache['fingerprint'],
+        _session_stamp_cache[0], _team_session_cache['fingerprint'],
+        _team_summary_cache['fingerprint'],
+    ):
+        return
+    # Another writer can win the gap after COMMIT. Reacquire without waiting,
+    # and advance only snapshots based on the exact pre-commit fingerprint.
+    timeout = conn.execute('PRAGMA busy_timeout').fetchone()[0]
+    conn.execute('PRAGMA busy_timeout=0')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute('PRAGMA data_version').fetchone()[0] != version:
+            return
+        after = _db_fingerprint(db_path)
+        if after is None or after[1:3] != before[1:3]:
+            return
+        _advance_session_caches(conn, before, after, sid, session=session, workers=workers,
+                                ledger=ledger, entry=entry, previous_workers=previous_workers)
+    except (sqlite3.Error, OSError, ValueError, AttributeError):
+        # The write was committed. A later read may rebuild from the actual WAL.
+        pass
+    finally:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        finally:
+            conn.execute(f'PRAGMA busy_timeout={timeout}')
+
+
+def _stamp_meta(state, formatting):
+    status = state.get('status')
+    worker = state.get('active_worker_sid')
+    return (state.get('enabled', True) is True,
+            status if isinstance(status, str) else None,
+            worker if isinstance(worker, str) else None, *formatting)
+
+
+def _formatting(config):
+    return config['mode'], config['coordinator_role'], coordinator_role_id(config)
+
+
+def _is_active_team_state(state):
+    return state.get('enabled', True) is True and (
+        state.get('status') in ('running', 'paused_checkpoint')
+        or any(state.get(key) for key in ('checkpoint', 'stage_duration_notice', 'active_worker_sid', 'active_roles'))
+    )
+
+
+def _refresh_worker_links(conn, sid, previous_workers):
+    hidden = _runtime_cache['hidden_workers']
+    history = _runtime_cache['history_ids']
+    workers = previous_workers | {row[0] for row in conn.execute(
+        'SELECT worker_session_id FROM team_worker_history WHERE root_session_id=? '
+        'UNION SELECT worker_session_id FROM team_workers WHERE root_session_id=?', (sid, sid),
+    )}
+    for worker in workers:
+        if not worker:
+            continue
+        live = conn.execute(
+            'SELECT root_session_id FROM team_workers WHERE worker_session_id=? '
+            'AND root_session_id<>? ORDER BY rowid DESC LIMIT 1', (worker, worker),
+        ).fetchone()
+        if live:
+            hidden[worker] = live[0]
+            continue
+        prior = conn.execute(
+            'SELECT root_session_id, role_id FROM team_worker_history '
+            'WHERE worker_session_id=? AND root_session_id<>?', (worker, worker),
+        ).fetchone()
+        if prior and ((prior['role_id'] or '').strip() or prior[0] in history):
+            hidden[worker] = prior[0]
+        else:
+            hidden.pop(worker, None)
+
+
+def _advance_session_caches(conn, before, after, sid, *, session, workers, ledger, entry, previous_workers):
+    global _session_stamp_cache, _session_stamp_rev, _team_summary_rev
+    runtime_current = _runtime_cache['fingerprint'] == before
+    meta_current = _session_stamp_cache[0] == before
+    ledger_current = _ledger_stamp_cache['fingerprint'] == before
+    entry_current = _team_session_cache['fingerprint'] == before
+    summary_current = _team_summary_cache['fingerprint'] == before
+    if not (runtime_current or meta_current or ledger_current or entry_current or summary_current):
+        return
+
+    row = None
+    state = None
+    needs_state = (session and meta_current) or ((session or workers) and (runtime_current or summary_current))
+    if sid and (needs_state or (session and ledger_current)):
+        row = conn.execute(
+            'SELECT config_json, state_json, updated_at FROM team_sessions WHERE root_session_id=?', (sid,),
+        ).fetchone()
+        if row and needs_state:
+            state = json.loads(row['state_json'])
+
+    config = None
+    metadata = _session_stamp_cache[1]
+    if sid and session and meta_current:
+        metadata = dict(metadata)
+        if row:
+            config = _resolve_session_config(conn, json.loads(row['config_json']))
+            metadata[sid] = _stamp_meta(state, _formatting(config))
+        else:
+            metadata.pop(sid, None)
+        metadata = MappingProxyType(metadata)
+
+    stamps = _ledger_stamp_cache['stamps']
+    if sid and (session or ledger) and ledger_current:
+        previous = stamps.get(sid, _EMPTY_LEDGER_STAMP)
+        _, max_seq, count, state_hash = previous.split(':')
+        if ledger == 'append':
+            count = int(count) + 1
+            max_seq = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        elif ledger == 'import':
+            max_seq, count = conn.execute(
+                'SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM team_ledger WHERE root_session_id=?', (sid,),
+            ).fetchone()
+        if session:
+            state_hash = f"{hash(row['state_json'] if row else '') & 0xffff:04x}"
+        stamps = stamps.with_stamp(sid, f'team:{max_seq}:{count}:{state_hash}')
+
+    if runtime_current and sid:
+        history = _runtime_cache['history_ids']
+        newly_attributed = bool(row or ledger) and sid not in history
+        if newly_attributed:
+            history.add(sid)
+        if session or workers:
+            team_ids, targets = _runtime_cache['team_ids'], _runtime_cache['single_targets']
+            active_ids = _runtime_cache['active_team_ids']
+            team_ids.discard(sid)
+            active_ids.discard(sid)
+            targets.pop(sid, None)
+            if state is not None:
+                if state.get('enabled', True) is True:
+                    team_ids.add(sid)
+                    if _is_active_team_state(state):
+                        active_ids.add(sid)
+                else:
+                    role_id = state.get('single_model_role_id') or coordinator_role_id(json.loads(row['config_json']))
+                    worker = conn.execute(
+                        'SELECT worker_session_id FROM team_workers WHERE root_session_id=? AND role_id=?',
+                        (sid, role_id),
+                    ).fetchone()
+                    if worker and worker[0]:
+                        targets[sid] = worker[0]
+        if workers or newly_attributed:
+            _refresh_worker_links(conn, sid, previous_workers)
+
+    if summary_current:
+        cache = _team_summary_cache
+        if sid and (session or workers):
+            entries = dict(cache['entries'])
+            if row:
+                snapshot = json.loads(row['config_json'])
+                config = config or _resolve_session_config(conn, snapshot)
+                worker_ids = dict(conn.execute(
+                    'SELECT role_id, worker_session_id FROM team_workers WHERE root_session_id=? ORDER BY role_id',
+                    (sid,),
+                ))
+                entries[sid] = _team_summary_entry(config, snapshot, state, worker_ids)
+            else:
+                entries.pop(sid, None)
+            if entries != cache['entries']:
+                _team_summary_rev += 1
+                cache['entries'] = MappingProxyType(entries)
+        if cache['seeded_fp'] == before:
+            cache['seeded_fp'] = after
+        cache['fingerprint'] = after
+        cache['sessions_rev'] = _sessions_revision(conn)
+
+    if runtime_current:
+        _runtime_cache['fingerprint'] = after
+        _runtime_cache['sessions_rev'] = _sessions_revision(conn)
+    if ledger_current:
+        _ledger_stamp_cache.update(fingerprint=after, stamps=stamps, sessions_rev=_sessions_revision(conn))
+        if ledger == 'append' and _ledger_stamp_cache.get('max_id') is not None:
+            _ledger_stamp_cache['max_id'] = max(_ledger_stamp_cache['max_id'], max_seq)
+            _ledger_stamp_cache['total_count'] += 1
+        elif ledger and ledger != 'append':
+            _ledger_stamp_cache['max_id'] = None
+    if meta_current:
+        _session_stamp_cache = (after, metadata)
+        _session_stamp_rev = _sessions_revision(conn)
+    if entry_current:
+        cache = _team_session_cache
+        entries = cache['entries']
+        if session or workers or entry:
+            for root in sid if isinstance(sid, tuple) else (sid,):
+                entries.pop(root, None)
+        elif ledger and entries.get(sid) is not None:
+            updated = conn.execute(
+                'SELECT updated_at FROM team_sessions WHERE root_session_id=?', (sid,),
+            ).fetchone()
+            if updated:
+                entries[sid] = dict(entries[sid], updated_at=updated[0])
+        if cache['seeded_fp'] == (before[0], before):
+            cache['seeded_fp'] = (after[0], after)
+        cache['fingerprint'] = after
+
+
+def cache_stats():
+    """Return current detailed-cache occupancy without exposing cached rows."""
+    with _lock:
+        return {'team_sessions': len(_team_session_cache['entries']), 'max_team_sessions': MAX_TEAM_SESSION_CACHE}
+
+
+def _sessions_revision(conn):
+    row = conn.execute("SELECT value FROM team_meta WHERE key='__sessions_rev__'").fetchone()
+    return int(row[0]) if row else None
+
+
 def _refresh_cache(data_dir=None):
     db_path = _db_file(data_dir)
     with _lock:
         fingerprint = _db_fingerprint(db_path)
         if fingerprint is None:
-            if not db_path.exists():
-                _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(),
-                                      history_ids=set(), single_targets={}, hidden_workers={})
+            _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(), active_team_ids=set(),
+                                  history_ids=set(), single_targets={}, hidden_workers={})
             return
         if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['fingerprint'] == fingerprint:
             return
@@ -1082,7 +1426,23 @@ def _refresh_cache(data_dir=None):
             if conn is None:
                 return
             conn.execute('BEGIN')
-            team_ids, single_targets = set(), {}
+            sessions_rev = _sessions_revision(conn)
+            max_ledger_id = conn.execute('SELECT COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()[0]
+            if (sessions_rev is not None and _runtime_cache['fingerprint'] is not None
+                    and _runtime_cache['fingerprint'][:3] == fingerprint[:3]
+                    and _runtime_cache.get('sessions_rev') == sessions_rev
+                    and _runtime_cache.get('max_ledger_id') is not None
+                    and max_ledger_id >= _runtime_cache['max_ledger_id']):
+                roots = {r[0] for r in conn.execute(
+                    'SELECT DISTINCT root_session_id FROM team_ledger WHERE seq > ?',
+                    (_runtime_cache['max_ledger_id'],))}
+                if _db_fingerprint(db_path) == fingerprint:
+                    _runtime_cache['history_ids'].update(roots)
+                    _runtime_cache.update(fingerprint=fingerprint, max_ledger_id=max_ledger_id)
+                return
+            team_ids, active_team_ids, single_targets = set(), set(), {}
+            workers = list(conn.execute('SELECT root_session_id, role_id, worker_session_id FROM team_workers'))
+            worker_by_role = {(r['root_session_id'], r['role_id']): r['worker_session_id'] for r in workers}
             history_ids = {r['root_session_id'] for r in conn.execute('SELECT DISTINCT root_session_id FROM team_ledger')}
             for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
                 sid = row['root_session_id']
@@ -1091,14 +1451,13 @@ def _refresh_cache(data_dir=None):
                     state = json.loads(row['state_json'])
                     if state.get('enabled', True) is True:
                         team_ids.add(sid)
+                        if _is_active_team_state(state):
+                            active_team_ids.add(sid)
                     else:
                         role_id = state.get('single_model_role_id') or coordinator_role_id(json.loads(row['config_json']))
-                        worker = conn.execute(
-                            'SELECT worker_session_id FROM team_workers WHERE root_session_id=? AND role_id=?',
-                            (sid, role_id),
-                        ).fetchone()
-                        if worker and worker['worker_session_id']:
-                            single_targets[sid] = worker['worker_session_id']
+                        worker = worker_by_role.get((sid, role_id))
+                        if worker:
+                            single_targets[sid] = worker
                 except (ValueError, AttributeError):
                     continue
             hidden = {}
@@ -1113,7 +1472,7 @@ def _refresh_cache(data_dir=None):
             except sqlite3.OperationalError as exc:
                 if str(exc) != 'no such table: team_worker_history':
                     raise
-            for r in conn.execute('SELECT root_session_id, worker_session_id FROM team_workers'):
+            for r in workers:
                 if r['worker_session_id'] and r['worker_session_id'] != r['root_session_id']:
                     hidden[r['worker_session_id']] = r['root_session_id']
         except sqlite3.Error:
@@ -1124,7 +1483,9 @@ def _refresh_cache(data_dir=None):
                 conn.close()
         if _db_fingerprint(db_path) == fingerprint:
             _runtime_cache.update(db_path=str(db_path), fingerprint=fingerprint, team_ids=team_ids,
-                                  history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden)
+                                  active_team_ids=active_team_ids,
+                                  history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden,
+                                  sessions_rev=sessions_rev, max_ledger_id=max_ledger_id)
 
 
 def _cached_team_field(field, data_dir):
@@ -1135,17 +1496,38 @@ def _cached_team_field(field, data_dir):
         return _runtime_cache[field]
 
 
-def runtime_flags(data_dir=None):
-    """Return ``(team_ids, history_ids, single_targets)`` in a single cache check."""
+def runtime_flags(data_dir=None, *, candidates=None, active_only=False):
+    """Read the requested runtime indexes in one cache check.
+
+    An active-only read returns just the active index in the first slot.
+    Otherwise the three slots contain enabled teams, team history and
+    single-model targets, optionally limited to the candidate IDs.
+    """
     with _lock:
         _refresh_cache(data_dir)
         if _runtime_cache['db_path'] != str(_db_file(data_dir)):
             return (frozenset(), frozenset(), {})
+        if active_only:
+            active = _runtime_cache['active_team_ids']
+            return (frozenset(active if candidates is None else active.intersection(candidates)), frozenset(), {})
+        if candidates is not None:
+            team_ids, history_ids = _runtime_cache['team_ids'], _runtime_cache['history_ids']
+            targets = _runtime_cache['single_targets']
+            return (
+                frozenset(sid for sid in candidates if sid in team_ids),
+                frozenset(sid for sid in candidates if sid in history_ids),
+                {sid: targets[sid] for sid in candidates if sid in targets},
+            )
         return (
             frozenset(_runtime_cache['team_ids']),
             frozenset(_runtime_cache['history_ids']),
             dict(_runtime_cache['single_targets']),
         )
+
+
+def active_team_session_ids(data_dir=None) -> frozenset[str]:
+    """Snapshot the enabled teams with active orchestration or pending team state."""
+    return runtime_flags(data_dir, active_only=True)[0]
 
 
 _REQUIRED_SEED_MARKERS = frozenset({
@@ -1348,7 +1730,9 @@ def ensure_seeded(data_dir=None):
                     )
         finally:
             conn.close()
-        _invalidate_cache()
+        # The new revision invalidates detail reads without evicting their cache
+        # from a slim read that happens to trigger a legacy catalog migration.
+        _invalidate_cache(clear_detail_cache=False)
 
 
 def _migrate_tiered_dev_research_role_v1(conn, now):
@@ -1949,6 +2333,14 @@ def active_roles(team_config):
     return enabled or list(roles)
 
 
+def active_operator_role(team_config):
+    return next(
+        (role for role in active_roles(team_config)
+         if role['id'] in _OPERATOR_ROLE_IDS and role.get('enabled', True)),
+        None,
+    )
+
+
 def normalize_final_gate(raw):
     if not isinstance(raw, dict):
         return dict(DEFAULT_FINAL_GATE)
@@ -2414,11 +2806,13 @@ def save_catalog(payload, data_dir=None):
 def is_team_session(session_id, data_dir=None):
     if not isinstance(session_id, str) or not session_id:
         return False
-    return session_id in _cached_team_field('team_ids', data_dir)
+    with _lock:
+        return session_id in _cached_team_field('team_ids', data_dir)
 
 
 def has_team_history(session_id, data_dir=None):
-    return session_id in _cached_team_field('history_ids', data_dir)
+    with _lock:
+        return session_id in _cached_team_field('history_ids', data_dir)
 
 
 def _role_id_for_key(config, key):
@@ -2467,7 +2861,8 @@ def resolve_default_role_id(config, state=None):
 
 
 def resolve_single_model_target(session_id, data_dir=None):
-    return _cached_team_field('single_targets', data_dir).get(session_id)
+    with _lock:
+        return _cached_team_field('single_targets', data_dir).get(session_id)
 
 
 def coordinator_worker_sid(info):
@@ -2484,18 +2879,30 @@ def question_session_id(session_id, data_dir=None):
     return resolve_single_model_target(session_id, data_dir) or session_id
 
 
-def all_hidden_worker_session_ids(data_dir=None):
-    return set(_cached_team_field('hidden_workers', data_dir))
+def all_hidden_worker_session_ids(data_dir=None, *, candidates=None):
+    with _lock:
+        hidden = _cached_team_field('hidden_workers', data_dir)
+        return set(hidden) if candidates is None else {sid for sid in candidates if sid in hidden}
 
 
 def list_team_session_ids(data_dir=None):
-    return list(_cached_team_field('team_ids', data_dir))
+    with _lock:
+        return list(_cached_team_field('team_ids', data_dir))
 
 
 def root_for_worker_session(worker_sid, data_dir=None):
     if not isinstance(worker_sid, str) or not worker_sid:
         return None
-    return _cached_team_field('hidden_workers', data_dir).get(worker_sid)
+    with _lock:
+        return _cached_team_field('hidden_workers', data_dir).get(worker_sid)
+
+
+def _cache_team_session(sid, entry):
+    entries = _team_session_cache['entries']
+    entries[sid] = entry
+    entries.move_to_end(sid)
+    while len(entries) > MAX_TEAM_SESSION_CACHE:
+        entries.popitem(last=False)
 
 
 def _reset_team_session_cache(db_path_str, fp):
@@ -2503,13 +2910,156 @@ def _reset_team_session_cache(db_path_str, fp):
         db_path=db_path_str,
         fingerprint=fp,
         seeded_fp=None,
-        entries={},
+        entries=OrderedDict(),
     )
+
+
+def _load_session_presets(conn):
+    presets = {}
+    for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
+        try:
+            presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
+        except ValueError:
+            continue
+    return presets
+
+
+def _ensure_session_seeded(data_dir):
+    """Allow legacy catalog reads on a read-only filesystem."""
+    try:
+        ensure_seeded(data_dir)
+    except PermissionError:
+        pass
+    except sqlite3.DatabaseError as exc:
+        error_name = getattr(exc, 'sqlite_errorname', '')
+        if not (error_name.startswith('SQLITE_READONLY')
+                or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
+                or str(exc) == 'attempt to write a readonly database'):
+            raise
+
+
+def _team_summary_entry(config, snapshot, state, worker_ids):
+    coordinator = coordinator_role_id(config)
+    worker_role = state.get('single_model_role_id')
+    enabled = state.get('enabled', True) is True
+    if not enabled and not worker_role:
+        # Older disabled rows were bound against their stored session config.
+        worker_role = coordinator_role_id(snapshot)
+    return {
+        'enabled': enabled,
+        'public': serialize_team_session({'config': config, 'state': state}, slim=True),
+        'coordinator_role_id': coordinator,
+        'coordinator_worker_sid': worker_ids.get(worker_role or coordinator),
+        'worker_sids': tuple(worker_id for worker_id in worker_ids.values() if worker_id),
+    }
+
+
+def _read_team_summary_entries(conn, rows):
+    # Effective roles are embedded in each preset and session snapshot.
+    presets = _load_session_presets(conn)
+    workers = {}
+    for sid, role_id, worker_id in conn.execute(
+        'SELECT root_session_id, role_id, worker_session_id FROM team_workers ORDER BY root_session_id, role_id',
+    ):
+        workers.setdefault(sid, {})[role_id] = worker_id
+    entries = {}
+    for sid, config_json, state_json in rows:
+        try:
+            state = json.loads(state_json)
+            if not isinstance(state, dict):
+                continue
+            snapshot = json.loads(config_json)
+            config = _resolve_session_config(conn, snapshot, presets=presets)
+            entries[sid] = _team_summary_entry(config, snapshot, state, workers.get(sid, {}))
+        except (TypeError, ValueError):
+            continue
+    return MappingProxyType(entries)
+
+
+def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
+    """Read a snapshot of team list entries. Treat nested values as read-only."""
+    global _team_summary_rev
+    db_path = _db_file(data_dir)
+    db_path_str = str(db_path)
+    with _lock:
+        fp = _db_fingerprint(db_path)
+        cache = _team_summary_cache
+        if fp is None:
+            if cache['db_path'] == db_path_str:
+                if cache['entries']:
+                    _team_summary_rev += 1
+                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES)
+            return _EMPTY_TEAM_SUMMARIES
+        if cache['fingerprint'] == fp:
+            return cache['entries']
+        for allow_migration in (True, False):
+            conn = _open_db(data_dir, write=False)
+            if conn is None:
+                return _EMPTY_TEAM_SUMMARIES
+            with closing(conn):
+                try:
+                    conn.execute('BEGIN')
+                    sessions_rev = _sessions_revision(conn)
+                    if (sessions_rev is not None and cache['fingerprint'] is not None
+                            and cache['fingerprint'][:3] == fp[:3]
+                            and cache.get('sessions_rev') == sessions_rev):
+                        if _db_fingerprint(db_path) == fp:
+                            cache['fingerprint'] = fp
+                        return cache['entries']
+                    rows = conn.execute(
+                        'SELECT root_session_id, config_json, state_json FROM team_sessions',
+                    )
+                    first = rows.fetchone()
+                    seeded = cache['seeded_fp'] == fp or (
+                        first is not None and _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                    )
+                    if first is None or seeded or not allow_migration:
+                        result = _EMPTY_TEAM_SUMMARIES if first is None else _read_team_summary_entries(
+                            conn, chain((first,), rows),
+                        )
+                        if _db_fingerprint(db_path) == fp:
+                            if result == cache['entries']:
+                                result = cache['entries']
+                            else:
+                                _team_summary_rev += 1
+                            cache.update(db_path=db_path_str, fingerprint=fp, seeded_fp=fp if seeded else None,
+                                         entries=result, sessions_rev=sessions_rev)
+                        return result
+                    rows.close()
+                except sqlite3.Error:
+                    return _EMPTY_TEAM_SUMMARIES
+
+            # Read the session and its effective preset again after the legacy migration.
+            _ensure_session_seeded(data_dir)
+            fp = _db_fingerprint(db_path)
+            if fp is None:
+                return _EMPTY_TEAM_SUMMARIES
+        return _EMPTY_TEAM_SUMMARIES
+
+
+def team_summaries_revision(data_dir=None):
+    with _lock:
+        all_team_summaries(data_dir)
+        return _team_summary_rev
+
+
+def team_list_entry(root_session_id, data_dir=None) -> dict | None:
+    """Return a shared, read-only team list entry."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None
+    return all_team_summaries(data_dir).get(root_session_id)
+
+
+def team_summary_info(root_session_id, data_dir=None, *, copy_result=False) -> dict | None:
+    """Return the slim public projection, optionally as a caller-owned copy."""
+    entry = team_list_entry(root_session_id, data_dir)
+    public = entry['public'] if entry is not None else None
+    return copy.deepcopy(public) if copy_result and public is not None else public
 
 
 def all_session_stamp_meta(data_dir=None):
     """Read immutable state and effective formatting fields in one DB snapshot."""
-    global _session_stamp_cache
+    global _session_stamp_cache, _session_stamp_rev
     db_path = _db_file(data_dir)
     with _lock:
         fingerprint = _db_fingerprint(db_path)
@@ -2522,12 +3072,13 @@ def all_session_stamp_meta(data_dir=None):
             return _EMPTY_STAMP_META
         try:
             conn.execute('BEGIN')
-            presets = {}
-            for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
-                try:
-                    presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
-                except ValueError:
-                    continue
+            sessions_rev = _sessions_revision(conn)
+            if (sessions_rev is not None and _session_stamp_cache[0] is not None
+                    and _session_stamp_rev == sessions_rev and _session_stamp_cache[0][:3] == fingerprint[:3]):
+                if _db_fingerprint(db_path) == fingerprint:
+                    _session_stamp_cache = (fingerprint, _session_stamp_cache[1])
+                return _session_stamp_cache[1]
+            presets = _load_session_presets(conn)
             meta = {}
             for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
                 try:
@@ -2537,14 +3088,7 @@ def all_session_stamp_meta(data_dir=None):
                     config = _resolve_session_config(conn, json.loads(row['config_json']), presets=presets)
                 except ValueError:
                     continue
-                status = state.get('status')
-                worker = state.get('active_worker_sid')
-                meta[row['root_session_id']] = (
-                    state.get('enabled', True) is True,
-                    status if isinstance(status, str) else None,
-                    worker if isinstance(worker, str) else None,
-                    config['mode'], config['coordinator_role'], coordinator_role_id(config),
-                )
+                meta[row['root_session_id']] = _stamp_meta(state, _formatting(config))
         except sqlite3.Error:
             return _EMPTY_STAMP_META
         finally:
@@ -2552,6 +3096,7 @@ def all_session_stamp_meta(data_dir=None):
         result = MappingProxyType(meta)
         if _db_fingerprint(db_path) == fingerprint:
             _session_stamp_cache = (fingerprint, result)
+            _session_stamp_rev = sessions_rev
         return result
 
 
@@ -2574,6 +3119,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
             entries = _team_session_cache['entries']
             if root_session_id in entries:
                 cached = entries[root_session_id]
+                entries.move_to_end(root_session_id)
                 if cached is None:
                     return None
                 if not allow_migration or _team_session_cache['seeded_fp'] == (db_path_str, fp):
@@ -2589,7 +3135,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 if _db_fingerprint(db_path) == fp:
                     if _team_session_cache['db_path'] != db_path_str or _team_session_cache['fingerprint'] != fp:
                         _reset_team_session_cache(db_path_str, fp)
-                    _team_session_cache['entries'][root_session_id] = None
+                    _cache_team_session(root_session_id, None)
                 return None
             seeded = False
             if allow_migration:
@@ -2597,16 +3143,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 if not seeded:
                     # Release the old read snapshot before migrating and re-read the session and preset together.
                     conn.rollback()
-                    try:
-                        ensure_seeded(data_dir)
-                    except PermissionError:
-                        pass
-                    except sqlite3.DatabaseError as exc:
-                        error_name = getattr(exc, 'sqlite_errorname', '')
-                        if not (error_name.startswith('SQLITE_READONLY')
-                                or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
-                                or str(exc) == 'attempt to write a readonly database'):
-                            raise
+                    _ensure_session_seeded(data_dir)
                     fp = _db_fingerprint(db_path)
                     conn.execute('BEGIN')
                     row = conn.execute(session_query, (root_session_id,)).fetchone()
@@ -2614,7 +3151,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                         if fp is not None and _db_fingerprint(db_path) == fp:
                             if _team_session_cache['db_path'] != db_path_str or _team_session_cache['fingerprint'] != fp:
                                 _reset_team_session_cache(db_path_str, fp)
-                            _team_session_cache['entries'][root_session_id] = None
+                            _cache_team_session(root_session_id, None)
                         return None
                     seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
             workers = {}
@@ -2645,7 +3182,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 _reset_team_session_cache(db_path_str, fp)
             if seeded:
                 _team_session_cache['seeded_fp'] = (db_path_str, fp)
-            _team_session_cache['entries'][root_session_id] = entry
+            _cache_team_session(root_session_id, entry)
             return copy.deepcopy(entry) if copy_result else entry
         return entry
 
@@ -3572,7 +4109,7 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
     if not rows:
         return 0
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             before = conn.total_changes
             conn.executemany(
                 'INSERT INTO team_acceptance_items '
@@ -3593,8 +4130,6 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
                 list(rows.values())[-20:],
             )
             changed = conn.total_changes - before
-        if changed:
-            _invalidate_cache()
         return changed
 
 
@@ -3703,7 +4238,7 @@ def filter_active_turn_acceptance_items(
 def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=None):
     expected = {item['item_key']: item for item in snapshot} if snapshot is not None else None
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             for update in updates:
                 key, status, evidence = update.get('item_key'), update.get('status'), update.get('evidence')
                 if not isinstance(key, str) or status not in ('passed', 'failed'):
@@ -3722,44 +4257,37 @@ def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=
                     sql += ' AND id=? AND updated_at=?'
                     params += (prior['id'], prior['updated_at'])
                 conn.execute(sql, params)
-        _invalidate_cache()
 
 
 def waive_acceptance_item(root_sid, item_key, reason='', data_dir=None):
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             changed = bool(conn.execute(
                 "UPDATE team_acceptance_items SET status='waived', evidence=?, updated_by='user', "
                 'updated_at=? WHERE root_session_id=? AND item_key=?',
                 (reason.strip()[:2400], time.time(), root_sid, item_key),
             ).rowcount)
-        if changed:
-            _invalidate_cache()
         return changed
 
 
 def reopen_acceptance_item(root_sid, item_key, data_dir=None):
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             changed = bool(conn.execute(
                 "UPDATE team_acceptance_items SET status='pending', evidence='', updated_by='user', "
                 'updated_at=? WHERE root_session_id=? AND item_key=?',
                 (time.time(), root_sid, item_key),
             ).rowcount)
-        if changed:
-            _invalidate_cache()
         return changed
 
 
 def delete_acceptance_item(root_sid, item_key, data_dir=None):
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             changed = bool(conn.execute(
                 'DELETE FROM team_acceptance_items WHERE root_session_id=? AND item_key=?',
                 (root_sid, item_key),
             ).rowcount)
-        if changed:
-            _invalidate_cache()
         return changed
 
 
@@ -3797,7 +4325,7 @@ def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
     now = time.time()
     waived = []
     with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, conn:
+        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
             for key in candidates:
                 cur = conn.execute(
                     "UPDATE team_acceptance_items "
@@ -3809,8 +4337,6 @@ def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
                 )
                 if cur.rowcount:
                     waived.append(key)
-        if waived:
-            _invalidate_cache()
     return waived
 
 
@@ -3839,9 +4365,12 @@ def format_acceptance_block(root_sid, *, required_only=False, active_items=None,
     return '\n'.join(lines)
 
 
-def public_session_info(root_session_id, data_dir=None, *, slim=False):
+def public_session_info(root_session_id, data_dir=None, *, slim=False, copy_result=True):
+    """Return public team state. In-process slim readers can borrow the projection."""
+    if slim:
+        return team_summary_info(root_session_id, data_dir, copy_result=copy_result)
     return serialize_team_session(
-        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir, slim=slim,
+        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir,
     )
 
 
@@ -4000,7 +4529,7 @@ def enable_team_session(
                 state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True, workers=True, ledger='import'):
                 conn.execute(
                     'INSERT OR REPLACE INTO team_sessions(root_session_id, config_json, state_json, updated_at) VALUES(?,?,?,?)',
                     (root_session_id, json.dumps(snapshot, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now),
@@ -4087,7 +4616,6 @@ def enable_team_session(
                         )
         finally:
             conn.close()
-        _invalidate_cache()
     return public_session_info(root_session_id, data_dir=data_dir)
 
 
@@ -4131,14 +4659,13 @@ def update_team_session_config(root_session_id, team_config, data_dir=None):
                 state['sticky_role_id'] = None
             state['total_stages'] = len(clean_cfg['roles'])
             snapshot = _session_config_snapshot(conn, clean_cfg)
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True):
                 conn.execute(
                     'UPDATE team_sessions SET config_json=?, state_json=?, updated_at=? WHERE root_session_id=?',
                     (json.dumps(snapshot, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now, root_session_id),
                 )
         finally:
             conn.close()
-        _invalidate_cache()
     return public_session_info(root_session_id, data_dir=data_dir)
 
 
@@ -4147,8 +4674,7 @@ def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=Fals
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            if record_manual_stop:
-                conn.execute('BEGIN IMMEDIATE')
+            conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(
                 'SELECT state_json FROM team_sessions WHERE root_session_id=?',
                 (root_session_id,),
@@ -4162,14 +4688,13 @@ def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=Fals
                     'SELECT MAX(seq) FROM team_ledger WHERE root_session_id=?', (root_session_id,),
                 ).fetchone()[0]
                 state.update(manual_stop_active=True, manual_stop_seq=seq or 0)
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True):
                 conn.execute(
                     'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
                     (json.dumps(state, ensure_ascii=False), now, root_session_id),
                 )
         finally:
             conn.close()
-        _invalidate_cache()
         return state
 
 
@@ -4180,7 +4705,7 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
         conn = _open_db(data_dir, write=True)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True, ledger='append'):
                 row = conn.execute('SELECT state_json FROM team_sessions WHERE root_session_id=?', (root_session_id,)).fetchone()
                 if not row:
                     raise KeyError(root_session_id)
@@ -4226,8 +4751,6 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                     }, now)
         finally:
             conn.close()
-        if changed:
-            _invalidate_cache()
         return public_session_info(root_session_id, data_dir=data_dir), changed
 
 
@@ -4281,7 +4804,7 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
         conn = _open_db(data_dir, write=True)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True):
                 rows = conn.execute(
                     "SELECT seq, meta_json FROM team_ledger "
                     "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
@@ -4329,8 +4852,6 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
                     changed = True
         finally:
             conn.close()
-        if changed:
-            _invalidate_cache()
         return public_session_info(root_session_id, data_dir=data_dir), changed
 
 
@@ -4388,7 +4909,7 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
             )
             if baseline_count is not None:
                 state['single_model_baseline_count'] = baseline_count
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, session=True, ledger='append'):
                 conn.execute(
                     'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
                     (json.dumps(state, ensure_ascii=False), now, root_session_id),
@@ -4399,7 +4920,6 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 )
         finally:
             conn.close()
-        _invalidate_cache()
         return True
 
 
@@ -4438,15 +4958,13 @@ def record_worker_history(root_session_id, worker_session_id, *, role_id=None, p
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, workers=True):
                 recorded = _upsert_worker_history(
                     conn, root_session_id, worker_session_id,
                     role_id=role_id, provider=provider, native_session_id=native_session_id, now=now,
                 )
         finally:
             conn.close()
-        if recorded:
-            _invalidate_cache()
     return recorded
 
 
@@ -4458,7 +4976,7 @@ def bind_worker_session(
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, workers=True):
                 # Preserve any previously bound worker before rotating this `(root_session_id, role_id)` slot.
                 prev = conn.execute(
                     'SELECT worker_session_id, provider, native_session_id, created_at FROM team_workers WHERE root_session_id=? AND role_id=?',
@@ -4507,7 +5025,6 @@ def bind_worker_session(
                 )
         finally:
             conn.close()
-        _invalidate_cache()
 
 
 def record_worker_app_model(worker_session_id, model, *, sent_at, data_dir=None):
@@ -4515,7 +5032,13 @@ def record_worker_app_model(worker_session_id, model, *, sent_at, data_dir=None)
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            roots = tuple(row[0] for row in conn.execute(
+                "SELECT DISTINCT root_session_id FROM team_workers "
+                "WHERE worker_session_id=? AND provider='antigravity' AND app_model_sent_at<=?",
+                (worker_session_id, sent_at),
+            ))
+            with _session_commit(conn, data_dir, roots, entry=True):
                 conn.execute(
                     """UPDATE team_workers SET app_model=?, app_model_sent_at=?
                        WHERE worker_session_id=? AND provider='antigravity' AND app_model_sent_at<=?""",
@@ -4523,7 +5046,6 @@ def record_worker_app_model(worker_session_id, model, *, sent_at, data_dir=None)
                 )
         finally:
             conn.close()
-        _invalidate_cache()
 
 
 def advance_worker_cursor(root_session_id, role_id, cursor_seq, data_dir=None):
@@ -4531,14 +5053,13 @@ def advance_worker_cursor(root_session_id, role_id, cursor_seq, data_dir=None):
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, entry=True):
                 conn.execute(
                     'UPDATE team_workers SET cursor_seq=MAX(cursor_seq, ?), updated_at=? WHERE root_session_id=? AND role_id=?',
                     (int(cursor_seq), now, root_session_id, role_id),
                 )
         finally:
             conn.close()
-        _invalidate_cache()
 
 
 def _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta, created_at):
@@ -4554,12 +5075,11 @@ def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, m
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            with conn:
+            with _session_commit(conn, data_dir, root_session_id, ledger='append'):
                 seq = _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta, now)
                 conn.execute('UPDATE team_sessions SET updated_at=? WHERE root_session_id=?', (now, root_session_id))
         finally:
             conn.close()
-        _invalidate_cache()
         return seq
 
 
@@ -4675,6 +5195,149 @@ def list_ledger_entries(root_session_id, *, after_seq=0, data_dir=None):
             conn.close()
 
 
+_COLD_TEAM_STATES = ('idle', 'completed', 'failed', 'stopped', 'canceled', 'cancelled')
+_LEDGER_COLUMNS = 'seq, root_session_id, entry_kind, role_id, text, meta_json, created_at'
+_COLD_LEDGER_FILTER = 'root_session_id=? AND seq<=? AND created_at<=?'
+
+
+def _cold_ledger_plan(conn, cutoff, keep_recent):
+    plan = []
+    kept = 0
+    for row in conn.execute('SELECT root_session_id, state_json FROM team_sessions WHERE updated_at<=?', (cutoff,)):
+        try:
+            state = json.loads(row['state_json'])
+        except (TypeError, ValueError):
+            continue
+        if (
+            not isinstance(state, dict) or state.get('status') not in _COLD_TEAM_STATES
+            or state.get('last_turn_outcome') in ('awaiting_async', 'fuse_warning')
+            or any(state.get(key) for key in ('checkpoint', 'inflight_checkpoint', 'active_roles',
+                                             'active_worker_sid', 'active_role_id', 'turn_id',
+                                             'waiting_on_approval', 'awaiting_question'))
+        ):
+            continue
+        sid = row['root_session_id']
+        boundary = conn.execute(
+            'SELECT seq FROM team_ledger WHERE root_session_id=? ORDER BY seq DESC LIMIT 1 OFFSET ?',
+            (sid, keep_recent),
+        ).fetchone()
+        total, selected = conn.execute(
+            'SELECT COUNT(*), COUNT(CASE WHEN seq<=? AND created_at<=? THEN 1 END) '
+            'FROM team_ledger WHERE root_session_id=?',
+            (boundary[0] if boundary else None, cutoff, sid),
+        ).fetchone()
+        kept += total - selected
+        if selected:
+            plan.append((sid, boundary[0], selected))
+    return plan, kept
+
+
+def _open_ledger_archive(path, source):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    target = path.lstat()
+    if os.path.samestat(source.lstat(), target):
+        raise PermissionError('归档库必须与编队主库分开')
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        try:
+            info = target if not suffix else os.lstat(str(path) + suffix)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError('不安全的编队归档库路径')
+    harden_db_permissions(path)
+    return sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True, isolation_level=None, timeout=5.0)
+
+
+def _copy_cold_ledger(conn, archive_path, source, plan, cutoff):
+    with closing(_open_ledger_archive(archive_path, source)) as archive:
+        archive.execute('PRAGMA synchronous=FULL')
+        archive.execute('BEGIN IMMEDIATE')
+        with archive:
+            archive.execute(
+                'CREATE TABLE IF NOT EXISTS team_ledger (seq INTEGER PRIMARY KEY, '
+                'root_session_id TEXT NOT NULL, entry_kind TEXT NOT NULL, role_id TEXT, '
+                'text TEXT NOT NULL, meta_json TEXT NOT NULL, created_at REAL NOT NULL)'
+            )
+            archive.execute(
+                'CREATE INDEX IF NOT EXISTS idx_team_ledger_root_seq ON team_ledger(root_session_id, seq)'
+            )
+            for sid, boundary, _ in plan:
+                with closing(conn.execute(
+                    f'SELECT {_LEDGER_COLUMNS} FROM team_ledger WHERE {_COLD_LEDGER_FILTER} ORDER BY seq',
+                    (sid, boundary, cutoff),
+                )) as source_rows:
+                    while batch := source_rows.fetchmany(256):
+                        expected = {row[0]: tuple(row) for row in batch}
+                        archive.executemany(
+                            f'INSERT INTO team_ledger ({_LEDGER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?) '
+                            'ON CONFLICT(seq) DO NOTHING',
+                            expected.values(),
+                        )
+                        marks = ','.join('?' for _ in expected)
+                        migrated = {row[0]: row for row in archive.execute(
+                            f'SELECT {_LEDGER_COLUMNS} FROM team_ledger WHERE seq IN ({marks})', tuple(expected)
+                        )}
+                        if migrated != expected:
+                            raise sqlite3.IntegrityError('编队归档台账与源记录不一致，已保留源记录')
+
+
+def archive_cold_ledger_entries(*, max_age_days=30, keep_recent_per_session=200, data_dir=None, dry_run=False):
+    """Move old ledger rows out of settled teams. Kept rows count only eligible sessions."""
+    if not isinstance(max_age_days, (int, float)) or isinstance(max_age_days, bool):
+        raise ValueError('max_age_days 必须是非负有限数')
+    try:
+        age_seconds = max_age_days * 86400.0
+    except OverflowError:
+        raise ValueError('max_age_days 必须是非负有限数') from None
+    if not math.isfinite(age_seconds) or age_seconds < 0:
+        raise ValueError('max_age_days 必须是非负有限数')
+    if (not isinstance(keep_recent_per_session, int) or isinstance(keep_recent_per_session, bool)
+            or not 0 <= keep_recent_per_session <= 2**63 - 1):
+        raise ValueError('keep_recent_per_session 必须是 SQLite 支持的非负整数')
+    dry_run = bool(dry_run)
+    cutoff = time.time() - age_seconds
+    source = _db_file(data_dir)
+    archive_path = source.with_name('teams-archive.sqlite3')
+    result = {'archived_sessions': 0, 'archived_rows': 0, 'kept_rows': 0,
+              'archive_path': str(archive_path), 'dry_run': dry_run}
+    with _lock:
+        try:
+            source.lstat()
+        except FileNotFoundError:
+            return result
+        conn = _open_db(data_dir, write=not dry_run)
+        if conn is None:
+            return result
+        with closing(conn):
+            conn.execute('BEGIN' if dry_run else 'BEGIN IMMEDIATE')
+            with conn:
+                plan, kept = _cold_ledger_plan(conn, cutoff, keep_recent_per_session)
+                result.update(archived_sessions=len(plan), archived_rows=sum(row[2] for row in plan), kept_rows=kept)
+                if dry_run or not plan:
+                    return result
+                # The hot database uses WAL. Commit and verify the copy before
+                # deleting from it so a crash between commits can only duplicate rows.
+                _copy_cold_ledger(conn, archive_path, source, plan, cutoff)
+                for sid, boundary, count in plan:
+                    deleted = conn.execute(
+                        f'DELETE FROM team_ledger WHERE {_COLD_LEDGER_FILTER}', (sid, boundary, cutoff),
+                    ).rowcount
+                    if deleted != count:
+                        raise sqlite3.IntegrityError('编队归档删除数量与已核验的副本不一致')
+            _invalidate_cache()
+            try:
+                conn.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+            except sqlite3.Error:
+                # Both transactions have committed. A later checkpoint can finish.
+                pass
+    return result
+
+
 def latest_visible_role_reply_text(root_session_id, *, before_seq=None, data_dir=None) -> str:
     """Return the latest user-visible `role_reply` text before `before_seq`, or `''`."""
     if not isinstance(root_session_id, str) or not root_session_id:
@@ -4729,43 +5392,54 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             return (row['text'] or '').strip() if row else ''
 
 
-def ledger_stamp(root_session_id, data_dir=None):
+def all_ledger_stamps(data_dir=None):
+    """Return one immutable ledger snapshot; external pure appends update only touched roots."""
     db_path = _db_file(data_dir)
     with _lock:
         fp = _db_fingerprint(db_path)
+        cache = _ledger_stamp_cache
         if fp is None:
-            return 'team:0'
-        if _ledger_stamp_cache['fingerprint'] == fp:
-            return _ledger_stamp_cache['stamps'].get(root_session_id, _EMPTY_LEDGER_STAMP)
+            return MappingProxyType({})
+        if cache['fingerprint'] == fp:
+            return MappingProxyType(cache['stamps'])
         conn = _open_db(data_dir, write=False)
         if conn is None:
-            return 'team:0'
-        try:
+            return MappingProxyType({})
+        with closing(conn):
             conn.execute('BEGIN')
-            ledger_by_root = {
-                row['root_session_id']: (row['max_seq'], row['cnt'])
-                for row in conn.execute(
-                    'SELECT root_session_id, COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt '
-                    'FROM team_ledger GROUP BY root_session_id'
-                )
-            }
-            state_by_root = {
-                row['root_session_id']: row['state_json']
-                for row in conn.execute('SELECT root_session_id, state_json FROM team_sessions')
-            }
-            stamps = {}
-            for sid in set(ledger_by_root) | set(state_by_root):
-                max_seq, cnt = ledger_by_root.get(sid, (0, 0))
-                st_part = state_by_root.get(sid, '')
-                stamps[sid] = f"team:{max_seq}:{cnt}:{hash(st_part) & 0xffff:04x}"
-        except sqlite3.Error:
-            return 'team:0'
-        finally:
-            conn.close()
-        if _db_fingerprint(db_path) == fp:
-            _ledger_stamp_cache['fingerprint'] = fp
-            _ledger_stamp_cache['stamps'] = stamps
-        return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
+            sessions_rev = _sessions_revision(conn)
+            total, max_id = conn.execute('SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()
+            added = None
+            if (sessions_rev is not None and cache['fingerprint'] is not None
+                    and cache['fingerprint'][:3] == fp[:3]
+                    and cache.get('max_id') is not None
+                    and cache.get('sessions_rev') == sessions_rev and max_id >= cache['max_id']):
+                added = list(conn.execute('SELECT root_session_id, seq FROM team_ledger WHERE seq > ? ORDER BY seq',
+                                          (cache['max_id'],)))
+                if len(added) != total - cache['total_count']:
+                    added = None
+            if added is not None:
+                stamps = cache['stamps']
+                for sid, seq in added:
+                    _, old_seq, count, state_hash = stamps.get(sid, _EMPTY_LEDGER_STAMP).split(':')
+                    stamps = stamps.with_stamp(sid, f'team:{max(int(old_seq), seq)}:{int(count)+1}:{state_hash}')
+            else:
+                ledger = {r[0]: (r[1], r[2]) for r in conn.execute(
+                    'SELECT root_session_id, COALESCE(MAX(seq), 0), COUNT(*) FROM team_ledger GROUP BY root_session_id')}
+                states = dict(conn.execute('SELECT root_session_id, state_json FROM team_sessions'))
+                stamps = _LedgerStamps({sid: f"team:{ledger.get(sid, (0,0))[0]}:{ledger.get(sid, (0,0))[1]}:{hash(states.get(sid, '')) & 0xffff:04x}"
+                                        for sid in ledger.keys() | states.keys()})
+            if _db_fingerprint(db_path) == fp:
+                cache.update(fingerprint=fp, db_path=str(db_path), stamps=stamps, sessions_rev=sessions_rev,
+                             max_id=max_id, total_count=total)
+            return MappingProxyType(stamps)
+
+
+def ledger_stamp(root_session_id, data_dir=None):
+    stamps = all_ledger_stamps(data_dir)
+    if not stamps and not _db_file(data_dir).exists():
+        return 'team:0'
+    return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
 
 
 # ----- Context Sync Builder & Protocol Parsers ---------------------------------------------------------------
@@ -5902,11 +6576,53 @@ def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_
     return '\n\n'.join(kept)
 
 
+_ARCHITECT_ROOT_CAUSE_RULE = (
+    '按根因层级定方案：单点缺陷/文案/测试最小直修，禁过度抽象或无故扩改。'
+    '契约/状态机/上游根因从第一性原理根治，推进中缺陷也按此处理。'
+)
+_ARCHITECT_EXCEPTION_BOUNDARY = '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界。'
+ARCHITECT_PATCH_SMELLS = (
+    '魔法阈值、硬截断或丢数据凑上限、正则或文本猜结构化契约、'
+    '特判/吞异常/盲重试掩盖上游错位、前端遮掩底层契约混杂'
+)
+ARCHITECT_ANTI_PATCH_REDLINES = f'禁止用{ARCHITECT_PATCH_SMELLS}掩盖根因。' + _ARCHITECT_EXCEPTION_BOUNDARY
+ARCHITECT_ANTI_PATCH_P1_RULE = (
+    '- P1（反补丁）：仅在 Diff 证实局部绕行掩盖根因且违反核心契约或不变量时报告，'
+    '给出行号、触发条件和具体后果。' + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
+    + '单点缺陷最小修复不得报 P1。'
+    '施工契约已明示紧急止血或外部受限例外并交代取舍与遗留边界时，不得仅以该做法重复报 P1。'
+)
+
+
+def is_architect_coordinator(team_config, role_spec, *, is_coordinator=False, effective_level=None):
+    if not is_coordinator:
+        return False
+    coordinator_id = coordinator_role_id(team_config)
+    role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
+    return role_spec['id'] == coordinator_id and (entry_role_id(team_config) != coordinator_id or role_level == '3-1')
+
+
+def architect_first_principles_nudge(context_kind, *, has_code_changes=False, has_failure=False):
+    if context_kind == 'feedback':
+        if not (has_code_changes or has_failure):
+            return ''
+        return (
+            '第一性原理自检：对照改动和失败回执核实根因。单点问题最小直修，禁过度抽象或无故扩改。'
+            '发现补丁绕行须修订方案后再派单或结单。' + ARCHITECT_ANTI_PATCH_REDLINES
+        )
+    action = {
+        'escalation': '核实交接证据，从第一性原理重新定方案，禁照搬一线局部补丁。',
+        'soft_nudge': '复核停滞背后的根因及上游契约，修正工单后再执行。',
+        'gate_rework': '按驳回证据检查根因、契约和现有改动，修订根治机制后再派返修。',
+    }[context_kind]
+    return '第一性原理自检：' + action + '写明问题本质、核心不变量、根治机制或例外取舍。' + ARCHITECT_ANTI_PATCH_REDLINES
+
+
 _LEVEL_DISCIPLINES = {
     '1-2': '按工单范围快速执行，优先完成明确的小修、只读调研或既定验证，遇到跨模块决策交还主控。',
     '2-1': '独立负责分配模块的实现与复杂排障，遵守接口契约并提供变更和检测证据。',
     '2-2': '首接轻问答、查证和局部小修，方案及大改交架构总控。受委派时只读查证或独立审查。',
-    '3-1': '从第一性原理亲定方案与契约；严禁亲自修改源码、提交或远程运维，点名也须派单验收。',
+    '3-1': '按根因层级从第一性原理处理。严禁亲自修改源码、提交或远程运维，须派单验收。',
 }
 _ACTION_DISCIPLINES = {
     'research': '只读调查指定范围；坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手，严禁发散深挖无关源码或假设），仅按「1 句结论 + 3–5 条关键事实 + 证据坐标」精简回传。',
@@ -5935,21 +6651,8 @@ _CODE_TARGETED_VERIFY_RULE = (
 
 
 def _worker_visual_guidance(role_spec):
-    model = (role_spec.get('model') or '').strip().lower().rsplit('/', 1)[-1]
-    host = (role_spec.get('host') or '').strip().lower()
-    family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
-    name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
-    preference = {
-        'gemini': '优先用 `html-visual`。',
-        'claude': '优先用 `html-visual` 或精排 `svg`。',
-    }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
-    return (
-        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
-        '简单文字或列表能说清时不必强画。'
-        + preference
-        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
-        '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
-    )
+    return prompts.visual_guidance_text(host=role_spec.get('host'), model=role_spec.get('model'))
+
 
 
 def build_worker_prompt_with_delta(
@@ -5995,7 +6698,10 @@ def build_worker_prompt_with_delta(
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
     is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
-    is_architect = is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id
+    is_architect = is_architect_coordinator(
+        team_config, role_spec, is_coordinator=is_coordinator, effective_level=effective_level,
+    )
+    is_tiered_coord = is_architect or is_first_line
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
@@ -6005,7 +6711,7 @@ def build_worker_prompt_with_delta(
         + (f" / {r['model']}" if r.get('model') else '')
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
         + '）'
-        + ('' if is_first_line or is_architect else f"：{(r.get('prompt') or '')[:roster_prompt_limit]}")
+        + ('' if is_tiered_coord else f"：{(r.get('prompt') or '')[:roster_prompt_limit]}")
         for r in roles
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
@@ -6085,6 +6791,9 @@ def build_worker_prompt_with_delta(
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
     parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
     parts.append(
+        '3 分钟内可回合内等待。长作业保存外部任务 ID，用 tower-schedule watch 为原会话守望，禁用宿主定时器。'
+        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即结束。'
+        if is_tiered_coord else
         '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
         '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
         '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
@@ -6238,13 +6947,17 @@ def build_worker_prompt_with_delta(
             archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 slot_write，由系统按槽位静默维护，无需弹窗确认）。"
         else:
             archive_note = "问题档案上下文由档案插件自动静默管理（当前为非交互 CLI 通道，严禁弹窗或等待人工确认）。"
-        parts.append(
+        execution_note = (
+            "协同执行约束：本步由 Tower 编排。外部路由一律 direct，禁工作流选型、开场问卷、弹窗、"
+            "request_user_input_async 和 sleep 等待。"
+            if is_tiered_coord else
             "协同执行约束：你当前由 Tower 多模型编排器自动驱动，并非人工新开会话入口。"
             "如收到任何外部插件或钩子的会话路由/工作流选型提示，一律按独立直通执行（direct / 不进入外部工作流）处理，"
             "严禁发起工作流选型或开场问卷（如询问“进入哪种工作流”）、严禁弹窗或调用 request_user_input_async、严禁 sleep 阻塞等待人工响应。"
-            + archive_note
-            + "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
         )
+        parts.append(execution_note + archive_note + (
+            '' if is_tiered_coord else "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
+        ))
     if roster_lines:
         parts.append("当前编队成员名册：\n" + '\n'.join(roster_lines))
     if delta_block:
@@ -6278,34 +6991,28 @@ def build_worker_prompt_with_delta(
                 '复盘定治理路线、终验暴露系统性缺陷。最多 1 步只读摸底，带齐事实/路径/边界末尾单发 '
                 f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
                 '（重大取舍或不可逆风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."）。'
+                f'凡需靠{ARCHITECT_PATCH_SMELLS}掩盖根因，即便仅改 1–2 文件也须升 @{coord_m}。'
             )
         elif not allow_escalation:
             first_line_protocol += f'本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单；遇到超界任务说明阻塞。'
         parts.append(first_line_protocol)
-    elif is_architect and not suppress_acceptance_block:
-        entry = next(r for r in roles if r['id'] == entry_id)
-        light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
-            (r for r in downward_roles if r['id'] == 'researcher'), None,
-        ) or next(
-            (r for r in downward_roles if r.get('level') == '1-2' and r['id'] != entry_id), None,
-        )
-        senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
-            (r for r in downward_roles if r.get('level') == '2-1' and r['id'] != entry_id), None,
-        ) or next(
-            (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
-        )
-        light_m = light_role['mention'] if light_role else '1-2'
-        senior_m = senior_role['mention'] if senior_role else '2-1'
-        entry_m = entry['mention']
-        parts.append(
-            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用事实与边界统筹交付'
-            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研；禁改码/提交/SSH）。'
-            '大改由你从第一性原理亲自定方案，界定问题本质、核心不变量、根治机制与补丁取舍及契约边界，禁照搬一线局部补丁。'
-            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
-            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12文件/≥3阶段）先验 Milestone 1 再开下阶段。'
-            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
-            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
-        )
+
+    if is_coordinator:
+        operator = active_operator_role(team_config)
+        if operator and role_spec['id'] not in _OPERATOR_ROLE_IDS:
+            mention = operator['mention']
+            if turn_read_only:
+                parts.append('编队主控禁止直接调用浏览器工具。')
+            elif is_tiered_coord:
+                parts.append(
+                    f'编队主控禁止直接调用浏览器工具，请派 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>。'
+                )
+            else:
+                parts.append(
+                    '编队主控禁止直接调用浏览器工具。Tower 会在工具执行前硬拦截。'
+                    f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
+                    f' 委派给 @{mention}。'
+                )
 
     if is_coordinator and not suppress_acceptance_block:
         entry_review_id = entry_id if entry_id != coord_id else '2-2'
@@ -6321,21 +7028,27 @@ def build_worker_prompt_with_delta(
                 if rev_role else '（如用户明确要求审查，派独立只读审查 mode="review"）'
             )
         parts.append(
-            '编码验收与后台审查红线：常规改动由编码角色编写并跑通定向自测即可直接收口，除非用户明确要求代码审查，否则结单前无需派发同步审查'
+            '编码验收与后台审查红线：'
+            + ('常规定向自测后收口，' if is_tiered_coord else '常规改动由编码角色编写并跑通定向自测即可直接收口，')
+            + '除非用户明确要求代码审查，否则结单前无需派发同步审查'
             f'{review_target_hint}；'
-            '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
-            '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            + (
+                '大改或高敏代码通过测试后，系统自动触发非阻塞后台异构 diff 审查，仅报实锤 P0/P1。'
+                if is_tiered_coord else
+                '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
+            )
+            + '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
             '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
             '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
-        if is_first_line or is_architect:
+        if is_tiered_coord:
             parts.append(
-                '回合内探针默认 180 秒、最长 300 秒，只用单行白名单只读命令，禁 Worktree 主仓路径和与派单/裁决同发。'
+            '回合内探针默认 180 秒、最长 300 秒，仅白名单单行只读命令，禁 Worktree 主仓路径及同发派单/裁决。'
                 '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
-                '（expect 选一项，change 可加 baseline）。也可用 waiting + progress 回报。'
+            '（expect 单选，change 可加 baseline）。也可用 waiting + progress。'
             )
         else:
             parts.append(
@@ -6372,6 +7085,16 @@ def build_worker_prompt_with_delta(
             coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
         spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
+        delegation_notes = (
+            'effort 按职级。仅无需桌面/登录态可加 fallback="cli"。同角色复用会话与缓存。'
+            'slice/scope 不重叠自动并发，只读可并发，有依赖或重叠标 parallel="false"。'
+            '用 <tower-delegate> 派给名册内角色，禁宿主子 Agent 或 Task。'
+            if is_tiered_coord else
+            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
+            '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
+        )
         parts.append(
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
             f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
@@ -6379,10 +7102,7 @@ def build_worker_prompt_with_delta(
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
             + spec_hint
-            + '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
-            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
-            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
-            '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
+            + delegation_notes
             + extra_hints
         )
         if is_coordinator and not design_confirm_mode and not is_first_line:
@@ -6404,12 +7124,45 @@ def build_worker_prompt_with_delta(
             "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
+    if is_architect and not suppress_acceptance_block:
+        entry = next((r for r in downward_roles if r['id'] == entry_id), None)
+        light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
+            (r for r in downward_roles if r['id'] == 'researcher'), None,
+        ) or next(
+            (r for r in downward_roles if r.get('level') == '1-2' and r['id'] != entry_id), None,
+        )
+        senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('level') == '2-1' and r['id'] != entry_id), None,
+        ) or next(
+            (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
+        )
+        light_m = light_role['mention'] if light_role else '1-2'
+        senior_m = senior_role['mention'] if senior_role else '2-1'
+        entry_m = entry['mention'] if entry else ''
+        handoff = f'收到 @{entry_m} 升级交棒或点名后' if entry else '直接接单后'
+        entry_scope = (
+            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
+            if entry else ''
+        )
+        parts.append(
+            f'架构总控协议：{handoff}复用交接证据，禁重扫全仓。缺证据才并发派 @{light_m} mode="research" 分片调研。'
+            + entry_scope + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
+            + '方案先自审。多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），'
+            '首段写问题本质、核心不变量与根治机制或例外取舍。'
+            '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
+        )
+
     async_wait_enabled = (
         supports_async_wait(role_spec.get('host'), effective_harness)
         if allow_async_wait is None else bool(allow_async_wait)
     )
     if async_wait_enabled:
         parts.append(
+            "后台等待协议：仅等已启动且 3 分钟内可返回的命令或子代理。"
+            "末尾仅附 <tower-wait>等待事项</tower-wait>，禁同发委派/裁决。回执到达继续，交付无标签。"
+            if is_tiered_coord else
             "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
             "使用此协议时，"
             "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"

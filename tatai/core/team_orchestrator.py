@@ -513,6 +513,12 @@ def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
     return dict(result)
 
 
+def active_team_run_ids():
+    """Read-only snapshot of active orchestration roots for batch readers."""
+    with _active_runs_lock:
+        return frozenset(_active_stop_events)
+
+
 def is_team_run_active(session_id):
     """True while `session_id` has an active multi-agent orchestration thread running."""
     if not session_id:
@@ -6576,6 +6582,7 @@ def _record_harness_pause_checkpoint(
     dynamic_coordinator_role_id=None,
     dynamic_remaining_delegations=None,
     dynamic_feedback_blocks=None,
+    dynamic_architect_feedback=None,
     dynamic_hops=0,
     dynamic_budget_hops=None,
     dynamic_hop_budget=None,
@@ -6630,6 +6637,7 @@ def _record_harness_pause_checkpoint(
         'dynamic_coordinator_role_id': dynamic_coordinator_role_id,
         'dynamic_remaining_delegations': list(dynamic_remaining_delegations or []),
         'dynamic_feedback_blocks': list(dynamic_feedback_blocks or []),
+        **({'dynamic_architect_feedback': dict(dynamic_architect_feedback)} if dynamic_architect_feedback else {}),
         'dynamic_hops': int(dynamic_hops or 0),
         **({'dynamic_budget_hops': int(dynamic_budget_hops)} if dynamic_budget_hops is not None else {}),
         **({'dynamic_hop_budget': int(dynamic_hop_budget)} if dynamic_hop_budget is not None else {}),
@@ -8680,7 +8688,7 @@ def _waiver_question_guidance_instruction(audit, role):
     return '\n'.join(lines)
 
 
-def _gate_rework_instruction(audit, role, *, mid_turn_reply_published=False):
+def _gate_rework_instruction(audit, role, *, mid_turn_reply_published=False, is_architect=False):
     actions = {
         'needs_execution': '必须真实返修或补测并取得新回执',
         'needs_report_fix': '按照实际证据补齐报告的三栏披露',
@@ -8699,6 +8707,8 @@ def _gate_rework_instruction(audit, role, *, mid_turn_reply_published=False):
         action = actions.get(issue.get('action_required'), '核查原始回执后修复')
         lines.append(f"{index}. [{key}] {issue['reason']}。处理要求：{action}。")
     lines.append('可继续委派相关执行与验证角色。仅修改措辞无法替代真实执行，只有用户可豁免验收项。')
+    if is_architect:
+        lines.append(teams.architect_first_principles_nudge('gate_rework'))
     return '\n'.join(lines)
 
 
@@ -9985,6 +9995,13 @@ def _maybe_schedule_async_code_review(
             async_kw['session_aiden_degraded'] = 'aiden_codex' in async_degraded_channels
         if _accepts_kwarg(async_code_review.schedule_async_code_review, 'exclude_aiden_models'):
             async_kw['exclude_aiden_models'] = async_degraded_models
+        if teams.is_architect_coordinator(
+            team_cfg, current_role, is_coordinator=True, effective_level=current_role.get('effective_level'),
+        ):
+            if _accepts_kwarg(async_code_review.schedule_async_code_review, 'check_patch_workarounds'):
+                async_kw['check_patch_workarounds'] = True
+            if _accepts_kwarg(async_code_review.schedule_async_code_review, 'architect_spec'):
+                async_kw['architect_spec'] = teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
         async_code_review.schedule_async_code_review(
             board,
             root_sid,
@@ -10087,6 +10104,7 @@ def _run_dynamic_flow(
     step_harness_override = harness_override
     pending_coordinator_summary = bool((frame or {}).get('pending_coordinator_summary'))
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
+    architect_feedback = dict((frame or {}).get('architect_feedback') or {})
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
     stage_duration_notified_windows = _safe_nonneg_int((frame or {}).get('stage_duration_notified_windows'))
@@ -10229,6 +10247,18 @@ def _run_dynamic_flow(
 
     def observe_completed_wave(steps):
         nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
+        if architect_active:
+            for step_role, _, _, result, _ in steps:
+                meta = result.get('reply_meta') or {}
+                status, _ = _step_status_and_progress(result.get('raw_reply') or result.get('clean_reply') or '', meta)
+                step_mode = meta.get('action_mode') or step_role.get('action_mode')
+                changed_files = _step_changed_files(result)
+                real_code_changed = bool(team_policy.real_code_files_for_async_review(changed_files))
+                if real_code_changed or (step_mode == 'code' and not changed_files):
+                    architect_feedback['has_code_changes'] = True
+                if (meta.get('worker_error') or status in {'failed', 'blocked'}
+                        or (result.get('verdict') or meta.get('verdict')) == 'REVISE'):
+                    architect_feedback['has_failure'] = True
         numbered_steps = [
             (role, brief, dict(
                 dispatch, wave_number=total_hops,
@@ -10284,6 +10314,7 @@ def _run_dynamic_flow(
             'dynamic_hop_budget': hop_budget,
             'dynamic_convergence_state': tracker.checkpoint_state(),
             'dynamic_wave_budget_charged': wave_budget_charged,
+            **({'dynamic_architect_feedback': dict(architect_feedback)} if architect_feedback else {}),
             'dynamic_probe_rejections': probe_rejections,
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
@@ -10684,6 +10715,9 @@ def _run_dynamic_flow(
         effective_allow_escalation = bool(allow_escalation and not coordinated_workflow)
         closing_step = pending_coordinator_summary
         resumed_batch = frame is not None and frame.get('blocked_role') is not None
+        architect_active = not initial_state.get('turn_read_only') and teams.is_architect_coordinator(
+            team_cfg, current_role, is_coordinator=True, effective_level=current_role.get('effective_level'),
+        )
         if resumed_batch:
             # Resuming mid-delegation batch: run the previously blocked sub-worker and any
             # remaining sibling delegations, then hand all collected feedback back to current_role.
@@ -10708,6 +10742,7 @@ def _run_dynamic_flow(
             res_changed_files = []
             frame = None
         else:
+            architect_feedback.clear()
             pending_coordinator_summary = False
             wave_budget_charged = False
             can_del = bool(current_role.get('can_delegate')) and len(roles_by_id) > 1
@@ -11131,6 +11166,7 @@ def _run_dynamic_flow(
                 current_prompt = _gate_rework_instruction(
                     audit, dict(current_role, host=res['reply_meta'].get('host') or current_role['host']),
                     mid_turn_reply_published=answers_progress_query,
+                    is_architect=architect_active,
                 )
                 continue
             probe_rejections = 0
@@ -11189,10 +11225,14 @@ def _run_dynamic_flow(
                     orders = '\n'.join(f"- @{item[0]['mention']}：{item[1][:280]}" for item in delegations[:8])
                     draft = res.get('spec_text') or res.get('design_confirm_summary') or ''
                     escalation_prompt += (
-                        '\n以上是待核实的交接材料。请从第一性原理重新定方案，明确问题本质、核心不变量与契约边界，禁照搬一线局部补丁。'
+                        '\n以上是待核实的交接材料。'
                         + (f'\n被拦截的草案摘要：\n{draft[:1000]}' if draft else '')
                         + (f'\n被拦截的拟派工单：\n{orders}' if orders else '')
                     )
+                if not initial_state.get('turn_read_only') and teams.is_architect_coordinator(
+                    team_cfg, target, is_coordinator=True, effective_level=target.get('effective_level'),
+                ):
+                    escalation_prompt += '\n\n' + teams.architect_first_principles_nudge('escalation')
                 _maybe_emit_stage_duration_notice(target['mention'])
                 stage_budget_reached = _stage_budget_reached()
                 if budget_hops >= hop_budget or stage_budget_reached:
@@ -11591,6 +11631,8 @@ def _run_dynamic_flow(
                     meta=dict(meta, **nudge_meta),
                 )
                 board.bump_event_seq()
+                if architect_active:
+                    feedback += '\n' + teams.architect_first_principles_nudge('soft_nudge')
                 feedback_blocks.append(feedback)
                 pos += 1
                 continue
@@ -12448,6 +12490,10 @@ def _run_dynamic_flow(
                 "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
                 "若全部任务已达成，请直接输出给用户的最终总结。"
             )
+        if architect_active:
+            nudge = teams.architect_first_principles_nudge('feedback', **architect_feedback)
+            if nudge:
+                closing_hint += '\n\n' + nudge
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
@@ -13139,6 +13185,7 @@ def start_team_turn(
                         'pending_coordinator_summary': cp.get('pending_coordinator_summary') is True,
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
                         'probe_rejections': _safe_nonneg_int(cp.get('dynamic_probe_rejections')),
+                        'architect_feedback': dict(cp.get('dynamic_architect_feedback') or {}),
                         'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
                         'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
@@ -14161,7 +14208,7 @@ def _team_ledger_content_stamp(stamp):
 def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
                              allow_migration=False):
     ledger_stamp = teams.ledger_stamp(root_session_id)
-    info = teams.get_team_session(root_session_id, allow_migration=allow_migration)
+    info = teams.get_team_session(root_session_id, allow_migration=allow_migration, copy_result=False)
     config = (info or {}).get('config') or {}
     state = (info or {}).get('state') or {}
     enabled = bool(info and state.get('enabled', True) is True)
@@ -14214,6 +14261,17 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
         return _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
 
 
+def _copy_team_transcript(value):
+    """Copy the mutable containers of a JSON timeline, sharing immutable leaves."""
+    if isinstance(value, dict):
+        return {key: _copy_team_transcript(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_team_transcript(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_team_transcript(item) for item in value)
+    return value
+
+
 def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
     info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
         board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
@@ -14229,7 +14287,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(root_session_id, cached['result']['messages'], enabled)
-        return deepcopy(cached['result'])
+        return _copy_team_transcript(cached['result'])
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
     prefix = get_formatted_transcript(board, prefix_id, prefix_key)
@@ -14457,8 +14515,9 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     if key is not None:
         wire_stamp = key[1] if ledger_only else content_stamp(board, root_task, include_outbox=False)
         if key == _team_transcript_context(board, root_session_id, ledger_only, include_question_cards)[-1]:
-            # Native worker messages may belong to their own cache, so keep a
-            # separate copy of the complete team snapshot.
-            put_transcript_snapshot(board, 'team', cache_id, key, deepcopy(res),
+            # Only projected host messages and the single-model tail can alias
+            # a host cache. The formatted ledger is already private.
+            snapshot = _copy_team_transcript(res) if project_root or delta else res
+            put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
                                     native_images=resolved_images, content_stamp=wire_stamp)
-    return deepcopy(res)
+    return _copy_team_transcript(res)

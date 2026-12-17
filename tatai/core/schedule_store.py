@@ -18,6 +18,8 @@ import time
 
 from tatai import paths
 from tatai.core import schedule_cron, watch_observer
+from tatai.storage.conn_pool import acquire_connection
+from tatai.storage.wal_keeper import ensure_wal_keeper, is_schema_initialized, mark_schema_initialized
 
 _JOB_ID = re.compile(r'sched_[0-9a-f]{12}')
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
@@ -646,24 +648,39 @@ def delete_managed_scripts(job_id):
 @contextmanager
 def _connection(*, write=False):
     directory = Path(paths.DATA_DIR)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     database = directory / 'schedules.sqlite3'
-    try:
-        fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        if not stat.S_ISREG(database.lstat().st_mode):
-            raise ScheduleValidationError('调度数据库必须是普通文件')
-    else:
-        os.close(fd)
-    with closing(sqlite3.connect(database, timeout=5, isolation_level=None)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA busy_timeout=5000')
-        conn.execute('PRAGMA foreign_keys=ON')
-        with _DB_INIT_LOCK:
-            if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
-                conn.execute('PRAGMA journal_mode=WAL')
-                _migrate(conn)
-        conn.execute('PRAGMA synchronous=NORMAL')
+    if not write and not database.exists():
+        # An empty store is a valid read result, not an initialization request.
+        yield None
+        return
+    def open_connection():
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if not stat.S_ISREG(database.lstat().st_mode):
+                raise ScheduleValidationError('调度数据库必须是普通文件')
+        else:
+            os.close(fd)
+        conn = sqlite3.connect(database, timeout=5, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA busy_timeout=5000')
+            conn.execute('PRAGMA foreign_keys=ON')
+            with _DB_INIT_LOCK:
+                if not is_schema_initialized('schedule_store', database, conn=conn):
+                    if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
+                        conn.execute('PRAGMA journal_mode=WAL')
+                        _migrate(conn)
+                    mark_schema_initialized('schedule_store', database, conn=conn)
+            conn.execute('PRAGMA synchronous=NORMAL')
+            ensure_wal_keeper(database)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    with closing(acquire_connection(database, mode_tag='schedule_store', open_fn=open_connection)) as conn:
         if write:
             conn.execute('BEGIN IMMEDIATE')
         with conn:
@@ -773,7 +790,10 @@ def _chain(conn, root_run_id):
 
 
 def watch_chain_state(root_run_id):
+    root_run_id = _root_id(root_run_id)
     with _connection() as conn:
+        if conn is None:
+            return {}
         return _chain(conn, _root_id(root_run_id))
 
 
@@ -882,6 +902,8 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
 def get_job(job_id, *, include_script=False):
     _check_job_id(job_id)
     with _connection() as conn:
+        if conn is None:
+            return None
         job = _find_job(conn, job_id, required=False)
         if include_script and job and job['target_kind'] == 'script_check':
             job['script_content'] = read_managed_script(job_id, job['target_config']['script_type'])
@@ -905,6 +927,8 @@ def list_jobs(*, session_id=None, status=None, job_kind=None, root_run_id=None):
         sql += ' AND root_run_id = ?'
         args.append(_root_id(root_run_id))
     with _connection() as conn:
+        if conn is None:
+            return []
         jobs = [_job(row) for row in conn.execute(sql + ' ORDER BY created_at DESC, job_id', args)]
     if session_id is None:
         return jobs
@@ -1035,6 +1059,8 @@ def delete_job(job_id):
 
 def summary_counts():
     with _connection() as conn:
+        if conn is None:
+            return dict(active=0, paused=0, paused_error=0, running=0, watching=0)
         row = conn.execute("""
             SELECT
                 (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'active') AS active,
@@ -1076,7 +1102,11 @@ def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
 
 
 def list_active_watches(session_id=None, *, include_paused=False):
+    if session_id is not None:
+        _session_id(session_id, 'session_id')
     with _connection() as conn:
+        if conn is None:
+            return []
         return _watch_rows(conn, session_id, include_paused)
 
 
@@ -1396,6 +1426,8 @@ def list_runs(job_id=None, *, limit=50):
         _check_job_id(job_id)
     _integer(limit, 'limit', 0, 2**31 - 1)
     with _connection() as conn:
+        if conn is None:
+            return []
         if job_id is None:
             rows = conn.execute('SELECT * FROM schedule_runs ORDER BY started_at DESC, rowid DESC LIMIT ?', (limit,))
         else:
@@ -1408,10 +1440,14 @@ def list_runs(job_id=None, *, limit=50):
 
 def get_run(run_id):
     with _connection() as conn:
+        if conn is None:
+            return None
         return _find_run(conn, run_id, required=False)
 
 
 def list_running_runs():
     with _connection() as conn:
+        if conn is None:
+            return []
         rows = conn.execute("SELECT * FROM schedule_runs WHERE status = 'running' ORDER BY started_at, rowid")
         return [_run(row) for row in rows]

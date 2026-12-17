@@ -1139,3 +1139,18 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertEqual(result['worktree_gc'], {'cleaned': ['expired'], 'skipped': ['reserved'], 'errors': {}})
         self.assertTrue(active.is_dir())
         self.assertFalse(expired.exists())
+
+    def test_unborn_head_repo_preflight_and_create_worktree(self):
+        empty_repo = self.root / 'empty-repo'
+        empty_repo.mkdir()
+        self.git(empty_repo, 'init')
+
+        preflight = worktree.preflight_worktree(empty_repo, store=self.store)
+        self.assertFalse(preflight['is_git_repo'])
+        self.assertTrue(preflight['unborn_head'])
+        self.assertFalse(preflight['default_enable_worktree'])
+        self.assertFalse(preflight['main_concurrency_warning'])
+
+        created = worktree.create_worktree(empty_repo, session_id='unborn-head-test', store=self.store)
+        self.assertFalse(created['ok'])
+        self.assertIn('尚无任何提交', created['error'])

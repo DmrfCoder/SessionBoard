@@ -3,12 +3,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_sessions
 import claude_sessions
 
-from tatai.core import session_search, worktree_guard
+from tatai.core import prompts, session_search, worktree_guard
 from tatai.core.prompts import clean_automatic_title, editable_prompt, presented_prompt, strip_prompt_prefixes, with_reply_language
 from tatai.hosts.codex.transcript import rollout_title
 from tatai.web.handlers.worktree import antigravity_worktree_prompt, main_readonly_prompt, worktree_deploy_prompt
@@ -44,6 +45,27 @@ class WorktreePromptDisplayTest(unittest.TestCase):
                 self.assertEqual(presented_prompt(prompt), (USER_TEXT, None, None, []))
                 self.assertEqual(editable_prompt(prompt), USER_TEXT)
                 self.assertEqual(editable_prompt(prompt, keep_worktree_context=True), prompt)
+
+    def test_visual_guidance_is_hidden_with_language_references_images_and_quote(self):
+        sid = '01234567-89ab-4cde-8123-0123456789ab'
+        path = Path('/example/uploads') / sid / ('A' * 24 + '.png')
+        quote = {'role': 'assistant', 'text': '旧回复', 'timestamp': None, 'phase': None}
+        question = prompts.quoted_followup(prompts.image_prompt(USER_TEXT, [path]), quote)
+        refs = prompts.SESSION_REFS_START + '引用历史' + prompts.SESSION_REFS_END
+        images = [{'url': f'/api/sessions/{sid}/uploads/{path.name}', 'alt': '图片 1'}]
+        for wrapped in (
+            prompts.with_visual_guidance(with_reply_language(question), host='claude'),
+            with_reply_language(prompts.with_visual_guidance(question, host='claude')),
+        ):
+            with self.subTest(wrapped=wrapped), patch.object(prompts, 'uploaded_image_path', return_value=path):
+                self.assertEqual(prompts.with_visual_guidance(wrapped, host='codex'), wrapped)
+                raw = worktree_deploy_prompt(WORKSPACE + prompts.append_referenced_sessions_prompt(wrapped, refs), RECORD)
+                self.assertEqual(presented_prompt(raw), (USER_TEXT, quote, None, images))
+                self.assertEqual(editable_prompt(raw), USER_TEXT)
+                self.assertEqual(clean_automatic_title(raw), USER_TEXT)
+                self.assertNotIn(prompts.VISUAL_GUIDANCE_START, editable_prompt(raw, keep_worktree_context=True))
+        clipped = with_reply_language(USER_TEXT) + '\n\n' + prompts.VISUAL_GUIDANCE_START + '图示能…'
+        self.assertEqual(clean_automatic_title(clipped), USER_TEXT)
 
     def test_historical_constraints_and_confirmation_wrapper(self):
         legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + '\r\n\r\n'

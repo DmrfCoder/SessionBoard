@@ -295,7 +295,7 @@ if (require.main === module) {
       querySelector(selector) {
         if (selector === 'strong') return {textContent: 'vivo真机复验终态守望'};
         if (selector === '.async-watch-tag[data-tone="watching"]') return {textContent: '守望中'};
-        if (selector === '.async-watch-progress') return {textContent: '已查 2 次 · 预算 0/6 · 剩余 3h 56m'};
+        if (selector === '.async-watch-progress') return {textContent: '每 2 分钟检查 · 已查 2 次 · 唤醒 0/6 · 距超时 3h 56m'};
         return null;
       }
     };
@@ -313,7 +313,7 @@ if (require.main === module) {
     assert.equal(flowLabel.dataset.tone, 'done');
     assert.equal(acceptanceLabel.textContent, '验收清单 · 2/3 通过');
     assert.equal(watchesLabel.hidden, false);
-    assert.equal(watchesLabel.textContent, '守望中 · 已查 2 次 · 预算 0/6 · 剩余 3h 56m');
+    assert.equal(watchesLabel.textContent, '守望中 · 每 2 分钟检查 · 已查 2 次 · 唤醒 0/6 · 距超时 3h 56m');
     assert.equal(watchesLabel.dataset.tone, 'watching');
     assert.match(watchesLabel.title, /vivo真机复验终态守望/);
     assert.ok([worktree, flow, acceptance, watches].every(item => item.parentElement === detail));

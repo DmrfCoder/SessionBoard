@@ -14,6 +14,7 @@ import feishu_bridge
 
 from tatai import paths
 from tatai.core import runtime_updater
+from tatai.core.log_maintenance import LogMaintenance
 from tatai.core.board import Board
 from tatai.core.dispatch import watch_waiting_followups
 from tatai.core.events import watch_board_events
@@ -94,7 +95,7 @@ def serve():
             while True:
                 try:
                     if board.feishu_direct_enabled():
-                        time.sleep(10)
+                        time.sleep(60)
                         continue
                     config = json.loads(feishu_bridge.CONFIG_PATH.read_text(encoding='utf-8'))
                     if config.get('profile') and config.get('chat_id'):
@@ -122,7 +123,7 @@ def serve():
             while True:
                 try:
                     if board.feishu_direct_enabled():
-                        time.sleep(30)
+                        time.sleep(60)
                         continue
                     config = json.loads(feishu_bridge.CONFIG_PATH.read_text(encoding='utf-8'))
                     if config.get('profile') and config.get('chat_id') and config.get('card_replies', True) is not False:
@@ -147,10 +148,13 @@ def serve():
         board.approvals.start_sweeper()
         updater = runtime_updater.board_runtime_updater(board)
         updater.start_background_loop()
+        log_maintenance = LogMaintenance(paths.DATA_DIR)
+        log_maintenance.start()
         try:
             board.start_scheduler()
-            board.serve_forever(poll_interval=0.2)
+            board.serve_forever(poll_interval=0.5)
         finally:
+            log_maintenance.stop()
             try:
                 board.stop_scheduler()
             finally:

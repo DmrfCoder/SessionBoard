@@ -229,7 +229,7 @@ def resolve_session_confirmation(
     return 202, {'ok': True, 'decision': 'confirm'}
 
 
-def terminal_resume_command(task):
+def terminal_resume_command(task, *, active_id=None, continuations=None):
     """Build a shell-safe terminal resume command for the session's active CLI ID."""
     if not isinstance(task, dict) or task.get('main_readonly'):
         return None
@@ -238,7 +238,14 @@ def terminal_resume_command(task):
         adapter = host_registry.get_adapter(provider)
     except KeyError:
         return None
-    return adapter.terminal_resume_command(task)
+    if active_id is None:
+        if continuations is None:
+            return adapter.terminal_resume_command(task)
+        sid = task.get('session_id')
+        active_id = (continuations.get(sid) or {}).get('active_cli_id')
+        if not isinstance(active_id, str) or not active_id:
+            active_id = task.get('native_session_id') or sid
+    return adapter.terminal_resume_command(task, active_id=active_id)
 
 
 def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, cwd=None):
@@ -786,10 +793,45 @@ def wake_worktree_waiters(board):
         guard.release()
 
 
+def _waiting_followups_active(board):
+    with board.lock:
+        if any(state.get('status') in ('waiting', 'queued', 'starting', 'running', 'launching')
+               for state in board.followups.values()):
+            return True
+        active_ids = getattr(board, 'active_session_ids', None)
+        if callable(active_ids):
+            try:
+                candidates = active_ids(include_pending=True)
+            except TypeError:
+                candidates = set(active_ids())
+                pending_ids = getattr(board, 'pending_session_ids', None)
+                if callable(pending_ids):
+                    candidates.update(pending_ids())
+            return any(
+                (board.sessions.get(sid) or {}).get('status') in ('running', 'launching')
+                or (board.sessions.get(sid) or {}).get('status_pending')
+                for sid in candidates
+            )
+        return any(task.get('status') in ('running', 'launching') or task.get('status_pending')
+                   for task in board.sessions.values())
+
+
+def _worktree_queue_tick(board, now):
+    # Explicit wake_worktree_waiters calls remain immediate and unthrottled.
+    from tatai.web.handlers.worktree import worktree_store
+    pending = bool(worktree_store(board).list_waiters(status='waiting'))
+    due = now - getattr(board, '_worktree_queue_gc_at', float('-inf')) >= 30.0
+    if pending or due:
+        board._worktree_queue_gc_at = now
+        wake_worktree_waiters(board)
+    return pending
+
+
 def watch_waiting_followups(board):
     while True:
-        wake_worktree_waiters(board)
+        pending = False
         try:
+            pending = _worktree_queue_tick(board, time.monotonic())
             retry_waiting_followups(board)
             from tatai.hosts.claude.turns import end_orphaned_cli_turns
             end_orphaned_cli_turns(board)
@@ -798,4 +840,4 @@ def watch_waiting_followups(board):
         except Exception as exc:
             with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} retry: {type(exc).__name__}: {exc}\n')
-        time.sleep(1.5)
+        time.sleep(1.5 if pending or _waiting_followups_active(board) else 5.0)

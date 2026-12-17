@@ -103,7 +103,7 @@ class SessionListCacheTest(unittest.TestCase):
             self.assertEqual((status, headers['ETag'], headers['Content-Encoding']), (200, tag, 'gzip'))
             self.assertEqual(gzip.decompress(compressed), raw)
             self.assertIs(self.request(encoding='gzip')[2], compressed)
-            compress.assert_called_once_with(raw, compresslevel=5, mtime=0)
+            compress.assert_called_once_with(raw, compresslevel=1, mtime=0)
         self.rows.assert_called_once()
         self.encode.assert_called_once()
 

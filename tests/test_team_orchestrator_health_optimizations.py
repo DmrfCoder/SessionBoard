@@ -1053,6 +1053,13 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
         blocked_handoffs = [e for e in handoffs if (e.get('meta') or {}).get('redundant_ops_retry_blocked')]
         self.assertEqual(len(blocked_handoffs), 1)
         self.assertIn('已拦截无源码改动的重复只读回归', blocked_handoffs[0]['text'])
+        self.assertTrue(any(
+            teams.architect_first_principles_nudge('soft_nudge') in instruction
+            for rid, _, instruction in events if rid == '3-1'
+        ))
+        for rid, _, instruction in events:
+            if rid == '3-1' and teams.architect_first_principles_nudge('soft_nudge') in instruction:
+                self.assertEqual(instruction.count('第一性原理自检：'), 1)
 
         # 2. If coordinator ignores the nudge and delegates ops again, normal convergence_guard pause kicks in
         sid2 = 'redundant-ops-ignore-nudge'

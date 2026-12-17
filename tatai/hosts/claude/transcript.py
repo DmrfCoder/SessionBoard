@@ -15,8 +15,8 @@ from tatai.core.prompts import (
 )
 from tatai.core.transcript_cache import (
     _session_transcript_lock,
-    _transcript_lock,
     get_formatted_transcript,
+    iter_transcript_lines,
     publish_transcript_images,
     put_formatted_transcript,
     transcript_file_cache,
@@ -147,125 +147,120 @@ def _sync_claude_file_entry(board, cache_key, path):
     if path is None:
         return None
     file_caches = transcript_file_cache(board, '_claude_file_caches')
-    with _transcript_lock(board):
-        entry = file_caches.get(cache_key)
+    entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
         entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None, 'can_attach_ask': False, 'gen': 1, 'first_entrypoint': None}
-        with _transcript_lock(board):
-            file_caches[cache_key] = entry
     try:
         stamp = transcript_file_stamp(path)
-        if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
-            entry.update(offset=0, items=[], last_entrypoint=None, can_attach_ask=False, first_entrypoint=None)
-            entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
         return entry
+    if entry.get('file_stamp') == stamp and not entry.get('retry_read'):
+        return entry
+    file_caches.pop(cache_key, None)
+    if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
+        entry.update(offset=0, items=[], last_entrypoint=None, can_attach_ask=False, first_entrypoint=None)
+        entry['gen'] += 1
+
+    initial_offset = entry['offset']
+    current_ep = entry['last_entrypoint']
+    can_attach_ask = entry['can_attach_ask']
+    # AskUserQuestion attaches to the last dialogue item in this batch, or to
+    # the previously cached tail. Tool-only items do not replace that target.
+    ask_target = entry['items'][-1] if entry['items'] else None
+    try:
+        for line_start, raw in iter_transcript_lines(path, initial_offset, stamp[2]):
+            entry['offset'] = line_start + len(raw)
+            try:
+                record = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(record, dict) or record.get('isSidechain'):
+                continue
+            ep = record.get('entrypoint')
+            if isinstance(ep, str) and ep.strip():
+                current_ep = ep.strip()
+            kind = record.get('type')
+            message = record.get('message')
+            item = claude_sessions.parse_line(record)
+            if item is not None:
+                if not item.get('entrypoint') and current_ep:
+                    item['entrypoint'] = current_ep
+                item['line'] = (line_start, len(raw))
+                if item['role'] == 'assistant':
+                    steps = _extract_claude_tool_steps(message.get('content'))
+                    if steps:
+                        item['tool_steps'] = steps
+                entry['items'].append(item)
+                ask_target = item
+                can_attach_ask = item['role'] == 'assistant' and bool(item.get('text'))
+                continue
+            if kind == 'user':
+                can_attach_ask = False
+            if kind != 'assistant' or not isinstance(message, dict):
+                continue
+            asks_question = claude_sessions._calls_ask_question(message.get('content'))
+            if can_attach_ask and asks_question:
+                if ask_target and ask_target.get('role') == 'assistant' and ask_target.get('text'):
+                    ask_target['asks_question'] = True
+                can_attach_ask = False
+            rec_usage = claude_sessions._extract_claude_usage(message.get('usage'))
+            rec_mid = message.get('id')
+            steps = _extract_claude_tool_steps(message.get('content'))
+            if not steps:
+                if rec_usage is not None and rec_mid and entry['items']:
+                    prev_a = entry['items'][-1]
+                    if prev_a.get('role') == 'assistant':
+                        prev_a.setdefault('_turn_usages', {})[rec_mid] = rec_usage
+                continue
+            ep = current_ep
+            prev = entry['items'][-1] if entry['items'] else None
+            same_ep = (not ep or not prev.get('entrypoint') or prev.get('entrypoint') == ep) if prev else False
+            if (
+                prev is not None
+                and prev.get('role') == 'assistant'
+                and not (prev.get('next_step') and not prev.get('text'))
+                and same_ep
+            ):
+                _merge_tool_steps(prev.setdefault('tool_steps', []), steps)
+                if rec_usage is not None:
+                    if rec_mid:
+                        prev.setdefault('_turn_usages', {})[rec_mid] = rec_usage
+                    elif '_usage' not in prev:
+                        prev['_usage'] = rec_usage
+            else:
+                tool_item = {
+                    'role': 'assistant',
+                    'text': '',
+                    'timestamp': record.get('timestamp'),
+                    'images': [],
+                    'board': False,
+                    'message_id': rec_mid,
+                    'next_step': None,
+                    'line': (line_start, len(raw)),
+                    'tool_steps': steps,
+                    'tool_only': True,
+                }
+                if rec_usage is not None:
+                    tool_item['_usage'] = rec_usage
+                    if rec_mid:
+                        tool_item['_usage_key'] = rec_mid
+                if asks_question:
+                    tool_item['asks_question'] = True
+                if ep:
+                    tool_item['entrypoint'] = ep
+                entry['items'].append(tool_item)
+    except OSError:
+        entry['retry_read'] = True
+    else:
+        entry.pop('retry_read', None)
     entry['file_stamp'] = stamp
-    prev_offset = entry['offset']
-    prev_entrypoint = entry.get('last_entrypoint')
-    new_items, new_offset = claude_sessions.read_messages(
-        path, prev_offset, last_entrypoint=prev_entrypoint, state=entry
-    )
-    entry['offset'] = new_offset
-    if new_offset > prev_offset:
-        entry['gen'] = entry.get('gen', 0) + 1
-        try:
-            with path.open('rb') as stream:
-                stream.seek(prev_offset)
-                raw_slice = stream.read(new_offset - prev_offset)
-            items_by_start = {
-                item['line'][0]: item
-                for item in new_items
-                if isinstance(item.get('line'), tuple)
-            }
-            consumed = set()
-            position = prev_offset
-            current_ep = prev_entrypoint
-            for raw in raw_slice.splitlines(keepends=True):
-                line_start = position
-                position += len(raw)
-                record = None
-                try:
-                    record = json.loads(raw)
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    record = None
-                if isinstance(record, dict) and not record.get('isSidechain'):
-                    raw_ep = record.get('entrypoint')
-                    if isinstance(raw_ep, str) and raw_ep.strip():
-                        current_ep = raw_ep.strip()
-                item = items_by_start.get(line_start)
-                if item is not None:
-                    consumed.add(line_start)
-                    if item.get('role') == 'assistant' and isinstance(record, dict):
-                        parts = (record.get('message') or {}).get('content')
-                        steps = _extract_claude_tool_steps(parts)
-                        if steps:
-                            _merge_tool_steps(item.setdefault('tool_steps', []), steps)
-                    entry['items'].append(item)
-                    continue
-                if not isinstance(record, dict) or record.get('isSidechain') or record.get('type') != 'assistant':
-                    continue
-                message = record.get('message')
-                if not isinstance(message, dict):
-                    continue
-                rec_usage = claude_sessions._extract_claude_usage(message.get('usage'))
-                rec_mid = message.get('id')
-                steps = _extract_claude_tool_steps(message.get('content'))
-                if not steps:
-                    if rec_usage is not None and rec_mid and entry['items']:
-                        prev_a = entry['items'][-1]
-                        if prev_a.get('role') == 'assistant':
-                            prev_a.setdefault('_turn_usages', {})[rec_mid] = rec_usage
-                    continue
-                ep = record.get('entrypoint')
-                ep = ep.strip() if isinstance(ep, str) and ep.strip() else current_ep
-                prev = entry['items'][-1] if entry['items'] else None
-                same_ep = (not ep or not prev.get('entrypoint') or prev.get('entrypoint') == ep) if prev else False
-                if (
-                    prev is not None
-                    and prev.get('role') == 'assistant'
-                    and not (prev.get('next_step') and not prev.get('text'))
-                    and same_ep
-                ):
-                    _merge_tool_steps(prev.setdefault('tool_steps', []), steps)
-                    if rec_usage is not None:
-                        if rec_mid:
-                            prev.setdefault('_turn_usages', {})[rec_mid] = rec_usage
-                        elif '_usage' not in prev:
-                            prev['_usage'] = rec_usage
-                else:
-                    tool_item = {
-                        'role': 'assistant',
-                        'text': '',
-                        'timestamp': record.get('timestamp'),
-                        'images': [],
-                        'board': False,
-                        'message_id': rec_mid,
-                        'next_step': None,
-                        'line': (line_start, len(raw)),
-                        'tool_steps': steps,
-                        'tool_only': True,
-                    }
-                    if rec_usage is not None:
-                        tool_item['_usage'] = rec_usage
-                        if rec_mid:
-                            tool_item['_usage_key'] = rec_mid
-                    if claude_sessions._calls_ask_question(message.get('content')):
-                        tool_item['asks_question'] = True
-                    if ep:
-                        tool_item['entrypoint'] = ep
-                    entry['items'].append(tool_item)
-            for item in new_items:
-                line_info = item.get('line')
-                if not isinstance(line_info, tuple) or line_info[0] not in consumed:
-                    entry['items'].append(item)
-        except OSError:
-            entry['items'].extend(new_items)
-    elif new_items:
-        entry['gen'] = entry.get('gen', 0) + 1
-        entry['items'].extend(new_items)
+    entry['last_entrypoint'] = current_ep
+    entry['can_attach_ask'] = can_attach_ask
+    if entry['offset'] != initial_offset:
+        entry['gen'] += 1
     if entry.get('first_entrypoint') is None:
         entry['first_entrypoint'] = next((item.get('entrypoint') for item in entry['items'] if item.get('entrypoint')), None)
+    file_caches.touch(cache_key, entry)
     return entry
 
 
@@ -383,6 +378,7 @@ def read_claude_transcript(board, session_id):
                 child_sid,
                 child_entry['offset'],
                 len(child_entry['items']),
+                child_entry.get('file_stamp'),
                 child_entry.get('gen', 0),
                 start,
                 end,
@@ -393,6 +389,7 @@ def read_claude_transcript(board, session_id):
             str(root_path) if root_path else '',
             root_entry['offset'] if root_entry else 0,
             len(root_entry['items']) if root_entry else 0,
+            root_entry.get('file_stamp') if root_entry else None,
             root_entry.get('gen', 0) if root_entry else 0,
         )
         cache_key = (
@@ -408,11 +405,12 @@ def read_claude_transcript(board, session_id):
         metrics_version = transcript_metrics_version(task) if not open_turn else None
         cached = get_formatted_transcript(board, session_id, cache_key)
         if cached is not None:
-            publish_transcript_images(board, session_id, root_path, cached['formatted'], cached['images_map'])
             phased_version, phased = cached['phased_by_open'].get(open_turn, (None, None))
             if phased is None or phased_version != metrics_version:
                 phased = _compute_claude_phased(cached['formatted'], open_turn, task=task)
-                cached['phased_by_open'][open_turn] = (metrics_version, phased)
+                phased_by_open = dict(cached['phased_by_open'])
+                phased_by_open[open_turn] = (metrics_version, phased)
+                put_formatted_transcript(board, session_id, cache_key, dict(cached, phased_by_open=phased_by_open))
             messages, revision, cur_metrics = phased
             res = {'messages': list(messages), 'revision': revision, 'source': 'claude_transcript'}
             if cur_metrics:

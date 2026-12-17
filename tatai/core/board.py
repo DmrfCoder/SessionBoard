@@ -47,6 +47,7 @@ from tatai.remote.settings import (
     validate_remote_settings,
 )
 from tatai.remote.storage import StorageError as RemoteStorageError
+from tatai.storage.db import effective_observed_db_signature, observed_domain_revision
 from tatai.web.auth import AuthManager, load_or_create_connector_token
 
 _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
@@ -66,6 +67,13 @@ _OBSERVER_NOTIFY_KEYS = frozenset({
     'status', 'turn_id', 'last_event', 'last_error', 'completed_at',
     'last_activity_at', 'updated_at', 'title', 'observed_by_board',
     'created_by_board', 'provider', 'project_name', 'cwd',
+})
+_EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
+    'session_id', 'endpoint', 'subagent_activity_at', 'active_subagents', 'app_unread', 'unread',
+    'status_pending', 'stop_requested', 'launch_id', 'worktree_deploy_source', 'is_team_worker',
+    'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
+    'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
+    'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
 })
 
 
@@ -185,11 +193,15 @@ class _TrackedSessionsMap(dict):
         super().__init__()
         self._owner_lock = lock
         self._dirty_lock = threading.Lock()
+        self._mutation_revision = 0
+        self._row_revisions = {}
+        self._desktop_question_sids = set()
         self._dirty_observed_sids = set()
         self._active_sids = {}
         self._pending_sids = {}
         self._unread_sids = {}
         self._observers = []
+        self._event_observer = None
         self._aliased_sids = set()
         if initial:
             self.update(initial)
@@ -240,6 +252,16 @@ class _TrackedSessionsMap(dict):
         self._sync_aliases(detach=True)
 
     def _on_row_mutated(self, sid, key, value, *, deleted=False):
+        with self._dirty_lock:
+            self._mutation_revision += 1
+            self._row_revisions[sid] = self._row_revisions.get(sid, 0) + 1
+            row = dict.get(self, sid)
+            if isinstance(row, dict) and row.get('provider') == 'antigravity' and row.get('desktop_awaiting_question'):
+                self._desktop_question_sids.add(sid)
+            else:
+                self._desktop_question_sids.discard(sid)
+        if self._event_observer is not None and key in _EVENT_ROW_KEYS:
+            self._event_observer(sid)
         should_dirty = key in _PERSISTABLE_KEYS
         notify = key in _OBSERVER_NOTIFY_KEYS
         update_status = key == 'status'
@@ -284,6 +306,17 @@ class _TrackedSessionsMap(dict):
                     pass
 
     def _on_row_replaced(self, sid, row, *, existed):
+        with self._dirty_lock:
+            self._mutation_revision += 1
+            previous = self._row_revisions.get(sid)
+            self._row_revisions[sid] = self._mutation_revision if previous is None else previous + 1
+            row = dict.get(self, sid)
+            if isinstance(row, dict) and row.get('provider') == 'antigravity' and row.get('desktop_awaiting_question'):
+                self._desktop_question_sids.add(sid)
+            else:
+                self._desktop_question_sids.discard(sid)
+        if self._event_observer is not None:
+            self._event_observer(sid)
         observers = None
         is_dict = isinstance(row, dict)
         provider = (row.get('provider') or 'codex') if is_dict else 'codex'
@@ -316,6 +349,16 @@ class _TrackedSessionsMap(dict):
                     pass
 
     def _on_row_removed(self, sid):
+        with self._dirty_lock:
+            self._mutation_revision += 1
+            self._row_revisions.pop(sid, None)
+            row = dict.get(self, sid)
+            if isinstance(row, dict) and row.get('provider') == 'antigravity' and row.get('desktop_awaiting_question'):
+                self._desktop_question_sids.add(sid)
+            else:
+                self._desktop_question_sids.discard(sid)
+        if self._event_observer is not None:
+            self._event_observer(sid)
         observers = None
         with self._dirty_lock:
             self._aliased_sids.discard(sid)
@@ -384,6 +427,7 @@ class _TrackedSessionsMap(dict):
         sids = list(self.keys())
         with self._dirty_lock:
             self._aliased_sids.clear()
+            self._row_revisions.clear()
         super().clear()
         for sid in sids:
             self._on_row_removed(sid)
@@ -402,6 +446,21 @@ class _TrackedSessionsMap(dict):
     def __ior__(self, other):
         self.update(other)
         return self
+
+    def row_revisions(self):
+        self._sync_aliases()
+        with self._dirty_lock:
+            return dict(self._row_revisions)
+
+    def mutation_revision(self):
+        self._sync_aliases()
+        with self._dirty_lock:
+            return self._mutation_revision
+
+    def desktop_question_session_ids(self):
+        self._sync_aliases()
+        with self._dirty_lock:
+            return frozenset(self._desktop_question_sids)
 
     def drain_dirty_observed(self):
         self._sync_aliases(detach=True)
@@ -609,6 +668,80 @@ class _BoardLock:
         self.release()
 
 
+class _EventSessionMap(dict):
+    """Report keyed changes without copying data or wrapping existing follow-up rows."""
+
+    def __init__(self, initial, mark):
+        super().__init__(initial)
+        self._mark = mark
+        self._revision = 0
+
+    def __setitem__(self, sid, value):
+        existed = sid in self
+        previous = self.get(sid)
+        super().__setitem__(sid, value)
+        if not existed or value != previous:
+            self._revision += 1
+            self._mark(sid)
+
+    def __delitem__(self, sid):
+        super().__delitem__(sid)
+        self._revision += 1
+        self._mark(sid)
+
+    def pop(self, sid, *default):
+        existed = sid in self
+        result = super().pop(sid, *default)
+        if existed:
+            self._revision += 1
+            self._mark(sid)
+        return result
+
+    def popitem(self):
+        sid, value = super().popitem()
+        self._revision += 1
+        self._mark(sid)
+        return sid, value
+
+    def clear(self):
+        if self:
+            super().clear()
+            self._revision += 1
+            self._mark(None)
+
+    def update(self, *args, **kwargs):
+        for sid, value in dict(*args, **kwargs).items():
+            self[sid] = value
+
+    def setdefault(self, sid, default=None):
+        if sid not in self:
+            self[sid] = default
+        return self[sid]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+
+_EVENT_SESSION_MAPS = (
+    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers',
+    'archived_sessions', 'custom_titles', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
+)
+
+
+class _BoardEventStreams(threading.Condition):
+    """Count SSE streams while they are waiting for a change or heartbeat."""
+
+    waiting = 0
+
+    def wait(self, timeout=None):
+        self.waiting += 1
+        try:
+            return super().wait(timeout)
+        finally:
+            self.waiting -= 1
+
+
 class Board(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -617,7 +750,7 @@ class Board(ThreadingHTTPServer):
         self._client_disconnect_count = 0
         self._client_disconnect_lock = threading.Lock()
         self.booted_at = time.time()
-        self.events = threading.Condition()
+        self.events = _BoardEventStreams()
         self.event_seq = 0
         self.lock = _BoardLock()
         self._scheduler_lock = threading.RLock()
@@ -794,6 +927,7 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             vars(self).setdefault('custom_titles', {})
             vars(self).setdefault('pinned_sessions', {})
+        self._init_event_tracking()
         try:
             restore_queued_cli_followups(self)
         except Exception:
@@ -848,6 +982,23 @@ class Board(ThreadingHTTPServer):
         if isinstance(sessions, _TrackedSessionsMap):
             return sessions.add_observer(cb)
         return lambda: None
+
+    def session_row_revisions(self):
+        with self.lock:
+            return self.sessions.row_revisions() if isinstance(self.sessions, _TrackedSessionsMap) else None
+
+    def memory_state_revision(self):
+        with self.lock:
+            if not isinstance(self.sessions, _TrackedSessionsMap):
+                return None
+            maps = tuple(getattr(self, name, None) for name in _EVENT_SESSION_MAPS)
+            if not all(isinstance(value, _EventSessionMap) for value in maps):
+                return None
+            return (self.sessions.mutation_revision(), tuple(value._revision for value in maps))
+
+    def desktop_question_session_ids(self):
+        method = getattr(self.sessions, 'desktop_question_session_ids', None)
+        return method() if callable(method) else None
 
     def active_session_ids(self, provider=None, *, include_pending=False):
         """Return currently running (and optionally `status_pending`) session IDs in O(1) when tracked."""
@@ -1058,7 +1209,7 @@ class Board(ThreadingHTTPServer):
         with save_lock:
             is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
             if is_sqlite:
-                storage_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                storage_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
             else:
                 storage_sig = ('json', str(obs_path), file_signature(obs_path))
 
@@ -1093,7 +1244,7 @@ class Board(ThreadingHTTPServer):
                     self._last_saved_observed_map = next_map
                     self._last_saved_observed_excluded = set(excluded)
                     self._last_observed_save_sig = (
-                        'sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)),
+                        'sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent),
                     )
                 else:
                     observed_sessions.upsert(self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded)
@@ -1103,7 +1254,7 @@ class Board(ThreadingHTTPServer):
             else:
                 observed_sessions.upsert(self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded)
                 if is_sqlite:
-                    post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                    post_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                 else:
                     post_sig = ('json', str(obs_path), file_signature(obs_path))
                 self._last_saved_observed_map = rows_by_sid
@@ -1167,12 +1318,14 @@ class Board(ThreadingHTTPServer):
                         self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
                     )
                     if is_sqlite:
-                        post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                        post_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                     else:
                         post_sig = ('json', str(obs_path), file_signature(obs_path))
                     self._last_saved_observed_map = rows_by_sid
                     self._last_saved_observed_excluded = set(excluded)
                     self._last_observed_save_sig = post_sig
+                    if is_sqlite:
+                        self._observed_db_rev = observed_domain_revision(obs_path.parent)
                     self._observed_initialized = True
             except Exception:
                 Board._restore_observed_dirty(self, restore_sids, pending_deletions)
@@ -1192,7 +1345,7 @@ class Board(ThreadingHTTPServer):
             with save_lock:
                 is_sqlite = obs_path.name == observed_sessions.STANDARD_FILENAME
                 if is_sqlite:
-                    storage_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                    storage_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                 else:
                     storage_sig = ('json', str(obs_path), file_signature(obs_path))
 
@@ -1200,36 +1353,42 @@ class Board(ThreadingHTTPServer):
                 prev_excluded = getattr(self, '_last_saved_observed_excluded', None)
                 prev_sig = getattr(self, '_last_observed_save_sig', None)
 
-                if is_sqlite and prev_map is not None and prev_sig == storage_sig:
+                observed_rev = observed_domain_revision(obs_path.parent) if is_sqlite else None
+                saved_rev = getattr(self, '_observed_db_rev', None)
+                same_store = (is_sqlite and prev_sig and prev_sig[:2] == storage_sig[:2]
+                              and prev_sig[2][0] and storage_sig[2][0]
+                              and prev_sig[2][0][:2] == storage_sig[2][0][:2])
+                domain_unchanged = (same_store and observed_rev == saved_rev if observed_rev is not None
+                                    else saved_rev is None and prev_sig == storage_sig)
+                if is_sqlite and prev_map is not None and domain_unchanged:
                     changed_rows = []
-                    next_map = dict(prev_map)
                     for sid, item in dirty_rows.items():
                         prev_item = prev_map.get(sid)
                         if prev_item is None:
                             changed_rows.append(item)
-                            next_map[sid] = item
                         elif prev_item != item:
                             # Avoid out-of-order stale snapshots regressing a newer write.
                             if item.get('updated_at', 0) >= prev_item.get('updated_at', 0):
                                 changed_rows.append(item)
-                                next_map[sid] = item
                     deleted_ids = sorted(
                         (pending_deletions | {sid for sid in absent_or_excluded if sid in prev_map})
                         - dirty_rows.keys()
                     )
-                    for sid in deleted_ids:
-                        next_map.pop(sid, None)
                     if changed_rows or deleted_ids:
-                        storage.upsert_observed_sessions_delta(
+                        result = storage.upsert_observed_sessions_delta(
                             obs_path.parent, changed_rows, deleted=deleted_ids,
                         )
-                        self._last_saved_observed_map = next_map
+                        prev_map.update((item['session_id'], item) for item in changed_rows)
+                        for sid in deleted_ids:
+                            prev_map.pop(sid, None)
                         self._last_saved_observed_excluded = (
                             (set(prev_excluded or ()) | set(deleted_ids)) - dirty_rows.keys()
                         )
-                        self._last_observed_save_sig = (
-                            'sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)),
-                        )
+                        if observed_rev is not None:
+                            # Advance by this call's writes so a concurrent external write remains visible.
+                            observed_rev += result['added'] + result['updated'] + result['deleted']
+                    self._last_observed_save_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
+                    self._observed_db_rev = observed_rev
                 else:
                     need_full_fallback = True
         except Exception:
@@ -1256,12 +1415,14 @@ class Board(ThreadingHTTPServer):
                         self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
                     )
                     if is_sqlite:
-                        post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+                        post_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                     else:
                         post_sig = ('json', str(obs_path), file_signature(obs_path))
                     self._last_saved_observed_map = rows_by_sid
                     self._last_saved_observed_excluded = set(excluded)
                     self._last_observed_save_sig = post_sig
+                    if is_sqlite:
+                        self._observed_db_rev = observed_domain_revision(obs_path.parent)
                     self._observed_initialized = True
             except Exception:
                 Board._restore_observed_dirty(self, combined_dirty, combined_pending)
@@ -1582,6 +1743,9 @@ class Board(ThreadingHTTPServer):
                 return
             state.update(values)
             state['updated_at'] = time.time()
+            mark_event_dirty = getattr(self, 'mark_event_dirty', None)
+            if mark_event_dirty is not None:
+                mark_event_dirty(session_id)
             task = self.sessions.get(session_id)
             if task and cleaned_model:
                 task['model'] = cleaned_model
@@ -1783,11 +1947,60 @@ class Board(ThreadingHTTPServer):
 
     # ----- remote relay connector lifecycle -----------------------------------------------------------------
 
-    def bump_event_seq(self):
+    def _init_event_tracking(self):
+        self.event_wake = threading.Event()
+        self._event_stop = threading.Event()
+        self._event_dirty_lock = threading.Lock()
+        self._event_signature_lock = threading.Lock()
+        self._event_dirty_sids = set()
+        self._event_hot_sids = set()
+        self._event_full_dirty = True
+        self._event_revision = 0
+        self.sessions._event_observer = self.mark_event_dirty
+        for name in _EVENT_SESSION_MAPS:
+            value = getattr(self, name, None)
+            mark = self.mark_session_hot if name == 'followups' else self.mark_event_dirty
+            setattr(self, name, _EventSessionMap(value or {}, mark))
+
+    def mark_event_dirty(self, sid=None):
+        """Record a session change or an explicit full invalidation and wake the watcher."""
+        with self._event_dirty_lock:
+            if sid is None:
+                self._event_full_dirty = True
+            else:
+                self._event_dirty_sids.add(sid)
+            self._event_revision += 1
+        self.event_wake.set()
+
+    def mark_session_hot(self, sid):
+        """Keep a session eligible for immediate transcript probes after an explicit touch."""
+        if sid is None:
+            self.mark_event_dirty()
+            return
+        with self._event_dirty_lock:
+            self._event_hot_sids.add(sid)
+            self._event_dirty_sids.add(sid)
+            self._event_revision += 1
+        self.event_wake.set()
+
+    def _take_event_changes(self):
+        with self._event_dirty_lock:
+            changes = (self._event_dirty_sids, self._event_hot_sids, self._event_full_dirty, self._event_revision)
+            self._event_dirty_sids = set()
+            self._event_hot_sids = set()
+            self._event_full_dirty = False
+        return changes
+
+    def bump_event_seq(self, sid=None):
         """Advance event_seq and wake all /api/events SSE streams."""
+        wake = getattr(self, 'event_wake', None)
+        if wake is not None and sid is not None:
+            self.mark_event_dirty(sid)
         with self.events:
             self.event_seq += 1
             self.events.notify_all()
+        if wake is not None and sid is None:
+            wake.set()
 
     def _on_relay_event(self, kind, data):
         """Connector-thread callback: non-blocking notification to wake SSE clients."""
@@ -2282,6 +2495,9 @@ class Board(ThreadingHTTPServer):
                        datetime.now(timezone.utc).isoformat(timespec='milliseconds'), client_address)
 
     def server_close(self):
+        if hasattr(self, '_event_stop'):
+            self._event_stop.set()
+            self.event_wake.set()
         try:
             self.stop_scheduler()
         except Exception:

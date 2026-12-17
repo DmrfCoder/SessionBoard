@@ -121,7 +121,7 @@ def single_session_supports_mid_turn_followup(
 
 def session_supports_mid_turn_followup(
     board, session_id, *, task=None, team_info=None, antigravity_mode=None,
-    transcript_path=None, antigravity_bridge_ready=None,
+    transcript_path=None, antigravity_bridge_ready=None, single_targets=None, active_team_runs=None,
 ) -> bool:
     from tatai.core import team_orchestrator, teams
 
@@ -134,14 +134,20 @@ def session_supports_mid_turn_followup(
     is_team = (
         (isinstance(team_info, dict) and (team_info.get('state') or {}).get('enabled', True))
         or isinstance(task.get('team'), dict)
-        or team_orchestrator.is_team_run_active(session_id)
+        or (session_id in active_team_runs if active_team_runs is not None
+            else team_orchestrator.is_team_run_active(session_id))
     )
-    target_sid = session_id if is_team else (teams.resolve_single_model_target(session_id) or session_id)
+    target_sid = session_id if is_team else (
+        (single_targets.get(session_id) or session_id) if single_targets is not None
+        else (teams.resolve_single_model_target(session_id) or session_id)
+    )
     if task_missing and target_sid != session_id:
         task = sessions.get(target_sid) or {}
         if task.get('worktree_conflict_running') is True:
             return False
     state = getattr(board, 'followups', {}).get(target_sid) or {}
+    if not is_team and task.get('status') != 'running' and state.get('status') != 'running':
+        return False
     if session_followup_wait_reason(board, target_sid, task, state):
         return False
     if is_team:

@@ -599,10 +599,15 @@ class HostAdapter:
     host_id = ''
     display_name = ''
     endpoints = ()
+    ENDPOINT_PERMISSION_TIERS = {}
     cli_binaries = ()
     app_bundles = ()
     app_bundle_cli_relpaths = ()
     version_ranges = {}
+
+    def allowed_permission_tiers(self, endpoint):
+        tiers = self.ENDPOINT_PERMISSION_TIERS.get(endpoint)
+        return tuple(tiers) if tiers is not None else None
 
     def __init__(
         self,

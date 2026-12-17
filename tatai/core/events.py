@@ -6,8 +6,10 @@ let each host contribute its part instead.
 """
 from contextlib import nullcontext
 import hashlib
+import heapq
 import os
 import sqlite3
+from threading import Event
 import time
 from types import SimpleNamespace
 
@@ -113,12 +115,17 @@ def _outbox_stamp(session_id, outbox_stamps, include_outbox):
 
 
 def _session_content_stamp(board, task, *, include_outbox, continuations, outbox_stamps, team_flags,
-                           team_stamp_meta=None):
+                           team_stamp_meta=None, team_ledger_stamps=None, _probe=None):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     sessions = vars(board).get('sessions', {})
     lock = vars(board).get('lock') or nullcontext()
     from tatai.core import teams
+
+    def host_stamp(row):
+        return (_probe(row) if _probe is not None
+                else _raw_host_stamp(board, row, continuations=continuations))
+
     if team_flags is not None:
         team_ids, history_ids, single_targets = team_flags
         is_team = bool(session_id and session_id in team_ids)
@@ -128,14 +135,16 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
         is_team = bool(session_id and teams.is_team_session(session_id))
         has_history = bool(session_id and not is_team and teams.has_team_history(session_id))
         target = teams.resolve_single_model_target(session_id) if session_id and not is_team else None
+    if is_team or has_history:
+        ledger = (teams.ledger_stamp(session_id) if team_ledger_stamps is None else
+                  team_ledger_stamps.get(session_id, getattr(teams, 'EMPTY_LEDGER_STAMP', teams._EMPTY_LEDGER_STAMP)))
     if is_team:
-        tstamp = teams.ledger_stamp(session_id)
         meta = (teams.session_stamp_meta(session_id) if team_stamp_meta is None else team_stamp_meta.get(session_id))
         format_fields = meta if meta is not None else (True, None, None, None, None, 'lead')
         wsid = format_fields[2]
         wpart = ''
         if task.get('provider') == 'antigravity' and wsid != session_id:
-            wpart = ':' + _raw_host_stamp(board, task, continuations=continuations)
+            wpart = ':' + host_stamp(task)
         if wsid:
             if wsid == session_id:
                 wtask = task
@@ -144,32 +153,33 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
                     raw_wtask = sessions.get(wsid)
                     wtask = dict(raw_wtask) if isinstance(raw_wtask, dict) else raw_wtask
             if isinstance(wtask, dict):
-                wpart += ':' + _raw_host_stamp(board, wtask, continuations=continuations)
+                wpart += ':' + host_stamp(wtask)
         outbox_part = _outbox_stamp(session_id, outbox_stamps, include_outbox)
         format_stamp = _stamp_digest(format_fields)
-        return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
+        return f"{ledger}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     if target and target != session_id:
         with lock:
             raw_native = sessions.get(target)
             native_task = dict(raw_native) if isinstance(raw_native, dict) else {}
     else:
         native_task = task
-    marker = _raw_host_stamp(board, native_task, continuations=continuations) if native_task else ''
+    marker = host_stamp(native_task) if native_task else ''
     if has_history:
-        marker = f'{teams.ledger_stamp(session_id)}:{marker}'
+        marker = f'{ledger}:{marker}'
         if target and target != session_id:
             with lock:
                 raw_root = sessions.get(session_id)
                 root_task = dict(raw_root) if isinstance(raw_root, dict) else task
             if root_task.get('provider') == 'antigravity' and not root_task.get('is_team_root'):
-                marker += ':' + _raw_host_stamp(board, root_task, continuations=continuations)
+                marker += ':' + host_stamp(root_task)
     base = '%s:%s' % (marker, native_task.get('status', ''))
     outbox_part = _outbox_stamp(target or session_id, outbox_stamps, include_outbox)
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 
 def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None,
-                  team_stamp_meta=None, deploy_records=None, conflict_records=None, _visited=frozenset()):
+                  team_stamp_meta=None, deploy_records=None, conflict_records=None, _visited=frozenset(),
+                  team_ledger_stamps=None, _probe=None):
     from tatai.web.handlers import worktree
 
     if task.get('is_repo_integrator'):
@@ -180,7 +190,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
         child_stamps = [
             (_session_content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
                                     outbox_stamps=outbox_stamps, team_flags=team_flags,
-                                    team_stamp_meta=team_stamp_meta),
+                                    team_stamp_meta=team_stamp_meta, team_ledger_stamps=team_ledger_stamps,
+                                    _probe=_probe),
              transcript_metrics_version(child))
             for child in children
         ]
@@ -192,6 +203,7 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     stamp = _session_content_stamp(
         board, task, include_outbox=include_outbox, continuations=continuations,
         outbox_stamps=outbox_stamps, team_flags=team_flags, team_stamp_meta=team_stamp_meta,
+        team_ledger_stamps=team_ledger_stamps, _probe=_probe,
     )
     sid = task.get('session_id')
     if not sid or sid in _visited:
@@ -221,8 +233,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     child_stamps = [
         (content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
                        outbox_stamps=outbox_stamps, team_flags=team_flags, team_stamp_meta=team_stamp_meta,
-                       deploy_records=deploy_records,
-                       conflict_records=conflict_records, _visited=_visited | {sid}),
+                       team_ledger_stamps=team_ledger_stamps, deploy_records=deploy_records,
+                       conflict_records=conflict_records, _visited=_visited | {sid}, _probe=_probe),
          transcript_metrics_version(child), child.get('current_turn_usage'), child.get('current_turn_tokens'))
         for child in child_tasks
     ]
@@ -287,146 +299,473 @@ def worktree_view_inputs(board, *, session_id=None):
     return worktree_view_snapshot(board, session_id=session_id)[:5]
 
 
-def board_signature(board, *, transcript_snapshot=None):
-    """Everything a watching browser should react to at once: conversations, states, waits."""
-    from tatai.core import teams
-    from tatai.core.session_search import is_visible_session
-    from tatai.web.handlers import worktree
-    continuations = cli_continuations.all_continuations()
-    outbox_stamps = followup_outbox.unlanded_stamps()
-    team_flags = teams.runtime_flags()
-    team_stamp_meta = teams.all_session_stamp_meta()
-    continuation_ids = cli_continuations.all_child_ids()
-    hidden_workers = teams.all_hidden_worker_session_ids()
-    _, deployments, integrator_children, integrators, conflicts = worktree_view_inputs(board)
+COLD_PROBE_AGE_SECONDS = 600.0
+COLD_SWEEP_INTERVAL = 120.0
+_ACTIVE_FOLLOWUPS = frozenset({'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'})
+
+
+class _SignatureCache:
+    def __init__(self):
+        self.rows = {}
+        self.transcripts = {}
+        self.host_stamps = {}
+        self.rows_digest = 0
+        self.hot = set()
+        self.active = set()
+        self.hot_until = {}
+        self.last_sweep = None
+        self.session_map = None
+        self.board_revision = None
+        self.maps = {}
+        self.inputs = ()
+        self.team_inputs = None
+        self.team_active = set()
+        self.team_workers = set()
+        self.worktree_inputs = None
+        self.deploy_inputs = None
+        self.integrator_inputs = None
+        self.launches = {}
+        self.dependencies = {}
+
+    def replace_row(self, sid, row_digest=None):
+        previous = self.rows.pop(sid, None)
+        if previous is not None:
+            self.rows_digest ^= previous
+        if row_digest is not None:
+            self.rows[sid] = row_digest
+            self.rows_digest ^= row_digest
+
+
+class _PrewarmSnapshot(dict):
+    """Ask the watcher for just the eligible hot rows, without copying cached history."""
+
+
+def _changed_keys(previous, current):
+    if previous is current:
+        return set()
+    if isinstance(current, (set, frozenset)):
+        return previous ^ current
+    return {sid for sid in previous.keys() | current.keys()
+            if previous.get(sid) != current.get(sid)}
+
+
+def _team_signature_inputs(cache, teams):
+    fingerprint = teams._db_fingerprint(teams._db_file())
+    if cache.team_inputs is not None and cache.team_inputs[0] == fingerprint:
+        return cache.team_inputs[1:]
+    flags = teams.runtime_flags()
+    meta = teams.all_session_stamp_meta()
+    hidden = teams.all_hidden_worker_session_ids()
+    ledger = {}
+    # A ledger append can change the stamp without changing the visible team metadata.
+    # Capture the immutable-by-replacement ledger index once per database fingerprint.
+    all_stamps = getattr(teams, 'all_ledger_stamps', None)
+    if callable(all_stamps):
+        ledger = all_stamps()
+    else:
+        root = next(iter(flags[1] or flags[0]), None)
+        with teams._lock:
+            if root is not None:
+                teams.ledger_stamp(root)
+                if teams._ledger_stamp_cache['fingerprint'] == fingerprint:
+                    ledger = teams._ledger_stamp_cache['stamps']
+    cache.team_inputs = (fingerprint, flags, meta, hidden, ledger)
+    cache.team_active = {sid for sid, state in meta.items()
+                         if state[0] and state[1] in {'running', 'launching', 'stopping'}}
+    cache.team_workers = {meta[sid][2] for sid in cache.team_active if meta[sid][2]}
+    return cache.team_inputs[1:]
+
+
+def _worktree_signature_inputs(board, cache, worktree, *, tracked):
+    from tatai.core import worktree_integrator
+
+    store = worktree.worktree_store(board)
+    snapshot = _worktree_snapshot(board, store)
+    if snapshot is None:
+        records = store.list_worktrees()
+    else:
+        records = snapshot['worktrees']
+    if snapshot is not None and cache.worktree_inputs is not None and cache.worktree_inputs[0] is snapshot:
+        deployments, conflicts, children = cache.worktree_inputs[1:]
+    else:
+        deployments = worktree.deployment_records(board, records=records)
+        conflicts = worktree.conflict_records(board, records=records)
+        children = worktree_integrator.hidden_session_ids(
+            board, rows=None if snapshot is None else snapshot['repo_integrators'],
+        )
+        cache.worktree_inputs = (snapshot, deployments, conflicts, children)
+    cached_views = cache.integrator_inputs
+    if snapshot is not None and cached_views is not None and cached_views[0] is snapshot and not cached_views[2]:
+        integrators = cached_views[1]
+    else:
+        views = (
+            worktree_integrator.integrator_session_views(board, snapshot=snapshot)
+            if snapshot is None or snapshot['repo_integrators'] else ()
+        )
+        integrators = {task['session_id']: task for task in views}
+        # Pending requests can be unblocked by Git or live activity without a DB write.
+        polling = {sid for sid, task in integrators.items()
+                   if task['integrator']['pending'] or task['integrator']['pending_deploy_count']}
+        cache.integrator_inputs = (snapshot, integrators, polling)
+
     with board.lock:
         launches = worktree._deployment_launches_locked(board)
-        custom_titles = dict(getattr(board, 'custom_titles', None) or {})
-        read_markers = dict(getattr(board, 'read_markers', None) or {})
-        archived_sessions = dict(getattr(board, 'archived_sessions', None) or {})
-        followups = {sid: dict(state) for sid, state in (getattr(board, 'followups', None) or {}).items()
-                     if isinstance(state, dict)}
-        claude_stops = dict(getattr(board, 'claude_stop_requests', None) or {})
-        antigravity_stops = dict(getattr(board, 'antigravity_stop_requests', None) or {})
-        tasks = {sid: dict(task) for sid, task in board.sessions.items()}
-        visibility = SimpleNamespace(rollout_paths=dict(getattr(board, 'rollout_paths', None) or {}))
-    hidden_deploys = worktree.hidden_deploy_session_ids(
-        board, records=deployments, integrator_children=integrator_children, launches=launches,
+    cached_deploy = cache.deploy_inputs
+    if (cached_deploy is not None and cached_deploy[0] is deployments and cached_deploy[1] == launches
+            and cached_deploy[2] is integrators and cached_deploy[3] is conflicts):
+        return deployments, conflicts, integrators, launches, *cached_deploy[4:]
+
+    hidden = worktree.hidden_deploy_session_ids(
+        board, records=deployments, integrator_children=children, launches=launches,
     )
-    tasks.update((task['session_id'], task) for task in integrators)
-    activity_views = {
-        sid: worktree.apply_conflict_activity_guard(board, tasks[sid], record)
-        for sid, record in conflicts.items() if sid in tasks
-    }
-    rows = [[
-            sid,
-            task.get('status'),
-            task.get('endpoint'),
-            activity_views.get(sid, task).get('last_activity_at'),
-            task.get('subagent_activity_at'),
-            task.get('active_subagents'),
-            bool(activity_views.get(sid, task).get('app_unread')),
-            read_markers.get(sid, 0),
-            archived_sessions.get(sid),
-            custom_titles.get(sid),
-            followups.get(sid, {}).get('status'),
-            followups.get(sid, {}).get('stopped'),
-            followups.get(sid, {}).get('error'),
-            followups.get(sid, {}).get('client_request_id'),
-            followups.get(sid, {}).get('dismissed'),
-            task.get('turn_id'),
-            task.get('stop_requested'),
-            claude_stops.get(sid),
-            antigravity_stops.get(sid),
-            transcript_metrics_version(task) if sid in hidden_deploys else None,
-            task.get('total_tokens') if sid in hidden_deploys else None,
-            worktree.conflict_activity_signature(conflicts.get(sid)),
-        ] for sid, task in sorted(tasks.items())]
-    if transcript_snapshot is not None:
-        from tatai.core.board import board_archived
-        from tatai.core.followup_state import single_model_task_view
-        session_view = SimpleNamespace(sessions=tasks)
-    for row in rows:
-        sid = row[0]
-        task = tasks[sid]
+    dependents = {}
+    active = cache.integrator_inputs[2].copy()
+    if tracked:
+        for sid, record in deployments.items():
+            for child in worktree._deploy_entries(record):
+                if child != sid:
+                    dependents.setdefault(child, set()).add(sid)
+        for launch_id, launch in launches.items():
+            sid = launch['worktree_deploy_source']
+            for child in (launch_id, launch.get('session_id'), launch.get('worktree_finalized_sid')):
+                if child and child != sid:
+                    dependents.setdefault(child, set()).add(sid)
+        for sid, task in integrators.items():
+            for batch in task['integrator']['batches']:
+                if child := batch['run_session_id']:
+                    dependents.setdefault(child, set()).add(sid)
+        active.update(sid for sid, record in deployments.items()
+                      if (record['meta'].get('deploy_handoff') or {}).get('state') in {'queued', 'started'})
+        active.update(sid for sid, record in conflicts.items()
+                      if (record['meta'].get('conflict_activity_guard') or {}).get('active'))
+        active.update(sid for sid, task in integrators.items() if task['status'] == 'running')
+    cache.deploy_inputs = (deployments, launches, integrators, conflicts, hidden, dependents, active)
+    return deployments, conflicts, integrators, launches, hidden, dependents, active
+
+
+def _is_active(task, followup, sid, outbox_stamps):
+    return bool(task.get('status') in {'running', 'launching'} or task.get('status_pending')
+                or sid in outbox_stamps or followup.get('confirmation_pending')
+                or followup.get('status') in _ACTIVE_FOLLOWUPS)
+
+
+def _board_signature_rows(board, cache, transcript_snapshot, *, tracked):
+    from tatai.core import teams
+    from tatai.core.board import _EVENT_SESSION_MAPS, _EventSessionMap, board_archived
+    from tatai.core.followup_state import single_model_task_view
+    from tatai.core.session_search import is_visible_session
+    from tatai.core.worktree_integrator import integrator_runtime_fields
+    from tatai.web.handlers import worktree
+
+    if tracked:
+        continuations, continuation_ids, native_roots = cli_continuations._load_snapshot()
+        team_flags, team_stamp_meta, hidden_workers, ledger = _team_signature_inputs(cache, teams)
+        team_ledger_stamps = ledger if callable(getattr(teams, 'all_ledger_stamps', None)) else None
+    else:
+        continuations = cli_continuations.all_continuations()
+        continuation_ids = cli_continuations.all_child_ids()
+        team_flags = teams.runtime_flags()
+        team_stamp_meta = teams.all_session_stamp_meta()
+        hidden_workers = teams.all_hidden_worker_session_ids()
+        native_roots, ledger = {}, {}
+        all_stamps = getattr(teams, 'all_ledger_stamps', None)
+        team_ledger_stamps = all_stamps() if callable(all_stamps) else None
+    outbox_stamps = followup_outbox.unlanded_stamps()
+    deployments, conflicts, integrators, launches, hidden_deploys, deploy_dependencies, active_deploys = (
+        _worktree_signature_inputs(board, cache, worktree, tracked=tracked)
+    )
+    now = time.time()
+    tick = time.monotonic()
+    team_ids, history_ids, single_targets = team_flags
+    inputs = (
+        continuations, continuation_ids, outbox_stamps, team_ids, history_ids, single_targets,
+        team_stamp_meta, hidden_workers, ledger, deployments, conflicts, integrators, hidden_deploys,
+        deploy_dependencies,
+    )
+    changed = set()
+    if cache.inputs:
+        for previous, current in zip(cache.inputs, inputs):
+            changed.update(_changed_keys(previous, current))
+        old_launches = cache.launches
+        for launch_id in _changed_keys(old_launches, launches):
+            for entry in (old_launches.get(launch_id), launches.get(launch_id)):
+                if entry:
+                    changed.add(entry['worktree_deploy_source'])
+    cache.launches = launches
+    if not cache.inputs or cache.inputs[5] is not single_targets or cache.inputs[6] is not team_stamp_meta:
+        dependencies = {}
+        for sid, worker in single_targets.items():
+            dependencies.setdefault(worker, set()).add(sid)
+        for sid, meta in team_stamp_meta.items():
+            if meta[2]:
+                dependencies.setdefault(meta[2], set()).add(sid)
+        cache.dependencies = dependencies
+    active_special = cache.team_active | active_deploys
+    special = active_special | cache.team_workers | outbox_stamps.keys()
+    with board.lock:
+        session_map = board.sessions
+        clear_host_stamps = not tracked or cache.session_map is not session_map
+        full = (clear_host_stamps or cache.last_sweep is None
+                or tick - cache.last_sweep >= COLD_SWEEP_INTERVAL)
+        maps = {name: vars(board).get(name, {}) for name in _EVENT_SESSION_MAPS}
+        # Late initialization or replacement of an auxiliary map must invalidate its previous keys.
+        for name, current in maps.items():
+            if current is None:
+                maps[name] = current = {}
+            previous = cache.maps.get(name)
+            if tracked and isinstance(current, _EventSessionMap):
+                if previous is not current and previous is not None:
+                    full = True
+                    changed.update(_changed_keys(previous, current))
+                cache.maps[name] = current
+            elif tracked:
+                snapshot = dict(current)
+                if isinstance(previous, _EventSessionMap):
+                    full = True
+                    changed.update(_changed_keys(previous, snapshot))
+                elif previous is not None:
+                    changed.update(_changed_keys(previous, snapshot))
+                cache.maps[name] = snapshot
+        if tracked:
+            dirty, touched, full_dirty, version = board._take_event_changes()
+            if cache.board_revision != version:
+                changed.update(dirty)
+                cache.hot_until.update((sid, tick + COLD_PROBE_AGE_SECONDS) for sid in touched)
+            full |= full_dirty
+            clear_host_stamps |= full_dirty
+            cache.board_revision = version
+        hot_ids = {sid for sid, expires in cache.hot_until.items() if expires > tick}
+        cache.hot_until = {sid: cache.hot_until[sid] for sid in hot_ids}
+        refresh_host_ids = changed | cache.hot | cache.active | special | hot_ids
+        if full:
+            candidates = set(session_map) | cache.rows.keys() | integrators.keys()
+            # Flush mutations made through a legacy reference to an assigned session dict.
+            tasks = {sid: dict(task) for sid, task in session_map.items()}
+            tasks.update((sid, dict(task)) for sid, task in integrators.items())
+            # Periodic cold sweeps must discover external edits without Hooks.
+            # Refilled stamps remain reusable by the HTTP list fast path.
+            cache.host_stamps.clear()
+        else:
+            candidates = set(refresh_host_ids)
+            # A changed worker or CLI segment can invalidate a different, visible root row.
+            sources = list(candidates)
+            while sources:
+                sid = sources.pop()
+                parents = set(cache.dependencies.get(sid, ())) | set(deploy_dependencies.get(sid, ()))
+                cli_root = continuation_ids.get(sid) or native_roots.get((None, sid))
+                if cli_root:
+                    parents.add(cli_root)
+                missing = parents - candidates
+                candidates.update(missing)
+                sources.extend(missing)
+            tasks = {}
+            for sid in candidates:
+                task = integrators.get(sid) or session_map.get(sid)
+                if task is not None:
+                    tasks[sid] = dict(task)
+        per_session = {}
+        rollout_ids = set()
+        target_tasks = {}
+        for sid in tasks:
+            if tracked and sid in integrators:
+                tasks[sid].update(integrator_runtime_fields(board, tasks[sid]))
+            followup = maps['followups'].get(sid)
+            if sid in maps['rollout_paths']:
+                rollout_ids.add(sid)
+            per_session[sid] = (
+                dict(followup) if isinstance(followup, dict) else {},
+                maps['read_markers'].get(sid, 0), maps['archived_sessions'].get(sid),
+                maps['custom_titles'].get(sid), maps['claude_stop_requests'].get(sid),
+                maps['antigravity_stop_requests'].get(sid),
+            )
+            target_sid = single_targets.get(sid)
+            if target_sid and target_sid not in tasks and target_sid not in target_tasks:
+                target = session_map.get(target_sid)
+                if target is not None:
+                    target_tasks[target_sid] = dict(target)
+
+    visibility = SimpleNamespace(rollout_paths=rollout_ids)
+    session_view = SimpleNamespace(sessions={**tasks, **target_tasks})
+    probed = set()
+
+    def probe(task):
+        sid = task.get('session_id')
+        if sid not in probed and (
+            sid not in cache.host_stamps or sid in refresh_host_ids
+            or _is_active(task, per_session[sid][0] if sid in per_session else {}, sid, outbox_stamps)
+        ):
+            cache.host_stamps[sid] = _raw_host_stamp(board, task, continuations=continuations)
+            probed.add(sid)
+        return cache.host_stamps[sid]
+
+    for sid in candidates:
+        cache.hot.discard(sid)
+        cache.active.discard(sid)
+        task = tasks.get(sid)
+        if task is None:
+            cache.replace_row(sid)
+            cache.transcripts.pop(sid, None)
+            cache.hot_until.pop(sid, None)
+            cache.host_stamps.pop(sid, None)
+            continue
+        followup, seen_at, archived_at, title, claude_stop, antigravity_stop = per_session[sid]
+        conflict = conflicts.get(sid)
+        activity = worktree.apply_conflict_activity_guard(board, task, conflict) if conflict else task
+        active = _is_active(task, followup, sid, outbox_stamps) or sid in active_special
+        if active:
+            cache.active.add(sid)
+        timestamp = max((value for key in ('last_activity_at', 'updated_at')
+                         if isinstance(value := task.get(key), (int, float))), default=0)
+        archived = board_archived(task, archived_at)
+        if active or sid in hot_ids or (not archived and (timestamp <= 0 or now - timestamp <= COLD_PROBE_AGE_SECONDS)):
+            cache.hot.add(sid)
         visible = bool(task.get('session_id') and is_visible_session(
             visibility, task, continuation_ids, hidden_workers, hidden_deploys,
         ))
-        pending = bool(task.get('status_pending'))
-        followup = followups.get(sid, {})
-        active = (task.get('status') in {'running', 'launching'} or pending or sid in outbox_stamps
-                  or followup.get('confirmation_pending') or followup.get('status') in {
-                      'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval',
-                  })
         stamp = None
         if visible or sid in hidden_deploys or active:
             stamp = content_stamp(
                 board, task, continuations=continuations, outbox_stamps=outbox_stamps, team_flags=team_flags,
                 team_stamp_meta=team_stamp_meta, deploy_records=deployments, conflict_records=conflicts,
+                team_ledger_stamps=team_ledger_stamps, _probe=probe if tracked else None,
             )
-        row.extend((visible, pending, task.get('updated_at') if stamp is None else stamp))
-        if transcript_snapshot is not None and visible:
-            _, view = single_model_task_view(session_view, task, single_targets=team_flags[2])
-            if record := conflicts.get(sid):
-                view = worktree.apply_conflict_activity_guard(board, view, record)
+        row = (
+            sid, task.get('status'), task.get('provider'), task.get('endpoint'), task.get('title'),
+            activity.get('last_activity_at'),
+            task.get('subagent_activity_at'), task.get('active_subagents'), bool(activity.get('app_unread')),
+            seen_at, archived_at, title, followup.get('status'), followup.get('stopped'), followup.get('error'),
+            followup.get('client_request_id'), followup.get('dismissed'), task.get('turn_id'),
+            task.get('stop_requested'), claude_stop, antigravity_stop,
+            transcript_metrics_version(task) if sid in hidden_deploys else None,
+            task.get('total_tokens') if sid in hidden_deploys else None,
+            worktree.conflict_activity_signature(conflict), visible, bool(task.get('status_pending')),
+            task.get('updated_at'), stamp,
+        )
+        cache.replace_row(sid, int.from_bytes(hashlib.sha1(_signature_bytes(row)).digest(), 'big'))
+        if visible:
+            _, view = single_model_task_view(session_view, task, single_targets=single_targets)
+            if conflict:
+                view = worktree.apply_conflict_activity_guard(board, view, conflict)
             if record := deployments.get(sid):
                 worktree.project_deploy_activity(board, view, record)
-            transcript_snapshot[sid] = (
+            cache.transcripts[sid] = (
                 view.get('status'), stamp, view.get('last_activity_at') or view.get('updated_at') or 0,
-                board_archived(view, row[8]),
+                board_archived(view, archived_at),
             )
-    waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
-    outbox_sig = (
-        '|'.join(
-            f'{sid}={cnt}:{upd:.6f}:{dig}'
-            for sid, (cnt, upd, dig) in sorted(outbox_stamps.items())
-        )
-        if outbox_stamps else ''
-    )
-    agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected(), get_team_aiden_gemini_enabled()]
-    approvals = getattr(board, 'approvals', None)
-    approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
-    perms = getattr(board, 'permissions', None)
-    perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
-    ui_prefs = getattr(board, 'ui_preferences', None)
-    ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
-    digest = hashlib.sha1()
-    # Repr quotes strings and escapes embedded newlines. Each update therefore
-    # represents one complete row, with distinct delimiters for container types.
-    for row in rows:
-        digest.update(_signature_bytes(row))
-        digest.update(b'\n')
-    trailer = (waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig)
-    digest.update(_signature_bytes(trailer))
-    return digest.hexdigest()[:16]
+        else:
+            cache.transcripts.pop(sid, None)
+    if full:
+        cache.last_sweep = tick
+    cache.session_map = session_map
+    cache.inputs = inputs
+
+    if isinstance(transcript_snapshot, _PrewarmSnapshot) and tracked:
+        transcript_snapshot.update((sid, cache.transcripts[sid]) for sid in cache.hot if sid in cache.transcripts)
+    elif transcript_snapshot is not None:
+        transcript_snapshot.update(cache.transcripts)
+    return outbox_stamps
+
+
+def board_signature(board, *, transcript_snapshot=None):
+    """Return the conversation and board change signal without rehashing unchanged cold rows."""
+    lock = vars(board).get('_event_signature_lock')
+    tracked = lock is not None and callable(getattr(board.sessions, '_event_observer', None))
+    with lock if tracked else nullcontext():
+        cache = vars(board).get('_signature_cache') if tracked else None
+        if cache is None:
+            cache = _SignatureCache()
+            if tracked:
+                board._signature_cache = cache
+        try:
+            outbox_stamps = _board_signature_rows(board, cache, transcript_snapshot, tracked=tracked)
+        except Exception:
+            if tracked:
+                cache.last_sweep = None
+            raise
+        waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
+        outbox_sig = tuple(sorted(outbox_stamps.items()))
+        agy_sig = (get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected(), get_team_aiden_gemini_enabled())
+        approvals = getattr(board, 'approvals', None)
+        approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
+        perms = getattr(board, 'permissions', None)
+        perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
+        ui_prefs = getattr(board, 'ui_preferences', None)
+        ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
+        # Each digest includes its session ID. XOR permits replacing one row in constant
+        # time while keeping the aggregate independent of insertion and discovery order.
+        trailer = (len(cache.rows), waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig)
+        return hashlib.sha1(cache.rows_digest.to_bytes(20, 'big') + _signature_bytes(trailer)).hexdigest()[:16]
+
+
+def cached_host_stamp_probe(board, *, continuations=None):
+    """Snapshot the event watcher's native stamps for one list projection."""
+    lock = vars(board).get('_event_signature_lock')
+    if lock is None:
+        return None
+    with lock:
+        cache = vars(board).get('_signature_cache')
+        needs_warmup = getattr(cache, 'last_sweep', None) is None
+    if needs_warmup:
+        board_signature(board)
+    with lock:
+        cache = vars(board).get('_signature_cache')
+        if getattr(cache, 'last_sweep', None) is None:
+            return None
+        stamps = dict(cache.host_stamps)
+        hot = frozenset(cache.hot | cache.active)
+        hot_until = dict(cache.hot_until)
+    tick = time.monotonic()
+
+    def probe(task, *, cached_only=False):
+        sid = task.get('session_id')
+        if (sid in stamps and sid not in hot and hot_until.get(sid, 0) <= tick
+                and task.get('status') not in {'running', 'launching'} and not task.get('status_pending')):
+            return stamps[sid]
+        return None if cached_only else _raw_host_stamp(board, task, continuations=continuations)
+
+    return probe
 
 
 EVENT_INTERVAL = 0.5
+IDLE_EVENT_INTERVAL = 2.0
+DISCONNECTED_EVENT_INTERVAL = 5.0
+EVENT_DEBOUNCE_SECONDS = 0.025
 SPOOL_REPLAY_INTERVAL = 2.0
 
 
-def detect_prewarm_candidates(previous, current, initial_limit=6):
+def detect_prewarm_candidates(previous, current, initial_limit=6, *, max_per_tick=None, now=None):
     """Choose newly completed or changed visible conversations, most recent first."""
-    candidates = sorted(
-        (sid for sid, state in current.items() if state[0] == 'completed' and not state[3]
-         and (previous is None or previous.get(sid, ())[:2] != state[:2])),
-        key=lambda sid: current[sid][2], reverse=True,
+    candidates = (
+        sid for sid, state in current.items() if state[0] == 'completed' and not state[3]
+        and (now is None or state[2] > 0 and now - state[2] <= COLD_PROBE_AGE_SECONDS)
+        and (previous is None or previous.get(sid, ())[:2] != state[:2])
     )
-    return candidates[:initial_limit] if previous is None else candidates
+    limit = initial_limit if previous is None and max_per_tick is None else max_per_tick
+    return (sorted(candidates, key=lambda sid: current[sid][2], reverse=True) if limit is None else
+            heapq.nlargest(limit, candidates, key=lambda sid: current[sid][2]))
 
 
 def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
-    """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
+    """One event-driven watcher for browser streams, with a timeout for native file changes."""
     last = None
-    last_spool = 0.0
+    last_spool = None
     last_wal_check = None
     previous = None
+    wake = vars(board).get('event_wake')
+    tracked = wake is not None
+    if wake is None:
+        wake = Event()
+    stop = vars(board).get('_event_stop') or Event()
+    recently_woken = False
     prewarm = rounds is None or vars(board).get('enable_transcript_prewarm', False)
     if prewarm:
         from tatai.core.transcripts import queue_transcript_prewarm
-    while rounds is None or rounds > 0:
+    while not stop.is_set() and (rounds is None or rounds > 0):
+        # Clear before reading the dirty set. A change during the pass wakes the next
+        # iteration, and changes received just before clear are already in the set.
+        wake.clear()
         now_mono = time.monotonic()
-        if last_spool == 0.0 or (now_mono - last_spool) >= SPOOL_REPLAY_INTERVAL:
+        if last_spool is None or (now_mono - last_spool) >= SPOOL_REPLAY_INTERVAL:
             last_spool = now_mono
             try:
                 replay_pending_spool(board)
@@ -448,10 +787,12 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
                 except Exception:
                     pass
         try:
-            snapshot = {} if prewarm else None
+            snapshot = _PrewarmSnapshot() if prewarm else None
             signature = board_signature(board, transcript_snapshot=snapshot)
             if prewarm:
-                for sid in detect_prewarm_candidates(previous, snapshot):
+                for sid in detect_prewarm_candidates(
+                    previous, snapshot, max_per_tick=3, now=time.time() if tracked else None,
+                ):
                     queue_transcript_prewarm(board, sid)
                 previous = snapshot
         except Exception:
@@ -465,4 +806,15 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
             rounds -= 1
             if rounds == 0:
                 break
-        time.sleep(interval)
+        cache = vars(board).get('_signature_cache')
+        timeout = interval
+        if tracked and rounds is None and not recently_woken and not (cache and cache.active):
+            with board.events:
+                has_streams = bool(getattr(board.events, 'waiting', 0))
+            timeout = IDLE_EVENT_INTERVAL if has_streams else DISCONNECTED_EVENT_INTERVAL
+        recently_woken = wake.wait(timeout)
+        if recently_woken and interval > 0:
+            # Merge bursts while keeping the first wake after a quiet period immediate.
+            elapsed = time.monotonic() - now_mono
+            if elapsed < EVENT_DEBOUNCE_SECONDS:
+                stop.wait(EVENT_DEBOUNCE_SECONDS - elapsed)

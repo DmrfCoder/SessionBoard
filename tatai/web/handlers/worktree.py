@@ -529,24 +529,41 @@ def _external_record(cwd, stamp, data_dir):
     return worktree.inspect_external_worktree(cwd, data_dir=data_dir)
 
 
-def _external_checkout(cwd, data_dir):
+def _external_checkout(cwd, data_dir, *, folder_cache=None):
     if not cwd:
         return None
-    # Probe only linked checkouts. The administrative HEAD timestamp invalidates
-    # the cached branch on a switch or detached checkout.
+    visited = []
+    def finish(kind, record=None):
+        if folder_cache is not None:
+            for key in visited:
+                folder_cache[key] = (kind, record)
+        return record
     try:
         for folder in (Path(cwd), *Path(cwd).parents):
+            key = str(folder)
+            cached = folder_cache.get(key) if folder_cache is not None else None
+            if cached is not None:
+                if cached[0] != 'none':
+                    return finish(cached[0], cached[1])
+                visited.append(key)
+                continue
             marker = folder / '.git'
             if marker.is_dir():
-                return None
+                visited.append(key)
+                return finish('dir')
             if marker.is_file():
                 gitdir = marker.read_text(errors='replace').strip().removeprefix('gitdir:').strip()
                 head = folder / gitdir / 'HEAD'
-                stat = head.stat()
-                return _external_record(str(folder), (stat.st_mtime_ns, stat.st_ino), data_dir)
+                info = head.stat()
+                record = _external_record(str(folder), (info.st_mtime_ns, info.st_ino), data_dir)
+                visited.append(key)
+                return finish('worktree', record)
+            if folder_cache is not None:
+                folder_cache[key] = ('none', None)
+            visited.append(key)
     except (OSError, ValueError, worktree.WorktreeError):
-        pass
-    return None
+        return finish('error')
+    return finish('none')
 
 
 def _bound_records(store, *, records=None):
@@ -561,11 +578,16 @@ def _bound_records(store, *, records=None):
     return by_id, by_path
 
 
-def _checkout_for(task, by_id, by_path, data_dir, *, external=True):
+def _checkout_for(task, by_id, by_path, data_dir, *, external=True, external_cache=None, folder_cache=None):
     cwd = task.get('cwd')
     record = by_id.get(task.get('session_id')) or by_path.get(cwd)
     if record is None and external:
-        return _external_checkout(cwd, data_dir)
+        if external_cache is not None and cwd in external_cache:
+            return external_cache[cwd]
+        result = _external_checkout(cwd, data_dir, folder_cache=folder_cache)
+        if external_cache is not None:
+            external_cache[cwd] = result
+        return result
     return record
 
 
@@ -800,21 +822,26 @@ def restore_cleaned_worktree_cwd(board, sid, *, record=None):
 
 
 def _active_sessions(board, *, snapshot=None, readonly=None):
+    from tatai.core import team_orchestrator
+    active_team_runs = team_orchestrator.active_team_run_ids()
     with board.lock:
-        sessions = {sid: dict(task) for sid, task in board.sessions.items()}
         state = vars(board)
-        followups = {sid: dict(value) for sid, value in (state.get('followups') or {}).items()
-                     if isinstance(value, dict)}
-        pending_cli = dict(state.get('pending_cli_followups') or {})
-    activity = SimpleNamespace(sessions=sessions, followups=followups, pending_cli_followups=pending_cli)
-    candidates = [
-        (sid, task) for sid, task in sessions.items()
-        if task.get('status') != 'waiting_main'
-        and task.get('main_readonly') is not True
-        and (task.get('worktree_wait') or {}).get('status') != 'waiting'
-        and not task.get('is_team_worker')
-        and session_busy(activity, sid)
-    ]
+        followups = state.get('followups') or {}
+        pending_cli = state.get('pending_cli_followups') or {}
+        candidates = []
+        for sid, task in board.sessions.items():
+            if (task.get('status') == 'waiting_main' or task.get('main_readonly') is True
+                    or (task.get('worktree_wait') or {}).get('status') == 'waiting'
+                    or task.get('is_team_worker')):
+                continue
+            followup = followups.get(sid) or {}
+            queued = pending_cli.get(sid)
+            has_queue = isinstance(queued, dict) or (isinstance(queued, list) and any(isinstance(item, dict) for item in queued))
+            if (task.get('status') == 'running' or task.get('needs_input') or task.get('desktop_awaiting_question')
+                    or followup.get('status') in _FOLLOWUP_RUNNING | {'needs_approval'}
+                    or followup.get('confirmation_pending') or has_queue or sid in active_team_runs):
+                candidates.append((sid, dict(task)))
+        followups = {sid: dict(followups.get(sid) or {}) for sid, _ in candidates}
     if not candidates:
         return []
     if readonly is None:
@@ -847,13 +874,14 @@ def _inactive_main_team(sid):
     return False
 
 
-def _main_sessions(active, store, *, by_id=None, by_path=None):
+def _main_sessions(active, store, *, by_id=None, by_path=None, external_cache=None, folder_cache=None):
     if by_id is None:
         by_id, by_path = _bound_records(store)
     result = {}
     for task in active:
         cwd = task.get('cwd')
-        record = _checkout_for(task, by_id, by_path, str(store.data_dir))
+        record = _checkout_for(task, by_id, by_path, str(store.data_dir),
+                               external_cache=external_cache, folder_cache=folder_cache)
         if not cwd or (record and not (record.get('status') == 'cleaned' and cwd == record['repo_root'])):
             continue
         root = project_groups._git_root(os.path.realpath(cwd))
@@ -1040,7 +1068,11 @@ def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=
     for waiter in waiter_rows:
         waiters[waiter['payload'].get('bound_session_id') or waiter['session_id']] = public_waiter(waiter)
     active = _active_sessions(board, snapshot=snapshot, readonly=readonly)
-    main = _main_sessions(active, store, by_id=by_id, by_path=by_path)
+    external_cache = {}
+    folder_cache = {}
+    main = _main_sessions(active, store, by_id=by_id, by_path=by_path,
+                          external_cache=external_cache, folder_cache=folder_cache)
+    main_warn_sids = {peer['session_id'] for group in main.values() if len(group) > 1 for peer in group}
     with board.lock:
         _, results, _ = _main_deploy_state(board)
         post_deploy = dict(results)
@@ -1051,7 +1083,8 @@ def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=
             continue
         sid = task['session_id']
         task.pop('_worktree_wait_placeholder', None)
-        record = _checkout_for(task, by_id, by_path, str(store.data_dir))
+        record = _checkout_for(task, by_id, by_path, str(store.data_dir),
+                               external_cache=external_cache, folder_cache=folder_cache)
         if record and record.get('managed_by_tower') and record['status'] in _LIVE_CHECKOUT:
             task['cwd'] = record['worktree_path']
         task.update(apply_conflict_activity_guard(board, task, record or {}))
@@ -1069,7 +1102,7 @@ def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=
         if sid in post_deploy:
             task['post_deploy_commit'] = post_deploy[sid]
         cwd = task.get('cwd')
-        if cwd and not record:
+        if sid in main_warn_sids and cwd and not record:
             root = project_groups._git_root(os.path.realpath(cwd))
             group = main.get(root, ())
             if any(peer['session_id'] == sid for peer in group) and len(group) > 1:
@@ -3048,6 +3081,8 @@ class WorktreeLaunch:
         if not preflight['host_support']['supported']:
             raise WorktreeRequestError(preflight['host_support']['reason'])
         if not root:
+            if preflight.get('unborn_head'):
+                raise WorktreeRequestError('所选 Git 仓库尚无任何提交，暂不支持 Worktree 隔离')
             raise WorktreeRequestError('所选目录不属于 Git 仓库')
         if mode == 'wait_main':
             if worktree._checkout_roots(cwd)[1] != root:

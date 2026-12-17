@@ -21,6 +21,7 @@ import threading
 import time
 
 from tatai.storage.schema import DB_FILENAME, SCHEMA_VERSION
+from tatai.storage.conn_pool import close_pooled_connections
 
 MAX_KEEPERS = 8
 MAX_SCHEMA_ENTRIES = 64
@@ -30,6 +31,7 @@ _LOCK = threading.Lock()
 _KEEPERS = OrderedDict()       # resolved_path_str -> (identity, sqlite3.Connection)
 _SCHEMA_READY = OrderedDict()  # (namespace, resolved_path_str) -> identity
 _LAST_TRUNCATE_ATTEMPT = OrderedDict()
+_WAL_ORIGINS = OrderedDict()   # resolved_path_str -> (database inode, sidecar inodes)
 
 
 def _safe_lstat(path):
@@ -238,6 +240,14 @@ def ensure_wal_keeper(path, *, harden_permissions=True):
                     evicted.append(prev[1])
                 _KEEPERS[key] = (identity, conn)
                 _KEEPERS.move_to_end(key)
+                sidecars = {}
+                for suffix in ('-wal', '-shm'):
+                    if checked_sidecar := _regular_owned_identity(str(target) + suffix):
+                        sidecars[suffix] = checked_sidecar[0]
+                _WAL_ORIGINS[key] = (identity, sidecars)
+                _WAL_ORIGINS.move_to_end(key)
+                while len(_WAL_ORIGINS) > MAX_SCHEMA_ENTRIES:
+                    _WAL_ORIGINS.popitem(last=False)
                 while len(_KEEPERS) > MAX_KEEPERS:
                     _, (_, old_conn) = _KEEPERS.popitem(last=False)
                     evicted.append(old_conn)
@@ -246,8 +256,31 @@ def ensure_wal_keeper(path, *, harden_permissions=True):
     return True
 
 
+def discard_stale_wal_keeper(path):
+    """Detach leftover sidecars known to belong to a replaced database inode."""
+    target = Path(path)
+    key = _resolve_key(path)
+    with _LOCK:
+        checked = _regular_owned_identity(target)
+        origin = _WAL_ORIGINS.get(key)
+        if origin is None or checked is not None and origin[0] == checked[0]:
+            return
+        if keeper := _KEEPERS.pop(key, None):
+            _close_quietly(keeper[1])
+        # SQLite does not checkpoint a moved DB. Keep its orphaned sidecars
+        # for recovery, but never let the new inode replay those WAL pages.
+        archive = f'.{target.name}.replaced-{origin[0][0]}-{origin[0][1]}-{time.time_ns()}'
+        for suffix, identity in origin[1].items():
+            sidecar = Path(str(target) + suffix)
+            current = _regular_owned_identity(sidecar)
+            if current is not None and current[0] == identity:
+                sidecar.replace(target.with_name(archive + suffix))
+        _WAL_ORIGINS.pop(key, None)
+
+
 def close_wal_keeper(path=None):
     """Close keeper connection(s) and drop schema-init markers for ``path`` (file, dir, or all)."""
+    close_pooled_connections(path)
     to_close = []
     with _LOCK:
         if path is None:
@@ -255,6 +288,7 @@ def close_wal_keeper(path=None):
             _KEEPERS.clear()
             _SCHEMA_READY.clear()
             _LAST_TRUNCATE_ATTEMPT.clear()
+            _WAL_ORIGINS.clear()
         else:
             target_key = _resolve_key(path)
             prefix = target_key.rstrip(os.sep) + os.sep
@@ -267,6 +301,9 @@ def close_wal_keeper(path=None):
             for k in list(_LAST_TRUNCATE_ATTEMPT):
                 if k == target_key or k.startswith(prefix):
                     _LAST_TRUNCATE_ATTEMPT.pop(k, None)
+            for k in list(_WAL_ORIGINS):
+                if k == target_key or k.startswith(prefix):
+                    _WAL_ORIGINS.pop(k, None)
     for conn in to_close:
         _close_quietly(conn)
 

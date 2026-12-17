@@ -119,7 +119,7 @@ async function fixture(t, {guest = false, withWatches = false} = {}) {
   if (withWatches) {
     const watch = {...common, job_id: WATCH, name: UNSAFE, root_run_id: ROOT,
       target_kind: 'script_check', job_kind: 'async_watch', created_by_session_id: SESSION,
-      created_at: 2, expires_at: future, max_wakeups: 6, wakeup_count: 0,
+      created_at: 2, expires_at: future, max_wakeups: 6, wakeup_count: 0, interval_seconds: 120,
       target_config: {escalate_target: {target_config: {session_id: SESSION}}},
       watch_meta: {stage: '阶段 B', external_ids: [UNSAFE, 'B2', 'B3', 'B4', 'B5'],
         check_count: 7, last_check_excerpt: UNSAFE, paused_reason: UNSAFE}};
@@ -368,7 +368,9 @@ test('shows task kinds, watch details and stages in a focused chain, and clears 
   await f.poll(() => f.$('open-schedules').title.includes('守望中 1'));
   await f.module.open();
   assert.match(f.display(), /每日报告定时任务/);
-  assert.match(f.display(), /异步守望.*阶段 B.*已查 7 次 · 预算 2\/6 · 剩余/s);
+  assert.match(f.display(), /异步守望.*阶段 B.*已查 7 次 · 唤醒 2\/6 · 距超时/s);
+  const drawerCard = f.find(node => node.dataset.jobId === WATCH);
+  assert.doesNotMatch(drawerCard.matches(node => node.className === 'async-watch-progress')[0].textContent, /每 2 分钟检查/);
   assert.equal(f.find(node => node.dataset.jobId === WATCH).textContent.includes(UNSAFE), true);
   assert.equal(f.doc.matches(node => node.tag === 'img').length, 0);
 
@@ -406,6 +408,31 @@ test('renders both session-row watch badges while keeping the title and time on 
   assert.match(legacy('task-list.js'), /JSON\.stringify\(taskWatchBadge\(x\)\)/);
 });
 
+test('relay details distinguish the next check from the expiry and omit paused countdowns', async t => {
+  const f = await fixture(t);
+  const now = Date.now() / 1000;
+  const watch = {job_id: WATCH, name: '复查', mode: 'relay', status: 'active',
+    next_run_at: now + 8 * 60, expires_at: now + 4 * 3600, check_count: 0, max_wakeups: 6, chain_wakeups: 0};
+  const task = () => ({...f.tasks[0], async_watches: [{...watch}]});
+  const progress = () => f.$('detail-watches').matches(node => node.className === 'async-watch-progress')[0];
+  f.module.syncSessionWatches(task());
+  assert.equal(progress().textContent, '8m 后复查 · 已查 0 次 · 唤醒 0/6 · 距超时 4h');
+  assert.equal(progress().title, '到达复查时间后自动唤醒会话；「距超时」仅表示本链路最长等待上限');
+  watch.next_run_at = Date.now() / 1000 + 30;
+  f.module.syncSessionWatches(task());
+  assert.match(progress().textContent, /^30s 后复查/);
+  watch.next_run_at = now - 1;
+  watch.expires_at = now - 1;
+  f.module.syncSessionWatches(task());
+  assert.equal(progress().textContent, '即将复查 · 已查 0 次 · 唤醒 0/6 · 已到超时上限');
+  watch.status = 'paused';
+  f.module.syncSessionWatches(task());
+  assert.doesNotMatch(progress().textContent, /后复查|即将复查/);
+  watch.interval_seconds = 30;
+  f.module.syncSessionWatches(task());
+  assert.match(progress().textContent, /^每 30 秒检查/);
+});
+
 test('renders and updates detail watches with safe text and all four actions', async t => {
   const f = await fixture(t, {withWatches: true});
   const detail = f.$('detail-watches');
@@ -417,7 +444,9 @@ test('renders and updates detail watches with safe text and all four actions', a
   };
   f.module.syncSessionWatches(f.watchTask(), refresh);
   assert.equal(detail.hidden, false);
-  assert.match(detail.textContent, /条件守望守望中阶段 B.*另有 1 个B5.*已查 7 次 · 预算 2\/6 · 剩余/s);
+  assert.match(detail.textContent, /条件守望守望中阶段 B.*另有 1 个B5.*每 2 分钟检查 · 已查 7 次 · 唤醒 2\/6 · 距超时/s);
+  assert.equal(detail.matches(node => node.className === 'async-watch-progress')[0].title,
+    '满足条件后会立刻唤醒会话并结束守望；「距超时」仅表示最长等待上限');
   assert.equal(detail.matches(node => node.tag === 'img').length, 0);
   assert.equal(detail.matches(node => node.tag === 'strong')[0].textContent, UNSAFE);
   assert.match(page(), /<\/header><section class="detail-watches" id="detail-watches"/);

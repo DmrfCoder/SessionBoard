@@ -13,12 +13,14 @@ import time
 from weakref import WeakValueDictionary
 
 from tatai import paths
+from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
-from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION
+from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, OBSERVED_DOMAIN_TRIGGERS
 from tatai.storage.wal_keeper import (
     JOURNAL_SIZE_LIMIT_BYTES,
     close_wal_keeper,
     db_and_wal_signature,
+    discard_stale_wal_keeper,
     ensure_wal_keeper,
     is_schema_initialized,
     is_wal_header,
@@ -32,7 +34,8 @@ _INIT_LOCKS = {}
 _OPEN_DB_PATHS = {}
 _WORKTREE_SIGNATURE_LOCK = threading.Lock()
 _DB_WRITE_LOCKS = WeakValueDictionary()
-_NON_WORKTREE_COMMITS = OrderedDict()
+_NON_DOMAIN_COMMITS = {'worktree': OrderedDict(), 'observed': OrderedDict()}
+_NON_WORKTREE_COMMITS = _NON_DOMAIN_COMMITS['worktree']
 _MAX_SIGNATURE_PATHS = 64
 
 
@@ -123,8 +126,9 @@ def _check_safe_file(path, *, allow_missing=True):
     return info
 
 
-def _check_db_and_sidecars(target):
-    _check_safe_file(target, allow_missing=True)
+def _check_db_and_sidecars(target, *, include_main=True):
+    if include_main:
+        _check_safe_file(target, allow_missing=True)
     for suffix in ('-wal', '-shm', '-journal'):
         _check_safe_file(Path(str(target) + suffix), allow_missing=True)
 
@@ -214,77 +218,101 @@ def _split_sql(ddl):
     return statements
 
 
-def connect(data_dir=None, *, readonly=False, require_current_schema=False):
-    """Open `<data_dir>/board-state.sqlite3` with WAL, busy_timeout, 0600 mode, and schema check.
+class _BoardConnection(sqlite3.Connection):
+    """Store the data version at which this connection last checked the schema."""
 
-    When ``readonly=True``, fails with ``FileNotFoundError`` if the database does not exist,
-    opens with ``PRAGMA query_only=ON``, and still refuses unknown future schema versions.
-    ``require_current_schema`` also rejects older schemas on read-only connections.
-    """
+
+def _validate_schema(conn, target, *, require_current_schema=False):
+    ver = read_schema_version(conn)
+    if ver > SCHEMA_VERSION:
+        raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+    if require_current_schema and ver < SCHEMA_VERSION:
+        raise _OutdatedSchemaVersionError(ver)
+    return ver
+
+
+def _reuse_board_connection(conn, target, *, readonly, require_current_schema):
+    data_version = conn.execute('PRAGMA data_version').fetchone()[0]
+    if conn.checked_data_version != data_version:
+        ver = _validate_schema(conn, target, require_current_schema=require_current_schema)
+        if not readonly and (ver != SCHEMA_VERSION
+                             or not is_schema_initialized('board_state', target, conn=conn)):
+            return False
+        conn.checked_data_version = data_version
+    return True
+
+
+def _new_board_connection(uri):
+    conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0,
+                           isolation_level=None, check_same_thread=False, factory=_BoardConnection)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def connect(data_dir=None, *, readonly=False, require_current_schema=False):
+    """Borrow a checked board-state connection, returned to the pool by close()."""
     base = resolve_data_dir(data_dir)
     target = base / DB_FILENAME
+    exists = _check_safe_directory(base, create=False)
+    info = _check_safe_file(target, allow_missing=True) if exists else None
+    if readonly and info is None:
+        close_pooled_connections(target)
+        raise FileNotFoundError(target)
+    _check_db_and_sidecars(target, include_main=False)
+
     if readonly:
-        if not _check_safe_directory(base, create=False):
-            raise FileNotFoundError(target)
-        info = _check_safe_file(target, allow_missing=True)
-        if info is None:
-            raise FileNotFoundError(target)
-        _check_db_and_sidecars(target)
-        conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
-            conn.execute('PRAGMA query_only=ON')
-            ver = read_schema_version(conn)
-            if ver > SCHEMA_VERSION:
-                raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
-            if require_current_schema and ver < SCHEMA_VERSION:
-                raise _OutdatedSchemaVersionError(ver)
-            ensure_wal_keeper(target, harden_permissions=True)
-        except BaseException:
-            conn.close()
-            raise
-        return conn
-
-    if is_schema_initialized('board_state', target):
-        _check_safe_directory(base, create=False)
-        _check_db_and_sidecars(target)
-        conn = _connect_writable(target, initialized_only=True)
-        if conn is not None:
-            return conn
-
-    with _dir_lock(base):
-        _check_safe_directory(base, create=True)
-        _check_db_and_sidecars(target)
-        if not target.exists():
-            # Pre-create the empty regular file with 0600 permissions before sqlite3 opens it.
-            flags = (
-                os.O_RDWR
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, 'O_NOFOLLOW', 0)
-                | getattr(os, 'O_CLOEXEC', 0)
-            )
+        def open_fn():
+            discard_stale_wal_keeper(target)
+            # mode=rw preserves WAL read support while refusing to create a
+            # replacement file if the DB disappears between validation and open.
+            conn = _new_board_connection(target.absolute().as_uri() + '?mode=rw')
             try:
-                fd = os.open(str(target), flags, 0o600)
-                try:
-                    os.fchmod(fd, 0o600)
-                finally:
-                    os.close(fd)
-            except FileExistsError:
-                _check_safe_file(target, allow_missing=False)
-        return _connect_writable(target)
+                conn.execute('PRAGMA query_only=ON')
+                data_version = conn.execute('PRAGMA data_version').fetchone()[0]
+                _validate_schema(conn, target, require_current_schema=require_current_schema)
+                conn.checked_data_version = data_version
+                ensure_wal_keeper(target, harden_permissions=True)
+            except BaseException:
+                conn.close()
+                raise
+            return conn
+    else:
+        def open_fn():
+            discard_stale_wal_keeper(target)
+            if is_schema_initialized('board_state', target):
+                conn = _connect_writable(target, initialized_only=True)
+                if conn is not None:
+                    return conn
+
+            with _dir_lock(base):
+                _check_safe_directory(base, create=True)
+                _check_db_and_sidecars(target)
+                if not target.exists():
+                    flags = (os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                             | getattr(os, 'O_CLOEXEC', 0))
+                    try:
+                        fd = os.open(str(target), flags, 0o600)
+                        try:
+                            os.fchmod(fd, 0o600)
+                        finally:
+                            os.close(fd)
+                    except FileExistsError:
+                        _check_safe_file(target, allow_missing=False)
+                return _connect_writable(target)
+
+    return acquire_connection(
+        target, readonly=readonly, mode_tag='board-current' if readonly and require_current_schema else 'board',
+        open_fn=open_fn, validate=lambda conn: _reuse_board_connection(
+            conn, target, readonly=readonly, require_current_schema=readonly and require_current_schema,
+        ),
+    )
 
 
 def _connect_writable(target, *, initialized_only=False):
-    conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    conn = _new_board_connection(target.absolute().as_uri() + '?mode=rw')
     try:
-        conn.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
-        # Refuse a newer schema before changing journal mode or database contents.
-        ver = read_schema_version(conn)
-        if ver > SCHEMA_VERSION:
-            raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+        data_version = conn.execute('PRAGMA data_version').fetchone()[0]
+        ver = _validate_schema(conn, target)
         initialized = ver == SCHEMA_VERSION and is_schema_initialized('board_state', target, conn=conn)
         if not initialized:
             if initialized_only:
@@ -297,9 +325,12 @@ def _connect_writable(target, *, initialized_only=False):
         conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
         if not initialized:
             _apply_schema(conn, target, ver)
+            for ddl in OBSERVED_DOMAIN_TRIGGERS:
+                conn.execute(ddl)
             mark_schema_initialized('board_state', target, conn=conn)
         _harden_db_permissions(target)
         ensure_wal_keeper(target, harden_permissions=True)
+        conn.checked_data_version = data_version
     except BaseException:
         conn.close()
         raise
@@ -333,13 +364,22 @@ def _transaction_db_path(conn):
     return None
 
 
-def effective_worktree_db_signature(data_dir):
-    """Return the DB/WAL fingerprint with known local non-Worktree commits removed."""
+def _effective_domain_db_signature(data_dir, domain):
     target = db_path(data_dir).resolve()
     raw = db_and_wal_signature(target)
     with _WORKTREE_SIGNATURE_LOCK:
-        terminal, anchor = _NON_WORKTREE_COMMITS.get(target, (None, None))
+        terminal, anchor = _NON_DOMAIN_COMMITS[domain].get(target, (None, None))
         return anchor if terminal == raw else raw
+
+
+def effective_worktree_db_signature(data_dir):
+    """Fingerprint excluding known local commits outside the Worktree domain."""
+    return _effective_domain_db_signature(data_dir, 'worktree')
+
+
+def effective_observed_db_signature(data_dir):
+    """Fingerprint excluding known local commits outside observed_sessions."""
+    return _effective_domain_db_signature(data_dir, 'observed')
 
 
 def _db_write_lock(target):
@@ -353,7 +393,7 @@ def _db_write_lock(target):
         return lock
 
 
-def _record_non_worktree_commit(conn, target, before_sig, before_version):
+def _record_non_domain_commit(conn, target, before_sig, before_version, *, domains):
     # COMMIT releases SQLite's writer lock before Python can sample the files. Take
     # it back without waiting, and verify that another connection did not commit
     # in the gap. Including another writer's fingerprint could hide Worktree changes.
@@ -372,17 +412,24 @@ def _record_non_worktree_commit(conn, target, before_sig, before_version):
                     or before_db[:2] != after_db[:2]):
                 return
             with _WORKTREE_SIGNATURE_LOCK:
-                terminal, anchor = _NON_WORKTREE_COMMITS.get(target, (None, None))
-                # Collapse adjacent commits to a single edge, so long chains keep
-                # the same anchor without retaining every intermediate fingerprint.
-                _NON_WORKTREE_COMMITS[target] = (after_sig, anchor if terminal == before_sig else before_sig)
-                _NON_WORKTREE_COMMITS.move_to_end(target)
-                while len(_NON_WORKTREE_COMMITS) > _MAX_SIGNATURE_PATHS:
-                    _NON_WORKTREE_COMMITS.popitem(last=False)
+                for domain in domains:
+                    commits = _NON_DOMAIN_COMMITS[domain]
+                    terminal, anchor = commits.get(target, (None, None))
+                    commits[target] = (after_sig, anchor if terminal == before_sig else before_sig)
+                    commits.move_to_end(target)
+                    while len(commits) > _MAX_SIGNATURE_PATHS:
+                        commits.popitem(last=False)
+
         finally:
             conn.execute('ROLLBACK')
     finally:
         conn.execute(f'PRAGMA busy_timeout={timeout}')
+
+
+def _record_non_worktree_commit(conn, target, before_sig, before_version):
+    # Keep the historical four-argument instrumentation hook for other-domain writes.
+    return _record_non_domain_commit(conn, target, before_sig, before_version,
+                                     domains=('worktree', 'observed'))
 
 
 @contextmanager
@@ -395,7 +442,7 @@ def write_transaction(conn, *, db_path=None, domain='other'):
         conn.execute('BEGIN IMMEDIATE')
         try:
             changes_before = conn.total_changes
-            if target is not None and domain != 'worktree':
+            if target is not None:
                 version_before = conn.execute('PRAGMA data_version').fetchone()[0]
                 signature_before = db_and_wal_signature(target)
             yield conn
@@ -411,15 +458,18 @@ def write_transaction(conn, *, db_path=None, domain='other'):
             raise
         if target is None or conn.total_changes == changes_before:
             return
-        if domain == 'worktree':
-            with _WORKTREE_SIGNATURE_LOCK:
-                _NON_WORKTREE_COMMITS.pop(target, None)
-        else:
-            try:
+        with _WORKTREE_SIGNATURE_LOCK:
+            if domain in _NON_DOMAIN_COMMITS:
+                _NON_DOMAIN_COMMITS[domain].pop(target, None)
+        domains = tuple(name for name in _NON_DOMAIN_COMMITS if name != domain)
+        try:
+            if domain not in _NON_DOMAIN_COMMITS:
                 _record_non_worktree_commit(conn, target, signature_before, version_before)
-            except sqlite3.Error:
-                # The write already committed. Observers fall back to the raw signature.
-                pass
+            else:
+                _record_non_domain_commit(conn, target, signature_before, version_before, domains=domains)
+        except sqlite3.Error:
+            # The write committed; missing anchors safely expose the raw signature.
+            pass
 
 
 def read_regular_bytes(path, *, limit=32 * 1024 * 1024):
@@ -498,3 +548,20 @@ def write_json_atomic(path, value, *, sort_keys=False, indent=None, trailing_new
     if trailing_newline:
         text += '\n'
     return write_bytes_atomic(path, text.encode('utf-8'), mode=0o600)
+
+
+def observed_domain_revision(data_dir):
+    """Read the observed table's cross-process generation without acquiring a writer."""
+    if not db_path(data_dir).exists():
+        return None
+    with open_db(data_dir, readonly=True) as conn:
+        row = conn.execute("SELECT value_json FROM runtime_kv WHERE key='__observed_rev__'").fetchone()
+        if row:
+            return int(row[0])
+        # Until the first observed write, the triggers are the only indication
+        # that this database can provide a trustworthy domain revision.
+        installed = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND "
+            "name IN ('observed_domain_insert', 'observed_domain_update', 'observed_domain_delete')",
+        ).fetchone()[0]
+        return 0 if installed == len(OBSERVED_DOMAIN_TRIGGERS) else None

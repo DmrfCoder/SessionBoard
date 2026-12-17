@@ -23,16 +23,17 @@ from tatai.core import archive_bridge, hook_protocol, teams
 from tatai.core.write_attribution import is_readonly_shell_command
 
 INITIAL_ENTRY_TIMEOUT = 5.0
+NEW_TURN_ENTRY_TIMEOUT = 3.5
+QUESTION_ANSWERED_TIMEOUT = 4.0
 ENTRY_TIMEOUT = 1.2
 BLOCKING_TIMEOUT = 1.5
-JIT_ENTRY_TIMEOUT = 1.0
+JIT_ENTRY_TIMEOUT = 2.5
 
 _PROMPT_ENTRY_EVENTS = hook_protocol.PROMPT_ENTRY_EVENTS
 _QUESTION_ANSWERED = hook_protocol.EVENT_QUESTION_ANSWERED
 _V2_FIELDS = frozenset({'protocol_version', 'event_id', 'turn', 'user_input', 'workspace', 'team',
                         'assistant_output', 'question_reply'})
 _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
-_TURN_FIELDS = ('turn_id', 'prompt_id', 'execution_num')
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
 _EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt', _QUESTION_ANSWERED}
 _GUARD_LIMIT = 512
@@ -58,6 +59,16 @@ _SHELL_TOOLS = frozenset({
 _READONLY_REASON = '当前为研发工作流只读阶段，禁止使用写入或命令执行工具。'
 _WORKER_FILE_REASON = '当前子角色处于只读核查模式，禁止修改、新建或删除文件。'
 _WORKER_SHELL_REASON = '当前子角色处于只读核查模式，禁止执行可能修改工作区或系统状态的命令。'
+_BROWSER_MCP_SERVERS = {
+    'chrome_devtools', 'chrome-devtools', 'playwright', 'puppeteer',
+    'claude-in-chrome', 'browser', 'browser-use', 'browser_use',
+}
+_BROWSER_TOOL_PREFIXES = tuple(
+    prefix
+    for server in _BROWSER_MCP_SERVERS
+    for prefix in (f'{server}/', f'mcp_{server.replace("-", "_")}_', f'mcp__{server}__')
+) + ('browser_', 'mcp_browser', 'mcp__browser')
+_BROWSER_TOOLS = {'open_browser_url', 'read_browser_page'}
 _COMMAND_INPUT_KEYS = ('CommandLine', 'commandLine', 'command', 'cmd', 'script')
 _SHELL_TOKEN = re.compile(
     r'''(?P<duplicate>[12]>&[12](?=$|[\s;&|<>]))'''
@@ -281,6 +292,20 @@ def _root_native_candidates(provider, host_root, *, turn_native, root_task_nativ
             yield row.get('native_session_id')
 
 
+def _is_browser_tool(tool_name, tool_input):
+    if not isinstance(tool_name, str):
+        return False
+    name = tool_name.strip().lower()
+    if name == 'call_mcp_tool':
+        if not isinstance(tool_input, dict):
+            return False
+        return any(
+            isinstance(server, str) and server.strip().lower() in _BROWSER_MCP_SERVERS
+            for server in (tool_input.get(key) for key in ('ServerName', 'server_name', 'serverName', 'server'))
+        )
+    return name in _BROWSER_TOOLS or name.startswith(_BROWSER_TOOL_PREFIXES)
+
+
 def _workspace_payload(board, event, payload, task_cwd):
     from tatai import paths
     from tatai.web.handlers import worktree
@@ -336,6 +361,7 @@ def _turn_payload(board, event, provider, host_root):
 
 def _payload(board, event, provider, host_root):
     sid = event['session_id']
+    turn, user_input, intent = _turn_payload(board, event, provider, host_root)
     team_root = (
         teams.root_for_worker_session(sid) or teams.root_for_worker_session(host_root)
         or event.get('team_root_session_id') or host_root
@@ -440,8 +466,15 @@ def _payload(board, event, provider, host_root):
             followup.get('workflow_read_only')
             and followup.get('status') in {'starting', 'running', 'needs_approval'}
         )
-    if event['hook_event_name'] in _PROMPT_ENTRY_EVENTS and isinstance(payload['prompt'], str) and payload['prompt']:
-        payload['prompt'] = hook_protocol.strip_hook_worktree_prefixes(payload['prompt'])
+    if event['hook_event_name'] in _PROMPT_ENTRY_EVENTS:
+        prompt = payload['prompt']
+        if (intent and user_input['resolution'] == 'registry_request_id'
+                and intent['request_id'] == user_input['request_id']
+                and hook_protocol.extract_leading_request_id(prompt) != intent['request_id']):
+            prompt = intent['delivered_prompt'] or user_input['text']
+        if isinstance(prompt, str) and prompt:
+            prompt = hook_protocol.strip_hook_worktree_prefixes(prompt)
+        payload['prompt'] = prompt
     payload['tool_response'] = (
         hook_protocol.bounded_tool_response(payload['tool_response']) if event['hook_event_name'] == 'PostToolUse' else None
     )
@@ -484,6 +517,10 @@ def _payload(board, event, provider, host_root):
             )
         ),
     )
+    operator = teams.active_operator_role(config)
+    if operator:
+        payload['team_operator_mention'] = operator['mention']
+        payload['team_operator_name'] = operator['name']
     if team and subagent:
         payload['archive_mode'] = 'read_only'
     elif team:
@@ -514,7 +551,6 @@ def _payload(board, event, provider, host_root):
             'snapshot_step': recovery['snapshot']['step_index'] if recovery['snapshot'] else None,
             'latest_goal_at': recovery['latest_goal_at'],
         }
-    turn, user_input, intent = _turn_payload(board, event, provider, host_root)
     team_payload = None
     if team:
         team_payload = dict(
@@ -549,10 +585,9 @@ class _PolicyGuard:
     jit_entry_attempted: bool = False
     pending_recovery_context: tuple[str, ...] = ()
     initial_prompt_entry_settled: bool = False
-    awaiting_new_turn_after_stop: bool = False
     entry_generation: int = 0
+    protocol_turn_id: str | None = None
     entry_turn: tuple | None = None
-    entry_prompt: str | None = None
     entry_retry_prompt: str | None = None
     unsettled_entry_prompt: str | None = None
     unsettled_entry_turn: tuple | None = None
@@ -623,7 +658,6 @@ class _PolicyGuard:
         self.pretool_fused = False
         self.had_tool_progress = False
         self.context_injected_since_block = False
-        self.awaiting_new_turn_after_stop = True
         self.clear_entry_recovery()
 
     def clear_entry_recovery(self):
@@ -638,41 +672,28 @@ class _PolicyGuard:
         self.entry_degraded = False
         self.unsettled_entry_prompt = None
         self.unsettled_entry_turn = None
-        self.awaiting_new_turn_after_stop = False
         self.pretool_fused = False
         self.had_tool_progress = False
         self.context_injected_since_block = False
         self.reset_blocks()
 
-    def observe_turn(self, event, *, prompt_entry):
-        # Antigravity can emit several invocations for one user turn.
-        fields = (*_TURN_FIELDS, 'invocation_num') if prompt_entry else _TURN_FIELDS
-        turn = next(((field, event[field]) for field in fields
-                     if event.get(field) is not None), None)
-        prompt_text = event.get('prompt') if prompt_entry else None
-        prompt = _fingerprint(prompt_text.strip()) if isinstance(prompt_text, str) and prompt_text.strip() else None
-        comparable_turn = (
-            turn is not None and self.entry_turn is not None
-            and turn[0] == self.entry_turn[0] and turn[0] in _TURN_FIELDS
-        )
-        if comparable_turn:
-            new_turn = turn != self.entry_turn
-        elif not prompt_entry:
-            new_turn = False
-        elif event['hook_event_name'] == 'UserPromptSubmit':
-            new_turn = self.awaiting_new_turn_after_stop or (prompt is not None and prompt != self.entry_prompt)
-        else:
-            new_turn = (self.awaiting_new_turn_after_stop and turn != self.entry_turn and turn is not None
-                        or prompt is not None and self.entry_prompt is not None and prompt != self.entry_prompt)
-        if new_turn:
+    def observe_turn(self, event, turn, prompt, *, prompt_entry):
+        host_turn = hook_protocol.host_turn_identity(event)
+        if prompt_entry:
+            if turn['phase'] != 'recovery' and (
+                turn['is_new_user_turn'] or (turn['turn_id'] and turn['turn_id'] != self.protocol_turn_id)
+            ):
+                self.start_turn()
+                self.entry_turn = None
+            self.protocol_turn_id = turn['turn_id']
+            if isinstance(prompt, str) and prompt.strip():
+                self.entry_retry_prompt = prompt
+        elif (not turn['turn_id'] and host_turn and self.entry_turn
+                and host_turn[0] == self.entry_turn[0] and host_turn != self.entry_turn):
+            # A tool hook can be the first observed event after the board starts.
             self.start_turn()
-        if turn is not None and (turn[0] in _TURN_FIELDS or not self.entry_turn
-                                 or self.entry_turn[0] == 'invocation_num' or new_turn):
-            self.entry_turn = turn
-        if prompt is not None:
-            self.entry_prompt = prompt
-            # A tool hook may omit the input needed for the entry retry.
-            self.entry_retry_prompt = prompt_text
+        if host_turn is not None:
+            self.entry_turn = host_turn
 
     def settle_entry(self, context):
         recovered = self.entry_degraded
@@ -682,7 +703,6 @@ class _PolicyGuard:
         self.unsettled_entry_prompt = None
         self.unsettled_entry_turn = None
         self.initial_prompt_entry_settled = True
-        self.awaiting_new_turn_after_stop = False
         if context or recovered:
             self.context_injected_since_block = bool(context)
             self.had_tool_progress = False
@@ -916,8 +936,9 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
     if any(extension.supports_question_answered() for extension in extensions):
         try:
             result = request_policy(board, event)
-        except Exception:
-            pass  # A notification failure cannot invalidate the host answer.
+        except Exception as exc:
+            print(f'[hook-policy] WARNING: QuestionAnswered notification failed '
+                  f'session_id={session_id!r} provider={provider} error={type(exc).__name__}', file=sys.stderr)
     if provider == 'codex' and delivery_channel == 'app_server_sync' and any(
         extension.handles('UserPromptSubmit') and not extension.supports_question_answered() for extension in extensions
     ):
@@ -928,8 +949,9 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
                     event, hook_event_name='UserPromptSubmit', prompt=prompt, _legacy_question_reply=True,
                 ))
                 return legacy_result or result
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f'[hook-policy] WARNING: legacy question notification failed '
+                      f'session_id={session_id!r} provider={provider} error={type(exc).__name__}', file=sys.stderr)
     return result
 
 
@@ -1267,7 +1289,19 @@ def request_policy(board, event, *, require_response=False):
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
     local_block = None
-    if name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
+    operator_mention = payload.get('team_operator_mention')
+    browser_block = (
+        name == 'PreToolUse' and payload['is_team_session'] and payload['is_coordinator']
+        and payload['team_role_id'] not in teams._OPERATOR_ROLE_IDS and operator_mention
+        and _is_browser_tool(payload['tool_name'], payload['tool_input'])
+    )
+    if browser_block:
+        local_block = (
+            '编队主控禁止直接调用浏览器工具。请使用 '
+            f'<tower-delegate to="{operator_mention}">浏览器操作任务</tower-delegate>'
+            f' 委派给 @{operator_mention}。'
+        )
+    elif name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
         local_block = _READONLY_REASON
     elif name == 'PreToolUse' and worker_read_only:
         if tool in _FILE_MUTATING_TOOLS:
@@ -1278,6 +1312,9 @@ def request_policy(board, event, *, require_response=False):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
     enforce = bool(enforce or local_block or fail_closed)
+    # This routing decision is local and must reach the host even if an extension is slow or denies for another reason.
+    if browser_block:
+        return {'block': local_block, 'enforced': enforce}
     prompt_entry = name in _PROMPT_ENTRY_EVENTS and not event.get('_legacy_question_reply')
     jit_event = _prompt_entry_event(payload['provider'])
     allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy
@@ -1290,11 +1327,17 @@ def request_policy(board, event, *, require_response=False):
             if not subscribed and not can_recover and name not in _BLOCKING and name != 'Interrupt':
                 continue
             guard = _policy_guard(board, (key, extension.id))
-            timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
-            if prompt_entry and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
-                timeout = INITIAL_ENTRY_TIMEOUT
             if prompt_entry or name == 'PreToolUse':
-                guard.observe_turn(event, prompt_entry=prompt_entry)
+                guard.observe_turn(event, payload['turn'], payload['prompt'], prompt_entry=prompt_entry)
+            timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
+            if name == _QUESTION_ANSWERED:
+                timeout = QUESTION_ANSWERED_TIMEOUT
+            elif prompt_entry:
+                turn = payload['turn']
+                if not guard.initial_prompt_entry_settled or guard.entry_degraded or turn['phase'] == 'recovery':
+                    timeout = INITIAL_ENTRY_TIMEOUT
+                elif turn['is_new_user_turn']:
+                    timeout = NEW_TURN_ENTRY_TIMEOUT
             jit_request = None
             if can_recover and guard.entry_degraded and guard.entry_degraded_retryable and not guard.jit_entry_attempted:
                 guard.jit_entry_attempted = True
@@ -1304,7 +1347,7 @@ def request_policy(board, event, *, require_response=False):
                     last_assistant_message=None, tool_use_id=None, tool_call_id=None, step_idx=None,
                     tool_response=None, assistant_output=None,
                     event_id=uuid4().hex, turn=_recovery_turn(payload),
-                    client_timeout_ms=int(round(min(JIT_ENTRY_TIMEOUT, INITIAL_ENTRY_TIMEOUT) * 1000)),
+                    client_timeout_ms=int(round(JIT_ENTRY_TIMEOUT * 1000)),
                 )
             if subscribed or jit_request is not None:
                 calls.append((extension, guard, guard.entry_generation, timeout, subscribed, jit_request))
@@ -1340,7 +1383,7 @@ def request_policy(board, event, *, require_response=False):
                 local_block=local_block, fail_closed=fail_closed,
                 started_at=request_started_at,
             )
-            failure = _entry_failure(transport) if name in _ENTRY_EVENTS and not reply.available else None
+            failure = _entry_failure(transport) if name in (_ENTRY_EVENTS | {_QUESTION_ANSWERED}) and not reply.available else None
             if failure:
                 _record_entry_failure(board, extension.id, payload, failure)
             if prompt_entry and same_turn:
@@ -1351,7 +1394,6 @@ def request_policy(board, event, *, require_response=False):
                 elif failure and not require_response:
                     guard.entry_degraded = True
                     guard.entry_degraded_retryable = failure.retryable
-                    guard.awaiting_new_turn_after_stop = False
                     retry_prompt = payload.get('prompt') or guard.entry_retry_prompt
                     if isinstance(retry_prompt, str) and retry_prompt.strip():
                         guard.unsettled_entry_prompt = retry_prompt

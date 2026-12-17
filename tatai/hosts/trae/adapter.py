@@ -44,6 +44,9 @@ class TraeAdapter(HostAdapter):
     host_id = 'trae'
     display_name = 'TRAE'
     endpoints = ('trae',)
+    ENDPOINT_PERMISSION_TIERS = {
+        'trae': (approval_policy.HOST,),
+    }
     cli_binaries = ('trae', 'trae-cn')
     app_bundles = ('Trae.app', 'Trae CN.app')
     app_bundle_cli_relpaths = (
@@ -104,7 +107,7 @@ class TraeAdapter(HostAdapter):
             endpoint='trae',
             host=self.host_id,
             display_name='TRAE',
-            permission_tiers=(approval_policy.HOST,),
+            permission_tiers=self.ENDPOINT_PERMISSION_TIERS['trae'],
             supports_followup=True,
             supports_new_session=False,
             supports_stop=False,

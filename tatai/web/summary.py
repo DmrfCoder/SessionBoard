@@ -4,6 +4,7 @@
 """
 import json
 import secrets
+import threading
 
 from app_server_bridge import AppServerBridge
 import cli_continuations
@@ -12,7 +13,7 @@ import cli_turn_runner
 from tatai import identity, paths
 from tatai.core import runtime_updater, schedule_store
 from tatai.core.approvals.store import ApprovalStore
-from tatai.core.board import board_archived
+from tatai.core.board import _EVENT_SESSION_MAPS, board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
 from tatai.hosts.antigravity.app import direct_bridge_available
 from tatai.hosts.antigravity.state import _antigravity_sidecar_configured, get_antigravity_transport_mode, get_team_aiden_gemini_status
@@ -163,9 +164,99 @@ def _antigravity_plugin_enabled():
         return False
 
 
-def build_summary(board):
-    """Lightweight read-only status summary for the menu bar app; no backfill or host commands."""
+def _question_session_ids(waits):
+    pending_ids = getattr(waits, 'pending_session_ids', None)
+    return frozenset(pending_ids('question')) if callable(pending_ids) else None
+
+
+def _has_hook_question(sid, waits, question_ids):
+    return sid in question_ids if question_ids is not None else bool(waits and waits.pending(sid, 'question'))
+
+
+def _summary_counts(board):
+    from tatai.core import teams
+    from tatai.core.events import worktree_view_snapshot
+    from tatai.web.handlers import worktree
+
     child_ids = cli_continuations.all_child_ids()
+    approvals = getattr(board, 'approvals', None)
+    pending_approval_sids = (
+        {t['session_id'] for t in approvals.pending() if t.get('session_id')}
+        if isinstance(approvals, ApprovalStore)
+        else set()
+    )
+    hidden_team_workers = teams.all_hidden_worker_session_ids()
+    team_rev_fn = getattr(teams, 'team_summaries_revision', None)
+    team_rev = team_rev_fn() if callable(team_rev_fn) else None
+    team_summaries = teams.all_team_summaries()
+    _, deployments, children, integrators, conflicts, _ = worktree_view_snapshot(board)
+    wt_cache = getattr(board, '_worktree_snapshot_cache', None)
+    wt_gen = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
+
+    memory_rev_fn = getattr(board, 'memory_state_revision', None)
+    with board.lock:
+        memory_rev = memory_rev_fn() if callable(memory_rev_fn) else None
+        # Also track map replacement, since new maps have their own revision counters.
+        session_map = getattr(board, 'sessions', {})
+        state = vars(board)
+        memory_maps = tuple(state.get(name) for name in _EVENT_SESSION_MAPS)
+        launches = worktree._deployment_launches_locked(board)
+        raw_followups = {sid: (row.get('status'), row.get('bridge'))
+                         for sid, row in getattr(board, 'followups', {}).items() if isinstance(row, dict)}
+        c_waits = getattr(board, 'claude_waits', None)
+        a_waits = getattr(board, 'antigravity_waits', None)
+        booted_at = getattr(board, 'booted_at', 0)
+        deploy_views = {sid: dict(item) for sid in deployments if isinstance(item := session_map.get(sid), dict)}
+    c_questions = _question_session_ids(c_waits)
+    a_questions = _question_session_ids(a_waits)
+    followups = {sid: (status, bool(bridge.pending_questions()) if _is_app_bridge(bridge) else False)
+                 for sid, (status, bridge) in raw_followups.items()}
+    hidden_deploys = worktree.hidden_deploy_session_ids(
+        board, records=deployments, integrator_children=children, launches=launches,
+    )
+    # Deployment views can change when a launch or ticket expires without a database write.
+    for sid, item in deploy_views.items():
+        if record := conflicts.get(sid):
+            item = worktree.apply_conflict_activity_guard(board, item, record)
+            deploy_views[sid] = item
+        worktree.project_deploy_activity(board, item, deployments[sid])
+
+    fingerprint = (
+        memory_rev, team_rev, team_summaries, (wt_gen, conflicts, integrators, hidden_deploys, deploy_views),
+        pending_approval_sids, (c_questions, a_questions), child_ids, hidden_team_workers, followups, booted_at,
+    )
+    with board.lock:
+        cacheable = (memory_rev is not None and memory_rev_fn() == memory_rev
+                     and (c_waits is None or c_questions is not None)
+                     and (a_waits is None or a_questions is not None))
+        previous = getattr(board, '_summary_count_cache', None)
+        if (cacheable and previous is not None and previous[0] is session_map
+                and all(old is current for old, current in zip(previous[1], memory_maps))
+                and previous[2] == fingerprint):
+            return previous[3]
+
+        rollout_paths = set(getattr(board, 'rollout_paths', {}))
+        read_markers = dict(getattr(board, 'read_markers', {}))
+        archived_map = dict(getattr(board, 'archived_sessions', {}))
+        items = [dict(item) for item in getattr(board, 'sessions', {}).values() if isinstance(item, dict)]
+    items.extend(integrators)
+    counts = _count_summary_rows(
+        board, items, child_ids=child_ids, hidden_team_workers=hidden_team_workers, hidden_deploys=hidden_deploys,
+        rollout_paths=rollout_paths, conflicts=conflicts, deploy_views=deploy_views, archived_map=archived_map,
+        c_waits=c_waits, a_waits=a_waits, c_questions=c_questions, a_questions=a_questions, followups=followups,
+        pending_approval_sids=pending_approval_sids, team_summaries=team_summaries, read_markers=read_markers,
+    )
+    if cacheable:
+        board._summary_count_cache = (session_map, memory_maps, fingerprint, counts)
+    return counts
+
+
+def _count_summary_rows(board, items, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
+                        conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
+                        followups, pending_approval_sids, team_summaries, read_markers):
+    import observed_sessions
+    from tatai.web.handlers import worktree
+
     host_sessions = {'codex': 0, 'claude': 0, 'antigravity': 0, 'trae': 0}
     host_running = {'codex': 0, 'claude': 0, 'antigravity': 0, 'trae': 0}
     running_count = 0
@@ -176,36 +267,6 @@ def build_summary(board):
     active_running_count = 0
     attention_count = 0
 
-    approvals = getattr(board, 'approvals', None)
-    pending_approval_sids = (
-        {t['session_id'] for t in approvals.pending() if t.get('session_id')}
-        if isinstance(approvals, ApprovalStore)
-        else set()
-    )
-
-    import observed_sessions
-    from tatai.core import teams
-    from tatai.core.events import worktree_view_inputs
-    from tatai.web.handlers import worktree
-    hidden_team_workers = teams.all_hidden_worker_session_ids()
-    team_ids, _, _ = teams.runtime_flags()
-    _, deployments, children, integrators, conflicts = worktree_view_inputs(board)
-    with board.lock:
-        launches = worktree._deployment_launches_locked(board)
-        rollout_paths = set(getattr(board, 'rollout_paths', {}))
-        read_markers = dict(getattr(board, 'read_markers', {}))
-        archived_map = dict(getattr(board, 'archived_sessions', {}))
-        followups = {sid: dict(state) for sid, state in getattr(board, 'followups', {}).items()
-                     if isinstance(state, dict)}
-        c_waits = getattr(board, 'claude_waits', None)
-        a_waits = getattr(board, 'antigravity_waits', None)
-        sidecar = getattr(board, 'antigravity_sidecar', None)
-        booted_at = getattr(board, 'booted_at', 0)
-        items = [dict(item) for item in getattr(board, 'sessions', {}).values() if isinstance(item, dict)]
-    hidden_deploys = worktree.hidden_deploy_session_ids(
-        board, records=deployments, integrator_children=children, launches=launches,
-    )
-    items.extend(integrators)
     for item in items:
         sid = item.get('session_id')
         if (
@@ -229,11 +290,10 @@ def build_summary(board):
         if not visible:
             continue
 
-        if record := conflicts.get(sid):
+        if sid in deploy_views:
+            item = deploy_views[sid]
+        elif record := conflicts.get(sid):
             item = worktree.apply_conflict_activity_guard(board, item, record)
-        if record := deployments.get(sid):
-            item = dict(item)
-            worktree.project_deploy_activity(board, item, record)
         status = item.get('status')
         is_running = status in RUNNING_SESSION_STATUSES
         if provider in host_sessions:
@@ -250,11 +310,11 @@ def build_summary(board):
 
         has_q = False
         if provider == 'claude':
-            has_q = bool(c_waits and c_waits.pending(sid, 'question'))
+            has_q = _has_hook_question(sid, c_waits, c_questions)
             needs_input = bool(item.get('needs_input')) or has_q
             needs_approval = bool(item.get('needs_approval'))
         elif provider == 'antigravity':
-            has_q = bool(a_waits and a_waits.pending(sid, 'question'))
+            has_q = _has_hook_question(sid, a_waits, a_questions)
             needs_input = (
                 has_q
                 or bool(item.get('needs_input'))
@@ -262,14 +322,8 @@ def build_summary(board):
             )
             needs_approval = bool(item.get('needs_approval'))
         elif provider == 'codex':
-            fstate = followups.get(sid)
-            bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
-            bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
-            needs_approval = (
-                bool(item.get('needs_approval'))
-                or bool(isinstance(fstate, dict) and fstate.get('status') == 'needs_approval')
-            )
-            has_q = bool(bridge_qs)
+            followup_status, has_q = followups.get(sid, (None, False))
+            needs_approval = bool(item.get('needs_approval')) or followup_status == 'needs_approval'
             needs_input = bool(item.get('needs_input')) or has_q
         else:
             needs_input = bool(item.get('needs_input'))
@@ -280,9 +334,9 @@ def build_summary(board):
         if needs_input or needs_approval:
             needs_action_count += 1
 
-        team = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') if sid in team_ids else None
+        team = (team_summaries.get(sid) or {}).get('public')
         needs_ruling = False
-        if team and team.get('enabled', True):
+        if team:
             if team.get('status') != 'running':
                 if status == 'running':
                     status = 'completed'
@@ -307,6 +361,18 @@ def build_summary(board):
         if is_unread or is_pending or awaiting or needs_input:
             attention_count += 1
 
+    return (running_count, needs_action_count, unread_count, total_count, pending_count,
+            active_running_count, attention_count, host_sessions, host_running)
+
+
+def build_summary(board):
+    """Read session counts and current service status for the menu bar app."""
+    lock = vars(board).setdefault('_summary_count_lock', threading.Lock())
+    with lock:
+        (running_count, needs_action_count, unread_count, total_count, pending_count,
+         active_running_count, attention_count, host_sessions, host_running) = _summary_counts(board)
+    sidecar = getattr(board, 'antigravity_sidecar', None)
+    booted_at = getattr(board, 'booted_at', 0)
     events_cond = getattr(board, 'events', None)
     if events_cond is not None:
         with events_cond:

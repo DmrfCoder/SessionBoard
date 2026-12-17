@@ -10,6 +10,12 @@ from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path
 
 BOARD_IMAGES_MARKER = '\n\n<codex-board-images>\n'
 REPLY_LANGUAGE_NOTE = '\n\n<board-reply-language>请使用与上面用户追问相同的语言回复，过程中的进度说明也一样。</board-reply-language>'
+VISUAL_GUIDANCE_START = '<tower-visual-guidance>'
+VISUAL_GUIDANCE_END = '</tower-visual-guidance>'
+_VISUAL_GUIDANCE_RE = re.compile(
+    rf'(?:\r?\n\r?\n)?{VISUAL_GUIDANCE_START}(?:(?!{VISUAL_GUIDANCE_START}).)*?{VISUAL_GUIDANCE_END}',
+    re.DOTALL,
+)
 SESSION_REFS_START = '<tower-referenced-sessions>'
 SESSION_REFS_END = '</tower-referenced-sessions>'
 SESSION_REFS_META_START = '<tower-referenced-sessions-meta>'
@@ -130,9 +136,17 @@ def extract_referenced_sessions(content):
     return public_referenced_sessions(refs)
 
 
+def strip_visual_guidance(text):
+    return _VISUAL_GUIDANCE_RE.sub('', text)
+
+
+def _strip_prompt_blocks(text):
+    return strip_visual_guidance(strip_referenced_sessions_blocks(text))
+
+
 def strip_prompt_prefixes(text):
-    """Peel off Tower's Worktree blocks on either side of the desktop workspace wrapper."""
-    text = _strip_worktree_prefixes(strip_referenced_sessions_blocks(text))
+    """Remove internal blocks and peel off the Worktree and desktop prefixes."""
+    text = _strip_worktree_prefixes(_strip_prompt_blocks(text))
     if workspace := WORKSPACE_PREFIX_RE.match(text):
         text = _strip_worktree_prefixes(text[workspace.end():])
     return text
@@ -142,7 +156,10 @@ def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
-    if SESSION_REFS_START in title:
+    if VISUAL_GUIDANCE_START in title:
+        title = strip_visual_guidance(title).partition(VISUAL_GUIDANCE_START)[0].rstrip()
+        title = presented_prompt(title)[0]
+    elif SESSION_REFS_START in title:
         title = presented_prompt(title)[0]
     cleaned = strip_prompt_prefixes(title.strip()).strip()
     if status := _WORKTREE_TITLE_STATUS_RE.match(cleaned):
@@ -156,6 +173,31 @@ def clean_automatic_title(title):
                 and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(probe))):
         return ''
     return cleaned
+
+
+def visual_guidance_text(host=None, model=None):
+    model = model.strip().lower().rsplit('/', 1)[-1] if isinstance(model, str) else ''
+    host = host.strip().lower() if isinstance(host, str) else ''
+    family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
+    name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
+    preference = {
+        'gemini': '优先用 `html-visual`。',
+        'claude': '优先用 `html-visual` 或精排 `svg`。',
+    }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
+    return (
+        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
+        '简单文字或列表能说清时不必强画。'
+        + preference
+        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
+        '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
+    )
+
+
+def with_visual_guidance(text, *, host=None, model=None):
+    """Append the host's visual sandbox instructions once."""
+    if _VISUAL_GUIDANCE_RE.search(text):
+        return text
+    return text + '\n\n' + VISUAL_GUIDANCE_START + visual_guidance_text(host, model) + VISUAL_GUIDANCE_END
 
 
 def with_reply_language(text):
@@ -195,7 +237,7 @@ def presented_prompt(content, *, keep_worktree_context=False):
     """Keep the board transcript focused on the user's words, not relay instructions."""
     if not isinstance(content, str):
         return (content, None, None, [])
-    text = strip_referenced_sessions_blocks(content) if keep_worktree_context else strip_prompt_prefixes(content)
+    text = _strip_prompt_blocks(content) if keep_worktree_context else strip_prompt_prefixes(content)
     if keep_worktree_context:
         text = WORKSPACE_PREFIX_RE.sub('', text, count=1)
     opening = '<待确认的用户需求>\n'

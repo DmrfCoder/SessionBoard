@@ -20,6 +20,7 @@ VALID_DELIVERY_CHANNELS = frozenset({
 })
 PROMPT_ENTRY_EVENTS = frozenset({'PreInvocation', 'UserPromptSubmit'})
 _TOOL_RESPONSE_LIMIT = 16 * 1024
+_DELIVERED_PROMPT_LIMIT = 64 * 1024
 _REQUEST_TAG = re.compile(r'<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>')
 _BOARD_MARKER = re.compile(r'【看板(?:追问|新会话)】')
 _TRAE_RELAY_PREFIX = re.compile(r'这是用户通过会话看板提交给本 TRAE 原对话的追问，沿用本对话的模型和思考深度。')
@@ -29,7 +30,8 @@ _TEAM_POLICY = re.compile(r'<tower-archive-policy>\s*(.*?)\s*</tower-archive-pol
 _SEPARATOR = re.compile(r'[ \t]*(?:\r?\n(?:[ \t]*\r?\n)?)?')
 _BOARD_SOURCES = frozenset({'board', 'board_desktop', 'board_cli', 'tower', 'scheduled', 'workflow', 'team'})
 _NATIVE_SOURCES = frozenset({'desktop_native', 'host_native', 'desktop', 'app', 'user_explicit', 'terminal'})
-_RECOMMENDED = re.compile(r'^\((?:recommended|推荐)\)\s*|\s*\((?:recommended|推荐)\)$', re.IGNORECASE)
+_RECOMMENDED_MARKER = r'(?:\((?:recommended|推荐)\)|（推荐）)'
+_RECOMMENDED = re.compile(rf'^{_RECOMMENDED_MARKER}\s*|\s*{_RECOMMENDED_MARKER}$', re.IGNORECASE)
 _MULTI_SUFFIX = re.compile(r'\s*\(可多选(?:,用逗号分隔)?\)$')
 _SPLIT_SELECTIONS = re.compile(r'[,，、;；\n]')
 _INSTALL_LOCK = Lock()
@@ -107,6 +109,11 @@ def prompt_fingerprint(prompt):
     return sha256(prompt.encode('utf-8', errors='surrogatepass')).hexdigest() if isinstance(prompt, str) else None
 
 
+def host_turn_identity(event):
+    return next(((field, event[field]) for field in ('turn_id', 'prompt_id', 'execution_num')
+                 if event.get(field) is not None), None)
+
+
 class DispatchIntentRegistry:
     """Bounded LRU with exact dispatch IDs and scoped fingerprints for unmarked transports."""
 
@@ -153,6 +160,12 @@ class DispatchIntentRegistry:
                 self._remove(previous)
             session_id = record['session_id']
             fingerprint = (session_id, prompt_fingerprint(delivered_prompt)) if session_id and delivered_prompt else None
+            bounded_prompt = None
+            if isinstance(delivered_prompt, str):
+                bounded_prompt = delivered_prompt.encode('utf-8', errors='replace')[:_DELIVERED_PROMPT_LIMIT].decode(
+                    'utf-8', errors='ignore',
+                )
+            record = dict(record, delivered_prompt=bounded_prompt)
             self._records[key] = (deepcopy(record), now + self.ttl, fingerprint)
             if request_id:
                 self.by_request_id[request_id] = key
@@ -213,7 +226,7 @@ def _input(text, kind, source, request_id, resolution, *, has_images=False, quot
 
 
 def resolve_user_input(board, event, *, host_root, raw_prompt_text):
-    from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE
+    from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, strip_visual_guidance
 
     raw = raw_prompt_text if isinstance(raw_prompt_text, str) else ''
     source = event.get('source')
@@ -240,6 +253,9 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
         return _input(record['raw_text'], record['input_kind'], record['source'], record['request_id'], resolution,
                       has_images=record['has_images'], quote_present=record['quote_present']), record
 
+    visible = strip_visual_guidance(text)
+    wrapped = wrapped or visible != text
+    text = visible
     had_language_note = text.endswith(REPLY_LANGUAGE_NOTE)
     if had_language_note:
         text = text[:-len(REPLY_LANGUAGE_NOTE)]
@@ -286,6 +302,7 @@ class _Turn:
     turn_open: bool = False
     last_step_idx: int | None = None
     user_input: dict | None = None
+    host_turn: tuple | None = None
 
     def snapshot(self, phase, is_new=False):
         return dict(turn_seq=self.turn_seq, turn_id=self.turn_id, last_request_id=self.last_request_id,
@@ -321,11 +338,15 @@ class TurnStateTracker:
             request_id = user_input['request_id']
             fp = prompt_fingerprint(user_input['text'])
             has_input = bool(user_input['text'] or user_input['has_images'] or request_id)
-            new = event.get('hook_event_name') == 'UserPromptSubmit' or (
-                provider == 'antigravity' and has_input and (
-                    (request_id and request_id != turn.last_request_id) or not turn.turn_open or fp != turn.last_prompt_fp
-                )
-            )
+            new = event.get('hook_event_name') == 'UserPromptSubmit'
+            if provider == 'antigravity':
+                host_turn = host_turn_identity(event)
+                comparable = bool(host_turn and turn.host_turn and host_turn[0] == turn.host_turn[0])
+                changed_execution = comparable and host_turn != turn.host_turn and not request_id
+                new_input = has_input and (request_id != turn.last_request_id or fp != turn.last_prompt_fp)
+                new = bool(new_input or changed_execution or (has_input and not turn.turn_open and not comparable))
+                if host_turn is not None:
+                    turn.host_turn = host_turn
             if new:
                 turn.turn_seq += 1
                 turn.turn_id = uuid4().hex
@@ -336,11 +357,12 @@ class TurnStateTracker:
                 turn.user_input = dict(user_input)
             self._step(turn, event)
             phase = 'continuation'
+            human = user_input['is_human'] and (has_input or provider != 'antigravity')
             if new:
                 phase = 'question_answer' if user_input['kind'] == 'question_answer' else (
-                    'new_turn' if user_input['is_human'] else 'internal'
+                    'new_turn' if human else 'internal'
                 )
-            return turn.snapshot(phase, bool(new and user_input['is_human']))
+            return turn.snapshot(phase, bool(new and human))
 
     def current_turn(self, key, *, event, phase_override=None):
         with self.lock:
@@ -369,13 +391,22 @@ def _norm_text(value):
     return ' '.join(normalize('NFKC', value).split()) if isinstance(value, str) else ''
 
 
-def _option_label(option):
+def _option_display_label(option):
     label = option.get('label') if isinstance(option, dict) else option
-    return _RECOMMENDED.sub('', _norm_text(label)).strip()
+    return _RECOMMENDED.sub('', label.strip()).strip() if isinstance(label, str) else ''
+
+
+def _option_match_key(label):
+    return _norm_text(label)
 
 
 def _question_options(question):
-    return [label for option in (question.get('options') or ()) if (label := _option_label(option))]
+    options = {}
+    for option in question.get('options') or ():
+        label = _option_display_label(option)
+        if key := _option_match_key(label):
+            options.setdefault(key, label)
+    return options
 
 
 def _question_title(question):
@@ -389,7 +420,7 @@ def _question_is_multi(question):
 
 def canonical_question_key(questions):
     normalized = [
-        [_question_title(question), sorted(set(_question_options(question))), _question_is_multi(question)]
+        [_question_title(question), sorted(_question_options(question)), _question_is_multi(question)]
         for question in questions if isinstance(question, dict)
     ]
     return prompt_fingerprint(json.dumps(normalized, ensure_ascii=False, separators=(',', ':')))[:24]
@@ -422,14 +453,16 @@ def build_question_reply(question_id, questions, answers, delivery_channel, *, s
         options = _question_options(question)
         selected = []
         for value in values:
-            label = _option_label(value)
-            parts = [label] if label in options or not _question_is_multi(question) else [
-                _option_label(part) for part in _SPLIT_SELECTIONS.split(value) if part.strip()
+            label = _option_display_label(value)
+            key = _option_match_key(label)
+            parts = [key] if key in options or not _question_is_multi(question) else [
+                _option_match_key(_option_display_label(part)) for part in _SPLIT_SELECTIONS.split(label) if part.strip()
             ]
             for part in parts:
                 if part in options and not explicit_custom:
-                    if part not in selected:
-                        selected.append(part)
+                    display_label = options[part]
+                    if display_label not in selected:
+                        selected.append(display_label)
                 else:
                     custom = True
         row = dict(question_id=qid, question=text, answer=values, selected_options=selected, is_custom=custom)
@@ -469,6 +502,11 @@ class InFlightQuestionRegistry:
             self._prune(monotonic())
             entry = self.entries.get(key)
             return (entry[0], deepcopy(entry[2])) if entry else None
+
+    def signature(self):
+        with self.changed:
+            self._prune(monotonic())
+            return tuple(sorted((sid, entry[0]) for sid, entry in self.entries.items()))
 
     def release(self, key, token):
         with self.changed:

@@ -37,6 +37,7 @@ import cli_continuations
 import observed_sessions
 
 from tatai import paths, storage
+from tatai.core import teams
 from tatai.core.approvals import store as approval_store
 from tatai.core.followup_state import _clear_settled_followup
 from tatai.core.transcripts import read_transcript
@@ -238,6 +239,16 @@ def _latest_turn_assistant_text(messages):
 
 
 _UNREADABLE = object()  # a transcript read that failed, as opposed to a turn without a final answer
+_UNSET = object()
+
+
+def _team_public(sid, team_pub=_UNSET):
+    if team_pub is _UNSET:
+        try:
+            team_pub = teams.public_session_info(sid, slim=True, copy_result=False)
+        except Exception:
+            team_pub = None
+    return team_pub or {}
 
 
 def _completion_key(task, final_msg):
@@ -2277,7 +2288,7 @@ class FeishuService:
                     items.append(visible)
         return items
 
-    def _load_visible_tasks(self, candidate_sids, *, team_flags=None):
+    def _load_visible_tasks(self, candidate_sids):
         sids = [sid for sid in (candidate_sids or ()) if sid]
         if not sids:
             return []
@@ -2286,8 +2297,7 @@ class FeishuService:
         except Exception:
             child_ids = set()
         try:
-            from tatai.core import teams
-            hidden_team_workers = teams.all_hidden_worker_session_ids()
+            hidden_team_workers = teams.all_hidden_worker_session_ids(candidates=sids)
         except Exception:
             hidden_team_workers = set()
         with self.board.lock:
@@ -2383,7 +2393,7 @@ class FeishuService:
                 log.warning('feishu scanner pass failed: %s', scrub(exc, 160))
             self._scan_wakeup.wait(self._scan_interval())
 
-    def _collect_event_driven_candidates(self, dirty_sids, *, team_flags=None):
+    def _collect_event_driven_candidates(self, dirty_sids, *, active_team_ids=None):
         """Collect O(active + pending + dirty) candidate session ID sets without O(N) board iteration."""
         q_sids = set()
         k_sids = set()
@@ -2434,11 +2444,11 @@ class FeishuService:
         k_sids.update(pending_c_sids)
         c_sids.update(active_state_sids)
 
-        if team_flags:
-            active_team_ids = set(team_flags[0])
-            q_sids.update(active_team_ids)
-            k_sids.update(active_team_ids)
-            c_sids.update(active_team_ids)
+        if active_team_ids is None:
+            active_team_ids = teams.active_team_session_ids()
+        q_sids.update(active_team_ids)
+        k_sids.update(active_team_ids)
+        c_sids.update(active_team_ids)
 
         return q_sids, k_sids, c_sids, pending_q_sids, pending_c_sids
 
@@ -2455,11 +2465,6 @@ class FeishuService:
                 has_observer = self._unsubscribe_sessions is not None
             if channel is None:
                 return
-            try:
-                from tatai.core import teams as _teams
-                team_flags = _teams.runtime_flags()
-            except Exception:
-                team_flags = None
 
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
@@ -2469,80 +2474,79 @@ class FeishuService:
             active_q_keys = set()
             active_c_keys = set()
 
-            if has_observer and cold_reconciled:
+            event_driven = has_observer and cold_reconciled
+            if event_driven:
                 with self._candidate_lock:
                     dirty_sids = set(self._dirty_candidates)
                     self._dirty_candidates.clear()
+                try:
+                    active_team_ids = teams.active_team_session_ids()
+                except Exception:
+                    active_team_ids = frozenset()
                 q_sids, k_sids, c_sids, pending_q_sids, pending_c_sids = self._collect_event_driven_candidates(
-                    dirty_sids, team_flags=team_flags,
+                    dirty_sids, active_team_ids=active_team_ids,
                 )
                 union_sids = q_sids | k_sids | c_sids
                 if not union_sids and not pending_q_sids and not pending_c_sids:
                     return
-                visible_by_sid = {
-                    t['session_id']: t
-                    for t in self._load_visible_tasks(union_sids, team_flags=team_flags)
-                }
-                for sid in q_sids:
-                    task = visible_by_sid.get(sid)
-                    if task is None:
-                        continue
-                    try:
-                        self._scan_task_questions(task, settings, channel, active_q_keys)
-                    except Exception as exc:
-                        log.warning('feishu question scan failed for %s: %s', sid, scrub(exc, 140))
-                for sid in k_sids:
-                    task = visible_by_sid.get(sid)
-                    if task is None:
-                        continue
-                    try:
-                        self._scan_task_confirmations(task, settings, channel, active_c_keys)
-                    except Exception as exc:
-                        log.warning('feishu confirmation scan failed for %s: %s', sid, scrub(exc, 140))
-                    try:
-                        self._scan_task_stage_notices(task, settings, channel)
-                    except Exception as exc:
-                        log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
-                deploy_records = deployment_records(self.board) if c_sids else {}
-                for sid in c_sids:
-                    task = visible_by_sid.get(sid)
-                    if task is None:
-                        continue
-                    try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
-                                                   deploy_records=deploy_records)
-                    except Exception as exc:
-                        log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
+                sessions = self._load_visible_tasks(union_sids)
+                flag_sids = {task['session_id'] for task in sessions} | pending_c_sids
             else:
                 if has_observer:
                     with self._candidate_lock:
                         self._dirty_candidates.clear()
                 sessions = self._visible_sessions()
-                deploy_records = deployment_records(self.board)
-                for task in sessions:
+                flag_sids = None
+
+            try:
+                team_flags = teams.runtime_flags(candidates=flag_sids)
+            except Exception:
+                team_flags = None
+            all_summaries = getattr(teams, 'all_team_summaries', None)
+            team_summaries = all_summaries() if callable(all_summaries) else {}
+            has_completion = any(task.get('status') == 'completed' and
+                                 (not event_driven or task['session_id'] in c_sids) for task in sessions)
+            deploy_records = deployment_records(self.board) if has_completion else {}
+            team_public_by_sid = {}
+
+            def summary_for(sid):
+                if sid not in team_public_by_sid:
+                    entry = team_summaries.get(sid)
+                    if team_flags is not None and sid not in team_flags[0]:
+                        team_public_by_sid[sid] = None
+                    else:
+                        team_public_by_sid[sid] = _team_public(sid, entry['public'] if entry is not None else _UNSET)
+                return team_public_by_sid[sid]
+
+            for task in sessions:
+                sid = task['session_id']
+                team_pub = summary_for(sid)
+                if not event_driven or sid in q_sids:
                     try:
-                        self._scan_task_questions(task, settings, channel, active_q_keys)
+                        self._scan_task_questions(task, settings, channel, active_q_keys, team_pub=team_pub)
                     except Exception as exc:
-                        log.warning('feishu question scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                        log.warning('feishu question scan failed for %s: %s', sid, scrub(exc, 140))
+                if not event_driven or sid in k_sids:
                     try:
-                        self._scan_task_confirmations(task, settings, channel, active_c_keys)
+                        self._scan_task_confirmations(task, settings, channel, active_c_keys, team_pub=team_pub)
                     except Exception as exc:
-                        log.warning('feishu confirmation scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                        log.warning('feishu confirmation scan failed for %s: %s', sid, scrub(exc, 140))
                     try:
-                        self._scan_task_stage_notices(task, settings, channel)
+                        self._scan_task_stage_notices(task, settings, channel, team_pub=team_pub)
                     except Exception as exc:
-                        log.warning('feishu stage notice scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                        log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
+                if not event_driven or sid in c_sids:
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags,
-                                                   deploy_records=deploy_records)
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags, team_pub=team_pub,
+                                                   team_summaries=team_summaries, deploy_records=deploy_records)
                     except Exception as exc:
-                        log.warning('feishu completion scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
-                if has_observer:
-                    with self._state_lock:
-                        self._cold_reconciled = True
+                        log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
+            if has_observer and not event_driven:
+                with self._state_lock:
+                    self._cold_reconciled = True
 
             self._reconcile_resolved_questions(active_q_keys, channel)
-            self._reconcile_resolved_confirmations(active_c_keys, channel)
+            self._reconcile_resolved_confirmations(active_c_keys, channel, summary_for=summary_for)
         finally:
             self._scan_lock.release()
 
@@ -2622,27 +2626,24 @@ class FeishuService:
                                     })
         return found
 
-    def _collect_pending_questions(self, task):
+    def _collect_pending_questions(self, task, *, team_pub=_UNSET):
         sid = task['session_id']
         provider = task.get('provider') or 'codex'
         found = self._collect_questions_for_sid(sid, provider, status=task.get('status') or '')
-        try:
-            from tatai.core import teams
-            if teams.is_team_session(sid):
-                tpub = teams.public_session_info(sid) or {}
-                wsid = tpub.get('active_worker_sid')
-                if wsid and wsid != sid:
-                    with self.board.lock:
-                        wtask = dict(self.board.sessions.get(wsid) or {})
-                    wprov = wtask.get('provider') or 'codex'
-                    found.extend(self._collect_questions_for_sid(wsid, wprov, status=wtask.get('status') or 'running'))
-        except Exception:
-            pass
+        wsid = _team_public(sid, team_pub).get('active_worker_sid')
+        if wsid and wsid != sid:
+            try:
+                with self.board.lock:
+                    wtask = dict(self.board.sessions.get(wsid) or {})
+                wprov = wtask.get('provider') or 'codex'
+                found.extend(self._collect_questions_for_sid(wsid, wprov, status=wtask.get('status') or 'running'))
+            except Exception:
+                pass
         return found
 
-    def _scan_task_questions(self, task, settings, channel, active_q_keys):
+    def _scan_task_questions(self, task, settings, channel, active_q_keys, *, team_pub=_UNSET):
         sid = task['session_id']
-        pending_items = self._collect_pending_questions(task)
+        pending_items = self._collect_pending_questions(task, team_pub=team_pub)
         if not pending_items:
             return
         endpoint = _session_endpoint(self.board, sid, task)
@@ -2788,7 +2789,7 @@ class FeishuService:
                 self._questions[request_id] = record
                 self._question_by_ticket[tkey] = request_id
 
-    def _scan_task_confirmations(self, task, settings, channel, active_c_keys):
+    def _scan_task_confirmations(self, task, settings, channel, active_c_keys, *, team_pub=_UNSET):
         """Push interactive confirmation cards for requirement-restatement gates and team checkpoints."""
         sid = task['session_id']
         endpoint = _session_endpoint(self.board, sid, task)
@@ -2808,37 +2809,32 @@ class FeishuService:
                 'summary': summary,
             })
 
-        try:
-            from tatai.core import teams
-            if teams.is_team_session(sid):
-                tpub = teams.public_session_info(sid) or {}
-                cp = tpub.get('checkpoint')
-                if cp:
-                    cp_dict = cp if isinstance(cp, dict) else {}
-                    cp_id = cp_dict.get('checkpoint_id')
-                    cp_tag = str(cp_id or cp_dict.get('id') or tpub.get('round') or tpub.get('updated_at') or 'cp')
-                    cp_kind = cp_dict.get('kind') or ''
-                    cp_summary = (
-                        (
-                            cp_dict.get('feishu_summary')
-                            or cp_dict.get('summary')
-                            or cp_dict.get('message')
-                            or cp_dict.get('prompt')
-                            or cp_dict.get('reason')
-                            or ''
-                        )
-                        if isinstance(cp, dict) else str(cp)
-                    ) or ('设计方案已就绪，确认后将开始编码实现。' if cp_kind == 'design_confirm'
-                          else '当前协同阶段已完成，确认后继续推进下一阶段。')
-                    items.append({
-                        'ckey': 'checkpoint:%s:%s' % (sid, cp_tag),
-                        'mode': 'checkpoint',
-                        'summary': _card_summary(cp_summary, 2000),
-                        'checkpoint_id': cp_id,
-                        'checkpoint_kind': cp_kind or None,
-                    })
-        except Exception:
-            pass
+        tpub = _team_public(sid, team_pub)
+        cp = tpub.get('checkpoint')
+        if cp:
+            cp_dict = cp if isinstance(cp, dict) else {}
+            cp_id = cp_dict.get('checkpoint_id')
+            cp_tag = str(cp_id or cp_dict.get('id') or tpub.get('round') or tpub.get('updated_at') or 'cp')
+            cp_kind = cp_dict.get('kind') or ''
+            cp_summary = (
+                (
+                    cp_dict.get('feishu_summary')
+                    or cp_dict.get('summary')
+                    or cp_dict.get('message')
+                    or cp_dict.get('prompt')
+                    or cp_dict.get('reason')
+                    or ''
+                )
+                if isinstance(cp, dict) else str(cp)
+            ) or ('设计方案已就绪，确认后将开始编码实现。' if cp_kind == 'design_confirm'
+                  else '当前协同阶段已完成，确认后继续推进下一阶段。')
+            items.append({
+                'ckey': 'checkpoint:%s:%s' % (sid, cp_tag),
+                'mode': 'checkpoint',
+                'summary': _card_summary(cp_summary, 2000),
+                'checkpoint_id': cp_id,
+                'checkpoint_kind': cp_kind or None,
+            })
 
         if not items:
             return
@@ -2896,16 +2892,10 @@ class FeishuService:
                 self._confirmations[request_id] = record
                 self._confirmation_by_key[ckey] = request_id
 
-    def _scan_task_stage_notices(self, task, settings, channel):
+    def _scan_task_stage_notices(self, task, settings, channel, *, team_pub=_UNSET):
         """Push non-blocking long-running stage duration reminders without pausing the team."""
         sid = task['session_id']
-        try:
-            from tatai.core import teams
-            if not teams.is_team_session(sid):
-                return
-            tpub = teams.public_session_info(sid) or {}
-        except Exception:
-            return
+        tpub = _team_public(sid, team_pub)
         if tpub.get('status') != 'running':
             return
         notice = tpub.get('stage_duration_notice')
@@ -2960,14 +2950,13 @@ class FeishuService:
                 oldest = next(iter(self._delivered_stage_notices))
                 self._delivered_stage_notices.pop(oldest, None)
 
-    def _infer_checkpoint_resolution(self, record):
+    def _infer_checkpoint_resolution(self, record, *, team_pub=_UNSET):
         if record.get('checkpoint_kind') != 'design_confirm':
             return 'confirmed'
         sid = record['session_id']
         expected_cp_id = record.get('checkpoint_id')
         try:
-            from tatai.core import teams
-            tpub = teams.public_session_info(sid, slim=True) or {}
+            tpub = _team_public(sid, team_pub)
             entries = teams.list_ledger_entries(sid) or []
         except Exception:
             return 'expired'
@@ -3000,7 +2989,7 @@ class FeishuService:
             return 'cancelled'
         return 'expired'
 
-    def _reconcile_resolved_confirmations(self, active_c_keys, channel):
+    def _reconcile_resolved_confirmations(self, active_c_keys, channel, *, summary_for=None):
         to_update = []
         with self._state_lock:
             pending_records = [r for r in self._confirmations.values() if r['state'] == 'pending']
@@ -3018,7 +3007,9 @@ class FeishuService:
                 else:
                     final_state = 'expired'
             else:
-                final_state = self._infer_checkpoint_resolution(record)
+                final_state = self._infer_checkpoint_resolution(
+                    record, team_pub=summary_for(sid) if summary_for else _UNSET,
+                )
             with self._state_lock:
                 if record['state'] != 'pending':
                     continue
@@ -3122,20 +3113,16 @@ class FeishuService:
                 parts.append(('file_missing', str(path)))
         return tuple(parts) if parts else None
 
-    def _is_design_dismissed_turn(self, sid, task, *, team_flags=None):
+    def _is_design_dismissed_turn(self, sid, task, *, team_flags=None, team_pub=_UNSET):
         """True when a completed team turn ended via design_confirm dismissal (no coding executed)."""
         if task.get('last_event') == 'team_design_dismissed':
             return True
         if team_flags is not None and sid not in team_flags[0] and sid not in team_flags[1]:
             return False
+        if _team_public(sid, team_pub).get('status') != 'idle':
+            return False
         try:
-            from tatai.core import teams as _teams
-            if not _teams.is_team_session(sid):
-                return False
-            tpub = _teams.public_session_info(sid, slim=True) or {}
-            if (tpub.get('status') or '') != 'idle':
-                return False
-            entries = _teams.list_ledger_entries(sid) or []
+            entries = teams.list_ledger_entries(sid) or []
         except Exception:
             return False
         dismissed_seq = None
@@ -3159,7 +3146,8 @@ class FeishuService:
                 return False
         return True
 
-    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, deploy_records=None):
+    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET,
+                              team_summaries=None, deploy_records=None):
         sid = task['session_id']
         try:
             from tatai.core import team_orchestrator
@@ -3190,20 +3178,12 @@ class FeishuService:
 
         # Pre-coding design_confirm checkpoint: interactive confirmation card already handles the pause;
         # skip emitting a duplicate green completion card while awaiting user approval.
-        design_confirm_paused = False
-        if team_flags is None or sid in team_flags[0]:
-            try:
-                from tatai.core import teams as _teams
-                if _teams.is_team_session(sid):
-                    tpub = _teams.public_session_info(sid, slim=True) or {}
-                    design_confirm_paused = (
-                        tpub.get('status') == 'paused_checkpoint'
-                        and isinstance(tpub.get('checkpoint'), dict)
-                        and tpub['checkpoint'].get('kind') == 'design_confirm'
-                    )
-            except Exception:
-                design_confirm_paused = False
-        if design_confirm_paused:
+        if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
+            team_pub = team_summaries[sid]['public']
+        tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
+        checkpoint = tpub.get('checkpoint')
+        if (tpub.get('status') == 'paused_checkpoint' and isinstance(checkpoint, dict)
+                and checkpoint.get('kind') == 'design_confirm'):
             changed = False
             with self._state_lock:
                 active = self._state.setdefault('active_sessions', [])
@@ -3272,7 +3252,7 @@ class FeishuService:
         with self.board.lock:
             fstate_now = self.board.followups.get(sid)
             awaiting_confirm = bool(isinstance(fstate_now, dict) and fstate_now.get('confirmation_pending'))
-        if awaiting_confirm or self._is_design_dismissed_turn(sid, task, team_flags=team_flags):
+        if awaiting_confirm or self._is_design_dismissed_turn(sid, task, team_flags=team_flags, team_pub=tpub):
             with self._state_lock:
                 self._state.setdefault('last_completion_keys', {})[sid] = key
                 self._completion_scan_fp[sid] = scan_fp

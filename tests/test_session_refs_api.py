@@ -231,6 +231,8 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                     spec = launch.call_args.args[2]
                     self.assertEqual(spec['clean_prompt'], '比较方案')
                     question = spec['prompt']
+                self.assertEqual(question.count(prompts.VISUAL_GUIDANCE_START), 1)
+                self.assertIn(prompts.visual_guidance_text(host), question)
                 self.assert_referenced(question, '比较方案', quote=quote)
                 self.assertEqual(body['outbox'][0]['text'], '比较方案')
                 self.assertEqual(body['outbox'][0]['referenced_sessions'], [self.public])
@@ -242,7 +244,10 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 patch.object(followups, 'start_direct_antigravity_send') as send:
             code, body = self.followup(sid)
         self.assertEqual(code, 202, body)
-        self.assert_referenced(antigravity_sessions.extract_board_followup(send.call_args.kwargs['prompt'])[0], '比较方案')
+        delivered = antigravity_sessions.extract_board_followup(send.call_args.kwargs['prompt'])[0]
+        self.assertEqual(delivered.count(prompts.VISUAL_GUIDANCE_START), 1)
+        self.assertIn(prompts.visual_guidance_text('antigravity'), delivered)
+        self.assert_referenced(delivered, '比较方案')
         self.assertEqual(body['outbox'][0]['referenced_sessions'], [self.public])
 
     def test_trae_messages_expose_only_visible_text_and_public_metadata(self):
@@ -288,6 +293,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 code, edited = self.call(url, {'edit_queued': req_id, 'prompt': '修改后的问题'})
                 self.assertEqual(code, 200, edited)
                 spec, = queued_followups_list(self.board, sid)
+                self.assertEqual(spec['prompt'].count(prompts.VISUAL_GUIDANCE_START), 0 if host == 'team' else 1)
                 self.assert_referenced(spec['prompt'], '修改后的问题')
                 self.assertEqual(edited['outbox'][0]['text'], '修改后的问题')
                 self.assertEqual(edited['outbox'][0]['referenced_sessions'], [self.public])
@@ -379,11 +385,13 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         sid = self.session('codex')
         prompt = '问' * MAX_PROMPT_CHARS
         quote = {'role': 'assistant', 'text': '背景' * 6000}
-        self.assertLess(len(prompts.with_reply_language(prompts.quoted_followup(prompt, quote))), MAX_QUESTION_CHARS)
+        previous_limit = len(prompts.with_reply_language(prompts.quoted_followup(prompt, quote)))
+        self.assertLess(previous_limit, MAX_QUESTION_CHARS)
         self.history_text = '长背景' * 1000
         confirmation_gate.set_enabled(sid, True)
         with patch.object(followups, 'read_enabled', return_value=True), \
                 patch.object(followups, 'read_transcript', return_value={'messages': [quote]}), \
+                patch.object(followups, 'MAX_QUESTION_CHARS', previous_limit), \
                 patch.object(followups, 'launch_cli_followup_spec') as launch:
             code, body = self.followup(sid, prompt=prompt, quote=quote)
         self.assertEqual(code, 202, body)
@@ -403,6 +411,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         self.assertEqual(code, 202, body)
         spec = execute.call_args.args[2]
         self.assertEqual(prompts.extract_referenced_sessions(spec['prompt']), [self.public])
+        self.assertEqual(spec['prompt'].count(prompts.VISUAL_GUIDANCE_START), 1)
         self.assertEqual(spec['clean_prompt'], prompt)
 
     def test_empty_history_is_readable_and_tiny_budget_is_bounded(self):

@@ -87,6 +87,45 @@ class SimplifiedGateAndAsyncReviewE2ETests(unittest.TestCase):
         }
         return team_cfg, {r['id']: r for r in teams.active_roles(team_cfg)}
 
+    def test_only_architect_async_review_receives_current_turn_spec(self):
+        sid = 'async-architect-review'
+        cfg, roles = self._init_session(sid)
+        teams.append_ledger_entry(sid, 'spec', '历史施工契约', role_id='3-1')
+        start_seq = teams.append_ledger_entry(sid, 'user', '重构四个文件')
+        spec = '问题本质与当前不变量，及明确的局部例外'
+        teams.append_ledger_entry(sid, 'spec', spec, role_id='3-1')
+        changed_files = [f'mod{i}.py' for i in range(4)]
+        for file in changed_files:
+            (self.repo / file).write_text('value = 2\n', encoding='utf-8')
+        arguments = dict(
+            team_cfg=cfg, roles_by_id=roles,
+            closing_result=dict(changed_files=changed_files, clean_reply='Ran 12 tests in 0.04s OK'),
+            cwd=str(self.repo), turn_start_seq=start_seq,
+            turn_start_head=_git(self.repo, 'rev-parse', 'HEAD'), user_goal='重构四个文件',
+        )
+        with patch.object(async_code_review, 'schedule_async_code_review') as schedule:
+            for rid in ('2-2', '3-1'):
+                self.assertIsNotNone(team_orchestrator._maybe_schedule_async_code_review(
+                    self.board, sid, current_role=roles[rid], **arguments,
+                ))
+                actual = schedule.call_args.kwargs
+                if rid == '3-1':
+                    self.assertIs(actual['check_patch_workarounds'], True)
+                    self.assertEqual(actual['architect_spec'], spec)
+                else:
+                    self.assertNotIn('check_patch_workarounds', actual)
+                    self.assertNotIn('architect_spec', actual)
+        with patch.object(async_code_review, 'schedule_async_code_review') as schedule:
+            def legacy_scheduler(board, root_session_id, *, team_cfg, cwd, snapshot, user_goal,
+                                 writer_models, trigger_reason, turn_seq):
+                self.assertTrue(snapshot['diff_text'])
+
+            schedule.side_effect = legacy_scheduler
+            self.assertIsNotNone(team_orchestrator._maybe_schedule_async_code_review(
+                self.board, sid, current_role=roles['3-1'], **arguments,
+            ))
+            schedule.assert_called_once()
+
     def test_consultation_and_plan_review_turns_skip_final_gate(self):
         prompts = [
             '你先给我讲一下你的预期方案给我review',

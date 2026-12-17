@@ -146,7 +146,11 @@ def _endpoint_cap(endpoint, *, registry=None, board=None, data_dir=None):
 
 
 def _allowed_tiers(endpoint, *, registry=None, board=None, data_dir=None):
-    cap = _endpoint_cap(endpoint, registry=registry, board=board, data_dir=data_dir)
+    reg = _registry_for(board=board, registry=registry)
+    lookup = getattr(reg, 'endpoint_permission_tiers', None)
+    if callable(lookup):
+        return lookup(endpoint, board=board, data_dir=data_dir)
+    cap = _endpoint_cap(endpoint, registry=reg, board=board, data_dir=data_dir)
     raw = cap.get('permission_tiers') or ()
     return tuple(raw)
 
@@ -317,6 +321,12 @@ class PermissionSettings:
             return None
         with self._lock:
             return self._session_overrides.get(session_id)
+
+    def list_snapshot(self):
+        """Return detached permission maps for one session list projection."""
+        allowed_by_ep = {ep: self.allowed_tiers(ep) for ep in approval_model.ENDPOINTS}
+        with self._lock:
+            return allowed_by_ep, dict(self._tiers), dict(self._session_overrides)
 
     def effective_tier_for(self, endpoint, session_id=None):
         """Effective tier for `(endpoint, session_id)`: fixed host endpoints stay `host`;

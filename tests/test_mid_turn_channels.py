@@ -304,10 +304,12 @@ class AntigravityMidTurnTests(unittest.TestCase):
         self.board.followups.clear()
         with patch.object(agy_app.time, 'time', return_value=100):
             agy_app.apply_antigravity_job_result(
-                self.board, {'kind': 'send_message', 'session_id': self.sid, 'mid_turn': True},
+                self.board, {'kind': 'send_message', 'session_id': self.sid,
+                             'mid_turn': True, 'request_id': 'mid'},
                 {'ok': True},
             )
         self.assertEqual(self.task['mid_turn_sent_at'], 100)
+        self.assertEqual(self.task['_mid_turn_request_id'], 'mid')
         self.assertEqual(self.board.followups, {})
         item = {'native_session_id': 'native', 'title': '任务', 'updated_at': 10, 'idle': True}
         self._patch(agy_watch.antigravity_sessions, 'discover_sessions', return_value=([item], set()))

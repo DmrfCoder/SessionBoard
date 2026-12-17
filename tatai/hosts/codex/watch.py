@@ -1,11 +1,15 @@
 """Background work for Codex sessions: following the rollout files of open App tasks, the App's task
 names and project labels, settling restored running tasks against the App, and resending board
 follow-ups that provably never reached the App's relay."""
+from dataclasses import dataclass
 from datetime import date, datetime
+import heapq
 import json
 import os
 from pathlib import Path
+import threading
 import time
+from typing import Optional
 
 from app_native_bridge import AppNativeBridge, NativeUnavailable, native_session_idle, relay_health
 from app_server_bridge import query_app_server
@@ -22,8 +26,52 @@ from tatai.hosts.codex.transcript import _find_codex_rollout, is_subagent_meta, 
 from tatai.hosts.origins import apply_session_origin
 
 
-_FULL_ROLLOUT_SWEEP_INTERVAL = 30.0
+_FULL_ROLLOUT_SWEEP_INTERVAL = 120.0
 _RECENT_DATE_DAYS = 7
+_RECENT_SESSION_SECONDS = 1800.0
+MAX_METADATA_BATCH = 64
+
+
+class _SessionChanges:
+    """Keep an independent set of changed session IDs for each background loop."""
+
+    def __init__(self):
+        self.sessions = None
+        self.unsubscribe = None
+        self.dirty = set()
+        self.lock = threading.Lock()
+
+    def mark(self, sid, _kind):
+        with self.lock:
+            self.dirty.add(sid)
+
+    def take(self, sessions, *, full=False):
+        if self.sessions is not sessions:
+            if self.unsubscribe is not None:
+                self.unsubscribe()
+            self.sessions = sessions
+            observe = getattr(sessions, 'add_observer', None)
+            self.unsubscribe = observe(self.mark) if callable(observe) else None
+            full = True
+        with self.lock:
+            dirty, self.dirty = self.dirty, set()
+        if full or self.unsubscribe is None:
+            return list(sessions)
+        return dirty
+
+
+def _activity_at(row):
+    return max((value for key in ('last_activity_at', 'updated_at')
+                if isinstance(value := row.get(key), (int, float))), default=0.0)
+
+
+def _session_active(row):
+    return row.get('status') in {'running', 'launching'} or bool(row.get('status_pending'))
+
+
+def _indexed_sessions(sessions, provider=None):
+    active_ids = getattr(sessions, 'active_session_ids', None)
+    return active_ids(provider, include_pending=True) if callable(active_ids) else ()
 
 
 def _is_stale_date_dir(root_dir, dir_path, cutoff_ord):
@@ -51,82 +99,128 @@ def _collect_rollout_candidates(board, offsets, active_turns, state):
     """Discover rollout files modified since `board.observed_since` without stat-ing thousands of stale files every 2s."""
     sessions_dir = paths.SESSIONS_DIR
     now_mono = time.monotonic()
-    last_full = float(state.get('last_full_scan_at') or 0.0)
-    full_sweep = last_full == 0.0 or (now_mono - last_full) >= _FULL_ROLLOUT_SWEEP_INTERVAL
-    dir_mtimes = state.setdefault('dir_mtimes', {})
-    cutoff_ts = min(time.time(), float(board.observed_since or time.time())) - _RECENT_DATE_DAYS * 86400.0
+    now = time.time()
+    last_full = state.get('last_full_scan_at')
+    full_sweep = last_full is None or now_mono - last_full >= _FULL_ROLLOUT_SWEEP_INTERVAL
+    watched_dirs = state.setdefault('watched_dirs', {})
+    cutoff_ts = now - _RECENT_DATE_DAYS * 86400.0
     try:
         cutoff_ord = datetime.fromtimestamp(cutoff_ts).date().toordinal()
     except (OSError, OverflowError, ValueError):
         cutoff_ord = 0
 
+    if 'session_changes' not in state:
+        state['session_changes'] = _SessionChanges()
+    changes = state['session_changes']
+    hot_sids = state.setdefault('hot_sids', set())
+    active_work = False
+    cold_paths = {}
+    with board.lock:
+        sessions = getattr(board, 'sessions', None)
+        if sessions is None:
+            # Older callers may provide rollout paths without any session metadata.
+            tracked = dict(board.rollout_paths)
+        else:
+            indexed = _indexed_sessions(sessions, 'codex')
+            dirty = changes.take(sessions, full=full_sweep)
+            tracked = {}
+            for sid in set(dirty) | hot_sids | set(indexed):
+                row = sessions.get(sid)
+                activity = _activity_at(row) if row is not None else 0
+                active = row is not None and _session_active(row)
+                codex_row = row is not None and row.get('provider') in {None, 'codex'}
+                path = board.rollout_paths.get(sid) if codex_row else None
+                if codex_row and (active or activity <= 0 or activity >= now - _RECENT_SESSION_SECONDS):
+                    active_work |= active
+                    hot_sids.add(sid)
+                    if path:
+                        tracked[sid] = path
+                else:
+                    hot_sids.discard(sid)
+                    if full_sweep and path:
+                        cold_paths[str(path)] = sid
+            for sid in active_turns:
+                if (sid not in sessions and sid not in getattr(board, 'excluded_sessions', ())
+                        and (path := board.rollout_paths.get(sid))):
+                    tracked[sid] = path
+
     candidates = []
     seen_paths = set()
+    # Native continuation files and incomplete new rollouts can have no board row.
+    recent_paths = state.setdefault('recent_paths', {})
 
     def consider(path_obj, st, sid):
         pstr = str(path_obj)
-        if pstr in seen_paths:
-            return
         seen_paths.add(pstr)
-        offset = offsets.get(path_obj, 0)
-        if st.st_mtime < board.observed_since or st.st_size == offset:
-            return
-        candidates.append((st.st_mtime_ns, pstr, path_obj, st, sid))
+        if st.st_mtime >= now - _RECENT_SESSION_SECONDS:
+            with board.lock:
+                sessions = getattr(board, 'sessions', None)
+                if (sessions is not None and (sid not in sessions or sid in hot_sids)
+                        and sid not in getattr(board, 'excluded_sessions', ())):
+                    recent_paths[pstr] = (sid, st.st_mtime)
+        if st.st_mtime >= board.observed_since and st.st_size != offsets.get(path_obj, 0):
+            candidates.append((st.st_mtime_ns, pstr, path_obj, st, sid))
 
-    # Fast scan via os.scandir: skip unchanged historical YYYY/MM(/DD) folders between full sweeps.
-    stack = [str(sessions_dir)]
+    root = str(sessions_dir)
+    if full_sweep:
+        watched_dirs.clear()
+    stack = {root} if full_sweep else set(watched_dirs) | {root}
+    # Enumerate changed directories to discover new files. Existing files can
+    # grow without changing the directory mtime, so probe the hot paths below.
     while stack:
         cur = stack.pop()
         try:
-            cur_mtime = os.stat(cur).st_mtime_ns
-        except OSError:
-            dir_mtimes.pop(cur, None)
-            continue
-        dir_changed = dir_mtimes.get(cur) != cur_mtime
-        if not full_sweep and not dir_changed and cutoff_ord > 0 and _is_stale_date_dir(sessions_dir, cur, cutoff_ord):
-            continue
-        dir_mtimes[cur] = cur_mtime
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
+            stamp = os.stat(cur).st_mtime_ns
+            prev_stamp, prev_files = watched_dirs.get(cur, (None, set()))
+            if not full_sweep and prev_stamp == stamp:
+                continue
+            files = set()
+            with os.scandir(cur) as entries:
+                for entry in entries:
                     try:
+                        if entry.name in prev_files:
+                            files.add(entry.name)
+                            continue
                         if entry.is_dir(follow_symlinks=False):
-                            sub = entry.path
-                            if not full_sweep and cutoff_ord > 0 and _is_stale_date_dir(sessions_dir, sub, cutoff_ord):
-                                try:
-                                    sub_mtime = entry.stat(follow_symlinks=False).st_mtime_ns
-                                except OSError:
-                                    continue
-                                if dir_mtimes.get(sub) == sub_mtime:
-                                    continue
-                            stack.append(sub)
-                        else:
-                            match = SESSION_ID_RE.search(entry.name)
-                            if not match:
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            consider(Path(entry.path), st, match.group(1))
+                            files.add(entry.name)
+                            if entry.path not in watched_dirs:
+                                stack.add(entry.path)
+                            continue
+                        match = SESSION_ID_RE.search(entry.name)
+                        if not match:
+                            continue
+                        files.add(entry.name)
+                        consider(Path(entry.path), entry.stat(follow_symlinks=False), match.group(1))
                     except OSError:
-                        continue
+                        files.discard(entry.name)
+            if not cutoff_ord or not _is_stale_date_dir(sessions_dir, cur, cutoff_ord):
+                watched_dirs[cur] = (stamp, files)
         except OSError:
+            watched_dirs.pop(cur, None)
+
+    with board.lock:
+        excluded = getattr(board, 'excluded_sessions', ())
+        sessions = getattr(board, 'sessions', ())
+        for pstr, (sid, modified) in list(recent_paths.items()):
+            if (sid in excluded or sid in sessions and (sid not in hot_sids or sid in tracked)
+                    or modified < now - _RECENT_SESSION_SECONDS):
+                recent_paths.pop(pstr, None)
+    hot_paths = {str(path): sid for sid, path in tracked.items() if path}
+    hot_paths.update((pstr, sid) for pstr, (sid, _) in recent_paths.items())
+    for pstr, sid in (cold_paths | hot_paths).items():
+        if pstr in seen_paths:
             continue
+        path_obj = Path(pstr)
+        try:
+            st = path_obj.stat()
+        except OSError:
+            recent_paths.pop(pstr, None)
+            continue
+        consider(path_obj, st, sid)
 
     if full_sweep:
         state['last_full_scan_at'] = now_mono
-    else:
-        # Always stat known tracked/active rollout paths even if they live in an older date folder.
-        with board.lock:
-            tracked = list(board.rollout_paths.items())
-        for sid, p in tracked:
-            if not p or str(p) in seen_paths:
-                continue
-            path_obj = Path(p)
-            try:
-                st = path_obj.stat()
-            except OSError:
-                continue
-            consider(path_obj, st, sid)
-
+    state['active'] = bool(active_work or hot_paths or candidates)
     return candidates
 
 
@@ -280,16 +374,17 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
             if when < board.observed_since:
                 continue
             latest_activity = max(latest_activity or 0, when)
-            if root_for_codex:
-                continue
             if kind == 'event_msg':
                 event = payload.get('type')
                 turn_id = payload.get('turn_id')
                 if event == 'task_started':
                     active_turns[session_id] = turn_id
-                if event in {'task_started', 'task_complete', 'turn_aborted'}:
+                elif event in {'task_complete', 'turn_aborted'} and (not turn_id or active_turns.get(session_id) == turn_id):
+                    active_turns.pop(session_id, None)
+                if not root_for_codex and event in {'task_started', 'task_complete', 'turn_aborted'}:
                     board.record_rollout_event(session_id, event, when, turn_id)
-            elif kind == 'response_item' and payload.get('type') == 'message' and (payload.get('role') == 'user'):
+            elif (not root_for_codex and kind == 'response_item'
+                  and payload.get('type') == 'message' and payload.get('role') == 'user'):
                 if session_id in active_turns:
                     board.record_rollout_event(session_id, 'user_message', when, active_turns[session_id], rollout_title(payload))
         with board.lock:
@@ -328,6 +423,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
     sync_codex_app_unread(board)
     if changed:
         persist_observed(board)
+    return state['active']
 
 
 def watch_rollouts(board):
@@ -336,16 +432,17 @@ def watch_rollouts(board):
     active_turns = {}
     stats_by_session = {}
     while True:
+        active = True
         try:
-            poll_rollouts_once(board, offsets=offsets, active_turns=active_turns, stats_by_session=stats_by_session)
+            active = poll_rollouts_once(board, offsets=offsets, active_turns=active_turns, stats_by_session=stats_by_session)
         except Exception as exc:
             with (paths.DATA_DIR / 'watcher.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
-        time.sleep(2)
+        time.sleep(2 if active else 6)
 
 
 def sync_codex_app_unread(board, state=None):
-    """Sync Codex Desktop App's persisted unread IDs into board tasks within 2 seconds."""
+    """Sync Codex Desktop App's persisted unread IDs on the rollout watcher cadence."""
     cache = getattr(board, '_codex_read_cache', None)
     if not isinstance(cache, dict):
         cache = {'stamp': None, 'prev_unread': None}
@@ -373,8 +470,12 @@ def sync_codex_app_unread(board, state=None):
     markers_to_advance = []
     with board.lock:
         read_markers = getattr(board, 'read_markers', None)
-        for (session_id, task) in board.sessions.items():
-            if not codex_task(task):
+        board_unread = getattr(board.sessions, 'unread_session_ids', None)
+        session_ids = (board_unread('codex') | unread_ids | newly_cleared
+                       if callable(board_unread) else board.sessions)
+        for session_id in session_ids:
+            task = board.sessions.get(session_id)
+            if not task or not codex_task(task):
                 continue
             cleared_in_app = session_id in newly_cleared
             seen_marker = read_markers.get(session_id, 0) if isinstance(read_markers, dict) else 0
@@ -428,100 +529,251 @@ def _display_project_name(cwd, project, project_names):
     return canonical_names.get(project_root) or project_names.get(project_root) or Path(project_root).name or '本地任务'
 
 
+@dataclass
+class _MetadataWatermark:
+    last_activity_at: float
+    has_title: bool
+    has_cwd: bool
+    active: bool = False
+    checked_at: Optional[float] = None
+    failures: int = 0
+    retry_at: float = 0.0
+
+    def failed(self, now_mono):
+        self.failures += 1
+        self.retry_at = now_mono + min(600, 20 * 2 ** min(self.failures - 1, 5))
+
+
+def _load_metadata_projects(cache):
+    unchanged = (False, ())
+    try:
+        st = paths.GLOBAL_STATE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return unchanged
+    if cache.get('stamp') == stamp:
+        return unchanged
+    try:
+        state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return unchanged
+    if not isinstance(state, dict):
+        return unchanged
+    projects = state.get('local-projects') or {}
+    assignments = state.get('thread-project-assignments') or {}
+    if not isinstance(projects, dict) or not isinstance(assignments, dict):
+        return unchanged
+    previous_projects, previous_assignments = cache['projects'], cache['assignments']
+    project_names = cache['project_names']
+    changed_sids = set()
+    if projects != previous_projects:
+        project_names = {
+            root: project['name']
+            for project in projects.values()
+            if isinstance(project, dict) and project.get('name')
+            for root in project.get('rootPaths') or ()
+            if isinstance(root, str)
+        }
+        changed_projects = {pid for pid in previous_projects.keys() | projects.keys()
+                            if previous_projects.get(pid) != projects.get(pid)}
+        changed_sids.update(sid for sid, assignment in assignments.items()
+                            if isinstance(assignment, dict) and assignment.get('projectId') in changed_projects)
+    if assignments != previous_assignments:
+        changed_sids.update(sid for sid in previous_assignments.keys() | assignments.keys()
+                            if previous_assignments.get(sid) != assignments.get(sid))
+    roots_changed = project_names != cache['project_names']
+    unread_key = 'electron-thread-read-state-v1'
+    unread_state = {unread_key: state[unread_key]} if unread_key in state else {}
+    cache.update(stamp=stamp, unread_state=unread_state, projects=projects,
+                 assignments=assignments, project_names=project_names)
+    return roots_changed, changed_sids
+
+
+def _apply_display_project(sid, task, cache):
+    assignment = cache['assignments'].get(sid)
+    project = cache['projects'].get(assignment.get('projectId')) if isinstance(assignment, dict) else None
+    display = _display_project_name(task.get('cwd'), project, cache['project_names'])
+    if task.get('project_name') == display:
+        return False
+    task['project_name'] = display
+    return True
+
+
+def refresh_display_metadata_once(board, *, now=None):
+    """Refresh one bounded batch. Return whether to keep polling frequently."""
+    now = time.time() if now is None else now
+    now_mono = time.monotonic()
+    cache = getattr(board, '_codex_metadata_cache', None)
+    if cache is None:
+        cache = dict(changes=_SessionChanges(), eligible=set(), deferred=set(), transient={},
+                     unread_state={}, projects={}, assignments={}, project_names={})
+        board._codex_metadata_cache = cache
+        board._codex_metadata_watermarks = {}
+    watermarks = board._codex_metadata_watermarks
+    eligible, transient = cache['eligible'], cache['transient']
+    stamp = cache.get('stamp')
+    project_roots_changed, changed_assignments = _load_metadata_projects(cache)
+    state_changed = cache.get('stamp') != stamp
+    changed = False
+    active_work = False
+    candidates = []
+    needs_unread_sync = False
+    with board.lock:
+        sessions = board.sessions
+        active_ids = _indexed_sessions(sessions, 'codex')
+        dirty = cache['changes'].take(sessions)
+        for sid in dict.fromkeys((*dirty, *eligible, *active_ids)):
+            task = sessions.get(sid)
+            if not task or not codex_task(task):
+                eligible.discard(sid)
+                watermarks.pop(sid, None)
+                transient.pop(sid, None)
+                continue
+            created = task.get('created_at')
+            if not isinstance(created, (int, float)):
+                created = 0.0
+            if not task.get('observed_by_board') and not task.get('created_by_board') and sid not in board.rollout_paths:
+                transient.setdefault(sid, created)
+            else:
+                transient.pop(sid, None)
+            last_activity = task.get('last_activity_at')
+            if not isinstance(last_activity, (int, float)):
+                last_activity = 0.0
+            activity = _activity_at(task) or created
+            has_title, has_cwd = bool(task.get('title')), bool(task.get('cwd'))
+            wm = watermarks.get(sid)
+            if wm is None:
+                wm = watermarks[sid] = _MetadataWatermark(last_activity, has_title, has_cwd)
+            active = _session_active(task)
+            active_work |= active
+            became_active = active and not wm.active
+            wm.active = active
+            recent = activity > 0 and activity >= now - _RECENT_SESSION_SECONDS
+            advanced = last_activity > wm.last_activity_at
+            missing = (not has_title or not has_cwd) and (
+                wm.checked_at is None or (wm.has_title and not has_title) or (wm.has_cwd and not has_cwd)
+            )
+            if not (active or recent or advanced or missing):
+                eligible.discard(sid)
+                continue
+            eligible.add(sid)
+            interval = 20 if active else 60
+            if now_mono >= wm.retry_at and (
+                wm.checked_at is None or advanced or missing or became_active
+                or now_mono - wm.checked_at >= interval
+            ):
+                candidates.append((activity, sid, task, last_activity))
+
+        for sid in (sessions if project_roots_changed else changed_assignments):
+            task = sessions.get(sid)
+            if task and codex_task(task) and (task.get('cwd') or sid in changed_assignments):
+                changed |= _apply_display_project(sid, task, cache)
+
+        # A local read marker can advance without rewriting Codex's state.
+        unread_ids = getattr(sessions, 'unread_session_ids', None)
+        if not state_changed and callable(unread_ids):
+            markers = getattr(board, 'read_markers', {})
+            for sid in unread_ids('codex'):
+                task = sessions.get(sid)
+                if task and task.get('last_event') == 'browser_followup' and markers.get(sid, 0) >= (task.get('last_activity_at') or 0):
+                    needs_unread_sync = True
+                    break
+
+    if (state_changed or needs_unread_sync or candidates) and cache['unread_state']:
+        sync_codex_app_unread(board, state=cache['unread_state'])
+
+    # Drain due rows skipped by the previous batch before repeating requests for busy rows.
+    deferred = cache['deferred']
+    batch = heapq.nlargest(MAX_METADATA_BATCH, candidates, key=lambda item: (item[1] in deferred, item[0]))
+    batch.sort(key=lambda item: item[0], reverse=True)
+    cache['deferred'] = {row[1] for row in candidates} - {row[1] for row in batch}
+    stale = {}
+    if batch:
+        try:
+            results = query_app_server([('thread/read', {'threadId': sid, 'includeTurns': False})
+                                        for _, sid, _, _ in batch])
+        except Exception:
+            failed_at = time.monotonic()
+            for _, sid, _, _ in batch:
+                watermarks[sid].failed(failed_at)
+            if changed:
+                persist_observed(board)
+            raise
+        checked_at = time.monotonic()
+        with board.lock:
+            for index, (_, sid, task, last_activity) in enumerate(batch):
+                if board.sessions is not sessions or sessions.get(sid) is not task or not codex_task(task):
+                    continue
+                wm = watermarks[sid]
+                result = results[index] if index < len(results) else None
+                thread = result.get('thread') if isinstance(result, dict) else None
+                if not isinstance(thread, dict):
+                    wm.failed(checked_at)
+                    err = result.get('error') if isinstance(result, dict) else None
+                    if (isinstance(err, str) and ('not loaded' in err.lower() or 'not found' in err.lower())
+                            and not task.get('created_by_board') and sid not in board.rollout_paths):
+                        stale[sid] = task
+                    continue
+                if thread.get('ephemeral') is True:
+                    board.excluded_sessions.add(sid)
+                    sessions.pop(sid, None)
+                    board.followups.pop(sid, None)
+                    changed = True
+                    continue
+                name = clean_automatic_title(thread.get('name'))
+                if name and name != task.get('title'):
+                    task['title'] = name
+                    changed = True
+                cwd = thread.get('cwd')
+                if isinstance(cwd, str) and cwd and cwd != task.get('cwd'):
+                    task['cwd'] = cwd
+                    changed = True
+                changed |= _apply_display_project(sid, task, cache)
+                updated = thread.get('updatedAt')
+                if isinstance(updated, (int, float)):
+                    current_activity = task.get('last_activity_at')
+                    if not isinstance(current_activity, (int, float)) or updated > current_activity:
+                        task['last_activity_at'] = updated
+                        changed = True
+                    last_activity = max(last_activity, updated)
+                watermarks[sid] = _MetadataWatermark(
+                    last_activity, bool(task.get('title')), bool(task.get('cwd')),
+                    _session_active(task), checked_at,
+                )
+
+    prune = stale.keys() | {sid for sid, created in transient.items() if created < now - 180}
+    for sid in prune:
+        if _find_codex_rollout(board, sid) is not None:
+            transient.pop(sid, None)
+            continue
+        with board.lock:
+            task = board.sessions.get(sid)
+            if (not task or not codex_task(task) or task.get('created_by_board')
+                    or sid in board.rollout_paths):
+                continue
+            if stale.get(sid) is task:
+                board.excluded_sessions.add(sid)
+            elif task.get('observed_by_board') or (task.get('created_at') or 0) >= now - 180:
+                continue
+            sessions.pop(sid, None)
+            board.followups.pop(sid, None)
+            transient.pop(sid, None)
+            changed = True
+    if changed:
+        persist_observed(board)
+    return bool(batch or active_work)
+
+
 def refresh_display_metadata(board):
     """Use Codex's saved task names and local project labels for the sidebar."""
     while True:
+        active = True
         try:
-            changed = False
-            with board.lock:
-                session_ids = [sid for (sid, task) in board.sessions.items() if codex_task(task)]
-            if session_ids:
-                try:
-                    state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    state = {}
-                projects = state.get('local-projects') or {}
-                assignments = state.get('thread-project-assignments') or {}
-                project_names = {
-                    root: project['name']
-                    for project in projects.values()
-                    if isinstance(project, dict) and project.get('name')
-                    for root in project.get('rootPaths') or ()
-                    if isinstance(root, str)
-                }
-                sync_codex_app_unread(board, state=state)
-                results = query_app_server([('thread/read', {'threadId': sid, 'includeTurns': False}) for sid in session_ids])
-                stale_ephemeral_candidates = []
-                with board.lock:
-                    for (session_id, result) in zip(session_ids, results):
-                        task = board.sessions.get(session_id)
-                        if not task:
-                            continue
-                        err_msg = result.get('error') if isinstance(result, dict) else None
-                        thread = (result.get('thread') if isinstance(result, dict) else None) or {}
-                        if thread.get('ephemeral') is True:
-                            board.excluded_sessions.add(session_id)
-                            board.sessions.pop(session_id, None)
-                            board.followups.pop(session_id, None)
-                            changed = True
-                            continue
-                        if (
-                            isinstance(err_msg, str)
-                            and ('not loaded' in err_msg.lower() or 'not found' in err_msg.lower())
-                            and not task.get('created_by_board')
-                            and session_id not in board.rollout_paths
-                        ):
-                            stale_ephemeral_candidates.append(session_id)
-                            continue
-                        thread = result.get('thread') or {}
-                        name = clean_automatic_title(thread.get('name'))
-                        if name and task.get('title') != name:
-                            task['title'] = name
-                            changed = True
-                        cwd = thread.get('cwd') or task.get('cwd')
-                        if isinstance(cwd, str) and task.get('cwd') != cwd:
-                            task['cwd'] = cwd
-                            changed = True
-                        assignment = assignments.get(session_id) or {}
-                        project = projects.get(assignment.get('projectId'))
-                        display_project = _display_project_name(cwd, project, project_names)
-                        if task.get('project_name') != display_project:
-                            task['project_name'] = display_project
-                            changed = True
-                        updated_at = thread.get('updatedAt')
-                        if isinstance(updated_at, (int, float)):
-                            next_act = max(task.get('last_activity_at', 0), updated_at)
-                            if task.get('last_activity_at') != next_act:
-                                task['last_activity_at'] = next_act
-                                changed = True
-                for session_id in stale_ephemeral_candidates:
-                    if _find_codex_rollout(board, session_id) is not None:
-                        continue
-                    with board.lock:
-                        task = board.sessions.get(session_id)
-                        if task and not task.get('created_by_board') and session_id not in board.rollout_paths:
-                            board.excluded_sessions.add(session_id)
-                            board.sessions.pop(session_id, None)
-                            board.followups.pop(session_id, None)
-                            changed = True
-            cutoff = time.time() - 180
-            with board.lock:
-                transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
-            for session_id in transient_ids:
-                if _find_codex_rollout(board, session_id) is not None:
-                    continue
-                with board.lock:
-                    task = board.sessions.get(session_id)
-                    if task and (not task.get('observed_by_board')) and (not task.get('created_by_board')) and (task.get('created_at', 0) < cutoff) and (session_id not in board.rollout_paths):
-                        board.sessions.pop(session_id, None)
-                        board.followups.pop(session_id, None)
-                        changed = True
-            if changed:
-                persist_observed(board)
+            active = refresh_display_metadata_once(board)
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
-        time.sleep(20)
+        time.sleep(20 if active else 60)
 
 
 TRAE_STALE_IDLE_SECONDS = 1800.0
@@ -545,12 +797,19 @@ def _trae_app_running():
 def reconcile_observed_status(board):
     """A restored running record remains running until its original host is read."""
     with board.lock:
-        pending = [(sid, row.get('turn_id'), row.get('updated_at')) for sid, row in board.sessions.items()
-            if row.get('status') == 'running' and row.get('status_pending') and codex_task(row)]
+        sessions = board.sessions
+        pending_ids = getattr(sessions, 'pending_session_ids', None)
+        active_ids = getattr(sessions, 'active_session_ids', None)
+        pending = [
+            (sid, row.get('turn_id'), row.get('updated_at'))
+            for sid in (pending_ids('codex') if callable(pending_ids) else sessions)
+            if (row := sessions.get(sid)) and row.get('status') == 'running'
+            and row.get('status_pending') and codex_task(row)
+        ]
         running_trae = [
-            (sid, row.get('updated_at'), max(float(row.get('last_activity_at') or 0), float(row.get('updated_at') or 0)))
-            for sid, row in board.sessions.items()
-            if row.get('status') == 'running' and row.get('provider') == 'trae'
+            (sid, row.get('updated_at'), _activity_at(row))
+            for sid in (active_ids('trae') if callable(active_ids) else sessions)
+            if (row := sessions.get(sid)) and row.get('status') == 'running' and row.get('provider') == 'trae'
         ]
     changed = False
     for sid, turn, updated in pending:
@@ -611,15 +870,17 @@ def reconcile_observed_status(board):
                 changed = True
     if changed:
         persist_observed(board)
+    return bool(pending or running_trae)
 
 
 def watch_observed_status(board):
     while True:
+        active = True
         try:
-            reconcile_observed_status(board)
+            active = reconcile_observed_status(board)
         except Exception as exc:
             print('SessionBoard status verification unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
-        time.sleep(10)
+        time.sleep(10 if active else 20)
 
 
 def retry_waiting_followups(board):
