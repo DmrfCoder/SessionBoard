@@ -6321,10 +6321,14 @@ _ARCHITECT_ROOT_CAUSE_RULE = (
     '契约/状态机/上游根因从第一性原理根治，推进中缺陷也按此处理。'
 )
 _ARCHITECT_EXCEPTION_BOUNDARY = '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界。'
+_COORDINATOR_USER_REPLY_RULE = (
+    '对外回复纪律：面向用户用精简大白话先给结论再讲核心逻辑，能短勿长。'
+    '内部回执的文件路径、行号、函数/字段名、提交哈希、临时文件与 file:// 链接仅作核验，'
+    '默认不进用户回复（覆盖宿主加链接规则）；用户明确索要或交付物路径除外。'
+)
 _ARCHITECT_PROPOSAL_STEPS = (
-    '事实直答，单点直修，禁套话。系统/机制/流程或通用闭环方案须写明：'
-    '①本质与已确认硬约束（未确认渠道/特例单列待确认假设，未证根因先诊断）；'
-    '②破除的旧实现假设；③最小完备通用机制；④覆盖与不可达硬边界。'
+    '事实直答，单点直修，禁套话。系统/机制/流程或通用闭环方案用精简大白话每点一两句点透（默认不贴代码路径/符号）：'
+    '①本质与已确认硬约束（未确认假设单列，未证根因先诊断）；②破除旧假设；③最小完备机制；④覆盖与不可达边界。'
 )
 ARCHITECT_PATCH_SMELLS = (
     '魔法阈值、硬截断或丢数据凑上限、正则或文本猜结构化契约、'
@@ -6533,15 +6537,20 @@ def build_worker_prompt_with_delta(
             "其他协作成员在本轮的分工定位（请尊重边界，与对方配合而非越权替代）：\n" + '\n'.join(other_mandate_lines)
         )
     if role_spec.get('prompt'):
-        parts.append(f"你的默认角色职责（基线参考）：{role_spec['prompt']}")
+        label = '默认职责' if is_tiered_coord else '你的默认角色职责（基线参考）'
+        parts.append(f"{label}：{role_spec['prompt']}")
     if role_level:
         parts.append(f"职级纪律（{role_level}）：{_LEVEL_DISCIPLINES[role_level]}")
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
-    parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
     parts.append(
-        '3 分钟内可回合内等待。长作业保存外部任务 ID，用 tower-schedule watch 为原会话守望，禁用宿主定时器。'
-        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即结束。'
+        '定时提醒/巡检用 tower-schedule，回传 job_id。禁自建 launchd/crontab 或在业务仓写调度脚本。'
+        if is_tiered_coord else
+        '定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。'
+    )
+    parts.append(
+        '回合内最多等 3 分钟。长作业保存外部任务 ID，用 tower-schedule watch 守望原会话，禁宿主定时器。'
+        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即止。'
         if is_tiered_coord else
         '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
         '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
@@ -6550,11 +6559,13 @@ def build_worker_prompt_with_delta(
     )
     if is_coordinator and team_config.get('mode') == 'dynamic':
         parts.append(
-            '确认守望注册成功后，在回复末尾输出 '
-            '<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />，立即让出本回合。'
+            ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')
+            + '<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />，立即让出本回合。'
         )
     parts.append(_worker_visual_guidance(role_spec))
-    if not is_coordinator:
+    if is_coordinator:
+        parts.append(_COORDINATOR_USER_REPLY_RULE)
+    else:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"
             "一旦拿到直接因果铁证或完成本单目标即刻停手，仅回传精简结论、关键事实与证据坐标（路径/行号/时间戳/ID），"
@@ -6677,9 +6688,9 @@ def build_worker_prompt_with_delta(
     )
     if interactive_binding and is_architect:
         parts.append(
-            '协同执行约束：默认独立直通（direct，不进入外部多阶段交付工作流），禁无关问卷和 sleep 等待。'
-            '用户要求研发工作流或本轮策略要求建档/命名时，允许按工作流策略完成选型、命名确认和建档。'
-            '未绑定的顶层任务按档案插件明确要求完成一次性绑定确认。'
+            '协同执行约束：默认 direct，不进外部多阶段工作流，禁无关问卷及 sleep 等待。'
+            '用户要求研发工作流或策略要求建档/命名时，允许按策略选型、确认命名与建档。'
+            '未绑定顶层任务按档案插件明确要求一次性确认绑定。'
         )
     elif interactive_binding:
         workflow_note = (
@@ -6790,16 +6801,24 @@ def build_worker_prompt_with_delta(
                 if is_tiered_coord else
                 '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
             )
-            + '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
-            '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
-            '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
+            + (
+                '显式过审后，仅微调纯测试/文档且全绿即收口。禁自审代码，禁 1 对 1 拆冷审；已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+                if is_tiered_coord else
+                '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            )
+            + (
+                '禁止主控代跑终验取证（含浏览器、回测）。安装/部署/浏览器/真机须派专职，凭原始回执（含 .ui-audit/ 截图）收口。'
+                if is_tiered_coord else
+                '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
+                '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
+            )
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
         if is_tiered_coord:
             parts.append(
-            '回合内探针默认 180 秒、最长 300 秒，仅白名单单行只读命令，禁 Worktree 主仓路径及同发派单/裁决。'
+            '探针默认 180 秒、上限 300 秒。仅白名单单行只读命令，禁 Worktree 主仓路径、同发派单/裁决。'
                 '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
             '（expect 单选，change 可加 baseline）。也可用 waiting + progress。'
             )
@@ -6831,7 +6850,7 @@ def build_worker_prompt_with_delta(
                 if light_role else f'<tower-delegate to="{coder_mention}" verify="targeted">'
             )
             fast_track = '' if is_first_line else (
-                f'Fast-Track：已知事实零派单；简单小修直派 {light_order}，跳冗余调研/审查。'
+                f'Fast-Track：已知事实零派单；小修直派 {light_order}，跳冗余调研/审查。'
             )
             extra_hints = fast_track + ops_hint
         else:
@@ -6839,18 +6858,23 @@ def build_worker_prompt_with_delta(
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
         spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
         delegation_notes = (
-            'effort 按职级。仅无需桌面/登录态可加 fallback="cli"。同角色复用会话与缓存。'
-            'slice/scope 不重叠自动并发，只读可并发，有依赖或重叠标 parallel="false"。'
-            '用 <tower-delegate> 派给名册内角色，禁宿主子 Agent 或 Task。'
+            'effort 按职级；无需桌面/登录态才可 fallback="cli"。同角色复用会话与缓存。'
+            'slice/scope 无重叠自动并发，只读可并发，依赖/重叠标 parallel="false"。'
+            '仅用 <tower-delegate> 派名册角色，禁宿主子 Agent/Task。'
             if is_tiered_coord else
             '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
             '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
         )
-        parts.append(
+        delegation_heading = (
+            f'主控拆解与委派协议（{valid_mentions}）：拆工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+            if is_tiered_coord else
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
-            f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
+        )
+        parts.append(
+            delegation_heading
+            + f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
             'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
@@ -6860,6 +6884,8 @@ def build_worker_prompt_with_delta(
         )
         if is_coordinator and not design_confirm_mode and not is_first_line:
             parts.append(
+                '方案确认：咨询/先看方案直答，勿派编码；正常直派。重大架构取舍或不可逆高危确需用户拍板才附 <tower-design-confirm/>。'
+                if is_tiered_coord else
                 '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 <tower-design-confirm/>。'
             )
     if expect_verdict:
@@ -6898,10 +6924,10 @@ def build_worker_prompt_with_delta(
             if entry else ''
         )
         parts.append(
-            f'架构总控协议：{handoff}复用交接证据，禁重扫全仓。缺证据才并发派 @{light_m} mode="research" 分片调研。'
+            f'架构总控协议：{handoff}复用证据，禁重扫全仓。缺证才并发派 @{light_m} mode="research" 分片调研。'
             + entry_scope + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
-            + _ARCHITECT_PROPOSAL_STEPS + '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），'
-            '首段写问题本质、核心不变量与根治机制或例外取舍。'
+            + _ARCHITECT_PROPOSAL_STEPS
+            + '多文件编码先写 <tower-spec>（边界/接口/红线/必测命令），首段写问题本质、核心不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
             f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
@@ -6913,8 +6939,8 @@ def build_worker_prompt_with_delta(
     )
     if async_wait_enabled:
         parts.append(
-            "后台等待协议：仅等已启动且 3 分钟内可返回的命令或子代理。"
-            "末尾仅附 <tower-wait>等待事项</tower-wait>，禁同发委派/裁决。回执到达继续，交付无标签。"
+            "后台等待协议：仅等已启动且 3 分钟内返回的命令/子代理。"
+            "末尾仅附 <tower-wait>等待事项</tower-wait>，禁同发委派/裁决。收到即续办，交付无标签。"
             if is_tiered_coord else
             "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
             "使用此协议时，"

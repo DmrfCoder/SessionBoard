@@ -10,7 +10,8 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.prompts import (
-    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, SESSION_REFS_START, extract_referenced_sessions,
+    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, REPLY_STYLE_START, SESSION_REFS_START,
+    VISUAL_GUIDANCE_START, extract_referenced_sessions,
     presented_prompt, strip_prompt_prefixes,
 )
 from tatai.core.transcript_cache import (
@@ -436,7 +437,13 @@ def read_claude_transcript(board, session_id):
                 images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
             (text, quote, stage) = (cli_continuations.strip_handoff(item['text'] or ''), None, None)
             refs = extract_referenced_sessions(text) if item['role'] == 'user' else []
-            if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or SESSION_REFS_START in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
+            if item['role'] == 'user' and (
+                item.get('board') or item.get('via_cli') or item.get('from_board')
+                or any(marker in (text or '') for marker in (
+                    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, SESSION_REFS_START, VISUAL_GUIDANCE_START,
+                    REPLY_STYLE_START, '<待确认的用户需求>', '引用消息（JSON 数据）：',
+                ))
+            ):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
             elif item['role'] == 'user':

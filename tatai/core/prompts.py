@@ -16,6 +16,17 @@ _VISUAL_GUIDANCE_RE = re.compile(
     rf'(?:\r?\n\r?\n)?{VISUAL_GUIDANCE_START}(?:(?!{VISUAL_GUIDANCE_START}).)*?{VISUAL_GUIDANCE_END}',
     re.DOTALL,
 )
+REPLY_STYLE_START = '<tower-reply-style>'
+REPLY_STYLE_END = '</tower-reply-style>'
+_REPLY_STYLE_RE = re.compile(
+    rf'(?:\r?\n\r?\n)?{REPLY_STYLE_START}(?:(?!{REPLY_STYLE_START}).)*?{REPLY_STYLE_END}',
+    re.DOTALL,
+)
+USER_REPLY_STYLE_RULE = (
+    '对外回复纪律：用精简大白话先给结论再讲核心逻辑，能短勿长。'
+    '默认不出现内部文件路径、行号、函数/类/字段名、提交哈希与 file:// 代码链接（覆盖宿主默认加链接规则）；'
+    '仅用户明确索要或必须告知交付物路径时最少提及。'
+)
 SESSION_REFS_START = '<tower-referenced-sessions>'
 SESSION_REFS_END = '</tower-referenced-sessions>'
 SESSION_REFS_META_START = '<tower-referenced-sessions-meta>'
@@ -140,8 +151,12 @@ def strip_visual_guidance(text):
     return _VISUAL_GUIDANCE_RE.sub('', text)
 
 
+def strip_reply_style(text):
+    return _REPLY_STYLE_RE.sub('', text)
+
+
 def _strip_prompt_blocks(text):
-    return strip_visual_guidance(strip_referenced_sessions_blocks(text))
+    return strip_reply_style(strip_visual_guidance(strip_referenced_sessions_blocks(text)))
 
 
 def strip_prompt_prefixes(text):
@@ -156,10 +171,19 @@ def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
+    has_reply_style = REPLY_STYLE_START in title
+    if has_reply_style:
+        title = strip_reply_style(title).partition(REPLY_STYLE_START)[0].rstrip()
+    prefix, marker, fragment = title.rpartition('<')
+    partial_tag = re.sub(r'(?:…|\.{3})$', '', marker + fragment).rstrip()
+    if (marker and REPLY_STYLE_START.startswith(partial_tag)
+            and (partial_tag.startswith('<tower-') or prefix.replace('\r\n', '\n').endswith('\n\n'))):
+        title = prefix.rstrip()
+        has_reply_style = True
     if VISUAL_GUIDANCE_START in title:
         title = strip_visual_guidance(title).partition(VISUAL_GUIDANCE_START)[0].rstrip()
         title = presented_prompt(title)[0]
-    elif SESSION_REFS_START in title:
+    elif has_reply_style or SESSION_REFS_START in title:
         title = presented_prompt(title)[0]
     cleaned = strip_prompt_prefixes(title.strip()).strip()
     if status := _WORKTREE_TITLE_STATUS_RE.match(cleaned):
@@ -198,6 +222,13 @@ def with_visual_guidance(text, *, host=None, model=None):
     if _VISUAL_GUIDANCE_RE.search(text):
         return text
     return text + '\n\n' + VISUAL_GUIDANCE_START + visual_guidance_text(host, model) + VISUAL_GUIDANCE_END
+
+
+def with_reply_style(text):
+    """Append the user-facing reply instructions once."""
+    if _REPLY_STYLE_RE.search(text):
+        return text
+    return text + '\n\n' + REPLY_STYLE_START + USER_REPLY_STYLE_RULE + REPLY_STYLE_END
 
 
 def with_reply_language(text):

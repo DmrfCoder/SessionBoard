@@ -213,6 +213,7 @@ def build_proposal_review_prompt(
         '承诺修改校验/兼容逻辑。也包括宣称通用或自动闭环却缺关键成立条件、总预算/终止退出策略或不可达硬边界。\n'
         '单点最小直修、纯事实汇报直接 PASS。方案已解耦核心失效机制，区分已确认约束与待确认假设，'
         '对未证根因先诊断并标明硬边界时应 PASS。排除措辞、篇章结构和一般改进偏好。'
+        '鼓励用精简大白话写方案。严禁因草稿省略内部文件路径、函数/字段名、行号或 file:// 链接而判 REJECT。'
         '材料无法直接证明上述硬缺陷时 PASS，不推测用户未表达的约束。',
         *(('近期用户约束\n' + constraints,) if constraints else ()),
         '用户提问\n' + _text(turn_user_text, 1600),
@@ -313,7 +314,8 @@ def build_proposal_rework_instruction(review_result) -> str:
     if review['verdict'] != 'REJECT':
         return ''
     lines = ['方案前提质检退回。请沿用已核实证据，仅修订以下缺陷后重新提交方案。'
-             '把未确认前提列为待验证项，给出最小诊断办法及方案成立的边界，避免重扫全仓。']
+             '把未确认前提列为待验证项，给出最小诊断办法及方案成立的边界，避免重扫全仓。'
+             '修订时保持精简大白话，默认不增加内部文件路径、行号、代码符号或 file:// 链接。']
     for index, issue in enumerate(review['issues'], 1):
         lines.append(f'{index}. [{issue["category"]}] 草稿原句「{issue["excerpt"]}」\n'
                      f'   缺陷：{issue["reason"]}')

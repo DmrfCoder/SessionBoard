@@ -43,7 +43,7 @@ from tatai.core.outbox import build_session_outbox
 from tatai.core.permissions import board_approvals
 from tatai.core.prompts import (
     append_referenced_sessions_prompt, editable_prompt, extract_referenced_sessions, image_prompt,
-    public_referenced_sessions, quoted_followup, with_reply_language, with_visual_guidance,
+    public_referenced_sessions, quoted_followup, with_reply_language, with_reply_style, with_visual_guidance,
 )
 from tatai.core.session_refs import (
     SessionRefError, build_referenced_sessions_context, present_trae_reference_message, resolve_referenced_sessions,
@@ -724,7 +724,8 @@ class FollowupHandlers:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
                 return
             snapshot = dict(existing)
-            current_model = (self.server.sessions.get(session_id) or {}).get('model')
+            task = self.server.sessions.get(session_id) or {}
+            current_model = task.get('model')
 
         cleaned = new_prompt.strip()
         img_paths = snapshot.get('image_paths') or []
@@ -746,6 +747,8 @@ class FollowupHandlers:
                 raise ValueError('追问内容过长')
             if provider != 'team':
                 question = with_visual_guidance(question, host=provider, model=snapshot.get('model') or current_model)
+                if not (task.get('is_team_worker') or teams.root_for_worker_session(session_id)):
+                    question = with_reply_style(question)
             if 'referenced_sessions' not in payload:
                 payload = {**payload, 'referenced_sessions': snapshot.get('referenced_sessions')}
             question, references = self._with_followup_references(
@@ -1087,6 +1090,8 @@ class FollowupHandlers:
                 return
         if provider != 'team':
             question = with_visual_guidance(question, host=provider, model=model or task_snap.get('model'))
+            if not (task_snap.get('is_team_worker') or teams.root_for_worker_session(session_id)):
+                question = with_reply_style(question)
         messages = None
         if quote is not None:
             visible_sid = request_session_id or session_id
@@ -1838,7 +1843,8 @@ class FollowupHandlers:
             self.send_json(400, {'error': '请在 TRAE 中选择模型和思考深度；看板沿用原对话设置'})
             return
         with self.server.lock:
-            current_model = (self.server.sessions.get(session_id) or {}).get('model')
+            task = self.server.sessions.get(session_id) or {}
+            current_model = task.get('model')
         if model or effort:
             try:
                 catalog = {item['id']: item for item in self.server.available_models()}
@@ -1857,6 +1863,8 @@ class FollowupHandlers:
                 return
         if provider != 'team':
             request_question = with_visual_guidance(request_question, host=provider, model=model or current_model)
+            if not (task.get('is_team_worker') or teams.root_for_worker_session(session_id)):
+                request_question = with_reply_style(request_question)
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
             if provider == 'trae':

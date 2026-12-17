@@ -1127,6 +1127,46 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertIsNone(pub['checkpoint'])
         self.assertEqual(calls, [('2-2', None), ('3-1', 'escalate'), ('1-2', 'ops'), ('3-1', None)])
 
+    def test_worker_feedback_reminds_coordinator_to_translate_evidence_in_all_closing_paths(self):
+        cases = (
+            ('normal', 12, 0, '请检查上述结果'),
+            ('wave', 1, 0, '本轮非产出/返修波次预算已用尽'),
+            ('stage', 12, 100, '本阶段非缓存输入已达到高额 Token 兜底上限'),
+        )
+        for case, max_hops, worker_tokens, closing_text in cases:
+            with self.subTest(case=case):
+                sid = f'reply-style-closing-{case}'
+                cfg = self._init_session(sid)
+                cfg.update(max_hops=max_hops, stage_budget_uncached_tokens=100)
+                lead = next(role for role in cfg['roles'] if role['id'] == '3-1')
+                request = '先查构建为什么会超时'
+                turn_seq = teams.append_ledger_entry(sid, 'user', request)
+                feedback = []
+
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == '1-2':
+                        return '查证未完成。证据位于 internal.py:42。\n<tower-step-status>failed</tower-step-status>', 'closing-worker'
+                    if '已完成执行' in instruction:
+                        feedback.append(instruction)
+                        return '本轮查证未完成，原因待确认。', 'closing-lead'
+                    return '<tower-delegate to="1-2" mode="research">只读查证超时原因</tower-delegate>', 'closing-lead'
+
+                def metrics(board, worker_sid, **kwargs):
+                    return {'input_tokens': worker_tokens if worker_sid == 'closing-worker' else 0}
+
+                with patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=metrics):
+                    outcome = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, lead, request, user_goal=request, turn_user_text=request,
+                        turn_start_seq=turn_seq, worker_executor=worker,
+                    )
+
+                self.assertEqual(outcome, 'completed')
+                self.assertEqual(len(feedback), 1)
+                self.assertIn(closing_text, feedback[0])
+                self.assertIn('internal.py:42', feedback[0])
+                self.assertIn('交付给用户时请转译内部回执', feedback[0])
+                self.assertIn(teams._COORDINATOR_USER_REPLY_RULE, feedback[0])
+
     def test_recalibrated_16_production_patterns_and_prior_offer_polarity(self):
         # Prior assistant offer polarity unit checks
         self.assertEqual(

@@ -14,7 +14,8 @@ from inline_images import capture_images
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.prompts import (
-    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, SESSION_REFS_START, editable_prompt,
+    BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, REPLY_STYLE_START, SESSION_REFS_START,
+    VISUAL_GUIDANCE_START, editable_prompt,
     extract_referenced_sessions, presented_prompt,
 )
 from tatai.core.transcript_cache import (
@@ -226,6 +227,8 @@ _CODEX_CLI_USER_MARKERS = (
     REPLY_LANGUAGE_NOTE,
     BOARD_IMAGES_MARKER,
     SESSION_REFS_START,
+    VISUAL_GUIDANCE_START,
+    REPLY_STYLE_START,
     '<待确认的用户需求>',
     '<session-board-context-handoff>',
 )

@@ -30,7 +30,7 @@ from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
@@ -238,6 +238,8 @@ class ClaudeHandlers:
             paths = adopt_draft_images(images, session_id)
             context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='Read'), context_block)
+            if question:
+                question = with_reply_style(question)
             full_prompt = worktree_deploy_prompt(question, launch.record if launch else None)
             readonly = bool(launch and launch.main_readonly)
             if readonly:
