@@ -47,6 +47,7 @@ from tatai.remote.settings import (
     validate_remote_settings,
 )
 from tatai.remote.storage import StorageError as RemoteStorageError
+from tatai.storage.db import effective_observed_db_signature, observed_domain_revision
 from tatai.web.auth import AuthManager, load_or_create_connector_token
 
 _INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
@@ -185,9 +186,6 @@ class _TrackedSessionRow(dict):
         return self
 
 
-from tatai.storage.db import effective_observed_db_signature, observed_domain_revision
-
-
 class _TrackedSessionsMap(dict):
     """Session map with automatic O(delta) dirty tracking, O(1) active/unread indices, and observers."""
 
@@ -310,7 +308,8 @@ class _TrackedSessionsMap(dict):
     def _on_row_replaced(self, sid, row, *, existed):
         with self._dirty_lock:
             self._mutation_revision += 1
-            self._row_revisions[sid] = self._row_revisions.get(sid, 0) + 1
+            previous = self._row_revisions.get(sid)
+            self._row_revisions[sid] = self._mutation_revision if previous is None else previous + 1
             row = dict.get(self, sid)
             if isinstance(row, dict) and row.get('provider') == 'antigravity' and row.get('desktop_awaiting_question'):
                 self._desktop_question_sids.add(sid)
@@ -1326,7 +1325,6 @@ class Board(ThreadingHTTPServer):
                     self._last_saved_observed_excluded = set(excluded)
                     self._last_observed_save_sig = post_sig
                     if is_sqlite:
-                        self._observed_db_sig = post_sig
                         self._observed_db_rev = observed_domain_revision(obs_path.parent)
                     self._observed_initialized = True
             except Exception:
@@ -1355,41 +1353,42 @@ class Board(ThreadingHTTPServer):
                 prev_excluded = getattr(self, '_last_saved_observed_excluded', None)
                 prev_sig = getattr(self, '_last_observed_save_sig', None)
 
-                domain_unchanged = (is_sqlite and getattr(self, '_observed_db_rev', None) is not None
-                                    and observed_domain_revision(obs_path.parent) == self._observed_db_rev)
-                if is_sqlite and prev_map is not None and (prev_sig == storage_sig or domain_unchanged):
+                observed_rev = observed_domain_revision(obs_path.parent) if is_sqlite else None
+                saved_rev = getattr(self, '_observed_db_rev', None)
+                same_store = (is_sqlite and prev_sig and prev_sig[:2] == storage_sig[:2]
+                              and prev_sig[2][0] and storage_sig[2][0]
+                              and prev_sig[2][0][:2] == storage_sig[2][0][:2])
+                domain_unchanged = (same_store and observed_rev == saved_rev if observed_rev is not None
+                                    else saved_rev is None and prev_sig == storage_sig)
+                if is_sqlite and prev_map is not None and domain_unchanged:
                     changed_rows = []
-                    next_map = dict(prev_map)
                     for sid, item in dirty_rows.items():
                         prev_item = prev_map.get(sid)
                         if prev_item is None:
                             changed_rows.append(item)
-                            next_map[sid] = item
                         elif prev_item != item:
                             # Avoid out-of-order stale snapshots regressing a newer write.
                             if item.get('updated_at', 0) >= prev_item.get('updated_at', 0):
                                 changed_rows.append(item)
-                                next_map[sid] = item
                     deleted_ids = sorted(
                         (pending_deletions | {sid for sid in absent_or_excluded if sid in prev_map})
                         - dirty_rows.keys()
                     )
-                    for sid in deleted_ids:
-                        next_map.pop(sid, None)
                     if changed_rows or deleted_ids:
-                        storage.upsert_observed_sessions_delta(
+                        result = storage.upsert_observed_sessions_delta(
                             obs_path.parent, changed_rows, deleted=deleted_ids,
                         )
-                        self._last_saved_observed_map = next_map
+                        prev_map.update((item['session_id'], item) for item in changed_rows)
+                        for sid in deleted_ids:
+                            prev_map.pop(sid, None)
                         self._last_saved_observed_excluded = (
                             (set(prev_excluded or ()) | set(deleted_ids)) - dirty_rows.keys()
                         )
-                        self._last_observed_save_sig = (
-                            'sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent),
-                        )
+                        if observed_rev is not None:
+                            # Advance by this call's writes so a concurrent external write remains visible.
+                            observed_rev += result['added'] + result['updated'] + result['deleted']
                     self._last_observed_save_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
-                    self._observed_db_sig = self._last_observed_save_sig
-                    self._observed_db_rev = observed_domain_revision(obs_path.parent)
+                    self._observed_db_rev = observed_rev
                 else:
                     need_full_fallback = True
         except Exception:
@@ -1423,7 +1422,6 @@ class Board(ThreadingHTTPServer):
                     self._last_saved_observed_excluded = set(excluded)
                     self._last_observed_save_sig = post_sig
                     if is_sqlite:
-                        self._observed_db_sig = post_sig
                         self._observed_db_rev = observed_domain_revision(obs_path.parent)
                     self._observed_initialized = True
             except Exception:
@@ -1646,6 +1644,18 @@ class Board(ThreadingHTTPServer):
         expired_archive = None
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
+        is_deploy_report = waiting_for_deploy = False
+        if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
+            with self.lock:
+                task = self.sessions.get(session_id)
+                eligible = (session_id not in self.excluded_sessions and task
+                            and (not task.get('turn_id') or task['turn_id'] == turn_id)
+                            and when >= task.get('updated_at', 0))
+                followup = dict(self.followups.get(session_id) or {}) if eligible else {}
+            if eligible:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, followup, completed=event == 'task_complete',
+                )
         with self.lock:
             if session_id in self.excluded_sessions:
                 return
@@ -1681,6 +1691,8 @@ class Board(ThreadingHTTPServer):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        if waiting_for_deploy or is_deploy_report:
+                            current['app_unread'] = is_deploy_report and event == 'task_complete'
                         expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -1693,9 +1705,10 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
@@ -1715,6 +1728,15 @@ class Board(ThreadingHTTPServer):
                 values['model'] = cleaned_model
         if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
             values['error'] = _friendly_turn_error(values['error'])
+        is_deploy_report = waiting_for_deploy = False
+        if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
+            with self.lock:
+                pending_followup = dict(self.followups.get(session_id) or {})
+            if pending_followup:
+                is_deploy_report, waiting_for_deploy = _settle_worktree_deploy_report(
+                    self, session_id, pending_followup,
+                    completed=values['status'] == 'completed' and not values.get('stopped'),
+                )
         with self.lock:
             state = self.followups.get(session_id)
             if state is None:
@@ -1762,7 +1784,7 @@ class Board(ThreadingHTTPServer):
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
                     task.update(observed_by_board=True, status_pending=False, status='completed',
-                                app_unread=(values.get('status') == 'completed'))
+                                app_unread=(values.get('status') == 'completed' and not waiting_for_deploy))
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1861,9 +1883,10 @@ class Board(ThreadingHTTPServer):
         if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
             self.bump_event_seq()
         if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
-            wake_worktree_waiters(self)
+            if not is_deploy_report:
+                wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not team_orchestrator.is_team_run_active(session_id):
+            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
 
     def available_models(self):
@@ -2523,6 +2546,23 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
         super().server_close()
+
+
+def _settle_worktree_deploy_report(board, sid, followup, *, completed):
+    from tatai.core import team_orchestrator
+    from tatai.web.handlers import worktree
+
+    if team_orchestrator.is_team_run_active(sid):
+        return False, False
+    is_report = worktree.is_post_deploy_report_followup(followup)
+    try:
+        if is_report:
+            worktree.finish_post_deploy_report(board, sid, followup.get('client_request_id'), completed=completed)
+        elif completed and followup.get('confirmation_stage') != 'restating':
+            return False, worktree.prepare_post_deploy_report_wait(board, sid)
+    except Exception:
+        _LOG.exception('Unable to update deployment report state for %s', sid)
+    return is_report, False
 
 
 def _notify_feishu(board):

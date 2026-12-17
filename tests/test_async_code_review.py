@@ -347,6 +347,24 @@ class AsyncReviewDiffAndTargetTests(unittest.TestCase):
 
 
 class AsyncReviewPromptAndNormalizationTests(unittest.TestCase):
+    def test_architect_prompt_adds_p1_contract_and_bounds_the_spec(self):
+        snapshot = {'diff_text': '@@ -1 +1 @@\n-old\n+new'}
+        spec = '合理例外及遗留边界：外部服务受限。' + '甲' * 1600 + '不应出现的尾部'
+        default = async_code_review.build_async_review_prompt(snapshot)
+        self.assertEqual(default, async_code_review.build_async_review_prompt(snapshot, architect_spec=spec))
+        prompt = async_code_review.build_async_review_prompt(
+            snapshot, architect_spec=spec, check_patch_workarounds=True,
+        )
+        self.assertIn(teams.ARCHITECT_ANTI_PATCH_P1_RULE, prompt)
+        self.assertIn(teams.ARCHITECT_PATCH_SMELLS, prompt)
+        self.assertIn('单点缺陷最小修复不得报 P1', prompt)
+        self.assertIn('禁过度抽象或无故扩改', prompt)
+        self.assertIn('不得仅以该做法重复报 P1', prompt)
+        excerpt = prompt.split('本轮施工契约（审查依据）：\n', 1)[1].split('\n\n变更文件', 1)[0]
+        self.assertTrue(excerpt.startswith('合理例外及遗留边界'))
+        self.assertLessEqual(len(excerpt), 1600)
+        self.assertNotIn('不应出现的尾部', excerpt)
+
     def test_prompt_normalization_and_fix_prompt(self):
         prompt = async_code_review.build_async_review_prompt(
             {
@@ -452,9 +470,11 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
 
     def test_alert_review_falls_back_to_secondary_heterogeneous_host_and_writes_ledger(self):
         seen_hosts = []
+        seen_prompts = []
 
         def fake_runner(target, cwd, prompt, **kwargs):
             seen_hosts.append(target['host'])
+            seen_prompts.append(prompt)
             if target['host'] == 'claude':
                 raise RuntimeError('claude quota exhausted')
             return {
@@ -483,10 +503,15 @@ class AsyncReviewLifecycleTests(unittest.TestCase):
                 trigger_reason='large_file_count',
                 turn_seq=5,
                 runner=fake_runner,
+                architect_spec='当前不变量：状态只能单向收敛。',
+                check_patch_workarounds=True,
             )
         self.assertIsNotNone(job_id)
         self.assertTrue(_wait_until(lambda: self.board.bumps == 1))
         self.assertEqual(seen_hosts, ['claude', 'antigravity'])
+        for prompt in seen_prompts:
+            self.assertIn(teams.ARCHITECT_ANTI_PATCH_P1_RULE, prompt)
+            self.assertIn('当前不变量：状态只能单向收敛。', prompt)
         entries = teams.list_ledger_entries(self.root_sid, data_dir=self.data_dir)
         self.assertEqual(len(entries), 1)
         meta = entries[0]['meta']

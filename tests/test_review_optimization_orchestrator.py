@@ -236,7 +236,6 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
         (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return "ok"\n', encoding='utf-8')
 
         coord_calls = {'n': 0}
-        review_calls = []
 
         def fake_exec(role, full_prompt, instr):
             if role['id'] == '3-1':
@@ -260,13 +259,14 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
                 (self.workspace / 'src' / 'backfetch.py').write_text('def fetch_items(limit):\n    return list(range(max(0, limit)))\n', encoding='utf-8')
                 (self.workspace / 'src' / 'maintainer.py').write_text('def maintain():\n    return True\n', encoding='utf-8')
                 return '两处缺陷均已修复。\nRan 6 tests OK', 'coder-1'
-            binding = role.get('worker_binding_role_id')
-            review_calls.append((binding, instr, full_prompt))
+            worker_sid = 'review-backfetch' if 'backfetch' in instr else 'review-maintainer'
             if 'recheck-' in instr or '第 2 轮复审' in full_prompt:
-                return '<tower-verdict status="PASS">复审通过</tower-verdict>', f'w-{binding}'
-            return f'<tower-verdict status="REVISE">请修复 {instr}</tower-verdict>', f'w-{binding}'
+                return '<tower-verdict status="PASS">复审通过</tower-verdict>', worker_sid
+            return f'<tower-verdict status="REVISE">请修复 {instr}</tower-verdict>', worker_sid
 
-        with patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
+        with patch.object(team_orchestrator, '_record_review_history_entry',
+                          wraps=team_orchestrator._record_review_history_entry) as record_review, \
+             patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
              patch.object(final_gate, 'should_run_final_gate', return_value=True), \
              patch.object(final_gate, 'evaluate', return_value={
                  'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
@@ -277,19 +277,20 @@ class ParallelSliceIsolationAndExactMatchTests(_ReviewOptTestCase):
                 turn_user_text='并行审查并复审', worker_executor=fake_exec, stop_event=Event(),
             )
         self.assertEqual(status, 'completed')
+        review_calls = [call for call in record_review.call_args_list if call.args[1] is not None]
         self.assertEqual(len(review_calls), 4)
         # Wave 2 reviews must match the exact distinct batch slot bindings from Wave 1.
         workers = (teams.get_team_session(root_sid) or {}).get('workers') or {}
-        wave2_by_scope = {
-            ('backfetch' if 'backfetch' in instr else 'maintainer'): binding
-            for binding, instr, _ in review_calls[2:]
+        wave1_by_scope = {
+            call.kwargs['scope_paths'][0]: call.args[2]['worker_binding_role_id'] for call in review_calls[:2]
         }
-        self.assertEqual(set(wave2_by_scope), {'backfetch', 'maintainer'})
-        self.assertNotEqual(wave2_by_scope['backfetch'], wave2_by_scope['maintainer'])
-        self.assertIn(wave2_by_scope['backfetch'], workers)
-        self.assertIn(wave2_by_scope['maintainer'], workers)
-        self.assertTrue(wave2_by_scope['backfetch'].endswith(':1'))
-        self.assertTrue(wave2_by_scope['maintainer'].endswith(':2'))
+        wave2_by_scope = {
+            call.kwargs['scope_paths'][0]: call.args[2]['worker_binding_role_id'] for call in review_calls[2:]
+        }
+        self.assertEqual(set(wave2_by_scope), {'src/backfetch.py', 'src/maintainer.py'})
+        self.assertEqual(len(set(wave2_by_scope.values())), 2)
+        self.assertTrue(set(wave2_by_scope.values()).issubset(workers))
+        self.assertEqual(wave2_by_scope, wave1_by_scope)
         rev_entries = [
             e for e in teams.list_ledger_entries(root_sid)
             if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-2'

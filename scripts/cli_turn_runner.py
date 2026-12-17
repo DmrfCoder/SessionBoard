@@ -69,6 +69,7 @@ CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS = frozenset({
     'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'Skill', 'ToolSearch',
 })
 READ_ONLY_SHELL_DENIED = '当前为只读角色：禁止修改文件；Bash 仅放行只读查询命令（git diff/status/log/show、ls、cat、rg、grep、find 等）与测试命令，请改用只读方式核对。'
+COORDINATOR_DELEGATE_ONLY_DENIED = '架构总控角色严禁亲自修改源码、提交代码或执行写入/远程运维命令；请使用 <tower-delegate> 将编码、设计与取证任务派发给下级执行角色（如 @2-1 / @1-2 / @designer / @ops）。'
 
 _RO_PLAIN_COMMANDS = frozenset({
     'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'pwd', 'echo', 'printf', 'stat', 'file',
@@ -140,7 +141,102 @@ def _read_only_test_command(argv):
     return False
 
 
-def is_read_only_shell_command(command):
+_READONLY_SCHEDULE_OPTIONS = {
+    'list': {'--session-id', '--status', '--job-kind', '--root-run-id'},
+    'get': {'--limit'},
+    'runs': {'--limit'},
+    'preview': {'--at', '--in', '--cron', '--every', '--timezone', '--count', '--json'},
+}
+_SCHEDULE_PYTHON = re.compile(r'(?:/(?:bin|usr/bin|usr/local/bin|opt/homebrew/bin)/)?python3(?:\.\d+)?')
+
+
+# Shlex gives us argv but drops quoting. A schedule command must also be free
+# of shell expansions that could change its path, subcommand or options.
+_SCHEDULE_LITERAL_SEGMENT = re.compile(
+    r"""(?:[ A-Za-z0-9_./:@%+=,~\t-]|'[^'\n]*'|"(?:[^"\\$`\n]|\\["\\])*")+"""
+)
+
+
+def _schedule_script_path(raw, cwd):
+    """Resolve only Tower's runtime scripts or the three installed plugin packages."""
+    from tatai import identity
+
+    if any(char in raw for char in '$`*?[]{}') or raw.startswith('-'):
+        return None
+    try:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            if not cwd:
+                return None
+            path = Path(cwd) / path
+        resolved = path.resolve(strict=True)
+        root = Path(_REPO_ROOT).resolve()
+        plugins = (identity.CODEX_PLUGIN, identity.CLAUDE_PLUGIN, identity.ANTIGRAVITY_PLUGIN)
+        script_dirs = {root / 'scripts', *(root / 'plugins' / plugin / 'scripts' for plugin in plugins)}
+        home = Path.home().resolve()
+        script_dirs.add(home / '.gemini/config/plugins' / identity.ANTIGRAVITY_PLUGIN / 'scripts')
+        caches = {
+            home / '.codex/plugins/cache' / identity.CODEX_MARKETPLACE / identity.CODEX_PLUGIN,
+            home / '.claude/plugins/cache' / identity.CLAUDE_MARKETPLACE / identity.CLAUDE_PLUGIN,
+        }
+        if resolved.parent in script_dirs or (
+            resolved.parent.name == 'scripts' and resolved.parents[2] in caches
+            and re.fullmatch(r'v?[0-9][A-Za-z0-9._-]*', resolved.parents[1].name)
+        ):
+            return resolved if path.name == resolved.name and resolved.is_file() else None
+    except (OSError, ValueError, RuntimeError, IndexError):
+        pass
+    return None
+
+
+def is_read_only_schedule_argv(argv, *, cwd=None):
+    """Admit literal query arguments to Tower, without running either script to validate it."""
+    if not argv:
+        return False
+    executable, *args = argv
+    runner = None
+    if executable == '/bin/sh' and args and Path(args[0]).name == 'run-python.sh':
+        runner = _schedule_script_path(args.pop(0), cwd)
+        if runner is None:
+            return False
+    elif not _SCHEDULE_PYTHON.fullmatch(executable):
+        return False
+    if args[:1] == ['-B']:
+        args.pop(0)
+    if len(args) < 2 or Path(args[0]).name != 'tower_schedule.py':
+        return False
+    script = _schedule_script_path(args[0], cwd)
+    if script is None or (runner is not None and runner.parent != script.parent):
+        return False
+
+    subcommand, *options = args[1:]
+    if subcommand not in _READONLY_SCHEDULE_OPTIONS:
+        return False
+    if any(any(char in part for char in '$`<>\x00\n\r') for part in options):
+        return False
+    value_options = _READONLY_SCHEDULE_OPTIONS[subcommand] | {'--format'}
+    positional = []
+    i = 0
+    while i < len(options):
+        option, equals, value = options[i].partition('=')
+        i += 1
+        if option in value_options:
+            if not equals:
+                if i == len(options) or options[i].startswith('-'):
+                    return False
+                i += 1
+            elif not value:
+                return False
+        elif subcommand == 'get' and option == '--include-script' and not equals:
+            continue
+        elif re.fullmatch(r'sched_[0-9a-f]{12}', options[i - 1]):
+            positional.append(options[i - 1])
+        else:
+            return False
+    return len(positional) in {'list': (0,), 'get': (1,), 'runs': (0, 1), 'preview': (0,)}[subcommand]
+
+
+def is_read_only_shell_command(command, *, cwd=None):
     """Conservative allowlist for Bash under a read-only team role: queries and test runners only.
 
     Rejects command substitution, heredocs, background jobs, env-prefixed commands, file redirects and any
@@ -158,7 +254,8 @@ def is_read_only_shell_command(command):
         return False
     if re.search(r'(?<![&|])&(?![&|])', text):
         return False
-    for segment in re.split(r'\|\||&&|[;|\n]', text):
+    segments = re.split(r'\|\||&&|[;|\n]', text)
+    for segment in segments:
         segment = segment.strip()
         if not segment:
             continue
@@ -190,6 +287,9 @@ def is_read_only_shell_command(command):
                 return False
         elif head in _RO_PLAIN_COMMANDS:
             pass
+        elif is_read_only_schedule_argv(argv, cwd=(cwd or os.getcwd()) if len(segments) == 1 else None):
+            if '<' in command or '>' in command or not _SCHEDULE_LITERAL_SEGMENT.fullmatch(segment):
+                return False
         elif not _read_only_test_command(argv):
             return False
     return True
@@ -602,6 +702,7 @@ class CliTurnRunner:
         cancel_grace=2.5,
         read_only_tool_denial=None,
         read_only_shell=False,
+        read_only_shell_denied_message=None,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -613,6 +714,7 @@ class CliTurnRunner:
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
         self.read_only_shell = bool(read_only_shell)
+        self.read_only_shell_denied_message = read_only_shell_denied_message or READ_ONLY_SHELL_DENIED
         self.active_turn_id = turn_id or f'{provider}-{uuid.uuid4().hex[:12]}'
         self.data_dir = Path(data_dir) if data_dir else None
         self.on_change = on_change or (lambda *a, **k: None)
@@ -827,13 +929,13 @@ class CliTurnRunner:
             command = tool_input.get('command') if isinstance(tool_input.get('command'), str) else ''
             allowed = (
                 tool_name in CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS
-                or (tool_name == 'Bash' and is_read_only_shell_command(command))
+                or (tool_name == 'Bash' and is_read_only_shell_command(command, cwd=self.cwd))
             )
             try:
                 self._send_control_response(
                     request_id,
                     {'behavior': 'allow', 'updatedInput': tool_input} if allowed
-                    else {'behavior': 'deny', 'message': READ_ONLY_SHELL_DENIED},
+                    else {'behavior': 'deny', 'message': self.read_only_shell_denied_message},
                 )
             except RuntimeError:
                 pass

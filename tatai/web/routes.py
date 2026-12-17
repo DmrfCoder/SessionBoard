@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import faulthandler
 import gzip
 from hashlib import sha256
@@ -42,7 +42,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, runtime_updater, schedule_store, worktree_integrator
+from tatai.core import archive_bridge, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -484,7 +484,9 @@ def _serialize_session_watch(job):
     )}
     view.update(mode=job.get('mode') or ('predicate' if job.get('target_kind') == 'script_check' else 'relay'),
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
-                max_wakeups=job.get('max_wakeups', 6))
+                max_wakeups=job.get('max_wakeups', 6),
+                last_error=str(job.get('last_error') or '')[:240] or None,
+                consecutive_failures=int(job.get('consecutive_failures') or 0))
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
     view.update(external_ids=list(meta.get('external_ids') or []), check_count=meta.get('check_count', 0),
                 last_check_at=meta.get('last_check_at'),
@@ -683,8 +685,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         question_ids = set(question_cache) if isinstance(question_cache, dict) else set()
         question_ids.update(claude_waits(server).pending_session_ids())
         question_ids.update(antigravity_waits(server).pending_session_ids())
-        active_team_ids = {sid for sid, meta in team_stamp_meta.items() if meta[0]
-                           and meta[1] in {'running', 'launching', 'stopping'}}
+        question_ids.update(sid for sid, _ in hook_protocol.in_flight_question_registry(server).signature())
+        active_team_ids, _, _ = teams.runtime_flags(active_only=True)
         # These sources also cover every candidate for a main-checkout concurrency warning.
         live_ids = question_ids.union(
             followups, pending_counts, pending_outbox_map, outbox_stamps, watches, claude_stop_requests,
@@ -694,66 +696,76 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         external_checkouts, checked_folders = {}, {}
         data_dir = str(store.data_dir)
 
+        def cold_row_key(task, sid):
+            if sid in live_ids or single_targets.get(sid) or _session_has_live_state(task):
+                return None
+            revision = row_revs.get(sid)
+            cwd = task.get('cwd')
+            if revision is None or cwd in by_path:
+                return None
+            if cwd not in external_checkouts:
+                external_checkouts[cwd] = worktree._external_checkout(cwd, data_dir, folder_cache=checked_folders)
+            if external_checkouts[cwd] is not None:
+                return None
+
+            provider = task.get('provider', 'codex')
+            entry = team_summaries.get(sid)
+            meta = team_stamp_meta.get(sid)
+            is_team, has_history = sid in team_ids, sid in history_ids
+            if team_ledger_stamps is None and (is_team or has_history):
+                return None
+            # An idle team can derive the root's conversation stamp solely from its ledger.
+            probes_root = not is_team or provider == 'antigravity' or (meta and meta[2] == sid)
+            host_stamp = host_probe(task, cached_only=True) if probes_root else ''
+            if host_stamp is None:
+                return None
+
+            public = (entry or {}).get('public')
+            if not public and task.get('team'):
+                return None
+            worker_key = ()
+            if meta or public:
+                worker_sids = {meta[2]} if meta else set()
+                if public:
+                    worker_sids.update(entry['worker_sids'])
+                    worker_sids.add(entry['coordinator_worker_sid'])
+                    worker_sids.update(wsid for _, wsid in _team_active_worker_pairs(public))
+                worker_sids.discard(None)
+                worker_sids.discard(sid)
+                workers = [(wsid, source_rows.get(wsid)) for wsid in sorted(worker_sids)]
+                # Idle teams may still expose a Worker's questions, context or transcript stamp.
+                if any(wsid in live_ids or (worker and _session_has_live_state(worker)) for wsid, worker in workers):
+                    return None
+                stamp_worker = source_rows.get(meta[2]) if meta and meta[2] in worker_sids else None
+                worker_stamp = host_probe(stamp_worker, cached_only=True) if stamp_worker else ''
+                if worker_stamp is None:
+                    return None
+                worker_key = (worker_stamp, tuple((row_revs.get(wsid), worker) for wsid, worker in workers))
+            return (
+                revision, custom_titles.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
+                archived_sessions.get(sid), (readonly.get(sid) or {}).get('main_readonly') is True,
+                continuations_map.get(sid),
+                (antigravity_transcripts.get(sid) if provider == 'antigravity' else
+                 claude_transcripts.get(sid) if provider == 'claude' else None),
+                rollout_paths.get(sid) if provider == 'codex' else None,
+                host_stamp, entry, team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None,
+                meta, is_team, has_history, worker_key,
+            )
+
     dirty = []
     for task in source_rows.values():
         if not is_visible_session(visibility, task, child_ids, hidden_team_workers, hidden_deploys):
             continue
         sid = task['session_id']
-        if row_cache is not None and sid not in live_ids and not single_targets.get(sid):
+        if row_cache is not None and (key := cold_row_key(task, sid)) is not None:
             previous = eligible_rows.get(sid)
-            revision = row_revs.get(sid)
-            cwd = task.get('cwd')
-            if revision is not None and cwd not in by_path and not _session_has_live_state(task):
-                if cwd not in external_checkouts:
-                    external_checkouts[cwd] = worktree._external_checkout(cwd, data_dir, folder_cache=checked_folders)
-                if external_checkouts[cwd] is None:
-                    provider = task.get('provider', 'codex')
-                    host_stamp = host_probe(task, cached_only=True)
-                    entry = team_summaries.get(sid)
-                    meta = team_stamp_meta.get(sid)
-                    team_state = sid in team_ids, sid in history_ids
-                    if host_stamp is not None and (team_ledger_stamps is not None or not any(team_state)):
-                        worker_key = ()
-                        public = (entry or {}).get('public')
-                        if public:
-                            worker_sids = {*entry['worker_sids'], entry['coordinator_worker_sid'],
-                                           public.get('active_worker_sid'), *(wsid for _, wsid in _team_active_worker_pairs(public))}
-                            if meta:
-                                worker_sids.add(meta[2])
-                            worker_sids.discard(None)
-                            worker_sids.discard(sid)
-                            workers = [(wsid, source_rows.get(wsid)) for wsid in sorted(worker_sids)]
-                            # An idle team can still expose a Worker's questions, context or transcript stamp.
-                            if any(wsid in live_ids or (worker and _session_has_live_state(worker))
-                                   for wsid, worker in workers):
-                                dirty.append(task)
-                                continue
-                            stamp_worker = source_rows.get(meta[2]) if meta and meta[2] != sid else None
-                            worker_stamp = host_probe(stamp_worker, cached_only=True) if stamp_worker else ''
-                            if worker_stamp is None:
-                                dirty.append(task)
-                                continue
-                            worker_key = (worker_stamp, tuple((row_revs.get(wsid), worker) for wsid, worker in workers))
-                        elif task.get('team'):
-                            dirty.append(task)
-                            continue
-                        key = (
-                            revision, custom_titles.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
-                            archived_sessions.get(sid), (readonly.get(sid) or {}).get('main_readonly') is True,
-                            continuations_map.get(sid),
-                            (antigravity_transcripts.get(sid) if provider == 'antigravity' else
-                             claude_transcripts.get(sid) if provider == 'claude' else None),
-                            rollout_paths.get(sid) if provider == 'codex' else None,
-                            host_stamp, entry, team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None,
-                            meta, team_state, worker_key,
-                        )
-                        # Source identity protects against deletion and recreation between list builds.
-                        if previous is not None and previous.source is task and previous.key == (
-                            *key, _session_permission(permission_snapshot, previous.endpoint, sid),
-                        ):
-                            reused.append(previous)
-                            continue
-                        cache_keys[sid] = task, key
+            # Source identity also protects against replacement of the tracked session map.
+            if previous is not None and previous.source is task and previous.key == (
+                *key, _session_permission(permission_snapshot, previous.endpoint, sid),
+            ):
+                reused.append(previous)
+                continue
+            cache_keys[sid] = task, key
         dirty.append(task)
     with server.lock:
         sessions = [single_model_task_view(session_view, task, single_targets=single_targets)[1] for task in dirty]
@@ -1066,7 +1078,8 @@ def _session_question_cache_state(server, followups, tasks, antigravity_transcri
         (sid, _build_session_questions_for_sid(server, sid, task, None, antigravity_transcripts.get(sid)))
         for sid, task in sorted(desktop_tasks)
     ]
-    return (bridges, results, waits, desktop_questions), expired
+    in_flight = hook_protocol.in_flight_question_registry(server).signature()
+    return (bridges, results, waits, desktop_questions, in_flight), expired
 
 
 def _stalled_stop_requests(state):
@@ -1176,7 +1189,8 @@ def _session_list_inputs(server, include_known_computers):
         signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
         generation[0], generation[-2:], project_roots, agy_bridge_ready, payload,
     )).encode('utf-8', errors='backslashreplace')).digest()
-    return fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready, memory_stamp, generation
+    return (fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready,
+            memory_stamp, generation, questions[-1])
 
 
 def _encode_sessions(fingerprint, payload, *, fragments=None):
@@ -1187,7 +1201,12 @@ def _encode_sessions(fingerprint, payload, *, fragments=None):
         boot = json.dumps(payload['booted_at'], ensure_ascii=False).encode('utf-8')
         tail = json.dumps({key: value for key, value in payload.items() if key not in {'booted_at', 'sessions'}},
                           ensure_ascii=False).encode('utf-8')
-        encoded = b''.join((b'{"booted_at": ', boot, b', "sessions": [', b', '.join(fragments), b'], ', tail[1:]))
+        prefix = b'{"booted_at": ' + boot + b', "sessions": ['
+        suffix = b'], ' + tail[1:]
+        if len(fragments) < 2:
+            encoded = b''.join((prefix, *fragments, suffix))
+        else:
+            encoded = b', '.join((prefix + fragments[0], *fragments[1:-1], fragments[-1] + suffix))
     return _SessionsResponse(fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"')
 
 
@@ -1228,9 +1247,8 @@ def get_sessions(self, path, match):
     cache = vars(server).setdefault('_sessions_cache', OrderedDict())
     row_caches = vars(server).setdefault('_session_row_caches', OrderedDict())
     in_flight = vars(server).setdefault('_sessions_in_flight', {})
-    fingerprint, readonly, roots, payload, cacheable, bridge_ready, memory_stamp, generation = _session_list_inputs(
-        server, include_known_computers,
-    )
+    (fingerprint, readonly, roots, payload, cacheable, bridge_ready,
+     memory_stamp, generation, reservations) = _session_list_inputs(server, include_known_computers)
     flight_key = (partition, fingerprint)
     flight = None
     leader = False
@@ -1281,7 +1299,8 @@ def get_sessions(self, path, match):
                  if encoded_rows else _encode_sessions(fingerprint, payload))
         if cacheable:
             latest_memory, *_ = _session_list_memory_snapshot(server)
-            if latest_memory == memory_stamp and _session_list_generation(server) == generation:
+            if (latest_memory == memory_stamp and _session_list_generation(server) == generation
+                    and hook_protocol.in_flight_question_registry(server).signature() == reservations):
                 with cache_lock:
                     if cache.get(partition) is previous:
                         cache[partition] = entry
@@ -1293,6 +1312,12 @@ def get_sessions(self, path, match):
                             row_caches.move_to_end(partition)
                             if len(row_caches) > _SESSION_ROW_CACHE_LIMIT:
                                 row_caches.popitem(last=False)
+                            current_rows = encoded_rows.cache.rows
+                            for key, row_cache in row_caches.items():
+                                if key != partition and row_cache.rows.keys() - current_rows.keys():
+                                    row_caches[key] = replace(row_cache, rows={
+                                        sid: row for sid, row in row_cache.rows.items() if sid in current_rows
+                                    })
                         elif slim and use_fast_send:
                             row_caches.pop(partition, None)
         if leader:
@@ -1731,11 +1756,14 @@ def get_messages(self, path, match):
             self.server, session_id, has_history=has_history,
             ledger_only=task is None, include_question_cards=include_question_cards,
         )
-        if (cached is not None and stamp == cached['content_stamp']
-                and since_int == cached['message_count'] and rev_param == str(cached['revision'])):
+        if (cached is not None and since_int == cached['message_count']
+                and rev_param == str(cached['revision'])):
             target = teams.resolve_single_model_target(session_id)
             if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
-                raw = cached['result']
+                # Outbox state is reconciled separately from the stored transcript.
+                snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
+                if snapshot_stamp == cached['content_stamp']:
+                    raw = cached['result']
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,
@@ -1878,6 +1906,9 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         return None
     if task.get('status') != 'running' and not task.get('desktop_awaiting_question'):
         return None
+    inflight = hook_protocol.in_flight_question_registry(server)
+    if inflight.get(sid) is not None:
+        return None
     state = _board_state(server)
     fstate = _board_dict(state, 'followups').get(sid)
     if not isinstance(fstate, dict):
@@ -1890,7 +1921,12 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         if native:
             tpath = antigravity_sessions.find_transcript(native)
     pending_q = antigravity_sessions.pending_desktop_question(tpath) if tpath else None
-    if pending_q is not None and pending_q.get('step_index') == task.get('answered_desktop_question_step'):
+    # The hook may have reserved or opened the live question during the transcript read.
+    if (pending_q is not None and (
+        pending_q.get('step_index') == task.get('answered_desktop_question_step')
+        or inflight.get(sid) is not None
+        or _pending_wait_questions(state.get('antigravity_waits'), sid)
+    )):
         return None
     return pending_q
 

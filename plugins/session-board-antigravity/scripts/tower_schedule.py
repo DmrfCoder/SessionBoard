@@ -87,6 +87,16 @@ def request(port, method, path, payload, directories):
             raise ScheduleError('Tower 返回无效 JSON（HTTP %s）' % status) from exc
         if not 200 <= status < 300:
             reason = str(data.get('error') or '')[:200] if isinstance(data, dict) else ''
+            preflight = data.get('preflight') if isinstance(data, dict) else None
+            if isinstance(preflight, dict):
+                details = ['preflight=%s' % preflight.get('outcome', 'unknown')]
+                if preflight.get('exit_code') is not None:
+                    details.append('exit_code=%s' % preflight['exit_code'])
+                for key in ('stderr_tail', 'stdout_tail'):
+                    value = str(preflight.get(key) or '').strip()
+                    if value:
+                        details.append('%s=%s' % (key, value[:180]))
+                reason += ' · ' + ' · '.join(details)
             raise ScheduleError('Tower 返回 HTTP %s：%s' % (status, reason))
         if not isinstance(data, dict):
             raise ScheduleError('Tower 返回无效记录')
@@ -147,6 +157,7 @@ def parser():
                 sub.add_argument('--overlap-policy', choices=('queue', 'skip', 'cancel_prev'))
                 sub.add_argument('--misfire-policy', choices=('run_once', 'run_latest', 'skip'))
                 if name == 'watch':
+                    sub.add_argument('--no-preflight', action='store_true')
                     for option in ('summary', 'external-ids', 'stage', 'artifact-paths', 'next-action', 'dedupe-key', 'root-run-id'):
                         sub.add_argument('--' + option)
                     sub.add_argument('--ttl', type=duration)
@@ -217,6 +228,10 @@ def watch_payload(args, data):
     config = dict(data.get('target_config') or {})
     predicate = bool(args.script_file or args.script_type or config.get('script_type') or 'script_content' in data or data.get('target_kind') == 'script_check')
     if predicate:
+        if args.no_preflight:
+            data['preflight'] = False
+        else:
+            data.setdefault('preflight', True)
         if data.get('schedule_kind') not in (None, 'interval'):
             raise ScheduleError('条件守望仅支持 --every 周期检查')
         if data.get('target_kind') not in (None, 'script_check'):
@@ -293,7 +308,7 @@ def main(argv=None):
         print(json.dumps(data, ensure_ascii=False) if args.format == 'json' else text_result(data))
         return 0
     except (ScheduleError, OSError, ValueError, TypeError) as exc:
-        print('tower-schedule: ' + str(exc)[:300], file=sys.stderr)
+        print('tower-schedule: ' + str(exc)[:900], file=sys.stderr)
         return 1
 
 

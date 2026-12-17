@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import cli_continuations
 import session_hosts
 from tatai import paths
-from tatai.core import board as core_board, dispatch, events, permissions, team_orchestrator, teams
-from tatai.core.approvals.model import ENDPOINTS
+from tatai.core import board as core_board, dispatch, events, hook_protocol, permissions, team_orchestrator, teams
+from tatai.core.approvals.model import DECISIONS, ENDPOINTS
 from tatai.hosts import origins, registry
 from tatai.storage.conn_pool import close_pooled_connections
 from tatai.storage.stores import WorktreeStore
@@ -177,7 +177,7 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.assertEqual(row['title'], 'New title')
             self.assertEqual(project.call_count, 2)
 
-    def check_single_flight(self, *, fail_leader):
+    def check_single_flight(self, *, fail_leader, write_during_build=False):
         self.add_session('ordinary')
         routes._session_list_inputs(self.server, True)
         entered, release, waiters_ready = (threading.Event() for _ in range(3))
@@ -199,11 +199,13 @@ class SessionsRoutePerfTest(unittest.TestCase):
 
         def project(*args, **kwargs):
             if not entered.is_set():
+                result = original_project(*args, **kwargs)
                 entered.set()
                 if not release.wait(10):
                     raise AssertionError('leader did not resume')
                 if fail_leader:
                     raise RuntimeError('injected projection failure')
+                return result
             return original_project(*args, **kwargs)
 
         with patch.object(routes, '_SessionsFlight', side_effect=lambda: flight_class(
@@ -216,6 +218,9 @@ class SessionsRoutePerfTest(unittest.TestCase):
                 followers = [pool.submit(self.request) for _ in range(request_count - 1)]
                 self.assertTrue(waiters_ready.wait(10))
                 self.assertEqual(builds.call_count, 1)
+                if write_during_build:
+                    with self.server.lock:
+                        self.server.sessions['ordinary']['title'] = 'New write'
             finally:
                 release.set()
             results = [follower.result(timeout=10) for follower in followers]
@@ -230,12 +235,115 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)['sessions'][0]['session_id'], 'ordinary')
             self.assertFalse(self.server._sessions_in_flight)
+            if write_during_build:
+                self.assertEqual(json.loads(body)['sessions'][0]['title'], 'ordinary')
+                self.assertFalse(self.server._sessions_cache)
+                self.assertEqual(json.loads(self.request()[2])['sessions'][0]['title'], 'New write')
 
     def test_four_concurrent_requests_share_one_projection(self):
         self.check_single_flight(fail_leader=False)
 
     def test_single_flight_leader_failure_releases_waiters(self):
         self.check_single_flight(fail_leader=True)
+
+    def test_single_flight_delivers_built_snapshot_after_a_write(self):
+        self.check_single_flight(fail_leader=False, write_during_build=True)
+
+    def test_incremental_wire_response_matches_full_projection(self):
+        self.seed_teams()
+        teams.append_ledger_entry('team-309', 'user', text='历史单模型')
+        for i in range(4000):
+            fields = {'provider': 'claude'} if i % 2 else {}
+            self.add_session(f'cold-{i}', **fields)
+        self.server.sessions['cold-0']['project_name'] = '原项目名'
+        self.server.custom_titles['cold-1'] = '自定义标题'
+        self.server.pinned_sessions = {'cold-2': 123}
+        self.server.archived_sessions['cold-3'] = time.time()
+        self.server.sessions.clear_aliases()
+        self.request()
+        cache = next(iter(self.server._session_row_caches.values()))
+        self.assertEqual(sum(sid.startswith('cold-') for sid in cache.rows), 4000)
+
+        dumps = json.dumps
+        compiled = []
+
+        def track_encoding(value, **kwargs):
+            if isinstance(value, dict) and 'session_id' in value:
+                compiled.append(value['session_id'])
+            return dumps(value, **kwargs)
+
+        self.server.sessions['team-0']['title'] = '正在执行'
+        with patch.object(routes.json, 'dumps', side_effect=track_encoding), \
+             patch.object(teams, 'ledger_stamp', wraps=teams.ledger_stamp) as ledger:
+            incremental = self.request()
+            ledger.assert_not_called()
+        self.assertEqual(len(compiled), 5, f'{len(compiled)} encodes; examples: {compiled[:15]}')
+        self.assertCountEqual(compiled, [f'team-{i}' for i in range(5)])
+        with patch.object(type(self.server), 'session_row_revisions', return_value=None), \
+             patch.dict(self.server._session_row_caches), \
+             patch.dict(self.server._sessions_cache, clear=True):
+            self.assertEqual(self.request(), incremental)
+
+        self.server.sessions['cold-0']['project_name'] = '变更项目名'
+        incremental = self.request()
+        rows = {row['session_id']: row for row in json.loads(incremental[2])['sessions']}
+        self.assertEqual(rows['cold-1']['project_name'], '变更项目名')
+        with patch.object(type(self.server), 'session_row_revisions', return_value=None), \
+             patch.dict(self.server._sessions_cache, clear=True):
+            self.assertEqual(self.request(), incremental)
+
+    def test_pending_hook_reservation_excludes_cold_rows(self):
+        self.add_session('cold-agy', provider='antigravity')
+        self.request()
+        row_cache = self.server._session_row_caches
+        self.assertIn('cold-agy', next(iter(row_cache.values())).rows)
+        registry = hook_protocol.in_flight_question_registry(self.server)
+        token = registry.reserve('cold-agy')
+        with patch.object(routes, 'content_stamp', wraps=routes.content_stamp) as stamp:
+            self.request()
+            stamp.assert_called_once()
+        self.assertNotIn('cold-agy', next(iter(row_cache.values())).rows)
+        self.assertTrue(registry.release('cold-agy', token))
+        self.request()
+        self.assertIn('cold-agy', next(iter(row_cache.values())).rows)
+
+    def test_summary_reuses_counts_and_refreshes_dependencies(self):
+        self.seed_teams()
+        for i in range(4583):
+            self.add_session(f'cold-{i}')
+        self.server.sessions.clear_aliases()
+        store = permissions.board_approvals(self.server)
+        with patch.object(summary, '_count_summary_rows', wraps=summary._count_summary_rows) as count:
+            first = summary.build_summary(self.server)
+            self.assertEqual(first['total_count'], 4893)
+            self.server.bump_event_seq()
+            self.server.remote_summary = lambda: {'sessions': 7}
+            with patch.object(core_board._TrackedSessionsMap, 'values', side_effect=AssertionError('copied sessions')):
+                second = summary.build_summary(self.server)
+            self.assertGreater(second['event_seq'], first['event_seq'])
+            self.assertEqual(second['remote']['sessions'], 7)
+            count.assert_called_once()
+
+            self.server.sessions['cold-0']['status'] = 'running'
+            self.assertEqual(summary.build_summary(self.server)['running_count'], first['running_count'] + 1)
+            self.server.sessions['cold-1']['app_unread'] = True
+            unread = summary.build_summary(self.server)['unread_count']
+            self.assertEqual(unread, first['unread_count'] + 1)
+            self.server.read_markers['cold-1'] = time.time()
+            self.assertEqual(summary.build_summary(self.server)['unread_count'], unread - 1)
+            store.open(session_id='cold-0', endpoint='codex_cli', channel='codex_app_server',
+                       kind='command', options=DECISIONS)
+            self.assertEqual(summary.build_summary(self.server)['needs_action_count'], first['needs_action_count'] + 1)
+            teams.update_team_state('team-5', final_gate_state=None)
+            self.assertEqual(summary.build_summary(self.server)['pending_count'], first['pending_count'])
+            self.server.sessions['cold-2']['provider'] = 'claude'
+            summary.build_summary(self.server)
+            waits = routes.claude_waits(self.server)
+            ticket = waits.open('cold-2', 'question', 120, detail={'questions': []})
+            self.assertEqual(summary.build_summary(self.server)['pending_count'], first['pending_count'] + 1)
+            waits.close(ticket['id'])
+            self.assertEqual(summary.build_summary(self.server)['pending_count'], first['pending_count'])
+            self.assertEqual(count.call_count, 9)
 
     def test_summary_with_310_teams_never_loads_details(self):
         self.seed_teams()

@@ -1975,16 +1975,42 @@ class FeishuService:
         source = record.get('source') or provider
         sid = record['session_id']
         ticket_id = record['ticket_id']
+        from tatai.core import hook_bridge
+        questions = record.get('q_specs') or (record.get('card_data') or {}).get('questions') or []
+        group = {'id': ticket_id, 'turn_id': record.get('turn_id'), 'questions': [
+            {**q, 'id': q.get('qid') or q.get('id') or f'q{i}',
+             'question': q.get('orig_question') or q.get('question') or ''}
+            for i, q in enumerate(questions) if isinstance(q, dict)
+        ]}
         resolved = False
-        if provider == 'claude':
-            waits = claude_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
-            if resolved:
+        if provider in ('claude', 'antigravity'):
+            waits = claude_waits(self.board) if provider == 'claude' else antigravity_waits(self.board)
+            with self.board.lock:
+                ticket = next((t for t in waits.pending(sid, 'question') if t['id'] == ticket_id), None)
+                with waits.lock:
+                    live = waits.tickets.get(ticket_id) if ticket else None
+                    if live is None or live.get('result') is not None or live.get('resolving'):
+                        return False
+                    live['resolving'] = True
+            try:
+                host_group = (claude_queue.question_group(ticket) if provider == 'claude'
+                              else antigravity_queue.question_group(ticket))
+                cleaned = {q['id']: answers_map[q['question']] for q in host_group['questions']
+                           if q['question'] in answers_map}
+                # Multi-select display titles may carry a suffix; use the original ticket text.
+                for i, q in enumerate(ticket['detail'].get('questions') or []):
+                    if q.get('question') in answers_map:
+                        cleaned[f'q{i}'] = answers_map[q['question']]
+                hook_bridge.notify_question_answered(
+                    self.board, sid, host_group, cleaned, provider=provider,
+                    delivery_channel='live_ticket', source='feishu',
+                )
                 with self.board.lock:
-                    _clear_settled_followup(self.board, sid)
-        elif provider == 'antigravity':
-            waits = antigravity_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+                    resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+            finally:
+                with self.board.lock, waits.lock:
+                    if waits.tickets.get(ticket_id) is live:
+                        live.pop('resolving', None)
             if resolved:
                 with self.board.lock:
                     _clear_settled_followup(self.board, sid)
@@ -2000,6 +2026,10 @@ class FeishuService:
                     })
                     resolved = bool(isinstance(res, dict) and res.get('ok'))
                     if resolved:
+                        hook_bridge.notify_question_answered(
+                            self.board, sid, group, answers_map, provider='codex',
+                            delivery_channel='codex_app_native', source='feishu',
+                        )
                         with self.board.lock:
                             _clear_settled_followup(self.board, sid)
                 except Exception:
@@ -2012,7 +2042,7 @@ class FeishuService:
                 try:
                     from tatai.core import hook_bridge
                     hook_bridge.answer_codex_bridge_question(
-                        self.board, sid, bridge, {'question_id': ticket_id, 'answers': answers_map},
+                        self.board, sid, bridge, {'question_id': ticket_id, 'answers': answers_map}, source='feishu',
                     )
                     resolved = True
                     with self.board.lock:
@@ -2439,6 +2469,8 @@ class FeishuService:
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
 
+            from tatai.web.handlers.worktree import deployment_records
+
             active_q_keys = set()
             active_c_keys = set()
 
@@ -2470,13 +2502,20 @@ class FeishuService:
                 team_flags = teams.runtime_flags(candidates=flag_sids)
             except Exception:
                 team_flags = None
+            all_summaries = getattr(teams, 'all_team_summaries', None)
+            team_summaries = all_summaries() if callable(all_summaries) else {}
+            has_completion = any(task.get('status') == 'completed' and
+                                 (not event_driven or task['session_id'] in c_sids) for task in sessions)
+            deploy_records = deployment_records(self.board) if has_completion else {}
             team_public_by_sid = {}
 
             def summary_for(sid):
                 if sid not in team_public_by_sid:
-                    team_public_by_sid[sid] = (
-                        _team_public(sid) if team_flags is None or sid in team_flags[0] else None
-                    )
+                    entry = team_summaries.get(sid)
+                    if team_flags is not None and sid not in team_flags[0]:
+                        team_public_by_sid[sid] = None
+                    else:
+                        team_public_by_sid[sid] = _team_public(sid, entry['public'] if entry is not None else _UNSET)
                 return team_public_by_sid[sid]
 
             for task in sessions:
@@ -2498,7 +2537,8 @@ class FeishuService:
                         log.warning('feishu stage notice scan failed for %s: %s', sid, scrub(exc, 140))
                 if not event_driven or sid in c_sids:
                     try:
-                        self._scan_task_completion(task, settings, channel, team_flags=team_flags, team_pub=team_pub)
+                        self._scan_task_completion(task, settings, channel, team_flags=team_flags, team_pub=team_pub,
+                                                   team_summaries=team_summaries, deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
             if has_observer and not event_driven:
@@ -3106,7 +3146,8 @@ class FeishuService:
                 return False
         return True
 
-    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET):
+    def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET,
+                              team_summaries=None, deploy_records=None):
         sid = task['session_id']
         try:
             from tatai.core import team_orchestrator
@@ -3116,6 +3157,11 @@ class FeishuService:
                 status = task.get('status')
         except Exception:
             status = task.get('status')
+        if status == 'completed':
+            from tatai.web.handlers.worktree import awaiting_post_deploy_report
+
+            if awaiting_post_deploy_report(self.board, sid, records=deploy_records):
+                status = 'running'
         if status == 'running':
             changed = False
             with self._state_lock:
@@ -3132,6 +3178,8 @@ class FeishuService:
 
         # Pre-coding design_confirm checkpoint: interactive confirmation card already handles the pause;
         # skip emitting a duplicate green completion card while awaiting user approval.
+        if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
+            team_pub = team_summaries[sid]['public']
         tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
         checkpoint = tpub.get('checkpoint')
         if (tpub.get('status') == 'paused_checkpoint' and isinstance(checkpoint, dict)

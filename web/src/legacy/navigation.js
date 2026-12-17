@@ -7,6 +7,7 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id);
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
   if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
@@ -140,14 +141,16 @@ function select(id,markAsRead=false,opts=null){
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
       &&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task);
-    refreshQuestions();
     if(canUseCompletedCache){
       finishCachedMessageSync();
     }else{
+      const showUnseenSync=task?.unread&&shownRevision>=0;
+      if(!showUnseenSync&&typeof showSync==='function')showSync();
       if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
-      if(typeof showSync==='function')showSync();
+      if(showUnseenSync&&typeof showSync==='function')showSync();
       refreshMessages();
     }
+    refreshQuestions();
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
       if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
@@ -222,6 +225,8 @@ function navigateToTask(id,markAsRead=true){
     if(task?.status==='completed'&&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task)){
       finishCachedMessageSync();
     }else{
+      if(task?.unread&&typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
+      if(task?.unread&&typeof showSync==='function')showSync();
       if(markAsRead&&task?.unread&&task.status==='completed')markRead(id);
       if(typeof refreshMessages==='function')refreshMessages();
     }

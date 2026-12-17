@@ -225,6 +225,7 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
         teams.all_team_summaries()
         execute = _PooledConnectionProxy.execute
         with patch.object(teams, 'team_summary_info', wraps=teams.team_summary_info) as lookup, \
+             patch.object(teams, 'all_team_summaries', wraps=teams.all_team_summaries) as snapshots, \
              patch.object(teams, 'active_team_session_ids', wraps=teams.active_team_session_ids) as active, \
              patch.object(teams, 'get_team_session') as heavy, \
              patch.object(teams.copy, 'deepcopy', wraps=teams.copy.deepcopy) as deep_copy, \
@@ -234,9 +235,8 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
                 service.scan_once()
                 self.assertEqual(active.call_count, i + 1)
                 self.assertEqual(load.call_args.args[0], self.active)
-                self.assertEqual(Counter(call.args[0] for call in lookup.call_args_list), dict.fromkeys(self.active, 1))
-                self.assertTrue(all(call.kwargs == {'copy_result': False} for call in lookup.call_args_list))
-                lookup.reset_mock()
+                self.assertEqual(snapshots.call_count, i + 1)
+            lookup.assert_not_called()
             heavy.assert_not_called()
             deep_copy.assert_not_called()
             sql.assert_not_called()
@@ -267,8 +267,7 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
             board.sessions[dirty_only].update(created_at=self.now + 1, updated_at=self.now + 1)
             notify(dirty_only, 'completed')
             service.scan_once()
-            self.assertEqual(Counter(call.args[0] for call in lookup.call_args_list),
-                             dict.fromkeys(self.active | {dirty_only}, 1))
+            lookup.assert_not_called()
             by_kind = Counter(notice.kind for notice, _ in delivered)
             self.assertEqual(by_kind, {'completion': 2, 'confirmation': 1, 'question': 1, 'text': 1})
             self.assertEqual(next(notice.data['summary'] for notice, _ in delivered if notice.kind == 'confirmation'), '飞书方案')
@@ -283,9 +282,8 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
                 'kind': 'design_confirm_dismissed', 'checkpoint_id': 'design-1',
             })
             notify(checkpoint, 'completed')
-            lookup.reset_mock()
             service.scan_once()
-            self.assertEqual(sum(call.args[0] == checkpoint for call in lookup.call_args_list), 1)
+            lookup.assert_not_called()
             self.assertEqual(len(delivered), 5)
             self.assertEqual([notice.data['state'] for _, notice in updated if notice.kind == 'confirmation'], ['cancelled'])
             heavy.assert_not_called()
@@ -318,3 +316,4 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
             self.assertGreater(teams._sessions_revision(ext), before)
         self.assertEqual(teams.all_team_summaries()[self.sids[0]]['public']['status'], 'idle')
         self.assertGreater(teams.team_summaries_revision(), revision)
+        self.assertNotIn(self.sids[0], teams.active_team_session_ids())

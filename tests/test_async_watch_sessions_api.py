@@ -46,7 +46,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         by_sid = {row['session_id']: row for row in rows}
         self.assertNotIn('async_watches', by_sid[other_sid])
         watch = by_sid[SID]['async_watches'][0]
-        self.assertEqual(set(watch), set('job_id name status mode summary external_ids stage root_run_id check_count wakeup_count chain_wakeups max_wakeups interval_seconds next_run_at expires_at last_check_at last_check_excerpt paused_reason paused_by'.split()))
+        self.assertEqual(set(watch), set('job_id name status mode summary external_ids stage root_run_id check_count wakeup_count chain_wakeups max_wakeups interval_seconds next_run_at expires_at last_check_at last_check_excerpt paused_reason paused_by last_error consecutive_failures'.split()))
         self.assertEqual((watch['job_id'], watch['status'], watch['mode'], watch['check_count']),
                          (job['job_id'], 'active', 'relay', 1))
         self.assertEqual(watch['external_ids'], ['query-1'])
@@ -56,6 +56,21 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         paused = next(row for row in rows if row['session_id'] == SID)['async_watches'][0]
         self.assertEqual((paused['status'], paused['paused_reason'], paused['paused_by']),
                          ('paused', '用户追问', 'user_followup'))
+
+    def test_probe_error_fields_exposed_and_bounded(self):
+        job = self.watch()
+        with schedule_store._connection(write=True) as conn:
+            conn.execute("UPDATE schedule_jobs SET status='paused_error', enabled=0, last_error=?, consecutive_failures=3 WHERE job_id=?",
+                         ('SyntaxError:' + 'x' * 300, job['job_id']))
+        _, _, rows = self.sessions()
+        watch = next(row for row in rows if row['session_id'] == SID)['async_watches'][0]
+        self.assertEqual(watch['status'], 'paused_error')
+        self.assertEqual(watch['consecutive_failures'], 3)
+        self.assertEqual(len(watch['last_error']), 240)
+        self.assertTrue(watch['last_error'].startswith('SyntaxError:'))
+        empty = routes._serialize_session_watch({})
+        self.assertIsNone(empty['last_error'])
+        self.assertEqual(empty['consecutive_failures'], 0)
 
     def test_share_guest_never_queries_or_exposes_watches(self):
         self.watch()

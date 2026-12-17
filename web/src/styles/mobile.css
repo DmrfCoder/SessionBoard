@@ -186,6 +186,7 @@
   }
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="running"]::before{background:var(--status-run)}
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="failed"]::before{background:var(--status-err)}
+  #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="watching"]::before,
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="paused"]::before{background:var(--status-ask)}
 
   #shell.mobile-detail.mobile-chrome-ready #detail-head:not(.is-editing-title){
@@ -196,7 +197,7 @@
   #shell.mobile-detail #mobile-aux-toggle,#shell.mobile-detail #mobile-header-collapse{min-height:34px;flex:none}
   #shell.mobile-detail #mobile-header-collapse{background:transparent}
   #shell.mobile-detail #detail-head.is-editing-title .mobile-only-ctrl,
-  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-context-usage,.detail-actions),
+  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-watches,#detail-context-usage,.detail-actions),
   #shell.mobile-detail.mobile-header-collapsed #detail-head,
   #shell.mobile-detail:not(.mobile-header-collapsed) #mobile-header-restore,
   #shell.mobile-detail:has(#detail-head[hidden]) #mobile-header-restore{display:none}

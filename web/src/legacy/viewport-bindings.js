@@ -95,13 +95,16 @@ function refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlock
 
   const flow=mobileChromeVisible('team-flow-bar');
   const acceptance=mobileChromeVisible('team-acceptance-bar');
+  const watches=mobileChromeVisible('detail-watches');
   const passed=acceptance?.querySelector('.team-acceptance-count.is-pass')?.textContent.match(/\d+\/\d+/)?.[0];
   const fuse=mobileChromeVisible('team-gate-ruling-bar')||flow?.querySelector('.gate-fuse_warning');
   const flowTone=flow?.dataset.tone;
   const flowLabel=fuse?'熔断':({running:'编排中',paused:'编排暂停',failed:'编排异常'})[flowTone]||'编排';
-  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ')
+  const watchActive=!!watches?.querySelector?.('.async-watch-tag[data-tone="watching"]');
+  const watchLabel=watches?(watchActive?'守望中':'守望已暂停'):'';
+  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):'',watchLabel].filter(Boolean).join(' · ')
     ||(collapsibleWorktree?(worktreeBlocked?'隔离受阻':'隔离'):'');
-  const tone=fuse?'failed':flowTone||(worktreeBlocked?'paused':'');
+  const tone=fuse?'failed':flowTone||(watches?(watchActive?'watching':'paused'):(worktreeBlocked?'paused':''));
   updateMobileChromeButton(aux,summary||'信息',tone);
   updateMobileChromeButton($('mobile-header-restore'),summary||'展开顶栏',tone);
 
@@ -151,6 +154,30 @@ function wideWorktreeSummary(worktree,blocked){
   const checkout=worktree.querySelector('.worktree-main-readonly')?'主仓只读':!branch?'主仓状态':branch.classList.contains('worktree-badge-readonly')?'外部 Worktree':'隔离';
   return [[label||checkout,branchText].filter(Boolean).join(' · '),tone,
     [branch?.title,commitBlocked?label:deployText||blockedMerge?.textContent.trim()||merge?.textContent.trim()].filter(Boolean).join(' · ')]
+}
+
+function wideWatchesSummary(watches){
+  if(!watches)return [];
+  const cards=Array.from(watches.querySelectorAll('.detail-watch-card'));
+  if(!cards.length)return ['守望中','watching','异步守望'];
+  let active=0,paused=0,errored=0;
+  const names=[];
+  for(const card of cards){
+    const name=card.querySelector?.('strong')?.textContent?.trim();
+    if(name)names.push(name);
+    if(card.querySelector?.('.async-watch-tag[data-tone="error"]'))errored++;
+    else if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
+    else paused++
+  }
+  const tone=errored?'failed':active?'watching':'paused';
+  if(cards.length===1){
+    const status=errored?'守望异常':active?'守望中':'守望已暂停';
+    const progress=cards[0].querySelector?.('.async-watch-progress')?.textContent?.trim()||'';
+    const name=names[0]||'';
+    return [[status,progress||name].filter(Boolean).join(' · '),tone,[status,name,progress].filter(Boolean).join(' · ')]
+  }
+  const label=errored?(active?`守望异常 ${errored} · 守望中 ${active}`:`守望异常 · ${cards.length} 项`):active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
+  return [label,tone,[label,names.join(' / ')].filter(Boolean).join(' · ')]
 }
 
 function setupCollapsibleChrome(){
@@ -205,12 +232,12 @@ function setupCollapsibleChrome(){
   }
 
   function mountWide(){
-    wideToggle=button('detail-info-bar','','worktree-detail team-flow-bar team-acceptance-bar','⌄',()=>{
+    wideToggle=button('detail-info-bar','','worktree-detail team-flow-bar team-acceptance-bar detail-watches','⌄',()=>{
       setWideInfoOpen(!shell.classList.contains('wide-info-open'))
     },'detail-info-bar wide-only-ctrl');
     const summary=wideToggle.firstElementChild;
     summary.className='detail-info-summary';
-    wideBadges=['worktree','flow','acceptance'].map(kind=>{
+    wideBadges=['worktree','flow','acceptance','watches'].map(kind=>{
       const badge=document.createElement('span');
       badge.className='detail-info-badge detail-info-'+kind;
       summary.append(badge);
@@ -219,7 +246,7 @@ function setupCollapsibleChrome(){
     wideAction=document.createElement('span');
     wideAction.className='detail-info-action';
     wideToggle.insertBefore(wideAction,wideToggle.children[1]);
-    detail.insertBefore(wideToggle,$('worktree-detail')||head.nextElementSibling||null);
+    detail.insertBefore(wideToggle,$('detail-watches')||$('worktree-detail')||head.nextElementSibling||null);
     shell.classList.add('wide-chrome-ready')
   }
 
@@ -227,7 +254,8 @@ function setupCollapsibleChrome(){
     if(!wideToggle)mountWide();
     const flow=mobileChromeVisible('team-flow-bar');
     const acceptance=mobileChromeVisible('team-acceptance-bar');
-    wideToggle.hidden=head.hidden||!(collapsibleWorktree||flow||acceptance);
+    const watches=mobileChromeVisible('detail-watches');
+    wideToggle.hidden=head.hidden||!(collapsibleWorktree||flow||acceptance||watches);
     if(wideToggle.hidden||sessionKey!==wideSessionKey)setWideInfoOpen(false);
     wideSessionKey=sessionKey;
     if(wideToggle.hidden)return;
@@ -240,7 +268,8 @@ function setupCollapsibleChrome(){
     const acceptanceLabel=[acceptance?.querySelector('.team-acceptance-title')?.textContent.trim()||'验收清单',count].filter(Boolean).join(' · ');
     const summaries=[wideWorktreeSummary(collapsibleWorktree,worktreeBlocked),
       flow?[[flowLabel,...flowMetrics].filter(Boolean).join(' · '),flow.dataset.tone]:[],
-      acceptance?[acceptanceLabel,acceptance.querySelector('.team-acceptance-count.is-fail')?'failed':'']:[]];
+      acceptance?[acceptanceLabel,acceptance.querySelector('.team-acceptance-count.is-fail')?'failed':'']:[],
+      wideWatchesSummary(watches)];
     for(const [i,[label='',tone='',title='']] of summaries.entries()){
       const badge=wideBadges[i];
       badge.hidden=!label;
@@ -282,6 +311,10 @@ function setupCollapsibleChrome(){
       if(wide.matches)attributeFilter.push('class','role','title');
       observer.observe(worktree,{childList:true,subtree:true,characterData:wide.matches,attributes:true,attributeFilter})
     }
+    const watches=$('detail-watches');
+    if(watches){
+      observer.observe(watches,{childList:true,subtree:true,characterData:wide.matches,attributes:true,attributeFilter:['hidden','data-tone']})
+    }
     if(mobile.matches){
       observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
       const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
@@ -314,7 +347,7 @@ function setupCollapsibleChrome(){
     return el
   }
   function mountMobile(){
-    const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
+    const aux=button('mobile-aux-toggle','','detail-context-usage detail-watches team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
       setMobileAuxOpen(!shell.classList.contains('mobile-aux-open'))
     });
     const hideHead=button('mobile-header-collapse','收起顶栏','detail-head','⌃',()=>{

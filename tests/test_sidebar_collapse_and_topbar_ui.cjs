@@ -254,15 +254,15 @@ if (require.main === module) {
     assert.equal(shell.classList.contains(collapsedClass), false);
   });
 
-  test('wide details combine live Worktree, deployment, team flow and acceptance in one disclosure', () => {
+  test('wide details combine live Worktree, deployment, team flow, acceptance and async watches in one disclosure', () => {
     const {scope, shell, detail, detailId, nodes, add, worktree, mutate, deliver} = fixture({mobile: false, staticWorktree: true});
     const toggle = nodes.get('detail-info-bar');
     const [summary, action, glyph] = toggle.children;
-    const [checkout, flowLabel, acceptanceLabel] = summary.children;
+    const [checkout, flowLabel, acceptanceLabel, watchesLabel] = summary.children;
     assert.equal(toggle.hidden, true, 'ordinary session occupies no topbar space');
     assert.equal(toggle.nextElementSibling, worktree);
     assert.equal(toggle.type, 'button');
-    assert.equal(toggle.getAttribute('aria-controls'), 'worktree-detail team-flow-bar team-acceptance-bar');
+    assert.equal(toggle.getAttribute('aria-controls'), 'worktree-detail team-flow-bar team-acceptance-bar detail-watches');
     assert.equal(toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(glyph.getAttribute('aria-hidden'), 'true');
     assert.equal(action.textContent, '展开详情');
@@ -290,6 +290,16 @@ if (require.main === module) {
     const count = add(acceptance, 'test-count');
     count.textContent = '2/3 通过';
     acceptance.matchesForTest = {'.team-acceptance-count': count};
+    const watches = add(detail, 'detail-watches');
+    const watchCard = {
+      querySelector(selector) {
+        if (selector === 'strong') return {textContent: 'vivo真机复验终态守望'};
+        if (selector === '.async-watch-tag[data-tone="watching"]') return {textContent: '守望中'};
+        if (selector === '.async-watch-progress') return {textContent: '每 2 分钟检查 · 已查 2 次 · 唤醒 0/6 · 距超时 3h 56m'};
+        return null;
+      }
+    };
+    watches.matchesForTest = {'.detail-watch-card': [watchCard]};
     mutate(detail, 'childList');
     assert.equal(toggle.hidden, false);
     assert.equal(shell.classList.contains('wide-info-open'), false);
@@ -302,7 +312,11 @@ if (require.main === module) {
     assert.equal(flowLabel.textContent, '本轮协同已完成 · 共流转 3 棒 · 终验已通过 · 共 4k · 17s');
     assert.equal(flowLabel.dataset.tone, 'done');
     assert.equal(acceptanceLabel.textContent, '验收清单 · 2/3 通过');
-    assert.ok([worktree, flow, acceptance].every(item => item.parentElement === detail));
+    assert.equal(watchesLabel.hidden, false);
+    assert.equal(watchesLabel.textContent, '守望中 · 每 2 分钟检查 · 已查 2 次 · 唤醒 0/6 · 距超时 3h 56m');
+    assert.equal(watchesLabel.dataset.tone, 'watching');
+    assert.match(watchesLabel.title, /vivo真机复验终态守望/);
+    assert.ok([worktree, flow, acceptance, watches].every(item => item.parentElement === detail));
 
     toggle.click();
     assert.ok(shell.classList.contains('wide-info-open'));
@@ -339,6 +353,39 @@ if (require.main === module) {
     }
     for (const item of [worktree, flow, acceptance]) item.hidden = true;
     mutate(acceptance, 'attributes', 'hidden');
+    assert.equal(toggle.hidden, false, 'standalone async watch keeps disclosure bar visible and collapsed');
+    assert.equal(shell.classList.contains('wide-info-open'), false);
+    const pausedCard = {
+      querySelector(selector) {
+        if (selector === 'strong') return {textContent: '次要守望'};
+        if (selector === '.async-watch-progress') return {textContent: '已查 1 次'};
+        return null;
+      }
+    };
+    watches.matchesForTest = {'.detail-watch-card': [watchCard, pausedCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望中 1 · 已暂停 1');
+    assert.equal(watchesLabel.dataset.tone, 'watching');
+    watches.matchesForTest = {'.detail-watch-card': [pausedCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望已暂停 · 已查 1 次');
+    assert.equal(watchesLabel.dataset.tone, 'paused');
+    const errorCard = {querySelector(selector) {
+      if (selector === 'strong') return {textContent: '异常守望'};
+      if (selector === '.async-watch-tag[data-tone="error"]') return {};
+      if (selector === '.async-watch-progress') return {textContent: '已查 3 次'};
+      return null;
+    }};
+    watches.matchesForTest = {'.detail-watch-card': [errorCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望异常 · 已查 3 次');
+    assert.equal(watchesLabel.dataset.tone, 'failed');
+    watches.matchesForTest = {'.detail-watch-card': [errorCard, watchCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望异常 1 · 守望中 1');
+    assert.equal(watchesLabel.dataset.tone, 'failed');
+    watches.hidden = true;
+    mutate(watches, 'attributes', 'hidden');
     assert.equal(toggle.hidden, true);
   });
 
@@ -372,7 +419,7 @@ if (require.main === module) {
     assert.match(css('mobile'), /@media\(max-width:760px\)\{\s*#shell :is\(#sidebar-collapse-btn,#sidebar-expand-btn,#sidebar-empty-expand-btn\)\{display:none\}/);
     const wide = css('ui-polish');
     const ordinary = '#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"])';
-    assert.ok(wide.includes(`:not(.wide-info-open) .detail>:is(#team-flow-bar,#team-acceptance-bar,${ordinary}){display:none}`));
+    assert.ok(wide.includes(`:not(.wide-info-open) .detail>:is(#detail-watches,#team-flow-bar,#team-acceptance-bar,${ordinary}){display:none}`));
     assert.ok(wide.includes(`.wide-info-open ${ordinary}{max-height:min(45dvh,340px);overflow-y:auto}`));
     assert.doesNotMatch(wide, /wide-chrome-ready[^{}]*#chat-search-bar\{[^}]*display:none/);
     assert.match(wide, /#detail-info-bar\[aria-expanded="true"\] \.mobile-chrome-icon\{transform:rotate\(180deg\)\}/);

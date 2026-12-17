@@ -16,6 +16,7 @@ from confirmation_gate import finish_board_restatement, pending_board_request
 import observed_sessions
 import session_hosts
 
+from tatai.core import hook_protocol
 from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.app import (
@@ -477,6 +478,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
 
         # Snapshot per-session flags once under board.lock before performing any file I/O.
         pre_snap = {}
+        inflight = hook_protocol.in_flight_question_registry(board)
         with board.lock:
             waits = antigravity_waits(board)
             for _item, _native_id, sid in registered:
@@ -547,7 +549,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     or ((cur_status == 'running' or item.get('running') or active_cli_bridge) and not active_hook and not active_cli_bridge)
                     or (answered_step is not None)
                 )
-                if needs_pq:
+                if needs_pq and inflight.get(sid) is None:
                     precomputed_pq[sid] = antigravity_sessions.pending_desktop_question(tpath)
             if (is_team_worker or archive_worker_launch) and not item.get('archived'):
                 with board.lock:
@@ -556,6 +558,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if (not current.get('desktop_awaiting_question') and not precomputed_pq.get(sid)
                             and not waits_now.pending(sid, 'question')
                             and not waits_now.pending(sid, 'permission')
+                            and inflight.get(sid) is None
                             and not active_antigravity_desktop_takeover(board, sid)):
                         archive_candidates.append((native_id, True))
             if cur_status == 'completed' and (item.get('running') or active_cli_bridge) and 'tail_is_final_answer' not in item:
@@ -643,7 +646,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                             view_markers.append((root_sid, view_at))
                     continue
                 waits = antigravity_waits(board)
-                active_hook = bool(waits.pending(sid, 'question'))
+                question_in_flight = inflight.get(sid) is not None
+                active_hook = question_in_flight or bool(waits.pending(sid, 'question'))
                 fstate = board.followups.get(sid) or {}
                 is_sidecar_f = fstate.get('transport') == 'app_sidecar'
                 sidecar_starting = is_sidecar_f and fstate.get('status') in {'starting', 'waiting_relay'}
@@ -764,7 +768,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 streaks = _idle_streaks(board)
                 pending_question = precomputed_pq.get(sid)
                 unanswered_question = (
-                    pending_question and pending_question['step_index'] != current.get('answered_desktop_question_step')
+                    not active_hook and pending_question
+                    and pending_question['step_index'] != current.get('answered_desktop_question_step')
                     and sid not in antigravity_stops(board)
                 )
                 idle_verified = bool(
@@ -921,7 +926,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                             else:
                                 current.pop('desktop_awaiting_question', None)
                             changed = True
-                    elif active_cli_bridge and current.get('desktop_awaiting_question'):
+                    elif (active_hook or active_cli_bridge) and current.get('desktop_awaiting_question'):
                         current.pop('desktop_awaiting_question', None)
                         changed = True
                 else:

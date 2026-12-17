@@ -16,7 +16,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import teams
+from tatai.core import hook_protocol, teams
 from tatai.core.followup_state import (
     _is_cli_runner, _set_followup_state, pending_cli_followups, persist_queued_cli_followups,
     pop_next_cli_followup, queued_followups_list, session_busy,
@@ -34,6 +34,37 @@ from tatai.hosts.codex.turns import launch_codex_followup
 from tatai.hosts.codex.watch import retry_waiting_followups
 from tatai.hosts.origins import resolve_session_origin
 from tatai.hosts import registry as host_registry
+
+
+def register_followup_intent(board, session_id, spec, delivered_prompt):
+    """Register a prepared dispatch after its final queue and workspace wrapping."""
+    internal = spec.get('internal_worktree_task') or spec.get('internal_team_step')
+    raw_text = spec.get('intent_text', spec.get('clean_prompt'))
+    if raw_text is None:
+        raw_text = editable_prompt(delivered_prompt)
+    return hook_protocol.register_dispatch_intent(
+        board, request_id=spec.get('request_id'), session_id=session_id,
+        raw_text=raw_text,
+        delivered_prompt=delivered_prompt,
+        input_kind=spec.get('input_kind', 'system' if internal else 'human'),
+        source=spec.get('intent_source', 'board'), provider=spec['provider'],
+        has_images=bool(spec.get('image_paths')), quote_present=spec.get('quote') is not None,
+        team_meta=spec.get('team_meta'), question_reply=spec.get('question_reply'),
+    )
+
+
+def cli_dispatch_prompt(board, provider, session_id, prompt, request_id):
+    # Host launchers may prepend a handoff after registration. Keep an exact
+    # correlation ID inside that handoff; plain CLI prompts use the fingerprint.
+    leading_id = hook_protocol.extract_leading_request_id(prompt)
+    if leading_id == request_id:
+        return prompt
+    _, previous = hook_protocol.resolve_user_input(
+        board, {'provider': provider, 'cli_runner': True}, host_root=session_id, raw_prompt_text=prompt,
+    )
+    if provider == 'antigravity' or leading_id or cli_continuations.get(session_id) or previous:
+        return f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
+    return prompt
 
 
 def mark_awaiting_confirmation(session_id, restatement=''):
@@ -102,6 +133,7 @@ def resolve_session_confirmation(
             if not task or task.get('status') != 'completed' or not state or not state.get('confirmation_pending'):
                 cancel_board_request(session_id)
                 return 409, {'error': '任务状态已变化，请稍后重试'}
+            clean_prompt = state.get('intent_text', state.get('original_prompt', editable_prompt(original)))
             from trae_native_bridge import TraeNativeBridge
             bridge = TraeNativeBridge(
                 session_id,
@@ -124,6 +156,9 @@ def resolve_session_confirmation(
                 updated_at=time.time(),
             )
             board.record_followup_request(session_id, execution_request_id)
+        register_followup_intent(board, session_id, {
+            'provider': owner_provider, 'request_id': execution_request_id, 'clean_prompt': clean_prompt,
+        }, request_prompt)
         bridge.start()
         _bump_board_events(board)
         return 202, {'ok': True, 'decision': 'confirm'}
@@ -135,6 +170,7 @@ def resolve_session_confirmation(
             cancel_board_request(session_id)
             return 409, {'error': '任务状态已变化，请稍后重试'}
         task_snap = dict(task)
+        clean_prompt = state.get('intent_text', state.get('original_prompt', editable_prompt(original)))
         agy_hint = getattr(board, 'antigravity_transcripts', {}).get(session_id) if owner_provider == 'antigravity' else None
         saved_model = state.get('model')
         saved_effort = state.get('effort')
@@ -168,7 +204,7 @@ def resolve_session_confirmation(
                 'request_id': execution_request_id,
                 'prompt': envelope,
                 'raw_prompt': request_prompt,
-                'clean_prompt': editable_prompt(request_prompt),
+                'clean_prompt': clean_prompt,
                 'model': None,
                 'effort': None,
                 'stage': 'executing',
@@ -179,7 +215,7 @@ def resolve_session_confirmation(
                 'provider': owner_provider,
                 'request_id': execution_request_id,
                 'prompt': request_prompt,
-                'clean_prompt': editable_prompt(request_prompt),
+                'clean_prompt': clean_prompt,
                 'model': saved_model,
                 'effort': saved_effort,
                 'stage': 'executing',
@@ -277,13 +313,15 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     )
 
     continuation = spec.get('internal_worktree_task') == 'post_deploy_continue'
-    record = bound_worktree(board, session_id)
+    reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
+    record = bound_worktree(board, session_id, include_inactive=True) if reporting else bound_worktree(board, session_id)
     if continuation and (not record or not record['managed_by_tower']
                          or record['worktree_path'] == record['repo_root']):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
     if not record:
         if main_readonly_root(board, session_id):
             spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
+        register_followup_intent(board, session_id, spec, spec['prompt'])
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt'], keep_worktree_context=True) or ''
@@ -291,11 +329,13 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     internal = bool((spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
                     or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'
                     or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'} or spec.get('workflow_read_only'))
-    prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
+    prompt = antigravity_queue.delivery_text(raw if reporting else antigravity_worktree_prompt(raw, record), request_id)
+    register_followup_intent(board, session_id, spec, prompt)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
-        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                request_id=request_id, **({'continuation': True} if continuation else {}))
+        if not reporting:
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                    request_id=request_id, **({'continuation': True} if continuation else {}))
         return result
 
     # The App sender resolves the project ID from cwd. Keep the real session
@@ -320,8 +360,9 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
                 'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
             ) if spec.get(key)},
         })
-        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                request_id=request_id, **({'continuation': True} if continuation else {}))
+        if not reporting:
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                    request_id=request_id, **({'continuation': True} if continuation else {}))
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
         board, job_id=job_id, session_id=session_id, native_session_id=native,
@@ -436,7 +477,8 @@ def launch_cli_followup_spec(board, session_id, spec):
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
 
     with worktree_gc_admission(board, session_id):
-        restore_cleaned_worktree_cwd(board, session_id)
+        if spec.get('internal_worktree_task') != 'post_deploy_report':
+            restore_cleaned_worktree_cwd(board, session_id)
         return _launch_cli_followup_spec(board, session_id, spec)
 
 
@@ -449,7 +491,9 @@ def _launch_cli_followup_spec(board, session_id, spec):
     effort = spec.get('effort')
     stage = spec.get('stage')
     guest_tool_policy = spec.get('guest_tool_policy')
-    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or bool(spec.get('workflow_read_only'))
+    reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
+    workflow_read_only = reporting or bool(spec.get('workflow_read_only'))
+    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or workflow_read_only
     continuation = spec.get('internal_worktree_task') == 'post_deploy_continue'
     internal = bool(read_only or guest_tool_policy == 'owner_approval'
                     or (spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
@@ -473,23 +517,31 @@ def _launch_cli_followup_spec(board, session_id, spec):
     def readonly_denial(_sid, _native, tool, tool_input):
         return evaluate_main_readonly_guard(tool, tool_input, repo_root=readonly_root)['reason']
 
-    record = bound_worktree(board, session_id)
+    record = bound_worktree(board, session_id, include_inactive=True) if reporting else bound_worktree(board, session_id)
     if continuation and (not record or not record['managed_by_tower'] or readonly_root
                          or record['worktree_path'] == record['repo_root']):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
     cwd = readonly_root or (record['worktree_path'] if record else task.get('cwd'))
-    prompt = worktree_deploy_prompt(prompt, record)
+    if reporting:
+        if record and not Path(record['worktree_path']).is_dir():
+            cwd = record['repo_root']
+    else:
+        prompt = worktree_deploy_prompt(prompt, record)
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)
     armed_at_admission = False
-    if record:
+    if record and not reporting:
         with board.lock:
             followup = board.followups.get(session_id) or {}
             if internal or (followup.get('client_request_id') == request_id and followup.get('status') == 'starting'):
                 arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
                                         request_id=request_id, **({'continuation': True} if continuation else {}))
                 armed_at_admission = True
+
+    if provider in {'codex', 'claude', 'antigravity'}:
+        prompt = cli_dispatch_prompt(board, provider, session_id, prompt, request_id)
+        register_followup_intent(board, session_id, spec, prompt)
 
     if provider == 'codex':
         runner = launch_codex_followup(
@@ -501,19 +553,19 @@ def _launch_cli_followup_spec(board, session_id, spec):
         runner = launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            guest_tool_policy=guest_tool_policy, workflow_read_only=workflow_read_only,
             read_only_shell=vet_main_tools, read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     elif provider == 'antigravity':
         runner = launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')),
+            guest_tool_policy=guest_tool_policy, workflow_read_only=workflow_read_only,
             read_only_tool_denial=readonly_denial if vet_main_tools else None)
 
     else:
         raise ValueError(f'unsupported CLI continuation provider: {provider}')
-    if record and not armed_at_admission:
+    if record and not reporting and not armed_at_admission:
         arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
                                 request_id=request_id, **({'continuation': True} if continuation else {}))
     return runner
@@ -525,7 +577,7 @@ class WorktreeFollowupBusy(RuntimeError):
 
 def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_kind='resolve_conflict'):
     """Run an internal Worktree turn through the session's existing host transport."""
-    continuing = task_kind == 'post_deploy_continue'
+    reporting = task_kind == 'post_deploy_report'
     reservation = None
     with board.lock:
         task = dict(board.sessions.get(sid) or {})
@@ -533,7 +585,7 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
         if not task:
             raise RuntimeError('任务未被看板收录')
         provider = task.get('provider') or 'codex'
-        if continuing:
+        if reporting or task_kind == 'post_deploy_continue':
             if session_busy(board, sid):
                 raise WorktreeFollowupBusy('当前会话正在执行或等待继续')
             previous = board.followups.get(sid)
@@ -546,6 +598,8 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
             board.followups[sid] = reservation
     spec = {'provider': provider, 'request_id': request_id, 'prompt': prompt, 'clean_prompt': prompt,
             'internal_worktree_task': task_kind}
+    if reporting:
+        spec['workflow_read_only'] = True
     try:
         if provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app':
             return dispatch_antigravity_sidecar_followup(board, sid, spec)
@@ -568,6 +622,7 @@ def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
 def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
     """Start a ready team queue head under board.lock, preserving it if admission races."""
     from tatai.core import team_orchestrator
+    from tatai.web.handlers.followups import refresh_followup_watch_context
 
     if team_orchestrator.is_team_run_active(sid):
         return
@@ -591,8 +646,9 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
         if head.get('provider') == 'team' and not head.get('team_turn'):
             # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
             prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
+        spec = refresh_followup_watch_context(board, sid, dict(head, prompt=prompt), is_team=True)
         team_orchestrator.start_team_turn(
-            board, sid, prompt=prompt, display_text=head.get('clean_prompt'),
+            board, sid, prompt=spec['prompt'], display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
         )
@@ -608,6 +664,8 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
 
 def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
     """Start ready queue heads. A send_now pair identifies a manually selected session and request."""
+    from tatai.web.handlers.followups import refresh_followup_watch_context
+
     ready = []
     with board.lock:
         dispatching = getattr(board, '_dispatching_cli_followups', None)
@@ -653,6 +711,7 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
             persist_queued_cli_followups(board)
     for sid, spec in ready:
         try:
+            spec = refresh_followup_watch_context(board, sid, spec)
             use_sidecar = spec.get('transport') == 'app_sidecar'
             if use_sidecar:
                 with board.lock:

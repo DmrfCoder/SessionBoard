@@ -31,7 +31,9 @@ description: 创建和管理 Tower 原生定时任务与有界异步守望，释
 
 已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望默认 4 小时 TTL、6 次模型唤醒预算，链路共享预算不得绕过；TTL 硬上限 24 小时，命中或到期触发一次收口唤醒即自毁。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
 
-推荐条件守望（脚本退出码 0 表示已有作业全部就绪；未就绪用非零退出码）：
+推荐条件守望：退出码 `0` 表示就绪并唤醒；`1` 表示健康等待，建议向 stdout 输出简短心跳；`>=2` 或 stderr 中的致命执行/传输报错表示探针失败。连续失败默认 3 次熔断为 `paused_error`，并按剩余预算诊断唤醒一次。
+
+条件模式默认做语法校验与单次试跑预检，失败或已就绪会拒绝注册；确需跳过试跑可传 `--no-preflight`（静态语法校验仍保留）。严禁吞掉子进程 `stderr`：使用 `capture_output=True` 时须读取并透传至 `sys.stderr`，避免将执行故障误报为等待。
 
 ```sh
 watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交查询" --external-ids "3047674,3047679" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "复用已有查询 ID 拉取结果并汇总，禁止重提 SQL" --dedupe-key query-result --ttl 4h --max-wakeups 6
@@ -47,4 +49,4 @@ watch --name "查询结果复查" --session-id <UUID> --summary "复查已有查
 
 自动继承 `TOWER_SCHEDULE_ROOT_RUN_ID`、`TOWER_SCHEDULE_SPAWN_DEPTH`、`TOWER_SCHEDULE_JOB_ID`、`TOWER_SCHEDULE_RUN_ID`；环境因果链根优先于显式根标识，不得用新根逃逸预算。可用 `list --job-kind async_watch --root-run-id <root_run_id>` 查看链路。
 
-人工追问或停止会自动暂停关联守望。本轮收到 `<tower-async-watch-paused>` 后，模型必须结合用户意图确认是 `delete <job_id>` 注销还是 `resume <job_id>` 恢复，不得静默恢复或遗留多余唤醒；确认处理后执行并检查回执。
+普通人工追问不会自动暂停活跃守望，入口会附带 `<tower-async-watch-status>` 活跃守望快照交由主模型自主决策：与守望对应的外部作业无关、仅提问讨论或只需了解现状时不要修改守望；若本轮将提前执行守望后续动作、提前收尾或取消/替换对应外部作业，须先调用 `delete <job_id>` 注销守望（仅中途干预且后续仍需继续等待时用 `pause <job_id>` 暂停，已暂停且确认需续等时用 `resume <job_id>` 恢复）并核对回执；多 Agent 协同由主控在派单第一步统筹落实。暂停或注销会自动作废尚未投递的排队唤醒并退回未消耗的唤醒预算。仅手动点击「停止」按钮会由入口直接暂停关联守望并作废排队唤醒。

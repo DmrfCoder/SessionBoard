@@ -553,7 +553,15 @@ def write_json_atomic(path, value, *, sort_keys=False, indent=None, trailing_new
 def observed_domain_revision(data_dir):
     """Read the observed table's cross-process generation without acquiring a writer."""
     if not db_path(data_dir).exists():
-        return 0
+        return None
     with open_db(data_dir, readonly=True) as conn:
         row = conn.execute("SELECT value_json FROM runtime_kv WHERE key='__observed_rev__'").fetchone()
-        return int(row[0]) if row else 0
+        if row:
+            return int(row[0])
+        # Until the first observed write, the triggers are the only indication
+        # that this database can provide a trustworthy domain revision.
+        installed = conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND "
+            "name IN ('observed_domain_insert', 'observed_domain_update', 'observed_domain_delete')",
+        ).fetchone()[0]
+        return 0 if installed == len(OBSERVED_DOMAIN_TRIGGERS) else None

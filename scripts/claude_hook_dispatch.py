@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 import session_hosts
+from tatai.core.hook_protocol import bounded_tool_response
 
 EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
                     'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SubagentStop',
@@ -69,11 +70,13 @@ def normalize(raw):
         'turn_id': _text(raw.get('turn_id'), 100),
         'model': _text(raw.get('model'), 150),
         'prompt': prompt,
+        'protocol_prompt': raw.get('prompt') if name == 'UserPromptSubmit' and isinstance(raw.get('prompt'), str) else None,
         'injected_prompt': bool(prompt and prompt.lstrip().startswith(INJECTED_PROMPT_PREFIXES)),
         'session_title': _text(raw.get('session_title'), 500),
         'permission_mode': _text(raw.get('permission_mode'), 40),
         'tool_name': _text(raw.get('tool_name'), 200),
         'tool_input': tool_input,
+        'tool_response': bounded_tool_response(raw.get('tool_response')) if name == 'PostToolUse' else None,
         'notification_type': _text(raw.get('notification_type'), 80),
         'stop_hook_active': raw.get('stop_hook_active') is True,
         'async_rewake': raw.get('board_async_rewake') is True and name in REWAKE_EVENTS,

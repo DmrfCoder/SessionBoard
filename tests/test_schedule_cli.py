@@ -136,6 +136,7 @@ class ScheduleCliTests(unittest.TestCase):
         self.assertEqual((method, path), ('POST', '/api/schedules'))
         self.assertEqual((data['job_kind'], data['target_kind'], data['schedule_kind']), ('async_watch', 'script_check', 'interval'))
         self.assertEqual((data['interval_seconds'], data['ttl_seconds'], data['max_wakeups']), (120, 14400, 6))
+        self.assertIs(data['preflight'], True)
         config = data['target_config']
         self.assertEqual((config['script_type'], config['condition']), ('py', 'exit_zero'))
         self.assertNotIn('session_id', config)
@@ -172,6 +173,20 @@ class ScheduleCliTests(unittest.TestCase):
         self.assertEqual(data['root_run_id'], 'explicit')
         _, _, data = self.watch_request('--json', json.dumps(raw), '--in', '1m', '--spawn-depth', '1', TOWER_SCHEDULE_SPAWN_DEPTH='4')
         self.assertEqual(data['spawn_depth'], 4)
+
+    def test_watch_preflight_override_and_http_diagnostics(self):
+        options = ('--script-type', 'sh', '--session-id', 's', '--prompt', 'p')
+        self.assertIs(self.watch_request(*options, '--no-preflight')[2]['preflight'], False)
+        self.assertIs(self.watch_request(*options, '--json', '{"preflight":false}')[2]['preflight'], False)
+        self.assertNotIn('preflight', self.watch_request('--in', '1m', '--session-id', 's', '--prompt', 'p')[2])
+        for status, outcome in ((422, 'probe_error'), (409, 'triggered')):
+            self.response_status = status
+            self.response = {'error': '预检拒绝', 'preflight': {'outcome': outcome, 'exit_code': 2,
+                'stderr_tail': 'SyntaxError: invalid syntax', 'stdout_tail': 'heartbeat'}}
+            code, _, err = self.run_cli('watch', *options)
+            self.assertEqual(code, 1)
+            for expected in (str(status), outcome, 'exit_code=2', 'SyntaxError', 'heartbeat'):
+                self.assertIn(expected, err)
 
     def test_watch_invalid_modes_and_budgets(self):
         for options in ([], ['--every', '2m'], ['--in', '2m', '--target-kind', 'new_session'],

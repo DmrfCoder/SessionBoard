@@ -202,6 +202,59 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', path), (404, {'error': '定时任务不存在'}))
         self.assertEqual(self.request('POST', f'{path}/delete'), (404, {'error': '定时任务不存在'}))
 
+    def test_http_pause_and_delete_discard_queued_watch_wakeups(self):
+        engine = self.board.scheduler_engine()
+        dispatcher = Mock()
+        notices = Mock()
+        self.use_patch(engine, 'followup_dispatcher', dispatcher)
+        self.use_patch(self.board, 'feishu_service', Mock(return_value=SimpleNamespace(send_schedule_notice=notices)))
+        for action in ('pause', 'delete'):
+            with self.subTest(action=action):
+                with self.board.lock:
+                    self.board.sessions[SID]['status'] = 'running'
+                job = self.create(job_kind='async_watch', schedule_kind='interval', target_kind='script_check',
+                                  max_wakeups=1, target_config={
+                                      'script_type': 'py', 'script_content': 'print("就绪")',
+                                      'condition': 'exit_zero', 'escalate_target': {
+                                          'target_kind': 'session_followup',
+                                          'target_config': {'session_id': SID, 'prompt': '获取产物'},
+                                      },
+                                  })
+                path = f'{BASE}/{job["job_id"]}'
+                status, data = self.request('POST', f'{path}/run-now')
+                self.assertEqual(status, 202, data)
+                rid = data['run']['run_id']
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if schedule_store.get_run(rid)['target_session_id'] == SID:
+                        break
+                    threading.Event().wait(0.01)
+                else:
+                    self.fail('守望未进入会话队列')
+
+                with engine._lock:
+                    execution = engine._executions[rid]
+                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 1)
+                status, response = self.request('POST', f'{path}/{action}')
+                self.assertEqual(status, 200, response)
+                self.assertTrue(execution.cancel.is_set())
+                with self.board.lock:
+                    self.board.sessions[SID]['status'] = 'completed'
+                execution.future.result(timeout=2)
+                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
+                dispatcher.assert_not_called()
+                notices.assert_not_called()
+                if action == 'pause':
+                    self.assertEqual(response['job']['status'], 'paused')
+                    run = schedule_store.get_run(rid)
+                    self.assertEqual((run['status'], run['notify_status']), ('skipped', 'suppressed_canceled'))
+                    status, resumed = self.request('POST', f'{path}/resume')
+                    self.assertEqual(status, 200, resumed)
+                    self.assertEqual(resumed['job']['status'], 'active')
+                else:
+                    self.assertTrue(response['deleted'])
+                    self.assertIsNone(schedule_store.get_run(rid))
+
     def test_preview_normalizes_at_timezone_quiet_hours_and_bounds(self):
         status, data = self.request('POST', f'{BASE}/preview', {
             'schedule_kind': 'cron', 'cron_expr': '0 2 * * *', 'timezone': 'Asia/Shanghai', 'count': 20,
@@ -237,6 +290,47 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertNotIn('script_content', self.request('GET', url)[1]['job'])
         self.assertEqual(self.request('GET', f'{url}?include_script=1')[1]['job']['script_content'], 'print("ok")\n')
         self.assertEqual(self.request('GET', f'{url}?include_script=2')[0], 400)
+
+    def test_watch_preflight_admits_only_healthy_pending_probes(self):
+        target = {'script_type': 'sh', 'condition': 'exit_zero', 'escalate_target': {
+            'target_kind': 'session_followup', 'target_config': {'session_id': SID, 'prompt': '核对原作业'},
+        }}
+        payload = self.payload(job_kind='async_watch', target_kind='script_check',
+                               target_config=target, preflight=True)
+        for source, expected, outcome in (
+            ('echo "ssh: Connection refused" >&2; exit 255', 422, 'probe_error'),
+            ('echo "already ready"; exit 0', 409, 'triggered'),
+        ):
+            with self.subTest(outcome=outcome):
+                status, body = self.request('POST', BASE, {**payload, 'script_content': source})
+                self.assertEqual(status, expected, body)
+                self.assertEqual(body['preflight']['outcome'], outcome)
+                self.assertEqual(schedule_store.list_jobs(), [])
+                self.assertEqual(schedule_store.list_runs(), [])
+                if status == 422:
+                    self.assertEqual(body['preflight']['exit_code'], 255)
+                    self.assertIn('Connection refused', body['preflight']['stderr_tail'])
+                else:
+                    self.assertIn('--no-preflight', body['error'])
+        source = 'echo "still pending"; exit 1'
+        status, body = self.request('POST', BASE, {**payload, 'script_content': source})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body['preflight']['outcome'], 'pending')
+        job = body['job']
+        self.assertEqual((job['watch_meta']['check_count'], job['watch_meta']['last_check_excerpt']),
+                         (0, 'still pending'))
+        self.assertIsNone(job['watch_meta']['last_check_at'])
+
+        url = f'{BASE}/{job["job_id"]}'
+        status, body = self.request('PUT', url, {'name': '复用现有脚本', 'preflight': True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['preflight']['stdout_tail'].strip(), 'still pending')
+        status, body = self.request('PUT', url, {'script_content': 'exit 127', 'preflight': True})
+        self.assertEqual(status, 422, body)
+        self.assertEqual(schedule_store.get_job(job['job_id'], include_script=True)['script_content'], source)
+        self.assertEqual(schedule_store.list_runs(), [])
+        self.assertEqual(self.request('POST', BASE, {**payload, 'preflight': 1})[0], 400)
+        self.assertEqual(self.request('PUT', url, {'preflight': None})[0], 400)
 
     def test_run_now_runs_listing_and_cancel_owned_queue(self):
         job = self.create()

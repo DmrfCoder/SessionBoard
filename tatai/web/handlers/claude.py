@@ -19,7 +19,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import hook_bridge
+from tatai.core import hook_bridge, hook_protocol
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
@@ -130,7 +130,25 @@ class ClaudeHandlers:
             return
         originals = ticket['detail']['questions']
         result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
-        if not waits.resolve(session_id, 'question', ticket['id'], result):
+        with self.server.lock, waits.lock:
+            live = waits.tickets.get(ticket['id'])
+            if live is None or live.get('result') is not None or live.get('resolving'):
+                self.send_json(409, {'error': '此问题已回答或正在提交，请刷新看板'})
+                return
+            live['resolving'] = True
+        resolved = False
+        try:
+            hook_bridge.notify_question_answered(
+                self.server, session_id, group, answers, provider='claude',
+                delivery_channel='live_ticket', source='board',
+            )
+            with self.server.lock:
+                resolved = waits.resolve(session_id, 'question', ticket['id'], result)
+        finally:
+            with self.server.lock, waits.lock:
+                if waits.tickets.get(ticket['id']) is live:
+                    live.pop('resolving', None)
+        if not resolved:
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
         try:
@@ -224,6 +242,13 @@ class ClaudeHandlers:
             readonly = bool(launch and launch.main_readonly)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)
+            hook_protocol.register_dispatch_intent(
+                self.server, session_id=session_id, request_id=(payload.get('client_request_id')
+                    or hook_protocol.extract_leading_request_id(prompt)),
+                raw_text=prompt, delivered_prompt=full_prompt, input_kind='human', source='board',
+                provider='claude', has_images=bool(paths),
+                preserve_classification=True,
+            )
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
             tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')

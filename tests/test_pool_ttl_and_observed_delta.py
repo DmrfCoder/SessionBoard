@@ -209,6 +209,8 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
         self.assertEqual(board.session_row_revisions()['b'], baseline['b'])
         board.sessions.pop('a')
         self.assertNotIn('a', board.session_row_revisions())
+        board.sessions['a'] = {'title': 'recreated'}
+        self.assertGreater(board.session_row_revisions()['a'], baseline['a'])
         board.sessions.clear()
         self.assertEqual(board.session_row_revisions(), {})
         board.sessions = {}
@@ -242,3 +244,19 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
                 with patch('tatai.core.board.observed_sessions.upsert', wraps=__import__('observed_sessions').upsert) as full:
                     board.save_observed_sessions()
                     self.assertEqual(full.call_count, 1)
+
+            delta_write = storage.upsert_observed_sessions_delta
+
+            def delta_with_external_write(*args, **kwargs):
+                result = delta_write(*args, **kwargs)
+                with closing(sqlite3.connect(db.db_path(self.root))) as ext, ext:
+                    ext.execute("UPDATE observed_sessions SET updated_at=updated_at+1 WHERE session_id='external'")
+                return result
+
+            board.sessions[sid]['title'] = 'delta with concurrent external write'
+            with patch.object(storage, 'upsert_observed_sessions_delta', side_effect=delta_with_external_write):
+                board.save_observed_sessions()
+            board.sessions[sid]['title'] = 'next save'
+            with patch('tatai.core.board.observed_sessions.upsert', wraps=__import__('observed_sessions').upsert) as full:
+                board.save_observed_sessions()
+                full.assert_called_once()

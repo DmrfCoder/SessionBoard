@@ -764,7 +764,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
 
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
-        for rid, max_len in (('2-2', 3600), ('3-1', 3600)):
+        for rid, max_len in (('2-2', 3600), ('3-1', 3500)):
             with self.subTest(role=rid):
                 prompt, _ = teams.build_worker_prompt_with_delta(
                     self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,
@@ -847,9 +847,11 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '禁重扫全仓',
-            '从第一性原理亲自定方案',
-            '问题本质、核心不变量、根治机制与补丁取舍及契约边界',
-            '禁照搬一线局部补丁',
+            '单点缺陷/文案/测试最小直修，禁过度抽象或无故扩改',
+            '契约/状态机/上游根因从第一性原理根治',
+            '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界',
+            '首段写问题本质、核心不变量与根治机制或例外取舍',
+            teams.ARCHITECT_ANTI_PATCH_REDLINES,
             '@2-2 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案',
             '均衡并发拆派 @2-1 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码',
             '并发派 @1-2 mode="research" 分片调研',
@@ -864,10 +866,30 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
+        arch = self.roles['3-1']
         patterns = teams._role_match_patterns(self.cfg['roles'])
         self.assertEqual(teams._match_roles_in_text('请 @1-2 处理', patterns), [light])
         self.assertEqual(teams._match_roles_in_text('请看 @3-1-2 或 1-2-extra', patterns), [])
         self.assertEqual(teams.parse_user_mention('@1-2，请调研', self.cfg['roles']), (light, '请调研'))
+
+        # Inline / later-paragraph @mention of a single role routes to that role and preserves full text
+        multi_para = '图1 这里有几个问题...\n图2 还有其他问题...\n@3-1 上述问题请你从第一性原理统一修复'
+        self.assertEqual(teams.parse_user_mention(multi_para, self.cfg['roles']), (arch, multi_para))
+        repeated = '先看下问题，@3-1 帮忙分析，@3-1 统一给出方案'
+        self.assertEqual(teams.parse_user_mention(repeated, self.cfg['roles']), (arch, repeated))
+
+        # Multiple distinct roles -> do not force single-role routing
+        multi_roles = '先让 @3-1 定方案，再让 @2-2 实现'
+        self.assertEqual(teams.parse_user_mention(multi_roles, self.cfg['roles']), (None, multi_roles))
+
+        # Ignore code blocks, inline code, emails, and partial tokens
+        for ignored in (
+            '参考 `@3-1` 的写法',
+            '```\n@3-1 测试代码\n```\n请帮忙看下',
+            '联系邮箱 user@3-1.com 处理',
+            '请看 @3-1-2 的说明',
+        ):
+            self.assertEqual(teams.parse_user_mention(ignored, self.cfg['roles']), (None, ignored.strip()), ignored)
 
     def test_v4_adds_routing_without_changing_legacy_tuples(self):
         text = (
@@ -1879,6 +1901,62 @@ class TeamLevelTests(unittest.TestCase):
         self.assertIn('编码回执', delta)
         self.assertNotIn('契约一', delta)
         self.assertNotIn('契约二', delta)
+
+    def test_top_level_architect_enforces_delegate_only_guardrail(self):
+        import cli_turn_runner
+
+        board, repo = self._flow_fixture()
+        seen = []
+
+        # First-line entry (2-2) keeps direct write capability (not delegate-only)
+        self._start_turn(board, lambda role, fp, _ins: (seen.append((role['id'], bool(role.get('coordinator_delegate_only')))) or ('小修完成', 'w-22')), prompt='修一下文案')
+        self.assertEqual(seen, [('2-2', False)])
+
+        seen.clear()
+
+        def worker(role, full_prompt, _instruction):
+            seen.append((role['id'], role.get('permission_mode'), bool(role.get('coordinator_delegate_only')), full_prompt))
+            if role['id'] == '3-1' and sum(1 for item in seen if item[0] == '3-1') == 1:
+                return ('<tower-delegate to="2-1" mode="code">实现修复</tower-delegate>', 'w-31')
+            return ('已完成', f"w-{role['id']}")
+
+        self._start_turn(board, worker, prompt='@3-1 你来完成这个任务')
+        self.assertEqual([(r, pm, d) for r, pm, d, _ in seen], [
+            ('3-1', 'write', True),
+            ('2-1', 'write', False),
+            ('3-1', 'write', True),
+        ])
+        self.assertIn('严禁亲自修改源码', seen[0][3])
+
+        # CliTurnRunner physically denies Write/Edit/git commit/ssh for delegate-only coordinator
+        responses = []
+        runner = cli_turn_runner.CliTurnRunner(
+            'claude',
+            root_session_id='w-31',
+            cwd=str(repo),
+            command=['/bin/claude'],
+            env={},
+            target_native_id='n-31',
+            clean_prompt='@3-1 你来完成这个任务',
+            read_only=True,
+            read_only_shell=True,
+            read_only_shell_denied_message=cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED,
+        )
+        runner._send_control_response = lambda req_id, body: responses.append((req_id, body))
+        for idx, (tool, inp) in enumerate([
+            ('Read', {'file_path': 'a.py'}),
+            ('Bash', {'command': 'git status'}),
+            ('Write', {'file_path': 'a.py', 'content': 'x'}),
+            ('Edit', {'file_path': 'a.py', 'old_string': 'a', 'new_string': 'b'}),
+            ('Bash', {'command': 'git commit -m test'}),
+            ('Bash', {'command': 'ssh prod ls'}),
+        ]):
+            runner._handle_can_use_tool(f'r{idx}', {'tool_name': tool, 'input': inp})
+        self.assertEqual(responses[0][1]['behavior'], 'allow')
+        self.assertEqual(responses[1][1]['behavior'], 'allow')
+        for denied_idx in (2, 3, 4, 5):
+            self.assertEqual(responses[denied_idx][1]['behavior'], 'deny')
+            self.assertEqual(responses[denied_idx][1]['message'], cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED)
 
 
 if __name__ == '__main__':

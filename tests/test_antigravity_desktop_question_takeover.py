@@ -14,7 +14,7 @@ import antigravity_launch
 import antigravity_sessions
 from tatai.core import team_orchestrator, teams
 from tatai.hosts.antigravity import app, watch
-from tatai.hosts.antigravity.state import antigravity_desktop_takeovers, antigravity_sidecar
+from tatai.hosts.antigravity.state import antigravity_desktop_takeovers, antigravity_sidecar, antigravity_waits
 from tatai.web import routes
 from tatai.web.handlers import antigravity as handler
 
@@ -35,6 +35,7 @@ class AntigravityDesktopTakeoverTests(unittest.TestCase):
 
     hook = http_tests.AntigravityHttpTests.hook
     browser = http_tests.AntigravityHttpTests.browser
+    poll_wait = http_tests.AntigravityHttpTests.poll_wait
 
     def transcript(self, native_id, records):
         path = self.gemini / 'antigravity' / 'brain' / native_id / '.system_generated/logs/transcript.jsonl'
@@ -65,6 +66,75 @@ class AntigravityDesktopTakeoverTests(unittest.TestCase):
     def app_ready(self):
         self.patches.enter_context(patch.object(routes, 'antigravity_desktop_bridge_ready', return_value=True))
         self.patches.enter_context(patch.object(handler, 'antigravity_desktop_bridge_ready', return_value=True))
+
+    def open_live_question(self, sid, path, tool_call=ASK):
+        with self.board.lock:
+            self.board.sessions[sid]['created_by_board'] = True
+        wait = self.hook('PreToolUse', transcriptPath=str(path), toolCall=tool_call)['wait']
+        self.assertEqual(wait['kind'], 'question')
+        return wait['ticket']
+
+    def test_stale_desktop_card_resolves_live_pretool_ticket_once(self):
+        sid, path = self.desktop_question()
+        self.app_ready()
+        status, cards = self.browser('GET', f'/api/sessions/{sid}/questions')
+        self.assertEqual(status, 200)
+        card = cards['pending'][0]
+        self.assertEqual(card['id'], 'desktop-1')
+        ticket_id = self.open_live_question(sid, path)
+
+        with patch.object(handler, 'cancel_antigravity_invocation') as cancel, \
+                patch.object(handler, 'dispatch_antigravity_sidecar_followup') as dispatch, \
+                patch.object(teams, 'record_user_question_confirmation') as record:
+            status, result = self.answer(sid, card['id'])
+            self.assertEqual(status, 200, result)
+            self.assertTrue(result['resolved'])
+            done = self.poll_wait(ticket_id)
+            self.assertTrue(done['done'])
+            self.assertIn('方案 B', done['output']['reason'])
+            self.assertEqual(self.answer(sid, card['id'])[0], 409)
+        cancel.assert_not_called()
+        dispatch.assert_not_called()
+        record.assert_called_once_with(sid, {'采用哪种方案？': '方案 B'}, source='board',
+                                       provider='antigravity', ticket_id=ticket_id)
+
+    def test_stale_desktop_card_rejects_mismatched_question_groups(self):
+        sid, path = self.desktop_question()
+        self.app_ready()
+        other_question = {'question': '是否采用另一份计划？', 'options': ['好']}
+        for questions in ([other_question], QUESTIONS + [other_question],
+                          [dict(QUESTIONS[0], options=['其他方案'])]):
+            with self.subTest(questions=questions):
+                live_ask = {'name': 'ask_question', 'args': {'questions': questions}}
+                ticket_id = self.open_live_question(sid, path, live_ask)
+                with patch.object(handler, 'cancel_antigravity_invocation') as cancel:
+                    status, result = self.answer(sid)
+                self.assertEqual(status, 409, result)
+                self.assertIsNone(antigravity_waits(self.board).poll(ticket_id)['result'])
+                cancel.assert_not_called()
+
+    def test_same_questions_at_another_step_do_not_consume_live_wait(self):
+        sid, path = self.desktop_question()
+        self.app_ready()
+        self.board.sessions[sid]['created_by_board'] = True
+        wait = self.hook('PreToolUse', transcriptPath=str(path), toolCall=ASK, stepIdx=2)['wait']
+        with patch.object(handler, 'cancel_antigravity_invocation') as cancel:
+            self.assertEqual(self.answer(sid, 'desktop-1')[0], 409)
+        self.assertIsNone(antigravity_waits(self.board).poll(wait['ticket'])['result'])
+        cancel.assert_not_called()
+
+    def test_stale_desktop_card_cannot_consume_live_wait_after_takeover_claim(self):
+        sid, path = self.desktop_question()
+        self.app_ready()
+        ticket_id = self.open_live_question(sid, path)
+        with self.board.lock:
+            antigravity_desktop_takeovers(self.board)[sid] = {'expires_at': time.time() + 10}
+
+        with patch.object(handler, 'cancel_antigravity_invocation') as cancel:
+            status, result = self.answer(sid)
+        self.assertEqual(status, 409, result)
+        self.assertIsNone(antigravity_waits(self.board).poll(ticket_id)['result'])
+        cancel.assert_not_called()
 
     def test_restarted_hook_recovers_initial_board_and_team_transcripts(self):
         for marker in (
@@ -570,6 +640,7 @@ class InactiveTeamDesktopQuestionResumeTests(unittest.TestCase):
                     status, result = self.answer(root, card['id'])
                 self.assertEqual(status, 200, result)
                 dispatch.assert_called_once()
+                self.assertNotIn('<tower-visual-guidance>', dispatch.call_args.args[2]['raw_prompt'])
                 self.assertEqual(captured_resume.get('root_sid'), root)
                 kwargs = captured_resume['kwargs']
                 self.assertTrue(kwargs['resume_checkpoint'])

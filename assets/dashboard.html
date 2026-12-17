@@ -1102,6 +1102,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   }
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="running"]::before{background:var(--status-run)}
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="failed"]::before{background:var(--status-err)}
+  #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="watching"]::before,
   #shell.mobile-detail :is(#mobile-aux-toggle,#mobile-header-restore)[data-tone="paused"]::before{background:var(--status-ask)}
 
   #shell.mobile-detail.mobile-chrome-ready #detail-head:not(.is-editing-title){
@@ -1112,7 +1113,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   #shell.mobile-detail #mobile-aux-toggle,#shell.mobile-detail #mobile-header-collapse{min-height:34px;flex:none}
   #shell.mobile-detail #mobile-header-collapse{background:transparent}
   #shell.mobile-detail #detail-head.is-editing-title .mobile-only-ctrl,
-  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-context-usage,.detail-actions),
+  #shell.mobile-detail.mobile-chrome-ready:not(.mobile-aux-open) :is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]),#detail-watches,#detail-context-usage,.detail-actions),
   #shell.mobile-detail.mobile-header-collapsed #detail-head,
   #shell.mobile-detail:not(.mobile-header-collapsed) #mobile-header-restore,
   #shell.mobile-detail:has(#detail-head[hidden]) #mobile-header-restore{display:none}
@@ -1295,11 +1296,18 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   }
   .detail-info-flow{flex-shrink:2}
   .detail-info-acceptance{flex:none}
+  .detail-info-watches{flex-shrink:1}
   .detail-info-badge[data-tone]:not([data-tone=""])::before{
     content:"";display:inline-block;width:6px;height:6px;margin-inline-end:5px;vertical-align:.1em;
     border-radius:50%;background:var(--text-tertiary)
   }
   .detail-info-badge[data-tone="running"]::before{background:var(--status-run)}
+  .detail-info-badge[data-tone="watching"]{
+    background:color-mix(in srgb,#f59e0b 14%,var(--bg-surface));
+    border-color:color-mix(in srgb,#f59e0b 32%,var(--border-subtle));
+    color:color-mix(in srgb,var(--text-primary) 82%,#ac6205)
+  }
+  .detail-info-badge[data-tone="watching"]::before,
   .detail-info-badge[data-tone="paused"]::before{background:var(--status-ask)}
   .detail-info-badge[data-tone="failed"]{color:var(--status-err);background:var(--red-50)}
   .detail-info-badge[data-tone="failed"]::before{background:currentColor}
@@ -1307,7 +1315,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .detail-info-action{white-space:nowrap;font-weight:600}
   #detail-info-bar .mobile-chrome-icon{font-size:15px;line-height:1}
   #detail-info-bar[aria-expanded="true"] .mobile-chrome-icon{transform:rotate(180deg)}
-  #shell.wide-chrome-ready:not(.wide-info-open) .detail>:is(#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"])){display:none}
+  #shell.wide-chrome-ready:not(.wide-info-open) .detail>:is(#detail-watches,#team-flow-bar,#team-acceptance-bar,#worktree-detail:not([data-integrator="true"]):not([data-waiting="true"])){display:none}
   #shell.wide-chrome-ready.wide-info-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){max-height:min(45dvh,340px);overflow-y:auto}
   #shell.wide-chrome-ready.wide-info-open .detail>#chat-search-bar{order:1}
   #shell.wide-chrome-ready.wide-info-open .detail>#conversation{order:2}
@@ -3889,6 +3897,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   max-block-size: min(240px, 30dvh);
   overflow: auto;
   padding: 6px clamp(8px, 2vw, 20px);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
 .detail-watches[hidden], .tatai-share-guest .detail-watches { display: none }
 .detail-watch-card {
@@ -3928,6 +3938,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .schedules-chain {
   padding-inline-start: 10px;
   border-inline-start: 2px solid var(--status-ask);
+}
+
+.async-watch-tag[data-tone="error"] {
+  color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 12%, var(--bg-surface));
+}
+.detail-watch-card[data-tone="error"] {
+  border-inline-start-color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
 }
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
@@ -19863,40 +19882,56 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     });
     function remainingWatchTime(expiresAt, now) {
       const minutes = Math.ceil((expiresAt - now) / 60);
-      if (minutes <= 0) return "已到截止时间";
+      if (minutes <= 0) return "已到超时上限";
       const hours = Math.floor(minutes / 60);
-      return `剩余 ${hours ? hours + "h " : ""}${minutes % 60}m`;
+      const mins = minutes % 60;
+      return `距超时 ${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"}`;
     }
-    function watchDetails(watch, deadlines, budget) {
+    function nextWatchCheckTime(nextRunAt, now) {
+      const remaining = Math.ceil(nextRunAt - now);
+      if (remaining <= 0) return "即将复查";
+      if (remaining < 60) return `${remaining}s 后复查`;
+      const minutes = Math.ceil(remaining / 60), hours = Math.floor(minutes / 60), mins = minutes % 60;
+      return `${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"} 后复查`;
+    }
+    function watchDetails(watch, deadlines, budget, { showCadence = false } = {}) {
       const meta = watch.watch_meta ?? watch;
       const ids = meta.external_ids || [];
       const expiry = node("span");
       if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+      let cadence = null;
+      if (showCadence) {
+        if (watch.interval_seconds > 0) cadence = `${compactInterval(watch.interval_seconds)}检查`;
+        else if (watch.status === "active" && Number.isFinite(watch.next_run_at)) {
+          cadence = node("span");
+          deadlines.push([cadence, watch.next_run_at, "check"]);
+        }
+      }
+      const segments = [
+        cadence,
+        `已查 ${meta.check_count ?? 0} 次`,
+        watch.max_wakeups ? `唤醒 ${budget}/${watch.max_wakeups}` : null,
+        Number.isFinite(watch.expires_at) ? expiry : null
+      ].filter(Boolean);
+      const progress = segments.flatMap((segment, index) => index ? [" · ", segment] : [segment]);
       const extraIds = ids.length > 4 ? node(
         "details",
         { className: "async-watch-extra-ids" },
         node("summary", { text: `另有 ${ids.length - 4} 个` }),
         group(...ids.slice(4).map((id) => watchTag(id)))
       ) : null;
-      const excerpt = watch.status !== "active" && meta.paused_reason || meta.last_check_excerpt;
+      const excerpt = watch.status === "paused_error" ? watch.last_error || meta.paused_reason || meta.last_check_excerpt : watch.status === "active" && (watch.consecutive_failures || 0) > 0 && watch.last_error ? `探针异常（连续 ${watch.consecutive_failures} 次）：${watch.last_error}` : watch.status !== "active" && meta.paused_reason || meta.last_check_excerpt;
       return node(
         "div",
         { className: "async-watch-info" },
         ids.length ? group(...ids.slice(0, 4).map((id) => watchTag(id)), extraIds) : null,
-        node(
-          "p",
-          { className: "async-watch-progress" },
-          `已查 ${meta.check_count ?? 0} 次`,
-          watch.max_wakeups ? ` · 预算 ${budget}/${watch.max_wakeups}` : null,
-          Number.isFinite(watch.expires_at) ? " · " : null,
-          expiry
-        ),
+        node("p", { className: "async-watch-progress", title: watch.mode === "predicate" || watch.interval_seconds > 0 ? "满足条件后会立刻唤醒会话并结束守望；「距超时」仅表示最长等待上限" : "到达复查时间后自动唤醒会话；「距超时」仅表示本链路最长等待上限" }, ...progress),
         excerpt ? node("p", { className: "async-watch-excerpt", text: excerpt }) : null
       );
     }
     function tickWatchDeadlines(deadlines, now = Date.now() / 1e3) {
-      for (const [label, expiresAt] of deadlines) {
-        const text = remainingWatchTime(expiresAt, now);
+      for (const [label, expiresAt, kind] of deadlines) {
+        const text = kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now);
         if (label.textContent !== text) label.textContent = text;
       }
     }
@@ -19913,6 +19948,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const deadlines = [];
       container.replaceChildren(...watches.map((watch) => {
         const active = watch.status === "active";
+        const errored = watch.status === "paused_error";
         const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
         const actions = group();
         const mutationButtons = [];
@@ -19951,14 +19987,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         );
         return node(
           "article",
-          { className: "detail-watch-card" },
+          { className: "detail-watch-card", dataset: errored ? { tone: "error" } : {} },
           group(
             node("strong", { text: watch.name }),
             watchTag(watch.mode === "predicate" ? "条件守望" : "定时复查"),
-            watchTag(active ? "守望中" : "已暂停", active ? "watching" : "paused"),
+            watchTag(errored ? "探针异常" : active ? "守望中" : "已暂停", errored ? "error" : active ? "watching" : "paused"),
             watch.stage ? watchTag(watch.stage) : null
           ),
-          watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),
+          watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, { showCadence: true }),
           actions,
           message
         );
@@ -36411,35 +36447,57 @@ async function loadMessages(){
   const controller=new AbortController();
   messagesAbort=controller;
   try{
-    const openingPrefetch=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    const inflight=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    let prefetched=null;
+    if(inflight?.incrementalOnly){
+      cancelMessagePrefetch(inflight);
+    }else if(inflight){
+      inflight.foreground=true;
+      if(typeof messagesLoading!=='undefined')messagesLoading=true;
+      if(currentTask()?.unread)showSync();
+      else Promise.resolve().then(()=>{
+        if(!controller.signal.aborted&&selected===id&&generation===selectionGeneration)showSync()
+      });
+      prefetched=waitForMessageSource(inflight.promise,controller.signal,isRemoteBoardTransport()?2500:1200);
+    }
     if(!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad?.id===id&&pendingCacheLoad.generation===generation){
-      const openingSource=openingPrefetch?Promise.race([pendingCacheLoad.promise,openingPrefetch.promise]):pendingCacheLoad.promise;
+      const openingSource=prefetched?Promise.race([pendingCacheLoad.promise,prefetched]):pendingCacheLoad.promise;
       await waitForMessageSource(openingSource,controller.signal,messageCacheWaitMs());
       if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
     }
-    if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
-    const stamp=currentTask()?.content_stamp;
-    const prefetch=!fullReload&&(findInflightPrefetch(id,stamp)||(openingPrefetch?.stamp===stamp?openingPrefetch:null));
-    let data=null;
-    if(prefetch){
-      const result=await waitForMessageSource(prefetch.promise,controller.signal);
+    if(selectedMessagesAreFresh(currentTask())){
+      if(prefetched)cancelMessagePrefetch(inflight);
+      finishCachedMessageSync();
+      return
+    }
+    let data=null,refreshAfterPrefetch=false;
+    if(prefetched){
+      const result=await prefetched;
       if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
       if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
-      if(result?.stamp&&result.stamp===currentTask()?.content_stamp)data=result;
+      const latestStamp=currentTask()?.content_stamp;
+      // Stamps are opaque. The response must match the list or advance the
+      // displayed snapshot, and only this adopted read can schedule a catch-up.
+      if(result?.stamp&&(result.stamp===latestStamp||result.stamp!==shownStamp)){
+        data=result;
+        refreshAfterPrefetch=!!latestStamp&&result.stamp!==latestStamp;
+      }else cancelMessagePrefetch(inflight);
     }
     if(!data){
       const have=fullReload?0:serverMessages.length;
       fullReload=false;
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
-      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal});
+      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'});
     }
+    if(controller.signal.aborted)return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
+    if(refreshAfterPrefetch)messagesAgain=true;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
     let metricsChanged=false;
@@ -36464,13 +36522,15 @@ async function loadMessages(){
     if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox,{knownMessages:merged})}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
-    if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
+    if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
+      const revisionChanged=data.revision!==shownRevision;
+      shownRevision=data.revision;
       const pruned=pruneOptimisticForSelected(id);
-      if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+      if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
       showSync();
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
       if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-      maybeMarkSelectedRead(true);
+      maybeMarkSelectedRead(!refreshAfterPrefetch);
       return
     }
     shownRevision=data.revision;
@@ -36482,7 +36542,7 @@ async function loadMessages(){
     showSync();
     renderConversation();
     if(typeof showTask==='function')showTask();
-    maybeMarkSelectedRead(true)
+    maybeMarkSelectedRead(!refreshAfterPrefetch)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
@@ -36507,7 +36567,7 @@ function syncText(){
   const initialPending=typeof sessionInitialSyncPending!=='undefined'&&!!sessionInitialSyncPending;
   const task=tasks.find(x=>x.session_id===selected);
   const stale=!!(task?.content_stamp&&task.content_stamp!==shownStamp);
-  if(loadingNow&&(initialPending||stale||shownRevision<0))return'正在加载最新消息…';
+  if((initialPending&&stale)||(loadingNow&&(initialPending||stale||shownRevision<0)))return'正在加载最新消息…';
   if(initialPending)return'';
   if(!stale){staleSince=0;return''}
   if(!staleSince){staleSince=Date.now();setTimeout(showSync,450)}
@@ -36518,6 +36578,12 @@ function showSync(){
   const el=$('sync-state');
   if(!el)return;
   const text=syncText(),hidden=!text;
+  const composer=$('composer-area');
+  if(!hidden&&composer?.contains?.(el)){
+    // Keep the status visible when mobile collapses the entire composer.
+    composer.before(el);
+    el.style.alignSelf='center'
+  }
   const textChanged=el.textContent!==text,visibilityChanged=el.hidden!==hidden;
   if(textChanged)el.textContent=text;
   if(visibilityChanged)el.hidden=hidden;
@@ -36556,15 +36622,38 @@ function findInflightPrefetch(id,stamp){
   return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
 }
 
+function cancelMessagePrefetch(entry){
+  if(inflightPrefetches.get(entry.key)!==entry)return;
+  inflightPrefetches.delete(entry.key);
+  entry.controller?.abort()
+}
+
+function cancelOtherMessagePrefetches(id,{intentOnly=false}={}){
+  const keep=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
+  for(const entry of inflightPrefetches.values()){
+    if(entry.key===keep&&entry.epoch===epoch)continue;
+    if(!intentOnly||(entry.intent&&!entry.foreground))cancelMessagePrefetch(entry)
+  }
+}
+
 function canPrefetchRemoteDelta(task,cached){
   return !!messageCache.openedAt?.(task.session_id)&&cached?.revision>=0
     &&!!cached.messages?.length&&cached.stamp!==task.content_stamp
 }
 
-function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true}={}){
+function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true,intent=false}={}){
   const id=task.session_id,stamp=task.content_stamp;
+  const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   const inflight=findInflightPrefetch(id,stamp);
-  if(inflight)return inflight.promise;
+  if(inflight&&!(intent&&inflight.incrementalOnly)){
+    if(intent)inflight.intent=true;
+    return inflight.promise
+  }
+  const previous=inflightPrefetches.get(key);
+  if(previous){
+    if(previous.foreground)return previous.promise;
+    cancelMessagePrefetch(previous)
+  }
   const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
   if(incrementalOnly&&!canPrefetchRemoteDelta(task,peeked))return;
@@ -36572,23 +36661,28 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
   if(releaseSlot===null)return;
-  const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
-  const entry={epoch,stamp,promise:null};
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const entry={key,epoch,stamp,controller,incrementalOnly,intent,foreground:false,promise:null};
   inflightPrefetches.set(key,entry);
-  const isCurrent=()=>epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
+  const signal=controller?.signal;
+  const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
+  const canFetch=()=>isCurrent()&&(entry.foreground||canRequest());
+  const fetchMessages=(path)=>waitForMessageSource(fetchBoardJson(path,{
+    signal,priority:entry.foreground?'high':undefined,
+  }),signal);
   entry.promise=(async()=>{
     try{
       const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
-        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),null,messageCacheWaitMs());
-      if(!isCurrent()||!canRequest()||(cached?.stamp===stamp&&cached.revision>=0))return null;
+        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),signal,messageCacheWaitMs());
+      if(!canFetch()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
-      let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
-      if(!isCurrent())return null;
+      let data=await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
+      if(!data||!isCurrent())return null;
       let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
-        if(incrementalOnly||!canRequest())return null;
-        data=await fetchBoardJson(conversationMessagesPath(id,0));
-        if(!isCurrent())return null;
+        if(incrementalOnly||!canFetch())return null;
+        data=await fetchMessages(conversationMessagesPath(id,0));
+        if(!data||!isCurrent())return null;
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
@@ -36600,7 +36694,7 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
           if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox,{knownMessages:merged})
         }
       }
-      return {...data,start:undefined,messages:merged}
+      return {...data,unchanged:false,start:undefined,messages:merged}
     }catch(e){return null}
     finally{
       releaseSlot?.();
@@ -36614,7 +36708,10 @@ function prefetchSessionIntent(id){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   if(id===selected||document.visibilityState==='hidden')return;
   const task=tasks.find(t=>t.session_id===id);
-  if(task?.content_stamp)return prefetchSession(task)
+  if(task?.content_stamp){
+    cancelOtherMessagePrefetches(id,{intentOnly:true});
+    return prefetchSession(task,{intent:true})
+  }
 }
 
 function prefetchActivity(task){
@@ -38736,13 +38833,16 @@ function refreshMobileChromeSummary(sessionKey,collapsibleWorktree,worktreeBlock
 
   const flow=mobileChromeVisible('team-flow-bar');
   const acceptance=mobileChromeVisible('team-acceptance-bar');
+  const watches=mobileChromeVisible('detail-watches');
   const passed=acceptance?.querySelector('.team-acceptance-count.is-pass')?.textContent.match(/\d+\/\d+/)?.[0];
   const fuse=mobileChromeVisible('team-gate-ruling-bar')||flow?.querySelector('.gate-fuse_warning');
   const flowTone=flow?.dataset.tone;
   const flowLabel=fuse?'熔断':({running:'编排中',paused:'编排暂停',failed:'编排异常'})[flowTone]||'编排';
-  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ')
+  const watchActive=!!watches?.querySelector?.('.async-watch-tag[data-tone="watching"]');
+  const watchLabel=watches?(watchActive?'守望中':'守望已暂停'):'';
+  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):'',watchLabel].filter(Boolean).join(' · ')
     ||(collapsibleWorktree?(worktreeBlocked?'隔离受阻':'隔离'):'');
-  const tone=fuse?'failed':flowTone||(worktreeBlocked?'paused':'');
+  const tone=fuse?'failed':flowTone||(watches?(watchActive?'watching':'paused'):(worktreeBlocked?'paused':''));
   updateMobileChromeButton(aux,summary||'信息',tone);
   updateMobileChromeButton($('mobile-header-restore'),summary||'展开顶栏',tone);
 
@@ -38792,6 +38892,30 @@ function wideWorktreeSummary(worktree,blocked){
   const checkout=worktree.querySelector('.worktree-main-readonly')?'主仓只读':!branch?'主仓状态':branch.classList.contains('worktree-badge-readonly')?'外部 Worktree':'隔离';
   return [[label||checkout,branchText].filter(Boolean).join(' · '),tone,
     [branch?.title,commitBlocked?label:deployText||blockedMerge?.textContent.trim()||merge?.textContent.trim()].filter(Boolean).join(' · ')]
+}
+
+function wideWatchesSummary(watches){
+  if(!watches)return [];
+  const cards=Array.from(watches.querySelectorAll('.detail-watch-card'));
+  if(!cards.length)return ['守望中','watching','异步守望'];
+  let active=0,paused=0,errored=0;
+  const names=[];
+  for(const card of cards){
+    const name=card.querySelector?.('strong')?.textContent?.trim();
+    if(name)names.push(name);
+    if(card.querySelector?.('.async-watch-tag[data-tone="error"]'))errored++;
+    else if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
+    else paused++
+  }
+  const tone=errored?'failed':active?'watching':'paused';
+  if(cards.length===1){
+    const status=errored?'守望异常':active?'守望中':'守望已暂停';
+    const progress=cards[0].querySelector?.('.async-watch-progress')?.textContent?.trim()||'';
+    const name=names[0]||'';
+    return [[status,progress||name].filter(Boolean).join(' · '),tone,[status,name,progress].filter(Boolean).join(' · ')]
+  }
+  const label=errored?(active?`守望异常 ${errored} · 守望中 ${active}`:`守望异常 · ${cards.length} 项`):active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
+  return [label,tone,[label,names.join(' / ')].filter(Boolean).join(' · ')]
 }
 
 function setupCollapsibleChrome(){
@@ -38846,12 +38970,12 @@ function setupCollapsibleChrome(){
   }
 
   function mountWide(){
-    wideToggle=button('detail-info-bar','','worktree-detail team-flow-bar team-acceptance-bar','⌄',()=>{
+    wideToggle=button('detail-info-bar','','worktree-detail team-flow-bar team-acceptance-bar detail-watches','⌄',()=>{
       setWideInfoOpen(!shell.classList.contains('wide-info-open'))
     },'detail-info-bar wide-only-ctrl');
     const summary=wideToggle.firstElementChild;
     summary.className='detail-info-summary';
-    wideBadges=['worktree','flow','acceptance'].map(kind=>{
+    wideBadges=['worktree','flow','acceptance','watches'].map(kind=>{
       const badge=document.createElement('span');
       badge.className='detail-info-badge detail-info-'+kind;
       summary.append(badge);
@@ -38860,7 +38984,7 @@ function setupCollapsibleChrome(){
     wideAction=document.createElement('span');
     wideAction.className='detail-info-action';
     wideToggle.insertBefore(wideAction,wideToggle.children[1]);
-    detail.insertBefore(wideToggle,$('worktree-detail')||head.nextElementSibling||null);
+    detail.insertBefore(wideToggle,$('detail-watches')||$('worktree-detail')||head.nextElementSibling||null);
     shell.classList.add('wide-chrome-ready')
   }
 
@@ -38868,7 +38992,8 @@ function setupCollapsibleChrome(){
     if(!wideToggle)mountWide();
     const flow=mobileChromeVisible('team-flow-bar');
     const acceptance=mobileChromeVisible('team-acceptance-bar');
-    wideToggle.hidden=head.hidden||!(collapsibleWorktree||flow||acceptance);
+    const watches=mobileChromeVisible('detail-watches');
+    wideToggle.hidden=head.hidden||!(collapsibleWorktree||flow||acceptance||watches);
     if(wideToggle.hidden||sessionKey!==wideSessionKey)setWideInfoOpen(false);
     wideSessionKey=sessionKey;
     if(wideToggle.hidden)return;
@@ -38881,7 +39006,8 @@ function setupCollapsibleChrome(){
     const acceptanceLabel=[acceptance?.querySelector('.team-acceptance-title')?.textContent.trim()||'验收清单',count].filter(Boolean).join(' · ');
     const summaries=[wideWorktreeSummary(collapsibleWorktree,worktreeBlocked),
       flow?[[flowLabel,...flowMetrics].filter(Boolean).join(' · '),flow.dataset.tone]:[],
-      acceptance?[acceptanceLabel,acceptance.querySelector('.team-acceptance-count.is-fail')?'failed':'']:[]];
+      acceptance?[acceptanceLabel,acceptance.querySelector('.team-acceptance-count.is-fail')?'failed':'']:[],
+      wideWatchesSummary(watches)];
     for(const [i,[label='',tone='',title='']] of summaries.entries()){
       const badge=wideBadges[i];
       badge.hidden=!label;
@@ -38923,6 +39049,10 @@ function setupCollapsibleChrome(){
       if(wide.matches)attributeFilter.push('class','role','title');
       observer.observe(worktree,{childList:true,subtree:true,characterData:wide.matches,attributes:true,attributeFilter})
     }
+    const watches=$('detail-watches');
+    if(watches){
+      observer.observe(watches,{childList:true,subtree:true,characterData:wide.matches,attributes:true,attributeFilter:['hidden','data-tone']})
+    }
     if(mobile.matches){
       observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
       const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
@@ -38955,7 +39085,7 @@ function setupCollapsibleChrome(){
     return el
   }
   function mountMobile(){
-    const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
+    const aux=button('mobile-aux-toggle','','detail-context-usage detail-watches team-flow-bar team-acceptance-bar worktree-detail','⌄',()=>{
       setMobileAuxOpen(!shell.classList.contains('mobile-aux-open'))
     });
     const hideHead=button('mobile-header-collapse','收起顶栏','detail-head','⌃',()=>{
@@ -43917,6 +44047,7 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
+  if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id);
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
   if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
@@ -44050,14 +44181,16 @@ function select(id,markAsRead=false,opts=null){
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
       &&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task);
-    refreshQuestions();
     if(canUseCompletedCache){
       finishCachedMessageSync();
     }else{
+      const showUnseenSync=task?.unread&&shownRevision>=0;
+      if(!showUnseenSync&&typeof showSync==='function')showSync();
       if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
-      if(typeof showSync==='function')showSync();
+      if(showUnseenSync&&typeof showSync==='function')showSync();
       refreshMessages();
     }
+    refreshQuestions();
     refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
       if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
@@ -44132,6 +44265,8 @@ function navigateToTask(id,markAsRead=true){
     if(task?.status==='completed'&&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task)){
       finishCachedMessageSync();
     }else{
+      if(task?.unread&&typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
+      if(task?.unread&&typeof showSync==='function')showSync();
       if(markAsRead&&task?.unread&&task.status==='completed')markRead(id);
       if(typeof refreshMessages==='function')refreshMessages();
     }

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from tatai.core import teams
+from tatai.core import prompts, teams
 
 
 class TeamVisualPromptTests(unittest.TestCase):
@@ -32,6 +32,7 @@ class TeamVisualPromptTests(unittest.TestCase):
             with self.subTest(host=host, model=model):
                 prompt = self._worker_prompt(host, model)
                 guidance = next(line for line in prompt.splitlines() if line.startswith('图示能更直观'))
+                self.assertEqual(guidance, prompts.visual_guidance_text(host, model))
                 self.assertTrue(guidance.startswith(
                     '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
                     '简单文字或列表能说清时不必强画。' + preference
