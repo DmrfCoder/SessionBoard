@@ -11,6 +11,7 @@ WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
 WORKTREE_STATUS_MARKER = '<tower-worktree-status>'
 WORKTREE_STATUS_END = '</tower-worktree-status>'
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
+CANCEL_DEPLOY_CALLBACK_TAG = 'tower-cancel-deploy-callback'
 POST_DEPLOY_REPORT_TAG = 'tower-post-deploy-report'
 LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
     '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
@@ -42,6 +43,12 @@ _HANDOFF_ATTRIBUTE = re.compile(
 _HANDOFF_BLOCK = re.compile(
     rf'<{DEPLOY_HANDOFF_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*>'
     rf'(?P<summary>.*?)</{DEPLOY_HANDOFF_TAG}>',
+    re.IGNORECASE | re.DOTALL,
+)
+_CALLBACK_CANCEL_OPEN = re.compile(rf'<{CANCEL_DEPLOY_CALLBACK_TAG}(?=$|[^\w:-])', re.IGNORECASE)
+_CALLBACK_CANCEL_BLOCK = re.compile(
+    rf'<{CANCEL_DEPLOY_CALLBACK_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*'
+    rf'(?:/>|>(?P<reason>.*?)</{CANCEL_DEPLOY_CALLBACK_TAG}>)',
     re.IGNORECASE | re.DOTALL,
 )
 _NON_PROSE = re.compile(
@@ -245,6 +252,61 @@ def strip_worktree_deploy_handoff_tag(text):
     for match in reversed(list(_HANDOFF_BLOCK.finditer(_request_prose(text)))):
         text = text[:match.start()] + text[match.end():]
     return text.rstrip()
+
+
+def _deploy_callback_cancel(text):
+    empty = {'requested': False, 'batch_seq': None, 'batch_id': None, 'reason': ''}
+    if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
+        return empty, None
+    prose = _request_prose(text)
+    openings = [
+        item for item in _CALLBACK_CANCEL_OPEN.finditer(prose)
+        if not _HANDOFF_EXAMPLE.search(prose[:item.start()].rstrip().rsplit('\n', 1)[-1].strip())
+    ]
+    if len(openings) != 1:
+        return empty, None
+    start = openings[0].start()
+    match = _CALLBACK_CANCEL_BLOCK.match(text, start)
+    prose_match = _CALLBACK_CANCEL_BLOCK.match(prose, start)
+    if not match or text[match.end():].strip() or text[:match.start()].rsplit('\n', 1)[-1].strip():
+        return empty, None
+    if not prose_match or prose_match.end() != match.end():
+        return empty, None
+    values = {}
+    for attr in _HANDOFF_ATTRIBUTE.finditer(match['attrs']):
+        name, value = attr['name'].lower(), attr['value'].strip('"\x27').strip()
+        if name not in {'batch_seq', 'batch_id'} or name in values or not value:
+            return empty, None
+        if name == 'batch_seq':
+            if not re.fullmatch(r'[0-9]{1,19}', value) or int(value) < 1:
+                return empty, None
+            value = int(value)
+        values[name] = value
+    start, end = match.span('reason')
+    reason = text[start:end].strip()[:1200] if start >= 0 else ''
+    return {**empty, **values, 'requested': True, 'reason': reason}, match
+
+
+def parse_worktree_deploy_callback_cancel(text):
+    return _deploy_callback_cancel(text)[0]
+
+
+def strip_worktree_deploy_callback_cancel(text):
+    _, match = _deploy_callback_cancel(text)
+    return text[:match.start()].rstrip() if match else text
+
+
+def build_deploy_callback_guidance(callback):
+    if not callback or callback.get('state') not in {'armed', 'pending'}:
+        return []
+    seq = callback.get('batch_seq')
+    batch = f'第 {seq} 批' if seq is not None else '当前批次'
+    attribute = f' batch_seq="{seq}"' if seq is not None else ''
+    return [
+        f'{batch}部署后的自动回调仍有效，普通追问不会取消回调。',
+        f'仅当用户本轮明确要求取消或放弃{batch}部署后的自动回调时，'
+        f'才在回复末尾单独一行输出 <{CANCEL_DEPLOY_CALLBACK_TAG}{attribute} />。',
+    ]
 
 
 def build_worktree_status_block(lines):

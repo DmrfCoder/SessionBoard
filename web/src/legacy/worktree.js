@@ -823,17 +823,21 @@ function worktreeBatchSize(size){
 }
 
 function worktreeBatchHandoff(state,handoff){
+  const {deploy_callback:callback,deploy_terminal_notice:terminalNotice}=state.task.worktree||{};
+  const currentCallback=callback&&(callback.batch_id??null)===(handoff.batch_id??null)?callback:null;
   const batch=worktreeBatchName(handoff.batch_seq);
   const labels={
     queued:'已合回主干 · 等待统一部署',
     started:'已合回主干 · 正在「集成与发布」'+batch+'统一部署'+worktreeBatchSize(handoff.batch_size),
+    deferred_waiting:'已合回主干 · '+batch+'等待空闲安装',
     settled:'已合回并随'+batch+'发布上线',
     blocked:'代码已合回 · '+batch+'主干部署受阻',
     dismissed:'代码已合回 · '+batch+'部署受阻已解除',
   };
   const line=worktreeNode('div','','worktree-alert worktree-deploy-handoff '+
     (handoff.state==='settled'?'worktree-auto-merge-success':handoff.state==='blocked'?'':'worktree-lifecycle-neutral'));
-  const label=worktreeNode('div',Object.hasOwn(labels,handoff.state)?labels[handoff.state]:'代码已合回');
+  const batchState=currentCallback?.batch_state||handoff.state;
+  const label=worktreeNode('div',Object.hasOwn(labels,batchState)?labels[batchState]:'代码已合回');
   label.setAttribute('role',handoff.state==='blocked'?'alert':'status');
   const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
   actions.append(worktreeButton('打开集成与发布',()=>{
@@ -841,8 +845,54 @@ function worktreeBatchHandoff(state,handoff){
     if(typeof openWorktreeBatch==='function')openWorktreeBatch(handoff.integrator_session_id,handoff.batch_id,handoff.batch_seq);
     else navigateToTask(handoff.integrator_session_id)
   }));
-  line.append(label,actions);
+  line.append(label);
+  if(currentCallback)appendWorktreeDeployCallback(state,label,currentCallback,actions);
+  if(terminalNotice?.batch_id===handoff.batch_id&&terminalNotice?.summary){
+    label.append(worktreeNode('div',terminalNotice.summary,'worktree-hint'))
+  }
+  line.append(actions);
   return line
+}
+
+function worktreeDeployCallbackLabel(callback){
+  switch(callback.state){
+    case 'armed': return callback.mode==='continue'?'完成后将自动唤醒继续':'完成后将自动汇报验收结果';
+    case 'pending': return '当前回合结束后将自动回调';
+    case 'dispatching': return '正在唤醒会话投递回执…';
+    case 'dispatched': return '已向会话投递回调';
+    case 'reported': return '已汇报部署结果';
+    case 'canceled': return ['settled','blocked','dismissed'].includes(callback.batch_state)
+      ?'已取消自动回调（未唤醒会话）':'已取消自动回调（完成后仅通知）';
+    case 'failed': return '自动回调派发失败';
+    case 'superseded': return '已由更新部署批次接替'+(callback.batch_state==='blocked'?' · 阻塞后续集成':'');
+    case 'dismissed': return '部署受阻已解除';
+    default: return '';
+  }
+}
+
+function appendWorktreeDeployCallback(state,line,callback,actions){
+  const label=worktreeDeployCallbackLabel(callback);
+  if(label){
+    const hint=worktreeNode('div',label,'worktree-hint');
+    hint.setAttribute('role','status');
+    line.append(hint)
+  }
+  for(const [allowed,action,text,notice] of [
+    [callback.can_cancel,'cancel','取消自动回调','已取消自动回调'],
+    [callback.can_restore,'restore','恢复自动回调','已恢复自动回调'],
+    [callback.can_replay,'replay','补发回执给会话','已登记补发回执'],
+  ]){
+    if(!allowed)continue;
+    const button=worktreeButton(text,()=>runWorktreeAction(state,async()=>{
+      const payload={action};
+      if(callback.batch_id)payload.batch_id=callback.batch_id;
+      if(callback.batch_seq)payload.batch_seq=callback.batch_seq;
+      const data=await requestWorktreeAction(state,'deploy-callback',payload);
+      await refreshAfterWorktreeAction(state,data,notice)
+    }));
+    button.disabled=state.busy;
+    actions.append(button)
+  }
 }
 
 function worktreeIntegratorInfo(task){
@@ -1149,7 +1199,7 @@ function drawWorktreeDetail(state){
   const busySessionId=visiblePeer?.visible!==false&&visiblePeer?.session_id&&visiblePeer.session_id!==task.session_id&&
     tasks.some(item=>item.session_id===visiblePeer.session_id)?visiblePeer.session_id:null;
   const blockedDuration=blocked?worktreeBlockedDuration(autoMerge.blocked_at):'';
-  const signature=JSON.stringify([wt,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
+  const signature=JSON.stringify([wt,wt?.deploy_callback,wt?.deploy_terminal_notice,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
     notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit,busySessionId]);
   if(state.drawn===signature)return;
   state.drawn=signature;
@@ -1282,18 +1332,43 @@ function drawWorktreeDetail(state){
       bar.append(line)
     }
     const deferred=wt.deferred_deploy;
+    const callback=wt.deploy_callback,terminalNotice=wt.deploy_terminal_notice;
     const newerRequest=deferred?.requested&&!deployRunning&&handoff?.state!=='queued'&&(deferred.at||0)>(handoff?.at||0);
     const deployNotice=!newerRequest&&handoff&&
       worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId,deployRunning,deployCompleted,disabledReason);
+    let callbackShown=deployNotice&&handoff.integrator_session_id&&
+      (callback?.batch_id??null)===(handoff.batch_id??null);
     if(deployNotice)bar.append(deployNotice);
-    else if(!blocked&&(!job||worktreeJobMerged(job)||inProgress||merging)&&
-      (newerRequest||(deferred?.requested&&!isMerged))){
+    if((!deployNotice&&!blocked&&(!job||worktreeJobMerged(job)||inProgress||merging)&&
+      (newerRequest||(deferred?.requested&&!isMerged)))||
+      (deferred?.requested&&callback&&!callback.batch_id&&!callbackShown)){
       const intercepted=deferred.source==='guard_blocked'||(!deferred.source&&deferred.blocked_command);
       const message=intercepted?'已拦截隔离区直发，完成后将合回主干再触发部署'
         :'已登记主分支部署，本轮合回 '+targetBranch+' 后将基于主干自动部署';
       const line=worktreeNode('div',message,
         'worktree-alert worktree-lifecycle-neutral');
       line.setAttribute('role','status');
+      if(callback&&!callback.batch_id){
+        const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
+        appendWorktreeDeployCallback(state,line,callback,actions);
+        if(actions.childNodes.length)line.append(actions);
+        callbackShown=true
+      }
+      bar.append(line)
+    }
+    if(callback&&!callbackShown){
+      const line=worktreeNode('div','','worktree-alert worktree-lifecycle-neutral');
+      const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
+      appendWorktreeDeployCallback(state,line,callback,actions);
+      if(actions.childNodes.length)line.append(actions);
+      if(line.childNodes.length)bar.append(line)
+    }
+    if(terminalNotice&&(!deployNotice||!handoff.integrator_session_id||handoff.batch_id!==terminalNotice.batch_id)){
+      const blockedBatch=terminalNotice.batch_state==='blocked';
+      const result=blockedBatch?'主干部署受阻 · 阻塞后续集成':'部署已结束';
+      const line=worktreeNode('div',[worktreeBatchName(terminalNotice.batch_seq)+result,terminalNotice.summary]
+        .filter(Boolean).join(' · '),'worktree-alert'+(blockedBatch?'':' worktree-lifecycle-neutral'));
+      line.setAttribute('role',blockedBatch?'alert':'status');
       bar.append(line)
     }
     if(wt.status==='cleaned'&&wt.gc?.reason){
@@ -1341,6 +1416,7 @@ async function refreshAfterWorktreeAction(state,data,notice){
   const target=tasks.find(task=>task.session_id===state.task.session_id);
   const record=data.record||data.worktree;
   if(record&&target)target.worktree=record;
+  if(record&&target&&Object.hasOwn(data,'deploy_callback'))target.deploy_callback=record.deploy_callback??data.deploy_callback;
   rememberWorktreeIntegrationJob(state,data.latest_integration_job);
   if(data.worktree_wait&&target)target.worktree_wait=data.worktree_wait;
   state.notice=notice;

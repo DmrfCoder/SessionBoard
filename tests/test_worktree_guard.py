@@ -5,9 +5,11 @@ import tempfile
 import unittest
 
 from tatai.core.worktree_guard import (
+    CANCEL_DEPLOY_CALLBACK_TAG,
     DEPLOY_HANDOFF_TAG,
     MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
+    build_deploy_callback_guidance,
     build_worktree_prompt_context,
     build_worktree_status_block,
     detect_worktree_deploy_intent,
@@ -17,9 +19,57 @@ from tatai.core.worktree_guard import (
     evaluate_worktree_deploy_command,
     extract_worktree_deploy_handoff,
     inject_worktree_prompt_context,
+    parse_worktree_deploy_callback_cancel,
     parse_worktree_deploy_handoff,
+    strip_worktree_deploy_callback_cancel,
     strip_worktree_deploy_handoff_tag,
 )
+
+
+class DeployCallbackGuardTests(unittest.TestCase):
+    def test_parses_and_strips_only_the_trailing_control_tag(self):
+        tag = CANCEL_DEPLOY_CALLBACK_TAG
+        for control, expected in (
+            (f'<{tag} />', (None, None, '')),
+            (f'<{tag} batch_seq="5" />', (5, None, '')),
+            (f'<{tag} batch_id="batch-5" batch_seq="5">人工接手验收</{tag}>', (5, 'batch-5', '人工接手验收')),
+        ):
+            with self.subTest(control=control):
+                reply = f'已收到。\r\n\r\n{control}\r\n'
+                seq, batch_id, reason = expected
+                self.assertEqual(parse_worktree_deploy_callback_cancel(reply), {
+                    'requested': True, 'batch_seq': seq, 'batch_id': batch_id, 'reason': reason,
+                })
+                self.assertEqual(strip_worktree_deploy_callback_cancel(reply), '已收到。')
+
+    def test_ignores_examples_and_markup_without_stripping_display_text(self):
+        name = CANCEL_DEPLOY_CALLBACK_TAG
+        tag = f'<{name} batch_seq="5" />'
+        for reply in (
+            f'示例：\n\n{tag}', f'Example:\n{tag}', f'\x60\x60\x60xml\n{tag}\n\x60\x60\x60',
+            f'~~~xml\n{tag}', f'> {tag}', f'    {tag}', f'\x60{tag}\x60',
+            f'说明 {tag}', f'{tag}\n继续说明', f'{tag}\n{tag}',
+            f'<{name} batch_seq="zero" />', f'<{name} batch_id="" />',
+            f'<{name} batch_seq="5" batch_seq="6" />', f'<{name} batch_no="5" />',
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(parse_worktree_deploy_callback_cancel(reply), {
+                    'requested': False, 'batch_seq': None, 'batch_id': None, 'reason': '',
+                })
+                self.assertEqual(strip_worktree_deploy_callback_cancel(reply), reply)
+        reply = f'示例：\n> {tag}\n\n已收到。\n{tag}'
+        self.assertTrue(parse_worktree_deploy_callback_cancel(reply)['requested'])
+        self.assertEqual(strip_worktree_deploy_callback_cancel(reply), f'示例：\n> {tag}\n\n已收到。')
+
+    def test_guidance_requires_explicit_intent_and_uses_known_batch_number(self):
+        for state, seq in (('armed', None), ('pending', 5)):
+            with self.subTest(state=state):
+                guidance = '\n'.join(build_deploy_callback_guidance({'state': state, 'batch_seq': seq}))
+                self.assertIn('普通追问不会取消回调', guidance)
+                self.assertIn('用户本轮明确要求', guidance)
+                attr = ' batch_seq="5"' if seq else ''
+                self.assertIn(f'<{CANCEL_DEPLOY_CALLBACK_TAG}{attr} />', guidance)
+        self.assertEqual(build_deploy_callback_guidance({'state': 'canceled'}), [])
 
 
 class MainReadonlyGuardTests(unittest.TestCase):

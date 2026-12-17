@@ -83,18 +83,6 @@ _GUEST_READONLY_GUIDANCE = (
 )
 
 
-def _cancel_manual_followup_deploy_reports(board, session_ids):
-    from tatai.web.handlers.worktree import cancel_post_deploy_report_wait
-
-    for session_id in session_ids:
-        # A human follow-up still supersedes any scheduled deployment report.
-        try:
-            if cancel_post_deploy_report_wait(board, session_id):
-                board.bump_event_seq()
-        except (OSError, sqlite3.Error):
-            _LOG.warning('Unable to clear deployment report wait for %s', session_id, exc_info=True)
-
-
 def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
     from tatai.core import schedule_store
     from tatai.core.team_orchestrator import is_post_stop_readonly_followup
@@ -141,7 +129,6 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
 
 def _manual_watch_context(board, sid, request_sid=None, *, prompt=None, image_paths=None, is_team=False):
     session_ids = dict.fromkeys(value for value in (sid, request_sid) if value)
-    _cancel_manual_followup_deploy_reports(board, session_ids)
     return _watch_context(board, sid, session_ids, prompt=prompt, image_paths=image_paths, is_team=is_team)
 
 
@@ -477,10 +464,20 @@ class FollowupHandlers:
 
     def handle_interrupt(self, session_id):
         from tatai.core import team_orchestrator
-        from tatai.web.handlers.worktree import active_deploy_child, deployment_turn_active
+        from tatai.web.handlers.worktree import active_deploy_child, deploy_callback_stop_notice, deployment_turn_active
 
+        original_sid = session_id
         if not deployment_turn_active(self.server, session_id):
             session_id = active_deploy_child(self.server, session_id) or session_id
+
+        def stop_response(body):
+            if not body.get('ok') or body.get('canceled'):
+                return body
+            for sid in dict.fromkeys((original_sid, session_id)):
+                if notice := deploy_callback_stop_notice(self.server, sid):
+                    return {**body, 'notice': ' '.join(filter(None, (body.get('notice'), notice)))}
+            return body
+
         if teams.is_team_session(session_id):
             payload = {}
             valid_payload = False
@@ -531,7 +528,7 @@ class FollowupHandlers:
                     pause_watches()
                 elif status == 409 and body.get('error') == '当前没有正在执行的任务' and pause_watches():
                     status, body = 200, {'ok': True, 'notice': '已暂停关联异步守望。'}
-                send(status, body)
+                send(status, stop_response(body) if 200 <= status < 300 else body)
 
             self.send_json = send_stop
             try:
@@ -590,10 +587,12 @@ class FollowupHandlers:
                 pause_watches()
                 if stop_req_id:
                     followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
-                self.send_json(202, {'ok': True, 'status': 'interrupting', 'notice': '正在停止当前 CLI 任务…'})
+                self.send_json(202, stop_response(
+                    {'ok': True, 'status': 'interrupting', 'notice': '正在停止当前 CLI 任务…'},
+                ))
                 return
         if status != 'running' and (not expected or expected == turn_id) and pause_watches():
-            self.send_json(200, {'ok': True, 'notice': '已暂停关联异步守望。'})
+            self.send_json(200, stop_response({'ok': True, 'notice': '已暂停关联异步守望。'}))
             return
         if not isinstance(expected, str) or not expected:
             self.send_json(409, {'error': '页面缺少运行轮次，请刷新看板后重试'})
@@ -610,7 +609,7 @@ class FollowupHandlers:
             return
         try:
             result = interrupt_app_turn(session_id, expected)
-            self.send_json(200, result)
+            self.send_json(200, stop_response(result))
         except StaleTurnError as exc:
             self.send_json(409, {'error': str(exc)})
         except (QuestionError, OSError, ValueError, KeyError) as exc:
@@ -886,9 +885,6 @@ class FollowupHandlers:
                     return
             if _is_manual_queued_followup(spec):
                 alias_sid = spec.get('request_sid') or request_session_id
-                _cancel_manual_followup_deploy_reports(
-                    board, dict.fromkeys(value for value in (session_id, alias_sid) if value),
-                )
                 if alias_sid and alias_sid != session_id and not spec.get('request_sid'):
                     spec = update_queued_cli_followup(
                         board, session_id, req_id, lambda item: item.update(request_sid=alias_sid),
@@ -1612,10 +1608,13 @@ class FollowupHandlers:
                             effective_prompt += paused_watch_prompt
                         if not queued:
                             try:
+                                user_meta = {'referenced_sessions': references} if references else {}
+                                if guest_ctx:
+                                    user_meta['guest_tool_policy'] = guest_ctx['tool_policy']
                                 request_id = team_orchestrator.start_team_turn(
                                     self.server, session_id,
                                     prompt=effective_prompt, display_text=intent_text,
-                                    user_meta={'referenced_sessions': references} if references else None,
+                                    user_meta=user_meta or None,
                                     image_paths=image_paths, image_ids=image_ids, quote=quote,
                                     request_id=request_id, resume_checkpoint=resume_cp,
                                 )

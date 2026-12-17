@@ -201,14 +201,21 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
             self.assertIn(value, sent['prompt'])
         self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'active')
 
-    def test_codex_followup_carries_context_and_duplicate_does_not_cancel_report_again(self):
+    def test_codex_followup_preserves_watch_and_deploy_callback_across_duplicate(self):
         job = self.watch(external_ids=['已有查询'])
+        store = worktree.worktree_store(self.board)
+        root = Path(self.board.sessions[SID]['cwd'])
+        checkout = root / 'checkout'
+        checkout.mkdir()
+        now = time.time()
+        store.create_worktree(
+            SID, repo_root=str(root), worktree_path=str(checkout), branch_name='tower/test',
+            base_ref='main', base_commit='deadbeef', host='codex', managed_by_tower=True, status='active',
+            meta={'deferred_deploy': {'requested': True, 'at': now, 'turn_at': now}, 'auto_merge_armed': True},
+        )
         payload = {'prompt': '先看结果', 'client_request_id': 'codex-manual-followup'}
         handler = self.handler(payload)
-        with (
-            patch.object(followups, 'launch_cli_followup_spec') as launch,
-            patch.object(worktree, 'cancel_post_deploy_report_wait', return_value=True) as cancel_report,
-        ):
+        with patch.object(followups, 'launch_cli_followup_spec') as launch:
             handler.handle_followup(SID)
             self.assertEqual(handler.send_json.call_args.args[0], 202)
             spec = launch.call_args.args[2]
@@ -221,7 +228,8 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertTrue(handler.send_json.call_args.args[1]['duplicate'])
         self.assertEqual(schedule_store.get_job(other['job_id'])['status'], 'active')
         launch.assert_called_once()
-        cancel_report.assert_called_once_with(self.board, SID)
+        self.assertTrue(worktree.has_active_deploy_callback(self.board, SID))
+        self.assertIsNone(store.get_worktree(SID)['meta'].get('post_deploy_continue_reset_at'))
 
     def test_followup_with_image_preserves_watch_for_single_model_and_team(self):
         job = self.watch()
@@ -416,18 +424,14 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         refreshed = followups.refresh_followup_watch_context(self.board, SID, spec)
         self.assertEqual(refreshed['prompt'], followups.antigravity_queue.delivery_text('先看结果', req))
 
-    def test_manual_context_deduplicates_watch_across_sessions_and_cancels_reports(self):
+    def test_manual_context_deduplicates_watches_across_sessions(self):
         job = self.watch()
         other = self.watch(PEER)
-        with (
-            patch.object(schedule_store, 'list_active_watches', side_effect=[[job], [job, other]]) as watches,
-            patch.object(worktree, 'cancel_post_deploy_report_wait', return_value=True) as cancel_report,
-        ):
+        with patch.object(schedule_store, 'list_active_watches', side_effect=[[job], [job, other]]) as watches:
             context = followups._manual_watch_context(self.board, SID, PEER)
         snapshot = json.loads(context.splitlines()[-2])
         self.assertEqual([entry['job_id'] for entry in snapshot], [job['job_id'], other['job_id']])
         self.assertEqual(watches.call_args_list, [call(SID, include_paused=True), call(PEER, include_paused=True)])
-        self.assertEqual(cancel_report.call_args_list, [call(self.board, SID), call(self.board, PEER)])
 
     def test_refresh_skips_guest_workflow_and_confirmation_queue_entries(self):
         self.watch()

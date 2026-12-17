@@ -2177,3 +2177,76 @@ test('merged badge shows merge timestamp and updates when a newer merge complete
   assert.match(secondBadge.textContent, /^已合回 p\/xuefanggang\/reader-report · (?:今天 |\d{2}-\d{2} )\d{2}:\d{2}$/);
   assert.notEqual(secondBadge.textContent, firstText);
 });
+
+test('integrator callback controls remain available during deployment and use batch-specific requests', async () => {
+  let release;
+  const handoff = {integrator_session_id: 'integrator', batch_id: 'batch-7', batch_seq: 7, state: 'started'};
+  const callback = {batch_id: 'batch-7', batch_seq: 7, batch_state: 'started', mode: 'continue'};
+  const task = {session_id: 'origin', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'merged', deploy_running: true, deploy_handoff: handoff,
+  }};
+  const {context, detail, requests} = setup(({method}) => method === 'POST'
+    ? new Promise(resolve => { release = resolve; }) : reply({ok: true}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  const render = (state, flags = {}) => {
+    task.worktree.deploy_callback = {...callback, state, ...flags};
+    context.renderWorktreeDetail(task);
+  };
+  const act = async (label, action, next) => {
+    assert.equal(button(label).disabled, false);
+    const pending = button(label).fire('click');
+    assert.equal(button(label).disabled, true);
+    assert.deepEqual(requests.filter(request => request.method === 'POST').at(-1), {
+      url: '/api/sessions/origin/worktree/deploy-callback', method: 'POST',
+      body: {action, batch_id: 'batch-7', batch_seq: 7},
+    });
+    const updated = {...callback, ...next};
+    release(reply({ok: true, worktree: {...task.worktree, deploy_callback: updated}, deploy_callback: updated}));
+    await pending;
+    assert.equal(task.deploy_callback.state, next.state);
+  };
+
+  render('armed', {can_cancel: true});
+  assert.match(detail.textContent, /完成后将自动唤醒继续/);
+  await act('取消自动回调', 'cancel', {state: 'canceled', can_restore: true});
+  assert.match(detail.textContent, /已取消自动回调（完成后仅通知）/);
+  await act('恢复自动回调', 'restore', {state: 'armed', can_cancel: true});
+  render('armed', {mode: 'report'});
+  assert.match(detail.textContent, /完成后将自动汇报验收结果/);
+  render('dispatching');
+  assert.match(detail.textContent, /正在唤醒会话投递回执/);
+  render('pending', {can_cancel: true});
+  assert.match(detail.textContent, /当前回合结束后将自动回调/);
+  assert.equal(button('取消自动回调').disabled, false);
+
+  task.worktree.deploy_running = false;
+  handoff.state = callback.batch_state = 'blocked';
+  render('superseded');
+  assert.match(detail.textContent, /已由更新部署批次接替 · 阻塞后续集成/);
+  handoff.state = callback.batch_state = 'settled';
+  render('canceled');
+  assert.match(detail.textContent, /已取消自动回调（未唤醒会话）/);
+  render('failed', {can_replay: true});
+  assert.match(detail.textContent, /自动回调派发失败/);
+  await act('补发回执给会话', 'replay', {state: 'pending'});
+});
+
+test('pre-merge callback omits batch identifiers and an older blocked batch still surfaces its notice', async () => {
+  const callback = {batch_id: null, batch_seq: null, batch_state: 'merging', state: 'armed', can_cancel: true};
+  const task = {session_id: 'deferred', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'active', auto_merge: {state: 'merging'},
+    deferred_deploy: {requested: true, at: 2}, deploy_callback: callback,
+    deploy_terminal_notice: {batch_id: 'old-batch', batch_seq: 6, batch_state: 'blocked', summary: '旧批次验收受阻'},
+  }};
+  const {context, detail, requests} = setup(({method}) => {
+    if (method !== 'POST') return reply({ok: true});
+    const canceled = {...callback, state: 'canceled', can_cancel: false, can_restore: true};
+    return reply({ok: true, worktree: {...task.worktree, deploy_callback: canceled}, deploy_callback: canceled});
+  }, task);
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /已登记主分支部署.*完成后将自动汇报验收结果/);
+  assert.match(detail.textContent, /第 6 批主干部署受阻 · 阻塞后续集成 · 旧批次验收受阻/);
+  await detail.findAll(withText('button', '取消自动回调'))[0].fire('click');
+  assert.deepEqual(requests.find(request => request.method === 'POST').body, {action: 'cancel'});
+  assert.equal(detail.findAll(withText('button', '恢复自动回调'))[0].disabled, false);
+});

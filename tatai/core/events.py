@@ -180,6 +180,7 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
 def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None,
                   team_stamp_meta=None, deploy_records=None, conflict_records=None, _visited=frozenset(),
                   team_ledger_stamps=None, _probe=None):
+    from tatai.core import worktree_integrator
     from tatai.web.handlers import worktree
 
     if task.get('is_repo_integrator'):
@@ -240,6 +241,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     ]
     meta = record['meta']
     deployment = (meta.get('auto_merge'), meta.get('deploy_handoff'), meta.get('post_deploy_commit'),
+                  worktree_integrator.resolve_deploy_callback(record),
+                  meta.get('last_human_turn_at'), meta.get('deploy_terminal_notice'),
                   state, children, child_stamps)
     return f'{stamp}:d{_stamp_digest(deployment)}'
 

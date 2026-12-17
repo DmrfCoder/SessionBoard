@@ -6495,6 +6495,8 @@ def _execute_role_attempt(
 
 
 def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_active_worker=False, allow_mermaid=True):
+    from tatai.core.worktree_guard import strip_worktree_deploy_callback_cancel
+
     meta = dict(result['reply_meta'])
     if gate_meta is not None:
         meta['final_gate'] = gate_meta
@@ -6507,6 +6509,13 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             cleaned = teams._strip_mermaid_fences(clean_reply)
             if cleaned != clean_reply:
                 reply = cleaned
+    raw = result['raw_reply']
+    visible = strip_worktree_deploy_callback_cancel(raw)
+    if visible != raw and not (meta.get('slot_id') or meta.get('parallel_batch_id')
+                               or meta.get('is_intermediate') or meta.get('is_mid_turn_reply')):
+        # Keep control metadata out of the reply text, then authorize it at turn settlement.
+        meta['_deploy_callback_cancel_control'] = raw[len(visible):].strip()
+    reply = visible if reply == raw else strip_worktree_deploy_callback_cancel(reply)
     seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
     if clear_active_worker:
         teams.update_team_state(
@@ -6516,6 +6525,27 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
     teams.advance_worker_cursor(root_sid, cursor_role_id, seq)
     result['seq'] = seq
     board.bump_event_seq()
+
+
+def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_seq):
+    from tatai.web.handlers import worktree
+
+    for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)):
+        if entry['entry_kind'] == 'user':
+            break
+        if entry['entry_kind'] != 'role_reply':
+            continue
+        meta = entry['meta']
+        tag = meta.get('_deploy_callback_cancel_control')
+        if (tag and entry['role_id'] == teams.coordinator_role_id(cfg)
+                and (meta.get('is_coordinator') or cfg.get('mode') == 'pipeline')
+                and not any(meta.get(key) for key in (
+                    'is_intermediate', 'is_mid_turn_reply', 'delegated_to', 'slot_id', 'parallel_batch_id',
+                    'imported_baseline', 'worker_error',
+                ))):
+            return worktree.apply_agent_deploy_callback_cancel(board, root_sid, text=tag)
+        break
+    return False
 
 
 def _mermaid_allowed_for_turn(user_goal, turn_user_text):
@@ -13413,6 +13443,8 @@ def start_team_turn(
                         board, root_session_id, req_id, completed=outcome == 'completed' and not stop_event.is_set(),
                     )
                 elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
+                    if not (turn_read_only or (user_meta or {}).get('guest_tool_policy')):
+                        _apply_coordinator_deploy_callback_cancel(board, root_session_id, cfg, turn_start_seq)
                     waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
             except Exception:
                 _LOG.exception('Unable to update deployment report state for %s', root_session_id)
@@ -13525,14 +13557,6 @@ def start_team_turn(
                         wake_worktree_waiters(board)
                     except Exception:
                         _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
-                elif outcome in {'completed', 'awaiting_async'} and not (
-                    gate_warning or post_stop_readonly_query or is_post_deploy_report
-                ):
-                    try:
-                        from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
-                        dispatch_ready_worktree_auto_merges(board)
-                    except Exception:
-                        _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
             finally:
                 with _active_runs_lock:
                     if stop_event.is_set():
@@ -13548,6 +13572,14 @@ def start_team_turn(
                     _notify_feishu(board)
                 except Exception:
                     pass
+            if outcome in {'completed', 'awaiting_async'} and not (
+                gate_warning or post_stop_readonly_query or is_post_deploy_report
+            ):
+                try:
+                    from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
+                    dispatch_ready_worktree_auto_merges(board)
+                except Exception:
+                    _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
             if outcome in {'completed', 'awaiting_async', 'stopped'}:
                 _dispatch_next_team_followup(board, root_session_id)
 
@@ -13765,14 +13797,6 @@ def _abort_single_worker(board, worker_sid, *, force=False):
 
 
 def pause_associated_watches(board, sid, *, reason, paused_by):
-    if paused_by in {'user_followup', 'user_stop'}:
-        try:
-            from tatai.web.handlers.worktree import cancel_post_deploy_report_wait
-
-            if cancel_post_deploy_report_wait(board, sid):
-                board.bump_event_seq()
-        except (OSError, sqlite3.Error):
-            _LOG.warning('Unable to clear deployment report wait for %s', sid, exc_info=True)
     try:
         paused = schedule_store.pause_session_watches(sid, reason=reason, paused_by=paused_by)
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
@@ -13790,6 +13814,8 @@ def pause_associated_watches(board, sid, *, reason, paused_by):
 
 def interrupt_team_session(board, root_session_id, *, force=False, manual=False):
     """Stop the active Team Orchestrator loop AND interrupt its currently executing host worker(s)."""
+    from tatai.web.handlers.worktree import deploy_callback_stop_notice
+
     now = time.time()
     reason = '这条协同任务已在看板上强制结束' if force else '这条协同任务已在看板上停止'
     if manual:
@@ -13881,10 +13907,14 @@ def interrupt_team_session(board, root_session_id, *, force=False, manual=False)
     if ev is None:
         _dispatch_next_team_followup(board, root_session_id)
     if force:
-        return {'ok': True, 'status': 'stopped', 'notice': '已强制结束当前多 Agent 协同任务；可直接在下方发送新消息继续。'}
-    if canceled_agy_remote:
-        return {'ok': True, 'canceled_remote': True, 'notice': '已停止当前多 Agent 协同任务，并向 Antigravity 桌面端发送立即中止指令'}
-    return {'ok': True, 'notice': '已停止当前多 Agent 协同任务'}
+        result = {'ok': True, 'status': 'stopped', 'notice': '已强制结束当前多 Agent 协同任务，可以发送新消息继续。'}
+    elif canceled_agy_remote:
+        result = {'ok': True, 'canceled_remote': True, 'notice': '已停止当前多 Agent 协同任务，并向 Antigravity 桌面端发送立即中止指令。'}
+    else:
+        result = {'ok': True, 'notice': '已停止当前多 Agent 协同任务。'}
+    if notice := deploy_callback_stop_notice(board, root_session_id):
+        result['notice'] += ' ' + notice
+    return result
 
 
 def _iso_utc_timestamp(value):
@@ -14166,7 +14196,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 'text': teams.clean_display_reply(e['text']),
                 'timestamp': timestamp,
                 'team_meta': {
-                    **meta,
+                    **{key: value for key, value in meta.items() if key != '_deploy_callback_cancel_control'},
                     'kind': 'role_reply',
                     'role_id': e['role_id'],
                     'is_intermediate': is_intermediate,

@@ -1697,8 +1697,9 @@ class Board(ThreadingHTTPServer):
                         completed_root = session_id in pending_cli_followups(self)
 
         if observe_prompt:
-            from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt
+            from tatai.web.handlers.worktree import observe_conflict_guard_user_prompt, observe_deploy_user_prompt
             observe_conflict_guard_user_prompt(self, session_id, title, when)
+            observe_deploy_user_prompt(self, session_id, title, when)
         if expired_archive is not None:
             _delete_expired_archive(session_id, expired_archive)
         persist_observed(self)
@@ -2559,6 +2560,10 @@ def _settle_worktree_deploy_report(board, sid, followup, *, completed):
         if is_report:
             worktree.finish_post_deploy_report(board, sid, followup.get('client_request_id'), completed=completed)
         elif completed and followup.get('confirmation_stage') != 'restating':
+            allow_cancel = not (followup.get('guest_name') or followup.get('guest_tool_policy')
+                                or followup.get('workflow_read_only') or followup.get('internal_team_step'))
+            if allow_cancel:
+                worktree.apply_agent_deploy_callback_cancel(board, sid)
             return False, worktree.prepare_post_deploy_report_wait(board, sid)
     except Exception:
         _LOG.exception('Unable to update deployment report state for %s', sid)

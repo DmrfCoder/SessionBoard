@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
 from tatai.core import dispatch, team_orchestrator, teams, transcripts, worktree_guard
+from tatai.core.board import _settle_worktree_deploy_report
 from tatai.core import worktree_integrator as integration
 from tatai.core.prompts import editable_prompt
 from tatai.web.handlers import worktree as handlers
@@ -226,7 +227,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.assertTrue(self.meta()['deferred_deploy']['continue_after_deploy'])
         self.assertTrue(self.meta()['deferred_deploy']['requested'])
 
-    def test_busy_persistence_flushes_after_idle_and_user_turn_supersedes_it(self):
+    def test_busy_persistence_flushes_after_idle_and_user_turn_keeps_it_armed(self):
         self.arm()
         self.board.sessions[SID]['status'] = 'running'
         batch = self.started_batch()
@@ -243,20 +244,105 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         second = self.started_batch()
         self.finish(second)
         self.arm('新的用户任务')
+        self.assertEqual(self.pending()['batch_id'], second['batch_id'])
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
         self.board.sessions[SID]['status'] = 'completed'
         integration.reconcile_deployments(self.board)
-        self.dispatch.assert_called_once()
+        self.assertEqual(self.dispatch.call_count, 2)
         self.assertIsNone(self.pending())
-        self.assertEqual(self.continuation_state(), 'superseded')
-        self.assertEqual(self.meta()['post_deploy_continue_count'], 0)
+        self.assertEqual(self.continuation_state(), 'dispatched')
+        self.assertEqual(self.meta()['post_deploy_continue_count'], 1)
 
-    def test_user_turn_before_settlement_stops_the_old_batch_from_recreating_a_wakeup(self):
+    def test_followup_before_settlement_releases_completion_wait_but_keeps_callback(self):
         self.arm()
         batch = self.started_batch()
-        self.arm('用户已接管')
+        self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+        self.arm('目前进度怎么样')
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        prompt = handlers.worktree_deploy_prompt('目前进度怎么样', self.record())
+        self.assertIn('普通追问不会取消回调', prompt)
+        self.assertIn('<tower-cancel-deploy-callback batch_seq="1" />', prompt)
+        self.finish(batch)
+        self.dispatch.assert_called_once()
+        self.assertIsNone(self.pending())
+
+    def test_premerge_deployment_request_survives_followup_and_keeps_original_turn(self):
+        self.arm(request_id='original-deploy')
+        original = self.meta()['deferred_deploy']
+        self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
+        self.arm('这轮先不部署，解释一下原部署的进度', request_id='progress-question')
+        carried = self.meta()['deferred_deploy']
+        self.assertTrue(carried['requested'])
+        self.assertEqual(carried['handoff_request_id'], 'original-deploy')
+        self.assertEqual(carried['handoff_turn_at'], original['turn_at'])
+        self.assertEqual(carried['turn_at'], self.meta()['auto_merge_armed_at'])
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        (self.checkout / 'deferred.txt').write_text('已授权合回的改动\n')
+        self.assertEqual(len(self.run_auto_merge('这里是进度说明。')), 1)
+        batch = self.row()['meta']['batches'][-1]
+        self.assertEqual(batch['sources'][0]['request']['handoff_request_id'], 'original-deploy')
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+
+    def test_native_prompt_releases_wait_without_resetting_the_arm(self):
+        self.arm()
+        self.started_batch()
+        arm_at = self.meta()['auto_merge_armed_at']
+        handlers.observe_deploy_user_prompt(self.board, SID, '查一下部署进度', arm_at + 1)
+        self.assertEqual(self.meta()['last_human_turn_at'], arm_at + 1)
+        self.assertEqual(self.meta()['auto_merge_armed_at'], arm_at)
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+
+    def test_stopping_before_merge_keeps_the_deployment_request_for_a_later_clean_turn(self):
+        self.arm(request_id='original-deploy')
+        self.board.followups[SID] = {'client_request_id': 'original-deploy', 'status': 'failed', 'stopped': True}
+        self.assertTrue(handlers._observe_integration_turn(self.board, self.store, self.record(), True, {}))
+        self.assertTrue(self.meta()['deferred_deploy']['requested'])
+        self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+        self.assertFalse(handlers.handoff_completion_suppressed(self.board, SID))
+        self.board.followups.pop(SID)
+        self.arm('继续核对改动', request_id='resume-development')
+        self.assertEqual(self.meta()['deferred_deploy']['handoff_request_id'], 'original-deploy')
+        (self.checkout / 'resumed.txt').write_text('已恢复并验收\n')
+        self.assertEqual(len(self.run_auto_merge('核对完成。')), 1)
+
+    def test_model_cancel_is_applied_only_for_current_owner_final_reply(self):
+        self.arm()
+        batch = self.started_batch()
+        self.arm('取消这一批的自动回调')
+        tag = '<tower-cancel-deploy-callback batch_seq="1">我会自己验收</tower-cancel-deploy-callback>'
+        final = {'role': 'assistant', 'phase': 'final_answer', 'text': f'已收到。\n{tag}',
+                 'timestamp': self.meta()['auto_merge_armed_at'] + 1}
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value={'messages': [final], 'revision': 1}):
+            self.assertEqual(_settle_worktree_deploy_report(self.board, SID, {'guest_name': '访客'}, completed=True),
+                             (False, False))
+            self.assertTrue(handlers.has_active_deploy_callback(self.board, SID))
+            self.assertEqual(_settle_worktree_deploy_report(self.board, SID, {}, completed=True), (False, False))
+            self.assertEqual(transcripts.read_transcript(self.board, SID)['messages'][0]['text'], '已收到。')
+        self.assertFalse(handlers.apply_agent_deploy_callback_cancel(self.board, SID, f'> {tag}'))
+        self.assertEqual(self.continuation_state(), 'canceled')
+        self.assertEqual(handlers.public_worktree(self.record())['deploy_callback']['reason'], 'model_canceled')
         self.finish(batch)
         self.dispatch.assert_not_called()
         self.assertIsNone(self.pending())
+        self.assertEqual(self.meta()['deploy_terminal_notice']['callback_state'], 'canceled')
+
+    def test_newer_explicit_batch_replaces_pending_callback_and_retains_blocked_notice(self):
+        self.arm()
+        first = self.started_batch()
+        self.finish(first, error='待空闲安装', deferred_install={'status': 'waiting'})
+        self.arm('请重新部署到预发', request_id='new-release')
+        second = self.started_batch()
+        self.assertEqual(self.meta()['deploy_callbacks'][first['batch_id']]['superseded_by_batch'], second['batch_id'])
+        integration._apply_deferred_install_outcome(
+            self.board, self.store, str(self.repo), first['batch_id'], {'status': 'failed', 'error': '安装失败'},
+        )
+        self.dispatch.assert_not_called()
+        notice = self.meta()['deploy_terminal_notice']
+        self.assertEqual((notice['batch_id'], notice['batch_state'], notice['callback_state']),
+                         (first['batch_id'], 'blocked', 'superseded'))
 
     def test_dismissed_blocked_batch_clears_a_pending_wakeup(self):
         self.arm()

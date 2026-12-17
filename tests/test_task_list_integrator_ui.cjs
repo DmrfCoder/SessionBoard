@@ -369,3 +369,26 @@ test('dock subtitle shows 待空闲安装 instead of 已发布 for deferred bloc
   toggle.click();
   assert.equal(dockList.children[0].querySelector('.integrator-dock-subtitle').textContent, '第 9 批待空闲安装');
 });
+
+test('the sidebar redraws for handoff suppression and callback badges without a session status change', () => {
+  const callback = {batch_seq: 7, batch_state: 'started', state: 'armed'};
+  const origin = task('origin', {handoff_report_pending: true, worktree: {deploy_callback: callback}});
+  const {context, elements} = setup([origin]);
+  const render = (status, badge) => {
+    context.renderList();
+    assert.equal(elements.list.querySelector('.state-tag').textContent, status);
+    assert.equal(elements.list.querySelector('.async-watch-tag')?.textContent, badge);
+  };
+
+  render('第 7 批部署中', '部署中 · 待回调');
+  callback.batch_seq = null;
+  render('等待部署回调', '部署中 · 待回调');
+  origin.handoff_report_pending = false;
+  callback.state = 'pending';
+  render('已完成', '回调待投递');
+  callback.state = 'failed';
+  render('已完成', '回调失败');
+  origin.status = 'running';
+  origin.last_activity_at = Date.now() / 1000;
+  render('正在执行', undefined);
+});

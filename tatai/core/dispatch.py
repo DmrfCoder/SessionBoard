@@ -651,6 +651,7 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
             board, sid, prompt=spec['prompt'], display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
+            **({'user_meta': {'guest_tool_policy': head['guest_tool_policy']}} if head.get('guest_tool_policy') else {}),
         )
     except team_orchestrator.TeamBusyError:
         return

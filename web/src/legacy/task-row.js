@@ -190,6 +190,10 @@ function taskStatusLabel(task,detail=false){
   }
   if(teamGateNeedsRuling(task))return '终验待裁决';
   if(task?.team?.final_gate_state?.status==='error')return '终验暂不可用';
+  if(task?.handoff_report_pending===true&&task.team?.status!=='running'){
+    const callback=task.deploy_callback||task.worktree?.deploy_callback;
+    return callback?.batch_seq?'第 '+callback.batch_seq+' 批部署中':'等待部署回调'
+  }
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
@@ -252,6 +256,17 @@ function taskWatchBadge(task){
   const checks=active.reduce((count,watch)=>count+(watch.check_count||0),0);
   const ids=new Set(active.flatMap(watch=>watch.external_ids||[]));
   return {label:'守望中',tone:'watching',title:'已查 '+checks+' 次 · '+ids.size+' 个外部任务'}
+}
+
+function taskDeployCallbackBadge(task){
+  if(task.is_draft_creating||['running','launching'].includes(task.status)||task.team?.status==='running')return null;
+  const callback=task.deploy_callback||task.worktree?.deploy_callback;
+  if(callback?.state==='armed'&&['merging','queued','started','deferred_waiting'].includes(callback.batch_state)){
+    return {label:'部署中 · 待回调',tone:'watching'}
+  }
+  if(callback?.state==='pending')return {label:'回调待投递',tone:'watching'};
+  if(callback?.state==='failed')return {label:'回调失败',tone:'error'};
+  return null
 }
 
 function taskRow(task,searchHit,searchQuery){
@@ -365,16 +380,18 @@ function taskRow(task,searchHit,searchQuery){
     }
   }
   a.append(top,bottom);
-  const watch=taskWatchBadge(task);
-  if(watch){
+  const badges=[taskWatchBadge(task),taskDeployCallbackBadge(task)].filter(Boolean);
+  if(badges.length){
     const meta=document.createElement('div');
     meta.className='task-watch-meta';
-    const badge=document.createElement('span');
-    badge.className='async-watch-tag';
-    badge.dataset.tone=watch.tone;
-    badge.textContent=watch.label;
-    if(watch.title)badge.title=watch.title;
-    meta.append(badge);
+    for(const {label,tone,title} of badges){
+      const badge=document.createElement('span');
+      badge.className='async-watch-tag';
+      badge.dataset.tone=tone;
+      badge.textContent=label;
+      if(title)badge.title=title;
+      meta.append(badge)
+    }
     a.append(meta)
   }
   if(creating){

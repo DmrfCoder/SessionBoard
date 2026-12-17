@@ -265,3 +265,27 @@ test('submitting form in force-stop mode calls forceStopCurrent() with {turn_id,
   assert.equal(action.disabled, false);
   assert.equal(f.$('followup-state').textContent, '已在看板结束当前轮次；可直接在下方发送新消息继续。');
 });
+
+test('idle solo and team composers stay in send mode during integrator deployments', () => {
+  for (const team of [undefined, {enabled: true, status: 'completed'}]) {
+    const callback = {batch_state: 'started', batch_seq: 7, state: 'armed', mode: team ? 'continue' : 'report'};
+    const f = createFixture('codex', {
+      status: 'completed', team, handoff_report_pending: true,
+      ...(team ? {deploy_callback: callback} : {worktree: {deploy_callback: callback, deploy_running: true}}),
+    });
+    const action = f.$('send');
+    f.scope.renderComposer(f.task);
+    assert.equal(action.dataset.mode, 'send');
+    assert.equal(action.textContent, '发送');
+    assert.equal(action.disabled, false);
+    assert.equal(f.$('prompt').placeholder,
+      '主干第 7 批部署中 · 可直接追问，部署完成后仍会自动'+(team ? '唤醒继续' : '汇报结果')+'…');
+
+    Object.assign(callback, {state: 'canceled', batch_seq: null, batch_state: 'deferred_waiting'});
+    f.$('prompt').value = '目前进度如何？';
+    f.scope.renderComposer(f.task);
+    assert.equal(action.dataset.mode, 'send');
+    assert.equal(action.disabled, false);
+    assert.equal(f.$('prompt').placeholder, '主干部署中（已取消自动回调）· 可直接追问…');
+  }
+});

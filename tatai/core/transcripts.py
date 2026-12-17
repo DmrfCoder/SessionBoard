@@ -25,7 +25,7 @@ from tatai.core.transcript_cache import (
     _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
 )
 from tatai.core.turn_metrics import parse_timestamp_seconds
-from tatai.core.worktree_guard import POST_DEPLOY_REPORT_TAG
+from tatai.core.worktree_guard import CANCEL_DEPLOY_CALLBACK_TAG, POST_DEPLOY_REPORT_TAG, strip_worktree_deploy_callback_cancel
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
@@ -36,6 +36,11 @@ _POST_DEPLOY_REPORT_TRIGGER = re.compile(rf'(?m)^<{POST_DEPLOY_REPORT_TAG}(?=[\s
 
 def _is_post_deploy_report_trigger(message):
     return message.get('role') == 'user' and bool(_POST_DEPLOY_REPORT_TRIGGER.search(message.get('text') or ''))
+
+
+def _has_deploy_callback_tag(message):
+    text = message.get('text')
+    return message.get('role') == 'assistant' and isinstance(text, str) and CANCEL_DEPLOY_CALLBACK_TAG in text.lower()
 
 
 def is_worktree_conflict_request(meta):
@@ -475,8 +480,20 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     )
     result = _with_worktree_conflict_messages(board, session_id, result)
     messages = result.get('messages') or []
-    visible = [message for message in messages if not _is_post_deploy_report_trigger(message)]
-    if len(visible) != len(messages):
+    visible = []
+    changed = False
+    for message in messages:
+        if _is_post_deploy_report_trigger(message):
+            changed = True
+            continue
+        if _has_deploy_callback_tag(message):
+            text = message['text']
+            cleaned = strip_worktree_deploy_callback_cancel(text)
+            if cleaned != text:
+                message = {**message, 'text': cleaned}
+                changed = True
+        visible.append(message)
+    if changed:
         result = dict(result, messages=visible)
     record = worktree.deployment_records(board).get(session_id)
     if not record:
@@ -561,6 +578,7 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
     else:
         snapshot = get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
     if snapshot and any(is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
+                        or _has_deploy_callback_tag(message)
                         for message in snapshot['result']['messages']):
         return None
     return snapshot

@@ -876,7 +876,15 @@ function renderClaudeComposer(task,action){
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
   const designConfirmPaused=task?.team?.status==='paused_checkpoint'&&task?.team?.checkpoint?.kind==='design_confirm';
   const designMention=String(task?.team?.checkpoint?.design_coordinator_mention||task?.team?.checkpoint?.next_role_mention||'3-1').trim().replace(/^@/,'')||'3-1';
-  if(task?.team?.enabled||designConfirmPaused){
+  const callback=task?.deploy_callback||task?.worktree?.deploy_callback;
+  const idleDeploy=!runningNow&&!waiting&&!hasActiveQuestion&&!confirmPending&&!designConfirmPaused&&
+    ['merging','queued','started','deferred_waiting'].includes(callback?.batch_state);
+  if(idleDeploy&&['armed','canceled'].includes(callback.state)){
+    const deployment='主干'+(callback.batch_seq?'第 '+callback.batch_seq+' 批':'')+'部署中';
+    $('prompt').placeholder=callback.state==='armed'
+      ?deployment+' · 可直接追问，部署完成后仍会自动'+(callback.mode==='continue'?'唤醒继续':'汇报结果')+'…'
+      :deployment+'（已取消自动回调）· 可直接追问…';
+  }else if(task?.team?.enabled||designConfirmPaused){
     const stickyMention=task?.team?.mode!=='pipeline'?String(task?.team?.sticky_role_mention||'').trim().replace(/^@/,''):'';
     const idlePlaceholder=stickyMention&&!waiting&&!needsApproval?`当前默认由 @${stickyMention} 处理，输入消息继续追问（输入 @ 可切换）…`:'输入消息，继续追问…';
     $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;

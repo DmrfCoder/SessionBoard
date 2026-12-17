@@ -229,12 +229,149 @@ def _deployment_excerpt(text, limit):
     return _deployment_summary(text, limit, single_line=True)
 
 
-def deployment_status_lines(handoff):
-    if not handoff.get('state'):
-        return []
-    seq = handoff.get('batch_seq')
-    state = handoff['state']
+_REPLAYABLE_CALLBACK_STATES = {'canceled', 'failed', 'superseded'}
+_TERMINAL_DEPLOY_STATES = {'settled', 'blocked'}
+_CANCEL_REASONS = {'user_canceled', 'model_canceled'}
+
+
+def _callback_mode(request):
+    return 'continue' if request.get('continue_after_deploy') is True else 'report'
+
+
+def _handoff_request_at(handoff):
+    return handoff.get('request_at') or (handoff.get('request') or {}).get('at') or handoff.get('at') or 0
+
+
+def _callback_batch_state(handoff):
+    if handoff.get('dismissed') or handoff.get('state') == 'dismissed':
+        return 'dismissed'
     if (handoff.get('deferred_install') or {}).get('status') == 'waiting':
+        return 'deferred_waiting'
+    state = handoff.get('state')
+    return {'completed': 'settled', 'failed': 'blocked'}.get(state, state)
+
+
+def _callback_entry(handoff, request, *, state='armed', reason=None):
+    request_at = _handoff_request_at(handoff)
+    return {
+        'batch_id': handoff.get('batch_id'), 'batch_seq': handoff.get('batch_seq'),
+        'batch_state': _callback_batch_state(handoff), 'request_at': request_at,
+        'mode': _callback_mode(request), 'state': state, 'reason': reason,
+        'superseded_by_batch': None,
+        'handoff_turn_at': request.get('handoff_turn_at') or request.get('turn_at') or request_at,
+        'handoff_request_id': request.get('handoff_request_id'),
+        'updated_at': time.time(), 'replay_count': 0,
+    }
+
+
+def _legacy_callback(meta, handoff):
+    request = handoff.get('request') or {}
+    callback = _callback_entry(handoff, request)
+    state = handoff.get('continuation_state')
+    reason = None
+    batch_id = callback['batch_id']
+    pending = meta.get('pending_post_deploy_continuation') or {}
+    if callback['batch_state'] == 'dismissed':
+        state, reason = 'dismissed', 'batch_dismissed'
+    elif state == 'canceled' or request.get('callback_canceled'):
+        state, reason = 'canceled', request.get('callback_cancel_reason') or 'user_canceled'
+    elif state in {'reported', 'dispatched', 'dispatching', 'failed'}:
+        reason = 'dispatch_error' if state == 'failed' else None
+    elif state == 'superseded' or (meta.get('post_deploy_continue_reset_at') or 0) > callback['handoff_turn_at']:
+        state = 'superseded'
+    elif batch_id and pending.get('batch_id') == batch_id:
+        state = 'dispatching' if pending.get('claimed') else 'pending'
+    elif batch_id and batch_id in (meta.get('continued_batch_ids') or ()):
+        state = 'dispatched'
+    elif callback['batch_state'] in _TERMINAL_DEPLOY_STATES:
+        state, reason = 'failed', 'dispatch_error'
+    else:
+        state = state or 'armed'
+    return {**callback, 'state': state, 'reason': reason, 'updated_at': handoff.get('at') or 0}
+
+
+def _callback_supported(record):
+    return bool(record and record.get('managed_by_tower') and record.get('host') != 'trae'
+                and record.get('repo_root') != record.get('worktree_path'))
+
+
+def _callback_request(meta, request):
+    if (not request.get('handoff_request_id') and request.get('turn_at')
+            and request['turn_at'] == meta.get('auto_merge_armed_at')):
+        return {**request, 'handoff_request_id': meta.get('auto_merge_request_id')}
+    return request
+
+
+def _selected_callback(record, *, batch_id=None):
+    if not _callback_supported(record):
+        return None
+    meta = record['meta']
+    handoff = meta.get('deploy_handoff') or {}
+    callbacks = meta.get('deploy_callbacks') or {}
+    if batch_id is not None and batch_id in callbacks:
+        return callbacks[batch_id]
+    deferred = meta.get('deferred_deploy') or {}
+    if (batch_id is None and deferred.get('requested') and not _is_implicit_source({'request': deferred})
+            and not handoff.get('launch_id')
+            and ((deferred.get('at') or deferred.get('turn_at') or 0) > _handoff_request_at(handoff)
+                 or not handoff.get('batch_id') and handoff.get('integrator_session_id')
+                 and _handoff_request_at(handoff) == deferred.get('at')
+                 or not handoff)):
+        auto = meta.get('auto_merge') or {}
+        state = 'merging' if auto.get('state') == 'merging' else 'queued'
+        callback = _callback_entry({'state': state, 'request_at': deferred.get('at')}, _callback_request(meta, deferred))
+        canceled = deferred.get('callback_canceled')
+        return {**callback, 'state': 'canceled' if canceled else 'armed',
+                'reason': (deferred.get('callback_cancel_reason') or 'user_canceled') if canceled else None,
+                'updated_at': deferred.get('at') or 0}
+    if (not handoff.get('integrator_session_id') or _is_implicit_source(handoff)
+            or batch_id is not None and handoff.get('batch_id') != batch_id):
+        return None
+    return callbacks.get(handoff.get('batch_id')) or _legacy_callback(meta, handoff)
+
+
+def _callback_view(callback):
+    if not callback:
+        return None
+    state, batch_state = callback['state'], callback['batch_state']
+    active_batch = batch_state in {'merging', 'queued', 'started', 'deferred_waiting'}
+    return {
+        'batch_id': callback['batch_id'], 'batch_seq': callback['batch_seq'], 'batch_state': batch_state,
+        'mode': callback['mode'], 'state': state, 'reason': callback['reason'],
+        'handoff_turn_at': callback['handoff_turn_at'],
+        'can_cancel': state == 'pending' or state == 'armed' and active_batch,
+        'can_restore': state == 'canceled' and active_batch,
+        'can_replay': bool(callback['batch_id'] and batch_state in _TERMINAL_DEPLOY_STATES
+                           and state in _REPLAYABLE_CALLBACK_STATES),
+    }
+
+
+def resolve_deploy_callback(record, *, batch_id=None):
+    """Read the current callback or a retained batch without migrating the record."""
+    return _callback_view(_selected_callback(record, batch_id=batch_id))
+
+
+def _save_callback(meta, callback, **changes):
+    callback = {**callback, **changes, 'updated_at': time.time()}
+    callbacks = dict(meta.get('deploy_callbacks') or {})
+    callbacks.pop(callback['batch_id'], None)
+    callbacks[callback['batch_id']] = callback
+    meta['deploy_callbacks'] = dict(sorted(callbacks.items(), key=lambda item: item[1]['updated_at'])[-10:])
+    handoff = meta.get('deploy_handoff') or {}
+    if handoff.get('batch_id') == callback['batch_id']:
+        handoff['continuation_state'] = callback['state']
+    return callback
+
+
+def deployment_status_lines(handoff, *, callback=None):
+    handoff = handoff or {}
+    if callback is not None and callback.get('batch_id') != handoff.get('batch_id'):
+        handoff = {}
+    state = handoff.get('state') or (callback or {}).get('batch_state')
+    if not state:
+        return []
+    seq = (callback or {}).get('batch_seq') or handoff.get('batch_seq')
+    if _callback_batch_state(handoff) == 'deferred_waiting' or state == 'deferred_waiting':
         state = 'waiting（后台安装尚未生效）'
     lines = [f"第 {seq} 批 · {state}" if seq is not None else f'部署状态 · {state}']
     for key, label in (
@@ -243,53 +380,96 @@ def deployment_status_lines(handoff):
     ):
         if value := handoff.get(key):
             lines.append(f'{label}：{value}')
-    if handoff.get('continuation_state') == 'failed':
-        lines.append('自动续跑派发失败，请在原会话核对后继续。')
-    elif not handoff.get('error_detail_excerpt') and handoff.get('message'):
+    if callback is None and handoff.get('integrator_session_id') and not _is_implicit_source(handoff):
+        callback = _legacy_callback({}, handoff)
+    if callback:
+        reason = f'（{callback["reason"]}）' if callback.get('reason') else ''
+        label = '继续验收' if callback['mode'] == 'continue' else '汇报结果'
+        lines.append(f'自动回调 · {label} · {callback["state"]}{reason}')
+    if not handoff.get('error_detail_excerpt') and handoff.get('message'):
         lines.append(_deployment_excerpt(handoff['message'], 240) or '')
     return lines
 
 
 def _post_deploy_terminal(batch):
-    return (batch.get('state') in {'settled', 'blocked'} and not batch.get('dismissed') and not _is_troubleshoot(batch)
-            and (batch.get('deferred_install') or {}).get('status') != 'waiting')
+    return _callback_batch_state(batch) in _TERMINAL_DEPLOY_STATES and not _is_troubleshoot(batch)
 
 
-def _stage_post_deploy_continuation(record, source, batch, handoff):
-    """Persist the wakeup in the same transaction as the terminal batch receipt."""
-    meta, batch_id = record['meta'], batch['batch_id']
+def _terminal_notice(meta, callback, *, summary=None, force=False):
+    notice = {
+        'batch_id': callback['batch_id'], 'batch_seq': callback['batch_seq'],
+        'batch_state': callback['batch_state'], 'callback_state': callback['state'],
+        'reason': callback['reason'], 'summary': _deployment_excerpt(summary, 320) or '请查看部署批次结果。',
+    }
+    previous = meta.get('deploy_terminal_notice') or {}
+    if not force and all(previous.get(key) == notice[key] for key in ('batch_id', 'batch_state', 'callback_state', 'reason')):
+        return False
+    meta['deploy_terminal_notice'] = {**notice, 'at': time.time()}
+    return True
+
+
+def _enqueue_callback(meta, pending):
+    if meta.get('pending_post_deploy_continuation'):
+        waiting = meta.setdefault('pending_post_deploy_continuations', {})
+        waiting[pending['batch_id']] = pending
+    else:
+        meta['pending_post_deploy_continuation'] = pending
+
+
+def _drop_callback_delivery(meta, batch_id):
     pending = meta.get('pending_post_deploy_continuation') or {}
-    if batch.get('state') == 'dismissed' and pending.get('batch_id') == batch_id and not pending.get('claimed'):
-        meta['pending_post_deploy_continuation'] = None
-        handoff['continuation_state'] = 'dismissed'
-        return
-    mode = 'continue' if source.get('continue_after_deploy') is True else 'report'
-    if (not _post_deploy_terminal(batch) or _is_implicit_source(source)
-            or source.get('host') == 'trae' or record['host'] == 'trae' or not record['managed_by_tower']
-            or (mode == 'continue' and record['status'] not in worktree.AUTO_MERGE_STATUSES)
-            or record['worktree_path'] == record['repo_root']):
-        return
-    request_at = (source.get('request') or {}).get('turn_at') or source.get('request_at') or 0
-    if (meta.get('post_deploy_continue_reset_at') or 0) > request_at:
-        return
-    if batch_id in (meta.get('continued_batch_ids') or []) or pending.get('batch_id') == batch_id:
-        return
-    handoff['continuation_state'] = 'pending'
-    meta['pending_post_deploy_continuation'] = {
-        'batch_id': batch_id, 'batch_seq': batch['batch_seq'], 'batch_state': batch['state'],
-        'session_id': source['session_id'], 'mode': mode,
-        'request_id': f'worktree_post_deploy_{batch_id}_{record["session_id"]}',
-        'receipt': deployment_status_lines(handoff),
+    waiting = meta.get('pending_post_deploy_continuations') or {}
+    waiting.pop(batch_id, None)
+    if pending.get('batch_id') == batch_id:
+        # JSON object order is not part of the storage contract.
+        next_id = min(waiting, key=lambda key: waiting[key]['batch_seq'], default=None)
+        meta['pending_post_deploy_continuation'] = waiting.pop(next_id, None)
+    if not waiting:
+        meta.pop('pending_post_deploy_continuations', None)
+
+
+def _callback_delivery(record, sid, callback, handoff, *, replay=False):
+    batch_id = callback['batch_id']
+    request_id = f'worktree_post_deploy_{batch_id}_{record["session_id"]}'
+    if replay:
+        request_id += f'_replay_{uuid.uuid4().hex}'
+    pending = {
+        'batch_id': batch_id, 'batch_seq': callback['batch_seq'], 'batch_state': callback['batch_state'],
+        'session_id': sid, 'mode': callback['mode'], 'request_id': request_id,
+        'receipt': deployment_status_lines(handoff, callback=callback),
         'final_answer_summary': handoff.get('final_answer_summary'),
     }
-    if mode == 'report':
-        pending = meta['pending_post_deploy_continuation']
-        pending['outcome'] = _deployment_summary(batch.get('message'), 320)
+    if replay:
+        pending['replay'] = True
+    if callback['mode'] == 'report':
+        pending['outcome'] = _deployment_summary(handoff.get('error_detail_excerpt') or handoff.get('message'), 320)
         pending['post_deploy_commit'] = _deployment_summary((handoff.get('post_deploy_commit') or {}).get('commit'), 80)
+    return pending
+
+
+def _stage_post_deploy_continuation(record, source, batch, handoff, callback):
+    """Persist the wakeup or fallback notice alongside the terminal batch receipt."""
+    meta = record['meta']
+    if callback['batch_state'] == 'dismissed':
+        if callback['state'] not in {'dispatching', 'dispatched', 'reported'}:
+            _drop_callback_delivery(meta, callback['batch_id'])
+            _save_callback(meta, callback, state='dismissed', reason='batch_dismissed')
+        return False
+    if not _post_deploy_terminal(batch):
+        return False
+    if callback['state'] in {'canceled', 'failed'} or (
+            callback['state'] == 'superseded' and callback['batch_state'] == 'blocked'):
+        summary = batch.get('error_detail_excerpt') or batch.get('final_answer_excerpt') or batch.get('message')
+        return _terminal_notice(meta, callback, summary=summary or handoff.get('message'))
+    if callback['state'] == 'armed':
+        callback = _save_callback(meta, callback, state='pending')
+        receipt = {**handoff, 'message': batch.get('message') or handoff.get('message')}
+        _enqueue_callback(meta, _callback_delivery(record, source['session_id'], callback, receipt))
+    return False
 
 
 def _update_sources(store, conn, row, batch):
-    """Update the selected jobs and the newest applicable receipt per original session."""
+    """Update selected jobs, the current receipt, and independent batch callbacks."""
     fields = _handoff_fields(row, batch)
     seq = batch['batch_seq']
     deferred_waiting = (
@@ -308,6 +488,13 @@ def _update_sources(store, conn, row, batch):
         }[batch['state']]
     )
     now = time.time()
+    notice_written = False
+    latest_sources = {}
+    for source in batch['sources']:
+        record_id = source['record_id']
+        key = (not _is_implicit_source(source), source.get('request_at') or 0)
+        if record_id not in latest_sources or key > latest_sources[record_id][0]:
+            latest_sources[record_id] = (key, source)
     for source in batch['sources']:
         job_id = source['job_id']
         if job_id:
@@ -326,7 +513,7 @@ def _update_sources(store, conn, row, batch):
                     key='job_id', status_field='state',
                 )
         record_id = source['record_id']
-        if not record_id:
+        if not record_id or latest_sources[record_id][1] is not source:
             continue
         record = store._decode(conn.execute(
             'SELECT * FROM session_worktrees WHERE session_id=?', (record_id,),
@@ -334,32 +521,72 @@ def _update_sources(store, conn, row, batch):
         if not record:
             continue
         meta = record['meta']
-        handoff = meta.get('deploy_handoff') or {}
-        if batch['state'] == 'dismissed' and handoff.get('batch_id') != batch['batch_id']:
-            continue
+        previous = meta.get('deploy_handoff') or {}
+        batch_id = batch['batch_id']
+        same_batch = previous.get('batch_id') == batch_id
         request_at = source.get('request_at') or 0
-        if ((handoff.get('request_at') or 0) > request_at or handoff.get('launch_id')
-                or (handoff.get('request_at') or 0) == request_at
-                and handoff.get('integration_job_id') not in (None, job_id)):
-            continue
-        if handoff.get('deploy_session_id'):
-            # The original child history remains accessible after updating the current receipt.
-            from tatai.web.handlers.worktree import _deploy_entries
-            meta['deploy_session_ids'] = list(_deploy_entries(record).values())
-        meta['deploy_handoff'] = {
+        previous_at = previous.get('request_at') or 0
+        newer_projection = not previous.get('launch_id') and (
+            same_batch or batch['state'] != 'dismissed' and (
+                previous_at < request_at or previous_at == request_at
+                and previous.get('integration_job_id') in (None, job_id)
+                and (previous.get('batch_seq') or 0) <= seq
+            )
+        )
+        handoff = {
             **source['handoff'], **fields, 'repo_root': row['repo_root'], 'at': now,
             'integration_job_id': job_id, 'request_at': source.get('request_at'),
             'merged_commit': source['merged_commit'], 'message': message,
         }
-        if handoff.get('batch_id') == batch['batch_id'] and handoff.get('continuation_state'):
-            meta['deploy_handoff']['continuation_state'] = handoff['continuation_state']
-        _stage_post_deploy_continuation(record, source, batch, meta['deploy_handoff'])
+        if newer_projection:
+            if previous.get('deploy_session_id'):
+                # The original child history remains accessible after updating the current receipt.
+                from tatai.web.handlers.worktree import _deploy_entries
+                meta['deploy_session_ids'] = list(_deploy_entries(record).values())
+            meta['deploy_handoff'] = handoff
         deferred = meta.get('deferred_deploy') or {}
-        if deferred and batch['state'] != 'queued' and deferred.get('at') == source.get('request_at'):
+        request = source.get('request') or {}
+        deferred_at = deferred.get('at')
+        same_request = bool(deferred_at and deferred_at in (request.get('at'), source.get('request_at')))
+        if _callback_supported(record) and source.get('host') != 'trae' and not _is_implicit_source(source):
+            callback = (meta.get('deploy_callbacks') or {}).get(batch_id)
+            if callback is None and same_batch:
+                callback = _legacy_callback(meta, previous)
+            if callback is None and newer_projection:
+                previous_callback = None
+                if previous.get('batch_id') and previous.get('integrator_session_id'):
+                    previous_callback = _selected_callback(
+                        {**record, 'meta': {**meta, 'deploy_handoff': previous}}, batch_id=previous['batch_id'],
+                    )
+                if previous_callback and previous['batch_id'] not in (meta.get('deploy_callbacks') or {}):
+                    _save_callback(meta, previous_callback)
+                if same_request:
+                    request = {**request, **deferred}
+                canceled = request.get('callback_canceled')
+                callback = _callback_entry(
+                    handoff, _callback_request(meta, request), state='canceled' if canceled else 'armed',
+                    reason=(request.get('callback_cancel_reason') or 'user_canceled') if canceled else None,
+                )
+                for older in list((meta.get('deploy_callbacks') or {}).values()):
+                    if (older.get('request_at') or 0) < request_at and older['state'] in {'armed', 'pending'}:
+                        _drop_callback_delivery(meta, older['batch_id'])
+                        superseded = _save_callback(meta, older, state='superseded', reason='newer_deploy_batch',
+                                                    superseded_by_batch=batch_id)
+                        if superseded['batch_state'] == 'blocked':
+                            notice_written |= _terminal_notice(
+                                meta, superseded, summary='该批主干部署受阻，请前往集成与发布查看。',
+                            )
+            if callback:
+                batch_state = _callback_batch_state(handoff)
+                if callback['batch_state'] != batch_state or newer_projection:
+                    callback = _save_callback(meta, callback, batch_state=batch_state)
+                notice_written |= _stage_post_deploy_continuation(record, source, batch, handoff, callback)
+        if same_request and batch['state'] != 'queued':
             meta['deferred_deploy'] = {**deferred, 'requested': False}
         store._update_in_tx(
             conn, 'session_worktrees', record_id, store._encode({'meta': meta}, store._WORKTREE_FIELDS), None,
         )
+    return notice_written
 
 
 def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
@@ -382,14 +609,14 @@ def _save_batch(store, conn, row, batch, *, new=False, deployed_commit=None):
     if not troubleshoot and state == 'settled':
         fields['last_deployed_commit'] = deployed_commit or batch['target_commit']
     _save_integrator(store, conn, row, **fields)
-    if not troubleshoot:
-        _update_sources(store, conn, row, batch)
+    notice_written = not troubleshoot and _update_sources(store, conn, row, batch)
     if not active:
         conn.execute(
             """DELETE FROM worktree_repo_leases WHERE repo_root=? AND holder_kind='deploy'
                AND holder_id=? AND acquired_at=?""",
             (row['repo_root'], batch['batch_id'], batch['lease_acquired_at']),
         )
+    return notice_written
 
 
 def _archive_settled_antigravity_deploy(board, batch):
@@ -477,14 +704,14 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
             settled['pre_deploy_sync'] = pre_deploy_sync
         if deferred_install is not None:
             settled['deferred_install'] = deferred_install
-        _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
+        notice_written = _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
         if settled['state'] == 'settled':
             settled_batch = settled
     with board.lock:
         _runtime(board).pop(batch_id, None)
     if settled_batch is not None:
         _archive_settled_antigravity_deploy(board, settled_batch)
-    board.bump_event_seq()
+    _publish_callback_change(board, notice_written=notice_written)
     schedule_post_deploy_continuations(board, settled)
     return True
 
@@ -532,7 +759,7 @@ def _source(board, record, *, job=None, handoff=None, implicit=False):
         'record_id': record['session_id'], 'job_id': job.get('job_id'),
         'session_id': sid, 'title': title, 'branch_name': job.get('branch_name') or record['branch_name'],
         'merged_commit': commit, 'target_branch': branch, 'host': record['host'],
-        'request_at': handoff.get('request_at') or handoff.get('at') or job.get('updated_at'),
+        'request_at': handoff.get('request_at') or raw_request.get('at') or handoff.get('at') or job.get('updated_at'),
         'handoff': snapshot, 'implicit': is_implicit,
         'continue_after_deploy': not is_implicit and raw_request.get('continue_after_deploy') is True,
         'original_task': job_meta.get('deploy_context') or (
@@ -943,10 +1170,12 @@ def _claim_batch(board, store, root, records):
         batch['host'] = request['host']
         if request.get('team'):
             row['meta']['team_config'] = request['team']
-        _save_batch(store, conn, row, batch, new=True)
+        notice_written = _save_batch(store, conn, row, batch, new=True)
         _save_integrator(store, conn, row, host=request['host'])
     with board.lock:
         _runtime(board)[batch_id] = {'committing': False, 'launching': True, 'syncing': sync_enabled}
+    if notice_written:
+        _publish_callback_change(board, notice_written=True)
     return batch, request
 
 
@@ -1504,66 +1733,202 @@ def _read_continuation_record(store, conn, record_id):
     ).fetchone())
 
 
-def _write_continuation_state(store, conn, record, pending, state, *, error=None):
-    meta = record['meta']
-    previous = meta.get('pending_post_deploy_continuation') or {}
-    meta['pending_post_deploy_continuation'] = pending
-    handoff = meta.get('deploy_handoff') or {}
-    if handoff.get('batch_id') == previous.get('batch_id'):
-        handoff['continuation_state'] = state
-        if error:
-            handoff['continuation_error'] = error
-    store._update_in_tx(conn, 'session_worktrees', record['session_id'],
-                        store._encode({'meta': meta}, store._WORKTREE_FIELDS), None)
+def _write_callback_meta(store, conn, record):
+    return store._update_in_tx(conn, 'session_worktrees', record['session_id'],
+                               store._encode({'meta': record['meta']}, store._WORKTREE_FIELDS), None)
+
+
+def _publish_callback_change(board, *, notice_written=False):
+    board.bump_event_seq()
+    if notice_written and callable(notify := getattr(board, 'notify_feishu_activity', None)):
+        notify()
+
+
+def _matching_callback(record, batch_id, batch_seq):
+    if batch_id is None and batch_seq is not None:
+        meta = record['meta']
+        handoff = meta.get('deploy_handoff') or {}
+        retained = (meta.get('deploy_callbacks') or {}).values()
+        batch_id = next((item['batch_id'] for item in retained if item['batch_seq'] == batch_seq), None)
+        if batch_id is None and handoff.get('batch_seq') == batch_seq:
+            batch_id = handoff.get('batch_id')
+    callback = _selected_callback(record, batch_id=batch_id)
+    if callback and (batch_seq is None or callback['batch_seq'] == batch_seq):
+        return callback
+    return None
+
+
+def _callback_handoff(store, conn, record, batch_id):
+    handoff = record['meta'].get('deploy_handoff') or {}
+    if handoff.get('batch_id') == batch_id:
+        return handoff
+    row = _read_integrator(store, conn, record['repo_root'])
+    batch = next((item for item in _batches(row) if item['batch_id'] == batch_id), None)
+    if batch:
+        return {**_handoff_fields(row, batch), 'message': batch.get('message')}
+    return None
+
+
+def _change_deploy_callback(board, sid, action, *, batch_id=None, batch_seq=None, reason=None):
+    from tatai.web.handlers import worktree as handlers
+
+    store = _store(board)
+    record = handlers.bound_worktree(board, sid, include_inactive=True)
+    if not _callback_supported(record):
+        raise handlers.WorktreeRequestError('此会话没有可操作的部署回调', 409)
+    notice_written = False
+    with handlers._auto_merge_metadata_lock(board), store._write() as conn:
+        record = _read_continuation_record(store, conn, record['session_id'])
+        callback = _matching_callback(record, batch_id, batch_seq) if _callback_supported(record) else None
+        if not callback or handlers._record_sid(record) != sid or not _callback_view(callback)[f'can_{action}']:
+            raise handlers.WorktreeRequestError('该批部署回调已变化，请刷新后重试', 409)
+        meta = record['meta']
+        target_id = callback['batch_id']
+        if target_id is None:
+            deferred = meta.get('deferred_deploy')
+            if not deferred or not deferred.get('requested'):
+                raise handlers.WorktreeRequestError('该批部署回调已变化，请刷新后重试', 409)
+            deferred.update(callback_canceled=action == 'cancel', callback_cancel_reason=reason,
+                            handoff_turn_at=callback['handoff_turn_at'],
+                            handoff_request_id=callback['handoff_request_id'])
+        elif action == 'cancel':
+            _drop_callback_delivery(meta, target_id)
+            callback = _save_callback(meta, callback, state='canceled', reason=reason)
+            if callback['batch_state'] in _TERMINAL_DEPLOY_STATES:
+                handoff = _callback_handoff(store, conn, record, target_id) or {}
+                notice_written = _terminal_notice(
+                    meta, callback, summary=(handoff.get('error_detail_excerpt') or handoff.get('final_answer_excerpt')
+                                             or handoff.get('message')),
+                )
+        elif action == 'restore':
+            _save_callback(meta, callback, state='armed', reason=None)
+        else:
+            handoff = _callback_handoff(store, conn, record, target_id)
+            if not handoff or not _post_deploy_terminal(handoff):
+                raise handlers.WorktreeRequestError('找不到可补发的部署终态回执', 409)
+            callback = _save_callback(meta, callback, state='pending', reason=None,
+                                      replay_count=callback['replay_count'] + 1)
+            _enqueue_callback(meta, _callback_delivery(record, sid, callback, handoff, replay=True))
+        saved = _write_callback_meta(store, conn, record)
+    _publish_callback_change(board, notice_written=notice_written)
+    if action == 'replay':
+        flush_pending_post_deploy_continuations(board, batch_id=target_id)
+        saved = store.get_worktree(record['session_id']) or saved
+    return resolve_deploy_callback(saved, batch_id=target_id)
+
+
+def cancel_deploy_callback(board, sid, *, batch_id=None, batch_seq=None, reason='user_canceled', actor='user'):
+    reason = 'model_canceled' if actor == 'model' else reason if reason in _CANCEL_REASONS else 'user_canceled'
+    return _change_deploy_callback(board, sid, 'cancel', batch_id=batch_id, batch_seq=batch_seq, reason=reason)
+
+
+def restore_deploy_callback(board, sid, *, batch_id=None, batch_seq=None):
+    return _change_deploy_callback(board, sid, 'restore', batch_id=batch_id, batch_seq=batch_seq)
+
+
+def replay_deploy_callback(board, sid, *, batch_id=None, batch_seq=None):
+    return _change_deploy_callback(board, sid, 'replay', batch_id=batch_id, batch_seq=batch_seq)
+
+
+def _delivery_callback(record, pending):
+    callback = _selected_callback(record, batch_id=pending['batch_id'])
+    if callback:
+        return callback
+    # An in-flight delivery can outlive its retained history entry.
+    return _callback_entry(
+        {'batch_id': pending['batch_id'], 'batch_seq': pending['batch_seq'], 'state': pending['batch_state']},
+        {'continue_after_deploy': pending.get('mode') != 'report'}, state='pending',
+    )
 
 
 def _claim_post_deploy_continuation(store, record_id, pending):
-    from tatai.web.handlers.worktree import _record_sid
-
     with store._write() as conn:
         record = _read_continuation_record(store, conn, record_id)
-        if not record:
+        if not record or record['meta'].get('pending_post_deploy_continuation') != pending:
             return False
         meta = record['meta']
-        if meta.get('pending_post_deploy_continuation') != pending:
+        callback = _delivery_callback(record, pending)
+        if callback['state'] != 'pending':
+            if callback['state'] not in {'armed', 'dispatching'}:
+                _drop_callback_delivery(meta, pending['batch_id'])
+                _write_callback_meta(store, conn, record)
             return False
-        if (not record['managed_by_tower'] or record['host'] == 'trae'
-                or (pending.get('mode') != 'report' and record['status'] not in worktree.AUTO_MERGE_STATUSES)
-                or record['repo_root'] == record['worktree_path']
-                or _record_sid(record) != pending['session_id']):
-            _write_continuation_state(store, conn, record, None, 'superseded')
-            return False
-        count = meta.get('post_deploy_continue_count', 0)
         batch_id = pending['batch_id']
         ids = meta.get('continued_batch_ids') or []
-        if batch_id in ids:
-            return False
-        meta.update(post_deploy_continue_count=count + 1, continued_batch_ids=[*ids, batch_id],
-                    last_continued_batch_id=batch_id)
-        _write_continuation_state(store, conn, record, {**pending, 'claimed': True}, 'dispatching')
+        if not pending.get('replay'):
+            if batch_id in ids:
+                _drop_callback_delivery(meta, batch_id)
+                _save_callback(meta, callback, state='dispatched')
+                _write_callback_meta(store, conn, record)
+                return False
+            meta.update(post_deploy_continue_count=meta.get('post_deploy_continue_count', 0) + 1,
+                        continued_batch_ids=[*ids, batch_id], last_continued_batch_id=batch_id)
+        meta['pending_post_deploy_continuation'] = {**pending, 'claimed': True}
+        _save_callback(meta, callback, state='dispatching')
+        _write_callback_meta(store, conn, record)
         return True
+
+
+def _finish_callback_delivery(store, conn, record, pending, state, *, error=None):
+    meta = record['meta']
+    batch_id = pending['batch_id']
+    callback = _delivery_callback(record, pending)
+    reason = 'dispatch_error' if state == 'failed' else None
+    superseded_by_batch = callback.get('superseded_by_batch')
+    if state == 'pending':
+        if not pending.get('replay'):
+            ids = [item for item in meta.get('continued_batch_ids') or [] if item != batch_id]
+            meta.update(post_deploy_continue_count=max(0, meta.get('post_deploy_continue_count', 1) - 1),
+                        continued_batch_ids=ids, last_continued_batch_id=ids[-1] if ids else None)
+        if not pending.get('replay'):
+            newer = max((item for item in (meta.get('deploy_callbacks') or {}).values()
+                         if (item.get('request_at') or 0) > callback['request_at']),
+                        key=lambda item: item['request_at'], default=None)
+            if newer:
+                state, reason, superseded_by_batch = 'superseded', 'newer_deploy_batch', newer['batch_id']
+    if callback['batch_state'] == 'dismissed' and state in {'pending', 'failed', 'superseded'}:
+        state, reason = 'dismissed', 'batch_dismissed'
+    if state == 'pending':
+        meta['pending_post_deploy_continuation'] = pending
+    elif state != 'dispatched' or pending.get('mode') != 'report':
+        _drop_callback_delivery(meta, batch_id)
+    callback = _save_callback(meta, callback, state=state, reason=reason, superseded_by_batch=superseded_by_batch)
+    handoff = meta.get('deploy_handoff') or {}
+    if handoff.get('batch_id') == batch_id:
+        if error:
+            handoff['continuation_error'] = error
+        elif state in {'dispatched', 'reported'}:
+            handoff.pop('continuation_error', None)
+    notice_written = False
+    if state == 'failed' or state == 'superseded' and callback['batch_state'] == 'blocked':
+        summary = pending.get('outcome') or pending.get('final_answer_summary') or ' · '.join(pending.get('receipt') or ())
+        notice_written = _terminal_notice(meta, callback, summary=summary, force=state == 'failed')
+    _write_callback_meta(store, conn, record)
+    return notice_written
 
 
 def _finish_post_deploy_continuation(store, record_id, pending, state, *, error=None):
     with store._write() as conn:
         record = _read_continuation_record(store, conn, record_id)
-        if not record:
+        if record and record['meta'].get('pending_post_deploy_continuation') == {**pending, 'claimed': True}:
+            return _finish_callback_delivery(store, conn, record, pending, state, error=error)
+    return False
+
+
+def finish_deploy_callback_report(board, record_id, sid, request_id, *, completed):
+    """Record report completion even if the host finished before dispatch returned."""
+    from tatai.web.handlers.worktree import _record_sid
+
+    store = _store(board)
+    with store._write() as conn:
+        record = _read_continuation_record(store, conn, record_id)
+        if not record or _record_sid(record) != sid:
             return
-        meta = record['meta']
-        if meta.get('pending_post_deploy_continuation') != {**pending, 'claimed': True}:
+        pending = record['meta'].get('pending_post_deploy_continuation') or {}
+        if pending.get('mode') != 'report' or pending.get('request_id') != request_id or not pending.get('claimed'):
             return
-        if state == 'pending':
-            ids = [batch_id for batch_id in meta.get('continued_batch_ids') or [] if batch_id != pending['batch_id']]
-            meta.update(post_deploy_continue_count=max(0, meta.get('post_deploy_continue_count', 1) - 1),
-                        continued_batch_ids=ids, last_continued_batch_id=ids[-1] if ids else None)
-        next_pending = None
-        if state == 'pending':
-            next_pending = pending
-        elif state == 'dispatched' and pending.get('mode') == 'report':
-            # The reply is still running. Its terminal handler clears the claim,
-            # and the waiting predicate can keep completion notifications quiet.
-            next_pending = meta['pending_post_deploy_continuation']
-        _write_continuation_state(store, conn, record, next_pending, state, error=error)
+        notice_written = _finish_callback_delivery(store, conn, record, pending, 'reported' if completed else 'failed')
+    _publish_callback_change(board, notice_written=notice_written)
 
 
 def _post_deploy_prompt(pending):
@@ -1611,6 +1976,7 @@ def schedule_post_deploy_continuations(board, batch):
 def flush_pending_post_deploy_continuations(board, *, batch_id=None):
     from tatai.core import dispatch, team_orchestrator, teams
     from tatai.core.followup_state import session_busy
+    from tatai.web.handlers.worktree import _record_sid
 
     store = _store(board)
     candidates = store._read(
@@ -1639,8 +2005,11 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
         try:
             mode = pending.get('mode') or 'continue'
             reporting = mode == 'report'
-            if not reporting and not Path(current['worktree_path']).is_dir():
-                raise RuntimeError('原会话的隔离 Worktree 已不存在')
+            if not _callback_supported(current) or _record_sid(current) != sid:
+                raise RuntimeError('原会话的隔离 Worktree 绑定已失效')
+            if not reporting and (current['status'] not in worktree.AUTO_MERGE_STATUSES
+                                  or not Path(current['worktree_path']).is_dir()):
+                raise RuntimeError('原会话的隔离 Worktree 已不存在或不可续跑')
             task_kind = 'post_deploy_report' if reporting else 'post_deploy_continue'
             prompt = _post_deploy_report_prompt(pending) if reporting else _post_deploy_prompt(pending)
             if teams.is_team_session(sid):
@@ -1664,8 +2033,8 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
         except Exception as exc:
             state, error = 'failed', _deployment_excerpt(exc, 240)
             _LOG.warning('Worktree continuation failed for %s, batch %s', sid, pending['batch_id'])
-        _finish_post_deploy_continuation(store, record_id, pending, state, error=error)
-        board.bump_event_seq()
+        notice_written = _finish_post_deploy_continuation(store, record_id, pending, state, error=error)
+        _publish_callback_change(board, notice_written=notice_written)
 
 
 def reconcile_deployments(board, *, restarting=False):
@@ -1797,7 +2166,7 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
             new_batches = [updated_batch if item['batch_id'] == batch_id else item for item in batches]
             new_meta = {**current_row['meta'], 'batches': new_batches}
             _save_integrator(store, conn, current_row, meta=new_meta)
-            _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
+            notice_written = _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
             bumped = True
         else:
             status = pending.get('status')
@@ -1835,7 +2204,7 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                     if not later_deploy:
                         fields['last_deployed_commit'] = current_batch['target_commit']
                 _save_integrator(store, conn, current_row, **fields)
-                _update_sources(store, conn, updated_row, updated_batch)
+                notice_written = _update_sources(store, conn, updated_row, updated_batch)
                 settled_batch = updated_batch
                 bumped = True
             elif status in {'blocked', 'failed'} and current_deferred.get('status') != status:
@@ -1851,12 +2220,12 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
                 new_batches = [updated_batch if item['batch_id'] == batch_id else item for item in batches]
                 new_meta = {**current_row['meta'], 'batches': new_batches}
                 _save_integrator(store, conn, current_row, meta=new_meta)
-                _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
+                notice_written = _update_sources(store, conn, {**current_row, 'meta': new_meta}, updated_batch)
                 bumped = True
     if settled_batch is not None:
         _archive_settled_antigravity_deploy(board, settled_batch)
     if bumped:
-        board.bump_event_seq()
+        _publish_callback_change(board, notice_written=notice_written)
         schedule_post_deploy_continuations(board, updated_batch)
 
 

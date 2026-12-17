@@ -17,6 +17,7 @@ Rules:
 
 import re
 import time
+from urllib.parse import urlsplit
 
 VALUE_TAG = 'tt'
 VALUE_VERSION = 1
@@ -593,6 +594,23 @@ def completion_card(data, superseded=False):
         elements.append(_buttons(buttons))
     return _card(_header(card_title, 'red' if failed else 'green'),
                  elements, ('出错：' if failed else '已完成：') + short_title)
+
+
+def deployment_result_card(data):
+    blocked = data['batch_state'] == 'blocked'
+    seq = data.get('batch_seq')
+    batch = f'第 {seq} 批主干部署' if seq is not None else '主干部署'
+    title = batch + ('受阻' if blocked else '成功')
+    elements = [_plain(data['callback_explanation'], 100), _plain(data['summary'], 360)]
+    url = _safe_url(data.get('url'))
+    try:
+        parts = urlsplit(url)
+        if parts.hostname and parts.username is None and parts.password is None:
+            elements.append(_buttons(_open_button(url, primary=True)))
+    except ValueError:
+        pass
+    return _card(_header(title, 'red' if blocked else 'green', clean_session_title(data.get('title'))),
+                 elements, title)
 
 
 # -- question (single-select 1-tap, multi-select & multi-question interactive confirm) ---------

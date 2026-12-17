@@ -20,6 +20,8 @@ def render(notice):
         return cards.schedule_card(data)
     if notice.kind == 'completion':
         return cards.completion_card(data, superseded=bool(data.get('superseded')))
+    if notice.kind == 'deploy_result':
+        return cards.deployment_result_card(data)
     if notice.kind == 'question':
         return cards.question_card(data)
     if notice.kind == 'approval':

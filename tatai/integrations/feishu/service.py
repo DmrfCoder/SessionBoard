@@ -21,11 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
 import ipaddress
+import json
 import logging
 from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 from urllib.parse import quote, urlsplit
@@ -92,6 +94,25 @@ HOST_LABELS = {
     'antigravity': 'Antigravity',
     'trae': 'TRAE',
 }
+
+_DEPLOY_CALLBACK_REASON_TEXT = {
+    'user_canceled': '用户已取消自动回调。',
+    'model_canceled': '已按用户要求取消自动回调。',
+    'dispatch_error': '自动回调派发失败。',
+    'newer_deploy_batch': '自动回调已由更新的部署批次接替。',
+}
+
+
+def _deploy_notice_key(sid, notice):
+    if not isinstance(notice, dict) or not notice.get('batch_id') or notice.get('batch_state') not in {'settled', 'blocked'}:
+        return None
+    callback = notice.get('callback_state')
+    if callback not in {'canceled', 'failed'} and not (callback == 'superseded' and notice['batch_state'] == 'blocked'):
+        return None
+    at = notice.get('at')
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or at <= 0:
+        return None
+    return json.dumps((sid, notice['batch_id'], notice['batch_state'], callback), separators=(',', ':'))
 
 
 def _is_loopback_host(host):
@@ -401,6 +422,7 @@ class FeishuService:
         self._test_cards = {}             # request_id -> test card record
         self._last_test_card = None
         self._completion_scan_fp = {}     # session_id -> lightweight skip fingerprint
+        self._deploy_scan_snapshot = None
 
     # -- runtime option helpers ---------------------------------------------------------------
 
@@ -608,6 +630,7 @@ class FeishuService:
             'version': 1,
             'started_at': self._clock(),
             'last_completion_keys': {},
+            'deploy_notice_keys': {},
             'active_sessions': [],
             'completion_cards': {},
             'approvals': {},
@@ -631,6 +654,8 @@ class FeishuService:
                 merged[key] = saved[key]
         if isinstance(saved.get('last_completion_keys'), dict):
             merged['last_completion_keys'] = dict(saved['last_completion_keys'])
+        if isinstance(saved.get('deploy_notice_keys'), dict):
+            merged['deploy_notice_keys'] = dict(saved['deploy_notice_keys'])
         if isinstance(saved.get('active_sessions'), list):
             merged['active_sessions'] = [s for s in saved['active_sessions'] if isinstance(s, str)]
         if isinstance(saved.get('completion_cards'), dict):
@@ -672,6 +697,7 @@ class FeishuService:
                 'version': 1,
                 'started_at': self._state.get('started_at'),
                 'last_completion_keys': dict(comp_keys),
+                'deploy_notice_keys': dict(self._state.get('deploy_notice_keys') or {}),
                 'active_sessions': list(self._state.get('active_sessions') or [])[-200:],
                 'completion_cards': dict(comp_cards),
                 'approvals': dict(approvals),
@@ -2337,6 +2363,10 @@ class FeishuService:
     def seed_existing(self):
         """Record existing completed sessions on first enable so historical turns are never re-sent."""
         sessions = self._visible_sessions()
+        try:
+            self._deployment_scan_records()
+        except (OSError, sqlite3.Error) as exc:
+            log.warning('feishu deployment notice seed failed: %s', scrub(exc, 140))
         now = self._clock()
         changed = False
         with self._state_lock:
@@ -2452,6 +2482,23 @@ class FeishuService:
 
         return q_sids, k_sids, c_sids, pending_q_sids, pending_c_sids
 
+    def _deployment_scan_records(self):
+        from tatai.web.handlers.worktree import deployment_records, worktree_store
+
+        store = worktree_store(self.board)
+        revision = (store.data_dir, store.write_revision())
+        cached = self._deploy_scan_snapshot
+        if cached is not None and revision == cached[0]:
+            return cached[1], cached[2]
+        records = deployment_records(self.board, records=store.list_worktrees())
+        keys = {}
+        for sid, record in records.items():
+            if key := _deploy_notice_key(sid, record['meta'].get('deploy_terminal_notice')):
+                keys[sid] = key
+        if store.write_revision() == revision[1]:
+            self._deploy_scan_snapshot = (revision, records, keys)
+        return records, keys
+
     def scan_once(self, *, blocking=True):
         """One synchronous scan pass for completions/errors and pending questions."""
         if not self._scan_lock.acquire(blocking=blocking):
@@ -2466,10 +2513,15 @@ class FeishuService:
             if channel is None:
                 return
 
+            try:
+                deploy_records, deploy_keys = self._deployment_scan_records()
+            except (OSError, sqlite3.Error) as exc:
+                log.warning('feishu deployment notice read failed: %s', scrub(exc, 140))
+                deploy_records, deploy_keys = None, {}
             with self._state_lock:
                 cold_reconciled = self._cold_reconciled
-
-            from tatai.web.handlers.worktree import deployment_records
+                sent_notice_keys = self._state.get('deploy_notice_keys') or {}
+                deploy_sids = {sid for sid, key in deploy_keys.items() if key not in sent_notice_keys}
 
             active_q_keys = set()
             active_c_keys = set()
@@ -2486,7 +2538,7 @@ class FeishuService:
                 q_sids, k_sids, c_sids, pending_q_sids, pending_c_sids = self._collect_event_driven_candidates(
                     dirty_sids, active_team_ids=active_team_ids,
                 )
-                union_sids = q_sids | k_sids | c_sids
+                union_sids = q_sids | k_sids | c_sids | deploy_sids
                 if not union_sids and not pending_q_sids and not pending_c_sids:
                     return
                 sessions = self._load_visible_tasks(union_sids)
@@ -2504,9 +2556,6 @@ class FeishuService:
                 team_flags = None
             all_summaries = getattr(teams, 'all_team_summaries', None)
             team_summaries = all_summaries() if callable(all_summaries) else {}
-            has_completion = any(task.get('status') == 'completed' and
-                                 (not event_driven or task['session_id'] in c_sids) for task in sessions)
-            deploy_records = deployment_records(self.board) if has_completion else {}
             team_public_by_sid = {}
 
             def summary_for(sid):
@@ -2541,6 +2590,11 @@ class FeishuService:
                                                    team_summaries=team_summaries, deploy_records=deploy_records)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
+                if sid in deploy_sids:
+                    try:
+                        self._scan_task_deploy_notices(task, settings, channel, deploy_records=deploy_records)
+                    except Exception as exc:
+                        log.warning('feishu deployment notice scan failed for %s: %s', sid, scrub(exc, 140))
             if has_observer and not event_driven:
                 with self._state_lock:
                     self._cold_reconciled = True
@@ -2950,6 +3004,48 @@ class FeishuService:
                 oldest = next(iter(self._delivered_stage_notices))
                 self._delivered_stage_notices.pop(oldest, None)
 
+    def _scan_task_deploy_notices(self, task, settings, channel, *, deploy_records=None):
+        """Send the saved deployment result independently of dialogue completion."""
+        sid = task['session_id']
+        if deploy_records is None:
+            deploy_records, _ = self._deployment_scan_records()
+        record = deploy_records.get(sid) or {}
+        notice = (record.get('meta') or {}).get('deploy_terminal_notice')
+        if not (key := _deploy_notice_key(sid, notice)):
+            return
+        with self._state_lock:
+            sent = self._state.setdefault('deploy_notice_keys', {})
+            if key in sent:
+                return
+            historical = notice['at'] < (self._state.get('started_at') or 0)
+            if historical:
+                sent[key] = notice['at']
+        if historical:
+            self._save_state()
+            return
+        category = 'error' if notice['batch_state'] == 'blocked' else 'completion'
+        if not should_notify(
+                settings, category=category, endpoint=_session_endpoint(self.board, sid, task),
+                project_name=task.get('project_name'), cwd=task.get('cwd')):
+            return
+        fallback = {
+            'canceled': '自动回调已取消。',
+            'failed': '自动回调派发失败。',
+            'superseded': '自动回调已由更新的部署批次接替。',
+        }
+        data = {
+            'title': self._session_display_title(sid, task, fallback=sid[:8]),
+            'batch_seq': notice.get('batch_seq'),
+            'batch_state': notice['batch_state'],
+            'callback_explanation': _DEPLOY_CALLBACK_REASON_TEXT.get(notice.get('reason'), fallback[notice['callback_state']]),
+            'summary': scrub(notice.get('summary') or '请在原会话查看部署回执。', 360),
+            'url': session_url(self.board, sid),
+        }
+        channel.deliver(Notice('deploy_result', data), idempotency_key='deploy:' + key)
+        with self._state_lock:
+            self._state.setdefault('deploy_notice_keys', {})[key] = notice['at']
+        self._save_state()
+
     def _infer_checkpoint_resolution(self, record, *, team_pub=_UNSET):
         if record.get('checkpoint_kind') != 'design_confirm':
             return 'confirmed'
@@ -3158,9 +3254,9 @@ class FeishuService:
         except Exception:
             status = task.get('status')
         if status == 'completed':
-            from tatai.web.handlers.worktree import awaiting_post_deploy_report
+            from tatai.web.handlers.worktree import handoff_completion_suppressed
 
-            if awaiting_post_deploy_report(self.board, sid, records=deploy_records):
+            if handoff_completion_suppressed(self.board, sid, records=deploy_records):
                 status = 'running'
         if status == 'running':
             changed = False

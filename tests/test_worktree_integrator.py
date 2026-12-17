@@ -85,6 +85,214 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
     def handoff(self, sid):
         return self.store.get_worktree(sid)['meta']['deploy_handoff']
 
+    def callback(self, sid, batch_id=None):
+        return integration.resolve_deploy_callback(self.store.get_worktree(sid), batch_id=batch_id)
+
+    def write_callback_batch(self, batch):
+        with self.store._write() as conn:
+            return integration._update_sources(self.store, conn, self.row(), batch)
+
+    @staticmethod
+    def newer_batch(batch, *, seq):
+        source = batch['sources'][0]
+        return {
+            **batch, 'batch_id': str(uuid.uuid4()), 'batch_seq': seq, 'state': 'queued',
+            'deferred_install': None,
+            'sources': [{**source, 'job_id': None, 'request_at': source['request_at'] + seq}],
+        }
+
+    def test_recent_human_turn_does_not_invalidate_registered_batch_or_pending_delivery(self):
+        sid = self.add_merge('keep-callback')
+        self.dispatch()
+        batch = self.latest_batch()
+        self.assertEqual(self.callback(sid)['state'], 'armed')
+        self.assertIn('自动回调 · 汇报结果 · armed', integration.deployment_status_lines(self.handoff(sid)))
+        self.board.sessions[sid]['status'] = 'running'
+        later = time.time()
+        self.store.update_worktree_meta(sid, {'post_deploy_continue_reset_at': later, 'last_human_turn_at': later})
+        integration._finish(self.board, str(self.repo), batch['batch_id'], final_answer='部署已通过')
+        self.assertEqual(self.callback(sid)['state'], 'pending')
+        self.report_followup.assert_not_called()
+        self.board.sessions[sid]['status'] = 'completed'
+        integration.flush_pending_post_deploy_continuations(self.board)
+        self.report_followup.assert_called_once()
+        self.assertEqual(self.callback(sid)['state'], 'dispatched')
+
+    def test_premerge_cancel_is_inherited_and_terminal_cancellation_can_replay(self):
+        sid = self.add_merge('cancel-before-merge')
+        self.board.notify_feishu_activity = Mock()
+        self.store.update_worktree_meta(sid, {'auto_merge_request_id': 'deploy-turn'})
+        initial = self.callback(sid)
+        self.assertEqual((initial['batch_id'], initial['batch_state'], initial['state']), (None, 'queued', 'armed'))
+        self.assertEqual(integration.cancel_deploy_callback(self.board, sid)['state'], 'canceled')
+        self.assertTrue(self.callback(sid)['can_restore'])
+        self.assertEqual(integration.restore_deploy_callback(self.board, sid)['state'], 'armed')
+        integration.cancel_deploy_callback(self.board, sid, actor='model')
+        self.dispatch()
+        batch = self.latest_batch()
+        meta = self.store.get_worktree(sid)['meta']
+        entry = meta['deploy_callbacks'][batch['batch_id']]
+        self.assertEqual(entry['handoff_request_id'], 'deploy-turn')
+        self.assertEqual(entry['handoff_turn_at'], initial['handoff_turn_at'])
+        self.assertEqual((entry['state'], entry['reason']), ('canceled', 'model_canceled'))
+        integration._finish(self.board, str(self.repo), batch['batch_id'], final_answer='服务正常')
+        notice = self.store.get_worktree(sid)['meta']['deploy_terminal_notice']
+        self.assertEqual((notice['batch_id'], notice['batch_state'], notice['callback_state'], notice['reason']),
+                         (batch['batch_id'], 'settled', 'canceled', 'model_canceled'))
+        self.board.notify_feishu_activity.assert_called_once()
+        self.report_followup.assert_not_called()
+        with self.assertRaises(handlers.WorktreeRequestError) as rejected:
+            integration.restore_deploy_callback(self.board, sid, batch_id=batch['batch_id'])
+        self.assertEqual(rejected.exception.status, 409)
+
+        def finish_report(board, reporter, prompt, request_id, *, task_kind):
+            self.assertIn('服务正常', prompt)
+            self.assertFalse(board.lock._is_owned())
+            handlers.finish_post_deploy_report(board, reporter, request_id, completed=True)
+
+        self.report_followup.side_effect = finish_report
+        replayed = integration.replay_deploy_callback(self.board, sid, batch_seq=batch['batch_seq'])
+        self.assertEqual(replayed['state'], 'reported')
+        self.assertIn('_replay_', self.report_followup.call_args.args[3])
+        self.assertEqual(self.handoff(sid)['continuation_state'], 'reported')
+        self.assertEqual(self.store.get_worktree(sid)['meta']['deploy_callbacks'][batch['batch_id']]['replay_count'], 1)
+
+    def test_deferred_install_callback_can_restore_and_survives_later_human_turn(self):
+        sid = self.add_merge('restore-deferred-install')
+        self.dispatch()
+        batch_id = self.latest_batch()['batch_id']
+        integration._finish(self.board, str(self.repo), batch_id, error='等待安装',
+                            deferred_install={'status': 'waiting'})
+        self.assertEqual(self.callback(sid)['batch_state'], 'deferred_waiting')
+        self.assertTrue(self.callback(sid)['can_cancel'])
+        integration.cancel_deploy_callback(self.board, sid, batch_id=batch_id)
+        with self.assertRaises(handlers.WorktreeRequestError):
+            integration.restore_deploy_callback(self.board, sid, batch_id=batch_id, batch_seq=2)
+        self.assertEqual(integration.restore_deploy_callback(self.board, sid, batch_seq=1)['state'], 'armed')
+        later = time.time()
+        self.store.update_worktree_meta(sid, {'post_deploy_continue_reset_at': later, 'last_human_turn_at': later})
+        integration._apply_deferred_install_outcome(self.board, self.store, str(self.repo), batch_id, {'status': 'ok'})
+        self.report_followup.assert_called_once()
+        self.assertEqual(self.callback(sid)['state'], 'dispatched')
+
+    def test_newer_batch_supersedes_old_callback_and_late_block_is_reported_without_model(self):
+        sid = self.add_merge('superseded-blocked')
+        self.board.notify_feishu_activity = Mock()
+        self.dispatch()
+        older = self.latest_batch()
+        older_id = older['batch_id']
+        integration._finish(self.board, str(self.repo), older_id, error='等待安装',
+                            deferred_install={'status': 'waiting'})
+        newer = self.newer_batch(older, seq=2)
+        self.assertFalse(self.write_callback_batch(newer))
+        self.assertEqual(self.callback(sid)['batch_id'], newer['batch_id'])
+        old = self.store.get_worktree(sid)['meta']['deploy_callbacks'][older_id]
+        self.assertEqual((old['state'], old['reason'], old['superseded_by_batch']),
+                         ('superseded', 'newer_deploy_batch', newer['batch_id']))
+        self.assertIsNone(self.store.get_worktree(sid)['meta'].get('deploy_terminal_notice'))
+        integration._apply_deferred_install_outcome(
+            self.board, self.store, str(self.repo), older_id, {'status': 'failed', 'error': '安装失败'},
+        )
+        self.report_followup.assert_not_called()
+        self.board.notify_feishu_activity.assert_called_once()
+        notice = self.store.get_worktree(sid)['meta']['deploy_terminal_notice']
+        self.assertEqual((notice['batch_id'], notice['batch_state'], notice['callback_state']),
+                         (older_id, 'blocked', 'superseded'))
+        self.assertTrue(self.callback(sid, older_id)['can_replay'])
+        self.assertEqual(self.callback(sid)['state'], 'armed')
+        self.assertEqual(integration.replay_deploy_callback(self.board, sid, batch_id=older_id)['state'], 'dispatched')
+        self.assertIn('安装失败', self.report_followup.call_args.args[2])
+        self.assertEqual(self.handoff(sid)['batch_id'], newer['batch_id'])
+
+    def test_pending_callback_cancel_and_dispatch_failure_write_terminal_notices(self):
+        sid = self.add_merge('failed-delivery')
+        self.board.notify_feishu_activity = Mock()
+        self.dispatch()
+        batch_id = self.latest_batch()['batch_id']
+        self.board.sessions[sid]['status'] = 'running'
+        integration._finish(self.board, str(self.repo), batch_id, error='健康核验失败')
+        self.assertTrue(self.callback(sid)['can_cancel'])
+        canceled = integration.cancel_deploy_callback(self.board, sid)
+        self.assertTrue(canceled['can_replay'])
+        self.assertIsNone(self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation'])
+        self.assertEqual(self.store.get_worktree(sid)['meta']['deploy_terminal_notice']['callback_state'], 'canceled')
+        self.board.sessions[sid]['status'] = 'completed'
+        self.report_followup.side_effect = RuntimeError('宿主启动失败')
+        with self.assertLogs(integration.__name__, 'WARNING'):
+            first = integration.replay_deploy_callback(self.board, sid, batch_seq=1)
+            second = integration.replay_deploy_callback(self.board, sid, batch_seq=1)
+        self.assertEqual((first['state'], second['reason']), ('failed', 'dispatch_error'))
+        self.assertNotEqual(*(call.args[3] for call in self.report_followup.call_args_list))
+        meta = self.store.get_worktree(sid)['meta']
+        self.assertEqual(meta['deploy_callbacks'][batch_id]['replay_count'], 2)
+        notice = meta['deploy_terminal_notice']
+        self.assertEqual((notice['batch_id'], notice['batch_state'], notice['callback_state'], notice['reason']),
+                         (batch_id, 'blocked', 'failed', 'dispatch_error'))
+        self.assertIn('健康核验失败', notice['summary'])
+        self.assertEqual(self.board.notify_feishu_activity.call_count, 3)
+
+    def test_legacy_view_is_read_only_and_batch_history_is_bounded(self):
+        sid = self.add_merge('legacy-callback')
+        self.dispatch()
+        batch = self.latest_batch()
+        old_id = batch['batch_id']
+        self.store.update_worktree_meta(sid, {
+            'deploy_callbacks': None, 'deploy_handoff': {**self.handoff(sid), 'state': 'settled'},
+            'post_deploy_continue_reset_at': time.time(),
+        })
+        before = self.store.get_worktree(sid)
+        view = integration.resolve_deploy_callback(before)
+        self.assertEqual((view['state'], view['can_replay']), ('superseded', True))
+        self.assertEqual(before, self.store.get_worktree(sid))
+        newer_ids = [self.newer_batch(batch, seq=seq) for seq in range(2, 13)]
+        for newer in newer_ids:
+            self.write_callback_batch(newer)
+        entries = self.store.get_worktree(sid)['meta']['deploy_callbacks']
+        self.assertEqual(set(entries), {newer['batch_id'] for newer in newer_ids[-10:]})
+        self.assertIsNone(self.callback(sid, old_id))
+        self.assertEqual(self.callback(sid)['state'], 'armed')
+
+    def test_dismissing_a_blocked_batch_removes_its_pending_delivery(self):
+        sid = self.add_merge('dismiss-blocked')
+        self.dispatch()
+        batch_id = self.latest_batch()['batch_id']
+        self.board.sessions[sid]['status'] = 'running'
+        integration._finish(self.board, str(self.repo), batch_id, error='部署受阻')
+        self.assertEqual(self.callback(sid)['state'], 'pending')
+        integration.dismiss_blocker(self.board, self.row()['session_id'], {'batch_id': batch_id})
+        callback = self.callback(sid)
+        self.assertEqual((callback['batch_state'], callback['state'], callback['reason']),
+                         ('dismissed', 'dismissed', 'batch_dismissed'))
+        self.assertFalse(any(callback[key] for key in ('can_cancel', 'can_restore', 'can_replay')))
+        self.board.sessions[sid]['status'] = 'completed'
+        integration.flush_pending_post_deploy_continuations(self.board)
+        self.report_followup.assert_not_called()
+
+    def test_historical_replay_waits_behind_another_batch_delivery(self):
+        sid = self.add_merge('queued-replay')
+        self.dispatch()
+        older = self.latest_batch()
+        older_id = older['batch_id']
+        integration.cancel_deploy_callback(self.board, sid, batch_id=older_id)
+        integration._finish(self.board, str(self.repo), older_id, final_answer='旧批次已生效')
+        newer = self.newer_batch(older, seq=2)
+        self.write_callback_batch(newer)
+        self.write_callback_batch({**newer, 'state': 'settled', 'final_answer_summary': '新批次已生效'})
+        self.board.sessions[sid]['status'] = 'running'
+        self.assertEqual(integration.replay_deploy_callback(self.board, sid, batch_seq=1)['state'], 'pending')
+        self.assertEqual(self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']['batch_seq'], 2)
+        self.board.sessions[sid]['status'] = 'completed'
+        self.report_followup.side_effect = lambda board, reporter, prompt, request_id, **_: (
+            handlers.finish_post_deploy_report(board, reporter, request_id, completed=True)
+        )
+        integration.flush_pending_post_deploy_continuations(self.board)
+        integration.flush_pending_post_deploy_continuations(self.board)
+        self.assertEqual(self.report_followup.call_count, 2)
+        self.assertIn('新批次已生效', self.report_followup.call_args_list[0].args[2])
+        self.assertIn('旧批次已生效', self.report_followup.call_args_list[1].args[2])
+        self.assertEqual(self.callback(sid, older_id)['state'], 'reported')
+        self.assertEqual(self.callback(sid)['state'], 'reported')
+
     def setup_deploy_remote(self, *, seed=True, upstream=True):
         self.remote = self.root / 'remote.git'
         self.remote_name = 'origin/release'

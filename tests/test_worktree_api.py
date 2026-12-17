@@ -21,7 +21,7 @@ import session_hosts
 from scripts import antigravity_app_sidecar
 from scripts import claude_launch as core_claude_launch
 from tatai import paths
-from tatai.core import final_gate, team_orchestrator, teams, worktree, worktree_integrator
+from tatai.core import dispatch, final_gate, team_orchestrator, teams, worktree, worktree_integrator
 from tatai.core.board import Board
 from tatai.core.dispatch import dispatch_ready_worktree_waiters, launch_cli_followup_spec
 from tatai.core.worktree_guard import DEPLOY_HANDOFF_TAG, MAIN_READONLY_REASON, WORKTREE_CONTEXT_MARKER
@@ -60,6 +60,15 @@ class WorktreeAPITests(GitWorktreeFixture):
         fixture.enter_context(patch('tatai.web.routes._installed_hosts_map', return_value={}))
         fixture.enter_context(patch.object(followups, 'read_enabled', return_value=False))
         fixture.enter_context(patch.object(worktree_integrator, '_verification_receipt', return_value=True))
+        dispatch_internal = dispatch.dispatch_worktree_internal_followup
+
+        def deliver_internal(board, sid, prompt, request_id, *, task_kind='resolve_conflict'):
+            if task_kind == 'post_deploy_report':
+                worktree_handlers.finish_post_deploy_report(board, sid, request_id, completed=True)
+                return
+            return dispatch_internal(board, sid, prompt, request_id, task_kind=task_kind)
+
+        fixture.enter_context(patch.object(dispatch, 'dispatch_worktree_internal_followup', side_effect=deliver_internal))
         self.board = Board(('127.0.0.1', 0), Handler)
         self.port = self.board.server_address[1]
         fixture.enter_context(patch.object(paths, 'PORT', self.port))
@@ -971,6 +980,105 @@ class WorktreeAPITests(GitWorktreeFixture):
                     self.assertEqual(self.call(url, {}, extra_headers=headers)[0], 403)
         for flag in ('force', 'stash_main'):
             self.assertEqual(self.call(self.worktree_url(sid, 'merge'), {flag: 'true'})[0], 400)
+
+    def setup_callback_handoff(self, sid):
+        row, checkout = self.create(sid)
+        self.board.sessions[sid].update(cwd=str(checkout), app_unread=True)
+        now = time.time()
+        handoff = {
+            'integrator_session_id': worktree_integrator.integrator_session_id(self.repo),
+            'batch_id': str(uuid.uuid4()), 'batch_seq': 5, 'state': 'started', 'request_at': now,
+            'target_branch': 'main', 'request': {'turn_at': now, 'handoff_turn_at': now},
+        }
+        self.store.update_worktree_meta(sid, {'deploy_handoff': handoff, 'last_human_turn_at': now})
+        return handoff
+
+    def test_deploy_callback_http_cancel_restore_replay_and_conflict(self):
+        sid = self.session(status='completed')
+        handoff = self.setup_callback_handoff(sid)
+        url = self.worktree_url(sid, 'deploy-callback')
+        self.assertEqual(self.call(url, {'action': 'cancel', 'batch_seq': True})[0], 400)
+        self.assertEqual(self.call(url, {'action': 'cancel', 'batch_seq': 6})[0], 409)
+        code, body = self.call(url, {'action': 'cancel', 'batch_seq': 5})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body['worktree']['deploy_callback'], body['deploy_callback'])
+        self.assertEqual(body['deploy_callback']['state'], 'canceled')
+        self.assertTrue(body['deploy_callback']['can_restore'])
+        self.assertEqual(self.call(url, {'action': 'cancel', 'batch_seq': 5})[0], 409)
+        code, body = self.call(url, {'action': 'restore', 'batch_id': handoff['batch_id']})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body['deploy_callback']['state'], 'armed')
+        self.assertEqual(self.call(url, {'action': 'replay'})[0], 409)
+        self.assertEqual(self.call(url, {'action': 'cancel'})[0], 200)
+        record = self.store.get_worktree(sid)
+        with self.store._write() as conn:
+            meta = record['meta']
+            meta['deploy_handoff']['state'] = 'settled'
+            meta['deploy_callbacks'][handoff['batch_id']]['batch_state'] = 'settled'
+            worktree_integrator._write_callback_meta(self.store, conn, record)
+        self.board.sessions[sid]['status'] = 'running'
+        code, body = self.call(url, {'action': 'replay', 'batch_id': handoff['batch_id'], 'batch_seq': 5})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body['deploy_callback']['state'], 'pending')
+        pending = self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']
+        self.assertIn('_replay_', pending['request_id'])
+        self.assertEqual(self.call(url, {'action': 'restore'})[0], 409)
+
+    def test_deploy_callback_http_rejects_share_guest(self):
+        sid = self.session(status='completed')
+        self.setup_callback_handoff(sid)
+        headers = {
+            auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            auth.HEADER_REMOTE_PRINCIPAL: auth.SHARE_GUEST_PRINCIPAL_VALUE,
+            auth.HEADER_SHARE_ID: 'A' * 22,
+        }
+        guest = Mock(session_id=sid, mode='chat', tool_policy='trusted')
+        shares = Mock(get_active_by_id_str=Mock(return_value=guest))
+        with patch.object(self.board, 'share_store', return_value=shares):
+            self.assertEqual(self.call(self.worktree_url(sid, 'deploy-callback'), {'action': 'cancel'},
+                                       extra_headers=headers)[0], 403)
+        self.assertTrue(worktree_handlers.has_active_deploy_callback(self.board, sid))
+
+    def test_integrator_activity_keeps_actual_input_state_and_surfaces_unread_notice(self):
+        sid = self.session(status='completed')
+        handoff = self.setup_callback_handoff(sid)
+        task = self.sessions()[sid]
+        self.assertEqual(task['status'], 'completed')
+        self.assertFalse(task.get('worktree_deploy_running'))
+        self.assertTrue(task['worktree']['deploy_running'])
+        self.assertTrue(task['handoff_report_pending'])
+        self.assertEqual(task['deploy_callback']['state'], 'armed')
+        self.assertFalse(task['unread'])
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid, prompt='看一下部署进度')
+        task = self.sessions()[sid]
+        self.assertFalse(task['handoff_report_pending'])
+        self.assertTrue(task['unread'])
+        self.assertEqual(task['deploy_callback']['state'], 'armed')
+        notice = {'batch_id': 'previous-blocked-batch', 'batch_seq': 4, 'batch_state': 'blocked',
+                  'callback_state': 'superseded', 'reason': 'newer_deploy_batch', 'summary': '旧批次受阻',
+                  'at': time.time()}
+        self.board.sessions[sid]['app_unread'] = False
+        self.store.update_worktree_meta(sid, {'deploy_terminal_notice': notice})
+        projected = self.sessions()[sid]
+        self.assertTrue(projected['unread'])
+        self.assertGreaterEqual(projected['last_activity_at'], notice['at'])
+        self.assertNotEqual(projected['content_stamp'], task['content_stamp'])
+        self.assertEqual(projected['worktree']['deploy_terminal_notice'], notice)
+        self.assertEqual(projected['deploy_callback']['batch_id'], handoff['batch_id'])
+        self.board.read_markers[sid] = notice['at']
+        self.assertFalse(self.sessions()[sid]['unread'])
+
+    def test_stop_dialogue_preserves_background_callback_and_explains_it(self):
+        sid = self.session(status='running')
+        self.setup_callback_handoff(sid)
+        self.board.sessions[sid]['turn_id'] = 'human-turn'
+        with patch.object(followups, 'interrupt_app_turn', return_value={'ok': True, 'notice': '本轮已停止'}) as stop:
+            code, body = self.call(f'/api/sessions/{sid}/interrupt', {'turn_id': 'human-turn'})
+        self.assertEqual(code, 200, body)
+        stop.assert_called_once_with(sid, 'human-turn')
+        self.assertIn('本轮已停止', body['notice'])
+        self.assertIn('第 5 批主干部署的自动回调仍有效', body['notice'])
+        self.assertTrue(worktree_handlers.has_active_deploy_callback(self.board, sid))
 
     def test_integrator_manual_deployment_and_interrupt_forwarding(self):
         integrator = worktree_integrator.ensure_repo_integrator(self.store, self.repo)
@@ -2333,7 +2441,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         for harness in ('app', 'cli'):
             with self.subTest(harness=harness):
                 worker_sid = str(uuid.uuid4())
-                role = {'id': 'lead', 'name': '研发', 'harness': harness}
+                role = {'id': 'lead', 'name': '研发', 'host': 'codex', 'harness': harness}
                 ready = threading.Event()
                 ready.set()
                 cli = Mock(task_id=worker_sid, thread_ready=ready, start_error=None)
@@ -2377,7 +2485,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             patch.object(teams, 'bind_worker_session'),
         ):
             _, _, harness = team_orchestrator._launch_or_resume_codex_worker(
-                self.board, root_sid, {'id': 'operator', 'name': '电脑操作员', 'harness': 'app'},
+                self.board, root_sid, {'id': 'operator', 'name': '电脑操作员', 'host': 'codex', 'harness': 'app'},
                 str(checkout), '走查', '走查', [], None,
             )
         self.assertEqual(harness, 'cli')
