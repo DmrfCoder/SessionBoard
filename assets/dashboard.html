@@ -3939,6 +3939,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   padding-inline-start: 10px;
   border-inline-start: 2px solid var(--status-ask);
 }
+
+.async-watch-tag[data-tone="error"] {
+  color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 12%, var(--bg-surface));
+}
+.detail-watch-card[data-tone="error"] {
+  border-inline-start-color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
+}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -19888,7 +19897,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         node("summary", { text: `另有 ${ids.length - 4} 个` }),
         group(...ids.slice(4).map((id) => watchTag(id)))
       ) : null;
-      const excerpt = watch.status !== "active" && meta.paused_reason || meta.last_check_excerpt;
+      const excerpt = watch.status === "paused_error" ? watch.last_error || meta.paused_reason || meta.last_check_excerpt : watch.status === "active" && (watch.consecutive_failures || 0) > 0 && watch.last_error ? `探针异常（连续 ${watch.consecutive_failures} 次）：${watch.last_error}` : watch.status !== "active" && meta.paused_reason || meta.last_check_excerpt;
       return node(
         "div",
         { className: "async-watch-info" },
@@ -19923,6 +19932,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const deadlines = [];
       container.replaceChildren(...watches.map((watch) => {
         const active = watch.status === "active";
+        const errored = watch.status === "paused_error";
         const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
         const actions = group();
         const mutationButtons = [];
@@ -19961,11 +19971,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         );
         return node(
           "article",
-          { className: "detail-watch-card" },
+          { className: "detail-watch-card", dataset: errored ? { tone: "error" } : {} },
           group(
             node("strong", { text: watch.name }),
             watchTag(watch.mode === "predicate" ? "条件守望" : "定时复查"),
-            watchTag(active ? "守望中" : "已暂停", active ? "watching" : "paused"),
+            watchTag(errored ? "探针异常" : active ? "守望中" : "已暂停", errored ? "error" : active ? "watching" : "paused"),
             watch.stage ? watchTag(watch.stage) : null
           ),
           watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),
@@ -38872,22 +38882,23 @@ function wideWatchesSummary(watches){
   if(!watches)return [];
   const cards=Array.from(watches.querySelectorAll('.detail-watch-card'));
   if(!cards.length)return ['守望中','watching','异步守望'];
-  let active=0,paused=0;
+  let active=0,paused=0,errored=0;
   const names=[];
   for(const card of cards){
     const name=card.querySelector?.('strong')?.textContent?.trim();
     if(name)names.push(name);
-    if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
+    if(card.querySelector?.('.async-watch-tag[data-tone="error"]'))errored++;
+    else if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
     else paused++
   }
-  const tone=active?'watching':'paused';
+  const tone=errored?'failed':active?'watching':'paused';
   if(cards.length===1){
-    const status=active?'守望中':'守望已暂停';
+    const status=errored?'守望异常':active?'守望中':'守望已暂停';
     const progress=cards[0].querySelector?.('.async-watch-progress')?.textContent?.trim()||'';
     const name=names[0]||'';
     return [[status,progress||name].filter(Boolean).join(' · '),tone,[status,name,progress].filter(Boolean).join(' · ')]
   }
-  const label=active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
+  const label=errored?(active?`守望异常 ${errored} · 守望中 ${active}`:`守望异常 · ${cards.length} 项`):active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
   return [label,tone,[label,names.join(' / ')].filter(Boolean).join(' · ')]
 }
 

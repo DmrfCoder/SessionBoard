@@ -238,6 +238,47 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', f'{url}?include_script=1')[1]['job']['script_content'], 'print("ok")\n')
         self.assertEqual(self.request('GET', f'{url}?include_script=2')[0], 400)
 
+    def test_watch_preflight_admits_only_healthy_pending_probes(self):
+        target = {'script_type': 'sh', 'condition': 'exit_zero', 'escalate_target': {
+            'target_kind': 'session_followup', 'target_config': {'session_id': SID, 'prompt': '核对原作业'},
+        }}
+        payload = self.payload(job_kind='async_watch', target_kind='script_check',
+                               target_config=target, preflight=True)
+        for source, expected, outcome in (
+            ('echo "ssh: Connection refused" >&2; exit 255', 422, 'probe_error'),
+            ('echo "already ready"; exit 0', 409, 'triggered'),
+        ):
+            with self.subTest(outcome=outcome):
+                status, body = self.request('POST', BASE, {**payload, 'script_content': source})
+                self.assertEqual(status, expected, body)
+                self.assertEqual(body['preflight']['outcome'], outcome)
+                self.assertEqual(schedule_store.list_jobs(), [])
+                self.assertEqual(schedule_store.list_runs(), [])
+                if status == 422:
+                    self.assertEqual(body['preflight']['exit_code'], 255)
+                    self.assertIn('Connection refused', body['preflight']['stderr_tail'])
+                else:
+                    self.assertIn('--no-preflight', body['error'])
+        source = 'echo "still pending"; exit 1'
+        status, body = self.request('POST', BASE, {**payload, 'script_content': source})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body['preflight']['outcome'], 'pending')
+        job = body['job']
+        self.assertEqual((job['watch_meta']['check_count'], job['watch_meta']['last_check_excerpt']),
+                         (0, 'still pending'))
+        self.assertIsNone(job['watch_meta']['last_check_at'])
+
+        url = f'{BASE}/{job["job_id"]}'
+        status, body = self.request('PUT', url, {'name': '复用现有脚本', 'preflight': True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['preflight']['stdout_tail'].strip(), 'still pending')
+        status, body = self.request('PUT', url, {'script_content': 'exit 127', 'preflight': True})
+        self.assertEqual(status, 422, body)
+        self.assertEqual(schedule_store.get_job(job['job_id'], include_script=True)['script_content'], source)
+        self.assertEqual(schedule_store.list_runs(), [])
+        self.assertEqual(self.request('POST', BASE, {**payload, 'preflight': 1})[0], 400)
+        self.assertEqual(self.request('PUT', url, {'preflight': None})[0], 400)
+
     def test_run_now_runs_listing_and_cancel_owned_queue(self):
         job = self.create()
         job_path = f'{BASE}/{job["job_id"]}'

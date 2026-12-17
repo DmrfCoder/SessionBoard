@@ -35,6 +35,15 @@ _TAIL_BYTES = 8192
 _SUMMARY_CHARS = 2400
 _SCRIPT_TERM_GRACE = 1.0
 _LIVE_FOLLOWUPS = frozenset({'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'})
+_PROBE_ERROR_MARKER = b'TOWER_PROBE_ERROR'
+_PROBE_ERROR_STDERR = re.compile(
+    r'Traceback \(most recent call last\):|\b(?:SyntaxError|IndentationError|NameError|ImportError|'
+    r'ModuleNotFoundError|TypeError|ValueError|FileNotFoundError|PermissionError|OSError|RuntimeError):|'
+    r'\bCalledProcessError\b|command not found|syntax error|Permission denied\s*\(|'
+    r'Could not resolve hostname|Connection refused|Connection timed out|Connection closed by|'
+    r'Host key verification failed|\b(?:Kerberos|kinit|GSSAPI)\b|Ticket expired|Authentication failed',
+    re.IGNORECASE,
+)
 
 
 class _Stopped(Exception):
@@ -67,6 +76,13 @@ def _lineage(job, run):
         'parent_job_id': meta.get('parent_job_id') or '',
         'parent_run_id': meta.get('parent_run_id') or '',
     }
+
+
+def _script_environment(job, run):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TOWER_SCHEDULE_JOB_ID=job['job_id'],
+               TOWER_SCHEDULE_RUN_ID=run['run_id'], TOWER_SCHEDULE_SPAWN_DEPTH=str(job['spawn_depth'] + 1))
+    env.update({f'TOWER_SCHEDULE_{key.upper()}': value for key, value in _lineage(job, run).items()})
+    return env
 
 
 def _marked_prompt(job, run, spawn_depth, prompt):
@@ -131,6 +147,96 @@ def _matches_condition(config, exit_code, out, err):
     output = out if condition == 'stdout_regex' else err
     output.seek(0)
     return pattern.search(output.read().decode('utf-8', errors='replace')) is not None
+
+
+def _has_probe_error_marker(output):
+    output.seek(0)
+    overlap = b''
+    while chunk := output.read(_TAIL_BYTES):
+        chunk = overlap + chunk
+        if _PROBE_ERROR_MARKER in chunk:
+            return True
+        overlap = chunk[-(len(_PROBE_ERROR_MARKER) - 1):]
+    return False
+
+
+def _classify_script_outcome(job_kind, config, exit_code, out, err, *, status=None, error=None):
+    stdout_tail, stderr_tail = _read_tail(out), _read_tail(err)
+    if status is None:
+        matched = _matches_condition(config, exit_code, out, err)
+        status = 'triggered' if matched else 'succeeded'
+        if job_kind == 'async_watch':
+            condition = config.get('condition', 'exit_nonzero')
+            marker = _has_probe_error_marker(out) or _has_probe_error_marker(err)
+            diagnostic = bool(_PROBE_ERROR_STDERR.search(stderr_tail))
+            if condition == 'exit_zero':
+                failed = exit_code != 0 and (exit_code != 1 or diagnostic or marker)
+            elif condition in {'stdout_regex', 'output_regex'}:
+                failed = not matched and (exit_code < 0 or exit_code in {2, 126, 127, 255} or diagnostic or marker)
+            else:
+                failed = exit_code < 0 or marker
+            if failed:
+                status = 'failed'
+                detail = (stderr_tail.strip() or stdout_tail.strip())[-600:]
+                error = f'异步守望探针故障（退出码 {exit_code}）'
+                if detail:
+                    error += f'：{detail}'
+    return {'status': status, 'triggered_condition': status == 'triggered', 'exit_code': exit_code,
+            'stdout_tail': stdout_tail, 'stderr_tail': stderr_tail, 'error': error}
+
+
+def _script_error(error):
+    return {'status': 'failed', 'triggered_condition': False, 'exit_code': None,
+            'stdout_tail': '', 'stderr_tail': '', 'error': error}
+
+
+def _execute_script(job_kind, config, source, *, cwd, env, timeout, cancel, check=None, expired=None):
+    command = ['/bin/sh', '-s'] if config['script_type'] in ('sh', 'shell') else [sys.executable, '-B', '-']
+    with tempfile.TemporaryFile() as script, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        script.write(source.encode('utf-8'))
+        script.seek(0)
+        if check is not None:
+            check()
+        proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=script, stdout=out, stderr=err,
+                                start_new_session=True)
+        deadline = time.monotonic() + timeout
+        status, error = None, None
+        try:
+            while proc.poll() is None:
+                if cancel.is_set():
+                    status, error = 'canceled', '已取消托管脚本'
+                    break
+                if check is not None:
+                    check()
+                if expired is not None and expired():
+                    status = 'skipped'
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status, error = 'failed', f'托管脚本执行超时（{timeout} 秒），已终止进程组'
+                    break
+                cancel.wait(min(0.1, remaining))
+        except BaseException:
+            if proc.poll() is None:
+                _stop_process_group(proc)
+            raise
+        if status is not None:
+            _stop_process_group(proc)
+        return _classify_script_outcome(job_kind, config, proc.returncode, out, err, status=status, error=error)
+
+
+def preflight_script_check(fields, script_content, *, timeout_cap=20):
+    """Try the validated script once without creating a job or a run."""
+    config = fields['target_config']
+    env = _script_environment(dict(fields, job_id='preflight'), {'run_id': 'preflight'})
+    try:
+        with tempfile.TemporaryDirectory(prefix='tower-probe-') as scratch:
+            return _execute_script(
+                fields['job_kind'], config, script_content, cwd=config.get('cwd') or scratch, env=env,
+                timeout=min(config['timeout_seconds'], timeout_cap), cancel=threading.Event(),
+            )
+    except OSError as exc:
+        return _script_error(str(exc)[:_SUMMARY_CHARS] or '探针预检无法执行')
 
 
 class ScheduleEngine:
@@ -367,7 +473,12 @@ class ScheduleEngine:
             if not run.get('watch_trigger'):
                 current_job = schedule_store.get_job(job['job_id'])
                 if not current_job or current_job['status'] != 'active':
-                    self._finish(job, run, 'skipped', summary='异步守望已暂停或注销')
+                    if (current_job and current_job['status'] == 'paused_error' and current.get('error')
+                            and current_job['watch_meta'].get('paused_by') == 'probe_error'):
+                        # Budget exhaustion can pause the probe immediately before the run is settled.
+                        self._finish(current_job, current, 'failed', error=current['error'])
+                    else:
+                        self._finish(job, run, 'skipped', summary='异步守望已暂停或注销')
                     return
                 entry.job = job = current_job
                 if self._watch_now(entry) >= job['expires_at']:
@@ -386,7 +497,11 @@ class ScheduleEngine:
             self._finish(job, run, result.pop('status'), **result)
 
     def _finish(self, job, run, status, **fields):
-        if fields.pop('handed_off', False):
+        handed_off = fields.pop('handed_off', False)
+        if run.get('watch_trigger') == 'probe_error':
+            status = 'failed'
+            fields['error'] = run['error']
+        elif handed_off:
             status = 'succeeded'
             fields['notify_status'] = 'suppressed_handoff'
         try:
@@ -816,20 +931,29 @@ class ScheduleEngine:
         except (_Canceled, _Stopped):
             raise
         except Exception as exc:
-            if job['job_kind'] == 'async_watch':
-                self._record_check(entry, str(exc))
-                if self._watch_now(entry) >= job['expires_at']:
-                    self._wake_watch(entry, 'expired', from_script=True)
-                    return
-            raise
+            if job['job_kind'] != 'async_watch':
+                raise
+            result = _script_error(str(exc)[:_SUMMARY_CHARS] or '异步守望探针执行失败')
         if job['job_kind'] == 'async_watch':
-            excerpt = '\n'.join(filter(None, (result['stdout_tail'], result['stderr_tail'], result['error'])))
-            self._record_check(entry, excerpt)
+            failed = result['status'] == 'failed'
+            output = (result['stdout_tail'], result['stderr_tail'])
+            if failed:
+                exit_code = result['exit_code'] if result['exit_code'] is not None else '未取得'
+                output = (f'退出码：{exit_code}', result['error'], result['stderr_tail'], result['stdout_tail'])
+            excerpt = '\n'.join(filter(None, output))
+            current = self._record_check(entry, excerpt)
             expired = self._watch_now(entry) >= job['expires_at']
             if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
                 self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
                                stderr_tail=result['stderr_tail'])
                 self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
+                return
+            if (failed and current and current['status'] == 'active'
+                    and current['consecutive_failures'] + 1 >= current['max_consecutive_failures']):
+                self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
+                               stderr_tail=result['stderr_tail'], error=result['error'])
+                self._wake_watch(entry, 'probe_error', from_script=True, final_error=result['error'],
+                                 terminal_status='paused_error')
                 return
         if result['status'] == 'triggered' and config.get('escalate_target'):
             self._metadata(entry, triggered_condition=True, exit_code=result['exit_code'],
@@ -867,22 +991,28 @@ class ScheduleEngine:
         self._finish(job, run, status, **fields)
 
     def _record_check(self, entry, excerpt):
-        schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry), excerpt=excerpt)
+        job = schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry), excerpt=excerpt)
         self._bump()
+        return job
 
-    def _wake_watch(self, entry, trigger, *, from_script=False):
+    def _wake_watch(self, entry, trigger, *, from_script=False, final_error=None, terminal_status='completed'):
         self._check(entry)
         now = self._watch_now(entry)
         if now >= entry.job['expires_at']:
             trigger = 'expired'
+            terminal_status, final_error = 'completed', None
         spent = schedule_store.consume_watch_wakeup(
             entry.job['job_id'], now=now, run_id=entry.run['run_id'], trigger=trigger,
+            final_error=final_error, terminal_status=terminal_status,
         )
         if spent is None:
-            self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销或用尽唤醒预算')
+            if trigger == 'probe_error':
+                self._finish(entry.job, entry.run, 'failed', error=final_error)
+            else:
+                self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销或用尽唤醒预算')
             return
         entry.job = spent
-        entry.run.update(watch_trigger=trigger, triggered_condition=True)
+        entry.run.update(watch_trigger=trigger, triggered_condition=trigger != 'probe_error')
         self._bump()
         if from_script:
             self._queue_callback(entry, self._watch_callback)
@@ -901,6 +1031,9 @@ class ScheduleEngine:
                        stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
                        last_check_excerpt=meta['last_check_excerpt'])
         instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
+        if run['watch_trigger'] == 'probe_error':
+            context.update(exit_code=run['exit_code'], error=run['error'])
+            instructions += '守望探针连续故障，已自动暂停。请根据退出码和标准错误排查脚本、运行环境或传输，再核对原外部作业状态。'
         if run['watch_trigger'] == 'expired' or self._watch_now(entry) >= job['expires_at']:
             instructions += '已达截止时间，禁止继续续挂，请核对当前外部任务状态并向用户汇报兜底报告。'
         elif remaining == 0:
@@ -919,8 +1052,6 @@ class ScheduleEngine:
         source = schedule_store.read_managed_script(job_id, script_type)
         if source is None:
             raise _TurnFailed('托管巡检脚本不存在')
-        shell = script_type in ('sh', 'shell')
-        command = ['/bin/sh', '-s'] if shell else [sys.executable, '-B', '-']
         cwd = Path(paths.DATA_DIR) / 'schedules' / 'scripts' / job_id
         if config.get('cwd'):
             custom_cwd = config['cwd']
@@ -928,44 +1059,10 @@ class ScheduleEngine:
                     or not Path(custom_cwd).is_absolute() or not Path(custom_cwd).is_dir()):
                 raise _TurnFailed('脚本工作目录不存在')
             cwd = Path(custom_cwd)
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TOWER_SCHEDULE_JOB_ID=job_id,
-                   TOWER_SCHEDULE_RUN_ID=entry.run['run_id'],
-                   TOWER_SCHEDULE_SPAWN_DEPTH=str(entry.job['spawn_depth'] + 1))
-        env.update({f'TOWER_SCHEDULE_{key.upper()}': value for key, value in _lineage(entry.job, entry.run).items()})
-        with tempfile.TemporaryFile() as script, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            script.write(source.encode('utf-8'))
-            script.seek(0)
-            self._check(entry)
-            proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=script, stdout=out, stderr=err,
-                                    start_new_session=True)
-            timeout = config['timeout_seconds']
-            deadline = time.monotonic() + timeout
-            status, error = None, None
-            try:
-                while proc.poll() is None:
-                    if entry.cancel.is_set():
-                        status, error = 'canceled', '已取消托管脚本'
-                        _stop_process_group(proc)
-                        break
-                    self._check(entry)
-                    expires_at = entry.job['expires_at']
-                    if expires_at is not None and self._watch_now(entry) >= expires_at:
-                        status = 'skipped'
-                        _stop_process_group(proc)
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        status, error = 'failed', f'托管脚本执行超时（{timeout} 秒），已终止进程组'
-                        _stop_process_group(proc)
-                        break
-                    entry.cancel.wait(min(0.1, remaining))
-            except BaseException:
-                if proc.poll() is None:
-                    _stop_process_group(proc)
-                raise
-            triggered = status is None and _matches_condition(config, proc.returncode, out, err)
-            return {
-                'status': status or ('triggered' if triggered else 'succeeded'),
-                'triggered_condition': triggered, 'exit_code': proc.returncode,
-                'stdout_tail': _read_tail(out), 'stderr_tail': _read_tail(err), 'error': error,
-            }
+        expires_at = entry.job['expires_at']
+        return _execute_script(
+            entry.job['job_kind'], config, source, cwd=cwd, env=_script_environment(entry.job, entry.run),
+            timeout=config['timeout_seconds'],
+            cancel=entry.cancel, check=lambda: self._check(entry),
+            expired=(lambda: self._watch_now(entry) >= expires_at) if expires_at is not None else None,
+        )

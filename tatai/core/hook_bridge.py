@@ -129,9 +129,13 @@ def _readonly_python(script):
     return True
 
 
-def _readonly_shell_segment(words):
+def _readonly_shell_segment(words, *, cwd=None, redirected=False):
     executable, *args = words
     directory, name = os.path.split(executable)
+    from cli_turn_runner import is_read_only_schedule_argv
+
+    if is_read_only_schedule_argv(words, cwd=cwd):
+        return not redirected
     if directory not in _SHELL_EXECUTABLE_DIRS:
         return False
     if name == 'cd':
@@ -157,7 +161,7 @@ def _readonly_shell_segment(words):
     return is_readonly_shell_command(shlex.join((name, *args)))
 
 
-def _is_mutating_shell_command(tool_input):
+def _is_mutating_shell_command(tool_input, *, cwd=None):
     """Fail closed unless each command and redirection can be classified as read-only."""
     command = tool_input
     if isinstance(tool_input, dict):
@@ -167,6 +171,7 @@ def _is_mutating_shell_command(tool_input):
 
     words = []
     redirect = None
+    redirected = False
     found = False
     for token in _SHELL_TOKEN.finditer(command):
         kind, raw = token.lastgroup, token.group()
@@ -183,18 +188,21 @@ def _is_mutating_shell_command(tool_input):
             return True
         elif kind == 'redirect':
             redirect = raw
+            redirected = True
         elif kind == 'duplicate':
+            redirected = True
             if raw not in {'2>&1', '1>&2'}:
                 return True
         elif words:
-            if not _readonly_shell_segment(words):
+            if not _readonly_shell_segment(words, redirected=redirected):
                 return True
-            found, words = True, []
+            found, words, redirected = True, [], False
         elif raw != '\n':
             return True
     if redirect is not None:
         return True
-    return not (_readonly_shell_segment(words) if words else found)
+    return not (_readonly_shell_segment(words, cwd=None if found else cwd or os.getcwd(),
+                                         redirected=redirected) if words else found)
 
 _READ_ONLY_ACTION_SUFFIXES = ('#research', '#review', '#plan')
 
@@ -1265,7 +1273,7 @@ def request_policy(board, event, *, require_response=False):
         if tool in _FILE_MUTATING_TOOLS:
             local_block = _WORKER_FILE_REASON
         elif tool in _SHELL_TOOLS and (
-            tool in _NON_COMMAND_SHELL_TOOLS or _is_mutating_shell_command(payload['tool_input'])
+            tool in _NON_COMMAND_SHELL_TOOLS or _is_mutating_shell_command(payload['tool_input'], cwd=payload['cwd'])
         ):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)

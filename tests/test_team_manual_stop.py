@@ -143,6 +143,41 @@ class TeamManualStopTests(unittest.TestCase):
                 self.assertEqual(state['manual_stop_seq'], stop_seq)
         self.assertEqual([item['status'] for item in teams.list_acceptance_items(SID)], ['pending'])
 
+    def test_post_stop_classifies_watch_operations_and_status_separately(self):
+        actions = (
+            '查一下 1976558 现状并处置守望', '核查 1976558 并清理旧守望',
+            '把过期守望注销掉', '删除 sched_xxx', '恢复守望',
+            '核查后然后撤销任务', '核查后接着移除旧守望', '核查后顺便处理过期守望',
+            '核查后顺手关掉守望', '核查后再重置任务', '取消作业', '暂停定时',
+            '重建守望', '重提作业', '停掉守望', '删掉旧守望',
+        )
+        questions = (
+            '守望正常在跑吗', '停在哪里了', '处理到哪一步了', '怎么处置比较好？',
+            '能不能清理一下？', '先别处置守望', '不要继续跑', '之前已经清理了',
+            '处理状态怎么样', '处理逻辑是什么？', '不要核查并处置守望，状态如何？',
+        )
+        for expected, prompts in (('new_task', actions), ('query', questions)):
+            for prompt in prompts:
+                with self.subTest(prompt=prompt):
+                    self.assertIs(teams._has_imperative_execution_clause(prompt), expected == 'new_task')
+                    self.assertEqual(orchestrator._classify_post_stop_turn(prompt, []), expected)
+        self.assertEqual(teams.classify_turn_commitment(actions[0]), teams.TURN_COMMITMENT_AUTHORIZED)
+
+    def test_stopped_watch_query_gets_unlock_guidance_and_keeps_the_boundary(self):
+        teams.update_team_state(SID, status='stopped', record_manual_stop=True)
+        context = '\n\n<tower-async-watch-status>\n{"name":"核查并清理旧守望"}\n</tower-async-watch-status>'
+        self.assertEqual(teams.strip_team_envelopes('守望正常在跑吗' + context), '守望正常在跑吗')
+        self.assertEqual(teams.classify_design_confirm_reply('可以' + context), 'approve')
+        worker = Mock(return_value=('守望仍在运行。', WORKER_SID))
+        self.start('守望正常在跑吗' + context, worker, display_text='守望正常在跑吗')
+        self.assertTrue(self.settle()['manual_stop_active'])
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.args[0]['permission_mode'], 'read_only')
+        self.assertIn('「继续执行」', worker.call_args.args[1])
+        self.assertIn('删除守望', worker.call_args.args[1])
+        self.assertEqual(next(e['text'] for e in teams.list_ledger_entries(SID) if e['entry_kind'] == 'user'),
+                         '守望正常在跑吗')
+
     def test_legacy_stop_protects_query_with_quoted_execution_context(self):
         teams.update_team_state(SID, status='idle', last_turn_outcome='stopped')
         self.run_query(

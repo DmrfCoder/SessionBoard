@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import sys
 import tempfile
@@ -839,6 +840,28 @@ class HookBridgeTests(unittest.TestCase):
                 with self.subTest(command=command, blocked=expected):
                     self.assertIs(mutates({'CommandLine': command}), expected)
 
+    def test_hook_schedule_queries_use_the_same_strict_command_policy(self):
+        repo = Path(__file__).resolve().parents[1]
+        scripts = repo / 'plugins' / 'session-board-antigravity' / 'scripts'
+        prefix = f'python3 -B {shlex.quote(str(repo / "scripts" / "tower_schedule.py"))}'
+        wrapped = f'/bin/sh {shlex.quote(str(scripts / "run-python.sh"))} -B {shlex.quote(str(scripts / "tower_schedule.py"))}'
+        cases = (
+            (False, f'{prefix} list --format json'),
+            (False, f'{wrapped} runs sched_0123456789ab'),
+            (False, f'{wrapped} preview --every 2m'),
+            (False, 'python3 scripts/tower_schedule.py get sched_0123456789ab'),
+            (True, f'{prefix} list 2>&1'),
+            (True, f'{prefix} list </dev/null'),
+            (True, f'{prefix} list >/dev/null'),
+            (True, f'{wrapped} update sched_0123456789ab'),
+            (True, f'{prefix} preview --json-file=some-file'),
+            (True, f'{prefix} list --status "$(date)"'),
+            (True, 'python3 /tmp/tower_schedule.py list'),
+        )
+        for expected, command in cases:
+            with self.subTest(command=command):
+                self.assertIs(hook_bridge._is_mutating_shell_command({'command': command}, cwd=repo), expected)
+
     def test_worker_read_only_permission_precedence_and_policy(self):
         self._enable_tiered_team()
         teams.update_team_state(ROOT, status='running')
@@ -1284,6 +1307,7 @@ class HookBridgeTests(unittest.TestCase):
         )
         denial = {'decision': 'deny', 'reason': '请先让用户完成问题档案绑定选择，选择前不执行原始请求。'}
         both_in = threading.Barrier(2)
+        first_in = threading.Event()
         first_done = threading.Event()
         call_seq = []
         seq_lock = threading.Lock()
@@ -1295,6 +1319,8 @@ class HookBridgeTests(unittest.TestCase):
                 idx = len(call_seq)
                 call_seq.append(payload)
             if idx < 2:
+                if idx == 0:
+                    first_in.set()
                 both_in.wait(timeout=3)
                 if idx == 1:
                     first_done.wait(timeout=3)
@@ -1306,6 +1332,7 @@ class HookBridgeTests(unittest.TestCase):
                 ThreadPoolExecutor(max_workers=2) as pool:
             self.request('UserPromptSubmit', prompt='原始首条请求', turn_id='turn-1')
             fut1 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
+            self.assertTrue(first_in.wait(timeout=3))
             fut2 = pool.submit(self.request, 'PreToolUse', turn_id='turn-1', tool_name='exec_command')
             res1 = fut1.result(timeout=3)
             first_done.set()

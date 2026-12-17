@@ -208,6 +208,65 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(schedule_store.get_job(other['job_id'])['status'], 'active')
         launch.assert_called_once()
 
+    def test_status_query_preserves_watches_and_only_adds_snapshot_to_host_prompt(self):
+        active = self.watch(external_ids=['TQS-42'])
+        paused = self.watch(external_ids=['TQS-43'])
+        schedule_store.pause_job(paused['job_id'], reason='人工核对')
+        schedule_store.record_watch_check(active['job_id'], checked_at=time.time(), excerpt='仍在运行')
+        prompt = '守望正常在跑吗'
+        handler = self.handler({'prompt': prompt, 'client_request_id': 'observe-codex'})
+        with patch.object(followups, 'launch_cli_followup_spec') as launch:
+            handler.handle_followup(SID)
+            spec = launch.call_args.args[2]
+        self.assertEqual(spec['clean_prompt'], prompt)
+        self.assertIn('<tower-async-watch-status>', spec['prompt'])
+        for value in (active['job_id'], paused['job_id'], 'TQS-42', '仍在运行', '人工核对',
+                      'consecutive_failures', 'last_check_at', 'last_error', 'paused_by', 'expires_at'):
+            self.assertIn(value, spec['prompt'])
+        self.assertNotIn('<tower-async-watch-paused>', spec['prompt'])
+        self.assertEqual(schedule_store.get_job(active['job_id'])['status'], 'active')
+        self.assertEqual(schedule_store.get_job(paused['job_id'])['status'], 'paused')
+
+    def test_stopped_team_status_query_preserves_but_real_intervention_does_not(self):
+        self.enable_team()
+        teams.update_team_state(SID, status='stopped', record_manual_stop=True)
+        job = self.watch()
+        handler = self.handler({'prompt': '停在哪里了', 'client_request_id': 'observe-team'})
+        with patch.object(orchestrator, 'start_team_turn', return_value='observe-team') as start:
+            handler.handle_followup(SID)
+        self.assertEqual(start.call_args.kwargs['display_text'], '停在哪里了')
+        self.assertIn(job['job_id'], start.call_args.kwargs['prompt'])
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'active')
+        for intent in ('先查已有结果', '先看结果', '优先核对', '查一下 1976558 现状并处置守望'):
+            with self.subTest(intent=intent):
+                self.assertFalse(orchestrator.should_preserve_watches_for_manual_followup(
+                    self.board, SID, intent, is_team=True,
+                ))
+        self.assertFalse(orchestrator.should_preserve_watches_for_manual_followup(
+            self.board, SID, '守望正常在跑吗', is_team=True, image_paths=['picture.png'],
+        ))
+        self.assertIn('<tower-async-watch-paused>', followups._manual_watch_context(self.board, SID))
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'paused')
+
+    def test_status_query_send_now_refreshes_snapshot_without_pausing_new_watch(self):
+        self.enable_team()
+        self.board.sessions[SID]['status'] = 'running'
+        teams.update_team_state(SID, status='running')
+        self.watch(external_ids=['first'])
+        req = 'queued-observation'
+        self.handler({'prompt': '查看守望状态', 'client_request_id': req}).handle_followup(SID)
+        job = self.watch(external_ids=['second'])
+        with (
+            patch.object(followups, 'session_supports_mid_turn_followup', return_value=True),
+            patch.object(orchestrator, 'send_team_mid_turn_followup', return_value={'ok': True}) as steer,
+        ):
+            self.handler({'send_now': req}).handle_followup(SID)
+        sent = steer.call_args.args[2]
+        self.assertEqual(sent['clean_prompt'], '查看守望状态')
+        self.assertEqual(sent['prompt'].count('<tower-async-watch-status>'), 1)
+        self.assertIn('second', sent['prompt'])
+        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'active')
+
     def test_mid_turn_send_now_pauses_a_watch_created_after_enqueue(self):
         self.enable_team()
         self.board.sessions[SID]['status'] = 'running'

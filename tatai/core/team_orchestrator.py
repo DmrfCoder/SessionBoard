@@ -7209,7 +7209,8 @@ def _is_mid_turn_progress_query(prompts, role_list):
 
 
 _MANUAL_STOP_NOTICES = {
-    'query': '上一轮已被用户手动停止 · 本轮仅作答不续跑。可以只读查证，请直接回答并结束，禁止委派、挂探针或继续旧任务。',
+    'query': ('上一轮已被用户手动停止 · 本轮仅作答不续跑。可以只读查证，请直接回答并结束，禁止委派、挂探针或继续旧任务。'
+              '用户需要远端核查、修改或处置守望时，可回复「继续执行」「恢复执行」或明确指令（如「清理守望」「删除守望」）解锁执行。'),
     'new_task': '上一轮已被用户手动停止，本轮请仅响应用户的新指令，未经明确要求勿自行续跑旧任务（架构总控仍须按编队规范派单执行，勿亲自下场写码）。',
 }
 _MANUAL_RESUME_RE = re.compile(
@@ -7226,12 +7227,60 @@ def _manual_stop_is_active(state):
             or state.get('last_turn_outcome') == 'stopped')
 
 
+_ACTIVE_FOLLOWUP_RE = re.compile(r'(?:^|[，,。；;\n])\s*(?:请\s*)?(?:先(?:查(?:一下)?已有结果|看(?:一下)?(?:已有)?结果)|优先核对)')
+_WATCH_STATUS_TOPIC_RE = re.compile(r'守望|watch|sched_[0-9a-f]+', re.IGNORECASE)
+_WATCH_STATUS_QUERY_RE = re.compile(
+    r'状态|进度|进展|怎么样|咋样|还在|仍在|正在|正常(?:在)?跑|有没有|是否|几点|什么时候'
+    r'|检查(?:了|过|次数)|已查|暂停(?:了|吗)|运行(?:中|吗)|剩余|到期|报错|异常'
+    r'|\b(?:status|progress|running|paused|healthy)\b',
+    re.IGNORECASE,
+)
+_WATCH_STATUS_CLAUSE_RE = re.compile(
+    r'^(?:请\s*|帮我\s*)?(?:(?:查看|查一下|看一下|看下|看看|问一下|告诉我|确认一下)\s*)?'
+    r'(?:目前|当前|现在|关联的?)?\s*(?:异步)?(?:守望|watch|sched_[0-9a-f]+)',
+    re.IGNORECASE,
+)
+
+
+def is_passive_watch_status_query(prompt, roles=None):
+    """Recognize watch observation without interpreting a compound command as a query."""
+    if not isinstance(prompt, str):
+        return False
+    _, text = teams.parse_user_mention(editable_prompt(teams.strip_async_watch_context(prompt)).strip(), roles or [])
+    if (_ACTIVE_FOLLOWUP_RE.search(text) or not _WATCH_STATUS_TOPIC_RE.search(text)
+            or teams._has_imperative_execution_clause(text)):
+        return False
+    clauses = [clause for sentence in teams._split_query_sentences(text)
+               for clause in teams._split_query_clauses(sentence)]
+    return bool(clauses) and all(
+        _WATCH_STATUS_QUERY_RE.search(clause)
+        and (teams._is_question_clause(clause) or _WATCH_STATUS_CLAUSE_RE.match(clause))
+        for clause in clauses
+    )
+
+
+def should_preserve_watches_for_manual_followup(board, sid, prompt, *, image_paths=None, is_team=False):
+    if image_paths or not isinstance(prompt, str) or not prompt.strip():
+        return False
+    info = teams.get_team_session(sid, allow_migration=False) if is_team else None
+    roles = teams.active_roles(info['config']) if info else []
+    _, intent = teams.parse_user_mention(editable_prompt(teams.strip_async_watch_context(prompt)), roles)
+    if _ACTIVE_FOLLOWUP_RE.search(intent):
+        return False
+    if info and _manual_stop_is_active(info['state']) and _classify_post_stop_turn(intent, roles) == 'query':
+        return True
+    return is_passive_watch_status_query(intent, roles)
+
+
 def _classify_post_stop_turn(prompt, roles):
     negated = _NEGATED_RESUME_RE.search(prompt)
     if not negated and _MANUAL_RESUME_RE.search(prompt):
         return 'resume'
     imperative = teams._has_imperative_execution_clause(prompt)
-    query = not imperative and (_is_mid_turn_progress_query([prompt], roles) or teams.is_acceptance_query(prompt))
+    query = not imperative and (
+        is_passive_watch_status_query(prompt, roles)
+        or _is_mid_turn_progress_query([prompt], roles) or teams.is_acceptance_query(prompt)
+    )
     if query or not re.search(r'\w', prompt):
         return 'query'
     if not negated and not goal_anchor.is_substantive_goal(prompt):
@@ -12509,7 +12558,7 @@ def start_team_turn(
     )
     now = time.time()
     clean_text = (prompt or '').strip()
-    user_text = (clean_text if display_text is None else display_text).strip()
+    user_text = teams.strip_async_watch_context(clean_text if display_text is None else display_text).strip()
     active_cfg_roles = teams.active_roles(team_cfg) or roles
     pre_mentioned_role, _ = teams.parse_user_mention(clean_text, active_cfg_roles)
     intent_role, intent_prompt = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
@@ -12533,7 +12582,7 @@ def start_team_turn(
         and clean_text
     ):
         design_reply_intent = teams.classify_design_confirm_reply(
-            clean_text.split('\n\n<tower-async-watch-paused>', 1)[0],
+            editable_prompt(teams.strip_async_watch_context(clean_text)),
             has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}

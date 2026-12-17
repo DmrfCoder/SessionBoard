@@ -2679,6 +2679,19 @@ _RECAP_ACTION_EXCLUDE_RE = re.compile(
     r'落地|部署|打包|安装|发布|重构|新增|新建|写入|删除|补测|补齐|回测|写(?:代码|单测|脚本|文档|文件)|执行|实施|优化|解决)'
 )
 _STATUS_QUERY_RE = re.compile(r'(?:是否|是不是|有没有)[^\n。；;]{1,32}')
+_WATCH_EXEC_ACTION = (
+    r'(?:处置|清理|注销|撤销|移除|删掉|关掉|停掉|重建|重提|重置'
+    r'|取消\s*(?:守望|定时|任务|作业)|暂停\s*(?:守望|定时|任务)'
+    r'|恢复\s*(?:守望|定时|任务|sched_)'
+    r'|处理(?!了|到|完|中|过(?!期)|逻辑|流程|方式|机制|进度|状态|结果|情况|方案|思路)'
+    r'(?:掉|一下|下|这|该|旧|过期|守望|定时|任务|问题|异常|报错|冲突))'
+)
+_EXEC_CONNECTOR = r'(?:并(?:且)?|然后|接着|顺便|顺手|再)'
+_WATCH_OBSERVATION_RE = re.compile(
+    rf'^(?:请\s*)?(?:先)?(?:别|不要|不用|不必|暂(?:时)?不|暂缓|禁止)\s*(?:{_WATCH_EXEC_ACTION}|处理)'
+    rf'|^(?:之前|此前|刚才|刚刚|已经|已)\s*(?:已(?:经)?\s*)?{_WATCH_EXEC_ACTION}(?:了|过|完成|$)'
+    r'|^(?:来)?(?:怎么|如何)\s*(?:处置|清理|注销|处理|撤销|移除)'
+)
 _STATUS_QUERY_ACTION_RE = re.compile(
     r'(?:请|帮我|麻烦|能不能|现在开始|立刻|马上|(?<!已经)直接)(?:再|先|直接|立刻|马上)?'
     r'(?:实现|修改|修复|改|跑|部署|执行|落地|补测|回测|验证|打包|发布|测试|安装|重构|新增|新建|写入|删除|优化|解决)'
@@ -2693,7 +2706,7 @@ _DIAGNOSTIC_LOOK_RE = re.compile(
 )
 _QUERY_ACTION_RE = re.compile(
     r'(?:请|帮我|麻烦|能不能|现在开始)(?:再|先|直接)?'
-    r'(?:实现|修改|修复|改|跑|部署|执行|落地|补测|回测|验证|打包|发布|测试)'
+    rf'(?:实现|修改|修复|改|跑|部署|执行|落地|补测|回测|验证|打包|发布|测试|{_WATCH_EXEC_ACTION})'
 )
 _HYPOTHETICAL_LINE_RE = re.compile(
     r'^(?:比如|例如|假设|假如|万一|打个比方)'
@@ -2796,6 +2809,7 @@ _BARE_IMPERATIVE_EXEC_RE = re.compile(
     r'|(?:^|并(?:且)?|然后|再)\s*(?:按(?:这个|这套|此|上述)(?:来|做|办|推进|执行|落地)|就这么(?:办|做|来)|照这个(?:做|来))'
     r'|(?:给我)(?:再|先|直接)?(?:实现|修改|修复|修掉|修好|改|部署|打包|发布|上线|安装|重构|实施|落地'
     r'|出(?:一版|个)?(?:预览|html|demo)|写(?:代码|脚本|文档|单测))'
+    rf'|(?:^|{_EXEC_CONNECTOR})\s*(?:(?:请|先|直接|帮我)\s*)*{_WATCH_EXEC_ACTION}'
     r'|(?:预览\s*html|html\s*预览|demo\s*页面|一版预览)',
     re.IGNORECASE,
 )
@@ -2849,7 +2863,8 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, se
             pass
         else:
             return False
-    if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause):
+    if (_DESIGN_REVIEW_CLAUSE_RE.search(clause) or _OBSERVED_CONTEXT_CLAUSE_RE.search(clause)
+            or _WATCH_OBSERVATION_RE.search(clause)):
         return False
     if re.search(r'(?:上线|部署|发布|安装|重启)(?:之?后|以后)(?:你|你们|才|再)', clause):
         return False
@@ -2910,6 +2925,7 @@ def _is_query_line(line):
     )
     return bool(
         _is_question_clause(line)
+        or (clauses and all(_WATCH_OBSERVATION_RE.search(c) for c in clauses))
         or any(_is_question_clause(c) for c in clauses)
         or re.match(r'^(?:只读|只(?:问|看)|方案讨论|问题复盘|先(?:聊|讨论|分析|看看)|请解释)', line)
         or (_RECAP_LINE_RE.search(line) and not has_action)
@@ -2947,16 +2963,16 @@ _PLANNING_DEFER_CLAUSE_RE = re.compile(
     r'^(?:请)?(?:不要|不用|不必|无需|暂不|暂时不|先别|先不|别|先不要|如果|假设|假如)'
 )
 _PLANNING_EXECUTION_BLOCK_RE = re.compile(
-    r'(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|再)\s*'
+    rf'(?:^|[，,；;。.\n]\s*|{_EXEC_CONNECTOR})\s*'
     r'(?:(?:请|帮我|麻烦|能不能|需要|必须|务必|现在开始|立刻|马上|直接|给我)\s*)*'
     r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
     r'|落地(?!了?(?:哪些|多少|什么|几个|情况)|的?(?:节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨))'
-    r'|优化(?:下|一下|掉|代码))'
+    rf'|优化(?:下|一下|掉|代码)|{_WATCH_EXEC_ACTION})'
     r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
     r'|(?:^|[，,；;。.\n]\s*)(?:必须|务必|严禁|禁止|不得|确保)\s*[^\n。；;]{1,32}'
     r'(?:完成|通过|验证|测试|实测|运行|上线|部署|安装|打包|发布|修复|落地|补齐|覆盖|以内)'
-    r'|(?:^|[，,；;。.\n]\s*|并(?:且)?|然后|就|再)\s*把[^\n。；;]{1,24}'
-    r'(?:改|修|写|删|补|实现|部署|发布|打包|安装|重构|优化|解决|落地|推送|提交|commit|push|关联|跑通|跑完|跑一下)',
+    rf'|(?:^|[，,；;。.\n]\s*|{_EXEC_CONNECTOR}|就)\s*把[^\n。；;]{{1,24}}'
+    rf'(?:改|修|写|删|补|实现|部署|发布|打包|安装|重构|优化|解决|落地|推送|提交|commit|push|关联|跑通|跑完|跑一下|{_WATCH_EXEC_ACTION}|处理掉)',
     re.IGNORECASE,
 )
 
@@ -3053,6 +3069,7 @@ _DIAGNOSTIC_LOOK_CLAUSE_RE = re.compile(
 )
 _DIAGNOSTIC_LOOK_INLINE_EXEC_RE = re.compile(
     r'(?:并|然后|之后|完了?)\s*(?:直接|马上|立刻)?(?:修|改|写|加|实施|执行|落地|实现)'
+    rf'|{_EXEC_CONNECTOR}\s*(?:(?:请|直接|马上|立刻)\s*)?{_WATCH_EXEC_ACTION}'
 )
 _EN_DIAGNOSTIC_LOOK_RE = re.compile(
     r'^(?:please\s+)?(?:check|inspect|look\s+at|review)\s+(?:how|the\s+existing|current)\b',
@@ -4786,7 +4803,7 @@ def sanitize_team_user_message(text):
     if not isinstance(text, str):
         return ''
     if '<tower-team-context>' not in text and '<tower-archive-policy>' not in text:
-        return text
+        return strip_async_watch_context(text) if '<tower-async-watch-' in text else text
     policy = extract_team_archive_policy(text)
     if isinstance(policy, dict) and policy.get('user_input') is False:
         return None
@@ -4873,11 +4890,25 @@ def recover_worker_from_transcript_file(
     return root_sid
 
 
+_ASYNC_WATCH_CONTEXT_RE = re.compile(
+    r'^[ \t]*<tower-async-watch-(status|paused)>\s*.*?^</tower-async-watch-\1>[ \t]*',
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def strip_async_watch_context(text, *, keep_paused=False):
+    if not isinstance(text, str):
+        return text
+    return _ASYNC_WATCH_CONTEXT_RE.sub(
+        lambda match: match[0] if keep_paused and match[1] == 'paused' else '', text,
+    ).rstrip()
+
+
 def strip_team_envelopes(text):
     if not isinstance(text, str) or not text:
         return ''
     cleaned = TEAM_CONTEXT_STRIP_RE.sub('', text)
-    return cleaned.strip()
+    return strip_async_watch_context(cleaned).strip()
 
 
 def extract_and_strip_spec(text):
