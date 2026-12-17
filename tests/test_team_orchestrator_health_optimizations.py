@@ -1,5 +1,6 @@
 """Unit tests for intra-turn coordinator rotation, diff-budget review sharding, and terminal verification guard."""
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -29,6 +30,7 @@ class _IsolatedHealthTestCase(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.patches = [
+            patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),

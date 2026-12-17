@@ -259,6 +259,73 @@ class StepStateSensorTests(unittest.TestCase):
         self.assertEqual(changes['committed_files'], ['current.txt'])
         self.assertEqual(changes['external_worktree_files'], [str(changed)])
 
+    def test_excluded_main_ignores_path_mentions_dirty_changes_and_referenced_commits(self):
+        current = self.worktree(self.data / 'worktrees' / 'current')
+        alias = self.root / 'main-alias'
+        alias.symlink_to(self.repo, target_is_directory=True)
+        exclusion = (alias,)
+        instruction = f'仅查日志，禁止触碰主仓 `{self.repo}`。'
+        legacy = sensor.capture_step_repo_state(current, instruction_text=instruction)
+        self.assertIn(str(self.repo), legacy['linked_worktrees'])
+        before = sensor.capture_step_repo_state(current, instruction_text=instruction, excluded_worktrees=exclusion)
+        self.assertEqual(before['linked_worktrees'], {})
+        self.assertEqual(before['explicit_worktrees'], set())
+        started = time.time()
+        self.write(self.repo, 'concurrent-a.py')
+        self.write(self.repo, 'concurrent-b.py')
+        sha = self.commit(self.repo)
+        self.write(self.repo, 'base.txt', 'concurrent dirty edit')
+        self.write(self.repo, 'concurrent-dirty.py')
+        reply = f'只读查证主仓 `{self.repo}` 当前提交 {sha[:12]}。'
+
+        for baseline in (before, legacy):
+            with self.subTest(legacy=baseline is legacy):
+                self.assertEqual(sensor.diff_step_repo_state(
+                    current, baseline, instruction_text=instruction, clean_reply=reply,
+                    trajectory={'mode': 'shell_or_unknown', 'command': f'git -C "{self.repo}" show {sha}'},
+                    step_started_at=started, excluded_worktrees=exclusion,
+                ), EMPTY_DIFF)
+
+    def test_excluded_main_admits_only_traced_files_in_dirty_changes_and_commits(self):
+        current = self.worktree(self.data / 'worktrees' / 'current')
+        exclusions = (self.repo,)
+        before = sensor.capture_step_repo_state(current, excluded_worktrees=exclusions)
+        started = time.time()
+        traced_commit_file = self.write(self.repo, 'edited-and-committed.py')
+        self.write(self.repo, 'someone-elses-commit.py')
+        sha = self.commit(self.repo)
+        traced_dirty = self.write(self.repo, 'edited.py')
+        self.write(self.repo, 'someone-elses-dirty.py')
+        sibling_prefix = self.root / f'{self.repo.name}-different'
+
+        self.assertEqual(sensor.diff_step_repo_state(
+            current, before, clean_reply=sha, step_started_at=started, excluded_worktrees=exclusions,
+            trajectory={'mode': 'explicit_edits', 'external_edited_paths': [str(sibling_prefix / 'other.py')]},
+        ), EMPTY_DIFF)
+        changes = sensor.diff_step_repo_state(
+            current, before, clean_reply=sha, step_started_at=started, excluded_worktrees=exclusions,
+            trajectory={'mode': 'explicit_edits', 'external_edited_paths': [traced_commit_file, str(traced_dirty)]},
+        )
+        self.assertCountEqual(changes['external_worktree_files'], [str(traced_commit_file), str(traced_dirty)])
+        self.assertEqual(changes['committed_files'], [])
+        self.assertEqual(changes['commit_deltas'], [
+            {'sha': sha, 'files': [traced_commit_file.name], 'worktree': str(self.repo)},
+        ])
+
+    def test_original_excluded_head_stays_known_after_branch_moves_away(self):
+        current = self.worktree(self.data / 'worktrees' / 'current')
+        self.write(self.repo, 'prior-main.py')
+        prior_main = self.commit(self.repo)
+        exclusions = (self.repo,)
+        before = sensor.capture_step_repo_state(current, excluded_worktrees=exclusions)
+        started = time.time()
+        self.git(self.repo, 'reset', '--soft', self.initial)
+
+        self.assertEqual(sensor.diff_step_repo_state(
+            current, before, clean_reply=f'日志引用了主仓旧 HEAD {prior_main}',
+            step_started_at=started, excluded_worktrees=exclusions,
+        ), EMPTY_DIFF)
+
     def test_instruction_reply_and_trajectory_can_name_worktrees(self):
         managed = self.home / 'Library/Application Support/Tower/worktrees'
         named = self.worktree(managed / 'chosen checkout')

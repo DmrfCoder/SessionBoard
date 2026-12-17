@@ -71,10 +71,11 @@ def _is_doc_fetch_artifact(path):
     return 'doc-fetch-resources' in path.removesuffix(_DELETION_SUFFIX).lower().split('/')[:-1]
 
 
-def _dirty_files(worktree):
+def _dirty_files(worktree, only_paths=None):
+    pathspecs = ['--', *(f':(literal){path}' for path in sorted(only_paths))] if only_paths else []
     output = _git(
         worktree, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-z',
-        '--no-renames', '--untracked-files=all',
+        '--no-renames', '--untracked-files=all', *pathspecs,
     )
     if output is None:
         return None
@@ -135,7 +136,19 @@ def _mentioned_paths(cwd, worktrees, scopes, texts):
     return {path for value in values if (path := _real_path(value, base=cwd))}
 
 
-def _take_snapshot(cwd, scopes, texts, *, previously_explicit=()):
+def _excluded_checkout_edits(cwd, excluded_worktrees, trajectory=None):
+    edits = {
+        path for value in _strings((trajectory or {}).get('external_edited_paths'))
+        if (path := _real_path(value, base=cwd))
+    }
+    return {
+        worktree: {os.path.relpath(path, worktree) for path in edits if path.startswith(worktree + os.sep)}
+        for value in excluded_worktrees
+        if (worktree := _real_path(value, base=cwd))
+    }
+
+
+def _take_snapshot(cwd, scopes, texts, *, previously_explicit=(), excluded_edits=None):
     state = {
         'is_git': False, 'repo_root': '', 'head_sha': '',
         'linked_worktrees': {}, 'explicit_worktrees': set(),
@@ -161,13 +174,22 @@ def _take_snapshot(cwd, scopes, texts, *, previously_explicit=()):
         '~/Library/Application Support/Tower/worktrees',
         '~/.codex/session-board-ui/worktrees',
     ))))
+    excluded_edits = excluded_edits or {}
+    if excluded_edits:
+        state['excluded_worktree_heads'] = {
+            worktree: head for worktree, head in worktrees.items() if worktree in excluded_edits
+        }
     mentioned = _mentioned_paths(cwd, worktrees, scopes, texts)
     explicit = state['explicit_worktrees']
     eligible = {}
     for worktree, head in worktrees.items():
         if worktree == repo_root:
             continue
-        if worktree in previously_explicit or any(
+        if worktree in excluded_edits:
+            if not excluded_edits[worktree]:
+                continue
+            explicit.add(worktree)
+        elif worktree in previously_explicit or any(
             path == worktree or path.startswith(worktree + os.sep) for path in mentioned
         ):
             explicit.add(worktree)
@@ -180,31 +202,35 @@ def _take_snapshot(cwd, scopes, texts, *, previously_explicit=()):
     for worktree in sorted(eligible, key=lambda path: (path not in explicit, path))[:_MAX_WORKTREES]:
         if not os.path.exists(os.path.join(worktree, '.git')):
             continue
-        dirty = _dirty_files(worktree)
+        dirty = _dirty_files(worktree, excluded_edits.get(worktree))
         if dirty is not None:
             dirty_snapshots[worktree] = {'head': eligible[worktree], 'dirty': dirty}
     return state, worktrees
 
 
-def capture_step_repo_state(cwd, *, scope_paths=None, instruction_text='') -> dict:
+def capture_step_repo_state(cwd, *, scope_paths=None, instruction_text='', excluded_worktrees=()) -> dict:
     """Capture the current checkout HEAD and eligible linked checkout states."""
     scopes = tuple(_strings(scope_paths))
-    state, _ = _take_snapshot(cwd, scopes, (*scopes, *tuple(_strings(instruction_text))))
+    state, _ = _take_snapshot(
+        cwd, scopes, (*scopes, *_strings(instruction_text)),
+        excluded_edits=_excluded_checkout_edits(cwd, excluded_worktrees) if excluded_worktrees else None,
+    )
     return state
 
 
-def _files(output):
+def _files(output, only_paths=None):
     return list(dict.fromkeys(
         path for entry in (output or b'').split(b'\0')
         if entry and not _is_doc_fetch_artifact(path := os.fsdecode(entry))
+        and (only_paths is None or path in only_paths)
     ))
 
 
-def _commit_files(repo, sha):
+def _commit_files(repo, sha, only_paths=None):
     return _files(_git(
         repo, 'diff-tree', '--root', '--first-parent', '-m', '-r', '--no-commit-id',
         '--no-renames', '--name-only', '-z', sha, '--',
-    ))
+    ), only_paths)
 
 
 def _record_delta(deltas, sha, files, worktree):
@@ -212,23 +238,26 @@ def _record_delta(deltas, sha, files, worktree):
         deltas.append({'sha': sha, 'files': files[:_MAX_DELTA_FILES], 'worktree': worktree})
 
 
-def _head_changes(repo, before, after, deltas, *, worktree=None):
+def _head_changes(repo, before, after, deltas, *, worktree=None, only_paths=None):
     if not after or before == after:
         return []
     if before:
-        files = _files(_git(repo, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', before, after, '--'))
+        files = _files(
+            _git(repo, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', before, after, '--'),
+            only_paths,
+        )
         if _git(repo, 'merge-base', '--is-ancestor', before, after) is None:
             # An amend or other non-forward move is measured against the previous tree.
             _record_delta(deltas, after, files, worktree)
             return files
     else:
-        files = _files(_git(repo, 'ls-tree', '-r', '--name-only', '-z', after))
+        files = _files(_git(repo, 'ls-tree', '-r', '--name-only', '-z', after), only_paths)
     remaining = _MAX_DELTAS - len(deltas)
     if remaining > 0:
         excluded = [f'^{before}'] if before else []
         history = _git(repo, 'rev-list', f'--max-count={remaining}', after, *excluded, '--')
         for sha in os.fsdecode(history or b'').splitlines():
-            touched = _commit_files(repo, sha)
+            touched = _commit_files(repo, sha, only_paths)
             files.extend(touched)
             _record_delta(deltas, sha, touched, worktree)
     return list(dict.fromkeys(files))
@@ -283,7 +312,7 @@ def _reply_commit_files(repo, texts, started_at, known_heads, deltas):
 
 def diff_step_repo_state(
     cwd, before_state, *, scope_paths=None, instruction_text='', trajectory=None,
-    clean_reply='', step_started_at=None,
+    clean_reply='', step_started_at=None, excluded_worktrees=(),
 ) -> dict:
     """Collect step commits and changes outside the current checkout."""
     committed, external, deltas = [], [], []
@@ -298,10 +327,15 @@ def diff_step_repo_state(
         started_at = None
 
     scopes = tuple(_strings(scope_paths))
+    excluded_edits = (
+        _excluded_checkout_edits(cwd, excluded_worktrees, trajectory if isinstance(trajectory, Mapping) else None)
+        if excluded_worktrees else {}
+    )
     # Prioritize the reply when the fallback has many possible object IDs to check.
     texts = (*_strings(clean_reply), *scopes, *_strings(instruction_text), *_strings(trajectory))
     after_state, registered = _take_snapshot(
         cwd, scopes, texts, previously_explicit=before_state.get('explicit_worktrees') or (),
+        excluded_edits=excluded_edits,
     )
     repo = after_state['repo_root']
     if not after_state['is_git'] or repo != before_state.get('repo_root'):
@@ -312,22 +346,36 @@ def diff_step_repo_state(
     committed.extend(_head_changes(repo, before_head, after_state['head_sha'], deltas))
 
     before_linked = before_state.get('linked_worktrees') or {}
+    before_excluded_heads = before_state.get('excluded_worktree_heads') or {}
     for worktree, after in after_state['linked_worktrees'].items():
         before = before_linked.get(worktree)
-        old_head = before['head'] if before is not None else _first_observed_head(worktree, started_at, before_head)
-        touched = dict.fromkeys(_head_changes(repo, old_head, after['head'], deltas, worktree=worktree))
+        if before is not None:
+            old_head = before['head']
+        elif worktree in before_excluded_heads:
+            old_head = before_excluded_heads[worktree]
+        else:
+            old_head = _first_observed_head(worktree, started_at, before_head)
+        # A traced edit only admits that path, even if other workers change the same checkout.
+        only_paths = excluded_edits.get(worktree)
+        touched = dict.fromkeys(_head_changes(
+            repo, old_head, after['head'], deltas, worktree=worktree, only_paths=only_paths,
+        ))
         old_dirty = before['dirty'] if before is not None else {}
         for path, fingerprint in after['dirty'].items():
+            if only_paths is not None and path not in only_paths:
+                continue
             if old_dirty.get(path) == fingerprint:
                 continue
             if before is None and started_at is not None and max(fingerprint[1], fingerprint[3]) // 10**9 < started_at:
                 continue
             touched[path] = None
         for path in sorted(old_dirty.keys() - after['dirty'].keys() - touched.keys()):
-            touched[path + _DELETION_SUFFIX] = None
+            if only_paths is None or path in only_paths:
+                touched[path + _DELETION_SUFFIX] = None
         external.extend(os.path.join(worktree, path) for path in touched)
 
-    known = dict.fromkeys((before_head, after_state['head_sha'], *registered.values(),
+    # Include registered HEADs even when their checkouts were excluded from snapshots.
+    known = dict.fromkeys((before_head, after_state['head_sha'], *registered.values(), *before_excluded_heads.values(),
                            *(checkout['head'] for checkout in before_linked.values())))
     committed.extend(_reply_commit_files(repo, texts, started_at, [sha for sha in known if sha], deltas))
     committed[:] = dict.fromkeys(committed)
