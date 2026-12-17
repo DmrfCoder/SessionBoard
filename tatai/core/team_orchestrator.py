@@ -9832,10 +9832,8 @@ def _run_team_subtasks(ctx, handles, run_worker, respond):
                 ctx.subtasks = []
 
 
-def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
-    """Collect specialist receipt entries from the current turn ledger."""
-    receipt_entries = []
-    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq):
+def _specialist_receipts(entries, coordinator_role_id):
+    for entry in entries:
         if entry.get('entry_kind') != 'role_reply':
             continue
         rid = entry.get('role_id') or ''
@@ -9849,8 +9847,43 @@ def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
             is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
             if rid == coordinator_role_id and not is_sub:
                 continue
-        receipt_entries.append(entry)
-    return receipt_entries
+        yield entry
+
+
+def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
+    """Collect specialist receipt entries from the current turn ledger."""
+    return list(_specialist_receipts(
+        teams.list_ledger_entries(root_sid, after_seq=turn_start_seq), coordinator_role_id,
+    ))
+
+
+def _proposal_review_context(root_sid, turn_start_seq, coordinator_role_id, *, current_user_text=''):
+    """Keep current receipts separate from historical evidence used only by the reviewer."""
+    current_receipts = _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id)
+    if not turn_start_seq:
+        return [], current_receipts, current_receipts
+    history = [entry for entry in teams.list_ledger_entries(root_sid) if entry['seq'] < turn_start_seq]
+    coordinator = [{'id': coordinator_role_id}]
+    _, current = teams.parse_user_mention(current_user_text, coordinator)
+    recent_user_turns = []
+    for entry in reversed(history):
+        if entry['entry_kind'] != 'user' or not (text := (entry['text'] or '').strip()):
+            continue
+        if teams.parse_user_mention(text, coordinator)[1] != current:
+            recent_user_turns.append(text)
+            if len(recent_user_turns) == 3:
+                break
+    recent_user_turns.reverse()
+    evidence_receipts = current_receipts
+    if not evidence_receipts:
+        evidence_receipts = []
+        for entry in _specialist_receipts(reversed(history), coordinator_role_id):
+            if entry['role_id'] != coordinator_role_id and (entry['text'] or '').strip():
+                evidence_receipts.append(entry)
+                if len(evidence_receipts) == 2:
+                    break
+        evidence_receipts.reverse()
+    return recent_user_turns, current_receipts, evidence_receipts
 
 
 def _build_auto_chain_wave_payload(wave_steps):
@@ -10462,7 +10495,9 @@ def _run_dynamic_flow(
         # Only candidate proposals need an additional Git read.
         if not should_review or (turn_start_head and _git_head_sha(gate_cwd) != turn_start_head):
             return None, ''
-        receipts = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+        recent_user_turns, receipts, evidence_receipts = _proposal_review_context(
+            root_sid, turn_start_seq, current_role['id'], current_user_text=proposal_user_text,
+        )
         if any((entry.get('meta') or {}).get('commit_deltas') for entry in receipts):
             return None, ''
         meta = result['reply_meta']
@@ -10478,9 +10513,10 @@ def _run_dynamic_flow(
             )
             review = proposal_review.evaluate_proposal(
                 target, gate_cwd, turn_user_text=proposal_user_text, user_goal=user_goal,
+                recent_user_turns=recent_user_turns,
                 evidence_excerpts=(
                     f"@{entry['role_id']} {teams.clean_display_reply(entry['text'])[:1200]}"
-                    for entry in reversed(receipts) if entry.get('text')
+                    for entry in reversed(evidence_receipts) if entry.get('text')
                 ),
                 draft=draft, timeout=proposal_review_cfg['timeout'], stop_event=stop_event,
             )

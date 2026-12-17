@@ -200,18 +200,53 @@ class ProposalReviewEvaluationTests(unittest.TestCase):
     def test_prompt_bounds_sections_and_only_names_hard_defects(self):
         prompt = review.build_proposal_review_prompt(
             turn_user_text='甲' * 2000, user_goal='乙' * 2000,
-            evidence_excerpts=('丙' * 2000, '丁' * 2000, '戊'), draft='己' * 7000,
+            evidence_excerpts=('丙' * 2000, '丁' * 2000, '戊'), draft='己' * 11000,
         )
         self.assertEqual(prompt.count('甲'), 1600)
         self.assertEqual(prompt.count('乙'), 1600)
         self.assertEqual(prompt.count('丙') + prompt.count('丁') + 1, 3500)
         self.assertNotIn('戊', prompt)
-        self.assertEqual(prompt.count('己'), 6500)
+        self.assertEqual(prompt.count('己'), 10000)
         categories = review.PROPOSAL_REVIEW_OUTPUT_SCHEMA['properties']['issues']['items']['properties']['category']
         for category in categories['enum']:
             self.assertIn(category, prompt)
         self.assertIn('单点最小直修、纯事实汇报直接 PASS', prompt)
         self.assertIn('已确认约束与待确认假设', prompt)
+        self.assertIn('内部代码事实未知、未确认或相互矛盾时', prompt)
+        self.assertIn('既有代码路径或配置值未出现在摘要里就判 REJECT', prompt)
+        self.assertIn('此项排除架构师引用的仓库内部源码实现事实', prompt)
+        self.assertIn('加重试/退避、拆错误码或补局部特判', prompt)
+        self.assertIn('留下同一失效机制', prompt)
+        self.assertIn('总预算/终止退出策略或不可达硬边界', prompt)
+
+    def test_visual_fences_are_removed_before_draft_truncation(self):
+        draft = (
+            '方案开头\n````html-visual\n' + '图' * 15000 + '\n```\n仍在图内\n````\n'
+            '```SVG\n<svg/>\n```\n```html title\n<div/>\n```\n'
+            '```python\nresult = 1\n```\n终止条件和不可达边界'
+        )
+        stripped = review._strip_visual_blocks(draft)
+        self.assertEqual(stripped.count('[图示略]'), 3)
+        self.assertNotIn('仍在图内', stripped)
+        self.assertIn('```python\nresult = 1\n```', stripped)
+        self.assertTrue(review.build_proposal_review_prompt(turn_user_text='提问', draft=draft).endswith(
+            '终止条件和不可达边界',
+        ))
+        self.assertEqual(review._strip_visual_blocks('前言\n```svg\n未闭合'), '前言\n[图示略]')
+        sample = '````markdown\n```html\n示例代码\n```\n````'
+        self.assertEqual(review._strip_visual_blocks(sample), sample)
+
+    def test_recent_user_turns_are_rendered_with_per_turn_and_section_limits(self):
+        prompt = review.build_proposal_review_prompt(
+            turn_user_text='当前提问', recent_user_turns=iter(('甲' * 700, ' ', '乙' * 800, '丙' * 900)),
+        )
+        constraints = prompt.split('近期用户约束\n', 1)[1].split('\n\n用户提问', 1)[0]
+        self.assertEqual(len(constraints), 1500)
+        self.assertEqual([len(line) for line in constraints.splitlines()], [600, 600, 298])
+        with patch.object(review.final_gate, 'run_readonly_structured_call', return_value=PASS) as runner:
+            self.evaluate(recent_user_turns='沿用用户约束')
+        self.assertIn('近期用户约束\n沿用用户约束', runner.call_args.args[2])
+        self.assertNotIn('近期用户约束\n', review.build_proposal_review_prompt(turn_user_text='当前提问'))
 
     def test_default_runner_uses_shared_readonly_call(self):
         with patch.object(review.final_gate, 'run_readonly_structured_call', return_value=PASS) as runner:
