@@ -171,6 +171,7 @@ class DispatchIntentTests(unittest.TestCase):
                              ('巡检', 'scheduled', 'schedule', False))
         sender = Mock(side_effect=launch)
         engine = SimpleNamespace(board=self.board, clock=lambda: 1, _metadata=Mock(), _check=Mock(),
+                                 _reserve_followup=Mock(), _release_followup=Mock(),
                                  followup_dispatcher=sender)
         self.assertTrue(schedule_engine.ScheduleEngine._start_host(
             engine, SimpleNamespace(), SID, 'codex', {'prompt': '巡检'}, '巡检\n定时任务标记', REQUEST,

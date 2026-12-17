@@ -375,6 +375,25 @@ class ScheduleEngine:
             self._interrupt(run['target_session_id'], run.get('request_id'))
         return self._finish(job, run, 'canceled', error='已取消定时运行')
 
+    def cancel_pending_job_runs(self, job_id):
+        self._cancel_pending_watches(lambda job: job['job_id'] == job_id)
+
+    def cancel_pending_session_watch_runs(self, session_id):
+        self._cancel_pending_watches(lambda job: job['created_by_session_id'] == session_id)
+
+    def _cancel_pending_watches(self, matches):
+        canceled = []
+        with self._lock:
+            # Canceling a queued future can call _discard synchronously.
+            for entry in tuple(self._executions.values()):
+                if (entry.job['job_kind'] == 'async_watch' and matches(entry.job) and entry.run['status'] == 'running'
+                        and not entry.active_sid and not entry.run.get('request_id')):
+                    entry.cancel.set()
+                    if entry.future.cancel():
+                        canceled.append(entry)
+        for entry in canceled:
+            self._finish_canceled(entry)
+
     def is_session_scheduled_active(self, session_id):
         if not session_id or self._stopping.is_set():
             return False
@@ -448,15 +467,25 @@ class ScheduleEngine:
             # Host state remains eligible for recovery by the next engine instance.
             pass
         except _Canceled:
-            if entry.active_sid:
-                self._interrupt(entry.active_sid, run.get('request_id'))
-            self._finish(job, run, 'canceled', error='已取消定时运行')
+            self._finish_canceled(entry)
         except schedule_store.ScheduleValidationError as exc:
             if exc.status != 404 or schedule_store.get_run(run['run_id']) is not None:
                 self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS])
         except Exception as exc:
             _LOG.warning('Schedule run %s failed (%s)', run['run_id'], type(exc).__name__)
             self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS] or '定时任务执行失败')
+
+    def _finish_canceled(self, entry):
+        job, run = entry.job, entry.run
+        if entry.active_sid:
+            self._interrupt(entry.active_sid, run.get('request_id'))
+        if job['job_kind'] == 'async_watch' and not entry.active_sid and not run.get('request_id'):
+            current = schedule_store.get_run(run['run_id'])
+            if current and current['status'] == 'running':
+                self._finish(job, run, 'canceled', error='已取消定时运行', notify_status='suppressed_canceled')
+            self._bump()
+            return
+        self._finish(job, run, 'canceled', error='已取消定时运行')
 
     def _execute_phase(self, entry, recover, terminal):
         job, run = entry.job, entry.run
@@ -498,7 +527,7 @@ class ScheduleEngine:
 
     def _finish(self, job, run, status, **fields):
         handed_off = fields.pop('handed_off', False)
-        if run.get('watch_trigger') == 'probe_error':
+        if run.get('watch_trigger') == 'probe_error' and fields.get('notify_status') != 'suppressed_canceled':
             status = 'failed'
             fields['error'] = run['error']
         elif handed_off:
@@ -601,6 +630,9 @@ class ScheduleEngine:
                 self._metadata(entry, target_session_id=sid)
             if not busy:
                 with worktree_gc_admission(board, sid):
+                    if entry.job['job_kind'] == 'async_watch' and not self._watch_wakeup_still_live(entry):
+                        return {'status': 'skipped', 'summary': '异步守望已暂停或注销，已作废排队唤醒',
+                                'notify_status': 'suppressed_canceled', 'target_session_id': sid}
                     self._restore_worktree(sid, task)
                     self._check_deadline(entry, deadline)
                     if team:
@@ -612,21 +644,49 @@ class ScheduleEngine:
                 return {'status': 'skipped', 'summary': '目标会话正忙，按重叠策略跳过', 'target_session_id': sid}
             self._pause(entry)
 
+    def _watch_wakeup_still_live(self, entry):
+        run = schedule_store.get_run(entry.run['run_id'])
+        if not run or run['status'] != 'running':
+            return False
+        job = schedule_store.get_job(entry.job['job_id'])
+        return bool(job and job['status'] != 'paused')
+
+    def _reserve_followup(self, entry, sid, request_id):
+        with self._lock:
+            self._check(entry)
+            if entry.job['job_kind'] == 'async_watch':
+                run = schedule_store.claim_watch_wakeup(entry.run['run_id'],
+                                                         target_session_id=sid, request_id=request_id)
+                if run is None:
+                    raise _Canceled
+                entry.run.update(run)
+            else:
+                self._metadata(entry, target_session_id=sid, request_id=request_id)
+
+    def _release_followup(self, entry):
+        with self._lock:
+            entry.active_sid = ''
+            entry.run['request_id'] = None
+            self._metadata(entry, request_id=None)
+
     def _start_team(self, entry, sid, config, prompt, request_id):
-        self._metadata(entry, target_session_id=sid, request_id=request_id)
+        self._reserve_followup(entry, sid, request_id)
         entry.active_sid = sid
-        hook_protocol.register_dispatch_intent(
-            self.board, session_id=sid, request_id=request_id, raw_text=config['prompt'],
-            delivered_prompt=prompt, input_kind='scheduled', source='schedule',
-        )
         try:
+            hook_protocol.register_dispatch_intent(
+                self.board, session_id=sid, request_id=request_id, raw_text=config['prompt'],
+                delivered_prompt=prompt, input_kind='scheduled', source='schedule',
+            )
+            self._check(entry)
             accepted = team_orchestrator.start_team_turn(
                 self.board, sid, prompt=prompt, display_text=config['prompt'], request_id=request_id, require_idle=True,
             )
         except team_orchestrator.TeamBusyError:
-            entry.active_sid = ''
-            self._metadata(entry, request_id=None)
+            self._release_followup(entry)
             return False
+        except (_Canceled, _Stopped):
+            self._release_followup(entry)
+            raise
         if accepted and accepted != request_id:
             self._metadata(entry, request_id=accepted)
         return True
@@ -654,8 +714,12 @@ class ScheduleEngine:
         if sidecar:
             spec.update(transport='app_sidecar', model=None, effort=None)
         try:
-            self._metadata(entry, target_session_id=sid, request_id=request_id)
-            self._check(entry)
+            self._reserve_followup(entry, sid, request_id)
+            try:
+                self._check(entry)
+            except (_Canceled, _Stopped):
+                self._release_followup(entry)
+                raise
             entry.active_sid = sid
             if self.followup_dispatcher is not None:
                 dispatch.register_followup_intent(board, sid, spec, spec['prompt'])
@@ -672,7 +736,7 @@ class ScheduleEngine:
                         board.followups.pop(sid, None)
                     else:
                         board.followups[sid] = previous
-            if self.followup_dispatcher is None:
+            if self.followup_dispatcher is None and not isinstance(exc, (_Canceled, _Stopped)):
                 followup_outbox.sync_from_followup(sid, request_id, status='failed', error=str(exc)[:300])
             raise
         return True
@@ -935,6 +999,7 @@ class ScheduleEngine:
                 raise
             result = _script_error(str(exc)[:_SUMMARY_CHARS] or '异步守望探针执行失败')
         if job['job_kind'] == 'async_watch':
+            self._check(entry)
             failed = result['status'] == 'failed'
             output = (result['stdout_tail'], result['stderr_tail'])
             if failed:
@@ -1044,6 +1109,10 @@ class ScheduleEngine:
         )
         depth = job['spawn_depth'] + (job['target_kind'] == 'script_check')
         result = self._session(entry, 'session_followup', target, depth)
+        if result['status'] == 'skipped':
+            current = schedule_store.get_run(run['run_id'])
+            if not current or current['status'] != 'running':
+                return
         self._finish(job, run, result.pop('status'), **result)
 
     def _run_script(self, entry, config):

@@ -202,6 +202,59 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', path), (404, {'error': '定时任务不存在'}))
         self.assertEqual(self.request('POST', f'{path}/delete'), (404, {'error': '定时任务不存在'}))
 
+    def test_http_pause_and_delete_discard_queued_watch_wakeups(self):
+        engine = self.board.scheduler_engine()
+        dispatcher = Mock()
+        notices = Mock()
+        self.use_patch(engine, 'followup_dispatcher', dispatcher)
+        self.use_patch(self.board, 'feishu_service', Mock(return_value=SimpleNamespace(send_schedule_notice=notices)))
+        for action in ('pause', 'delete'):
+            with self.subTest(action=action):
+                with self.board.lock:
+                    self.board.sessions[SID]['status'] = 'running'
+                job = self.create(job_kind='async_watch', schedule_kind='interval', target_kind='script_check',
+                                  max_wakeups=1, target_config={
+                                      'script_type': 'py', 'script_content': 'print("就绪")',
+                                      'condition': 'exit_zero', 'escalate_target': {
+                                          'target_kind': 'session_followup',
+                                          'target_config': {'session_id': SID, 'prompt': '获取产物'},
+                                      },
+                                  })
+                path = f'{BASE}/{job["job_id"]}'
+                status, data = self.request('POST', f'{path}/run-now')
+                self.assertEqual(status, 202, data)
+                rid = data['run']['run_id']
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if schedule_store.get_run(rid)['target_session_id'] == SID:
+                        break
+                    threading.Event().wait(0.01)
+                else:
+                    self.fail('守望未进入会话队列')
+
+                with engine._lock:
+                    execution = engine._executions[rid]
+                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 1)
+                status, response = self.request('POST', f'{path}/{action}')
+                self.assertEqual(status, 200, response)
+                self.assertTrue(execution.cancel.is_set())
+                with self.board.lock:
+                    self.board.sessions[SID]['status'] = 'completed'
+                execution.future.result(timeout=2)
+                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
+                dispatcher.assert_not_called()
+                notices.assert_not_called()
+                if action == 'pause':
+                    self.assertEqual(response['job']['status'], 'paused')
+                    run = schedule_store.get_run(rid)
+                    self.assertEqual((run['status'], run['notify_status']), ('skipped', 'suppressed_canceled'))
+                    status, resumed = self.request('POST', f'{path}/resume')
+                    self.assertEqual(status, 200, resumed)
+                    self.assertEqual(resumed['job']['status'], 'active')
+                else:
+                    self.assertTrue(response['deleted'])
+                    self.assertIsNone(schedule_store.get_run(rid))
+
     def test_preview_normalizes_at_timezone_quiet_hours_and_bounds(self):
         status, data = self.request('POST', f'{BASE}/preview', {
             'schedule_kind': 'cron', 'cron_expr': '0 2 * * *', 'timezone': 'Asia/Shanghai', 'count': 20,

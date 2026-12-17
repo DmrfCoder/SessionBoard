@@ -615,6 +615,7 @@ def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
 def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
     """Start a ready team queue head under board.lock, preserving it if admission races."""
     from tatai.core import team_orchestrator
+    from tatai.web.handlers.followups import refresh_followup_watch_context
 
     if team_orchestrator.is_team_run_active(sid):
         return
@@ -638,8 +639,9 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
         if head.get('provider') == 'team' and not head.get('team_turn'):
             # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
             prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
+        spec = refresh_followup_watch_context(board, sid, dict(head, prompt=prompt), is_team=True)
         team_orchestrator.start_team_turn(
-            board, sid, prompt=prompt, display_text=head.get('intent_text', head.get('clean_prompt')),
+            board, sid, prompt=spec['prompt'], display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
         )
@@ -655,6 +657,8 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
 
 def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
     """Start ready queue heads. A send_now pair identifies a manually selected session and request."""
+    from tatai.web.handlers.followups import refresh_followup_watch_context
+
     ready = []
     with board.lock:
         dispatching = getattr(board, '_dispatching_cli_followups', None)
@@ -700,6 +704,7 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None, send_now=None):
             persist_queued_cli_followups(board)
     for sid, spec in ready:
         try:
+            spec = refresh_followup_watch_context(board, sid, spec)
             use_sidecar = spec.get('transport') == 'app_sidecar'
             if use_sidecar:
                 with board.lock:

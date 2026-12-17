@@ -614,6 +614,137 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual(self.settled(run)['watch_trigger'], 'expired')
         self.assertEqual(self.engine.tick_once(), [])
 
+    def test_busy_watch_wakeup_is_canceled_by_job_or_session(self):
+        for action in ('pause', 'delete', 'session', 'store_only'):
+            with self.subTest(action=action):
+                self.session(status='running')
+                content = 'raise RuntimeError("探针失效")' if action == 'session' else 'print("就绪")'
+                job = self.predicate(content, max_wakeups=1, max_consecutive_failures=1)
+                jid = job['job_id']
+                rid = self.engine.trigger_now(jid)['run_id']
+                queued = self.until(lambda: (run := store.get_run(rid))['target_session_id'] and run)
+                self.assertIsNone(queued['request_id'])
+                self.assertEqual(queued['watch_trigger'], 'probe_error' if action == 'session' else 'ready')
+                with self.engine._lock:
+                    future = self.engine._executions[rid].future
+
+                if action == 'delete':
+                    self.assertTrue(store.delete_job(jid))
+                    self.engine.cancel_pending_job_runs(jid)
+                elif action == 'session':
+                    stopped = store.pause_session_watches('s-1', reason='用户停止', paused_by='user_stop', now=self.wall)
+                    self.assertIn(jid, [watch['job_id'] for watch in stopped])
+                    self.engine.cancel_pending_session_watch_runs('s-1')
+                else:
+                    store.pause_job(jid, reason='提前介入')
+                    if action == 'pause':
+                        self.engine.cancel_pending_job_runs(jid)
+
+                self.session()
+                future.result(timeout=2)
+                self.assertEqual(store.watch_chain_state(job['root_run_id'])['remaining_wakeups'], 1)
+                self.assertEqual(self.dispatched, [])
+                self.assertEqual(self.board.notices, [])
+                if action == 'delete':
+                    self.assertIsNone(store.get_run(rid))
+                else:
+                    run = store.get_run(rid)
+                    self.assertEqual((run['status'], run['notify_status']), ('skipped', 'suppressed_canceled'))
+                    paused = store.get_job(jid)
+                    self.assertEqual((paused['status'], paused['wakeup_count']), ('paused', 0))
+                    self.assertEqual(store.resume_job(jid, now=self.wall)['status'], 'active')
+
+    def test_pausing_between_live_check_and_dispatch_cannot_claim_the_wakeup(self):
+        self.session()
+        job = self.predicate('print("就绪")')
+        jid = job['job_id']
+        with patch.object(self.engine, '_restore_worktree', side_effect=lambda *_: store.pause_job(jid)) as restore:
+            result = self.settled(self.engine.trigger_now(jid))
+            restore.assert_called_once()
+        self.assertEqual((result['status'], result['notify_status'], result['request_id']),
+                         ('skipped', 'suppressed_canceled', None))
+        self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(self.board.notices, [])
+
+    def test_pausing_cancels_watch_future_queued_in_session_pool(self):
+        self.session()
+        engine = self.make_engine(max_workers=1)
+        active = engine.trigger_now(self.job()['job_id'])
+        self.assertTrue(self.dispatch_event.wait(2))
+        job = self.predicate('print("就绪")', max_wakeups=1)
+        jid = job['job_id']
+        rid = engine.trigger_now(jid)['run_id']
+
+        def pending_callback():
+            with engine._lock:
+                entry = engine._executions[rid]
+                return entry.run.get('watch_trigger') and not entry.future.running() and entry.future
+
+        future = self.until(pending_callback)
+        store.pause_job(jid)
+        engine.cancel_pending_job_runs(jid)
+        self.assertTrue(future.cancelled())
+        self.assertEqual(store.get_run(rid)['notify_status'], 'suppressed_canceled')
+        self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
+        self.complete()
+        self.settled(active)
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertEqual([run['job_id'] for _, run, _ in self.board.notices], [active['job_id']])
+
+    def test_cancel_pending_watch_stops_an_in_progress_probe(self):
+        job = self.predicate('print("就绪")')
+        checking = threading.Event()
+
+        def probe(entry, _config):
+            checking.set()
+            self.engine._pause(entry, seconds=2)
+            self.fail('探针未收到取消信号')
+
+        with patch.object(self.engine, '_run_script', side_effect=probe):
+            run = self.engine.trigger_now(job['job_id'])
+            self.assertTrue(checking.wait(2))
+            store.pause_session_watches('s-1', reason='用户停止', now=self.wall)
+            self.engine.cancel_pending_session_watch_runs('s-1')
+            settled = self.settled(run)
+        self.assertEqual((settled['status'], settled['notify_status']), ('canceled', 'suppressed_canceled'))
+        self.assertEqual(self.board.notices, [])
+
+    def test_cancel_pending_job_runs_preserves_delivered_watch_turn(self):
+        self.session()
+        job = self.predicate('print("就绪")', max_wakeups=1)
+        jid = job['job_id']
+        run = self.engine.trigger_now(jid)
+        self.assertTrue(self.dispatch_event.wait(2))
+        self.assertIsNotNone(store.get_run(run['run_id'])['request_id'])
+        with patch.object(self.engine, '_interrupt') as interrupt:
+            self.assertEqual(store.pause_job(jid)['status'], 'completed')
+            self.engine.cancel_pending_job_runs(jid)
+            self.engine.cancel_pending_session_watch_runs('s-1')
+            self.complete()
+            self.assertEqual(self.settled(run)['status'], 'succeeded')
+            interrupt.assert_not_called()
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 1)
+
+    def test_team_cancellation_after_reserving_request_rolls_back_before_start(self):
+        self.session()
+        engine_mod.teams.is_team_session.return_value = True
+        job = self.job(job_kind='async_watch')
+
+        def cancel_before_start(_board, *, request_id, **_fields):
+            rid = request_id.removeprefix('schedule_')
+            self.engine._executions[rid].cancel.set()
+
+        with (patch.object(engine_mod.hook_protocol, 'register_dispatch_intent', side_effect=cancel_before_start),
+              patch.object(engine_mod.team_orchestrator, 'start_team_turn') as start,
+              patch.object(self.engine, '_interrupt') as interrupt):
+            result = self.settled(self.engine.trigger_now(job['job_id']))
+            start.assert_not_called()
+            interrupt.assert_not_called()
+        self.assertEqual((result['status'], result['request_id']), ('canceled', None))
+        self.assertEqual(self.board.notices, [])
+
     def test_relay_last_budget_and_restart_of_pending_watch_callback(self):
         self.session()
         job = self.job(job_kind='async_watch', max_wakeups=1)

@@ -49,4 +49,4 @@ watch --name "查询结果复查" --session-id <UUID> --summary "复查已有查
 
 自动继承 `TOWER_SCHEDULE_ROOT_RUN_ID`、`TOWER_SCHEDULE_SPAWN_DEPTH`、`TOWER_SCHEDULE_JOB_ID`、`TOWER_SCHEDULE_RUN_ID`；环境因果链根优先于显式根标识，不得用新根逃逸预算。可用 `list --job-kind async_watch --root-run-id <root_run_id>` 查看链路。
 
-纯状态查询与停后只读问答不会暂停活跃守望；实质人工介入或显式停止仍会自动暂停关联守望。本轮收到 `<tower-async-watch-paused>` 后，模型必须结合用户意图确认是 `delete <job_id>` 注销还是 `resume <job_id>` 恢复，不得静默恢复或遗留多余唤醒；确认处理后执行并检查回执。
+普通人工追问不会自动暂停活跃守望，入口会附带 `<tower-async-watch-status>` 活跃守望快照交由主模型自主决策：与守望对应的外部作业无关、仅提问讨论或只需了解现状时不要修改守望；若本轮将提前执行守望后续动作、提前收尾或取消/替换对应外部作业，须先调用 `delete <job_id>` 注销守望（仅中途干预且后续仍需继续等待时用 `pause <job_id>` 暂停，已暂停且确认需续等时用 `resume <job_id>` 恢复）并核对回执；多 Agent 协同由主控在派单第一步统筹落实。暂停或注销会自动作废尚未投递的排队唤醒并退回未消耗的唤醒预算。仅手动点击「停止」按钮会由入口直接暂停关联守望并作废排队唤醒。
