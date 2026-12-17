@@ -8,7 +8,8 @@ import cli_turn_runner
 import followup_outbox
 
 from tatai import paths
-from tatai.core.prompts import image_prompt, quoted_followup, with_reply_language, with_visual_guidance
+from tatai.core import teams
+from tatai.core.prompts import image_prompt, quoted_followup, with_reply_language, with_reply_style, with_visual_guidance
 from tatai.core.uploads import uploaded_image_path
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.state import effective_antigravity_transport
@@ -110,6 +111,8 @@ def _rebuild_spec_from_outbox(board, sid, row):
         raw_prompt = with_reply_language(quoted_followup(image_prompt(clean_prompt, image_paths), quote))
     if provider != 'team':
         raw_prompt = with_visual_guidance(raw_prompt, host=provider, model=row.get('model') or task.get('model'))
+        if not (task.get('is_team_worker') or teams.root_for_worker_session(sid)):
+            raw_prompt = with_reply_style(raw_prompt)
     spec = {
         'provider': provider,
         'request_id': req_id,

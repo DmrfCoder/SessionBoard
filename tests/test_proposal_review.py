@@ -211,6 +211,8 @@ class ProposalReviewEvaluationTests(unittest.TestCase):
         for category in categories['enum']:
             self.assertIn(category, prompt)
         self.assertIn('单点最小直修、纯事实汇报直接 PASS', prompt)
+        self.assertIn('鼓励用精简大白话写方案', prompt)
+        self.assertIn('严禁因草稿省略内部文件路径、函数/字段名、行号或 file:// 链接而判 REJECT', prompt)
         self.assertIn('已确认约束与待确认假设', prompt)
         self.assertIn('内部代码事实未知、未确认或相互矛盾时', prompt)
         self.assertIn('既有代码路径或配置值未出现在摘要里就判 REJECT', prompt)
@@ -270,6 +272,8 @@ class ProposalReviewEvaluationTests(unittest.TestCase):
         for value in ISSUE.values():
             self.assertIn(value, instruction)
         self.assertIn('避免重扫全仓', instruction)
+        self.assertIn('修订时保持精简大白话', instruction)
+        self.assertIn('默认不增加内部文件路径、行号、代码符号或 file:// 链接', instruction)
 
     def test_reject_without_a_valid_issue_is_pass(self):
         raw = dict(REJECT, issues=[dict(ISSUE, category='style'), 'invalid'])

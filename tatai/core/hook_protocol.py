@@ -226,7 +226,7 @@ def _input(text, kind, source, request_id, resolution, *, has_images=False, quot
 
 
 def resolve_user_input(board, event, *, host_root, raw_prompt_text):
-    from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, strip_visual_guidance
+    from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, strip_reply_style, strip_visual_guidance
 
     raw = raw_prompt_text if isinstance(raw_prompt_text, str) else ''
     source = event.get('source')
@@ -253,7 +253,7 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
         return _input(record['raw_text'], record['input_kind'], record['source'], record['request_id'], resolution,
                       has_images=record['has_images'], quote_present=record['quote_present']), record
 
-    visible = strip_visual_guidance(text)
+    visible = strip_reply_style(strip_visual_guidance(text))
     wrapped = wrapped or visible != text
     text = visible
     had_language_note = text.endswith(REPLY_LANGUAGE_NOTE)

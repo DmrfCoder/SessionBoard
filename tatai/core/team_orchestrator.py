@@ -12687,6 +12687,7 @@ def _run_dynamic_flow(
                 "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
                 "若全部任务已达成，请直接输出给用户的最终总结。"
             )
+        closing_hint += '\n\n交付给用户时请转译内部回执。' + teams._COORDINATOR_USER_REPLY_RULE
         if architect_active:
             nudge = teams.architect_first_principles_nudge('feedback', **architect_feedback)
             if nudge:

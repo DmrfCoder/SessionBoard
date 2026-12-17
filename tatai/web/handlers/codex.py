@@ -20,7 +20,7 @@ from tatai.core.followup_state import _clear_settled_followup, pending_cli_follo
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -229,6 +229,8 @@ class CodexHandlers:
             now = time.time()
             paths = adopt_draft_images(images, session_id)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
+            if question:
+                question = with_reply_style(question)
             if question and launch:
                 question = worktree_deploy_prompt(question, launch.record)
             if readonly and question:

@@ -129,6 +129,11 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         self.assertEqual((actual_quote or {}).get('text'), (quote or {}).get('text'))
         return stage
 
+    def assert_reply_style(self, question):
+        self.assertEqual(question.count(prompts.REPLY_STYLE_START), 1)
+        self.assertEqual(question.count(prompts.USER_REPLY_STYLE_RULE), 1)
+        self.assertNotIn(prompts.REPLY_STYLE_START, prompts.presented_prompt(question)[0])
+
     def test_create_codex_direct_and_readonly(self):
         factory = self.mock_codex_create()
         for mode in ('direct', 'readonly_main'):
@@ -137,6 +142,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 self.assertEqual(code, 201, body)
                 sid = body['threadId']
                 self.assert_referenced(self.board.followups[sid]['bridge'].prompt, '请查看任务背景')
+                self.assert_reply_style(self.board.followups[sid]['bridge'].prompt)
                 self.assertEqual(self.board.sessions[sid]['title'], '请查看任务背景')
                 if mode == 'readonly_main':
                     self.assertTrue(factory.call_args.kwargs['read_only'])
@@ -148,6 +154,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
             code, body = self.create('claude')
         self.assertEqual(code, 201, body)
         self.assert_referenced(build.call_args.args[1], '请查看任务背景')
+        self.assert_reply_style(build.call_args.args[1])
         self.assertEqual(build.call_args.kwargs['title'], '请查看任务背景')
         self.assertEqual(self.board.sessions[body['threadId']]['title'], '请查看任务背景')
 
@@ -178,6 +185,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         self.assertEqual(code, 201, body)
         job = send.call_args.args[0]
         self.assert_referenced(antigravity_sessions.extract_board_followup(job['prompt'])[0], '请查看任务背景')
+        self.assert_reply_style(job['prompt'])
         self.assertEqual(job['title'], '请查看任务背景')
         self.assertEqual(self.board.sessions[body['threadId']]['title'], '请查看任务背景')
 
@@ -192,6 +200,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 kw = start.call_args.kwargs
                 self.assert_referenced(kw['prompt'], expected)
                 self.assertEqual(kw['display_text'], expected)
+                self.assertNotIn(prompts.REPLY_STYLE_START, kw['prompt'])
                 self.assertEqual(kw['user_meta']['referenced_sessions'], [self.public])
                 if expected == '请查看任务背景':
                     self.board.sessions[sid]['status'] = 'completed'
@@ -212,6 +221,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         self.assertEqual(code, 200, promoted)
         bridge, = [row['bridge'] for row in self.board.followups.values() if 'bridge' in row]
         self.assert_referenced(bridge.prompt, '请查看任务背景')
+        self.assert_reply_style(bridge.prompt)
         self.assertEqual(self.history_reads, [self.source])
 
     def test_followup_single_hosts_preserve_wrappers_and_outbox(self):
@@ -233,6 +243,8 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                     question = spec['prompt']
                 self.assertEqual(question.count(prompts.VISUAL_GUIDANCE_START), 1)
                 self.assertIn(prompts.visual_guidance_text(host), question)
+                self.assertEqual(question.count(prompts.REPLY_STYLE_START), 1)
+                self.assertIn(prompts.USER_REPLY_STYLE_RULE, question)
                 self.assert_referenced(question, '比较方案', quote=quote)
                 self.assertEqual(body['outbox'][0]['text'], '比较方案')
                 self.assertEqual(body['outbox'][0]['referenced_sessions'], [self.public])
@@ -247,8 +259,23 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         delivered = antigravity_sessions.extract_board_followup(send.call_args.kwargs['prompt'])[0]
         self.assertEqual(delivered.count(prompts.VISUAL_GUIDANCE_START), 1)
         self.assertIn(prompts.visual_guidance_text('antigravity'), delivered)
+        self.assertEqual(delivered.count(prompts.REPLY_STYLE_START), 1)
         self.assert_referenced(delivered, '比较方案')
         self.assertEqual(body['outbox'][0]['referenced_sessions'], [self.public])
+
+    def test_team_worker_followup_and_queue_edit_skip_reply_style(self):
+        sid = self.session('claude', status='running', is_team_worker=True)
+        code, queued = self.followup(sid)
+        self.assertEqual(code, 202, queued)
+        self.assertTrue(queued['queued'])
+        spec, = queued_followups_list(self.board, sid)
+        self.assertNotIn(prompts.REPLY_STYLE_START, spec['prompt'])
+        code, edited = self.call(f'/api/sessions/{sid}/followup', {
+            'edit_queued': queued['client_request_id'], 'prompt': '修改后的问题',
+        })
+        self.assertEqual(code, 200, edited)
+        spec, = queued_followups_list(self.board, sid)
+        self.assertNotIn(prompts.REPLY_STYLE_START, spec['prompt'])
 
     def test_trae_messages_expose_only_visible_text_and_public_metadata(self):
         sid = self.session('trae')
@@ -287,6 +314,8 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 self.assertEqual(code, 202, queued)
                 self.assertTrue(queued['queued'])
                 req_id = queued['client_request_id']
+                spec, = queued_followups_list(self.board, sid)
+                self.assertEqual(spec['prompt'].count(prompts.REPLY_STYLE_START), 0 if host == 'team' else 1)
                 self.assertEqual(queued['queued_messages'][0]['referenced_sessions'], [self.public])
                 self.assertEqual(queued['outbox'][0]['referenced_sessions'], [self.public])
                 self.history_text = f'{host} 更新后的来源上下文'
@@ -294,6 +323,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 self.assertEqual(code, 200, edited)
                 spec, = queued_followups_list(self.board, sid)
                 self.assertEqual(spec['prompt'].count(prompts.VISUAL_GUIDANCE_START), 0 if host == 'team' else 1)
+                self.assertEqual(spec['prompt'].count(prompts.REPLY_STYLE_START), 0 if host == 'team' else 1)
                 self.assert_referenced(spec['prompt'], '修改后的问题')
                 self.assertEqual(edited['outbox'][0]['text'], '修改后的问题')
                 self.assertEqual(edited['outbox'][0]['referenced_sessions'], [self.public])
@@ -412,6 +442,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         spec = execute.call_args.args[2]
         self.assertEqual(prompts.extract_referenced_sessions(spec['prompt']), [self.public])
         self.assertEqual(spec['prompt'].count(prompts.VISUAL_GUIDANCE_START), 1)
+        self.assertEqual(spec['prompt'].count(prompts.REPLY_STYLE_START), 1)
         self.assertEqual(spec['clean_prompt'], prompt)
 
     def test_empty_history_is_readable_and_tiny_budget_is_bounded(self):

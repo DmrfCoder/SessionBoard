@@ -59,13 +59,33 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         ):
             with self.subTest(wrapped=wrapped), patch.object(prompts, 'uploaded_image_path', return_value=path):
                 self.assertEqual(prompts.with_visual_guidance(wrapped, host='codex'), wrapped)
-                raw = worktree_deploy_prompt(WORKSPACE + prompts.append_referenced_sessions_prompt(wrapped, refs), RECORD)
+                raw = worktree_deploy_prompt(
+                    WORKSPACE + prompts.append_referenced_sessions_prompt(prompts.with_reply_style(wrapped), refs),
+                    RECORD,
+                )
                 self.assertEqual(presented_prompt(raw), (USER_TEXT, quote, None, images))
                 self.assertEqual(editable_prompt(raw), USER_TEXT)
                 self.assertEqual(clean_automatic_title(raw), USER_TEXT)
                 self.assertNotIn(prompts.VISUAL_GUIDANCE_START, editable_prompt(raw, keep_worktree_context=True))
+                self.assertNotIn(prompts.REPLY_STYLE_START, editable_prompt(raw, keep_worktree_context=True))
         clipped = with_reply_language(USER_TEXT) + '\n\n' + prompts.VISUAL_GUIDANCE_START + '图示能…'
         self.assertEqual(clean_automatic_title(clipped), USER_TEXT)
+
+    def test_reply_style_is_idempotent_and_hidden_from_automatic_titles(self):
+        base = prompts.with_visual_guidance(with_reply_language(USER_TEXT))
+        raw = prompts.with_reply_style(base)
+        self.assertEqual(prompts.with_reply_style(raw), raw)
+        self.assertEqual(raw.count(prompts.REPLY_STYLE_START), 1)
+        self.assertIn(prompts.USER_REPLY_STYLE_RULE, raw)
+        self.assertEqual(prompts.strip_reply_style(raw), base)
+        self.assertEqual(clean_automatic_title(raw), USER_TEXT)
+        style_at = raw.index(prompts.REPLY_STYLE_START)
+        for end in range(style_at + 1, len(raw)):
+            with self.subTest(end=end):
+                self.assertEqual(clean_automatic_title(raw[:end] + '…'), USER_TEXT)
+        flat = ' '.join(prompts.with_reply_style(USER_TEXT).split())
+        flat_end = flat.index(prompts.REPLY_STYLE_START) + len('<tower-reply')
+        self.assertEqual(clean_automatic_title(flat[:flat_end] + '...'), ' '.join(USER_TEXT.split()))
 
     def test_historical_constraints_and_confirmation_wrapper(self):
         legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + '\r\n\r\n'

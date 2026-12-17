@@ -1,8 +1,11 @@
 """Focused tests for prompt-discipline rules (quiet ops, log-to-file QA/ops, targeted code verify)."""
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
 from tatai.core import teams
@@ -104,6 +107,8 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
             self.sid, self.tiered, self.by_id['3-1'], '复杂架构重构',
             allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
+        self.assertEqual(p_22.count(teams._COORDINATOR_USER_REPLY_RULE), 1)
+        self.assertEqual(p_31.count(teams._COORDINATOR_USER_REPLY_RULE), 1)
         self.assertLessEqual(len(p_22), 3600)
         self.assertLessEqual(len(p_31), 3500)
         self.assertIn('后台异构 diff 审查', p_22)
@@ -112,6 +117,17 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         self.assertIn(teams._ARCHITECT_PROPOSAL_STEPS, p_31)
         self.assertLess(p_31.index('主控拆解与委派协议'), p_31.index('架构总控协议'))
         self.assertLess(p_31.index('架构总控协议'), p_31.index('后台等待协议'))
+
+    def test_internal_workers_keep_evidence_without_user_reply_rule(self):
+        for role_id, action_mode in (('1-2', 'research'), ('2-1', 'code'), ('2-2', 'review')):
+            with self.subTest(role_id=role_id, action_mode=action_mode):
+                prompt, _ = teams.build_worker_prompt_with_delta(
+                    self.sid, self.tiered, self.by_id[role_id], '执行内部工单',
+                    action_mode=action_mode, is_coordinator=False, data_dir=self.data,
+                )
+                self.assertNotIn(teams._COORDINATOR_USER_REPLY_RULE, prompt)
+                self.assertNotIn('对外回复纪律', prompt)
+                self.assertIn('证据坐标（路径/行号/时间戳/ID）', prompt)
 
     def test_patch_escalation_only_appears_for_frontline_with_escalation_available(self):
         role = self.by_id['2-2']
@@ -151,6 +167,7 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
             self.sid, daily, lead, '日常研发任务', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
         self.assertNotIn(teams._ARCHITECT_PROPOSAL_STEPS, daily_prompt)
+        self.assertEqual(daily_prompt.count(teams._COORDINATOR_USER_REPLY_RULE), 1)
         role = self.by_id['3-1']
         direct = dict(self.tiered, entry_role=role['id'])
         prompt, _ = teams.build_worker_prompt_with_delta(
@@ -164,6 +181,7 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         self.assertIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, prompt)
         self.assertNotIn('收到 @3-1 升级交棒', prompt)
         self.assertNotIn('@3-1 仅做局部只读调研', prompt)
+        self.assertEqual(prompt.count(teams._COORDINATOR_USER_REPLY_RULE), 1)
         self.assertLessEqual(len(prompt), 3500)
 
 
