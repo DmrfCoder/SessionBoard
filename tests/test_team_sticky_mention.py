@@ -82,7 +82,8 @@ class TeamTurnSandbox:
                     side_effect=lambda *args, **kwargs: start(*args, worker_executor=worker, **kwargs),
                 ):
                     self.assertTrue(engine._start_team(
-                        SimpleNamespace(), self.sid, {'prompt': prompt}, prompt, 'schedule_watch_test',
+                        SimpleNamespace(cancel=threading.Event(), job={'job_kind': 'reminder'}),
+                        self.sid, {'prompt': prompt}, prompt, 'schedule_watch_test',
                     ))
             else:
                 orchestrator.start_team_turn(self.board, self.sid, prompt=prompt, worker_executor=worker, **options)

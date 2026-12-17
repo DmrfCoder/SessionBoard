@@ -2347,6 +2347,10 @@ def validate_team_config(raw):
         'auto_resume_on_restart': auto_resume_on_restart,
         **({'auto_chain': raw.get('auto_chain') is not False} if 'auto_chain' in raw else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
+        **({'proposal_review': {
+            key: value for key, value in raw['proposal_review'].items()
+            if key in {'enabled', 'timeout', 'max_rejections'} and isinstance(value, (bool, str, int, float))
+        }} if isinstance(raw.get('proposal_review'), dict) else {}),
         'research_route': normalize_research_route(raw.get('research_route')),
         'roles': roles,
     }
@@ -6317,6 +6321,11 @@ _ARCHITECT_ROOT_CAUSE_RULE = (
     '契约/状态机/上游根因从第一性原理根治，推进中缺陷也按此处理。'
 )
 _ARCHITECT_EXCEPTION_BOUNDARY = '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界。'
+_ARCHITECT_PROPOSAL_STEPS = (
+    '事实直答，单点直修，禁套话。系统/机制/流程或通用闭环方案须写明：'
+    '①本质与已确认硬约束（未确认渠道/特例单列待确认假设，未证根因先诊断）；'
+    '②破除的旧实现假设；③最小完备通用机制；④覆盖与不可达硬边界。'
+)
 ARCHITECT_PATCH_SMELLS = (
     '魔法阈值、硬截断或丢数据凑上限、正则或文本猜结构化契约、'
     '特判/吞异常/盲重试掩盖上游错位、前端遮掩底层契约混杂'
@@ -6338,10 +6347,14 @@ def is_architect_coordinator(team_config, role_spec, *, is_coordinator=False, ef
     return role_spec['id'] == coordinator_id and (entry_role_id(team_config) != coordinator_id or role_level == '3-1')
 
 
-def architect_first_principles_nudge(context_kind, *, has_code_changes=False, has_failure=False):
+def architect_first_principles_nudge(
+    context_kind, *, has_code_changes=False, has_failure=False, has_readonly_research=False,
+):
+    if context_kind == 'proposal_entry':
+        return '方案推导自检：' + _ARCHITECT_PROPOSAL_STEPS
     if context_kind == 'feedback':
         if not (has_code_changes or has_failure):
-            return ''
+            return '方案推导自检：' + _ARCHITECT_PROPOSAL_STEPS if has_readonly_research else ''
         return (
             '第一性原理自检：对照改动和失败回执核实根因。单点问题最小直修，禁过度抽象或无故扩改。'
             '发现补丁绕行须修订方案后再派单或结单。' + ARCHITECT_ANTI_PATCH_REDLINES
@@ -6659,7 +6672,16 @@ def build_worker_prompt_with_delta(
             parts.append(_LOG_TO_FILE_BATCH_RULE)
         if action == 'code' and norm_verify != 'full':
             parts.append(_CODE_TARGETED_VERIFY_RULE)
-    if archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness):
+    interactive_binding = (
+        archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness)
+    )
+    if interactive_binding and is_architect:
+        parts.append(
+            '协同执行约束：默认独立直通（direct，不进入外部多阶段交付工作流），禁无关问卷和 sleep 等待。'
+            '用户要求研发工作流或本轮策略要求建档/命名时，允许按工作流策略完成选型、命名确认和建档。'
+            '未绑定的顶层任务按档案插件明确要求完成一次性绑定确认。'
+        )
+    elif interactive_binding:
         workflow_note = (
             "用户未明确要求进入研发工作流时，按独立直通执行（direct / 不进入外部多阶段交付工作流），"
             "不要发起无关的开场问卷或调用 sleep 阻塞等待。"
@@ -6878,7 +6900,7 @@ def build_worker_prompt_with_delta(
         parts.append(
             f'架构总控协议：{handoff}复用交接证据，禁重扫全仓。缺证据才并发派 @{light_m} mode="research" 分片调研。'
             + entry_scope + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
-            + '方案先自审。多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），'
+            + _ARCHITECT_PROPOSAL_STEPS + '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），'
             '首段写问题本质、核心不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
             f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'

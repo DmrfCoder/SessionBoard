@@ -1,5 +1,6 @@
 """Comprehensive unit and E2E tests for Pre-Coding Design Confirmation Gate (Slice 4)."""
 from contextlib import ExitStack
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +17,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, proposal_review, team_orchestrator, teams
 from tatai.web import handler as web_handler
 from tatai.web.handlers.teams import TeamHandlers
 
@@ -243,6 +244,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.stack = ExitStack()
+        self.stack.enter_context(patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'))
         self.stack.enter_context(patch.object(final_gate, 'evaluate', return_value={
             'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'item_updates': [],
         }))
@@ -298,6 +300,46 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         )
         self.assertTrue(ok, f'session {sid} did not settle in time')
         return teams.public_session_info(sid, data_dir=self.data)
+
+    def test_proposal_review_reject_limit_survives_coordinator_harness_resume(self):
+        sid = '05ed0123-d4a1-4232-a501-42bee2c67301'
+        self._init_session(sid)
+        prompts = []
+
+        def worker(role, full_prompt, instruction):
+            prompts.append(instruction)
+            if len(prompts) == 1:
+                return '拟采用尚未确认的内部来源。<tower-design-confirm/>', None
+            self.assertIn('方案前提质检退回', instruction)
+            if len(prompts) == 2:
+                raise team_orchestrator._HarnessUnavailablePause(
+                    role=role, host='antigravity', reason='测试宿主暂停',
+                )
+            return '先确认来源和权限，再评估方案。<tower-design-confirm/>', None
+
+        issue = dict(category='unverified_assumption', excerpt='尚未确认的内部来源',
+                     reason='来源尚未核实', fix_hint='先确认来源')
+        with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+              patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}),
+              patch.object(proposal_review, 'evaluate_proposal', return_value={
+                  'status': 'rejected', 'verdict': 'REJECT', 'issues': [issue],
+                  'issue_categories': ['unverified_assumption'],
+              }) as evaluate):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='@3-1 请给我通用的取包改造方案。', worker_executor=worker,
+            )
+            self.assertEqual(self._wait_settled(sid)['status'], 'paused_checkpoint')
+            cp = teams.get_team_session(sid)['state']['checkpoint']
+            self.assertEqual(cp['proposal_review_rejects'], 1)
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                worker_executor=worker,
+            )
+            self.assertEqual(self._wait_settled(sid)['status'], 'idle')
+        evaluate.assert_called_once()
+        self.assertEqual(len(prompts), 3)
+        replies = [entry['text'] for entry in teams.list_ledger_entries(sid) if entry['entry_kind'] == 'role_reply']
+        self.assertEqual(replies, ['先确认来源和权限，再评估方案。<tower-design-confirm/>'])
 
     def test_scenario_a_explicit_confirm_attr_pauses_before_wave1_while_normal_escalation_executes(self):
         # First-principles boundary:

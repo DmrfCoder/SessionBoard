@@ -1,26 +1,36 @@
 """Replay structured signals from the 3689ded3 case against the isolated team runtime."""
+import os
+import subprocess
 import unittest
 from unittest.mock import patch
 
+from test_proposal_review import FACT_REPORT, ORIGINAL_DRAFT, ORIGINAL_REQUEST, REJECT
 from test_team_sticky_mention import TeamTurnSandbox
 
-from tatai.core import team_orchestrator as orchestrator, teams
+from tatai.core import proposal_review, team_orchestrator as orchestrator, teams
+from tatai.web.handlers import worktree
 
 
 class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
-    def test_architect_feedback_rechecks_business_code_missing_attribution_and_failures(self):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'))
+
+    def test_architect_feedback_distinguishes_implementation_research_and_failures(self):
         cases = (
-            ('code', 'README.md', '已更新文档。', False),
-            ('code', 'web/style.css', '已调整样式。', False),
-            ('code', 'tests/test_app.py', '已补充单测。', False),
-            ('code', 'app.py', '已修复逻辑。', True),
-            ('code', None, '已完成编码。', True),
-            ('code', 'docs/failed.md', '验证失败。<tower-step-status>failed</tower-step-status>', True),
-            ('research', None, '只读取证完成。', False),
-            ('research', None, '取证依赖不可用。<tower-step-status>blocked</tower-step-status>', True),
-            ('review', None, '<tower-verdict status="REVISE">状态机边界错误</tower-verdict>', True),
+            ('code', 'README.md', '已更新文档。', None),
+            ('code', 'web/style.css', '已调整样式。', None),
+            ('code', 'tests/test_app.py', '已补充单测。', None),
+            ('code', 'app.py', '已修复逻辑。', 'code'),
+            ('code', None, '已完成编码。', None),
+            ('code', 'docs/failed.md', '验证失败。<tower-step-status>failed</tower-step-status>', 'code'),
+            ('research', None, '只读取证完成。', 'proposal'),
+            ('research', None, '取证依赖不可用。<tower-step-status>blocked</tower-step-status>', 'code'),
+            ('review', None, '<tower-verdict status="PASS">未发现缺陷</tower-verdict>', None),
+            ('review', None, '<tower-verdict status="REVISE">状态机边界错误</tower-verdict>', 'code'),
+            ('ops', 'ops_result.py', '已修复脚本。', 'code'),
         )
-        for mode, changed_file, reply, should_nudge in cases:
+        for mode, changed_file, reply, feedback in cases:
             with self.subTest(mode=mode, changed_file=changed_file, reply=reply):
                 def worker(role, full_prompt, instruction):
                     if role['id'] == '2-1':
@@ -31,8 +41,9 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
                         return reply, None
                     if '已完成执行' not in instruction:
                         return f'<tower-delegate to="2-1" mode="{mode}">处理工单</tower-delegate>', None
-                    self.assertEqual('第一性原理自检：' in instruction, should_nudge)
-                    if should_nudge:
+                    self.assertEqual('第一性原理自检：' in instruction, feedback == 'code')
+                    self.assertEqual('方案推导自检：' in instruction, feedback == 'proposal')
+                    if feedback == 'code':
                         self.assertIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, instruction)
                         self.assertIn('单点问题最小直修', instruction)
                         self.assertNotIn('写明问题本质', instruction)
@@ -42,6 +53,127 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
                 if changed_file:
                     worker_receipt = next(entry for entry in receipts if entry['role_id'] == '2-1')
                     self.assertIn(changed_file, worker_receipt['meta']['changed_files'])
+
+    def test_managed_worktree_ops_ignores_concurrent_main_commit_and_supplies_proposal_feedback(self):
+        main = self.workspace.parent / 'fixture-main'
+        main.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ['git', '-C', str(main), '-c', 'user.name=Tower Test', '-c', 'user.email=tower@example.test', *args],
+                text=True,
+            ).strip()
+
+        git('init', '-b', 'main')
+        (main / 'existing.py').write_text('baseline\n')
+        git('add', '.')
+        git('commit', '-m', 'fixture baseline')
+        git('worktree', 'add', '--detach', str(self.workspace))
+        record = {
+            'managed_by_tower': True, 'status': 'active', 'repo_root': str(main),
+            'worktree_path': str(self.workspace), 'session_id': self.sid, 'host': 'antigravity', 'meta': {},
+        }
+        entry_prompt = f'@3-1 {ORIGINAL_REQUEST}'
+        nudge = teams.architect_first_principles_nudge('proposal_entry')
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == '2-1':
+                (main / 'concurrent.py').write_text('foreign commit\n')
+                git('add', 'concurrent.py')
+                git('commit', '-m', 'foreign commit')
+                sha = git('rev-parse', 'HEAD')
+                (main / 'existing.py').write_text('foreign dirty change\n')
+                return f'只读发现失败在入库环节，日志引用主仓 HEAD {sha}。', None
+            if '已完成执行' in instruction:
+                self.assertIn(nudge, instruction)
+                self.assertNotIn('第一性原理自检：', instruction)
+                self.assertNotIn('concurrent.py', instruction)
+                return '已确认故障阶段。', None
+            self.assertTrue(instruction.endswith(nudge))
+            self.assertNotIn(nudge, self.state()['inflight_checkpoint']['pending_instruction'])
+            return (f'<tower-delegate to="2-1" mode="ops" scope="{main}">只查日志，'
+                    f'禁止修改主仓 {main}</tower-delegate>'), None
+
+        with patch.object(worktree, 'bound_worktree', return_value=record):
+            receipts = self.run_turn(entry_prompt, ['3-1', '2-1', '3-1'], executor=worker)
+        ops = next(entry for entry in receipts if entry['role_id'] == '2-1')
+        self.assertEqual(ops['meta']['changed_files'], [])
+        self.assertEqual(ops['meta'].get('external_changed_files', []), [])
+        self.assertFalse(ops['meta'].get('commit_deltas'))
+
+    def test_proposal_review_returns_metadata_and_passes_on_judge_error(self):
+        for result in ('passed', 'error'):
+            with self.subTest(result=result):
+                def judge(*args, **options):
+                    self.assertEqual(self.state()['phase_label'], '方案前提自检中')
+                    self.assertEqual(options['turn_user_text'], ORIGINAL_REQUEST)
+                    self.assertEqual(options['timeout'], 40)
+                    self.assertEqual(options['draft'], ORIGINAL_DRAFT)
+                    if result == 'error':
+                        raise OSError('裁判通道异常')
+                    return {'status': 'passed', 'verdict': 'PASS', 'reviewer_host': 'claude', 'duration_ms': 12,
+                            'reviewer_model': 'sonnet', 'reviewer_family': 'claude', 'issue_categories': []}
+
+                with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+                      patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'claude'}),
+                      patch.object(proposal_review, 'evaluate_proposal', side_effect=judge) as evaluate):
+                    receipts = self.run_turn(f'@3-1 {ORIGINAL_REQUEST}', ['3-1'],
+                                             executor=lambda *_: (ORIGINAL_DRAFT, None))
+                evaluate.assert_called_once()
+                meta = receipts[-1]['meta']['proposal_review']
+                self.assertEqual(meta['status'], result)
+                self.assertEqual(meta['verdict'], 'PASS')
+                self.assertEqual(meta['trigger_reason'], 'substantive_proposal')
+                self.assertFalse(meta['rework_triggered'])
+                self.assertIsNone(self.state()['phase_label'])
+
+    def test_proposal_reject_once_holds_tagged_draft_and_spec_then_publishes_revision(self):
+        prompts = []
+        first = '草稿错误：一方应用使用内部制品直达源。<tower-spec>错误取包源</tower-spec><tower-design-confirm/>'
+        revision = '修订：确认商店约束再分离入库重试。<tower-spec>先确认商店约束</tower-spec><tower-design-confirm/>'
+
+        def worker(role, full_prompt, instruction):
+            prompts.append(instruction)
+            if len(prompts) == 1:
+                return first, None
+            self.assertIn('方案前提质检退回', instruction)
+            self.assertIn(REJECT['issues'][0]['fix_hint'], instruction)
+            cp = self.state()['inflight_checkpoint']
+            self.assertEqual(cp['proposal_review_rejects'], 1)
+            self.assertTrue(cp['pending_coordinator_summary'])
+            return revision, None
+
+        with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+              patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'claude'}),
+              patch.object(proposal_review, 'evaluate_proposal', return_value={
+                  **REJECT, 'status': 'rejected', 'issue_categories': ['unverified_assumption'],
+              }) as evaluate):
+            receipts = self.run_turn('@3-1 请给我一个取包机制改造方案。', ['3-1', '3-1'], executor=worker)
+        evaluate.assert_called_once()
+        self.assertEqual([entry['text'] for entry in receipts], [revision])
+        self.assertTrue(self.state()['last_turn_was_proposal'])
+        ledger = teams.list_ledger_entries(self.sid)
+        specs = [entry['text'] for entry in ledger if entry['entry_kind'] == 'spec']
+        reviews = [entry['meta'] for entry in ledger if entry['meta'].get('kind') == 'proposal_review']
+        self.assertEqual(specs, ['先确认商店约束'])
+        self.assertEqual([(entry['round'], entry['rework_triggered']) for entry in reviews], [(1, True)])
+
+    def test_no_proposal_review_or_entry_nudge_on_facts_small_fixes_and_frontline(self):
+        cases = (
+            ('@3-1 这次总结用哪个模型？', '3-1', FACT_REPORT),
+            ('@3-1 只修这一处空值判断。', '3-1', ORIGINAL_DRAFT),
+            ('@2-2 这个流程有优化方案吗？', '2-2', ORIGINAL_DRAFT),
+        )
+        for prompt, role_id, draft in cases:
+            with self.subTest(prompt=prompt):
+                def worker(role, full_prompt, instruction):
+                    self.assertNotIn('方案推导自检：', instruction)
+                    return draft, None
+
+                with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+                      patch.object(proposal_review, 'resolve_proposal_review_target') as pick):
+                    self.run_turn(prompt, [role_id], executor=worker)
+                pick.assert_not_called()
 
     def test_architect_gate_rejection_delivers_root_cause_nudge(self):
         self.cfg['final_gate']['enabled'] = True

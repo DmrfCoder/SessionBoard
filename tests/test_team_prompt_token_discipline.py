@@ -108,6 +108,8 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         self.assertLessEqual(len(p_31), 3500)
         self.assertIn('后台异构 diff 审查', p_22)
         self.assertIn('后台异构 diff 审查', p_31)
+        self.assertNotIn(teams._ARCHITECT_PROPOSAL_STEPS, p_22)
+        self.assertIn(teams._ARCHITECT_PROPOSAL_STEPS, p_31)
         self.assertLess(p_31.index('主控拆解与委派协议'), p_31.index('架构总控协议'))
         self.assertLess(p_31.index('架构总控协议'), p_31.index('后台等待协议'))
 
@@ -145,6 +147,10 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         daily = teams.daily_dev_preset()
         lead = next(role for role in daily['roles'] if role['id'] == teams.coordinator_role_id(daily))
         self.assertFalse(teams.is_architect_coordinator(daily, lead, is_coordinator=True))
+        daily_prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, daily, lead, '日常研发任务', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertNotIn(teams._ARCHITECT_PROPOSAL_STEPS, daily_prompt)
         role = self.by_id['3-1']
         direct = dict(self.tiered, entry_role=role['id'])
         prompt, _ = teams.build_worker_prompt_with_delta(
