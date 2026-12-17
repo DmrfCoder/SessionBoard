@@ -256,6 +256,8 @@ class ScheduleHandlers:
                 self.server.bump_event_seq()
                 self.send_json(202, {'run': run, 'job': _job_or_404(job_id)})
                 return
+            if action in {'pause', 'delete'}:
+                self.server.scheduler_engine().cancel_pending_job_runs(job_id)
             self._schedule_changed()
             self.send_json(200, body)
 

@@ -253,6 +253,66 @@ class ScheduleStoreTests(unittest.TestCase):
         return self.payload(**dict({'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 30},
                                    **fields))
 
+    def queue_watch_wakeup(self, job, *, trigger='relay', terminal_status='completed', complete=True):
+        jid = job['job_id']
+        run = store.create_manual_run(jid, now=self.now)
+        store.consume_watch_wakeup(jid, now=self.now, run_id=run['run_id'], trigger=trigger,
+                                   terminal_status=terminal_status, complete=complete)
+        return run['run_id']
+
+    def test_delete_watch_refunds_only_undelivered_wakeups(self):
+        job = store.create_job(self.watch(max_wakeups=2), now=self.now)
+        delivered = self.queue_watch_wakeup(job, complete=False)
+        store.update_run(delivered, request_id='sent')
+        store.finish_run(delivered, status='succeeded', now=self.now)
+        queued = self.queue_watch_wakeup(job)
+        root = job['root_run_id']
+        self.assertEqual(store.watch_chain_state(root)['remaining_wakeups'], 0)
+
+        self.assertTrue(store.delete_job(job['job_id']))
+        self.assertIsNone(store.get_run(queued))
+        self.assertIsNone(store.get_run(delivered))
+        self.assertFalse(store.delete_job(job['job_id']))
+        self.assertEqual(store.watch_chain_state(root)['wakeup_count'], 1)
+
+    def test_pause_watch_cancels_pending_run_and_restores_budget(self):
+        for terminal in ('completed', 'active', 'paused_error'):
+            with self.subTest(terminal=terminal):
+                job = store.create_job(self.watch(max_wakeups=1), now=self.now)
+                rid = self.queue_watch_wakeup(job, complete=terminal != 'active',
+                    trigger='probe_error' if terminal == 'paused_error' else 'relay',
+                    terminal_status='paused_error' if terminal == 'paused_error' else 'completed')
+                self.assertEqual(store.get_job(job['job_id'])['status'], terminal)
+                with patch.object(store.time, 'time', return_value=self.now + 5):
+                    paused = store.pause_job(job['job_id'], reason='提前介入')
+                    store.pause_job(job['job_id'], reason='提前介入')
+                self.assertEqual((paused['status'], paused['next_run_at'], paused['wakeup_count']), ('paused', None, 0))
+                self.assertFalse(paused['enabled'])
+                self.assertEqual(paused['watch_meta']['paused_reason'], '提前介入')
+                run = store.get_run(rid)
+                self.assertEqual((run['status'], run['notify_status'], run['finished_at'], run['duration_ms'],
+                                  run['summary']), ('skipped', 'suppressed_canceled', self.now + 5, 5000, '提前介入'))
+                self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
+                self.assertEqual(store.resume_job(job['job_id'], now=self.now + 6)['status'], 'active')
+
+    def test_completed_watch_with_replacement_refunds_without_taking_dedupe_key(self):
+        for by_session in (False, True):
+            with self.subTest(by_session=by_session):
+                key = f'replacement-{by_session}'
+                old = store.create_job(self.watch(dedupe_key=key), now=self.now)
+                rid = self.queue_watch_wakeup(old)
+                replacement = store.create_job(self.watch(dedupe_key=key, enabled=False), now=self.now + 2)
+                if by_session:
+                    [result] = store.pause_session_watches('abc-123', reason='用户停止', paused_by='user_stop',
+                                                           now=self.now + 3)
+                else:
+                    result = store.pause_job(old['job_id'], reason='提前介入')
+                self.assertEqual((result['job_id'], result['status'], result['wakeup_count']),
+                                 (old['job_id'], 'completed', 0))
+                self.assertEqual(store.get_run(rid)['notify_status'], 'suppressed_canceled')
+                self.assertEqual(store.watch_chain_state(old['root_run_id'])['wakeup_count'], 0)
+                self.assertEqual(store.get_job(replacement['job_id']), replacement)
+
     def test_watch_chain_limits_survive_delete_and_reject_exhausted_or_expired_registration(self):
         first = store.create_job(self.watch(ttl_seconds=60, max_wakeups=2), now=self.now)
         root = first['root_run_id']

@@ -7259,17 +7259,16 @@ def is_passive_watch_status_query(prompt, roles=None):
     )
 
 
-def should_preserve_watches_for_manual_followup(board, sid, prompt, *, image_paths=None, is_team=False):
-    if image_paths or not isinstance(prompt, str) or not prompt.strip():
+def is_post_stop_readonly_followup(board, sid, prompt, *, image_paths=None, is_team=False):
+    """Use the same visible-text intent as the post-stop turn gate."""
+    if not is_team or not isinstance(prompt, str) or (not prompt.strip() and not image_paths):
         return False
-    info = teams.get_team_session(sid, allow_migration=False) if is_team else None
-    roles = teams.active_roles(info['config']) if info else []
+    info = teams.get_team_session(sid, allow_migration=False)
+    if not info or not _manual_stop_is_active(info['state']):
+        return False
+    roles = teams.active_roles(info['config'])
     _, intent = teams.parse_user_mention(editable_prompt(teams.strip_async_watch_context(prompt)), roles)
-    if _ACTIVE_FOLLOWUP_RE.search(intent):
-        return False
-    if info and _manual_stop_is_active(info['state']) and _classify_post_stop_turn(intent, roles) == 'query':
-        return True
-    return is_passive_watch_status_query(intent, roles)
+    return _classify_post_stop_turn(intent, roles) == 'query'
 
 
 def _classify_post_stop_turn(prompt, roles):
@@ -13732,6 +13731,11 @@ def pause_associated_watches(board, sid, *, reason, paused_by):
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
         _LOG.warning('Unable to pause async watches for %s', sid, exc_info=True)
         return []
+    if paused_by == 'user_stop':
+        get_engine = getattr(board, 'scheduler_engine', None)
+        cancel_pending = getattr(get_engine(), 'cancel_pending_session_watch_runs', None) if callable(get_engine) else None
+        if callable(cancel_pending):
+            cancel_pending(sid)
     if paused:
         board.bump_event_seq()
     return paused

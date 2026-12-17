@@ -40,6 +40,7 @@ _JOB_FIELDS = frozenset({
     'target_config', 'notify_policy', 'max_consecutive_failures', 'created_by_session_id', 'spawn_depth', 'job_kind',
 })
 _DB_INIT_LOCK = threading.Lock()
+_PENDING_WATCH_WAKEUP = "status = 'running' AND watch_trigger IS NOT NULL AND request_id IS NULL"
 
 _WATCH_COLUMNS = {
     'job_kind': "TEXT NOT NULL DEFAULT 'schedule' CHECK(job_kind IN ('schedule', 'async_watch'))",
@@ -890,8 +891,12 @@ def pause_job(job_id, *, reason=None, is_error=False):
     _check_job_id(job_id)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id)
-        if job['status'] != 'completed':
-            changes = {'enabled': False, 'status': 'paused_error' if is_error else 'paused', 'updated_at': time.time()}
+        now = time.time()
+        if job['job_kind'] == 'async_watch':
+            _pause_watch(conn, job, now, reason=reason, paused_by='user_pause', is_error=is_error,
+                         last_error=reason)
+        elif job['status'] != 'completed':
+            changes = {'enabled': False, 'status': 'paused_error' if is_error else 'paused', 'updated_at': now}
             if reason is not None:
                 changes['last_error'] = reason
             _update(conn, 'schedule_jobs', 'job_id', job_id, changes)
@@ -939,6 +944,9 @@ def resume_job(job_id, *, now=None):
 def delete_job(job_id):
     _check_job_id(job_id)
     with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        if job and job['job_kind'] == 'async_watch':
+            _cancel_pending_watch_wakeups(conn, job, time.time(), '异步守望已注销')
         cursor = conn.execute('DELETE FROM schedule_jobs WHERE job_id = ?', (job_id,))
         delete_managed_scripts(job_id)
         return cursor.rowcount > 0
@@ -957,14 +965,23 @@ def summary_counts():
         return dict(row)
 
 
-def _watch_rows(conn, session_id, include_paused):
+def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
     args = ()
     sql = """
         SELECT j.*, c.wakeup_count AS chain_wakeups FROM schedule_jobs j
         JOIN schedule_watch_chains c ON c.root_run_id = j.root_run_id
         WHERE j.job_kind = 'async_watch'
     """
-    sql += " AND j.status IN ('active', 'paused', 'paused_error')" if include_paused else " AND j.status = 'active'"
+    if for_pause:
+        sql += f"""
+            AND (j.status = 'active' OR (j.status IN ('completed', 'paused_error') AND EXISTS (
+                SELECT 1 FROM schedule_runs WHERE job_id = j.job_id AND {_PENDING_WATCH_WAKEUP}
+            )))
+        """
+    elif include_paused:
+        sql += " AND j.status IN ('active', 'paused', 'paused_error')"
+    else:
+        sql += " AND j.status = 'active'"
     if session_id is not None:
         sql += ' AND j.created_by_session_id = ?'
         args = (_session_id(session_id, 'session_id'),)
@@ -999,15 +1016,55 @@ def _update_watch_metadata(conn, job, meta, **fields):
             dict(fields, watch_meta_json=json.dumps(meta, ensure_ascii=False)))
 
 
+def _cancel_pending_watch_wakeups(conn, job, now, reason):
+    canceled = conn.execute(f"""
+        UPDATE schedule_runs
+        SET status = 'skipped', finished_at = ?, duration_ms = MAX(0, ROUND((? - started_at) * 1000)),
+            summary = ?, notify_status = 'suppressed_canceled'
+        WHERE job_id = ? AND {_PENDING_WATCH_WAKEUP}
+    """, (now, now, reason, job['job_id'])).rowcount
+    if canceled:
+        conn.execute("""
+            UPDATE schedule_watch_chains SET wakeup_count = MAX(0, wakeup_count - ?) WHERE root_run_id = ?
+        """, (canceled, job['root_run_id']))
+        conn.execute("""
+            UPDATE schedule_jobs SET wakeup_count = MAX(0, wakeup_count - ?) WHERE job_id = ?
+        """, (canceled, job['job_id']))
+    return canceled
+
+
+def _pause_watch(conn, job, now, *, reason, paused_by, is_error=False, last_error=None):
+    canceled = _cancel_pending_watch_wakeups(conn, job, now, reason or '异步守望已暂停')
+    status = 'paused_error' if is_error else 'paused'
+    if job['status'] == 'completed':
+        if not canceled:
+            return
+        # A replacement may already own the dedupe key after this watch fired.
+        conflict = conn.execute("""
+            SELECT 1 FROM schedule_jobs WHERE job_kind = 'async_watch'
+              AND created_by_session_id = ? AND dedupe_key = ? AND job_id != ?
+              AND status IN ('active', 'paused', 'paused_error')
+        """, (job['created_by_session_id'], job['dedupe_key'], job['job_id'])).fetchone()
+        if conflict:
+            return
+        status = 'paused'
+    meta = dict(job['watch_meta'], paused_by_user_at=now if status == 'paused' else None,
+                paused_reason=reason, paused_by=paused_by)
+    fields = dict(enabled=False, status=status, next_run_at=None, updated_at=now)
+    if last_error is not None:
+        fields['last_error'] = last_error
+    _update_watch_metadata(conn, job, meta, **fields)
+
+
 def pause_session_watches(session_id, *, reason, paused_by='user_followup', now=None):
     now = _now(now)
     with _connection(write=True) as conn:
-        jobs = _watch_rows(conn, _session_id(session_id, 'session_id'), False)
+        jobs = _watch_rows(conn, _session_id(session_id, 'session_id'), False, for_pause=True)
         for job in jobs:
-            meta = dict(job['watch_meta'], paused_by_user_at=now, paused_reason=reason, paused_by=paused_by)
-            fields = dict(enabled=False, status='paused', updated_at=now)
-            _update_watch_metadata(conn, job, meta, **fields)
-            job.update(fields, watch_meta=meta)
+            _pause_watch(conn, job, now, reason=reason, paused_by=paused_by)
+        for job in jobs:
+            job.update(_find_job(conn, job['job_id']))
+            job['chain_wakeups'] = _chain(conn, job['root_run_id'])['wakeup_count']
         return jobs
 
 
@@ -1206,6 +1263,19 @@ def update_run(run_id, **fields):
         _find_run(conn, run_id)
         _update(conn, 'schedule_runs', 'run_id', run_id, fields)
         return _find_run(conn, run_id)
+
+
+def claim_watch_wakeup(run_id, *, target_session_id, request_id):
+    """Persist the dispatch reservation only if the queued wakeup still belongs to the engine."""
+    with _connection(write=True) as conn:
+        claimed = conn.execute(f"""
+            UPDATE schedule_runs SET target_session_id = ?, request_id = ?
+            WHERE run_id = ? AND {_PENDING_WATCH_WAKEUP} AND EXISTS (
+                SELECT 1 FROM schedule_jobs WHERE job_id = schedule_runs.job_id
+                    AND job_kind = 'async_watch' AND status != 'paused'
+            )
+        """, (target_session_id, request_id, run_id)).rowcount
+        return _find_run(conn, run_id) if claimed else None
 
 
 def finish_run(run_id, *, status, summary=None, stdout_tail=None, stderr_tail=None, error=None, exit_code=None,
