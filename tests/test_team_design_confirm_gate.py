@@ -301,6 +301,53 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertTrue(ok, f'session {sid} did not settle in time')
         return teams.public_session_info(sid, data_dir=self.data)
 
+    def test_proposal_review_carries_history_without_treating_prior_commits_as_current(self):
+        sid = '06ed0123-d4a1-4232-a501-42bee2c67301'
+        self._init_session(sid)
+        request = '@3-1 据此修订系统方案给我 review。'
+        constraints = ['暂时保留现行接入方式。', '只接受明确授权的输入。', '超出总预算时停止。']
+        for text in ['更早的用户消息', *constraints, request]:
+            teams.append_ledger_entry(sid, 'user', text)
+        teams.append_ledger_entry(sid, 'role_reply', '更早的回执', role_id='1-2')
+        teams.append_ledger_entry(
+            sid, 'role_reply', '此前查明两个阶段存在耦合。', role_id='1-2',
+            meta={'action_mode': 'research', 'commit_deltas': [{'sha': 'fixture', 'files': ['example.py']}]},
+        )
+        teams.append_ledger_entry(
+            sid, 'role_reply', '此前核实失败后由调用方重试。', role_id='2-2',
+            meta={'action_mode': 'research'},
+        )
+        teams.append_ledger_entry(
+            sid, 'role_reply', '上一轮主控草稿。', role_id='3-1', meta={'is_coordinator': True},
+        )
+        teams.append_ledger_entry(
+            sid, 'role_reply', '上一轮首接草稿。', role_id='2-2', meta={'is_coordinator': True},
+        )
+        seen = []
+
+        def evaluate(target, cwd, **options):
+            seen.append((options['recent_user_turns'], list(options['evidence_excerpts'])))
+            return {'status': 'passed', 'verdict': 'PASS'}
+
+        def worker(role, full_prompt, instruction):
+            return '保留授权入口，分开两个阶段。<tower-design-confirm/>', None
+
+        with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+              patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'codex'}),
+              patch.object(proposal_review, 'evaluate_proposal', side_effect=evaluate)):
+            team_orchestrator.start_team_turn(self.board, sid, prompt=request, worker_executor=worker)
+            self.assertEqual(self._wait_settled(sid)['status'], 'idle')
+        self.assertEqual(seen, [(constraints, [
+            '@2-2 此前核实失败后由调用方重试。', '@1-2 此前查明两个阶段存在耦合。',
+        ])])
+
+        start = teams.append_ledger_entry(sid, 'user', '下一轮用户消息')
+        teams.append_ledger_entry(sid, 'role_reply', '本轮有独立回执。', role_id='1-2')
+        users, current, evidence = team_orchestrator._proposal_review_context(sid, start, '3-1')
+        self.assertNotIn('下一轮用户消息', users)
+        self.assertEqual([entry['text'] for entry in current], ['本轮有独立回执。'])
+        self.assertEqual(current, evidence)
+
     def test_proposal_review_reject_limit_survives_coordinator_harness_resume(self):
         sid = '05ed0123-d4a1-4232-a501-42bee2c67301'
         self._init_session(sid)
