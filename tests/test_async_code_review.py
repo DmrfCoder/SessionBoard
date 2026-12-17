@@ -356,6 +356,9 @@ class AsyncReviewPromptAndNormalizationTests(unittest.TestCase):
             snapshot, architect_spec=spec, check_patch_workarounds=True,
         )
         self.assertIn(teams.ARCHITECT_ANTI_PATCH_P1_RULE, prompt)
+        self.assertIn(teams.ARCHITECT_PATCH_SMELLS, prompt)
+        self.assertIn('单点缺陷最小修复不得报 P1', prompt)
+        self.assertIn('禁过度抽象或无故扩改', prompt)
         self.assertIn('不得仅以该做法重复报 P1', prompt)
         excerpt = prompt.split('本轮施工契约（审查依据）：\n', 1)[1].split('\n\n变更文件', 1)[0]
         self.assertTrue(excerpt.startswith('合理例外及遗留边界'))

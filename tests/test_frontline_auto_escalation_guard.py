@@ -8,26 +8,40 @@ from tatai.core import team_orchestrator as orchestrator, teams
 
 
 class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
-    def test_architect_feedback_rechecks_code_and_failures_but_not_successful_research(self):
+    def test_architect_feedback_rechecks_business_code_missing_attribution_and_failures(self):
         cases = (
-            ('code', '已完成编码。', True),
-            ('research', '只读取证完成。', False),
-            ('research', '取证依赖不可用。<tower-step-status>blocked</tower-step-status>', True),
-            ('review', '<tower-verdict status="REVISE">状态机边界错误</tower-verdict>', True),
+            ('code', 'README.md', '已更新文档。', False),
+            ('code', 'web/style.css', '已调整样式。', False),
+            ('code', 'tests/test_app.py', '已补充单测。', False),
+            ('code', 'app.py', '已修复逻辑。', True),
+            ('code', None, '已完成编码。', True),
+            ('code', 'docs/failed.md', '验证失败。<tower-step-status>failed</tower-step-status>', True),
+            ('research', None, '只读取证完成。', False),
+            ('research', None, '取证依赖不可用。<tower-step-status>blocked</tower-step-status>', True),
+            ('review', None, '<tower-verdict status="REVISE">状态机边界错误</tower-verdict>', True),
         )
-        for mode, reply, should_nudge in cases:
-            with self.subTest(mode=mode, reply=reply):
+        for mode, changed_file, reply, should_nudge in cases:
+            with self.subTest(mode=mode, changed_file=changed_file, reply=reply):
                 def worker(role, full_prompt, instruction):
                     if role['id'] == '2-1':
+                        if changed_file:
+                            path = self.workspace / changed_file
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text('updated\n', encoding='utf-8')
                         return reply, None
                     if '已完成执行' not in instruction:
                         return f'<tower-delegate to="2-1" mode="{mode}">处理工单</tower-delegate>', None
                     self.assertEqual('第一性原理自检：' in instruction, should_nudge)
                     if should_nudge:
                         self.assertIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, instruction)
+                        self.assertIn('单点问题最小直修', instruction)
+                        self.assertNotIn('写明问题本质', instruction)
                     return '已核对工单回执。', None
 
-                self.run_turn('@3-1 处理当前工作。', ['3-1', '2-1', '3-1'], executor=worker)
+                receipts = self.run_turn('@3-1 处理当前工作。', ['3-1', '2-1', '3-1'], executor=worker)
+                if changed_file:
+                    worker_receipt = next(entry for entry in receipts if entry['role_id'] == '2-1')
+                    self.assertIn(changed_file, worker_receipt['meta']['changed_files'])
 
     def test_architect_gate_rejection_delivers_root_cause_nudge(self):
         self.cfg['final_gate']['enabled'] = True

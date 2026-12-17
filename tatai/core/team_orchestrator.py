@@ -10245,8 +10245,10 @@ def _run_dynamic_flow(
             for step_role, _, _, result, _ in steps:
                 meta = result.get('reply_meta') or {}
                 status, _ = _step_status_and_progress(result.get('raw_reply') or result.get('clean_reply') or '', meta)
-                if ((meta.get('action_mode') or step_role.get('action_mode')) == 'code'
-                        or team_policy.real_code_files_for_async_review(_step_changed_files(result))):
+                step_mode = meta.get('action_mode') or step_role.get('action_mode')
+                changed_files = _step_changed_files(result)
+                real_code_changed = bool(team_policy.real_code_files_for_async_review(changed_files))
+                if real_code_changed or (step_mode == 'code' and not changed_files):
                     architect_feedback['has_code_changes'] = True
                 if (meta.get('worker_error') or status in {'failed', 'blocked'}
                         or (result.get('verdict') or meta.get('verdict')) == 'REVISE'):

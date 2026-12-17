@@ -764,7 +764,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
 
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
-        for rid, max_len in (('2-2', 3600), ('3-1', 3600)):
+        for rid, max_len in (('2-2', 3600), ('3-1', 3500)):
             with self.subTest(role=rid):
                 prompt, _ = teams.build_worker_prompt_with_delta(
                     self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,
@@ -847,7 +847,9 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '禁重扫全仓',
-            '方案、契约修订及推进中缺陷均从第一性原理处理',
+            '单点缺陷/文案/测试最小直修，禁过度抽象或无故扩改',
+            '契约/状态机/上游根因从第一性原理根治',
+            '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界',
             '首段写问题本质、核心不变量与根治机制或例外取舍',
             teams.ARCHITECT_ANTI_PATCH_REDLINES,
             '@2-2 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案',
