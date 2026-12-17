@@ -277,3 +277,14 @@ MIGRATIONS = (
     (2, SCHEMA_V2_NAME, SCHEMA_V2_DDL),
     (3, SCHEMA_V3_NAME, SCHEMA_V3_DDL),
 )
+
+
+# Installed on first writable open of both existing and new databases; no version migration.
+OBSERVED_DOMAIN_TRIGGERS = tuple(
+    f"""CREATE TRIGGER IF NOT EXISTS observed_domain_{action.lower()}
+    AFTER {action} ON observed_sessions BEGIN
+        INSERT INTO runtime_kv(key, value_json, updated_at) VALUES('__observed_rev__', '1', 0)
+        ON CONFLICT(key) DO UPDATE SET
+            value_json = CAST(CAST(value_json AS INTEGER) + 1 AS TEXT), updated_at = 0;
+    END""" for action in ('INSERT', 'UPDATE', 'DELETE')
+)

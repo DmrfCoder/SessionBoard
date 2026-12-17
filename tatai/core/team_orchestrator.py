@@ -509,6 +509,12 @@ def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
     return dict(result)
 
 
+def active_team_run_ids():
+    """Read-only snapshot of active orchestration roots for batch readers."""
+    with _active_runs_lock:
+        return frozenset(_active_stop_events)
+
+
 def is_team_run_active(session_id):
     """True while `session_id` has an active multi-agent orchestration thread running."""
     if not session_id:

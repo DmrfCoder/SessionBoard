@@ -188,7 +188,7 @@ def build_summary(board):
     from tatai.core.events import worktree_view_inputs
     from tatai.web.handlers import worktree
     hidden_team_workers = teams.all_hidden_worker_session_ids()
-    team_ids, _, _ = teams.runtime_flags()
+    team_summaries = teams.all_team_summaries()
     _, deployments, children, integrators, conflicts = worktree_view_inputs(board)
     with board.lock:
         launches = worktree._deployment_launches_locked(board)
@@ -280,9 +280,9 @@ def build_summary(board):
         if needs_input or needs_approval:
             needs_action_count += 1
 
-        team = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') if sid in team_ids else None
+        team = (team_summaries.get(sid) or {}).get('public')
         needs_ruling = False
-        if team and team.get('enabled', True):
+        if team:
             if team.get('status') != 'running':
                 if status == 'running':
                     status = 'completed'

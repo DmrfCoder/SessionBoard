@@ -53,6 +53,10 @@ class AntigravityAdapter(HostAdapter):
     host_id = 'antigravity'
     display_name = 'Antigravity'
     endpoints = ('antigravity_app', 'antigravity_cli')
+    ENDPOINT_PERMISSION_TIERS = {
+        'antigravity_app': (approval_policy.HOST,),
+        'antigravity_cli': approval_policy.TIERS,
+    }
     cli_binaries = ('agy',)
     app_bundles = ('Antigravity.app',)
     app_bundle_cli_relpaths = (
@@ -133,7 +137,7 @@ class AntigravityAdapter(HostAdapter):
                 endpoint='antigravity_app',
                 host=self.host_id,
                 display_name='Antigravity App',
-                permission_tiers=(approval_policy.HOST,),
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['antigravity_app'],
                 supports_followup=True,
                 supports_new_session=True,
                 supports_stop=True,
@@ -150,7 +154,7 @@ class AntigravityAdapter(HostAdapter):
                 endpoint='antigravity_cli',
                 host=self.host_id,
                 display_name='Antigravity 命令行',
-                permission_tiers=approval_policy.TIERS,
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['antigravity_cli'],
                 supports_followup=True,
                 supports_new_session=True,
                 supports_stop=True,

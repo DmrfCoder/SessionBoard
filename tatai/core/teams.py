@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import closing, contextmanager, nullcontext
 import copy
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -941,10 +942,13 @@ CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(roo
 _lock = threading.RLock()
 _write_rev = 0
 _default_catalog_cache = None
+_team_summary_rev = 0
+_session_stamp_rev = None
 _runtime_cache = {
     'db_path': None,
     'fingerprint': None,
     'team_ids': set(),
+    'active_team_ids': set(),
     'history_ids': set(),
     'single_targets': {},
     'hidden_workers': {},  # worker_sid -> root_sid
@@ -960,9 +964,16 @@ _team_session_cache = {
     'seeded_fp': None,
     'entries': OrderedDict(),
 }
+_EMPTY_TEAM_SUMMARIES = MappingProxyType({})
+_team_summary_cache = {
+    'db_path': None,
+    'fingerprint': None,
+    'seeded_fp': None,
+    'entries': _EMPTY_TEAM_SUMMARIES,
+}
 _EMPTY_STAMP_META = MappingProxyType({})
 _session_stamp_cache = (None, _EMPTY_STAMP_META)
-_EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
+EMPTY_LEDGER_STAMP = _EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
 
 
 def _db_file(data_dir=None):
@@ -1036,40 +1047,58 @@ def _prepare_teams_schema(conn, db_path):
         with conn:
             if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
                 conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
+    for table in ('team_sessions', 'team_workers', 'team_presets', 'team_worker_history'):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            for action in ('INSERT', 'UPDATE', 'DELETE'):
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS sessions_rev_{table}_{action.lower()}
+                    AFTER {action} ON {table} BEGIN
+                    INSERT INTO team_meta(key, value) VALUES('__sessions_rev__', '1')
+                    ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT);
+                    END""")
     harden_db_permissions(db_path)
     mark_schema_initialized('teams', db_path, conn=conn)
 
 
-def _invalidate_cache():
-    global _write_rev, _session_stamp_cache
+def _invalidate_cache(*, clear_detail_cache=True):
+    global _write_rev, _session_stamp_cache, _team_summary_rev
     with _lock:
         _write_rev += 1
         _runtime_cache['fingerprint'] = None
+        _runtime_cache['active_team_ids'] = set()
         _ledger_stamp_cache['fingerprint'] = None
         _ledger_stamp_cache['stamps'] = {}
         _session_stamp_cache = (None, _EMPTY_STAMP_META)
-        _team_session_cache.update(
-            db_path=None,
-            fingerprint=None,
-            seeded_fp=None,
-            entries=OrderedDict(),
-        )
+        if clear_detail_cache:
+            _team_session_cache.update(
+                db_path=None,
+                fingerprint=None,
+                seeded_fp=None,
+                entries=OrderedDict(),
+            )
+        if _team_summary_cache['entries']:
+            _team_summary_rev += 1
+        _team_summary_cache.update(db_path=None, fingerprint=None, seeded_fp=None,
+                                   entries=_EMPTY_TEAM_SUMMARIES)
 
 
 def _db_fingerprint(db_path):
     """Return a stat+WAL+in-process-rev fingerprint for ``db_path``, or ``None`` if absent."""
     with _lock:
         try:
-            main = db_path.stat()
+            main = os.lstat(db_path)
         except OSError:
             return None
-        if not stat.S_ISREG(main.st_mode):
-            return None
+        if not stat.S_ISREG(main.st_mode) or main.st_uid != os.getuid():
+            raise PermissionError('unsafe teams.sqlite3 path')
         try:
-            wal = db_path.with_name(db_path.name + '-wal').stat()
+            wal = os.lstat(str(db_path) + '-wal')
+            if not stat.S_ISREG(wal.st_mode) or wal.st_uid != os.getuid():
+                raise PermissionError('unsafe teams.sqlite3 sidecar')
             wal_ino, wal_mtime_ns, wal_size = wal.st_ino, wal.st_mtime_ns, wal.st_size
         except FileNotFoundError:
             wal_ino, wal_mtime_ns, wal_size = 0, 0, 0
+        except PermissionError:
+            raise
         except OSError:
             return None
         return (
@@ -1166,6 +1195,7 @@ def _session_commit(conn, data_dir, sid, *, session=False, workers=False, ledger
     if before is None or before not in (
         _runtime_cache['fingerprint'], _ledger_stamp_cache['fingerprint'],
         _session_stamp_cache[0], _team_session_cache['fingerprint'],
+        _team_summary_cache['fingerprint'],
     ):
         return
     # Another writer can win the gap after COMMIT. Reacquire without waiting,
@@ -1181,7 +1211,7 @@ def _session_commit(conn, data_dir, sid, *, session=False, workers=False, ledger
             return
         _advance_session_caches(conn, before, after, sid, session=session, workers=workers,
                                 ledger=ledger, entry=entry, previous_workers=previous_workers)
-    except (sqlite3.Error, ValueError, AttributeError):
+    except (sqlite3.Error, OSError, ValueError, AttributeError):
         # The write was committed. A later read may rebuild from the actual WAL.
         pass
     finally:
@@ -1202,6 +1232,13 @@ def _stamp_meta(state, formatting):
 
 def _formatting(config):
     return config['mode'], config['coordinator_role'], coordinator_role_id(config)
+
+
+def _is_active_team_state(state):
+    return state.get('enabled', True) is True and (
+        state.get('status') in ('running', 'paused_checkpoint')
+        or any(state.get(key) for key in ('checkpoint', 'stage_duration_notice', 'active_worker_sid', 'active_roles'))
+    )
 
 
 def _refresh_worker_links(conn, sid, previous_workers):
@@ -1232,23 +1269,26 @@ def _refresh_worker_links(conn, sid, previous_workers):
 
 
 def _advance_session_caches(conn, before, after, sid, *, session, workers, ledger, entry, previous_workers):
-    global _session_stamp_cache
+    global _session_stamp_cache, _session_stamp_rev, _team_summary_rev
     runtime_current = _runtime_cache['fingerprint'] == before
     meta_current = _session_stamp_cache[0] == before
     ledger_current = _ledger_stamp_cache['fingerprint'] == before
     entry_current = _team_session_cache['fingerprint'] == before
-    if not (runtime_current or meta_current or ledger_current or entry_current):
+    summary_current = _team_summary_cache['fingerprint'] == before
+    if not (runtime_current or meta_current or ledger_current or entry_current or summary_current):
         return
 
     row = None
     state = None
-    if sid and session and (ledger_current or meta_current or runtime_current):
+    needs_state = (session and meta_current) or ((session or workers) and (runtime_current or summary_current))
+    if sid and (needs_state or (session and ledger_current)):
         row = conn.execute(
             'SELECT config_json, state_json, updated_at FROM team_sessions WHERE root_session_id=?', (sid,),
         ).fetchone()
-        if row and (meta_current or runtime_current):
+        if row and needs_state:
             state = json.loads(row['state_json'])
 
+    config = None
     metadata = _session_stamp_cache[1]
     if sid and session and meta_current:
         metadata = dict(metadata)
@@ -1280,17 +1320,16 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
         if newly_attributed:
             history.add(sid)
         if session or workers:
-            if workers and not session:
-                row = conn.execute(
-                    'SELECT config_json, state_json FROM team_sessions WHERE root_session_id=?', (sid,),
-                ).fetchone()
-                state = json.loads(row['state_json']) if row else None
             team_ids, targets = _runtime_cache['team_ids'], _runtime_cache['single_targets']
+            active_ids = _runtime_cache['active_team_ids']
             team_ids.discard(sid)
+            active_ids.discard(sid)
             targets.pop(sid, None)
             if state is not None:
                 if state.get('enabled', True) is True:
                     team_ids.add(sid)
+                    if _is_active_team_state(state):
+                        active_ids.add(sid)
                 else:
                     role_id = state.get('single_model_role_id') or coordinator_role_id(json.loads(row['config_json']))
                     worker = conn.execute(
@@ -1302,12 +1341,41 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
         if workers or newly_attributed:
             _refresh_worker_links(conn, sid, previous_workers)
 
+    if summary_current:
+        cache = _team_summary_cache
+        if sid and (session or workers):
+            entries = dict(cache['entries'])
+            if row:
+                snapshot = json.loads(row['config_json'])
+                config = config or _resolve_session_config(conn, snapshot)
+                worker_ids = dict(conn.execute(
+                    'SELECT role_id, worker_session_id FROM team_workers WHERE root_session_id=? ORDER BY role_id',
+                    (sid,),
+                ))
+                entries[sid] = _team_summary_entry(config, snapshot, state, worker_ids)
+            else:
+                entries.pop(sid, None)
+            if entries != cache['entries']:
+                _team_summary_rev += 1
+            cache['entries'] = MappingProxyType(entries)
+        if cache['seeded_fp'] == before:
+            cache['seeded_fp'] = after
+        cache['fingerprint'] = after
+        cache['sessions_rev'] = _sessions_revision(conn)
+
     if runtime_current:
         _runtime_cache['fingerprint'] = after
+        _runtime_cache['sessions_rev'] = _sessions_revision(conn)
     if ledger_current:
-        _ledger_stamp_cache.update(fingerprint=after, stamps=stamps)
+        _ledger_stamp_cache.update(fingerprint=after, stamps=stamps, sessions_rev=_sessions_revision(conn))
+        if ledger == 'append' and _ledger_stamp_cache.get('max_id') is not None:
+            _ledger_stamp_cache['max_id'] = max(_ledger_stamp_cache['max_id'], max_seq)
+            _ledger_stamp_cache['total_count'] += 1
+        elif ledger and ledger != 'append':
+            _ledger_stamp_cache['max_id'] = None
     if meta_current:
         _session_stamp_cache = (after, metadata)
+        _session_stamp_rev = _sessions_revision(conn)
     if entry_current:
         cache = _team_session_cache
         entries = cache['entries']
@@ -1331,14 +1399,18 @@ def cache_stats():
         return {'team_sessions': len(_team_session_cache['entries']), 'max_team_sessions': MAX_TEAM_SESSION_CACHE}
 
 
+def _sessions_revision(conn):
+    row = conn.execute("SELECT value FROM team_meta WHERE key='__sessions_rev__'").fetchone()
+    return int(row[0]) if row else 0
+
+
 def _refresh_cache(data_dir=None):
     db_path = _db_file(data_dir)
     with _lock:
         fingerprint = _db_fingerprint(db_path)
         if fingerprint is None:
-            if not db_path.exists():
-                _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(),
-                                      history_ids=set(), single_targets={}, hidden_workers={})
+            _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(), active_team_ids=set(),
+                                  history_ids=set(), single_targets={}, hidden_workers={})
             return
         if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['fingerprint'] == fingerprint:
             return
@@ -1348,7 +1420,23 @@ def _refresh_cache(data_dir=None):
             if conn is None:
                 return
             conn.execute('BEGIN')
-            team_ids, single_targets = set(), {}
+            sessions_rev = _sessions_revision(conn)
+            max_ledger_id = conn.execute('SELECT COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()[0]
+            if (_runtime_cache['db_path'] == str(db_path)
+                    and _runtime_cache['fingerprint'] is not None
+                    and _runtime_cache.get('sessions_rev') == sessions_rev
+                    and _runtime_cache.get('max_ledger_id') is not None
+                    and max_ledger_id >= _runtime_cache['max_ledger_id']):
+                roots = {r[0] for r in conn.execute(
+                    'SELECT DISTINCT root_session_id FROM team_ledger WHERE seq > ?',
+                    (_runtime_cache['max_ledger_id'],))}
+                if _db_fingerprint(db_path) == fingerprint:
+                    _runtime_cache['history_ids'].update(roots)
+                    _runtime_cache.update(fingerprint=fingerprint, max_ledger_id=max_ledger_id)
+                return
+            team_ids, active_team_ids, single_targets = set(), set(), {}
+            workers = list(conn.execute('SELECT root_session_id, role_id, worker_session_id FROM team_workers'))
+            worker_by_role = {(r['root_session_id'], r['role_id']): r['worker_session_id'] for r in workers}
             history_ids = {r['root_session_id'] for r in conn.execute('SELECT DISTINCT root_session_id FROM team_ledger')}
             for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
                 sid = row['root_session_id']
@@ -1357,14 +1445,13 @@ def _refresh_cache(data_dir=None):
                     state = json.loads(row['state_json'])
                     if state.get('enabled', True) is True:
                         team_ids.add(sid)
+                        if _is_active_team_state(state):
+                            active_team_ids.add(sid)
                     else:
                         role_id = state.get('single_model_role_id') or coordinator_role_id(json.loads(row['config_json']))
-                        worker = conn.execute(
-                            'SELECT worker_session_id FROM team_workers WHERE root_session_id=? AND role_id=?',
-                            (sid, role_id),
-                        ).fetchone()
-                        if worker and worker['worker_session_id']:
-                            single_targets[sid] = worker['worker_session_id']
+                        worker = worker_by_role.get((sid, role_id))
+                        if worker:
+                            single_targets[sid] = worker
                 except (ValueError, AttributeError):
                     continue
             hidden = {}
@@ -1379,7 +1466,7 @@ def _refresh_cache(data_dir=None):
             except sqlite3.OperationalError as exc:
                 if str(exc) != 'no such table: team_worker_history':
                     raise
-            for r in conn.execute('SELECT root_session_id, worker_session_id FROM team_workers'):
+            for r in workers:
                 if r['worker_session_id'] and r['worker_session_id'] != r['root_session_id']:
                     hidden[r['worker_session_id']] = r['root_session_id']
         except sqlite3.Error:
@@ -1390,7 +1477,9 @@ def _refresh_cache(data_dir=None):
                 conn.close()
         if _db_fingerprint(db_path) == fingerprint:
             _runtime_cache.update(db_path=str(db_path), fingerprint=fingerprint, team_ids=team_ids,
-                                  history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden)
+                                  active_team_ids=active_team_ids,
+                                  history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden,
+                                  sessions_rev=sessions_rev, max_ledger_id=max_ledger_id)
 
 
 def _cached_team_field(field, data_dir):
@@ -1401,17 +1490,38 @@ def _cached_team_field(field, data_dir):
         return _runtime_cache[field]
 
 
-def runtime_flags(data_dir=None):
-    """Return ``(team_ids, history_ids, single_targets)`` in a single cache check."""
+def runtime_flags(data_dir=None, *, candidates=None, active_only=False):
+    """Read the requested runtime indexes in one cache check.
+
+    An active-only read returns just the active index in the first slot.
+    Otherwise the three slots contain enabled teams, team history and
+    single-model targets, optionally limited to the candidate IDs.
+    """
     with _lock:
         _refresh_cache(data_dir)
         if _runtime_cache['db_path'] != str(_db_file(data_dir)):
             return (frozenset(), frozenset(), {})
+        if active_only:
+            active = _runtime_cache['active_team_ids']
+            return (frozenset(active if candidates is None else active.intersection(candidates)), frozenset(), {})
+        if candidates is not None:
+            team_ids, history_ids = _runtime_cache['team_ids'], _runtime_cache['history_ids']
+            targets = _runtime_cache['single_targets']
+            return (
+                frozenset(sid for sid in candidates if sid in team_ids),
+                frozenset(sid for sid in candidates if sid in history_ids),
+                {sid: targets[sid] for sid in candidates if sid in targets},
+            )
         return (
             frozenset(_runtime_cache['team_ids']),
             frozenset(_runtime_cache['history_ids']),
             dict(_runtime_cache['single_targets']),
         )
+
+
+def active_team_session_ids(data_dir=None) -> frozenset[str]:
+    """Snapshot the enabled teams with active orchestration or pending team state."""
+    return runtime_flags(data_dir, active_only=True)[0]
 
 
 _REQUIRED_SEED_MARKERS = frozenset({
@@ -1614,7 +1724,9 @@ def ensure_seeded(data_dir=None):
                     )
         finally:
             conn.close()
-        _invalidate_cache()
+        # The new revision invalidates detail reads without evicting their cache
+        # from a slim read that happens to trigger a legacy catalog migration.
+        _invalidate_cache(clear_detail_cache=False)
 
 
 def _migrate_tiered_dev_research_role_v1(conn, now):
@@ -2753,9 +2865,10 @@ def question_session_id(session_id, data_dir=None):
     return resolve_single_model_target(session_id, data_dir) or session_id
 
 
-def all_hidden_worker_session_ids(data_dir=None):
+def all_hidden_worker_session_ids(data_dir=None, *, candidates=None):
     with _lock:
-        return set(_cached_team_field('hidden_workers', data_dir))
+        hidden = _cached_team_field('hidden_workers', data_dir)
+        return set(hidden) if candidates is None else {sid for sid in candidates if sid in hidden}
 
 
 def list_team_session_ids(data_dir=None):
@@ -2787,9 +2900,150 @@ def _reset_team_session_cache(db_path_str, fp):
     )
 
 
+def _load_session_presets(conn):
+    presets = {}
+    for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
+        try:
+            presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
+        except ValueError:
+            continue
+    return presets
+
+
+def _ensure_session_seeded(data_dir):
+    """Allow legacy catalog reads on a read-only filesystem."""
+    try:
+        ensure_seeded(data_dir)
+    except PermissionError:
+        pass
+    except sqlite3.DatabaseError as exc:
+        error_name = getattr(exc, 'sqlite_errorname', '')
+        if not (error_name.startswith('SQLITE_READONLY')
+                or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
+                or str(exc) == 'attempt to write a readonly database'):
+            raise
+
+
+def _team_summary_entry(config, snapshot, state, worker_ids):
+    coordinator = coordinator_role_id(config)
+    worker_role = state.get('single_model_role_id')
+    enabled = state.get('enabled', True) is True
+    if not enabled and not worker_role:
+        # Older disabled rows were bound against their stored session config.
+        worker_role = coordinator_role_id(snapshot)
+    return {
+        'enabled': enabled,
+        'public': serialize_team_session({'config': config, 'state': state}, slim=True),
+        'coordinator_role_id': coordinator,
+        'coordinator_worker_sid': worker_ids.get(worker_role or coordinator),
+        'worker_sids': tuple(worker_id for worker_id in worker_ids.values() if worker_id),
+    }
+
+
+def _read_team_summary_entries(conn, rows):
+    # Effective roles are embedded in each preset and session snapshot.
+    presets = _load_session_presets(conn)
+    workers = {}
+    for sid, role_id, worker_id in conn.execute(
+        'SELECT root_session_id, role_id, worker_session_id FROM team_workers ORDER BY root_session_id, role_id',
+    ):
+        workers.setdefault(sid, {})[role_id] = worker_id
+    entries = {}
+    for sid, config_json, state_json in rows:
+        try:
+            state = json.loads(state_json)
+            if not isinstance(state, dict):
+                continue
+            snapshot = json.loads(config_json)
+            config = _resolve_session_config(conn, snapshot, presets=presets)
+            entries[sid] = _team_summary_entry(config, snapshot, state, workers.get(sid, {}))
+        except (TypeError, ValueError):
+            continue
+    return MappingProxyType(entries)
+
+
+def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
+    """Read a snapshot of team list entries. Treat nested values as read-only."""
+    global _team_summary_rev
+    db_path = _db_file(data_dir)
+    db_path_str = str(db_path)
+    with _lock:
+        fp = _db_fingerprint(db_path)
+        cache = _team_summary_cache
+        if fp is None:
+            if cache['db_path'] == db_path_str:
+                if cache['entries']:
+                    _team_summary_rev += 1
+                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES)
+            return _EMPTY_TEAM_SUMMARIES
+        if cache['fingerprint'] == fp:
+            return cache['entries']
+        for allow_migration in (True, False):
+            conn = _open_db(data_dir, write=False)
+            if conn is None:
+                return _EMPTY_TEAM_SUMMARIES
+            with closing(conn):
+                try:
+                    conn.execute('BEGIN')
+                    sessions_rev = _sessions_revision(conn)
+                    if (cache['db_path'] == db_path_str and cache['fingerprint'] is not None
+                            and cache.get('sessions_rev') == sessions_rev):
+                        if _db_fingerprint(db_path) == fp:
+                            cache['fingerprint'] = fp
+                        return cache['entries']
+                    rows = conn.execute(
+                        'SELECT root_session_id, config_json, state_json FROM team_sessions',
+                    )
+                    first = rows.fetchone()
+                    seeded = cache['seeded_fp'] == fp or (
+                        first is not None and _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                    )
+                    if first is None or seeded or not allow_migration:
+                        result = _EMPTY_TEAM_SUMMARIES if first is None else _read_team_summary_entries(
+                            conn, chain((first,), rows),
+                        )
+                        if _db_fingerprint(db_path) == fp:
+                            changed = result != cache['entries']
+                            cache.update(db_path=db_path_str, fingerprint=fp, seeded_fp=fp if seeded else None,
+                                         entries=result, sessions_rev=sessions_rev)
+                            if changed:
+                                _team_summary_rev += 1
+                        return result
+                    rows.close()
+                except sqlite3.Error:
+                    return _EMPTY_TEAM_SUMMARIES
+
+            # Read the session and its effective preset again after the legacy migration.
+            _ensure_session_seeded(data_dir)
+            fp = _db_fingerprint(db_path)
+            if fp is None:
+                return _EMPTY_TEAM_SUMMARIES
+        return _EMPTY_TEAM_SUMMARIES
+
+
+def team_summaries_revision(data_dir=None):
+    with _lock:
+        all_team_summaries(data_dir)
+        return _team_summary_rev
+
+
+def team_list_entry(root_session_id, data_dir=None) -> dict | None:
+    """Return a shared, read-only team list entry."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return None
+    return all_team_summaries(data_dir).get(root_session_id)
+
+
+def team_summary_info(root_session_id, data_dir=None, *, copy_result=False) -> dict | None:
+    """Return the slim public projection, optionally as a caller-owned copy."""
+    entry = team_list_entry(root_session_id, data_dir)
+    public = entry['public'] if entry is not None else None
+    return copy.deepcopy(public) if copy_result and public is not None else public
+
+
 def all_session_stamp_meta(data_dir=None):
     """Read immutable state and effective formatting fields in one DB snapshot."""
-    global _session_stamp_cache
+    global _session_stamp_cache, _session_stamp_rev
     db_path = _db_file(data_dir)
     with _lock:
         fingerprint = _db_fingerprint(db_path)
@@ -2802,12 +3056,13 @@ def all_session_stamp_meta(data_dir=None):
             return _EMPTY_STAMP_META
         try:
             conn.execute('BEGIN')
-            presets = {}
-            for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
-                try:
-                    presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
-                except ValueError:
-                    continue
+            sessions_rev = _sessions_revision(conn)
+            if (_session_stamp_cache[0] is not None and _session_stamp_rev == sessions_rev
+                    and _session_stamp_cache[0][0] == fingerprint[0]):
+                if _db_fingerprint(db_path) == fingerprint:
+                    _session_stamp_cache = (fingerprint, _session_stamp_cache[1])
+                return _session_stamp_cache[1]
+            presets = _load_session_presets(conn)
             meta = {}
             for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
                 try:
@@ -2825,6 +3080,7 @@ def all_session_stamp_meta(data_dir=None):
         result = MappingProxyType(meta)
         if _db_fingerprint(db_path) == fingerprint:
             _session_stamp_cache = (fingerprint, result)
+            _session_stamp_rev = sessions_rev
         return result
 
 
@@ -2871,16 +3127,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 if not seeded:
                     # Release the old read snapshot before migrating and re-read the session and preset together.
                     conn.rollback()
-                    try:
-                        ensure_seeded(data_dir)
-                    except PermissionError:
-                        pass
-                    except sqlite3.DatabaseError as exc:
-                        error_name = getattr(exc, 'sqlite_errorname', '')
-                        if not (error_name.startswith('SQLITE_READONLY')
-                                or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
-                                or str(exc) == 'attempt to write a readonly database'):
-                            raise
+                    _ensure_session_seeded(data_dir)
                     fp = _db_fingerprint(db_path)
                     conn.execute('BEGIN')
                     row = conn.execute(session_query, (root_session_id,)).fetchone()
@@ -4085,9 +4332,12 @@ def format_acceptance_block(root_sid, *, required_only=False, active_items=None,
     return '\n'.join(lines)
 
 
-def public_session_info(root_session_id, data_dir=None, *, slim=False):
+def public_session_info(root_session_id, data_dir=None, *, slim=False, copy_result=True):
+    """Return public team state. In-process slim readers can borrow the projection."""
+    if slim:
+        return team_summary_info(root_session_id, data_dir, copy_result=copy_result)
     return serialize_team_session(
-        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir, slim=slim,
+        get_team_session(root_session_id, data_dir=data_dir), data_dir=data_dir,
     )
 
 
@@ -5109,43 +5359,53 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             return (row['text'] or '').strip() if row else ''
 
 
-def ledger_stamp(root_session_id, data_dir=None):
+def all_ledger_stamps(data_dir=None):
+    """Return one immutable ledger snapshot; external pure appends update only touched roots."""
     db_path = _db_file(data_dir)
     with _lock:
         fp = _db_fingerprint(db_path)
+        cache = _ledger_stamp_cache
         if fp is None:
-            return 'team:0'
-        if _ledger_stamp_cache['fingerprint'] == fp:
-            return _ledger_stamp_cache['stamps'].get(root_session_id, _EMPTY_LEDGER_STAMP)
+            return MappingProxyType({})
+        if cache['fingerprint'] == fp:
+            return MappingProxyType(cache['stamps'])
         conn = _open_db(data_dir, write=False)
         if conn is None:
-            return 'team:0'
-        try:
+            return MappingProxyType({})
+        with closing(conn):
             conn.execute('BEGIN')
-            ledger_by_root = {
-                row['root_session_id']: (row['max_seq'], row['cnt'])
-                for row in conn.execute(
-                    'SELECT root_session_id, COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt '
-                    'FROM team_ledger GROUP BY root_session_id'
-                )
-            }
-            state_by_root = {
-                row['root_session_id']: row['state_json']
-                for row in conn.execute('SELECT root_session_id, state_json FROM team_sessions')
-            }
-            stamps = {}
-            for sid in set(ledger_by_root) | set(state_by_root):
-                max_seq, cnt = ledger_by_root.get(sid, (0, 0))
-                st_part = state_by_root.get(sid, '')
-                stamps[sid] = f"team:{max_seq}:{cnt}:{hash(st_part) & 0xffff:04x}"
-        except sqlite3.Error:
-            return 'team:0'
-        finally:
-            conn.close()
-        if _db_fingerprint(db_path) == fp:
-            _ledger_stamp_cache['fingerprint'] = fp
-            _ledger_stamp_cache['stamps'] = _LedgerStamps(stamps)
-        return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
+            sessions_rev = _sessions_revision(conn)
+            total, max_id = conn.execute('SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()
+            added = None
+            if (cache.get('db_path') == str(db_path) and cache['fingerprint'] is not None
+                    and cache.get('max_id') is not None
+                    and cache.get('sessions_rev') == sessions_rev and max_id >= cache['max_id']):
+                added = list(conn.execute('SELECT root_session_id, seq FROM team_ledger WHERE seq > ? ORDER BY seq',
+                                          (cache['max_id'],)))
+                if len(added) != total - cache['total_count']:
+                    added = None
+            if added is not None:
+                stamps = cache['stamps']
+                for sid, seq in added:
+                    _, old_seq, count, state_hash = stamps.get(sid, _EMPTY_LEDGER_STAMP).split(':')
+                    stamps = stamps.with_stamp(sid, f'team:{max(int(old_seq), seq)}:{int(count)+1}:{state_hash}')
+            else:
+                ledger = {r[0]: (r[1], r[2]) for r in conn.execute(
+                    'SELECT root_session_id, COALESCE(MAX(seq), 0), COUNT(*) FROM team_ledger GROUP BY root_session_id')}
+                states = dict(conn.execute('SELECT root_session_id, state_json FROM team_sessions'))
+                stamps = _LedgerStamps({sid: f"team:{ledger.get(sid, (0,0))[0]}:{ledger.get(sid, (0,0))[1]}:{hash(states.get(sid, '')) & 0xffff:04x}"
+                                        for sid in ledger.keys() | states.keys()})
+            if _db_fingerprint(db_path) == fp:
+                cache.update(fingerprint=fp, db_path=str(db_path), stamps=stamps, sessions_rev=sessions_rev,
+                             max_id=max_id, total_count=total)
+            return MappingProxyType(stamps)
+
+
+def ledger_stamp(root_session_id, data_dir=None):
+    stamps = all_ledger_stamps(data_dir)
+    if not stamps and not _db_file(data_dir).exists():
+        return 'team:0'
+    return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
 
 
 # ----- Context Sync Builder & Protocol Parsers ---------------------------------------------------------------

@@ -63,6 +63,10 @@ class ClaudeAdapter(HostAdapter):
     host_id = 'claude'
     display_name = 'Claude'
     endpoints = ('claude_app', 'claude_cli')
+    ENDPOINT_PERMISSION_TIERS = {
+        'claude_app': approval_policy.TIERS,
+        'claude_cli': approval_policy.TIERS,
+    }
     cli_binaries = ('claude',)
     app_bundles = ('Claude.app',)
     app_bundle_cli_relpaths = (
@@ -126,7 +130,7 @@ class ClaudeAdapter(HostAdapter):
                 endpoint='claude_app',
                 host=self.host_id,
                 display_name='Claude App',
-                permission_tiers=approval_policy.TIERS,
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['claude_app'],
                 supports_followup=True,
                 supports_new_session=False,
                 supports_stop=True,
@@ -143,7 +147,7 @@ class ClaudeAdapter(HostAdapter):
                 endpoint='claude_cli',
                 host=self.host_id,
                 display_name='Claude Code 命令行',
-                permission_tiers=approval_policy.TIERS,
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['claude_cli'],
                 supports_followup=True,
                 supports_new_session=True,
                 supports_stop=True,

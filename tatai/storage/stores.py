@@ -120,7 +120,7 @@ def upsert_observed_sessions(data_dir, rows, *, excluded=(), prefer_newer=True, 
                 return {'added': 0, 'updated': 0, 'total': len(previous)}
 
         with open_db(base, readonly=False) as conn:
-            with write_transaction(conn):
+            with write_transaction(conn, domain='observed'):
                 prev_rows = conn.execute('SELECT session_id, metadata_json FROM observed_sessions').fetchall()
                 previous = {r['session_id']: json.loads(r['metadata_json']) for r in prev_rows}
                 merged = dict(previous)
@@ -189,7 +189,7 @@ def upsert_observed_sessions_delta(data_dir, rows, *, deleted=(), prefer_newer=T
                 return {'added': 0, 'updated': 0, 'deleted': 0}
 
         with open_db(base, readonly=False) as conn:
-            with write_transaction(conn):
+            with write_transaction(conn, domain='observed'):
                 previous = _fetch_targets(conn)
                 to_upsert = []
                 added = 0

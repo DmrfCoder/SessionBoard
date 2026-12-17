@@ -1898,11 +1898,12 @@ def _latest_subagent_step(desc_path):
         st = resolved.stat()
     except OSError:
         return '', 0.0
-    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    cache_key = str(resolved)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _lock:
         hit, cached = _lru_get(_subagent_step_cache, cache_key)
-    if hit:
-        return cached
+    if hit and cached[0] == stamp:
+        return cached[1]
 
     records, _offset, _size = _read_tail_records(resolved, tail_bytes=_SUBAGENT_STEP_TAIL_BYTES)
     summary = ''
@@ -1930,7 +1931,7 @@ def _latest_subagent_step(desc_path):
 
     result = (summary, step_ts)
     with _lock:
-        _lru_set(_subagent_step_cache, cache_key, result, _SUBAGENT_STEP_CACHE_MAX)
+        _lru_set(_subagent_step_cache, cache_key, (stamp, result), _SUBAGENT_STEP_CACHE_MAX)
     return result
 
 
@@ -2157,7 +2158,7 @@ def inspect_transcript_tail(path):
         st = chosen.stat()
     except OSError:
         return result
-    key = str(chosen)
+    key = _cached_realpath(str(chosen))
     stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _lock:
         hit, meta_entry = _lru_get(_transcript_meta_by_path, key)
@@ -2555,8 +2556,11 @@ def _read_annotation_cached(ann_path_str, st):
     return val
 
 
-def _scan_single_app_annotations(base, app):
-    """Scan `<base>/<app>/annotations/*.pbtxt` and return `{cid: (path_str, ts, title, archived)}`."""
+_ANN_FULL_SCAN_MIN_INTERVAL = 10.0
+
+
+def _scan_single_app_annotations(base, app, *, prev_anns=None):
+    """Scan `<base>/<app>/annotations/*.pbtxt` and return `{cid: (path_str, stamp, ts, title, archived)}`."""
     result = {}
     ann_dir = base / app / 'annotations'
     try:
@@ -2577,8 +2581,13 @@ def _scan_single_app_annotations(base, app):
                 continue
         except OSError:
             continue
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        prev = (prev_anns or {}).get(cid)
+        if prev is not None and prev[0] == entry.path and prev[1] == stamp:
+            result[cid] = prev
+            continue
         ts, file_title, file_archived = _read_annotation_cached(entry.path, st)
-        result[cid] = (entry.path, ts, file_title, file_archived)
+        result[cid] = (entry.path, stamp, ts, file_title, file_archived)
     return result
 
 
@@ -2587,7 +2596,7 @@ def _scan_annotations(base):
     view_times = {}
     meta_by_cid = {}
     for app in APP_DIRS:
-        for cid, (_path, ts, file_title, file_archived) in _scan_single_app_annotations(base, app).items():
+        for cid, (_path, _stamp, ts, file_title, file_archived) in _scan_single_app_annotations(base, app).items():
             if isinstance(ts, (int, float)) and ts > view_times.get(cid, 0.0):
                 view_times[cid] = ts
             prev_title, prev_archived = meta_by_cid.get(cid, (None, False))
@@ -3086,6 +3095,7 @@ class AntigravityDiscoveryIndex:
         self.app_present = set()
         self.brain_dir_stamps = {}
         self.ann_dir_stamps = {}
+        self._ann_last_full_scan_at = {}
         self.brain_cids_by_app = {}
         self.app_transcripts = {}
         self.app_anns = {}
@@ -3110,7 +3120,7 @@ class AntigravityDiscoveryIndex:
             entry = self.app_anns.get(app, {}).get(cid)
             if entry is None:
                 continue
-            _, ts, title, archived = entry
+            _, _stamp, ts, title, archived = entry
             if isinstance(ts, (int, float)) and (view_ts is None or ts > view_ts):
                 view_ts = ts
             if ann_title is None and title is not None:
@@ -3151,6 +3161,7 @@ class AntigravityDiscoveryIndex:
         self.app_present = set()
         self.brain_dir_stamps = {}
         self.ann_dir_stamps = {}
+        self._ann_last_full_scan_at = {}
         self.brain_cids_by_app = {}
         self.app_transcripts = {}
         self.app_anns = {}
@@ -3178,6 +3189,7 @@ class AntigravityDiscoveryIndex:
             ann_dir = self.base / app / 'annotations'
             self.ann_dir_stamps[app] = _dir_mtime_ns(ann_dir)
             self.app_anns[app] = _scan_single_app_annotations(self.base, app) if self.ann_dir_stamps[app] is not None else {}
+            self._ann_last_full_scan_at[app] = time.monotonic()
 
             brain_dir = self.base / app / 'brain'
             self.brain_dir_stamps[app] = _dir_mtime_ns(brain_dir)
@@ -3352,11 +3364,13 @@ class AntigravityDiscoveryIndex:
         for app in APP_DIRS:
             ann_dir = self.base / app / 'annotations'
             cur_ann_mtime = _dir_mtime_ns(ann_dir)
-            if cur_ann_mtime != self.ann_dir_stamps.get(app):
+            if (cur_ann_mtime != self.ann_dir_stamps.get(app)
+                    and time.monotonic() - self._ann_last_full_scan_at.get(app, float("-inf")) >= _ANN_FULL_SCAN_MIN_INTERVAL):
+                self._ann_last_full_scan_at[app] = time.monotonic()
                 self.ann_dir_stamps[app] = cur_ann_mtime
                 ann_dir_scanned_apps.add(app)
                 prev_anns = self.app_anns.get(app, {})
-                new_anns = _scan_single_app_annotations(self.base, app) if cur_ann_mtime is not None else {}
+                new_anns = _scan_single_app_annotations(self.base, app, prev_anns=prev_anns) if cur_ann_mtime is not None else {}
                 for cid in prev_anns.keys() | new_anns.keys():
                     if prev_anns.get(cid) != new_anns.get(cid):
                         dir_delta_cids.add(cid)
@@ -3422,16 +3436,18 @@ class AntigravityDiscoveryIndex:
                 if app in ann_dir_scanned_apps:
                     continue
                 prev_entry = self.app_anns.get(app, {}).get(cid)
-                if prev_entry is None:
+                if prev_entry is None and cid not in (active_set | unread_set | drained_dirty | prev_running | changed_db_cids | dir_delta_cids):
                     continue
-                ann_path_str = prev_entry[0]
+                ann_path_str = prev_entry[0] if prev_entry is not None else str(self.base / app / "annotations" / f"{cid}.pbtxt")
                 try:
                     st_ann = os.lstat(ann_path_str)
                     if not stat.S_ISREG(st_ann.st_mode) or st_ann.st_size > 256 * 1024:
                         self.app_anns[app].pop(cid, None)
                     else:
-                        ts, file_title, file_archived = _read_annotation_cached(ann_path_str, st_ann)
-                        self.app_anns[app][cid] = (ann_path_str, ts, file_title, file_archived)
+                        stamp = (st_ann.st_ino, st_ann.st_mtime_ns, st_ann.st_size)
+                        if prev_entry is None or prev_entry[1] != stamp:
+                            ts, file_title, file_archived = _read_annotation_cached(ann_path_str, st_ann)
+                            self.app_anns.setdefault(app, {})[cid] = (ann_path_str, stamp, ts, file_title, file_archived)
                 except OSError:
                     self.app_anns[app].pop(cid, None)
             view_ts, ann_title, ann_archived = self._merge_ann_for_cid(cid)
@@ -3762,7 +3778,7 @@ def turn_metrics_summary(path):
     chosen = preferred_transcript(path)
     if chosen is None:
         return {}
-    key = str(chosen)
+    key = _cached_realpath(str(chosen))
     stamp = _path_stamp(chosen)
     if stamp is not None:
         with _lock:
@@ -4057,11 +4073,12 @@ def pending_desktop_question(path):
         st = resolved.stat()
     except OSError:
         return None
-    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    cache_key = str(resolved)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _lock:
         hit, cached = _lru_get(_desktop_question_cache, cache_key)
-        if hit:
-            return copy.deepcopy(cached) if cached is not None else None
+        if hit and cached[0] == stamp:
+            return copy.deepcopy(cached[1]) if cached[1] is not None else None
 
     tail_records = []
     for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
@@ -4076,7 +4093,7 @@ def pending_desktop_question(path):
     result = _find_pending_ask_question_record(tail_records)
 
     with _lock:
-        _lru_set(_desktop_question_cache, cache_key, copy.deepcopy(result) if result is not None else None, _DESKTOP_QUESTION_CACHE_MAX)
+        _lru_set(_desktop_question_cache, cache_key, (stamp, copy.deepcopy(result) if result is not None else None), _DESKTOP_QUESTION_CACHE_MAX)
     return result
 
 
@@ -4128,11 +4145,12 @@ def last_turn_is_board_followup(path):
         st = resolved.stat()
     except OSError:
         return False
-    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    cache_key = str(resolved)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _lock:
         hit, cached = _lru_get(_board_turn_cache, cache_key)
-        if hit:
-            return cached
+        if hit and cached[0] == stamp:
+            return cached[1]
     found = False
     for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
         records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
@@ -4162,7 +4180,7 @@ def last_turn_is_board_followup(path):
         if matched_user or offset == 0:
             break
     with _lock:
-        _lru_set(_board_turn_cache, cache_key, found, _BOARD_TURN_CACHE_MAX)
+        _lru_set(_board_turn_cache, cache_key, (stamp, found), _BOARD_TURN_CACHE_MAX)
     return found
 
 

@@ -7,9 +7,15 @@ from pathlib import Path
 import sqlite3
 import stat
 import threading
+import time
 from weakref import WeakSet
 
 MAX_CONNECTIONS_PER_THREAD = 6
+IDLE_TTL_SECONDS = 90.0
+MAX_TOTAL_IDLE_CONNECTIONS = 24
+READONLY_CACHE_SIZE_KIB = -512
+_EVICTED_TTL = 0
+_EVICTED_CAP = 0
 _LOCAL = threading.local()
 _LOCK = threading.Lock()
 _POOLS = WeakSet()
@@ -72,6 +78,8 @@ class _Entry:
     def __init__(self, key):
         self.key = key
         self.retired = False
+        self.last_used_at = 0.0
+        self.readonly = bool(key[1])
 
     def attach(self, identity, conn):
         self.identity = identity
@@ -80,6 +88,11 @@ class _Entry:
         self.text_factory = conn.text_factory
         self.busy_timeout = conn.execute('PRAGMA busy_timeout').fetchone()[0]
         self.reset_timeout = False
+        if self.readonly:
+            try:
+                conn.execute(f'PRAGMA cache_size={READONLY_CACHE_SIZE_KIB}').close()
+            except sqlite3.Error:
+                pass
         conn.set_authorizer(self.authorize)
 
     def authorize(self, action, arg1, arg2, database, _source):
@@ -199,6 +212,11 @@ class _PooledConnectionProxy:
             if entry.reset_timeout and not entry.retired:
                 if conn.execute('PRAGMA busy_timeout').fetchone()[0] != entry.busy_timeout:
                     conn.execute(f'PRAGMA busy_timeout={entry.busy_timeout}')
+            if not entry.retired:
+                try:
+                    conn.execute('PRAGMA shrink_memory').close()
+                except sqlite3.Error:
+                    pass
         except sqlite3.Error:
             entry.retired = True
         finally:
@@ -214,11 +232,13 @@ class _PooledConnectionProxy:
                 pool.closing.add(entry)
                 to_close.append((pool, entry))
             else:
+                entry.last_used_at = time.monotonic()
                 pool.idle[entry.key] = entry
                 while len(pool.idle) > self._limit:
                     evicted = pool.idle.popitem(last=False)[1]
                     pool.closing.add(evicted)
                     to_close.append((pool, evicted))
+            to_close.extend(_evict_idle_locked(time.monotonic()))
         _close_entries(to_close)
 
     def __del__(self):
@@ -239,6 +259,29 @@ def _close_entries(entries):
                 owner.closing.discard(entry)
 
 
+def _evict_idle_locked(now):
+    """Detach expired/oldest idle entries; caller closes them outside _LOCK."""
+    global _EVICTED_TTL, _EVICTED_CAP
+    to_close = []
+    idle = []
+    for pool in list(_POOLS):
+        for key, entry in list(pool.idle.items()):
+            if now - entry.last_used_at >= IDLE_TTL_SECONDS:
+                pool.idle.pop(key)
+                pool.closing.add(entry)
+                to_close.append((pool, entry))
+                _EVICTED_TTL += 1
+            else:
+                idle.append((entry.last_used_at, pool, entry))
+    idle.sort(key=lambda item: item[0])
+    for _, pool, entry in idle[:max(0, len(idle) - MAX_TOTAL_IDLE_CONNECTIONS)]:
+        pool.idle.pop(entry.key)
+        pool.closing.add(entry)
+        to_close.append((pool, entry))
+        _EVICTED_CAP += 1
+    return to_close
+
+
 def acquire_connection(path, *, readonly=False, mode_tag='default', open_fn,
                        max_per_thread=MAX_CONNECTIONS_PER_THREAD, validate=None):
     """Borrow a handle. open_fn must use autocommit and check_same_thread=False.
@@ -256,12 +299,14 @@ def acquire_connection(path, *, readonly=False, mode_tag='default', open_fn,
     limit = max(0, min(MAX_CONNECTIONS_PER_THREAD, max_per_thread))
     pool = getattr(_LOCAL, 'pool', None)
     with _LOCK:
+        to_close = _evict_idle_locked(time.monotonic())
         if pool is None:
             pool = _LOCAL.pool = _ThreadPool()
             _POOLS.add(pool)
         entry = pool.idle.pop(key, None)
         if entry is not None:
             pool.leased.add(entry)
+    _close_entries(to_close)
     if entry is not None:
         proxy = _PooledConnectionProxy(pool, entry, limit)
         if entry.identity == observed and limit:
@@ -352,7 +397,9 @@ def pool_stats():
         pools = list(_POOLS)
         result = {'threads': len(pools), 'idle': sum(len(p.idle) for p in pools),
                   'leased': sum(len(p.leased) for p in pools),
-                  'opening': sum(len(p.opening) for p in pools)}
+                  'opening': sum(len(p.opening) for p in pools),
+                  'max_total_idle': MAX_TOTAL_IDLE_CONNECTIONS, 'idle_ttl_seconds': IDLE_TTL_SECONDS,
+                  'evicted_ttl': _EVICTED_TTL, 'evicted_cap': _EVICTED_CAP}
     return result
 
 

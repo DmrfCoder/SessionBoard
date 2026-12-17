@@ -76,6 +76,10 @@ class CodexAdapter(HostAdapter):
     host_id = 'codex'
     display_name = 'Codex'
     endpoints = ('codex_app', 'codex_cli')
+    ENDPOINT_PERMISSION_TIERS = {
+        'codex_app': approval_policy.TIERS,
+        'codex_cli': approval_policy.TIERS,
+    }
     cli_binaries = ('codex',)
     app_bundles = ('ChatGPT.app', 'Codex.app')
     app_bundle_cli_relpaths = (
@@ -142,7 +146,7 @@ class CodexAdapter(HostAdapter):
                 endpoint='codex_app',
                 host=self.host_id,
                 display_name='Codex App',
-                permission_tiers=approval_policy.TIERS,
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['codex_app'],
                 supports_followup=True,
                 supports_new_session=True,
                 supports_stop=True,
@@ -159,7 +163,7 @@ class CodexAdapter(HostAdapter):
                 endpoint='codex_cli',
                 host=self.host_id,
                 display_name='Codex 命令行',
-                permission_tiers=approval_policy.TIERS,
+                permission_tiers=self.ENDPOINT_PERMISSION_TIERS['codex_cli'],
                 supports_followup=True,
                 supports_new_session=True,
                 supports_stop=True,

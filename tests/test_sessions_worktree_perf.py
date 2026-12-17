@@ -3,6 +3,7 @@ from contextlib import chdir
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -170,3 +171,91 @@ class WorktreeSnapshotPerformanceTest(unittest.TestCase):
                 self.assertEqual(actual[0]['worktree_wait']['launched_session_id'], 'session')
                 self.assertNotIn('payload', actual[0]['worktree_wait'])
         self.assertEqual(snapshot['repo_leases'], [lease])
+
+class WorktreeAnnotationDedupTest(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.store = WorktreeStore(self.base / 'data')
+        self.repo = self.base / 'repo'
+        self.repo.mkdir()
+        (self.repo / '.git').mkdir()
+        self.plain = self.base / 'plain'
+        self.plain.mkdir()
+        self.link = self.base / 'linked'
+        self.link.mkdir()
+        self.admin = self.base / 'admin'
+        self.admin.mkdir()
+        (self.admin / 'HEAD').write_text('ref: refs/heads/first\n')
+        (self.link / '.git').write_text('gitdir: ' + str(self.admin))
+        self.board = SimpleNamespace(worktree_store=self.store, lock=threading.RLock(),
+                                     sessions={}, followups={}, pending_cli_followups={})
+
+    def test_4000_rows_deduplicate_folders_and_refresh_linked_head(self):
+        for parent in (self.repo, self.plain):
+            (parent / 'sub').mkdir()
+        cwds = [self.repo, self.repo / 'sub', self.plain / 'sub', self.link]
+        tasks = [{'session_id': str(i), 'status': 'completed', 'cwd': str(cwds[i % 4])} for i in range(4000)]
+        self.board.sessions = {task['session_id']: task for task in tasks}
+        record = {'branch_name': 'first', 'managed_by_tower': False}
+        real_is_dir, real_is_file = Path.is_dir, Path.is_file
+        markers = []
+        def is_dir(path):
+            if path.name == '.git': markers.append(str(path))
+            return real_is_dir(path)
+        def is_file(path):
+            if path.name == '.git': markers.append(str(path))
+            return real_is_file(path)
+        def inspect(cwd, stamp, data_dir):
+            return dict(record, branch_name=(self.admin / 'HEAD').read_text().split('/')[-1].strip())
+        with patch.object(worktree, '_external_record', side_effect=inspect), patch.object(worktree, 'public_worktree', side_effect=lambda rec, **kw: rec), patch.object(worktree, 'apply_conflict_activity_guard', side_effect=lambda board, task, rec: task), patch.object(Path, 'is_dir', is_dir), patch.object(Path, 'is_file', is_file), patch.object(os.path, 'realpath', side_effect=AssertionError('cold realpath')):
+            worktree.annotate_sessions(self.board, tasks, readonly={}, snapshot=self.store.read_snapshot())
+        self.assertLess(len(markers), 40)
+        self.assertLessEqual(max(__import__('collections').Counter(markers).values()), 2)
+        self.assertEqual(tasks[3]['worktree']['branch_name'], 'first')
+        (self.admin / 'HEAD').write_text('ref: refs/heads/new-branch\n')
+        with patch.object(worktree, '_external_record', side_effect=inspect), patch.object(worktree, 'public_worktree', side_effect=lambda rec, **kw: rec), patch.object(worktree, 'apply_conflict_activity_guard', side_effect=lambda board, task, rec: task):
+            worktree.annotate_sessions(self.board, tasks, readonly={}, snapshot=self.store.read_snapshot())
+        self.assertEqual(tasks[3]['worktree']['branch_name'], 'new-branch')
+
+    def test_real_linked_worktree_branch_refresh_between_calls(self):
+        repo = self.base / 'real-repo'
+        repo.mkdir()
+        def git(cwd, *args):
+            return subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True)
+        git(repo, 'init', '-b', 'main')
+        git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            'commit', '--allow-empty', '-m', 'isolated fixture')
+        linked = self.base / 'real-linked'
+        git(repo, 'worktree', 'add', '-b', 'first', str(linked))
+        tasks = [{'session_id': 'external', 'status': 'completed', 'cwd': str(linked)}]
+        self.board.sessions = {'external': dict(tasks[0])}
+        worktree.annotate_sessions(self.board, tasks, readonly={}, snapshot=self.store.read_snapshot())
+        self.assertEqual(tasks[0]['worktree']['branch_name'], 'first')
+        self.assertFalse(tasks[0]['worktree']['managed_by_tower'])
+        git(linked, 'switch', '-c', 'next-branch')
+        worktree.annotate_sessions(self.board, tasks, readonly={}, snapshot=self.store.read_snapshot())
+        self.assertEqual(tasks[0]['worktree']['branch_name'], 'next-branch')
+
+    def test_main_concurrency_warning_keeps_two_active_peers(self):
+        tasks = [{'session_id': str(i), 'status': 'running', 'cwd': str(self.repo), 'title': str(i)} for i in range(2)]
+        self.board.sessions = {task['session_id']: task for task in tasks}
+        with patch.object(worktree.teams, 'root_for_worker_session', return_value=None), patch.object(worktree, '_inactive_main_team', return_value=False):
+            worktree.annotate_sessions(self.board, tasks, readonly={}, snapshot=self.store.read_snapshot())
+        for task in tasks:
+            self.assertEqual(task['main_concurrency_warning']['peer_count'], 1)
+            self.assertEqual(task['main_concurrency_warning']['repo_root'], str(self.repo))
+
+    def test_active_filter_skips_cold_copies_and_uses_team_snapshot(self):
+        from tatai.core import team_orchestrator
+        class ColdRow(dict):
+            def keys(self):
+                raise AssertionError('cold dict copy')
+        self.board.sessions = {str(i): ColdRow(status='completed') for i in range(4000)}
+        kinds = {'running': {'status': 'running'}, 'input': {'needs_input': True},
+                 'question': {'desktop_awaiting_question': True}, 'followup': {}, 'queued': {}, 'team': {}}
+        self.board.sessions.update({sid: dict(row, cwd=str(self.repo)) for sid, row in kinds.items()})
+        self.board.followups = {'followup': {'status': 'waiting_session'}}
+        self.board.pending_cli_followups = {'queued': [{}], 'bad': [None]}
+        with patch.object(team_orchestrator, 'active_team_run_ids', return_value=frozenset({'team'})), patch.object(team_orchestrator, 'is_team_run_active', side_effect=AssertionError('per-row lock')), patch.object(worktree.teams, 'root_for_worker_session', return_value=None), patch.object(worktree, '_inactive_main_team', return_value=False):
+            result = worktree._active_sessions(self.board, readonly={}, snapshot=self.store.read_snapshot())
+        self.assertEqual({peer['session_id'] for peer in result}, set(kinds))
