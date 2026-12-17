@@ -42,7 +42,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, review_guard, schedule_store, step_state_sensor, team_policy, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
@@ -5476,6 +5476,11 @@ def _execute_role_attempt(
             if restore_cleaned_worktree_cwd(board, root_sid, record=checkout):
                 cwd = checkout['repo_root']
             checkout = None
+    excluded_worktrees = ()
+    if checkout and checkout['managed_by_tower']:
+        main_root = os.path.realpath(checkout['repo_root'])
+        if main_root != os.path.realpath(cwd):
+            excluded_worktrees = (main_root,)
     if turn_read_only:
         role = dict(role, permission_mode='read_only')
         if root_req_id and root_req_id.startswith('workflow_'):
@@ -5765,10 +5770,18 @@ def _execute_role_attempt(
         snapshot_started_at = time.monotonic()
         before_repo_state = step_state_sensor.capture_step_repo_state(
             cwd, scope_paths=norm_scope_paths, instruction_text=instruction_text,
+            excluded_worktrees=excluded_worktrees,
         )
         local_scopes = _local_scope_paths(cwd, norm_scope_paths)
         before_files = _snapshot_workspace_files(cwd, scope_paths=local_scopes)
-        external_roots = resolve_external_scope_roots(cwd, norm_scope_paths)
+        external_scopes = [
+            scope for scope in norm_scope_paths
+            if not any(
+                Path(os.path.realpath(os.path.join(cwd, os.path.expanduser(scope)))).is_relative_to(root)
+                for root in excluded_worktrees
+            )
+        ]
+        external_roots = resolve_external_scope_roots(cwd, external_scopes)
         before_external = {
             root: _snapshot_workspace_files(root, scope_paths=scopes, external_scope=True)
             for root, scopes in external_roots.items()
@@ -6164,6 +6177,7 @@ def _execute_role_attempt(
         repo_diff = step_state_sensor.diff_step_repo_state(
             cwd, before_repo_state, scope_paths=norm_scope_paths, instruction_text=instruction_text,
             trajectory=trajectory, clean_reply=raw_reply, step_started_at=step_started_at,
+            excluded_worktrees=excluded_worktrees,
         )
         raw_diff = [
             *step_state_sensor.merge_raw_diff_with_commits(raw_diff, repo_diff['committed_files']),
@@ -6261,15 +6275,18 @@ def _execute_role_attempt(
     elif delegations:
         delegations = [item for item in delegations if not item[7].get('escalate')]
     frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
+    deferred_spec_seq = None
     if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
         if spec_text and not frontline:
-            teams.append_ledger_entry(
-                root_sid,
-                'spec',
-                spec_text,
-                role_id=role['id'],
-                meta={'turn_start_seq': turn_start_seq or state.get('turn_start_seq') or 0},
-            )
+            spec_turn_seq = turn_start_seq or state.get('turn_start_seq') or 0
+            if defer_terminal_commit and not delegations and teams.is_architect_coordinator(
+                team_cfg, role, is_coordinator=is_coordinator, effective_level=role.get('effective_level'),
+            ):
+                deferred_spec_seq = spec_turn_seq
+            else:
+                teams.append_ledger_entry(
+                    root_sid, 'spec', spec_text, role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
+                )
         teams.upsert_acceptance_items(
             root_sid,
             teams.parse_acceptance_directives(reply_without_spec, include_meta=True),
@@ -6413,6 +6430,7 @@ def _execute_role_attempt(
         'raw_reply': raw_reply,
         'clean_reply': teams.clean_display_reply(raw_without_spec),
         'spec_text': spec_text,
+        **({'deferred_spec_seq': deferred_spec_seq} if deferred_spec_seq is not None else {}),
         'design_confirm_requested': bool(design_confirm_requested and is_coordinator),
         'design_confirm_summary': design_confirm_summary,
         'changed_files': changed_files,
@@ -6507,6 +6525,10 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             cleaned = teams._strip_mermaid_fences(clean_reply)
             if cleaned != clean_reply:
                 reply = cleaned
+    if (spec_turn_seq := result.pop('deferred_spec_seq', None)) is not None:
+        teams.append_ledger_entry(
+            root_sid, 'spec', result['spec_text'], role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
+        )
     seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
     if clear_active_worker:
         teams.update_team_state(
@@ -6589,6 +6611,7 @@ def _record_harness_pause_checkpoint(
     dynamic_convergence_state=None,
     dynamic_wave_budget_charged=False,
     dynamic_probe_rejections=0,
+    proposal_review_rejects=0,
     dynamic_handoff_logged=False,
     escalated_to_coordinator=False,
     pending_escalation_takeover=False,
@@ -6644,6 +6667,7 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_convergence_state': dynamic_convergence_state} if dynamic_convergence_state is not None else {}),
         **({'dynamic_wave_budget_charged': True} if dynamic_wave_budget_charged else {}),
         **({'dynamic_probe_rejections': dynamic_probe_rejections} if dynamic_probe_rejections else {}),
+        **({'proposal_review_rejects': proposal_review_rejects} if proposal_review_rejects else {}),
         'dynamic_handoff_logged': bool(dynamic_handoff_logged),
         **({'pending_coordinator_summary': True} if pending_coordinator_summary else {}),
         **({
@@ -10001,7 +10025,9 @@ def _maybe_schedule_async_code_review(
             if _accepts_kwarg(async_code_review.schedule_async_code_review, 'check_patch_workarounds'):
                 async_kw['check_patch_workarounds'] = True
             if _accepts_kwarg(async_code_review.schedule_async_code_review, 'architect_spec'):
-                async_kw['architect_spec'] = teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
+                async_kw['architect_spec'] = (
+                    closing_result.get('spec_text') or teams.latest_turn_spec(root_sid, after_seq=turn_start_seq) or ''
+                )
         async_code_review.schedule_async_code_review(
             board,
             root_sid,
@@ -10105,6 +10131,8 @@ def _run_dynamic_flow(
     pending_coordinator_summary = bool((frame or {}).get('pending_coordinator_summary'))
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
     architect_feedback = dict((frame or {}).get('architect_feedback') or {})
+    proposal_review_rejects = _safe_nonneg_int((frame or {}).get('proposal_review_rejects'))
+    proposal_review_cfg = proposal_review.normalize_proposal_review_config(team_cfg)
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
     stage_duration_notified_windows = _safe_nonneg_int((frame or {}).get('stage_duration_notified_windows'))
@@ -10248,17 +10276,23 @@ def _run_dynamic_flow(
     def observe_completed_wave(steps):
         nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
         if architect_active:
+            researched = False
             for step_role, _, _, result, _ in steps:
                 meta = result.get('reply_meta') or {}
                 status, _ = _step_status_and_progress(result.get('raw_reply') or result.get('clean_reply') or '', meta)
-                step_mode = meta.get('action_mode') or step_role.get('action_mode')
+                step_mode = teams.normalize_action_mode(meta.get('action_mode') or step_role.get('action_mode'))
                 changed_files = _step_changed_files(result)
-                real_code_changed = bool(team_policy.real_code_files_for_async_review(changed_files))
-                if real_code_changed or (step_mode == 'code' and not changed_files):
+                real_files = team_policy.real_code_files_for_async_review(changed_files)
+                local_changed = any(not _external_path(gate_cwd, path) for path in real_files)
+                if step_mode not in {'research', 'review'} and local_changed:
                     architect_feedback['has_code_changes'] = True
+                if step_mode == 'research' or (step_mode == 'ops' and not real_files):
+                    researched = True
                 if (meta.get('worker_error') or status in {'failed', 'blocked'}
                         or (result.get('verdict') or meta.get('verdict')) == 'REVISE'):
                     architect_feedback['has_failure'] = True
+            if researched and not architect_feedback.get('has_failure'):
+                architect_feedback['has_readonly_research'] = True
         numbered_steps = [
             (role, brief, dict(
                 dispatch, wave_number=total_hops,
@@ -10281,7 +10315,13 @@ def _run_dynamic_flow(
 
     with board.lock:
         gate_cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
+    from tatai.web.handlers.worktree import bound_worktree
+
+    checkout = bound_worktree(board, root_sid)
+    if checkout and checkout['managed_by_tower']:
+        gate_cwd = checkout['worktree_path']
     turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
+    _, proposal_user_text = teams.parse_user_mention(turn_user_text or instruction_text, roles_by_id.values())
     raw_dg = frame if (isinstance(frame, dict) and any(
         k in frame for k in (
             'turn_commitment', 'design_confirmation_required',
@@ -10316,6 +10356,7 @@ def _run_dynamic_flow(
             'dynamic_wave_budget_charged': wave_budget_charged,
             **({'dynamic_architect_feedback': dict(architect_feedback)} if architect_feedback else {}),
             'dynamic_probe_rejections': probe_rejections,
+            **({'proposal_review_rejects': proposal_review_rejects} if proposal_review_rejects else {}),
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
             'stage_duration_notified_windows': stage_duration_notified_windows,
@@ -10389,6 +10430,73 @@ def _run_dynamic_flow(
     probe_followup_images = []
     probe_mid_turn_prompts = []
     res = None
+
+    def save_coordinator_checkpoint(prompt, *, closing):
+        _save_inflight_checkpoint(root_sid, {
+            'dynamic_resume_role_id': current_role['id'],
+            'dynamic_coordinator_role_id': None,
+            'dynamic_remaining_delegations': [],
+            'dynamic_feedback_blocks': [],
+            **checkpoint_progress(),
+            'pending_coordinator_summary': closing,
+            'escalated_to_coordinator': escalated_to_coordinator,
+            'pending_escalation_takeover': pending_escalation_takeover,
+            'pending_instruction': prompt,
+            'user_goal': user_goal,
+            'role_mandates': role_mandates or {},
+        }, state_lock=state_lock)
+
+    def review_proposal_draft(result):
+        if not architect_active or result['seq'] is not None:
+            return None, ''
+        draft = result.get('raw_reply') or result.get('clean_reply') or ''
+        should_review, trigger = proposal_review.should_review_proposal(
+            is_architect=True, turn_read_only=bool(initial_state.get('turn_read_only')),
+            has_code_changes=bool(team_policy.real_code_files_for_async_review(turn_written_files)),
+            turn_committed=bool(result.get('commit_deltas')), draft=draft,
+            turn_user_text=proposal_user_text, user_goal=user_goal,
+            design_confirm_requested=bool(result.get('design_confirm_requested')),
+            has_spec=bool(result.get('spec_text')), review_cfg=proposal_review_cfg,
+            round_number=proposal_review_rejects + 1,
+        )
+        # Only candidate proposals need an additional Git read.
+        if not should_review or (turn_start_head and _git_head_sha(gate_cwd) != turn_start_head):
+            return None, ''
+        receipts = _turn_receipt_entries(root_sid, turn_start_seq, current_role['id'])
+        if any((entry.get('meta') or {}).get('commit_deltas') for entry in receipts):
+            return None, ''
+        meta = result['reply_meta']
+        channels, models = _get_session_aiden_degradation(root_sid)
+        teams.update_team_state(root_sid, phase_label='方案前提自检中')
+        board.bump_event_seq()
+        started = time.monotonic()
+        try:
+            target = proposal_review.resolve_proposal_review_target(
+                team_cfg, gate_cwd, coordinator_model=meta.get('model') or current_role.get('model'),
+                coordinator_host=meta.get('aiden_gemini_origin_host') or meta.get('host') or current_role.get('host'),
+                session_aiden_degraded='aiden_codex' in channels, exclude_aiden_models=models,
+            )
+            review = proposal_review.evaluate_proposal(
+                target, gate_cwd, turn_user_text=proposal_user_text, user_goal=user_goal,
+                evidence_excerpts=(
+                    f"@{entry['role_id']} {teams.clean_display_reply(entry['text'])[:1200]}"
+                    for entry in reversed(receipts) if entry.get('text')
+                ),
+                draft=draft, timeout=proposal_review_cfg['timeout'], stop_event=stop_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception:
+            _LOG.warning('Proposal review failed open for %s', root_sid, exc_info=True)
+            review = {
+                'status': 'error', 'verdict': 'PASS', 'issue_categories': [],
+                'duration_ms': round((time.monotonic() - started) * 1000),
+            }
+        finally:
+            teams.update_team_state(root_sid, phase_label=None)
+            board.bump_event_seq()
+        _check_step_cancellation(stop_event)
+        return review, trigger
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
         guard = _MidTurnInjectionGuard()
@@ -10779,29 +10887,21 @@ def _run_dynamic_flow(
                 exec_role = dict(exec_role, permission_mode='read_only')
             elif coordinator_delegate_only:
                 exec_role = dict(exec_role, coordinator_delegate_only=True)
-            _save_inflight_checkpoint(root_sid, {
-                'dynamic_resume_role_id': current_role['id'],
-                'dynamic_coordinator_role_id': None,
-                'dynamic_remaining_delegations': [],
-                'dynamic_feedback_blocks': [],
-                **checkpoint_progress(),
-                'pending_coordinator_summary': closing_step,
-                'escalated_to_coordinator': escalated_to_coordinator,
-                'pending_escalation_takeover': pending_escalation_takeover,
-                'pending_instruction': current_prompt,
-                'user_goal': user_goal,
-                'role_mandates': role_mandates or {},
-            }, state_lock=state_lock)
+            save_coordinator_checkpoint(current_prompt, closing=closing_step)
             coord_attach = _pop_resume_worker_attach(resume_worker_attaches, current_role['id'])
             coordinator_images = image_paths if first_step else probe_followup_images or None
             probe_followup_images = []
             consumed_probe_mid_turn_prompts, probe_mid_turn_prompts = probe_mid_turn_prompts, []
             coord_t0 = time.monotonic()
             allow_probe = probe_rejections < _PROBE_REJECTION_LIMIT
+            step_prompt = current_prompt
+            if (architect_active and first_step and not closing_step and not pending_escalation_takeover
+                    and proposal_review.has_proposal_request_signal(proposal_user_text)):
+                step_prompt += '\n\n' + teams.architect_first_principles_nudge('proposal_entry')
             try:
                 res = execute_coordinator(
                     exec_role,
-                    current_prompt,
+                    step_prompt,
                     image_paths=coordinator_images,
                     allow_delegation=can_del,
                     dynamic_controller=True,
@@ -11069,6 +11169,37 @@ def _run_dynamic_flow(
                     pending_coordinator_summary = True
                     step_harness_override = active_override
                     continue
+                review, trigger = review_proposal_draft(res)
+                if review is not None:
+                    rework = (
+                        proposal_review.build_proposal_rework_instruction(review)
+                        if review['verdict'] == 'REJECT' and proposal_review_rejects < proposal_review_cfg['max_rejections']
+                        and budget_hops < hop_budget and not _stage_budget_reached()
+                        else ''
+                    )
+                    review_meta = {
+                        key: review.get(key) for key in (
+                            'status', 'verdict', 'issue_categories', 'duration_ms',
+                            'reviewer_host', 'reviewer_model', 'reviewer_family',
+                        )
+                    } | {
+                        'trigger_reason': trigger, 'rework_triggered': bool(rework), 'round': proposal_review_rejects + 1,
+                    }
+                    res['reply_meta']['proposal_review'] = review_meta
+                    if rework:
+                        proposal_review_rejects += 1
+                        budget_hops += 1
+                        pending_coordinator_summary = True
+                        current_prompt = rework
+                        save_coordinator_checkpoint(current_prompt, closing=True)
+                        teams.update_team_state(root_sid, budget_hop_count=budget_hops)
+                    teams.append_ledger_entry(
+                        root_sid, 'system', '方案前提质检已退回修订。' if rework else '方案前提质检结束。',
+                        role_id=current_role['id'], meta={'kind': 'proposal_review', **review_meta},
+                    )
+                    board.bump_event_seq()
+                    if rework:
+                        continue
                 if (design_gate_active or res.get('design_confirm_requested')) and not turn_written_files:
                     if (
                         res['seq'] is None
@@ -13071,6 +13202,7 @@ def start_team_turn(
                     'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
                     'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                     'review_history': dict(cp.get('dynamic_review_history') or {}),
+                    'proposal_review_rejects': _safe_nonneg_int(cp.get('proposal_review_rejects')),
                     'turn_start_head': cp.get('turn_start_head') or '',
                     **fresh_design_state,
                 }
@@ -13186,6 +13318,7 @@ def start_team_turn(
                         'wave_budget_charged': bool(cp.get('dynamic_wave_budget_charged') or legacy_wave_charged),
                         'probe_rejections': _safe_nonneg_int(cp.get('dynamic_probe_rejections')),
                         'architect_feedback': dict(cp.get('dynamic_architect_feedback') or {}),
+                        'proposal_review_rejects': _safe_nonneg_int(cp.get('proposal_review_rejects')),
                         'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
                         'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
