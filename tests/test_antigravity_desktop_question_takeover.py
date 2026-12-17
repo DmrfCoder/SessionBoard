@@ -640,6 +640,7 @@ class InactiveTeamDesktopQuestionResumeTests(unittest.TestCase):
                     status, result = self.answer(root, card['id'])
                 self.assertEqual(status, 200, result)
                 dispatch.assert_called_once()
+                self.assertNotIn('<tower-visual-guidance>', dispatch.call_args.args[2]['raw_prompt'])
                 self.assertEqual(captured_resume.get('root_sid'), root)
                 kwargs = captured_resume['kwargs']
                 self.assertTrue(kwargs['resume_checkpoint'])

@@ -26,6 +26,7 @@ import unicodedata
 import uuid
 
 from tatai import paths
+from tatai.core import prompts
 from tatai.core.probe_wait import probe_limits
 from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.wal_keeper import (
@@ -6344,21 +6345,8 @@ _CODE_TARGETED_VERIFY_RULE = (
 
 
 def _worker_visual_guidance(role_spec):
-    model = (role_spec.get('model') or '').strip().lower().rsplit('/', 1)[-1]
-    host = (role_spec.get('host') or '').strip().lower()
-    family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
-    name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
-    preference = {
-        'gemini': '优先用 `html-visual`。',
-        'claude': '优先用 `html-visual` 或精排 `svg`。',
-    }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
-    return (
-        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
-        '简单文字或列表能说清时不必强画。'
-        + preference
-        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
-        '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
-    )
+    return prompts.visual_guidance_text(host=role_spec.get('host'), model=role_spec.get('model'))
+
 
 
 def build_worker_prompt_with_delta(

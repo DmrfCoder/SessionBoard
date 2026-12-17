@@ -34,7 +34,9 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
-from tatai.core.prompts import append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language
+from tatai.core.prompts import (
+    append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language, with_visual_guidance,
+)
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
@@ -445,11 +447,9 @@ class AntigravityHandlers:
             lines.append(f'- {qtext}：{ans}')
             desktop_answers[qtext] = ans
         clean_reply = '\n'.join(lines)
-        raw_prompt = with_reply_language(clean_reply)
         request_id = payload.get('client_request_id')
         if not isinstance(request_id, str) or not antigravity_queue.REQUEST_ID.fullmatch(request_id):
             request_id = 'ans_' + uuid.uuid4().hex[:16]
-        envelope = antigravity_queue.delivery_text(raw_prompt, request_id)
         now = time.time()
         step_index = pending_q['step_index']
         qid = f'desktop-{step_index}'
@@ -475,6 +475,10 @@ class AntigravityHandlers:
         team_root_sid = _teams.root_for_worker_session(session_id) or (
             session_id if _teams.is_team_session(session_id) else None
         )
+        raw_prompt = with_reply_language(clean_reply)
+        if not (team_root_sid or task.get('is_team_worker')):
+            raw_prompt = with_visual_guidance(raw_prompt, host='antigravity', model=task.get('model'))
+        envelope = antigravity_queue.delivery_text(raw_prompt, request_id)
         pre_baseline_count = 0
         if team_root_sid:
             try:

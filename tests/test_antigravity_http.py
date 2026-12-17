@@ -981,6 +981,7 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual([x['request_id'] for x in healed], ['req_img_queue_001'])
         self.assertTrue(all(isinstance(p, Path) for p in healed[0].get('image_paths') or []))
         self.assertIn(img_id, healed[0].get('prompt') or '')
+        self.assertEqual(healed[0]['raw_prompt'].count('<tower-visual-guidance>'), 1)
 
         # 2) Restore from runtime_kv JSON must also hydrate image_paths back to Path and allow editing
         with self.board.lock:
@@ -1120,6 +1121,8 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertTrue(a_body.get('resolved'))
             self.assertEqual(dispatched_sidecar, [])
             self.assertEqual(len(dispatched_cli), 1)
+            self.assertEqual(dispatched_cli[0][1]['prompt'].count('<tower-visual-guidance>'), 1)
+            self.assertIn('优先用 `html-visual`。', dispatched_cli[0][1]['prompt'])
             self.assertIn('立即部署', dispatched_cli[0][1]['clean_prompt'])
             with self.board.lock:
                 self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)

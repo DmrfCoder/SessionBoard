@@ -13,7 +13,7 @@ from claude_followups import Waits
 import trae_hook_dispatch
 
 from tatai.core import dispatch, hook_bridge, hook_protocol, schedule_engine, team_orchestrator
-from tatai.core.prompts import with_reply_language
+from tatai.core.prompts import quoted_followup, with_reply_language, with_visual_guidance
 from tatai.web.handlers import followups, worktree
 
 SID = '53eac0f8-7e7a-4d3f-9c5d-7a4feeea35a3'
@@ -136,6 +136,18 @@ class DispatchIntentTests(unittest.TestCase):
             self.board, {'provider': 'codex', 'source': 'desktop_native'}, host_root=SID, raw_prompt_text=prompt,
         )
         self.assertEqual(value['resolution'], 'host_native')
+
+    def test_followup_fallback_unwraps_visual_guidance_without_dispatch_registry(self):
+        quote = {'role': 'assistant', 'text': '上轮结论'}
+        question = quoted_followup('继续验证', quote)
+        for raw in (with_visual_guidance(with_reply_language(question)),
+                    with_reply_language(with_visual_guidance(question))):
+            with self.subTest(raw=raw):
+                intent, record = hook_protocol.resolve_user_input(self.board, {}, host_root=SID, raw_prompt_text=raw)
+                self.assertIsNone(record)
+                self.assertEqual(intent['text'], '继续验证')
+                self.assertTrue(intent['quote_present'])
+                self.assertEqual(intent['resolution'], 'tower_unwrap')
 
     def test_team_entry_and_internal_step_send_distinct_intents(self):
         hook_protocol.register_dispatch_intent(
