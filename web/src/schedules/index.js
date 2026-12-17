@@ -179,7 +179,11 @@ export function createSchedules({
       node('summary', {text: `另有 ${ids.length - 4} 个`}),
       group(...ids.slice(4).map(id => watchTag(id))),
     ) : null;
-    const excerpt = (watch.status !== 'active' && meta.paused_reason) || meta.last_check_excerpt;
+    const excerpt = watch.status === 'paused_error'
+      ? watch.last_error || meta.paused_reason || meta.last_check_excerpt
+      : watch.status === 'active' && (watch.consecutive_failures || 0) > 0 && watch.last_error
+        ? `探针异常（连续 ${watch.consecutive_failures} 次）：${watch.last_error}`
+        : (watch.status !== 'active' && meta.paused_reason) || meta.last_check_excerpt;
     return node('div', {className: 'async-watch-info'},
       ids.length ? group(...ids.slice(0, 4).map(id => watchTag(id)), extraIds) : null,
       node('p', {className: 'async-watch-progress', title: watch.mode === 'predicate' || watch.interval_seconds > 0
@@ -209,6 +213,7 @@ export function createSchedules({
     const deadlines = [];
     container.replaceChildren(...watches.map(watch => {
       const active = watch.status === 'active';
+      const errored = watch.status === 'paused_error';
       const message = node('p', {className: 'async-watch-error', attrs: {role: 'alert'}});
       const actions = group();
       const mutationButtons = [];
@@ -244,10 +249,10 @@ export function createSchedules({
           sessionId: watch.root_run_id ? undefined : task.session_id,
         }), 'secondary', {text: '查看链路'}),
       );
-      return node('article', {className: 'detail-watch-card'},
+      return node('article', {className: 'detail-watch-card', dataset: errored ? {tone: 'error'} : {}},
         group(node('strong', {text: watch.name}),
           watchTag(watch.mode === 'predicate' ? '条件守望' : '定时复查'),
-          watchTag(active ? '守望中' : '已暂停', active ? 'watching' : 'paused'),
+          watchTag(errored ? '探针异常' : active ? '守望中' : '已暂停', errored ? 'error' : active ? 'watching' : 'paused'),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, {showCadence: true}),
         actions, message,

@@ -1,5 +1,6 @@
 """SQLite task and run ledger for Tower-native schedules."""
 
+import ast
 from contextlib import closing, contextmanager
 from datetime import datetime
 import errno
@@ -11,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import subprocess
 import threading
 import time
 
@@ -186,6 +188,60 @@ def _script_bytes(content):
     if len(data) > _MAX_SCRIPT_SIZE:
         raise ScheduleValidationError('脚本大小不得超过 128 KB')
     return data
+
+
+def _validate_script(content, script_type, *, is_watch):
+    data = _script_bytes(content)
+    if script_type == 'sh':
+        try:
+            result = subprocess.run(['/bin/sh', '-n'], input=data, capture_output=True, timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise ScheduleValidationError('Shell 脚本语法检查超时') from exc
+        if result.returncode:
+            detail = result.stderr.decode('utf-8', errors='replace').strip()[:400]
+            raise ScheduleValidationError(f'Shell 脚本语法错误：{detail or result.returncode}')
+        return
+    try:
+        compile(content, 'check.py', 'exec')
+        if is_watch:
+            tree = ast.parse(content, filename='check.py')
+    except SyntaxError as exc:
+        raise ScheduleValidationError(f'Python 脚本语法错误（第 {exc.lineno} 行）：{exc.msg}') from exc
+    except RecursionError as exc:
+        raise ScheduleValidationError('Python 脚本语法嵌套过深') from exc
+    if not is_watch:
+        return
+
+    nodes = list(ast.walk(tree))
+    modules, calls, pipes = {'subprocess'}, set(), {'PIPE'}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'subprocess')
+        elif isinstance(node, ast.ImportFrom) and node.module == 'subprocess' and not node.level:
+            calls.update(alias.asname or alias.name for alias in node.names if alias.name in {'run', 'Popen'})
+            pipes.update(alias.asname or alias.name for alias in node.names if alias.name == 'PIPE')
+
+    def subprocess_attr(node, names):
+        return (isinstance(node, ast.Attribute) and node.attr in names
+                and isinstance(node.value, ast.Name) and node.value.id in modules)
+
+    def captures_stderr(keyword):
+        value = keyword.value
+        return (keyword.arg == 'capture_output' and isinstance(value, ast.Constant) and value.value is True
+                or keyword.arg == 'stderr' and (
+                    isinstance(value, ast.Name) and value.id in pipes or subprocess_attr(value, {'PIPE'})
+                ))
+
+    discards = {node.value for node in nodes if isinstance(node, ast.Expr)}
+    if any((isinstance(node, ast.Attribute) and node.attr == 'stderr' and isinstance(node.ctx, ast.Load))
+           or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == 'communicate' and node not in discards) for node in nodes):
+        return
+    if any(isinstance(node, ast.Call)
+           and (subprocess_attr(node.func, {'run', 'Popen'})
+                or isinstance(node.func, ast.Name) and node.func.id in calls)
+           and any(captures_stderr(keyword) for keyword in node.keywords) for node in nodes):
+        raise ScheduleValidationError('异步守望捕获了子进程 stderr，请读取并透传 stderr，或通过 communicate() 接收后输出')
 
 
 def _target_config(kind, value):
@@ -377,9 +433,10 @@ def _validate_payload(payload, *, is_update, existing, now):
     if content is not None:
         if target_kind != 'script_check':
             raise ScheduleValidationError('仅脚本巡检任务可托管脚本内容')
-        _script_bytes(content)
         data['script_content'] = content
     data['target_config'] = _target_config(target_kind, config)
+    if content is not None:
+        _validate_script(content, data['target_config']['script_type'], is_watch=is_watch)
     if is_watch:
         if target_kind == 'script_check' and (data['target_config'].get('escalate_target') or {}).get(
                 'target_kind') != 'session_followup':
@@ -703,7 +760,7 @@ def _prepare_watch(conn, fields, job_id, now):
     _check_watch_capacity(conn, fields, job_id)
 
 
-def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None):
+def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt=''):
     now = _now(now)
     fields = _validate_payload(payload, is_update=False, existing=None, now=now)
     content = fields.pop('script_content', None)
@@ -736,6 +793,8 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None):
                     if parent_job_id or parent_run_id:
                         meta.update(parent_job_id=parent_job_id, parent_run_id=parent_run_id)
                     fields['watch_meta'] = _watch_metadata(meta, existing['watch_meta'])
+                    if preflight_excerpt:
+                        fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
                     existing_id = existing['job_id']
                     fields.pop('job_id')
                     _prepare_watch(conn, fields, existing_id, now)
@@ -749,6 +808,8 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None):
                     if content is not None:
                         write_managed_script(existing_id, fields['target_config']['script_type'], content)
                     return _find_job(conn, existing_id)
+                if preflight_excerpt:
+                    fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
                 _prepare_watch(conn, fields, job_id, now)
             fields['next_run_at'] = _initial_slot(fields, now)
             _insert(conn, 'schedule_jobs', _stored_job_fields(fields))
@@ -800,11 +861,13 @@ def list_jobs(*, session_id=None, status=None, job_kind=None, root_run_id=None):
     )]
 
 
-def update_job(job_id, payload, *, now=None):
+def update_job(job_id, payload, *, now=None, preflight_excerpt='', expected_updated_at=None):
     _check_job_id(job_id)
     now = _now(now)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id)
+        if expected_updated_at is not None and job['updated_at'] != expected_updated_at:
+            raise ScheduleValidationError('预检期间定时任务已变更，请重试', status=409)
         fields = _validate_payload(payload, is_update=True, existing=job, now=now)
         content = fields.pop('script_content', None)
         is_watch = job['job_kind'] == 'async_watch'
@@ -819,6 +882,8 @@ def update_job(job_id, payload, *, now=None):
             if fields['enabled']:
                 _prepare_watch(conn, fields, job_id, now)
             fields['max_wakeups'] = job['max_wakeups']
+            if preflight_excerpt:
+                fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
         timing = ('schedule_kind', 'run_at', 'cron_expr', 'interval_seconds', 'timezone', 'quiet_hours')
         rescheduled = any(fields[field] != job[field] for field in timing)
         rearmed_once = fields['schedule_kind'] != 'once' or fields['run_at'] != job['run_at']
@@ -988,9 +1053,17 @@ def record_watch_check(job_id, *, checked_at, excerpt=''):
         return dict(job, updated_at=checked_at)
 
 
-def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, run_id=None, trigger=None):
+def _probe_pause_fields(job, error, paused_by='probe_error'):
+    meta = dict(job['watch_meta'], paused_by=paused_by, paused_reason=error, paused_by_user_at=None)
+    return {'status': 'paused_error', 'enabled': False, 'next_run_at': None, 'last_error': error,
+            'watch_meta_json': json.dumps(meta, ensure_ascii=False)}
+
+
+def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, run_id=None, trigger=None,
+                         terminal_status='completed', paused_by=None):
     """Atomically spend chain budget and persist the callback intent, when running under the engine."""
     _check_job_id(job_id)
+    _choose(terminal_status, ('completed', 'paused_error'), 'terminal_status')
     now = _now(now)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id, required=False)
@@ -1003,10 +1076,15 @@ def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, r
         chain = _chain(conn, job['root_run_id'])
         exhausted = chain['remaining_wakeups'] <= 0
         changes = {'updated_at': now, 'last_error': final_error}
-        if complete or exhausted:
+        if terminal_status == 'paused_error':
+            changes.update(_probe_pause_fields(job, final_error, paused_by or 'probe_error'))
+            if not exhausted:
+                changes['consecutive_failures'] = job['consecutive_failures'] + 1
+        elif complete or exhausted:
             changes.update(status='completed', enabled=False, next_run_at=None)
         if exhausted:
-            changes['last_error'] = '异步守望因果链的唤醒预算已耗尽'
+            if terminal_status != 'paused_error':
+                changes['last_error'] = '异步守望因果链的唤醒预算已耗尽'
             _update(conn, 'schedule_jobs', 'job_id', job_id, changes)
             return None
         changes['wakeup_count'] = job['wakeup_count'] + 1
@@ -1015,10 +1093,9 @@ def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, r
         _update(conn, 'schedule_jobs', 'job_id', job_id, changes)
         if run_id is not None:
             _update(conn, 'schedule_runs', 'run_id', run_id, {
-                'watch_trigger': trigger, 'triggered_condition': True,
+                'watch_trigger': trigger, 'triggered_condition': trigger != 'probe_error',
             })
-        job.update(changes, chain_wakeups=count, remaining_wakeups=chain['max_wakeups'] - count)
-        return job
+        return dict(_find_job(conn, job_id), chain_wakeups=count, remaining_wakeups=chain['max_wakeups'] - count)
 
 
 def _scheduled_key(job_id, scheduled_for):
@@ -1043,17 +1120,28 @@ def _record_terminal(conn, job, run, now):
         changes.pop('last_run_at')
         changes.pop('last_run_status')
     status = run['status']
+    is_watch = job['job_kind'] == 'async_watch'
     auto_paused = False
-    if status == 'failed':
+    if is_watch and run['watch_trigger'] == 'probe_error':
+        # The callback intent already persisted the probe's failure and circuit breaker.
+        auto_paused = job['status'] == 'paused_error'
+    elif status == 'failed':
         failures = job['consecutive_failures'] + 1
         changes.update(consecutive_failures=failures, last_error=run['error'])
-        if job['job_kind'] == 'schedule' and failures >= job['max_consecutive_failures']:
-            auto_paused = job['status'] != 'paused_error'
-            changes.update(status='paused_error', enabled=False)
+        if failures >= job['max_consecutive_failures']:
+            if not is_watch:
+                auto_paused = job['status'] != 'paused_error'
+                changes.update(status='paused_error', enabled=False)
+            elif job['status'] == 'active':
+                auto_paused = True
+                changes.update(_probe_pause_fields(job, run['error']))
+            elif job['status'] == 'paused_error' and job['watch_meta'].get('paused_by') == 'probe_error':
+                # An exhausted chain has no callback, but the failing probe still gets an error notice.
+                auto_paused = failures == job['max_consecutive_failures']
     elif status in ('succeeded', 'triggered'):
         changes.update(consecutive_failures=0, last_error=None)
-    if job['job_kind'] == 'async_watch':
-        if job['status'] == 'active' and job['next_run_at'] is None:
+    if is_watch:
+        if changes.get('status', job['status']) == 'active' and job['next_run_at'] is None:
             changes.update(status='completed', enabled=False)
     elif (run['trigger_source'] != 'manual' and job['schedule_kind'] == 'once' and job['next_run_at'] is None
             and changes.get('status', job['status']) != 'paused_error'):

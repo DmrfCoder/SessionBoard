@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 import tempfile
@@ -228,6 +229,37 @@ class CliTurnRunnerTests(unittest.TestCase):
 
 
 class ReadOnlyShellTests(unittest.TestCase):
+    def test_schedule_query_allowlist_checks_script_location_and_literal_query_arguments(self):
+        script = shlex.quote(str(ROOT / 'scripts' / 'tower_schedule.py'))
+        plugin = ROOT / 'plugins' / 'session-board-claude' / 'scripts'
+        wrapper = shlex.quote(str(plugin / 'run-python.sh'))
+        installed_script = shlex.quote(str(plugin / 'tower_schedule.py'))
+        prefix = f'python3 -B {script}'
+        valid = (
+            f'{prefix} list --job-kind async_watch --format=json',
+            f'{prefix} get sched_0123456789ab --limit 3',
+            f'{prefix} runs --limit=10',
+            f'{prefix} preview --cron "0 * * * *" --count 3',
+            f'/bin/sh {wrapper} -B {installed_script} list',
+            'python3 scripts/tower_schedule.py list',
+        )
+        invalid = (
+            *(f'{prefix} {verb}' for verb in ('create', 'watch', 'update', 'pause', 'resume', 'delete', 'run-now')),
+            f'{prefix} preview --json-file config.json',
+            f'{prefix} preview --json-f=config.json',
+            f'{prefix} list >/dev/null', f'{prefix} list 2>&1', f'{prefix} list </dev/null',
+            f'{prefix} list --status "$(date)"', f'{prefix} list --status *',
+            f'{prefix} list --port 12345',
+            'python3 /tmp/tower_schedule.py list',
+            f'/bin/sh /tmp/run-python.sh {installed_script} list',
+            f'/bin/sh {wrapper} -B {script} list',
+            'cd /tmp && python3 scripts/tower_schedule.py list',
+        )
+        for expected, commands in ((True, valid), (False, invalid)):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertIs(runner_mod.is_read_only_shell_command(command, cwd=ROOT), expected)
+
     def test_read_only_shell_allowlist(self):
         allowed = (
             'git diff', 'git diff --stat HEAD~1', 'git -C /repo --no-pager log -5 --oneline', 'git status --short',

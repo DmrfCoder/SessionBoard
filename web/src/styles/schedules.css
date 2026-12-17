@@ -243,3 +243,12 @@
   padding-inline-start: 10px;
   border-inline-start: 2px solid var(--status-ask);
 }
+
+.async-watch-tag[data-tone="error"] {
+  color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 12%, var(--bg-surface));
+}
+.detail-watch-card[data-tone="error"] {
+  border-inline-start-color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
+}

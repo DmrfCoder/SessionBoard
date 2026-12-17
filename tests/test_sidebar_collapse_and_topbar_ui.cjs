@@ -370,6 +370,20 @@ if (require.main === module) {
     mutate(watches, 'childList');
     assert.equal(watchesLabel.textContent, '守望已暂停 · 已查 1 次');
     assert.equal(watchesLabel.dataset.tone, 'paused');
+    const errorCard = {querySelector(selector) {
+      if (selector === 'strong') return {textContent: '异常守望'};
+      if (selector === '.async-watch-tag[data-tone="error"]') return {};
+      if (selector === '.async-watch-progress') return {textContent: '已查 3 次'};
+      return null;
+    }};
+    watches.matchesForTest = {'.detail-watch-card': [errorCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望异常 · 已查 3 次');
+    assert.equal(watchesLabel.dataset.tone, 'failed');
+    watches.matchesForTest = {'.detail-watch-card': [errorCard, watchCard]};
+    mutate(watches, 'childList');
+    assert.equal(watchesLabel.textContent, '守望异常 1 · 守望中 1');
+    assert.equal(watchesLabel.dataset.tone, 'failed');
     watches.hidden = true;
     mutate(watches, 'attributes', 'hidden');
     assert.equal(toggle.hidden, true);

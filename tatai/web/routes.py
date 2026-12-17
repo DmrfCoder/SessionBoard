@@ -481,7 +481,9 @@ def _serialize_session_watch(job):
     )}
     view.update(mode=job.get('mode') or ('predicate' if job.get('target_kind') == 'script_check' else 'relay'),
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
-                max_wakeups=job.get('max_wakeups', 6))
+                max_wakeups=job.get('max_wakeups', 6),
+                last_error=str(job.get('last_error') or '')[:240] or None,
+                consecutive_failures=int(job.get('consecutive_failures') or 0))
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
     view.update(external_ids=list(meta.get('external_ids') or []), check_count=meta.get('check_count', 0),
                 last_check_at=meta.get('last_check_at'),

@@ -458,6 +458,18 @@ test('renders and updates detail watches with safe text and all four actions', a
   await f.button('立即复查', detail).click();
   assert.equal(refreshes, 1);
 
+  watch().last_error = 'SyntaxError: bad probe';
+  watch().consecutive_failures = 2;
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  assert.match(detail.textContent, /探针异常（连续 2 次）：SyntaxError: bad probe/);
+  watch().status = 'paused_error';
+  f.module.syncSessionWatches(f.watchTask(), refresh);
+  assert.match(detail.textContent, /探针异常/);
+  assert.equal(detail.matches(node => node.className === 'detail-watch-card')[0].dataset.tone, 'error');
+  assert.equal(detail.matches(node => node.className === 'async-watch-excerpt')[0].textContent, 'SyntaxError: bad probe');
+  assert.ok(detail.matches(node => node.className === 'async-watch-tag' && node.dataset.tone === 'error').length);
+  watch().last_error = null;
+  watch().consecutive_failures = 0;
   watch().status = 'paused';
   f.module.syncSessionWatches(f.watchTask(), refresh);
   assert.match(detail.textContent, /已暂停/);

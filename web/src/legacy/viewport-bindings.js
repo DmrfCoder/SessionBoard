@@ -160,22 +160,23 @@ function wideWatchesSummary(watches){
   if(!watches)return [];
   const cards=Array.from(watches.querySelectorAll('.detail-watch-card'));
   if(!cards.length)return ['守望中','watching','异步守望'];
-  let active=0,paused=0;
+  let active=0,paused=0,errored=0;
   const names=[];
   for(const card of cards){
     const name=card.querySelector?.('strong')?.textContent?.trim();
     if(name)names.push(name);
-    if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
+    if(card.querySelector?.('.async-watch-tag[data-tone="error"]'))errored++;
+    else if(card.querySelector?.('.async-watch-tag[data-tone="watching"]'))active++;
     else paused++
   }
-  const tone=active?'watching':'paused';
+  const tone=errored?'failed':active?'watching':'paused';
   if(cards.length===1){
-    const status=active?'守望中':'守望已暂停';
+    const status=errored?'守望异常':active?'守望中':'守望已暂停';
     const progress=cards[0].querySelector?.('.async-watch-progress')?.textContent?.trim()||'';
     const name=names[0]||'';
     return [[status,progress||name].filter(Boolean).join(' · '),tone,[status,name,progress].filter(Boolean).join(' · ')]
   }
-  const label=active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
+  const label=errored?(active?`守望异常 ${errored} · 守望中 ${active}`:`守望异常 · ${cards.length} 项`):active&&paused?`守望中 ${active} · 已暂停 ${paused}`:active?`守望中 · ${active} 项`:`守望已暂停 · ${paused} 项`;
   return [label,tone,[label,names.join(' / ')].filter(Boolean).join(' · ')]
 }
 
