@@ -8,7 +8,7 @@ import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from tatai.core import schedule_cron, schedule_store
+from tatai.core import schedule_cron, schedule_store, watch_observer
 
 _LOG = logging.getLogger(__name__)
 _MAX_JOB_BODY = 1024 * 1024
@@ -141,11 +141,11 @@ class ScheduleHandlers:
         self.server.bump_event_seq()
 
     def _schedule_preflight(self, payload, *, existing=None):
-        from tatai.core.schedule_engine import preflight_script_check
+        from tatai.core.schedule_engine import _watch_session_cwd, preflight_script_check
 
         fields = schedule_store.validate_job_payload(payload, is_update=existing is not None, existing=existing)
         if fields['target_kind'] != 'script_check':
-            return True, {}, ''
+            return True, {}, '', None
         source = fields.get('script_content')
         is_watch = fields['job_kind'] == 'async_watch'
         if source is None and existing is not None:
@@ -153,25 +153,43 @@ class ScheduleHandlers:
             source = schedule_store.read_managed_script(existing['job_id'], script_type)
             if source is not None:
                 schedule_store._validate_script(source, script_type, is_watch=is_watch)
-        result = preflight_script_check(fields, source) if source is not None else {
+        options = {}
+        if source is not None and is_watch and fields['target_config']['condition'] == watch_observer.OBSERVE_CONDITION:
+            options.update(
+                cwd_hint=_watch_session_cwd(self.server, fields['created_by_session_id']),
+                observation_judge=getattr(self.server.scheduler_engine(), 'observation_judge', None),
+            )
+        result = preflight_script_check(fields, source, **options) if source is not None else {
             'status': 'failed', 'exit_code': None, 'stdout_tail': '', 'stderr_tail': '', 'error': '托管巡检脚本不存在',
         }
         status = result['status']
         detail = {key: result[key] for key in ('exit_code', 'stdout_tail', 'stderr_tail')}
         detail['outcome'] = {'succeeded': 'pending', 'failed': 'probe_error'}.get(status, status)
+        for source_key, detail_key in (('observe_state', 'state_key'), ('observe_verdict', 'verdict'),
+                                       ('observe_reason', 'reason')):
+            if source_key in result:
+                detail[detail_key] = result[source_key]
+        if result.get('observe_unverified'):
+            detail.update(outcome='pending_unverified', warning=result.get('observe_reason', ''))
         body = {'preflight': detail}
         if status == 'failed':
             detail['error'] = result['error']
             self.send_json(422, dict(body, error=result['error']))
-            return False, body, ''
+            return False, body, '', None
         if status == 'triggered' and is_watch:
-            self.send_json(409, dict(body, error=(
-                '守望探针预检已命中。若外部作业已完成，请直接获取结果。若条件写反，请修正探针。'
-                '确需跳过预检可传 --no-preflight。'
-            )))
-            return False, body, ''
-        excerpt = '\n'.join(tail.strip() for tail in (detail['stdout_tail'], detail['stderr_tail']) if tail.strip())
-        return True, body, excerpt
+            if 'observe_verdict' in result:
+                error = '守望预检判定外部作业已结束。请核对状态并获取结果。'
+            else:
+                error = '守望探针预检已命中。若外部作业已完成，请直接获取结果。若条件写反，请修正探针。'
+            error += '确需跳过预检可传 --no-preflight。'
+            if result.get('observe_reason'):
+                error += ' 裁决原因：' + result['observe_reason']
+            self.send_json(409, dict(body, error=error))
+            return False, body, '', None
+        excerpt = result.get('observe_excerpt')
+        if excerpt is None:
+            excerpt = '\n'.join(tail.strip() for tail in (detail['stdout_tail'], detail['stderr_tail']) if tail.strip())
+        return True, body, excerpt, result.get('observe_meta')
 
     def get_schedule_jobs(self, path, match):
         with self._schedule_errors():
@@ -187,10 +205,10 @@ class ScheduleHandlers:
             payload = self._read_schedule_json(_MAX_JOB_BODY)
             preflight = _pop_preflight(payload)
             lineage = _inherit_spawn_depth(payload, self.server)
-            accepted, result, excerpt = self._schedule_preflight(payload) if preflight else (True, {}, '')
+            accepted, result, excerpt, meta = self._schedule_preflight(payload) if preflight else (True, {}, '', None)
             if not accepted:
                 return
-            job = schedule_store.create_job(payload, preflight_excerpt=excerpt, **lineage)
+            job = schedule_store.create_job(payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage)
             self._schedule_changed()
             self.send_json(201, {'job': job, 'next_runs': _job_preview(job), **result})
 
@@ -224,10 +242,12 @@ class ScheduleHandlers:
             job_id, payload = match.group(1), self._read_schedule_json(_MAX_JOB_BODY)
             preflight = _pop_preflight(payload)
             existing = _job_or_404(job_id) if preflight else None
-            accepted, result, excerpt = self._schedule_preflight(payload, existing=existing) if preflight else (True, {}, '')
+            accepted, result, excerpt, meta = (
+                self._schedule_preflight(payload, existing=existing) if preflight else (True, {}, '', None)
+            )
             if not accepted:
                 return
-            job = schedule_store.update_job(job_id, payload, preflight_excerpt=excerpt,
+            job = schedule_store.update_job(job_id, payload, preflight_excerpt=excerpt, preflight_meta=meta,
                                             expected_updated_at=existing['updated_at'] if result else None)
             self._schedule_changed()
             self.send_json(200, {'job': job, 'next_runs': _job_preview(job), **result})

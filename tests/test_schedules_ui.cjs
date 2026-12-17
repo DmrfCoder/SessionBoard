@@ -429,6 +429,10 @@ test('renders and updates detail watches with safe text and all four actions', a
   await f.button('立即复查', detail).click();
   assert.equal(refreshes, 1);
 
+  const observed = f.watchTask();
+  observed.async_watches[0].mode = 'observe';
+  f.module.syncSessionWatches(observed, refresh);
+  assert.match(detail.textContent, /状态观测/);
   watch().last_error = 'SyntaxError: bad probe';
   watch().consecutive_failures = 2;
   f.module.syncSessionWatches(f.watchTask(), refresh);

@@ -17,7 +17,7 @@ import threading
 import time
 
 from tatai import paths
-from tatai.core import schedule_cron
+from tatai.core import schedule_cron, watch_observer
 
 _JOB_ID = re.compile(r'sched_[0-9a-f]{12}')
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
@@ -199,6 +199,11 @@ def _validate_script(content, script_type, *, is_watch):
         if result.returncode:
             detail = result.stderr.decode('utf-8', errors='replace').strip()[:400]
             raise ScheduleValidationError(f'Shell 脚本语法错误：{detail or result.returncode}')
+        if is_watch:
+            try:
+                watch_observer.validate_shell_watch_script(content)
+            except ValueError as exc:
+                raise ScheduleValidationError(str(exc)) from exc
         return
     try:
         compile(content, 'check.py', 'exec')
@@ -212,13 +217,16 @@ def _validate_script(content, script_type, *, is_watch):
         return
 
     nodes = list(ast.walk(tree))
-    modules, calls, pipes = {'subprocess'}, set(), {'PIPE'}
+    subprocess_calls = {'run', 'Popen', 'call', 'check_call', 'check_output'}
+    modules, calls, pipes, devnulls = {'subprocess'}, {}, {'PIPE'}, {'DEVNULL'}
     for node in nodes:
         if isinstance(node, ast.Import):
             modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'subprocess')
         elif isinstance(node, ast.ImportFrom) and node.module == 'subprocess' and not node.level:
-            calls.update(alias.asname or alias.name for alias in node.names if alias.name in {'run', 'Popen'})
+            calls.update({alias.asname or alias.name: alias.name for alias in node.names
+                          if alias.name in subprocess_calls})
             pipes.update(alias.asname or alias.name for alias in node.names if alias.name == 'PIPE')
+            devnulls.update(alias.asname or alias.name for alias in node.names if alias.name == 'DEVNULL')
 
     def subprocess_attr(node, names):
         return (isinstance(node, ast.Attribute) and node.attr in names
@@ -231,15 +239,24 @@ def _validate_script(content, script_type, *, is_watch):
                     isinstance(value, ast.Name) and value.id in pipes or subprocess_attr(value, {'PIPE'})
                 ))
 
+    invocations = [node for node in nodes if isinstance(node, ast.Call)
+                   and (subprocess_attr(node.func, subprocess_calls)
+                        or isinstance(node.func, ast.Name) and node.func.id in calls)]
+    if any(keyword.arg == 'stderr'
+           and (subprocess_attr(keyword.value, {'DEVNULL'})
+                or isinstance(keyword.value, ast.Name) and keyword.value.id in devnulls)
+           for node in invocations for keyword in node.keywords):
+        raise ScheduleValidationError('异步守望不得将子进程 stderr 丢弃到 DEVNULL，请保留并透传错误输出')
+
     discards = {node.value for node in nodes if isinstance(node, ast.Expr)}
     if any((isinstance(node, ast.Attribute) and node.attr == 'stderr' and isinstance(node.ctx, ast.Load))
            or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and node.func.attr == 'communicate' and node not in discards) for node in nodes):
         return
-    if any(isinstance(node, ast.Call)
-           and (subprocess_attr(node.func, {'run', 'Popen'})
-                or isinstance(node.func, ast.Name) and node.func.id in calls)
-           and any(captures_stderr(keyword) for keyword in node.keywords) for node in nodes):
+    if any(captures_stderr(keyword) for node in invocations
+           if (subprocess_attr(node.func, {'run', 'Popen'})
+               or isinstance(node.func, ast.Name) and calls.get(node.func.id) in {'run', 'Popen'})
+           for keyword in node.keywords):
         raise ScheduleValidationError('异步守望捕获了子进程 stderr，请读取并透传 stderr，或通过 communicate() 接收后输出')
 
 
@@ -267,11 +284,15 @@ def _target_config(kind, value):
         config['timeout_seconds'] = _integer(config.get('timeout_seconds', 60), 'timeout_seconds', 5, 600)
         condition = config.get('condition', 'exit_nonzero')
         condition = _choose(condition, ('exit_zero', 'exit_nonzero', 'nonzero_exit', 'stdout_regex', 'stderr_regex',
-                                        'output_regex'),
+                                        'output_regex', watch_observer.OBSERVE_CONDITION),
                             'condition')
         config['condition'] = 'exit_nonzero' if condition == 'nonzero_exit' else condition
         pattern = config.get('pattern')
-        if pattern is not None or config['condition'] not in ('exit_zero', 'exit_nonzero'):
+        if condition == watch_observer.OBSERVE_CONDITION:
+            if pattern is not None and pattern != '':
+                raise ScheduleValidationError('observe 条件不接受 pattern')
+            config.pop('pattern', None)
+        elif pattern is not None or config['condition'] not in ('exit_zero', 'exit_nonzero'):
             _required_text(pattern, 'pattern')
             try:
                 re.compile(pattern)
@@ -359,6 +380,46 @@ def _watch_metadata(value, previous):
     return meta
 
 
+def _apply_observe_metadata(meta, updates=None):
+    defaults = watch_observer.OBSERVE_META_DEFAULTS
+    updates = updates or {}
+    for key, default in defaults.items():
+        if key in updates:
+            meta[key] = updates[key]
+        else:
+            meta.setdefault(key, default)
+    states = meta['observe_running_states']
+    meta['observe_running_states'] = list(dict.fromkeys(states))[-watch_observer.OBSERVE_MAX_RUNNING_STATES:]
+    meta['observe_judge_calls'] = min(
+        max(0, meta['observe_judge_calls']), watch_observer.OBSERVE_MAX_JUDGE_CALLS,
+    )
+
+
+def _is_observe(fields):
+    return (fields['target_kind'] == 'script_check'
+            and fields['target_config'].get('condition') == watch_observer.OBSERVE_CONDITION)
+
+
+def _prepare_observe_metadata(fields, existing, content):
+    meta = fields['watch_meta']
+    config = fields['target_config']
+    observe = _is_observe(fields)
+    if not observe and not (existing and _is_observe(existing)):
+        return
+    old_config = existing['target_config'] if existing else {}
+    changed = (config.get('condition'), config.get('script_type')) != (
+        old_config.get('condition'), old_config.get('script_type'),
+    )
+    if not observe or changed or (
+        existing and content is not None
+        and content != read_managed_script(existing['job_id'], old_config['script_type'])
+    ):
+        for key in watch_observer.OBSERVE_META_DEFAULTS:
+            meta.pop(key, None)
+    if observe:
+        _apply_observe_metadata(meta)
+
+
 def _followup_config(job):
     config = job['target_config']
     return config['escalate_target']['target_config'] if job['target_kind'] == 'script_check' else config
@@ -422,8 +483,12 @@ def _validate_payload(payload, *, is_update, existing, now):
         raise ScheduleValidationError('created_by_session_id 不得修改')
 
     config = data.get('target_config')
-    if existing and target_kind == existing['target_kind'] and isinstance(payload.get('target_config'), dict):
-        config = {**existing['target_config'], **config}
+    config_patch = payload.get('target_config')
+    if existing and target_kind == existing['target_kind'] and isinstance(config_patch, dict):
+        config = {**existing['target_config'], **config_patch}
+        if (config_patch.get('condition') == watch_observer.OBSERVE_CONDITION
+                and 'pattern' not in config_patch):
+            config.pop('pattern', None)
     config = dict(config) if isinstance(config, dict) else config
     inline = config.pop('script_content', None) if isinstance(config, dict) else None
     if 'script_content' in payload and inline is not None:
@@ -433,10 +498,15 @@ def _validate_payload(payload, *, is_update, existing, now):
         if target_kind != 'script_check':
             raise ScheduleValidationError('仅脚本巡检任务可托管脚本内容')
         data['script_content'] = content
+    if isinstance(config, dict) and config.get('condition') == watch_observer.OBSERVE_CONDITION and not is_watch:
+        raise ScheduleValidationError('observe 条件仅用于异步守望')
     data['target_config'] = _target_config(target_kind, config)
     if content is not None:
         _validate_script(content, data['target_config']['script_type'], is_watch=is_watch)
     if is_watch:
+        if data['target_config'].get('condition') == watch_observer.OBSERVE_CONDITION and target_kind != 'script_check':
+            raise ScheduleValidationError('observe 条件仅用于脚本观测守望')
+        _prepare_observe_metadata(data, existing, content)
         if target_kind == 'script_check' and (data['target_config'].get('escalate_target') or {}).get(
                 'target_kind') != 'session_followup':
             raise ScheduleValidationError('条件守望必须配置 session_followup 联动目标')
@@ -741,7 +811,7 @@ def _prepare_watch(conn, fields, job_id, now):
     _check_watch_capacity(conn, fields, job_id)
 
 
-def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt=''):
+def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt='', preflight_meta=None):
     now = _now(now)
     fields = _validate_payload(payload, is_update=False, existing=None, now=now)
     content = fields.pop('script_content', None)
@@ -774,6 +844,9 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                     if parent_job_id or parent_run_id:
                         meta.update(parent_job_id=parent_job_id, parent_run_id=parent_run_id)
                     fields['watch_meta'] = _watch_metadata(meta, existing['watch_meta'])
+                    _prepare_observe_metadata(fields, existing, content)
+                    if _is_observe(fields):
+                        _apply_observe_metadata(fields['watch_meta'], preflight_meta)
                     if preflight_excerpt:
                         fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
                     existing_id = existing['job_id']
@@ -791,6 +864,8 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                     return _find_job(conn, existing_id)
                 if preflight_excerpt:
                     fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
+                if _is_observe(fields):
+                    _apply_observe_metadata(fields['watch_meta'], preflight_meta)
                 _prepare_watch(conn, fields, job_id, now)
             fields['next_run_at'] = _initial_slot(fields, now)
             _insert(conn, 'schedule_jobs', _stored_job_fields(fields))
@@ -838,7 +913,7 @@ def list_jobs(*, session_id=None, status=None, job_kind=None, root_run_id=None):
     )]
 
 
-def update_job(job_id, payload, *, now=None, preflight_excerpt='', expected_updated_at=None):
+def update_job(job_id, payload, *, now=None, preflight_excerpt='', preflight_meta=None, expected_updated_at=None):
     _check_job_id(job_id)
     now = _now(now)
     with _connection(write=True) as conn:
@@ -861,6 +936,8 @@ def update_job(job_id, payload, *, now=None, preflight_excerpt='', expected_upda
             fields['max_wakeups'] = job['max_wakeups']
             if preflight_excerpt:
                 fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
+            if _is_observe(fields):
+                _apply_observe_metadata(fields['watch_meta'], preflight_meta)
         timing = ('schedule_kind', 'run_at', 'cron_expr', 'interval_seconds', 'timezone', 'quiet_hours')
         rescheduled = any(fields[field] != job[field] for field in timing)
         rearmed_once = fields['schedule_kind'] != 'once' or fields['run_at'] != job['run_at']
@@ -915,6 +992,10 @@ def resume_job(job_id, *, now=None):
             _prepare_watch(conn, dict(job, enabled=True), job_id, now)
             meta = dict(job['watch_meta'], paused_by_user_at=None, paused_reason=None)
             meta.pop('paused_by', None)
+            if _is_observe(job):
+                _apply_observe_metadata(meta, {
+                    'observe_judge_calls': 0, 'observe_last_verdict': None, 'observe_last_reason': '',
+                })
             changes['watch_meta_json'] = json.dumps(meta, ensure_ascii=False)
         slot = _initial_slot(job, now)
         if job['schedule_kind'] == 'once' and job['next_run_at'] is None:
@@ -987,7 +1068,10 @@ def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
         args = (_session_id(session_id, 'session_id'),)
     jobs = [_job(row) for row in conn.execute(sql + ' ORDER BY j.created_at DESC, j.job_id', args)]
     for job in jobs:
-        job['mode'] = 'predicate' if job['target_kind'] == 'script_check' else 'relay'
+        if _is_observe(job):
+            job['mode'] = watch_observer.OBSERVE_CONDITION
+        else:
+            job['mode'] = 'predicate' if job['target_kind'] == 'script_check' else 'relay'
     return jobs
 
 
@@ -1068,7 +1152,7 @@ def pause_session_watches(session_id, *, reason, paused_by='user_followup', now=
         return jobs
 
 
-def record_watch_check(job_id, *, checked_at, excerpt=''):
+def record_watch_check(job_id, *, checked_at, excerpt='', meta_updates=None):
     _check_job_id(job_id)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id, required=False)
@@ -1076,6 +1160,8 @@ def record_watch_check(job_id, *, checked_at, excerpt=''):
             return None
         meta = job['watch_meta']
         meta.update(check_count=meta['check_count'] + 1, last_check_at=checked_at, last_check_excerpt=excerpt[:2400])
+        if _is_observe(job):
+            _apply_observe_metadata(meta, meta_updates)
         _update_watch_metadata(conn, job, meta, updated_at=checked_at)
         return dict(job, updated_at=checked_at)
 

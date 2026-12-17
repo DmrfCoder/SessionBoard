@@ -129,6 +129,22 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
                 self.assertEqual(summary.build_summary(self.server)['schedules'],
                                  {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0})
 
+    def test_observe_mode_and_latest_observation_in_sessions(self):
+        job = self.watch(target_kind='script_check', schedule_kind='interval', delay_seconds=None,
+                         interval_seconds=120, script_content='echo RUNNING',
+                         target_config={'script_type': 'sh', 'condition': 'observe', 'escalate_target': {
+                             'target_kind': 'session_followup',
+                             'target_config': {'session_id': SID, 'prompt': '拉取原结果'},
+                         }})
+        schedule_store.record_watch_check(job['job_id'], checked_at=time.time(), excerpt='运行中',
+                                          meta_updates={'observe_last_state': 'running',
+                                                        'observe_last_verdict': 'running'})
+        status, _, rows = self.sessions()
+        self.assertEqual(status, 200)
+        watch = rows[0]['async_watches'][0]
+        self.assertEqual((watch['mode'], watch['observe_last_state'], watch['observe_last_verdict']),
+                         ('observe', 'running', 'running'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -188,6 +188,25 @@ class ScheduleCliTests(unittest.TestCase):
             for expected in (str(status), outcome, 'exit_code=2', 'SyntaxError', 'heartbeat'):
                 self.assertIn(expected, err)
 
+    def test_observe_condition_and_preflight_timeout(self):
+        options = ('--script-type', 'sh', '--session-id', 's', '--prompt', 'p', '--condition', 'observe')
+        data = self.watch_request(*options)[2]
+        self.assertEqual(data['target_config']['condition'], 'observe')
+        self.assertIs(data['preflight'], True)
+        original = cli.http.client.HTTPConnection
+        with patch.object(cli.http.client, 'HTTPConnection', wraps=original) as conn:
+            self.assertEqual(self.run_cli('watch', *options)[0], 1)  # fixture has no watch expiry receipt
+            self.assertEqual(conn.call_args.kwargs['timeout'], 60)
+            self.run_cli('list')
+            self.assertEqual(conn.call_args.kwargs['timeout'], 15)
+        self.response_status = 422
+        self.response = {'error': '观测预检失败', 'preflight': {'outcome': 'probe_error',
+            'verdict': 'probe_error', 'state_key': 'ERROR_PARSE', 'reason': '返回无效JSON'}}
+        code, _, err = self.run_cli('watch', *options)
+        self.assertEqual(code, 1)
+        for expected in ('verdict=probe_error', 'state_key=ERROR_PARSE', 'reason=返回无效JSON'):
+            self.assertIn(expected, err)
+
     def test_watch_invalid_modes_and_budgets(self):
         for options in ([], ['--every', '2m'], ['--in', '2m', '--target-kind', 'new_session'],
                         ['--in', '2m', '--ttl', '30s'], ['--in', '2m', '--ttl', '2d'],

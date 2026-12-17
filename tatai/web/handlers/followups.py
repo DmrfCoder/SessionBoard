@@ -108,12 +108,15 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
             continue
         for job in watches:
             meta = job.get('watch_meta') or {}
-            details.setdefault(job['job_id'], {
+            detail = details.setdefault(job['job_id'], {
                 **{key: job.get(key) for key in ('job_id', 'name', 'status', 'consecutive_failures',
                                                 'last_error', 'expires_at')},
                 **{key: meta.get(key) for key in ('summary', 'next_action', 'external_ids', 'check_count',
                                                  'last_check_at', 'last_check_excerpt', 'paused_by', 'paused_reason')},
             })
+            for key in ('observe_last_state', 'observe_last_verdict', 'observe_last_reason'):
+                if meta.get(key):
+                    detail[key] = meta[key]
     if not details:
         return ''
     if is_post_stop_readonly_followup(board, sid, prompt, image_paths=image_paths, is_team=is_team):

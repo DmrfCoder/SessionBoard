@@ -253,6 +253,100 @@ class ScheduleStoreTests(unittest.TestCase):
         return self.payload(**dict({'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 30},
                                    **fields))
 
+    def observe_watch(self, *, script_type='sh', condition='observe', **config):
+        return self.payload(
+            job_kind='async_watch', target_kind='script_check',
+            target_config={
+                'script_type': script_type, 'condition': condition, **config,
+                'escalate_target': {
+                    'target_kind': 'session_followup',
+                    'target_config': {'session_id': 'abc-123', 'prompt': '读取结果'},
+                },
+            },
+        )
+
+    def test_observe_requires_async_watch_and_rejects_pattern_and_external_metadata(self):
+        payload = self.observe_watch(pattern='RUNNING')
+        with self.assertRaisesRegex(store.ScheduleValidationError, 'observe 条件不接受 pattern'):
+            store.create_job(payload, now=self.now)
+        payload = self.observe_watch(pattern='')
+        with self.assertRaisesRegex(store.ScheduleValidationError, 'observe 条件仅用于异步守望'):
+            store.create_job(dict(payload, job_kind='schedule'), now=self.now)
+        for watch_meta in ({'observe_judge_calls': 0}, {'other_internal_field': 1}):
+            with self.assertRaisesRegex(store.ScheduleValidationError, 'watch_meta 包含无效字段'):
+                store.create_job(dict(payload, watch_meta=watch_meta), now=self.now)
+
+        job = store.create_job(payload, now=self.now)
+        self.assertNotIn('pattern', job['target_config'])
+        self.assertEqual(store.list_active_watches('abc-123')[0]['mode'], 'observe')
+        self.assertEqual(job['watch_meta']['observe_running_states'], [])
+        self.assertEqual(job['watch_meta']['observe_judge_calls'], 0)
+
+    def test_shell_and_python_watch_scripts_cannot_discard_stderr(self):
+        scripts = (
+            ('sh', 'result="$(remote 2>/dev/null || true)"\nprintf "%s" "$result"\n'),
+            ('py', 'import subprocess\np = subprocess.run(["remote"], stderr=subprocess.DEVNULL)\nprint(p.stderr)'),
+            ('py', 'from subprocess import DEVNULL as IGNORE, Popen as launch\nlaunch(["remote"], stderr=IGNORE)'),
+            ('py', 'from subprocess import DEVNULL, run\nrun(["remote"], stderr=DEVNULL)'),
+        )
+        for script_type, script in scripts:
+            with self.subTest(script=script):
+                payload = self.observe_watch(script_type=script_type, condition='exit_zero')
+                with self.assertRaisesRegex(store.ScheduleValidationError, 'stderr'):
+                    store.create_job(dict(payload, script_content=script), now=self.now)
+                ordinary = dict(payload, job_kind='schedule', script_content=script)
+                self.assertEqual(store.create_job(ordinary, now=self.now)['job_kind'], 'schedule')
+        allowed = self.observe_watch()
+        store.create_job(dict(allowed, script_content='command -v remote >/dev/null 2>&1\necho QUEUED'),
+                         now=self.now)
+
+    def test_observe_metadata_persists_atomically_and_resume_resets_judge_budget(self):
+        payload = self.observe_watch()
+        job = store.create_job(payload, now=self.now, preflight_excerpt='QUEUED', preflight_meta={
+            'observe_baseline_state': 'queued', 'observe_running_states': ['queued'],
+            'observe_last_state': 'queued', 'observe_judge_calls': 1, 'observe_last_verdict': 'running',
+        })
+        job_id = job['job_id']
+        self.assertEqual(job['watch_meta']['last_check_excerpt'], 'QUEUED')
+        store.record_watch_check(job_id, checked_at=self.now + 1, excerpt='RUNNING', meta_updates={
+            'observe_running_states': ['queued', 'running'],
+            'observe_last_state': 'running', 'observe_judge_calls': 2,
+            'observe_last_verdict': 'running', 'observe_last_reason': '执行中', 'check_count': 99,
+        })
+        persisted = store.get_job(job_id)['watch_meta']
+        self.assertEqual((persisted['check_count'], persisted['last_check_excerpt'], persisted['last_check_at']),
+                         (1, 'RUNNING', self.now + 1))
+        self.assertEqual((persisted['observe_running_states'], persisted['observe_judge_calls']),
+                         (['queued', 'running'], 2))
+        store.pause_job(job_id)
+        resumed = store.resume_job(job_id, now=self.now + 2)['watch_meta']
+        self.assertEqual((resumed['observe_last_verdict'], resumed['observe_last_reason'],
+                          resumed['observe_judge_calls']), (None, '', 0))
+        self.assertEqual((resumed['observe_baseline_state'], resumed['observe_last_state'],
+                          resumed['observe_running_states']), ('queued', 'running', ['queued', 'running']))
+
+    def test_observe_update_and_deduplicated_create_reset_only_changed_probe(self):
+        payload = dict(self.observe_watch(), dedupe_key='same-query', script_content='echo QUEUED')
+        preflight = {'observe_baseline_state': 'queued', 'observe_judge_calls': 1,
+                     'observe_running_states': ['queued'], 'observe_last_state': 'queued'}
+        job = store.create_job(payload, now=self.now, preflight_meta=preflight)
+        job_id = job['job_id']
+        same = store.update_job(job_id, {'name': '新标题', 'script_content': 'echo QUEUED'}, now=self.now + 1)
+        self.assertEqual(same['watch_meta']['observe_baseline_state'], 'queued')
+        changed = store.update_job(job_id, {'script_content': 'echo RUNNING'}, now=self.now + 2,
+                                   preflight_meta={'observe_baseline_state': 'running', 'observe_judge_calls': 1})
+        self.assertEqual(changed['watch_meta']['observe_baseline_state'], 'running')
+        self.assertEqual(changed['watch_meta']['observe_running_states'], [])
+        deduped = store.create_job(dict(payload, script_content='echo NEW'), now=self.now + 3)
+        self.assertEqual(deduped['job_id'], job_id)
+        self.assertIsNone(deduped['watch_meta']['observe_baseline_state'])
+        regex = store.update_job(job_id, {'target_config': {'condition': 'stdout_regex', 'pattern': 'DONE'}},
+                                 now=self.now + 4)
+        self.assertNotIn('observe_baseline_state', regex['watch_meta'])
+        observe = store.update_job(job_id, {'target_config': {'condition': 'observe'}}, now=self.now + 5)
+        self.assertNotIn('pattern', observe['target_config'])
+        self.assertEqual(observe['watch_meta']['observe_judge_calls'], 0)
+
     def queue_watch_wakeup(self, job, *, trigger='relay', terminal_status='completed', complete=True):
         jid = job['job_id']
         run = store.create_manual_run(jid, now=self.now)

@@ -31,6 +31,16 @@ description: 创建和管理 Tower 原生定时任务与有界异步守望，释
 
 已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望默认 4 小时 TTL、6 次模型唤醒预算，链路共享预算不得绕过；TTL 硬上限 24 小时，命中或到期触发一次收口唤醒即自毁。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
 
+外部平台异步作业（Hive/Spark/TQS/Aeolus/CI/云真机等）首选 `--condition observe` 状态观测模式。探针只查询状态并输出 `{"state": "...", "detail": "..."}`：离散状态放 `state`，进度、耗时放 `detail`，勿硬编码 `SUCCESS|FAILED` 终态列表。`exit 0` 表示成功取得当前状态；查询、鉴权或解析失败直接非 0 退出并透传 stderr。Tower 本地缓存已确认运行态，仅出现未缓存新态时调用极轻语义裁判；裁判不可用且状态离开基线时采用失败安全兜底唤醒，受唤醒预算限制。
+
+```sh
+watch --name "外部查询状态观测" --session-id <UUID> --external-ids "已有任务ID" --script-type py --script-file /absolute/observe.py --condition observe --every 2m --prompt "复用已有任务取结果，禁止重提" --ttl 4h --max-wakeups 6
+```
+
+Shell 探针也会静态拦截 `2>/dev/null`、`&>/dev/null`、`2>&-` 等吞错写法；Python 拦截 `stderr=DEVNULL` 与捕获但未读取的 `PIPE`。不得将查询错误伪装成健康等待。
+
+文件出现、进程退出等确定性本地布尔判断继续用 `--condition exit_zero`；CLI 未指定条件时仍默认此模式。
+
 推荐条件守望：退出码 `0` 表示就绪并唤醒；`1` 表示健康等待，建议向 stdout 输出简短心跳；`>=2` 或 stderr 中的致命执行/传输报错表示探针失败。连续失败默认 3 次熔断为 `paused_error`，并按剩余预算诊断唤醒一次。
 
 条件模式默认做语法校验与单次试跑预检，失败或已就绪会拒绝注册；确需跳过试跑可传 `--no-preflight`（静态语法校验仍保留）。严禁吞掉子进程 `stderr`：使用 `capture_output=True` 时须读取并透传至 `sys.stderr`，避免将执行故障误报为等待。

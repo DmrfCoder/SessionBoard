@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -572,6 +573,168 @@ class ScheduleEngineTests(unittest.TestCase):
             'external_ids': ['TQS-42'], 'artifact_paths': ['result.csv'], 'next_action': '复用结果',
             'summary': '两路查询', 'parent_job_id': 'parent-job', 'parent_run_id': 'parent-run',
         }, **fields)
+
+    def observe_watch(self, *, state='RUNNING', preflight_judge=None, **fields):
+        feed = self.data / 'watch-state.json'
+        feed.write_text(json.dumps({'state': state, 'detail': '初始状态'}), encoding='utf-8')
+        script = f'from pathlib import Path\nprint(Path({str(feed)!r}).read_text())\n'
+        payload = {
+            'name': '观测外部查询', 'job_kind': 'async_watch', 'target_kind': 'script_check',
+            'watch_meta': {'summary': '等待原查询', 'external_ids': ['TQS-42']},
+            'target_config': {'script_type': 'py', 'condition': 'observe', 'escalate_target': {
+                'target_kind': 'session_followup',
+                'target_config': {'session_id': 's-1', 'prompt': '拉取原结果'},
+            }},
+            'script_content': script, **fields,
+        }
+        meta = None
+        if preflight_judge is not None:
+            fields = store.validate_job_payload(payload)
+            check = engine_mod.preflight_script_check(
+                fields, script, observation_judge=preflight_judge, cwd_hint=str(self.data),
+            )
+            self.assertEqual(check['status'], 'succeeded')
+            meta = check['observe_meta']
+        return store.create_job(payload, now=self.wall, preflight_meta=meta), feed
+
+    def observe_context(self):
+        self.assertTrue(self.dispatch_event.wait(2))
+        prompt = self.dispatched[0][1]['prompt']
+        instructions, context = prompt.split('<tower-async-watch>\n', 1)[1].split('\n', 1)
+        return instructions, json.loads(context.split('\n</tower-async-watch>', 1)[0])
+
+    def test_observe_preflight_caches_running_and_terminal_state_wakes(self):
+        self.session(cwd=str(self.data))
+        judge = Mock(side_effect=[{'ok': True, 'verdict': 'running', 'reason': '执行中'},
+                                  {'ok': True, 'verdict': 'terminal', 'reason': '外部平台已完成'}])
+        self.engine = self.make_engine(observation_judge=judge)
+        job, feed = self.observe_watch(preflight_judge=judge)
+        jid = job['job_id']
+        self.assertEqual(job['watch_meta']['observe_running_states'], ['running'])
+        for percent in ('20%', '90%'):
+            feed.write_text(json.dumps({'state': 'RUNNING', 'detail': percent}), encoding='utf-8')
+            self.assertEqual(self.settled(self.engine.trigger_now(jid))['status'], 'succeeded')
+        judge.assert_called_once()
+        self.assertEqual(self.dispatched, [])
+        feed.write_text(json.dumps({'state': 'SUCCESSED', 'detail': '已出数'}), encoding='utf-8')
+        run = self.engine.trigger_now(jid)
+        _, context = self.observe_context()
+        self.assertEqual((context['observe_state'], context['observe_verdict'], context['observe_reason']),
+                         ('successed', 'terminal', '外部平台已完成'))
+        self.assertEqual(context['external_ids'], ['TQS-42'])
+        self.assertIn('外部平台已完成', store.get_run(run['run_id'])['summary'])
+        self.assertEqual(judge.call_count, 2)
+        self.assertEqual(judge.call_args.kwargs['cwd'], str(self.data))
+        self.complete()
+        self.assertEqual(self.settled(run)['watch_trigger'], 'ready')
+        job = store.get_job(jid)
+        self.assertEqual((job['status'], job['watch_meta']['check_count'], job['watch_meta']['observe_judge_calls']),
+                         ('completed', 3, 2))
+
+    def test_observe_repeated_probe_error_spends_one_judgment_and_trips_breaker(self):
+        self.session()
+        judge = Mock(return_value={'ok': True, 'verdict': 'probe_error', 'reason': '外部响应解析失败'})
+        self.engine = self.make_engine(observation_judge=judge)
+        job, _ = self.observe_watch(state='ERROR_PARSE')
+        jid = job['job_id']
+        for count in (1, 2):
+            result = self.settled(self.engine.trigger_now(jid))
+            self.assertEqual((result['status'], result['error']), ('failed', '外部响应解析失败'))
+            self.assertEqual(store.get_job(jid)['consecutive_failures'], count)
+        third = self.engine.trigger_now(jid)
+        _, context = self.observe_context()
+        self.assertEqual((context['watch_trigger'], context['observe_state'], context['observe_verdict']),
+                         ('probe_error', 'error_parse', 'probe_error'))
+        job = store.get_job(jid)
+        self.assertEqual((job['status'], job['consecutive_failures'], job['watch_meta']['observe_judge_calls']),
+                         ('paused_error', 3, 1))
+        judge.assert_called_once()
+        self.complete()
+        self.assertEqual(self.settled(third)['status'], 'failed')
+
+    def test_observe_unverified_baseline_waits_and_changed_state_falls_back_to_wakeup(self):
+        self.session()
+        judge = Mock(return_value={'ok': False, 'error': '裁判离线'})
+        self.engine = self.make_engine(observation_judge=judge)
+        job, feed = self.observe_watch(preflight_judge=judge)
+        jid = job['job_id']
+        for _ in range(2):
+            self.assertEqual(self.settled(self.engine.trigger_now(jid))['status'], 'succeeded')
+        self.assertEqual(judge.call_count, 2)
+        feed.write_text('{"state":"SUCCESSED"}', encoding='utf-8')
+        run = self.engine.trigger_now(jid)
+        instructions, context = self.observe_context()
+        self.assertEqual((context['watch_trigger'], context['observe_verdict']), ('ready', 'fallback_wake'))
+        self.assertIn('裁判暂不可用', instructions)
+        self.assertIn('裁判离线', context['observe_reason'])
+        self.assertEqual(judge.call_count, 3)
+        self.complete()
+        self.settled(run)
+
+    def test_observe_budget_wakeup_uses_existing_chain_budget(self):
+        self.session()
+        judge = Mock(return_value={'ok': True, 'verdict': 'running', 'reason': '执行中'})
+        self.engine = self.make_engine(observation_judge=judge)
+        job, feed = self.observe_watch(max_wakeups=1)
+        jid = job['job_id']
+        for stage in range(6):
+            feed.write_text(json.dumps({'state': f'RUNNING-{stage}'}), encoding='utf-8')
+            self.assertEqual(self.settled(self.engine.trigger_now(jid))['status'], 'succeeded')
+        feed.write_text('{"state":"NEXT"}', encoding='utf-8')
+        run = self.engine.trigger_now(jid)
+        instructions, context = self.observe_context()
+        self.assertEqual((context['observe_verdict'], context['watch_trigger'], context['remaining_wakeups']),
+                         ('budget_wake', 'ready', 0))
+        self.assertIn('离散 state 与易变 detail', instructions)
+        self.assertEqual(judge.call_count, 6)
+        self.complete()
+        self.settled(run)
+
+    def test_observe_cancel_interrupts_inflight_judge_without_persisting_a_verdict(self):
+        started, interrupted = threading.Event(), threading.Event()
+
+        def judge(_context, *, cwd, stop_event):
+            started.set()
+            if stop_event.wait(2):
+                interrupted.set()
+                raise InterruptedError('守望已取消')
+            raise AssertionError('裁判未收到取消信号')
+
+        self.engine = self.make_engine(observation_judge=judge)
+        job, _ = self.observe_watch()
+        run = self.engine.trigger_now(job['job_id'])
+        self.assertTrue(started.wait(2))
+        self.engine.cancel_run(run['run_id'])
+        self.assertTrue(interrupted.wait(2))
+        finished = self.settled(run)
+        self.assertEqual((finished['status'], finished['notify_status']), ('canceled', 'suppressed_canceled'))
+        meta = store.get_job(job['job_id'])['watch_meta']
+        self.assertEqual((meta['check_count'], meta['observe_judge_calls'], meta['observe_last_verdict']), (0, 0, None))
+        self.assertEqual(self.dispatched, [])
+
+    def test_observe_discards_inflight_verdict_after_the_probe_is_replaced(self):
+        started, release = threading.Event(), threading.Event()
+
+        def judge(_context, *, cwd, stop_event):
+            started.set()
+            if not release.wait(2):
+                raise AssertionError('测试未释放裁判')
+            return {'ok': True, 'verdict': 'terminal', 'reason': '旧探针已完成'}
+
+        self.engine = self.make_engine(observation_judge=judge)
+        job, _ = self.observe_watch()
+        jid = job['job_id']
+        run = self.engine.trigger_now(jid)
+        try:
+            self.assertTrue(started.wait(2))
+            store.update_job(jid, {'script_content': 'print("QUEUED")'}, now=self.wall + 1)
+        finally:
+            release.set()
+        self.assertEqual(self.settled(run)['status'], 'skipped')
+        current = store.get_job(jid)
+        self.assertEqual((current['status'], current['wakeup_count'], current['watch_meta']['observe_last_state']),
+                         ('active', 0, None))
+        self.assertEqual(self.dispatched, [])
 
     def test_watch_predicate_records_checks_then_completes_before_dispatch(self):
         self.session()

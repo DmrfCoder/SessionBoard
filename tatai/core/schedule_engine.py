@@ -21,7 +21,9 @@ import antigravity_followups
 import followup_outbox
 
 from tatai import paths
-from tatai.core import dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts
+from tatai.core import (
+    dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts, watch_observer,
+)
 from tatai.core.followup_state import session_busy
 from tatai.core.permissions import scheduled_session_launch
 from tatai.hosts.antigravity.app import cancel_antigravity_invocation
@@ -32,6 +34,7 @@ from tatai.web.handlers.worktree import (
 
 _LOG = logging.getLogger(__name__)
 _TAIL_BYTES = 8192
+_OBSERVATION_BYTES = 65536
 _SUMMARY_CHARS = 2400
 _SCRIPT_TERM_GRACE = 1.0
 _LIVE_FOLLOWUPS = frozenset({'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'})
@@ -162,14 +165,18 @@ def _has_probe_error_marker(output):
 
 def _classify_script_outcome(job_kind, config, exit_code, out, err, *, status=None, error=None):
     stdout_tail, stderr_tail = _read_tail(out), _read_tail(err)
+    observation = None
     if status is None:
-        matched = _matches_condition(config, exit_code, out, err)
+        condition = config.get('condition', 'exit_nonzero')
+        observe = job_kind == 'async_watch' and condition == watch_observer.OBSERVE_CONDITION
+        matched = not observe and _matches_condition(config, exit_code, out, err)
         status = 'triggered' if matched else 'succeeded'
         if job_kind == 'async_watch':
-            condition = config.get('condition', 'exit_nonzero')
             marker = _has_probe_error_marker(out) or _has_probe_error_marker(err)
             diagnostic = bool(_PROBE_ERROR_STDERR.search(stderr_tail))
-            if condition == 'exit_zero':
+            if observe:
+                failed = exit_code != 0 or marker or diagnostic
+            elif condition == 'exit_zero':
                 failed = exit_code != 0 and (exit_code != 1 or diagnostic or marker)
             elif condition in {'stdout_regex', 'output_regex'}:
                 failed = not matched and (exit_code < 0 or exit_code in {2, 126, 127, 255} or diagnostic or marker)
@@ -181,8 +188,21 @@ def _classify_script_outcome(job_kind, config, exit_code, out, err, *, status=No
                 error = f'异步守望探针故障（退出码 {exit_code}）'
                 if detail:
                     error += f'：{detail}'
-    return {'status': status, 'triggered_condition': status == 'triggered', 'exit_code': exit_code,
-            'stdout_tail': stdout_tail, 'stderr_tail': stderr_tail, 'error': error}
+            elif observe:
+                stdout_text = stdout_tail
+                if out.seek(0, os.SEEK_END) <= _OBSERVATION_BYTES:
+                    out.seek(0)
+                    stdout_text = out.read(_OBSERVATION_BYTES).decode('utf-8', errors='replace')
+                obs = watch_observer.extract_observation(stdout_text, stderr_tail)
+                if obs['ok']:
+                    status, observation = 'observed', obs
+                else:
+                    status, error = 'failed', obs['error']
+    result = {'status': status, 'triggered_condition': status == 'triggered', 'exit_code': exit_code,
+              'stdout_tail': stdout_tail, 'stderr_tail': stderr_tail, 'error': error}
+    if observation is not None:
+        result['observation'] = observation
+    return result
 
 
 def _script_error(error):
@@ -225,18 +245,47 @@ def _execute_script(job_kind, config, source, *, cwd, env, timeout, cancel, chec
         return _classify_script_outcome(job_kind, config, proc.returncode, out, err, status=status, error=error)
 
 
-def preflight_script_check(fields, script_content, *, timeout_cap=20):
+def _watch_session_cwd(board, sid):
+    # Read only the cwd from a snapshot reference. The original session may already have disappeared.
+    task = (getattr(board, 'sessions', None) or {}).get(sid) or {}
+    cwd = task.get('cwd')
+    return cwd if isinstance(cwd, str) else ''
+
+
+def preflight_script_check(fields, script_content, *, timeout_cap=20, observation_judge=None, cwd_hint=''):
     """Try the validated script once without creating a job or a run."""
     config = fields['target_config']
     env = _script_environment(dict(fields, job_id='preflight'), {'run_id': 'preflight'})
     try:
         with tempfile.TemporaryDirectory(prefix='tower-probe-') as scratch:
-            return _execute_script(
+            result = _execute_script(
                 fields['job_kind'], config, script_content, cwd=config.get('cwd') or scratch, env=env,
                 timeout=min(config['timeout_seconds'], timeout_cap), cancel=threading.Event(),
             )
     except OSError as exc:
         return _script_error(str(exc)[:_SUMMARY_CHARS] or '探针预检无法执行')
+    if result['status'] != 'observed':
+        return result
+
+    observation = result.pop('observation')
+    # Recheck the candidate script independently of any cache from its previous version.
+    meta = {key: value for key, value in (fields.get('watch_meta') or {}).items()
+            if key not in watch_observer.OBSERVE_META_DEFAULTS}
+    transition = watch_observer.evaluate_observation_transition(
+        dict(fields, watch_meta=meta), observation, is_preflight=True,
+        judge_fn=observation_judge or watch_observer.judge_observation, cwd=config.get('cwd') or cwd_hint,
+    )
+    action = transition['action']
+    result.update(observe_state=observation['state_key'], observe_verdict=transition['verdict'],
+                  observe_reason=transition['reason'])
+    if action == 'wake':
+        result.update(status='triggered', triggered_condition=True)
+    elif action == 'probe_error':
+        result.update(status='failed', error=transition['error'])
+    else:
+        result.update(status='succeeded', observe_meta=transition['meta_updates'],
+                      observe_excerpt=observation['excerpt'], observe_unverified=action == 'wait_unverified')
+    return result
 
 
 class ScheduleEngine:
@@ -248,7 +297,7 @@ class ScheduleEngine:
 
     def __init__(self, board, *, tick_seconds=2.0, wake_grace_seconds=10.0, wake_jump_threshold=30.0,
                  max_workers=4, turn_timeout_seconds=3600.0, clock=time.time, monotonic=time.monotonic,
-                 session_launcher=None, followup_dispatcher=None):
+                 session_launcher=None, followup_dispatcher=None, observation_judge=None):
         self.board = board
         self.tick_seconds = tick_seconds
         self.wake_grace_seconds = wake_grace_seconds
@@ -258,6 +307,7 @@ class ScheduleEngine:
         self.monotonic = monotonic
         self.session_launcher = session_launcher or _session_launcher
         self.followup_dispatcher = followup_dispatcher
+        self.observation_judge = observation_judge or watch_observer.judge_observation
         self._max_workers = max_workers
         self._lock = threading.RLock()
         self._tick_lock = threading.Lock()
@@ -998,19 +1048,49 @@ class ScheduleEngine:
             if job['job_kind'] != 'async_watch':
                 raise
             result = _script_error(str(exc)[:_SUMMARY_CHARS] or '异步守望探针执行失败')
+        observation = result.pop('observation', None)
         if job['job_kind'] == 'async_watch':
             self._check(entry)
+            meta_updates = None
+            observation_summary = None
+            if result['status'] == 'observed':
+                cwd = config.get('cwd') or _watch_session_cwd(self.board, job['created_by_session_id'])
+                try:
+                    transition = watch_observer.evaluate_observation_transition(
+                        job, observation, judge_fn=self.observation_judge, cwd=cwd, stop_event=entry.cancel,
+                    )
+                except InterruptedError:
+                    self._check(entry)
+                    raise
+                self._check(entry)
+                if transition['judge_called']:
+                    latest = schedule_store.get_job(job['job_id'])
+                    if not latest or latest['status'] != 'active' or latest['updated_at'] != job['updated_at']:
+                        self._check(entry)
+                        self._finish(job, run, 'skipped', summary='裁判执行期间守望已变更',
+                                     notify_status='suppressed_canceled')
+                        self._bump()
+                        return
+                action = transition['action']
+                meta_updates = transition['meta_updates']
+                result['status'] = {'wake': 'triggered', 'probe_error': 'failed'}.get(action, 'succeeded')
+                result.update(triggered_condition=action == 'wake', error=transition['error'])
+                observation_summary = _summary('观测状态：' + observation['state_label'] + '\n' + transition['reason'])
+
             failed = result['status'] == 'failed'
             output = (result['stdout_tail'], result['stderr_tail'])
             if failed:
                 exit_code = result['exit_code'] if result['exit_code'] is not None else '未取得'
                 output = (f'退出码：{exit_code}', result['error'], result['stderr_tail'], result['stdout_tail'])
-            excerpt = '\n'.join(filter(None, output))
-            current = self._record_check(entry, excerpt)
+            excerpt = observation['excerpt'] if observation and not failed else '\n'.join(filter(None, output))
+            self._check(entry)
+            current = self._record_check(entry, excerpt, meta_updates=meta_updates)
             expired = self._watch_now(entry) >= job['expires_at']
             if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
-                self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
-                               stderr_tail=result['stderr_tail'])
+                fields = {key: result[key] for key in ('exit_code', 'stdout_tail', 'stderr_tail')}
+                if observation_summary is not None:
+                    fields['summary'] = observation_summary
+                self._metadata(entry, **fields)
                 self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
                 return
             if (failed and current and current['status'] == 'active'
@@ -1055,8 +1135,9 @@ class ScheduleEngine:
             fields['error'] = str(exc)[:_SUMMARY_CHARS] or '异常联动会话执行失败'
         self._finish(job, run, status, **fields)
 
-    def _record_check(self, entry, excerpt):
-        job = schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry), excerpt=excerpt)
+    def _record_check(self, entry, excerpt, *, meta_updates=None):
+        job = schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry),
+                                                excerpt=excerpt, meta_updates=meta_updates)
         self._bump()
         return job
 
@@ -1096,6 +1177,14 @@ class ScheduleEngine:
                        stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
                        last_check_excerpt=meta['last_check_excerpt'])
         instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
+        if job['target_config'].get('condition') == watch_observer.OBSERVE_CONDITION:
+            verdict = meta.get('observe_last_verdict')
+            context.update(observe_state=meta.get('observe_last_state'), observe_verdict=verdict,
+                           observe_reason=meta.get('observe_last_reason', ''))
+            if verdict == 'fallback_wake':
+                instructions += '外部作业状态已变化，裁判暂不可用。请先核对实际状态，再决定下一步。'
+            elif verdict == 'budget_wake':
+                instructions += '本守望已用尽裁判次数。请核对原作业，并将离散 state 与易变 detail 分开。'
         if run['watch_trigger'] == 'probe_error':
             context.update(exit_code=run['exit_code'], error=run['error'])
             instructions += '守望探针连续故障，已自动暂停。请根据退出码和标准错误排查脚本、运行环境或传输，再核对原外部作业状态。'

@@ -70,7 +70,7 @@ def request(port, method, path, payload, directories):
             headers['Content-Type'] = 'application/json'
         # No URL opener, proxy, redirect or Origin: the token never leaves loopback.
         try:
-            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=15)) as conn:
+            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=60 if isinstance(payload, dict) and payload.get('preflight') else 15)) as conn:
                 conn.request(method, path, body=body, headers=headers)
                 with closing(conn.getresponse()) as response:
                     status, raw = response.status, response.read(2 * 1024 * 1024 + 1)
@@ -92,7 +92,7 @@ def request(port, method, path, payload, directories):
                 details = ['preflight=%s' % preflight.get('outcome', 'unknown')]
                 if preflight.get('exit_code') is not None:
                     details.append('exit_code=%s' % preflight['exit_code'])
-                for key in ('stderr_tail', 'stdout_tail'):
+                for key in ('verdict', 'state_key', 'reason', 'stderr_tail', 'stdout_tail'):
                     value = str(preflight.get(key) or '').strip()
                     if value:
                         details.append('%s=%s' % (key, value[:180]))

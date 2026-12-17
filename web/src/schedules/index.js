@@ -232,7 +232,7 @@ export function createSchedules({
       );
       return node('article', {className: 'detail-watch-card', dataset: errored ? {tone: 'error'} : {}},
         group(node('strong', {text: watch.name}),
-          watchTag(watch.mode === 'predicate' ? '条件守望' : '定时复查'),
+          watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
           watchTag(errored ? '探针异常' : active ? '守望中' : '已暂停', errored ? 'error' : active ? 'watching' : 'paused'),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0),

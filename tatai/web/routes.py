@@ -479,7 +479,9 @@ def _serialize_session_watch(job):
     view = {key: job.get(key) for key in (
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
     )}
-    view.update(mode=job.get('mode') or ('predicate' if job.get('target_kind') == 'script_check' else 'relay'),
+    view.update(mode=job.get('mode') or ('observe' if job.get('target_kind') == 'script_check'
+                    and (job.get('target_config') or {}).get('condition') == 'observe'
+                    else 'predicate' if job.get('target_kind') == 'script_check' else 'relay'),
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
                 max_wakeups=job.get('max_wakeups', 6),
                 last_error=str(job.get('last_error') or '')[:240] or None,
@@ -489,6 +491,9 @@ def _serialize_session_watch(job):
                 last_check_at=meta.get('last_check_at'),
                 last_check_excerpt=str(meta.get('last_check_excerpt') or '')[:240],
                 paused_reason=meta.get('paused_reason'), paused_by=meta.get('paused_by'))
+    for key in ('observe_last_state', 'observe_last_verdict'):
+        if key in meta:
+            view[key] = str(meta[key] or '')[:120] if key == 'observe_last_state' else meta[key]
     return view
 
 

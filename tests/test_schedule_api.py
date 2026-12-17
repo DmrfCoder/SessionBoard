@@ -332,6 +332,92 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('POST', BASE, {**payload, 'preflight': 1})[0], 400)
         self.assertEqual(self.request('PUT', url, {'preflight': None})[0], 400)
 
+    def observe_payload(self, script):
+        return self.payload(
+            job_kind='async_watch', target_kind='script_check', preflight=True, script_content=script,
+            target_config={'script_type': 'sh', 'condition': 'observe', 'escalate_target': {
+                'target_kind': 'session_followup', 'target_config': {'session_id': SID, 'prompt': '读取原查询'},
+            }},
+        )
+
+    def test_observe_post_and_put_preflight_seed_and_replace_observation_cache(self):
+        judge = Mock(return_value={'ok': True, 'verdict': 'running', 'reason': '作业仍在执行'})
+        self.use_patch(self.board.scheduler_engine(), 'observation_judge', judge)
+        initial = """printf '%s\n' '{"state":"RUNNING","detail":"进度 25%"}'"""
+        status, body = self.request('POST', BASE, self.observe_payload(initial))
+        self.assertEqual(status, 201, body)
+        detail = body['preflight']
+        self.assertEqual((detail['outcome'], detail['state_key'], detail['verdict'], detail['reason']),
+                         ('pending', 'running', 'running', '作业仍在执行'))
+        job = body['job']
+        meta = job['watch_meta']
+        self.assertEqual((meta['observe_running_states'], meta['observe_baseline_state'], meta['observe_judge_calls']),
+                         (['running'], 'running', 1))
+        self.assertEqual(meta['last_check_excerpt'], 'RUNNING\n进度 25%')
+        self.assertEqual(judge.call_args.kwargs['cwd'], str(self.data))
+
+        url = f'{BASE}/{job["job_id"]}'
+        judge.return_value = {'ok': True, 'verdict': 'terminal', 'reason': '外部查询已成功'}
+        status, body = self.request('PUT', url, {'preflight': True, 'name': '修改名称'})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body['preflight']['verdict'], 'terminal')
+        self.assertIn('外部查询已成功', body['error'])
+        self.assertEqual(schedule_store.get_job(job['job_id'])['name'], job['name'])
+        self.assertIsNone(judge.call_args.args[0]['previous_state'])
+
+        judge.return_value = {'ok': True, 'verdict': 'running', 'reason': '仍在排队'}
+        status, body = self.request('PUT', url, {
+            'preflight': True, 'script_content': """printf '%s\n' '{"phase":"QUEUED","detail":"位置 2"}'""",
+        })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['preflight']['state_key'], 'queued')
+        meta = body['job']['watch_meta']
+        self.assertEqual((meta['observe_running_states'], meta['observe_baseline_state'], meta['observe_judge_calls']),
+                         (['queued'], 'queued', 1))
+        self.assertEqual(meta['last_check_excerpt'], 'QUEUED\n位置 2')
+        self.assertEqual(schedule_store.list_runs(), [])
+
+    def test_observe_preflight_rejects_terminal_probe_error_and_empty_output(self):
+        judge = Mock()
+        self.use_patch(self.board.scheduler_engine(), 'observation_judge', judge)
+        for script, verdict, reason, expected, outcome in (
+            ('echo SUCCESSED', 'terminal', '外部作业已完成', 409, 'triggered'),
+            ('echo ERROR_PARSE', 'probe_error', '响应解析失败', 422, 'probe_error'),
+            ('exit 0', None, '观测探针未输出状态内容', 422, 'probe_error'),
+        ):
+            with self.subTest(outcome=outcome, verdict=verdict):
+                judge.reset_mock()
+                judge.return_value = {'ok': True, 'verdict': verdict, 'reason': reason}
+                status, body = self.request('POST', BASE, self.observe_payload(script))
+                self.assertEqual(status, expected, body)
+                self.assertEqual(body['preflight']['outcome'], outcome)
+                self.assertIn(reason, body['error'])
+                if verdict is None:
+                    judge.assert_not_called()
+                    self.assertNotIn('state_key', body['preflight'])
+                else:
+                    judge.assert_called_once()
+                    self.assertEqual(body['preflight']['verdict'], verdict)
+                self.assertEqual(schedule_store.list_jobs(), [])
+                self.assertEqual(schedule_store.list_runs(), [])
+
+    def test_observe_preflight_admits_unverified_baseline_when_judge_unavailable(self):
+        judge = Mock(return_value={'ok': False, 'error': '裁判通道离线'})
+        self.use_patch(self.board.scheduler_engine(), 'observation_judge', judge)
+        payload = self.observe_payload('echo RUNNING')
+        payload['target_config']['cwd'] = str(self.data / 'probe-cwd')
+        Path(payload['target_config']['cwd']).mkdir()
+        status, body = self.request('POST', BASE, payload)
+        self.assertEqual(status, 201, body)
+        detail = body['preflight']
+        self.assertEqual((detail['outcome'], detail['state_key'], detail['warning']),
+                         ('pending_unverified', 'running', '裁判通道离线'))
+        meta = body['job']['watch_meta']
+        self.assertEqual((meta['observe_baseline_state'], meta['observe_running_states'],
+                          meta['observe_last_verdict']), ('running', [], 'unverified'))
+        self.assertEqual(judge.call_args.kwargs['cwd'], payload['target_config']['cwd'])
+        self.assertEqual(schedule_store.list_runs(), [])
+
     def test_run_now_runs_listing_and_cancel_owned_queue(self):
         job = self.create()
         job_path = f'{BASE}/{job["job_id"]}'

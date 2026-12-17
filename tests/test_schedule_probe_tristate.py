@@ -127,6 +127,52 @@ class ScheduleProbeTests(unittest.TestCase):
                 )
                 self.assertEqual(result['status'], expected)
 
+    def test_observe_rejects_nonzero_empty_and_probe_diagnostics(self):
+        for code, stdout, stderr, message in (
+            (1, b'RUNNING', b'query unavailable', '退出码 1'),
+            (0, b'', b'', '观测探针未输出状态内容'),
+            (0, b'RUNNING', b'ssh: Connection refused', 'Connection refused'),
+            (0, b'RUNNING', b'jq: parse error: bad JSON', 'parse error'),
+            (0, b'TOWER_PROBE_ERROR\n' + b'x' * 9000, b'', '退出码 0'),
+            (0, b'RUNNING', b'x' * 8188 + b'TOWER_PROBE_ERROR' + b'x' * 9000, '退出码 0'),
+        ):
+            with self.subTest(code=code, message=message):
+                result = schedule_engine._classify_script_outcome(
+                    'async_watch', {'condition': 'observe'}, code, io.BytesIO(stdout), io.BytesIO(stderr),
+                )
+                self.assertEqual(result['status'], 'failed')
+                self.assertFalse(result['triggered_condition'])
+                self.assertNotIn('observation', result)
+                self.assertIn(message, result['error'])
+
+    def test_observe_reads_full_small_json_and_bounds_large_output_to_tail(self):
+        config = {'condition': 'observe'}
+        full = b'{"state":"RUNNING","detail":"' + b'x' * 9000 + b'"}'
+        large = b'x' * 65536 + b'\n{"state":"SUCCESSED"}\n'
+        for stdout, state in ((full, 'running'), (large, 'successed')):
+            result = schedule_engine._classify_script_outcome(
+                'async_watch', config, 0, io.BytesIO(stdout), io.BytesIO(),
+            )
+            self.assertEqual(result['status'], 'observed')
+            self.assertFalse(result['triggered_condition'])
+            self.assertEqual(result['observation']['state_key'], state)
+            self.assertTrue(result['observation']['structured'])
+            self.assertLessEqual(len(result['stdout_tail']), 8192)
+
+    def test_observe_rejects_shell_and_python_discard_at_registration_and_update(self):
+        for script_type, invalid, valid in (
+            ('sh', 'remote 2>/dev/null', 'echo RUNNING'),
+            ('sh', 'out=$(remote 2>/dev/null || true); echo "$out"', 'echo RUNNING'),
+            ('py', 'import subprocess\nsubprocess.run(["remote"], stderr=subprocess.DEVNULL)', 'print("RUNNING")'),
+        ):
+            options = {'condition': 'observe', 'script_type': script_type}
+            with self.subTest(script_type=script_type, invalid=invalid):
+                with self.assertRaisesRegex(store.ScheduleValidationError, 'stderr'):
+                    store.create_job(self.payload(invalid, **options))
+                job = store.create_job(self.payload(valid, **options))
+                with self.assertRaisesRegex(store.ScheduleValidationError, 'stderr'):
+                    store.update_job(job['job_id'], {'script_content': invalid})
+
     def test_preflight_timeout_reports_failure_without_a_run(self):
         script = 'while :; do :; done'
         result = schedule_engine.preflight_script_check(store.validate_job_payload(self.payload(script)), script,
