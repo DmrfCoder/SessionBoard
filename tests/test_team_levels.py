@@ -847,9 +847,9 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '禁重扫全仓',
-            '从第一性原理亲自定方案',
-            '问题本质、核心不变量、根治机制与补丁取舍及契约边界',
-            '禁照搬一线局部补丁',
+            '方案、契约修订及推进中缺陷均从第一性原理处理',
+            '首段写问题本质、核心不变量与根治机制或例外取舍',
+            teams.ARCHITECT_ANTI_PATCH_REDLINES,
             '@2-2 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案',
             '均衡并发拆派 @2-1 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码',
             '并发派 @1-2 mode="research" 分片调研',

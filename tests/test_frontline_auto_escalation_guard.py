@@ -8,6 +8,45 @@ from tatai.core import team_orchestrator as orchestrator, teams
 
 
 class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
+    def test_architect_feedback_rechecks_code_and_failures_but_not_successful_research(self):
+        cases = (
+            ('code', '已完成编码。', True),
+            ('research', '只读取证完成。', False),
+            ('research', '取证依赖不可用。<tower-step-status>blocked</tower-step-status>', True),
+            ('review', '<tower-verdict status="REVISE">状态机边界错误</tower-verdict>', True),
+        )
+        for mode, reply, should_nudge in cases:
+            with self.subTest(mode=mode, reply=reply):
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == '2-1':
+                        return reply, None
+                    if '已完成执行' not in instruction:
+                        return f'<tower-delegate to="2-1" mode="{mode}">处理工单</tower-delegate>', None
+                    self.assertEqual('第一性原理自检：' in instruction, should_nudge)
+                    if should_nudge:
+                        self.assertIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, instruction)
+                    return '已核对工单回执。', None
+
+                self.run_turn('@3-1 处理当前工作。', ['3-1', '2-1', '3-1'], executor=worker)
+
+    def test_architect_gate_rejection_delivers_root_cause_nudge(self):
+        self.cfg['final_gate']['enabled'] = True
+        teams.update_team_session_config(self.sid, self.cfg)
+        rejection = {'gate_verdict': 'REJECT', 'summary': '缺少验证', 'hard_issues': []}
+        instructions = []
+
+        def worker(role, full_prompt, instruction):
+            instructions.append(instruction)
+            return '申请结单。' if len(instructions) == 1 else '已核对根因和状态边界。', None
+
+        with patch.object(orchestrator, '_audit_closing_reply', side_effect=[rejection, None]):
+            self.run_turn('@3-1 完成预审并验收。', ['3-1', '3-1'], executor=worker)
+        self.assertIn(teams.architect_first_principles_nudge('gate_rework'), instructions[1])
+        self.assertNotIn(
+            teams.ARCHITECT_ANTI_PATCH_REDLINES,
+            orchestrator._gate_rework_instruction(rejection, {}),
+        )
+
     def assert_automatic_handoff(self, reason):
         ledger = teams.list_ledger_entries(self.sid)
         entries = [entry for entry in ledger if entry['entry_kind'] == 'handoff']

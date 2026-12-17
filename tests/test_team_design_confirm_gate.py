@@ -321,6 +321,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
                 if rid == '3-1':
                     if '已完成执行' in instruction:
                         return ('全部编码已完成并交付。', 'w-31')
+                    self.assertIn(teams.architect_first_principles_nudge('escalation'), instruction)
                     return (
                         '方案如下：\n1. 新增协议字段\n2. 前端适配。\n'
                         '<tower-spec>边界：core/a.py 与 web/b.js\n必测：make test-py</tower-spec>\n'

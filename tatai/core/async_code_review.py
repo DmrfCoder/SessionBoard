@@ -288,7 +288,10 @@ def resolve_async_review_target(
     return primary
 
 
-def build_async_review_prompt(snapshot: dict[str, Any], *, user_goal: str = '') -> str:
+def build_async_review_prompt(
+    snapshot: dict[str, Any], *, user_goal: str = '',
+    architect_spec: str = '', check_patch_workarounds: bool = False,
+) -> str:
     """Build a strict P0/P1-only background code review prompt from a diff snapshot."""
     files = list((snapshot or {}).get('real_code_files') or ())
     changed_lines = int((snapshot or {}).get('changed_lines') or 0)
@@ -301,11 +304,14 @@ def build_async_review_prompt(snapshot: dict[str, Any], *, user_goal: str = '') 
         '仅报告客观、具体的 P0/P1 真实缺陷：',
         '- P0：崩溃/未捕获异常、并发竞态或死锁、数据损坏/丢失、严重安全或权限漏洞。',
         '- P1：明确违反用户目标的核心逻辑错误、状态机/边界条件错误导致功能失效。',
+        *([teams.ARCHITECT_ANTI_PATCH_P1_RULE] if check_patch_workarounds else []),
         '严禁报告代码风格、命名偏好、轻微重构建议、假设性担忧或 P2/P3 问题。',
         '如果没有确凿的 P0/P1 缺陷，必须返回 verdict="CLEAN" 且 findings=[]。',
     ]
     if goal_excerpt:
         parts.append(f'\n用户目标：\n{goal_excerpt}')
+    if check_patch_workarounds and (spec_excerpt := _clip_text(architect_spec, 1600)):
+        parts.append(f'\n本轮施工契约（审查依据）：\n{spec_excerpt}')
     parts.append(f'\n变更文件（{len(files)} 个，约 {changed_lines} 行，HEAD={head_sha or "unknown"}）：')
     parts.append('\n'.join(f'- {path}' for path in files[:40]) or '- (无)')
     parts.append(f'\nDiff：\n```diff\n{diff_text or "(empty diff)"}\n```')
@@ -444,6 +450,8 @@ def schedule_async_code_review(
     runner: Callable[..., dict[str, Any]] | None = None,
     session_aiden_degraded: bool = False,
     exclude_aiden_models: Any = (),
+    architect_spec: str = '',
+    check_patch_workarounds: bool = False,
 ) -> str | None:
     """Schedule a non-blocking heterogeneous background code review for `root_session_id`."""
     cancel_async_review(root_session_id, reason='superseded')
@@ -500,7 +508,10 @@ def schedule_async_code_review(
 
     def _worker() -> None:
         started_mono = time.monotonic()
-        prompt = build_async_review_prompt(snapshot, user_goal=user_goal)
+        review_options = (
+            {'architect_spec': architect_spec, 'check_patch_workarounds': True} if check_patch_workarounds else {}
+        )
+        prompt = build_async_review_prompt(snapshot, user_goal=user_goal, **review_options)
         candidates = [target, *(target.get('fallback_targets') or ())]
         normalized: dict[str, Any] | None = None
         used_target = target

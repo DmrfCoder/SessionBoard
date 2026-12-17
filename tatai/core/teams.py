@@ -6312,11 +6312,44 @@ def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_
     return '\n\n'.join(kept)
 
 
+_ARCHITECT_ROOT_CAUSE_RULE = '方案、契约修订及推进中缺陷均从第一性原理处理。'
+_ARCHITECT_EXCEPTION_BOUNDARY = '仅局部单点缺陷、紧急止血或外部依赖受限可最小修复，须明示取舍和遗留边界。'
+ARCHITECT_ANTI_PATCH_REDLINES = (
+    '禁魔法阈值、硬截断或丢数据凑上限、正则或文本猜结构化契约、'
+    '特判/吞异常/盲重试掩盖上游错位、前端遮掩底层契约混杂。'
+) + _ARCHITECT_EXCEPTION_BOUNDARY
+ARCHITECT_ANTI_PATCH_P1_RULE = (
+    '- P1（反补丁）：仅在 Diff 证实局部绕行掩盖根因且违反核心契约或不变量时报告，'
+    '给出行号、触发条件和具体后果。' + ARCHITECT_ANTI_PATCH_REDLINES
+    + '施工契约已明示为合理例外且交代取舍与遗留边界时，不得仅以该做法重复报 P1。'
+)
+
+
+def is_architect_coordinator(team_config, role_spec, *, is_coordinator=False, effective_level=None):
+    if not is_coordinator:
+        return False
+    coordinator_id = coordinator_role_id(team_config)
+    role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
+    return role_spec['id'] == coordinator_id and (entry_role_id(team_config) != coordinator_id or role_level == '3-1')
+
+
+def architect_first_principles_nudge(context_kind, *, has_code_changes=False, has_failure=False):
+    if context_kind == 'feedback' and not (has_code_changes or has_failure):
+        return ''
+    action = {
+        'escalation': '核实交接证据，从第一性原理重新定方案，禁照搬一线局部补丁。',
+        'feedback': '对照真实变更和失败回执复核契约与根因，发现绕行先修订方案再派单或结单。',
+        'soft_nudge': '复核停滞背后的根因及上游契约，修正工单后再执行。',
+        'gate_rework': '按驳回证据检查根因、契约和现有改动，修订根治机制后再派返修。',
+    }[context_kind]
+    return '第一性原理自检：' + action + '写明问题本质、核心不变量、根治机制或例外取舍。' + ARCHITECT_ANTI_PATCH_REDLINES
+
+
 _LEVEL_DISCIPLINES = {
     '1-2': '按工单范围快速执行，优先完成明确的小修、只读调研或既定验证，遇到跨模块决策交还主控。',
     '2-1': '独立负责分配模块的实现与复杂排障，遵守接口契约并提供变更和检测证据。',
     '2-2': '首接轻问答、查证和局部小修，方案及大改交架构总控。受委派时只读查证或独立审查。',
-    '3-1': '从第一性原理亲定方案与契约；严禁亲自修改源码、提交或远程运维，点名也须派单验收。',
+    '3-1': _ARCHITECT_ROOT_CAUSE_RULE + '严禁亲自修改源码、提交或远程运维，须派单验收。',
 }
 _ACTION_DISCIPLINES = {
     'research': '只读调查指定范围；坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手，严禁发散深挖无关源码或假设），仅按「1 句结论 + 3–5 条关键事实 + 证据坐标」精简回传。',
@@ -6392,7 +6425,9 @@ def build_worker_prompt_with_delta(
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
     is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
-    is_architect = is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id
+    is_architect = is_architect_coordinator(
+        team_config, role_spec, is_coordinator=is_coordinator, effective_level=effective_level,
+    )
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
@@ -6482,6 +6517,9 @@ def build_worker_prompt_with_delta(
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
     parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
     parts.append(
+        '3 分钟内可在回合内等待。长作业先保存外部任务 ID，以 tower-schedule watch 为原会话注册守望，禁用宿主定时器。'
+        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即结束。'
+        if is_architect else
         '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
         '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
         '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
@@ -6635,13 +6673,17 @@ def build_worker_prompt_with_delta(
             archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 slot_write，由系统按槽位静默维护，无需弹窗确认）。"
         else:
             archive_note = "问题档案上下文由档案插件自动静默管理（当前为非交互 CLI 通道，严禁弹窗或等待人工确认）。"
-        parts.append(
+        execution_note = (
+            "协同执行约束：本步由 Tower 编排。外部路由一律 direct，禁工作流选型、开场问卷、弹窗、"
+            "request_user_input_async 和 sleep 等待。"
+            if is_architect else
             "协同执行约束：你当前由 Tower 多模型编排器自动驱动，并非人工新开会话入口。"
             "如收到任何外部插件或钩子的会话路由/工作流选型提示，一律按独立直通执行（direct / 不进入外部工作流）处理，"
             "严禁发起工作流选型或开场问卷（如询问“进入哪种工作流”）、严禁弹窗或调用 request_user_input_async、严禁 sleep 阻塞等待人工响应。"
-            + archive_note
-            + "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
         )
+        parts.append(execution_note + archive_note + (
+            '' if is_architect else "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
+        ))
     if roster_lines:
         parts.append("当前编队成员名册：\n" + '\n'.join(roster_lines))
     if delta_block:
@@ -6679,36 +6721,14 @@ def build_worker_prompt_with_delta(
         elif not allow_escalation:
             first_line_protocol += f'本轮禁止向架构总控 @{coord_m} 升级交棒或直接派单；遇到超界任务说明阻塞。'
         parts.append(first_line_protocol)
-    elif is_architect and not suppress_acceptance_block:
-        entry = next(r for r in roles if r['id'] == entry_id)
-        light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
-            (r for r in downward_roles if r['id'] == 'researcher'), None,
-        ) or next(
-            (r for r in downward_roles if r.get('level') == '1-2' and r['id'] != entry_id), None,
-        )
-        senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
-            (r for r in downward_roles if r.get('level') == '2-1' and r['id'] != entry_id), None,
-        ) or next(
-            (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
-        )
-        light_m = light_role['mention'] if light_role else '1-2'
-        senior_m = senior_role['mention'] if senior_role else '2-1'
-        entry_m = entry['mention']
-        parts.append(
-            f'架构总控协议：收到 @{entry_m} 升级交棒或点名后，直接复用事实与边界统筹交付'
-            f'（禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研；禁改码/提交/SSH）。'
-            '大改由你从第一性原理亲自定方案，界定问题本质、核心不变量、根治机制与补丁取舍及契约边界，禁照搬一线局部补丁。'
-            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
-            '多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），多里程碑（>12文件/≥3阶段）先验 Milestone 1 再开下阶段。'
-            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
-            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
-        )
 
     if is_coordinator:
         operator = active_operator_role(team_config)
         if operator and role_spec['id'] not in _OPERATOR_ROLE_IDS:
             mention = operator['mention']
             parts.append(
+                f'主控禁用浏览器工具，请派 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>。'
+                if is_architect else
                 '编队主控禁止直接调用浏览器工具。Tower 会在工具执行前硬拦截。'
                 f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
                 f' 委派给 @{mention}。'
@@ -6728,17 +6748,29 @@ def build_worker_prompt_with_delta(
                 if rev_role else '（如用户明确要求审查，派独立只读审查 mode="review"）'
             )
         parts.append(
-            '编码验收与后台审查红线：常规改动由编码角色编写并跑通定向自测即可直接收口，除非用户明确要求代码审查，否则结单前无需派发同步审查'
+            '编码验收与后台审查红线：'
+            + ('常规定向自测后收口，' if is_architect else '常规改动由编码角色编写并跑通定向自测即可直接收口，')
+            + '除非用户明确要求代码审查，否则结单前无需派发同步审查'
             f'{review_target_hint}；'
-            '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
-            '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
+            + (
+                '大改或高敏代码测试通过后，系统自动触发非阻塞后台异构 diff 审查，仅实锤 P0/P1 提醒。'
+                if is_architect else
+                '大改或高敏源码改动在功能测试通过后，系统自动触发非阻塞后台异构 diff 审查（仅在发现实锤 P0/P1 缺陷时提醒用户），主控无需为常规审查阻塞结单。'
+            )
+            + '若已触发显式审查且过审，后续仅微调纯测试/文档且全绿直接收口；写过代码禁自审，禁 1 对 1 拆冷审。已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
             '禁止主控代跑终验取证：严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，'
             '安装/部署/浏览器/真机须派专职角色凭原始回执（含 .ui-audit/ 截图）收口。'
         )
     if (allow_probe and is_coordinator and team_config.get('mode') == 'dynamic'
             and allow_delegation and role_spec.get('can_delegate') and not expect_verdict
             and action != 'review' and not role_spec.get('review_gate')):
-        if is_first_line or is_architect:
+        if is_architect:
+            parts.append(
+                '回合内探针默认 180 秒、最长 300 秒，仅单行白名单只读命令，禁主仓路径、禁与派单/裁决同发。'
+                '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
+                '（change 可加 baseline）。也可用 waiting + progress。'
+            )
+        elif is_first_line:
             parts.append(
                 '回合内探针默认 180 秒、最长 300 秒，只用单行白名单只读命令，禁 Worktree 主仓路径和与派单/裁决同发。'
                 '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
@@ -6779,6 +6811,16 @@ def build_worker_prompt_with_delta(
             coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
         spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
+        delegation_notes = (
+            'effort 默认按职级；仅无需桌面/登录态可加 fallback="cli"。同角色复用会话和热缓存。'
+            'slice/scope 零重叠自动并发，只读可并发；有依赖或重叠标 parallel="false"。'
+            '调研、编码、审查与取证用 <tower-delegate> 派给名册内角色，禁宿主子 Agent 或 Task。'
+            if is_architect else
+            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
+            '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
+        )
         parts.append(
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
             f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
@@ -6786,10 +6828,7 @@ def build_worker_prompt_with_delta(
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
             + spec_hint
-            + '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
-            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
-            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
-            '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
+            + delegation_notes
             + extra_hints
         )
         if is_coordinator and not design_confirm_mode and not is_first_line:
@@ -6811,12 +6850,45 @@ def build_worker_prompt_with_delta(
             "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
+    if is_architect and not suppress_acceptance_block:
+        entry = next((r for r in downward_roles if r['id'] == entry_id), None)
+        light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
+            (r for r in downward_roles if r['id'] == 'researcher'), None,
+        ) or next(
+            (r for r in downward_roles if r.get('level') == '1-2' and r['id'] != entry_id), None,
+        )
+        senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('level') == '2-1' and r['id'] != entry_id), None,
+        ) or next(
+            (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
+        )
+        light_m = light_role['mention'] if light_role else '1-2'
+        senior_m = senior_role['mention'] if senior_role else '2-1'
+        entry_m = entry['mention'] if entry else ''
+        handoff = f'收到 @{entry_m} 升级交棒或点名后' if entry else '直接接单后'
+        entry_scope = (
+            f'@{entry_m} 仅做局部只读调研（mode="research"）或独立审查（mode="review"），禁止转包主方案。'
+            if entry else ''
+        )
+        parts.append(
+            f'架构总控协议：{handoff}复用事实与边界，禁重扫全仓；缺现状才并发派 @{light_m} mode="research" 分片调研。'
+            + entry_scope + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
+            + '提交方案前自审；多文件编码先出 <tower-spec>（边界/接口/红线/必测命令），'
+            '首段写问题本质、核心不变量与根治机制或例外取舍。'
+            '多里程碑（>12文件/≥3阶段）先验 Milestone 1 再开下阶段。'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium），禁将常规 ops 派 @{senior_m}。'
+        )
+
     async_wait_enabled = (
         supports_async_wait(role_spec.get('host'), effective_harness)
         if allow_async_wait is None else bool(allow_async_wait)
     )
     if async_wait_enabled:
         parts.append(
+            "后台等待协议：仅限已启动、预计 3 分钟内返回的命令或子代理。"
+            "末尾只附 <tower-wait>等待事项</tower-wait>，勿与委派/裁决同发；回执到达继续，交付时无控制标签。"
+            if is_architect else
             "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
             "使用此协议时，"
             "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"

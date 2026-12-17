@@ -108,6 +108,35 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         self.assertLessEqual(len(p_31), 3500)
         self.assertIn('后台异构 diff 审查', p_22)
         self.assertIn('后台异构 diff 审查', p_31)
+        self.assertLess(p_31.index('主控拆解与委派协议'), p_31.index('架构总控协议'))
+        self.assertLess(p_31.index('架构总控协议'), p_31.index('后台等待协议'))
+
+    def test_architect_protocol_only_targets_the_configured_coordinator(self):
+        for role_id in ('2-2', '2-1', '1-2'):
+            role = self.by_id[role_id]
+            self.assertFalse(teams.is_architect_coordinator(self.tiered, role, is_coordinator=True))
+            prompt, _ = teams.build_worker_prompt_with_delta(
+                self.sid, self.tiered, role, '普通任务', allow_delegation=True,
+                is_coordinator=role_id == '2-2', data_dir=self.data,
+            )
+            self.assertNotIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, prompt)
+        daily = teams.daily_dev_preset()
+        lead = next(role for role in daily['roles'] if role['id'] == teams.coordinator_role_id(daily))
+        self.assertFalse(teams.is_architect_coordinator(daily, lead, is_coordinator=True))
+        role = self.by_id['3-1']
+        direct = dict(self.tiered, entry_role=role['id'])
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, direct, role, '直接制定方案',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertTrue(teams.is_architect_coordinator(direct, role, is_coordinator=True))
+        self.assertFalse(teams.is_architect_coordinator(direct, role))
+        self.assertFalse(teams.is_architect_coordinator(direct, role, is_coordinator=True, effective_level='2-2'))
+        self.assertIn('架构总控协议：直接接单后', prompt)
+        self.assertIn(teams.ARCHITECT_ANTI_PATCH_REDLINES, prompt)
+        self.assertNotIn('收到 @3-1 升级交棒', prompt)
+        self.assertNotIn('@3-1 仅做局部只读调研', prompt)
+        self.assertLessEqual(len(prompt), 3500)
 
 
 if __name__ == '__main__':
