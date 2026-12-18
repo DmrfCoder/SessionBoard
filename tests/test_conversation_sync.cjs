@@ -247,5 +247,58 @@ function fixture(responses){
     assert.equal(scope.messageCache.peek('s1').messages[0].text,'active computer');
     assert.equal(scope.messageCache.peekFor('one','s1').stamp,'old','a result from an expired computer epoch is discarded');
   }
+  {
+    // Transient sync failure schedules automatic backoff retry (2s -> 4s) and clears the banner on recovery,
+    // without waiting 60s for LIVE_POLL_MS.
+    const {scope}=fixture([
+      Error('HTTP 503'),
+      Error('HTTP 503'),
+      {messages:[{role:'user',text:'a'},{role:'assistant',text:'ok'}],revision:2,stamp:'9:completed'},
+    ]);
+    const retryTimers=[];
+    scope.setTimeout=(fn,ms)=>{const h={fn,ms,cleared:false};retryTimers.push(h);return h};
+    scope.clearTimeout=h=>{if(h)h.cleared=true};
+    scope.serverMessages=[{role:'user',text:'a'}];scope.shownRevision=1;
+    await scope.refreshMessages();
+    assert.equal(scope.syncEl.textContent,'同步失败，正在重试…');
+    assert.equal(scope.syncEl.hidden,false);
+    const firstRetry=retryTimers.find(t=>!t.cleared&&t.ms===2000);
+    assert.ok(firstRetry,'first retry must be scheduled at 2000ms');
+    firstRetry.cleared=true;
+    firstRetry.fn();
+    await tick();
+    await scope.messagesBusy;
+    const secondRetry=retryTimers.find(t=>!t.cleared&&t.ms===4000);
+    assert.ok(secondRetry,'second retry must back off to 4000ms');
+    secondRetry.cleared=true;
+    secondRetry.fn();
+    await tick();
+    await scope.messagesBusy;
+    assert.equal(vm.runInContext('syncFailed',scope),false,'recovery clears syncFailed');
+    assert.equal(scope.syncEl.hidden,true,'recovery hides the error banner');
+    assert.equal(scope.serverMessages.length,2);
+    assert.equal(retryTimers.filter(t=>!t.cleared).length,0,'no dangling retry timer remains after recovery');
+  }
+  {
+    // Aborted request on messagesAbort must NOT falsely mark syncFailed=true.
+    const {scope}=fixture(['hang']);
+    scope.serverMessages=[{role:'user',text:'a'}];scope.shownRevision=1;
+    const job=scope.refreshMessages();
+    await tick();
+    vm.runInContext('messagesAbort?.abort()',scope);
+    await job;
+    assert.equal(vm.runInContext('syncFailed',scope),false,'external abort must not trigger syncFailed');
+    assert.equal(scope.syncEl.hidden,true);
+  }
+  {
+    // Post-fetch render exception must NOT falsely flip syncFailed=true or loop retries.
+    const {scope}=fixture([{messages:[{role:'user',text:'a'},{role:'assistant',text:'b'}],revision:2,stamp:'9:completed'}]);
+    scope.console={error(){}};
+    scope.renderConversation=()=>{throw Error('dom glitch')};
+    await scope.refreshMessages();
+    assert.equal(vm.runInContext('syncFailed',scope),false,'post-fetch render error must not show network syncFailed');
+    assert.equal(scope.syncEl.hidden,true);
+    assert.equal(scope.serverMessages.length,2);
+  }
   console.log('conversation sync ok');
 })().catch(e=>{console.error(e);process.exit(1)});

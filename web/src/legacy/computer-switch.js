@@ -285,6 +285,7 @@ function handleComputerSwitched(detail){
   refreshBusy=null;
   refreshAgain=false;
   syncFailed=false;
+  if(typeof clearSyncRetry==='function')clearSyncRetry();
   staleSince=0;
   shownStamp=null;
   lastSelectedSyncSig='';
