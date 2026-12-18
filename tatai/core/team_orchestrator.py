@@ -5023,8 +5023,6 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
                 kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
                 continue
-            if not isinstance(exc, RuntimeError):
-                raise
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
@@ -5083,6 +5081,8 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 role = next_role
                 kwargs.update(harness_override=None, codex_options=None, resume_attach=None)
                 continue
+            if not isinstance(exc, RuntimeError):
+                raise
             if workflow_actor or not is_quota_exhausted_error(exc) or (
                 stop_event is not None and stop_event.is_set()
             ):
