@@ -15,6 +15,7 @@ import uuid
 import app_server_bridge
 import claude_launch
 
+from tatai import identity
 from tatai.core import final_gate_evidence, goal_anchor, team_policy, teams
 
 ISSUE_CATEGORIES = ('unmet_criterion', 'hidden_failure', 'scope_shrinkage')
@@ -449,8 +450,8 @@ def isolated_environment(parent=None):
     env = {
         key: value for key, value in (os.environ if parent is None else parent).items()
         if not key.startswith(('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_', 'ANTIGRAVITY_'))
-        and key not in {'CLAUDECODE', 'CLAUDE_PID', 'SESSION_BOARD_CLI_RUNNER',
-                        'SESSION_BOARD_ROOT_SESSION', 'SESSION_BOARD_AGY_LAUNCH_ID'}
+        and key not in {'CLAUDECODE', 'CLAUDE_PID', 'CODEX_THREAD_ID'}
+        and key not in identity.RUNNER_IDENTITY_ENV_KEYS
     }
     env.update(TOWER_IGNORE_SESSION='1', SESSION_BOARD_IGNORE='1')
     return env

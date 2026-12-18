@@ -245,13 +245,12 @@ class AcpTurnRunner:
             effective_tier, agy_bin=agy_bin, app_data_dir=app_data_dir,
             include_default_customizations=include_default_customizations,
         )
-        self.env = env if env is not None else cli_turn_runner.clean_cli_env(root_session_id=root_session_id)
+        self.env = env if env is not None else cli_turn_runner.clean_cli_env(
+            provider='antigravity', root_session_id=root_session_id,
+        )
         if ephemeral and env is None:
-            for key in (identity.ENV_CLI_RUNNER, identity.ENV_ROOT_SESSION, identity.ENV_AGY_LAUNCH_ID):
+            for key in identity.RUNNER_IDENTITY_ENV_KEYS:
                 self.env.pop(key, None)
-            for prefix in ('SESSION_BOARD', 'TATAI', 'TOWER'):
-                for suffix in ('CLI_RUNNER', 'ROOT_SESSION', 'AGY_LAUNCH_ID'):
-                    self.env.pop(f'{prefix}_{suffix}', None)
             self.env.update(TOWER_IGNORE_SESSION='1', SESSION_BOARD_IGNORE='1', LARKAI_HOOK_BRIDGE_DISABLED='1')
         self.active_turn_id = turn_id or 'antigravity-' + uuid.uuid4().hex[:12]
         self.data_dir = Path(data_dir) if data_dir else None

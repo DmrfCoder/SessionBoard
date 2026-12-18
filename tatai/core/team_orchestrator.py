@@ -3223,7 +3223,8 @@ def _launch_or_resume_claude_worker(
             root_session_id=worker_sid,
             cwd=cwd,
             command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=worker_sid, data_dir=paths.DATA_DIR, port=paths.PORT),
+            env=cli_turn_runner.clean_cli_env(provider='claude', root_session_id=worker_sid,
+                                             data_dir=paths.DATA_DIR, port=paths.PORT),
             target_native_id=native,
             clean_prompt=clean_prompt,
             turn_id=turn_id,
@@ -3585,7 +3586,8 @@ def _launch_or_resume_antigravity_worker(
                 schedule_hide_background_conversation(native_id, force=True)
 
         prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
-        env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=paths.DATA_DIR, port=paths.PORT)
+        env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
+                                           data_dir=paths.DATA_DIR, port=paths.PORT)
         if _use_legacy_agy_cli():
             cmd = cli_turn_runner.build_antigravity_command(
                 cwd, prompt_with_imgs, mode='new', model=model, effort=effort,

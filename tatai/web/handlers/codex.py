@@ -26,6 +26,7 @@ from tatai.core.followup_state import _clear_settled_followup, pending_cli_follo
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
@@ -296,6 +297,8 @@ class CodexHandlers:
         try:
             import board_hook_dispatch
             event = self.read_plugin_json()
+            if event.get('provider') != 'trae':
+                validate_hook_runner_claims(self.server, 'codex', event)
             output = board_hook_dispatch.dispatch(event)
             if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
                 import cli_continuations

@@ -30,6 +30,7 @@ from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
@@ -286,7 +287,8 @@ class ClaudeHandlers:
                 root_session_id=session_id,
                 cwd=root,
                 command=cmd,
-                env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
+                env=cli_turn_runner.clean_cli_env(provider='claude', root_session_id=session_id,
+                                                 data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
                 target_native_id=native,
                 clean_prompt=prompt,
                 turn_id=turn_id,
@@ -539,6 +541,7 @@ class ClaudeHandlers:
         try:
             import claude_hook_dispatch
             event = claude_hook_dispatch.normalize(self.read_plugin_json())
+            validate_hook_runner_claims(self.server, 'claude', event)
             if event.get('subagent'):
                 root_sid, is_child = event['session_id'], False
             else:
