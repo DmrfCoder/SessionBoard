@@ -2,6 +2,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from queue import Queue
 import sys
 import tempfile
 import threading
@@ -108,6 +109,113 @@ class TranscriptInstantCacheTests(unittest.TestCase):
         self.assertEqual(queue.qsize(), 1)
         self.assertEqual(pending, {ROOT})
         thread.return_value.start.assert_called_once_with()
+
+    def test_prewarm_queue_reports_full_and_retries(self):
+        jobs, pending = self.board._transcript_prewarm = Queue(maxsize=1), set()
+        self.assertTrue(transcripts.queue_transcript_prewarm(self.board, ROOT))
+        self.assertTrue(transcripts.queue_transcript_prewarm(self.board, ROOT))
+        self.assertFalse(transcripts.queue_transcript_prewarm(self.board, WORKER))
+        self.assertEqual(pending, {ROOT})
+        self.assertEqual(jobs.get_nowait(), ROOT)
+        pending.remove(ROOT)
+        self.assertTrue(transcripts.queue_transcript_prewarm(self.board, WORKER))
+
+    def test_prefix_v2_wire_format_and_historical_edits(self):
+        message = {
+            'role': 'assistant', 'reply_source': 'cli', 'phase': 'final_answer', 'kind': 'worktree_deploy_event',
+            'request_id': 'req-1', 'images': [{}], 'tool_steps': [{}, {}], 'asks_question': True,
+            'worktree_conflict_child': True, 'worktree_conflict_state': 'running', 'worktree_conflict_manual': True,
+            'worktree_conflict_attempt': 0, 'worktree_deploy_child': True, 'event_state': 'queued',
+            'event_kind': 'deploy', 'dismissed': True, 'post_deploy_commit': {'status': 'saved', 'commit': 'abc'},
+            'trigger': {'kind': 'workflow'}, 'team_meta': {
+                'kind': 'role_reply', 'role_id': 'lead', 'is_intermediate': False, 'status': 'done',
+                'resolved': True, 'gate_verdict': 'pass', 'checkpoint_kind': 'stage_confirm',
+                'alert_id': 'alert-1', 'resolution': 'fixed',
+            },
+            'text': '发🚀',
+        }
+        signature = transcripts.transcript_prefix_sig_v2
+        expected = 'v2:2:3:739c8cc1:57f5a307'
+        self.assertEqual(signature([message, None]), expected)
+        self.assertEqual(signature([message, {}]), expected)
+        self.assertEqual(signature([]), 'v2:0:0:00000000:00000000')
+        for change in (
+            {'text': '改🚀'},
+            {'worktree_conflict_state': 'blocked'},
+            {'event_state': 'completed'},
+            {'post_deploy_commit': dict(message['post_deploy_commit'], commit='xyz')},
+            {'trigger': {'kind': 'schedule'}},
+            {'team_meta': dict(message['team_meta'], is_intermediate=True)},
+            {'team_meta': dict(message['team_meta'], is_intermediate=None)},
+            {'team_meta': dict(message['team_meta'], resolved=False)},
+            {'team_meta': dict(message['team_meta'], alert_state='reopened')},
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(signature([dict(message, **change), None]), expected)
+
+    def test_messages_opts_into_team_suffix_with_v2(self):
+        self.add_task(ROOT, is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.update_team_state(ROOT, status='completed')
+        teams.append_ledger_entry(ROOT, 'user', 'first step')
+        teams.append_ledger_entry(ROOT, 'user', 'historical conflict', meta={'request_id': 'worktree_conflict_old'})
+        teams.append_ledger_entry(ROOT, 'role_reply', 'conflict resolved', role_id='lead')
+        teams.append_ledger_entry(ROOT, 'user', 'next step')
+        for index in range(10):
+            teams.append_ledger_entry(ROOT, 'role_reply', f'reply {index}', role_id='lead')
+        teams.append_ledger_entry(ROOT, 'system', 'status')
+        teams.append_ledger_entry(ROOT, 'system', 'more status')
+        before = self.get_messages(ROOT)
+        teams.append_ledger_entry(ROOT, 'role_reply', 'new reply', role_id='lead')
+
+        for pv in ({}, {'pv': 'invalid'}, {'pv': '1'}):
+            result = self.get_messages(ROOT, before, **pv)
+            self.assertNotIn('start', result)
+            self.assertNotIn('prefix_sig_v2', result)
+            self.assertEqual(result['messages'][-1]['text'], 'new reply')
+
+        result = self.get_messages(ROOT, before, pv='2')
+        self.assertEqual(result['start'], len(before['messages']) - 3)
+        self.assertEqual([m['text'] for m in result['messages']], ['reply 9', 'status', 'more status', 'new reply'])
+        prefix = before['messages'][:result['start']]
+        self.assertEqual(result['prefix_sig'], transcripts.transcript_prefix_sig(prefix))
+        self.assertEqual(result['prefix_sig_v2'], transcripts.transcript_prefix_sig_v2(prefix))
+
+    def test_v2_replays_live_team_tail_and_stops_at_mode_divider(self):
+        reply = {'role': 'assistant', 'team_meta': {'kind': 'role_reply'}}
+        divider = {'role': 'assistant', 'team_meta': {'kind': 'mode_divider'}}
+        live = {'role': 'assistant', 'team_meta': {'kind': 'role_live'}}
+        deploy = {'role': 'event', 'event_state': 'running', 'kind': 'worktree_deploy_event'}
+        conflict = {'role': 'event', 'worktree_conflict_state': 'running', 'worktree_conflict_child': True}
+        for boundary in (reply, divider):
+            data = {'messages': [{'role': 'user'}, reply, boundary, deploy, conflict, live, reply]}
+            result = transcripts.transcript_since(data, 6, protocol_version=2)
+            self.assertEqual(result['start'], 2)
+            self.assertEqual(result['messages'], [boundary, deploy, conflict, live, reply])
+
+    def test_complete_team_snapshot_is_borrowed_read_only_and_public_results_are_isolated(self):
+        self.add_task(ROOT, is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.update_team_state(ROOT, status='completed')
+        teams.append_ledger_entry(ROOT, 'user', 'prompt')
+        teams.append_ledger_entry(ROOT, 'role_reply', 'answer', role_id='lead')
+        team_snapshot = team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
+        with patch.object(team_orchestrator, '_copy_team_transcript', side_effect=AssertionError('copied hot team')):
+            first = self.get_messages(ROOT, include_meta=1)
+        snapshot = transcripts.cached_transcript_snapshot(
+            self.board, ROOT, has_history=True, include_question_cards=True,
+        )
+        cached = snapshot['result']
+        self.assertIn('session_meta', first)
+        self.assertNotIn('session_meta', cached)
+        self.assertEqual(team_snapshot['messages'], cached['messages'])
+        with patch.object(transcripts, '_read_projected_transcript', side_effect=AssertionError('rebuilt full timeline')):
+            public = transcripts.read_transcript(self.board, ROOT, include_question_cards=True)
+            public['messages'][-1]['team_meta']['is_intermediate'] = 'mutated'
+            public['messages'].pop()
+            borrowed = transcripts.read_transcript(self.board, ROOT, include_question_cards=True, copy_result=False)
+        self.assertIs(borrowed, cached)
+        self.assertEqual(borrowed['messages'], team_snapshot['messages'])
 
     def test_completed_team_cache_preserves_native_images_and_invalidates_sources(self):
         team_task = self.add_task(ROOT, provider='antigravity')
@@ -350,7 +458,8 @@ class TranscriptInstantCacheTests(unittest.TestCase):
             patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read,
         ):
             self.get_messages(ROOT, first)
-            read.assert_called_once_with(self.board, ROOT, ledger_only=False, include_question_cards=True)
+            read.assert_called_once_with(self.board, ROOT, ledger_only=False, include_question_cards=True,
+                                         copy_result=False)
 
         with log.open('a', encoding='utf-8') as out:
             out.write(log_message('user', 'second prompt') + log_message('assistant', 'second answer'))

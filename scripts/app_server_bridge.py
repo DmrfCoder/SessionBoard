@@ -37,16 +37,24 @@ from tatai.core.prompts import BOARD_IMAGES_MARKER, image_prompt
 STOPPED_ERROR = "这条追问已在看板上停止，没有执行完"
 DENY_STOPPED_ERROR = "已在看板上拒绝这次操作并停止这一轮"
 CODEX_PROCESS_GONE_REASON = "Codex 进程已退出，请重新发起"
-MAX_CONCURRENT_APP_SERVERS = 6
+MAX_CONCURRENT_APP_SERVERS = 12
 BRIDGE_SLOT_WAIT_TIMEOUT = 120.0
+MAX_CONCURRENT_SHORT_RPCS = 4
+SHORT_RPC_SLOT_WAIT_TIMEOUT = 30.0
 IDLE_RECEIVE_TIMEOUT_SECONDS = 900.0
 
 # A counting semaphore and its process registry share one condition so slot
-# waiters can wake on either process exit or cancellation.
+# waiters can wake on either process exit or cancellation. Short metadata /
+# housekeeping RPCs (query_app_server / start_named_thread) use an isolated
+# pool so they never steal foreground worker slots or stall behind long turns.
 _bridge_slots = threading.Condition()
 _active_bridges = {}
 _waiting_bridges = 0
 _reaped_idle_count = 0
+
+_short_rpc_slots = threading.Condition()
+_active_short_rpcs = {}
+_waiting_short_rpcs = 0
 
 APPROVAL_METHODS = frozenset({
     "item/commandExecution/requestApproval",
@@ -71,6 +79,8 @@ class _BridgeInterruptEvent(threading.Event):
         super().set()
         with _bridge_slots:
             _bridge_slots.notify_all()
+        with _short_rpc_slots:
+            _short_rpc_slots.notify_all()
 
 
 class _ThreadReadyEvent(threading.Event):
@@ -99,35 +109,65 @@ def _bridge_limit():
     return _positive_env("TOWER_MAX_CODEX_BRIDGES", MAX_CONCURRENT_APP_SERVERS, int)
 
 
-def _acquire_bridge_slot(bridge):
-    global _waiting_bridges
-    deadline = time.monotonic() + BRIDGE_SLOT_WAIT_TIMEOUT
-    with _bridge_slots:
-        _waiting_bridges += 1
+def _short_rpc_limit():
+    return _positive_env("TOWER_MAX_CODEX_SHORT_RPCS", MAX_CONCURRENT_SHORT_RPCS, int)
+
+
+def _acquire_bridge_slot(bridge, *, pool="worker"):
+    global _waiting_bridges, _waiting_short_rpcs
+    is_short_rpc = pool == "short_rpc"
+    bridge._slot_pool = "short_rpc" if is_short_rpc else "worker"
+    cond = _short_rpc_slots if is_short_rpc else _bridge_slots
+    active = _active_short_rpcs if is_short_rpc else _active_bridges
+    limit_fn = _short_rpc_limit if is_short_rpc else _bridge_limit
+    timeout_secs = SHORT_RPC_SLOT_WAIT_TIMEOUT if is_short_rpc else BRIDGE_SLOT_WAIT_TIMEOUT
+    timeout_msg = (
+        f"Codex 短查询并发已满，排队等待超过 {timeout_secs:g} 秒"
+        if is_short_rpc
+        else f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒"
+    )
+    interrupt_ev = getattr(bridge, "interrupt_requested", None)
+    slot_ev = getattr(bridge, "slot_acquired", None)
+    deadline = time.monotonic() + timeout_secs
+    with cond:
+        if is_short_rpc:
+            _waiting_short_rpcs += 1
+        else:
+            _waiting_bridges += 1
         try:
-            while not bridge.interrupt_requested.is_set():
+            while not (interrupt_ev is not None and interrupt_ev.is_set()):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise BridgeError(f"Codex 并发已满，排队等待超过 {BRIDGE_SLOT_WAIT_TIMEOUT:g} 秒")
-                if len(_active_bridges) < _bridge_limit():
-                    _active_bridges[bridge] = None
+                    raise BridgeError(timeout_msg)
+                if len(active) < limit_fn():
+                    active[bridge] = None
+                    if slot_ev is not None:
+                        slot_ev.set()
                     return
-                _bridge_slots.wait(timeout=remaining)
+                cond.wait(timeout=remaining)
             bridge._stopped_by_user = True
             raise BridgeError(STOPPED_ERROR)
         finally:
-            _waiting_bridges -= 1
+            if is_short_rpc:
+                _waiting_short_rpcs -= 1
+            else:
+                _waiting_bridges -= 1
 
 
 def bridge_runtime_stats():
     with _bridge_slots:
-        return {
+        stats = {
             "active_count": len(_active_bridges),
             "max_concurrent": _bridge_limit(),
             "waiting_count": _waiting_bridges,
             "active_pids": sorted(pid for pid in _active_bridges.values() if pid is not None),
             "reaped_idle_count": _reaped_idle_count,
         }
+    with _short_rpc_slots:
+        stats["short_rpc_active_count"] = len(_active_short_rpcs)
+        stats["short_rpc_max_concurrent"] = _short_rpc_limit()
+        stats["short_rpc_waiting_count"] = _waiting_short_rpcs
+    return stats
 
 
 def _read_aiden_gw_config():
@@ -212,6 +252,18 @@ _AIDEN_QUEUE_OR_QUOTA_ERROR_RE = re.compile(
     r"|aiden[\s_-]*(?:gateway|gw)[\s_-]*(?:unavailable|unconfigured|offline|down)"
     r")(?![a-z0-9])"
     r"|排队|拥堵|繁忙|过载|余额不足|额度不足|额度已用完|配额|限流|网关不可用|网关未配置",
+    re.IGNORECASE,
+)
+# Tower-local Codex process pool / startup / cancellation errors must NOT be
+# misclassified as Aiden gateway outages (otherwise local concurrency pressure
+# triggers global Aiden cooldown and sticky downgrade to slower models).
+_LOCAL_CODEX_BRIDGE_ERROR_RE = re.compile(
+    r"Codex\s*(?:短查询)?并发已满"
+    r"|Codex\s*创建(?:子会话|任务)超时"
+    r"|Codex\s*进程已退出"
+    r"|Codex\s*App\s*Server\s*(?:已退出|连接已关闭|响应超时)"
+    r"|等待\s*Codex\s*App\s*Server\s*响应超时"
+    r"|已在看板上(?:停止|拒绝)",
     re.IGNORECASE,
 )
 
@@ -717,6 +769,8 @@ def is_aiden_queue_or_quota_error(error_text):
     text = error_text if isinstance(error_text, str) else str(error_text)
     if not text.strip():
         return False
+    if _LOCAL_CODEX_BRIDGE_ERROR_RE.search(text):
+        return False
     return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(text))
 
 
@@ -1059,6 +1113,8 @@ class AppServerBridge:
         self.forked = False
         self.forked_from = None
         self.latest_agent_text = ""
+        self._slot_pool = "worker"
+        self.slot_acquired = threading.Event()
         self.interrupt_requested = _BridgeInterruptEvent()
         self.thread_ready = _ThreadReadyEvent(self.interrupt_requested)
         self.proceed = threading.Event()
@@ -1360,13 +1416,27 @@ class AppServerBridge:
             has_open_approval = bool(self._open_approvals)
         return has_open_approval or self.waiting_on_approval or bool(self.pending_questions())
 
+    def wait_for_thread_ready(self, startup_timeout=40.0, slot_wait_timeout=None):
+        """Wait for a concurrency slot first, then give thread startup the full `startup_timeout`."""
+        if slot_wait_timeout is None:
+            slot_wait_timeout = BRIDGE_SLOT_WAIT_TIMEOUT + 5.0
+        if not self.slot_acquired.wait(timeout=slot_wait_timeout):
+            self.interrupt_requested.set()
+            return False
+        if self.thread_ready.is_set():
+            return True
+        return self.thread_ready.wait(timeout=startup_timeout)
+
     def _start_process(self, cmd, **kwargs):
         if self.interrupt_requested.is_set():
             self._stopped_by_user = True
             raise BridgeError(STOPPED_ERROR)
         self.process = subprocess.Popen(cmd, **kwargs)
-        with _bridge_slots:
-            _active_bridges[self] = self.process.pid
+        is_short_rpc = getattr(self, "_slot_pool", "worker") == "short_rpc"
+        cond = _short_rpc_slots if is_short_rpc else _bridge_slots
+        active = _active_short_rpcs if is_short_rpc else _active_bridges
+        with cond:
+            active[self] = self.process.pid
         if self.interrupt_requested.is_set():
             self._stopped_by_user = True
             raise BridgeError(STOPPED_ERROR)
@@ -1400,11 +1470,14 @@ class AppServerBridge:
                             except OSError:
                                 pass
         finally:
-            with _bridge_slots:
-                _active_bridges.pop(self, None)
-                if self._idle_reap and reaped:
+            is_short_rpc = getattr(self, "_slot_pool", "worker") == "short_rpc"
+            cond = _short_rpc_slots if is_short_rpc else _bridge_slots
+            active = _active_short_rpcs if is_short_rpc else _active_bridges
+            with cond:
+                active.pop(self, None)
+                if not is_short_rpc and self._idle_reap and reaped:
                     _reaped_idle_count += 1
-                _bridge_slots.notify_all()
+                cond.notify_all()
 
     def _interrupt_idle_turn(self):
         """Send one best-effort interrupt without waiting on an unresponsive pipe."""
@@ -2215,6 +2288,7 @@ class AppServerBridge:
             if self.start_params and not self.thread_ready.is_set():
                 self.start_error = message[:300]
                 self.thread_ready.set()
+                self.slot_acquired.set()
                 return
             self._close_open_approvals(amodel.CANCELLED, CODEX_PROCESS_GONE_REASON)
             if self.approval_store is not None and self.board_session_id:
@@ -2243,6 +2317,7 @@ class AppServerBridge:
                 )
         finally:
             try:
+                self.slot_acquired.set()
                 self._close_steers()
                 with self._question_lock:
                     self._pending_question = None
@@ -2288,6 +2363,16 @@ class AppServerBridge:
         return True
 
 
+def wait_for_bridge_thread_ready(bridge, startup_timeout=40.0, slot_wait_timeout=None):
+    """Wait for `bridge` to become thread-ready without counting slot queue time toward `startup_timeout`."""
+    if isinstance(AppServerBridge, type) and isinstance(bridge, AppServerBridge):
+        return bridge.wait_for_thread_ready(
+            startup_timeout=startup_timeout,
+            slot_wait_timeout=slot_wait_timeout,
+        )
+    return bridge.thread_ready.wait(timeout=startup_timeout)
+
+
 def start_named_thread(start_params, name):
     """Start an App Server thread and name it in the same connection, returning the thread dict.
 
@@ -2298,7 +2383,7 @@ def start_named_thread(start_params, name):
     """
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
-    _acquire_bridge_slot(client)
+    _acquire_bridge_slot(client, pool="short_rpc")
     try:
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],
@@ -2323,7 +2408,7 @@ def query_app_server(requests, experimental=False, timeout=15):
     """Run short App Server requests in one temporary connection."""
     codex = resolve_codex_cli()
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
-    _acquire_bridge_slot(client)
+    _acquire_bridge_slot(client, pool="short_rpc")
     try:
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],

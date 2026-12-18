@@ -17,17 +17,21 @@ function deferred() {
 }
 
 function fixture({relay = false} = {}) {
-  const requests = [], rendered = [], read = [], timers = new Map();
+  const requests = [], rendered = [], read = [], timers = new Map(), auxiliary = [], approvalSelections = [];
   const classes = new Set();
   const pill = {hidden: true, textContent: '', style: {}, classList: {toggle() {}}};
   let pillOutsideComposer = false;
   const composer = {contains: el => el === pill && !pillOutsideComposer, before: () => { pillOutsideComposer = true; }};
   const elements = new Map([['composer-area', composer], ['sync-state', pill]]);
-  let sequence = 0;
+  let sequence = 0, now = 0;
   const cache = new Map([['a', {messages: old, revision: 2, stamp: 'running'}]]);
   const scope = vm.createContext({
-    AbortController, Tatai: {net: {isRelay: relay}}, document: {visibilityState: 'visible'},
-    setTimeout(fn, delay) { timers.set(++sequence, {fn, delay}); return sequence; },
+    AbortController, TextEncoder, Tatai: {net: {isRelay: relay},
+      approvals: {selectSession(id) {
+        approvalSelections.push(id);
+        if (id) auxiliary.push(['approvals', id]);
+      }}}, document: {visibilityState: 'visible'},
+    setTimeout(fn, delay) { timers.set(++sequence, {fn, delay, due: now + delay}); return sequence; },
     clearTimeout(id) { timers.delete(id); },
     requestAnimationFrame() {}, cancelAnimationFrame() {},
     selected: null, draft: null, selectionGeneration: 0, tasks: ['a', 'b', 'c', 'd'].map(session_id => (
@@ -51,8 +55,12 @@ function fixture({relay = false} = {}) {
     isMobileLayout: () => relay, isListVisible: () => false,
     location: {pathname: '/'}, history: {state: {}, replaceState() {}, pushState() {}}, boardPath: path => path,
     promptDrafts: {save() {}, load: () => ''},
-    clearPendingPhotos() {}, schedulePromptResize() {}, renderQuestions() {}, renderList() {}, refreshFollowup() {},
-    refreshConfirmation() {}, showTask() {}, optimisticItems: () => [], empty: () => '',
+    clearPendingPhotos() {}, schedulePromptResize() {}, renderQuestions() {}, renderList() {},
+    refreshFollowup() { auxiliary.push(['followup', scope.selected]); },
+    refreshConfirmation() { auxiliary.push(['confirmation', scope.selected]); },
+    refreshArchiveBinding() { auxiliary.push(['archive', scope.selected]); },
+    refreshSessionTeamDetail(id) { auxiliary.push(['team', id]); },
+    showTask() {}, selectedProvider: () => null, optimisticItems: () => [], empty: () => '',
     messageCache: {
       peek: id => cache.get(id), openedAt: id => cache.has(id),
       load: async id => cache.get(id), save: (id, messages, revision, stamp) => cache.set(id, {messages, revision, stamp}),
@@ -76,37 +84,44 @@ function fixture({relay = false} = {}) {
       return response.promise;
     },
   });
-  vm.runInContext(legacy('message-cache.js', 'navigation.js', 'sync.js'), scope);
-  scope.refreshQuestions = () => {};
+  vm.runInContext(legacy('message-cache.js', 'navigation.js', 'sync.js', 'refresh.js'), scope);
+  scope.refreshQuestions = () => auxiliary.push(['questions', scope.selected]);
   return {
-    scope, pill, requests, rendered, read, cache,
+    scope, pill, requests, rendered, read, cache, auxiliary, approvalSelections,
     get pillOutsideComposer() { return pillOutsideComposer; },
-    expire(delay) {
-      const timer = [...timers].find(([, item]) => item.delay === delay);
-      assert.ok(timer, `expected a ${delay}ms grace period`);
-      timers.delete(timer[0]);
-      timer[1].fn();
+    hasTimer: delay => [...timers.values()].some(item => item.delay === delay),
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers].sort(([, a], [, b]) => a.due - b.due)[0];
+        if (!next || next[1].due > end) break;
+        now = next[1].due;
+        timers.delete(next[0]);
+        next[1].fn();
+        await turn();
+      }
+      now = end;
     },
   };
 }
 
 for (const [relay, grace] of [[false, 1200], [true, 2500]]) {
-  test(`unread click shows loading and replaces a stalled prefetch after ${grace}ms`, async () => {
+  test(`unread click shows loading and keeps using the intent prefetch past ${grace}ms`, async () => {
     const f = fixture({relay});
     const prefetch = f.scope.prefetchSessionIntent('a');
     assert.ok(f.requests[0].signal instanceof AbortSignal);
+    assert.equal(f.requests[0].priority, 'high');
     f.scope.select('a', true);
     assert.equal(f.scope.serverMessages, old);
     assert.equal(f.pill.textContent, '正在加载最新消息…');
     assert.equal(f.pillOutsideComposer, true, 'the loading pill is outside the collapsible composer');
     assert.equal(f.requests.length, 1);
     assert.deepEqual(f.read, []);
-    f.expire(grace);
-    await turn();
-    assert.equal(f.requests[0].signal.aborted, true);
-    assert.equal(await prefetch, null);
-    assert.equal(f.requests[1].priority, 'high');
-    f.requests[1].resolve(reply());
+    await f.advance(grace + 1);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].signal.aborted, false);
+    f.requests[0].resolve(reply());
+    assert.equal((await prefetch).stamp, 'done');
     await f.scope.messagesBusy;
     assert.equal(f.scope.serverMessages, final);
     assert.deepEqual(f.rendered, ['编排过程', '最终回复']);
@@ -148,14 +163,113 @@ test('a different read intent and a session switch cancel unused prefetches', as
   await f.scope.messagesBusy;
 });
 
-test('the foreground skips a background incremental-only read', async () => {
+test('the foreground adopts an already running remote incremental-only read', async () => {
   const f = fixture({relay: true});
   f.scope.prefetchSession(f.scope.tasks[0], {scheduled: true, incrementalOnly: true});
   f.scope.select('a', true);
+  await f.advance(2501);
+  assert.equal(f.requests[0].signal.aborted, false);
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0].path, /pv=2$/);
+  f.requests[0].resolve(reply());
+  await f.scope.messagesBusy;
+  assert.equal(f.scope.serverMessages, final);
+});
+
+test('a same-session intent with an obsolete stamp is canceled at selection', async () => {
+  const f = fixture();
+  const prefetch = f.scope.prefetchSessionIntent('a');
+  f.scope.tasks[0].content_stamp = 'later';
+  f.scope.select('a');
   assert.equal(f.requests[0].signal.aborted, true);
+  assert.equal(await prefetch, null);
   assert.equal(f.requests[1].priority, 'high');
+  f.requests[1].resolve(reply('later'));
+  await f.scope.messagesBusy;
+  assert.equal(f.scope.shownStamp, 'later');
+});
+
+test('foreground v2 prefix drift drops the stale history and retries once with a full read', async () => {
+  const f = fixture();
+  f.scope.select('a');
+  const edited = [{...old[0], text: '此前内容'}];
+  f.requests[0].resolve({start: 1, messages: final, revision: 3, stamp: 'done',
+    prefix_sig: f.scope.prefixSig(old), prefix_sig_v2: f.scope.prefixSigV2(edited)});
+  await turn();
+  assert.deepEqual(f.requests.map(r => r.path), [
+    '/api/sessions/a/messages?since=1&rev=2&stamp=running&pv=2', '/api/sessions/a/messages',
+  ]);
+  f.requests[1].resolve({messages: [...edited, ...final], revision: 3, stamp: 'done'});
+  await f.scope.messagesBusy;
+  assert.deepEqual(f.scope.serverMessages, [...edited, ...final]);
+});
+
+test('a cold completed detail lets messages go first and skips the redundant follow-up call', async () => {
+  const f = fixture();
+  f.scope.tasks[1].team = {enabled: true, slim: false};
+  f.scope.select('b');
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages']);
+  assert.deepEqual(f.auxiliary, []);
+  assert.equal(f.hasTimer(400), true);
+  f.requests[0].resolve(reply());
+  await f.scope.messagesBusy;
+  await turn();
+  assert.deepEqual(f.auxiliary, [['team', 'b'], ['questions', 'b'], ['archive', 'b'], ['confirmation', 'b'], ['approvals', 'b']]);
+  assert.equal(f.hasTimer(400), false);
+});
+
+test('questions, approvals and slim team details start immediately while archive binding waits', async () => {
+  const f = fixture();
+  Object.assign(f.scope.tasks[1], {team: {enabled: true, slim: true}, pending_questions: [{}],
+    pending_approvals: 1, awaiting: true});
+  f.scope.select('b');
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages']);
+  assert.deepEqual(f.auxiliary, [['team', 'b'], ['questions', 'b'], ['followup', 'b'], ['confirmation', 'b'], ['approvals', 'b']]);
+  await f.advance(399);
+  assert.equal(f.auxiliary.some(([panel]) => panel === 'archive'), false);
+  await f.advance(1);
+  assert.deepEqual(f.auxiliary.at(-1), ['archive', 'b']);
+  f.requests[0].resolve(reply());
+  await f.scope.messagesBusy;
+});
+
+test('a superseded selection cannot start its deferred panels or leave its approval stream selected', async () => {
+  const f = fixture();
+  f.scope.select('b');
+  f.scope.select('c');
+  assert.deepEqual(f.approvalSelections, [null]);
+  await f.advance(400);
+  assert.deepEqual(f.auxiliary, [['questions', 'c'], ['archive', 'c'], ['confirmation', 'c'], ['approvals', 'c']]);
+  assert.equal(f.requests[0].signal.aborted, true);
+  f.requests[0].resolve(reply());
+  await turn();
   f.requests[1].resolve(reply());
   await f.scope.messagesBusy;
+});
+
+test('an unrelated list event does not requeue an in-flight detail, but a newer selected stamp does', async () => {
+  const f = fixture();
+  f.scope.prefetchConversations = () => {};
+  const fetch = f.scope.fetchBoardJson;
+  let list;
+  f.scope.fetchBoardJson = (path, opts) => path === '/api/sessions' ? Promise.resolve({sessions: list}) : fetch(path, opts);
+  f.scope.select('a');
+  list = f.scope.tasks.map(task => task.session_id === 'b' ? {...task, status: 'running', content_stamp: 'background'} : task);
+  await f.scope.refreshOnce();
+  assert.equal(f.scope.messagesAgain, false);
+  assert.equal(f.requests.length, 1);
+
+  list = list.map(task => task.session_id === 'a' ? {...task, content_stamp: 'later'} : task);
+  const refresh = f.scope.refreshOnce();
+  await turn();
+  assert.equal(f.scope.messagesAgain, true);
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve(reply());
+  await turn();
+  assert.equal(f.requests.length, 2);
+  f.requests[1].resolve(reply('later'));
+  await refresh;
+  assert.equal(f.scope.shownStamp, 'later');
 });
 
 test('a promoted prefetch retries a drifting prefix and applies its reply before the next list stamp', async () => {

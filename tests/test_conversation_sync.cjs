@@ -56,7 +56,7 @@ function fixture(responses){
     const first=scope.refreshMessages();scope.refreshMessages();scope.refreshMessages();
     await tick();assert.equal(calls.length,1,'only one request at a time');
     await first;
-    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1&rev=3&stamp=1%3Arunning']);
+    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1&rev=3&stamp=1%3Arunning&pv=2']);
     assert.equal(scope.serverMessages.length,2);
     assert.equal(vm.runInContext('shownStamp',scope),'2:completed');
   }
@@ -194,7 +194,7 @@ function fixture(responses){
     assert.equal(calls.length,0,'relay cold open must wait briefly for pendingCacheLoad before issuing full reload');
     resolveCache();
     await p;
-    assert.deepEqual(calls,['/api/sessions/s1/messages?since=2&rev=7&stamp=99%3Arunning'],'first network call after IDB hydrate must request incremental delta with rev & stamp');
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=2&rev=7&stamp=99%3Arunning&pv=2'],'first network call after IDB hydrate must request incremental delta with rev & stamp');
     assert.equal(scope.serverMessages.length,2,'unchanged reply keeps cached messages intact');
 
     // Completed task with matching stamp & no local pending items skips network fetch entirely.
@@ -217,10 +217,10 @@ function fixture(responses){
     const {scope}=fixture([]);
     scope.messageCache=scope.createMessageCache(null,80);
     const done={session_id:'s1',status:'completed'};
-    assert.equal(scope.prefetchPriority(done),3);
-    assert.equal(scope.prefetchPriority({...done,unread:true}),2);
-    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),2);
-    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-5}),2);
+    assert.equal(scope.prefetchPriority(done),2);
+    assert.equal(scope.prefetchPriority({...done,unread:true}),0);
+    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),0);
+    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-119}),0);
     for(const fields of [{status:'running'},{status:'launching'},{team:{status:'running'}},
       {pending_outbox:[{}]},{needs_approval:true},{pending_approvals:1},{awaiting:'question'},{needs_input:true},{pinned:true}]){
       assert.equal(scope.prefetchPriority({...done,...fields}),1,JSON.stringify(fields));

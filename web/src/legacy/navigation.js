@@ -7,7 +7,9 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false,opts=null){
-  if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id);
+  const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
+  if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id,{keepStamp:task?.content_stamp});
+  if(id&&typeof removeCompletedPrefetch==='function')removeCompletedPrefetch(id);
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   if(typeof abortSessionTeamDetailFetch==='function')abortSessionTeamDetailFetch();
   if(selected!==id&&typeof closeSessionTeamModal==='function')closeSessionTeamModal();
@@ -105,7 +107,6 @@ function select(id,markAsRead=false,opts=null){
   chosenModel='';
   chosenEffort='';
   settingsSignature='';
-  const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
   const hasPreloadedQuestions=!!id&&typeof hydratePendingQuestionsFromTask==='function'&&hydratePendingQuestionsFromTask(id,task);
   if(!hasPreloadedQuestions){
     const notice=$('question-notice');
@@ -139,8 +140,9 @@ function select(id,markAsRead=false,opts=null){
     conversationScroller.reset();
     showCachedConversation(id,gen);
     showTask();
-    const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
-      &&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task);
+    const fresh=typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task);
+    const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'&&fresh;
+    let messagesJob;
     if(canUseCompletedCache){
       finishCachedMessageSync();
     }else{
@@ -148,17 +150,42 @@ function select(id,markAsRead=false,opts=null){
       if(!showUnseenSync&&typeof showSync==='function')showSync();
       if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
       if(showUnseenSync&&typeof showSync==='function')showSync();
-      refreshMessages();
+      messagesJob=refreshMessages();
     }
-    refreshQuestions();
-    refreshFollowup();
-    if(!(typeof isShareGuest==='function'&&isShareGuest())){
-      if(task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
-        void refreshSessionTeamDetail(id,{force:!!task.team.slim});
+    const deferAuxiliary=!fresh&&typeof messagesJob?.then==='function';
+    const pending=[];
+    const auxiliary=(run,urgent=false)=>{
+      if(deferAuxiliary&&!urgent)pending.push(run);
+      else run()
+    };
+    const guest=typeof isShareGuest==='function'&&isShareGuest();
+    const running=['running','launching'].includes(task?.status)||task?.team?.status==='running'||task?.status_pending;
+    if(!guest&&task?.team?.enabled&&typeof refreshSessionTeamDetail==='function'){
+      auxiliary(()=>refreshSessionTeamDetail(id,{force:!!task.team.slim}),task.team.slim)
+    }
+    auxiliary(()=>refreshQuestions(),running||task?.needs_input||task?.pending_questions?.length);
+    if(canUseCompletedCache||(task&&typeof taskNeedsLiveMessageSync==='function'&&taskNeedsLiveMessageSync(task))){
+      refreshFollowup()
+    }
+    if(!guest){
+      if(typeof refreshArchiveBinding==='function')auxiliary(()=>refreshArchiveBinding({force:true}));
+      auxiliary(()=>refreshConfirmation(),running||task?.awaiting);
+      if(typeof Tatai!=='undefined'&&typeof Tatai.approvals?.selectSession==='function'){
+        const urgent=task?.needs_approval||Number(task?.pending_approvals)>0;
+        if(deferAuxiliary&&!urgent&&prevPhotoKey&&prevPhotoKey!==id)Tatai.approvals.selectSession(null,null);
+        auxiliary(()=>Tatai.approvals.selectSession(id,task),urgent)
       }
-      if(typeof refreshArchiveBinding==='function')void refreshArchiveBinding({force:true});
-      refreshConfirmation();
-      if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
+    }
+    if(pending.length){
+      let timer;
+      const deadline=new Promise(resolve=>{
+        timer=setTimeout(resolve,400);
+        timer?.unref?.()
+      });
+      Promise.race([Promise.resolve(messagesJob).catch(()=>{}),deadline]).then(()=>{
+        clearTimeout(timer);
+        if(selectionGeneration===gen&&selected===id)for(const run of pending)run()
+      })
     }
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);

@@ -37,6 +37,13 @@ for raw in sys.stdin:
     rpc = msg.get("id")
     if method == "initialize":
         emit({"id": rpc, "result": {}})
+    elif method == "thread/start":
+        thread = "00000000-0000-4000-8000-000000000099"
+        emit({"id": rpc, "result": {"thread": {"id": thread}}})
+    elif method == "thread/name/set":
+        emit({"id": rpc, "result": {}})
+    elif method == "model/list":
+        emit({"id": rpc, "result": {"data": [{"id": "gpt-6.2-sol"}]}})
     elif method == "thread/resume":
         thread = msg["params"]["threadId"]
         emit({"id": rpc, "result": {"thread": {"id": thread}}})
@@ -270,6 +277,52 @@ class CodexBridgeLimitTests(unittest.TestCase):
         self.assert_finished(thread)
         self.assertEqual(waiting.test_events[-1]['status'], 'completed')
         self.assertFalse(waiting._idle_reap)
+
+    def test_wait_for_thread_ready_excludes_slot_queue_wait_from_startup_timeout(self):
+        holder = self.new_bridge('hold')
+        held = self.start(holder)
+        self.assertTrue(holder.test_running.wait(timeout=2))
+
+        startup = self.new_bridge('done')
+        startup.start_params = {'cwd': str(self.root)}
+        queued = self.start(startup)
+        self.wait_for_queue(1)
+
+        # Hold the worker slot longer than startup_timeout (0.15s); releasing at 0.25s
+        # must still let startup complete once it acquires the slot.
+        release_timer = threading.Timer(0.25, holder.interrupt)
+        release_timer.start()
+        self.addCleanup(release_timer.cancel)
+        ready = bridge_module.wait_for_bridge_thread_ready(
+            startup, startup_timeout=0.15, slot_wait_timeout=2.0,
+        )
+        self.assertTrue(ready)
+        self.assertIsNone(startup.start_error)
+        self.assertEqual(startup.task_id, '00000000-0000-4000-8000-000000000099')
+        startup.proceed.set()
+        self.assert_finished(held)
+        self.assert_finished(queued)
+        self.assertEqual(startup.test_events[-1]['status'], 'completed')
+
+    def test_short_rpc_pool_is_isolated_from_full_worker_slots(self):
+        self.assertEqual(bridge_module.MAX_CONCURRENT_APP_SERVERS, 12)
+        self.assertEqual(bridge_module.MAX_CONCURRENT_SHORT_RPCS, 4)
+        holder = self.new_bridge('hold')
+        held = self.start(holder)
+        self.assertTrue(holder.test_running.wait(timeout=2))
+        self.assertEqual(bridge_module.bridge_runtime_stats()['active_count'], 1)
+
+        # Worker pool is saturated (TOWER_MAX_CODEX_BRIDGES=1), yet short metadata /
+        # archive RPCs must complete immediately on their dedicated short-RPC pool.
+        results = bridge_module.query_app_server([('model/list', {})], timeout=5)
+        self.assertEqual(results, [{'data': [{'id': 'gpt-6.2-sol'}]}])
+        stats = bridge_module.bridge_runtime_stats()
+        self.assertEqual(stats['active_count'], 1)
+        self.assertEqual(stats['short_rpc_active_count'], 0)
+        self.assertEqual(stats['short_rpc_waiting_count'], 0)
+
+        holder.interrupt()
+        self.assert_finished(held)
 
 
 class ColdLedgerArchiveTests(unittest.TestCase):

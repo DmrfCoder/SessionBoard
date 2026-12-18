@@ -436,6 +436,7 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
 
     def test_antigravity_annotation_view_time_advances_read_marker_and_wakes_clients(self):
         import sqlite3
+        import antigravity_sessions
         from tatai import paths
         from tatai.core import board as core_board
         from tatai.hosts.antigravity import watch as agy_watch
@@ -491,7 +492,9 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
                 encoding='utf-8',
             )
             seq_before = board.event_seq
-            changed, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
+            next_scan = time.monotonic() + antigravity_sessions._ANN_FULL_SCAN_MIN_INTERVAL
+            with patch.object(antigravity_sessions.time, 'monotonic', return_value=next_scan):
+                changed, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
             self.assertTrue(changed)
             self.assertAlmostEqual(board.read_markers[sid], view_secs + 0.25, places=3)
             self.assertGreater(board.event_seq, seq_before)

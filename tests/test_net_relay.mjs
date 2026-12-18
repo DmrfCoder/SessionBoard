@@ -468,13 +468,13 @@ test('ETag cache bounds, instance isolation and ownership of returned bytes', as
   await fetchBytes('/api/item/1');
   assert.equal(conditionals.at(-1), false);
 
-  for (const size of [1400000, 1400001, 1400002]) await fetchBytes(`/api/large/${size}`);
-  await fetchBytes('/api/large/1400002');
+  for (const size of [2800000, 2800001, 2800002]) await fetchBytes(`/api/large/${size}`);
+  await fetchBytes('/api/large/2800002');
   assert.equal(conditionals.at(-1), true);
-  await fetchBytes('/api/large/1400000');
+  await fetchBytes('/api/large/2800000');
   assert.equal(conditionals.at(-1), false);
-  await fetchBytes('/api/large/2097153');
-  await fetchBytes('/api/large/2097153');
+  await fetchBytes('/api/large/4194305');
+  await fetchBytes('/api/large/4194305');
   assert.equal(conditionals.at(-1), false);
 
   const second = stubTransport((parts) => {
@@ -482,10 +482,35 @@ test('ETag cache bounds, instance isolation and ownership of returned bytes', as
     return request(parts);
   });
   t.after(() => second.dispose());
-  await (await second.request('/api/large/1400000')).arrayBuffer();
+  await (await second.request('/api/large/2800000')).arrayBuffer();
   transport.dispose();
-  await fetchBytes('/api/large/1400000');
+  await fetchBytes('/api/large/2800000');
   assert.equal(conditionals.at(-1), false);
+});
+
+
+test('large JSON ETags cache decompressed bodies through 4 MiB and reject larger ones', async (t) => {
+  for (const [size, cached] of [[2258944, true], [4 * 1024 * 1024, true], [4 * 1024 * 1024 + 1, false]]) {
+    const payload = new TextEncoder().encode(JSON.stringify('x'.repeat(size - 2)));
+    const zipped = gzipSync(payload);
+    assert.ok(zipped.length < 2 * 1024 * 1024, 'compressed size cannot bypass the decompressed cap');
+    const validators = [];
+    const transport = stubTransport(async ({headers}) => {
+      const validator = new Map(headers).get('if-none-match');
+      validators.push(validator);
+      return validator
+        ? {status: 304, headers: [['etag', '"large"']], body: []}
+        : {status: 200, headers: [['etag', '"large"'], ['content-type', 'application/json'],
+            ['content-encoding', 'gzip']], body: [zipped]};
+    });
+    t.after(() => transport.dispose());
+    for (let i = 0; i < 2; i++) {
+      const response = await transport.request('/api/large');
+      assert.equal(response.status, 200);
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), payload);
+    }
+    assert.deepEqual(validators, [undefined, cached ? '"large"' : undefined]);
+  }
 });
 
 function etagSessionTransport(t) {

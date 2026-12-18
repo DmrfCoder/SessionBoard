@@ -304,6 +304,43 @@ class AidenWorkerRuntimeFallbackTests(_IsolatedAidenTestCase):
         self.assertEqual(res['reply_meta']['model'], 'gpt-6.2-sol')
         self.assertFalse(team_orchestrator.host_quota_exhausted('codex'))
 
+    def test_local_codex_concurrency_slot_timeout_does_not_cooldown_or_degrade_aiden(self):
+        root_sid = 'aiden-fb-local-slot'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(root_sid, cfg, virtual_root=True)
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+        }
+        teams.append_ledger_entry(root_sid, 'user', '本机并发满不误判Aiden')
+        role = dict(
+            next(r for r in teams.active_roles(cfg) if r['id'] == '1-2'),
+            model='aiden_gw/gpt-6.1-sol',
+            effort='medium',
+            action_mode='ops',
+            aiden_route_tier='aiden_primary',
+        )
+        seen_models = []
+
+        def fake_once(_board, _rsid, _cfg, step_role, _instr, **_opts):
+            seen_models.append(step_role.get('model'))
+            raise RuntimeError('Codex 并发已满，排队等待超过 120 秒')
+
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol'})), \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
+             patch.object(team_orchestrator, '_execute_role_step_once', side_effect=fake_once):
+            with self.assertRaisesRegex(RuntimeError, 'Codex 并发已满'):
+                team_orchestrator._execute_role_step(
+                    self.board, root_sid, cfg, role, '跑测试', stop_event=Event(),
+                )
+        self.assertEqual(seen_models, ['aiden_gw/gpt-6.1-sol'])
+        self.assertFalse(app_server_bridge.is_aiden_model_in_cooldown('aiden_gw/gpt-6.1-sol'))
+        degraded_channels, degraded_models = team_orchestrator._get_session_aiden_degradation(root_sid)
+        self.assertFalse(degraded_channels)
+        self.assertFalse(degraded_models)
+        sys_entries = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'system']
+        self.assertFalse(any((e.get('meta') or {}).get('kind') == 'aiden_model_fallback' for e in sys_entries))
+
 
 class CodexSessionProviderRotationTests(_IsolatedAidenTestCase):
     def _run_step_with_prev_model(self, root_sid: str, prev_model: str | None, next_model: str, new_wsid: str):

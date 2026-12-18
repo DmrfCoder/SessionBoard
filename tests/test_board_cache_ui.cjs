@@ -232,8 +232,8 @@ async function testBoundedPrefetch(){
   cache.touch('opened',{opened:true});
   for(let i=0;i<39;i++)cache.saveFor('peer','old-'+i,[],1,'old',{source:'prefetch'});
   for(let round=0;round<4;round++)await scope.prefetchConversations();
-  assert.deepEqual(calls,['opened','running','waiting',...unread.map(t=>t.session_id),...history.slice(0,17).map(t=>t.session_id)]);
-  assert.equal(idb.conversations.size,71);
+  assert.deepEqual(calls,[...unread.map(t=>t.session_id),'opened','running','waiting',...history.slice(0,24).map(t=>t.session_id)]);
+  assert.equal(idb.conversations.size,78);
   assert.equal(cache.peek('opened').stamp,'new');
   assert.equal((await store.get('opened')).openedAt,cache.peek('opened').openedAt);
   assert.equal(cache.peek('running').source,'active');
@@ -243,7 +243,7 @@ async function testBoundedPrefetch(){
   scope.tasks=history;
   calls.length=0;
   for(let round=0;round<4;round++)await scope.prefetchConversations();
-  assert.deepEqual(calls,history.slice(17,24).map(t=>t.session_id),'ordinary history stops at a stable window of 24');
+  assert.deepEqual(calls,[],'the 24-entry history window stays stable across subsequent polls');
   assert.ok(cache.peek('opened'));
   assert.ok(await store.get('opened'));
 

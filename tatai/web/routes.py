@@ -679,9 +679,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     if row_cache is not None:
         store = worktree.worktree_store(server)
         settings = store.get_settings() if wt_snapshot is None else wt_snapshot['settings']
-        wt_cached = getattr(server, '_worktree_snapshot_cache', None)
         context = (is_local, include_questions, agy_mode, agy_bridge_ready, settings['auto_merge_on_complete'],
-                   tuple((project_roots or {}).items()), wt_cached[0] if wt_cached else None)
+                   tuple((project_roots or {}).items()))
         eligible_rows = row_cache.rows if row_cache.context[:-1] == context else {}
         by_id, by_path = worktree._bound_records(store, records=records)
         waiter_rows = store.list_waiters() if wt_snapshot is None else wt_snapshot['waiters']
@@ -1751,6 +1750,11 @@ def get_messages(self, path, match):
     since_param = query.get('since', [''])[0]
     rev_param = query.get('rev', [''])[0]
     stamp_param = query.get('stamp', [''])[0]
+    pv_param = query.get('pv', ['1'])
+    try:
+        protocol_version = int(pv_param[0]) if len(pv_param) == 1 else 1
+    except ValueError:
+        protocol_version = 1
     try:
         since_int = int(since_param)
     except ValueError:
@@ -1772,6 +1776,7 @@ def get_messages(self, path, match):
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,
+            copy_result=False,
         )
     raw_messages = raw.get('messages') or []
     if raw.get('source') == 'trae_hooks':
@@ -1808,7 +1813,7 @@ def get_messages(self, path, match):
     elif unchanged:
         data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True)
     else:
-        data = transcript_since(raw, since_param)
+        data = transcript_since(raw, since_param, protocol_version=protocol_version)
         if final_only:
             data = dict(data, start=data.get('start', 0), total=len(messages))
     if is_guest:
@@ -1844,14 +1849,15 @@ def get_messages(self, path, match):
         converted = bool(info and not (state.get('virtual_root') or meta_task.get('is_team_root'))) or any(
             (m.get('team_meta') or {}).get('imported_baseline') is True for m in raw_messages
         )
-        data['session_meta'] = session_metadata(
+        meta = session_metadata(
             session_id, meta_task, state, has_history=has_history, converted=converted,
             updated_at=(info or {}).get('updated_at'), resolved_from=resolved_from,
         )
+        data = dict(data, session_meta=meta)
     if include_pending_questions and task is not None:
         questions = _session_questions(self, session_id) or {}
         if questions.get('pending'):
-            data['pending_questions'] = questions['pending']
+            data = dict(data, pending_questions=questions['pending'])
     self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox))
 
 

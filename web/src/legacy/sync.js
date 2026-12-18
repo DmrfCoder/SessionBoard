@@ -1,6 +1,14 @@
 // Keeping the open conversation and its questions in step with the board.
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
+let messagesInflightTarget=null;
+
+function hasCurrentMessageRequest(task){
+  return !!(foregroundMessagesBusy()&&messagesInflightTarget&&task?.content_stamp
+    &&messagesInflightTarget.id===task.session_id&&messagesInflightTarget.stamp===task.content_stamp
+    &&messagesInflightTarget.generation===selectionGeneration)
+}
+
 function isDetailVisibleForRead(){
   if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
   if(typeof isMobileLayout==='function'&&isMobileLayout())return !!$('shell')?.classList?.contains?.('mobile-detail');
@@ -78,10 +86,11 @@ function finishCachedMessageSync(){
 
 function conversationMessagesPath(id,have,revision,stamp){
   let path='/api/sessions/'+id+'/messages';
-  if(have){
+  if(have>0){
     path+='?since='+have;
     if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
     if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
+    path+='&pv=2';
   }
   return path
 }
@@ -108,22 +117,25 @@ async function waitForMessageSource(promise,signal,timeout){
 async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
+  const reloading=fullReload;
   const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
+  const target={id,stamp:currentTask()?.content_stamp,generation};
+  messagesInflightTarget=target;
   messagesAbort=controller;
   try{
-    const inflight=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    const inflight=!fullReload&&findInflightPrefetch(id,target.stamp);
+    const previous=inflightPrefetches.get(prefetchSessionKey(id));
+    if(previous&&previous!==inflight)cancelMessagePrefetch(previous);
     let prefetched=null;
-    if(inflight?.incrementalOnly){
-      cancelMessagePrefetch(inflight);
-    }else if(inflight){
+    if(inflight){
       inflight.foreground=true;
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       if(currentTask()?.unread)showSync();
       else Promise.resolve().then(()=>{
         if(!controller.signal.aborted&&selected===id&&generation===selectionGeneration)showSync()
       });
-      prefetched=waitForMessageSource(inflight.promise,controller.signal,isRemoteBoardTransport()?2500:1200);
+      prefetched=waitForMessageSource(inflight.promise,controller.signal);
     }
     if(!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad?.id===id&&pendingCacheLoad.generation===generation){
       const openingSource=prefetched?Promise.race([pendingCacheLoad.promise,prefetched]):pendingCacheLoad.promise;
@@ -131,7 +143,6 @@ async function loadMessages(){
       if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
     }
     if(selectedMessagesAreFresh(currentTask())){
-      if(prefetched)cancelMessagePrefetch(inflight);
       finishCachedMessageSync();
       return
     }
@@ -151,6 +162,7 @@ async function loadMessages(){
     if(!data){
       const have=fullReload?0:serverMessages.length;
       fullReload=false;
+      target.stamp=currentTask()?.content_stamp;
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
       data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'});
@@ -161,7 +173,12 @@ async function loadMessages(){
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
-    if(merged===null){fullReload=true;messagesAgain=true;return}
+    if(merged===null){
+      if(reloading)throw Error('Invalid full conversation response');
+      fullReload=true;
+      messagesAgain=true;
+      return
+    }
     if(refreshAfterPrefetch)messagesAgain=true;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
@@ -217,6 +234,7 @@ async function loadMessages(){
     showSync();
     if(shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))
   }finally{
+    if(messagesInflightTarget===target)messagesInflightTarget=null;
     if(messagesAbort===controller)messagesAbort=null;
     if(selected===id&&generation===selectionGeneration&&typeof messagesLoading!=='undefined'&&messagesLoading){
       messagesLoading=false;
@@ -258,10 +276,11 @@ function showSync(){
 }
 
 const inflightPrefetches=new Map();
-const pendingCompletedPrefetches=new Set();
+const completedPrefetchQueues=new Map();
 const CONVERSATION_PREFETCH_LIMIT=32;
 const RECENT_HISTORY_PREFETCH_LIMIT=24;
-const REMOTE_PREFETCH_LIMIT=2;
+const REMOTE_PREFETCH_LIMIT=4;
+const REMOTE_OTHER_PREFETCH_LIMIT=2;
 const REMOTE_PREFETCH_CONCURRENCY=1;
 const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
@@ -279,7 +298,13 @@ function prefetchComputerEpoch(){
 }
 
 function prefetchSessionKey(id){
-  return (typeof activeComputerScope==='function'?activeComputerScope():'')+id
+  return activeConversationCacheScope()+id
+}
+
+function pendingCompletedPrefetches(){
+  const scope=activeConversationCacheScope();
+  if(!completedPrefetchQueues.has(scope))completedPrefetchQueues.set(scope,new Set());
+  return completedPrefetchQueues.get(scope)
 }
 
 function findInflightPrefetch(id,stamp){
@@ -293,10 +318,13 @@ function cancelMessagePrefetch(entry){
   entry.controller?.abort()
 }
 
-function cancelOtherMessagePrefetches(id,{intentOnly=false}={}){
+function cancelOtherMessagePrefetches(id,{intentOnly=false,keepStamp}={}){
   const keep=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   for(const entry of inflightPrefetches.values()){
-    if(entry.key===keep&&entry.epoch===epoch)continue;
+    if(entry.key===keep&&entry.epoch===epoch){
+      if(keepStamp!==undefined&&entry.stamp!==keepStamp)cancelMessagePrefetch(entry);
+      continue
+    }
     if(!intentOnly||(entry.intent&&!entry.foreground))cancelMessagePrefetch(entry)
   }
 }
@@ -306,58 +334,77 @@ function canPrefetchRemoteDelta(task,cached){
     &&!!cached.messages?.length&&cached.stamp!==task.content_stamp
 }
 
-function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true,intent=false}={}){
+function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true,
+  claimRequest=()=>true,intent=false}={}){
   const id=task.session_id,stamp=task.content_stamp;
   const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
+  const completed=pendingCompletedPrefetches();
   const inflight=findInflightPrefetch(id,stamp);
-  if(inflight&&!(intent&&inflight.incrementalOnly)){
+  if(inflight){
     if(intent)inflight.intent=true;
     return inflight.promise
   }
   const previous=inflightPrefetches.get(key);
   if(previous){
-    if(previous.foreground)return previous.promise;
     cancelMessagePrefetch(previous)
   }
   const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
-  if(incrementalOnly&&!canPrefetchRemoteDelta(task,peeked))return;
-  if(peeked&&peeked.stamp===stamp&&peeked.revision>=0&&peeked.source===effectiveMessageCacheSource(peeked.source,source))return;
+  if(hasFreshPrefetch(task,peeked)){
+    messageCache.setSource?.(id,source);
+    completed.delete(id);
+    return
+  }
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
   if(releaseSlot===null)return;
   const controller=typeof AbortController==='function'?new AbortController():null;
-  const entry={key,epoch,stamp,controller,incrementalOnly,intent,foreground:false,promise:null};
+  const entry={key,epoch,stamp,controller,intent,foreground:false,promise:null};
   inflightPrefetches.set(key,entry);
   const signal=controller?.signal;
   const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
-  const canFetch=()=>isCurrent()&&(entry.foreground||canRequest());
-  const fetchMessages=(path)=>waitForMessageSource(fetchBoardJson(path,{
-    signal,priority:entry.foreground?'high':undefined,
-  }),signal);
+  const userInitiated=()=>entry.foreground||entry.intent;
+  const canFetch=()=>isCurrent()&&(userInitiated()||canRequest());
+  const fetchMessages=path=>{
+    if(!canFetch()||(!userInitiated()&&!claimRequest()))return null;
+    return waitForMessageSource(fetchBoardJson(path,{
+      signal,priority:userInitiated()?'high':undefined,
+    }),signal)
+  };
   entry.promise=(async()=>{
     try{
-      const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
-        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),signal,messageCacheWaitMs());
-      if(!canFetch()||(cached?.stamp===stamp&&cached.revision>=0))return null;
+      const loaded=peeked?{cached:messageCache.setSource?.(id,source)||peeked}
+        :await waitForMessageSource(Promise.resolve(messageCache.load(id,{source,prefetchScope})).then(cached=>({cached})),
+          signal,messageCacheWaitMs());
+      if(!isCurrent())return null;
+      // An overdue disk read is not a confirmed cache miss on a remote board.
+      if(!loaded&&scheduled&&isRemoteBoardTransport()&&!userInitiated())return null;
+      const cached=loaded?.cached;
+      if(hasFreshPrefetch(task,cached)){
+        if(tasks.find(t=>t.session_id===id)?.content_stamp===stamp)completed.delete(id);
+        return null
+      }
       const old=cached?.messages||[];
+      const mustUseDelta=()=>incrementalOnly&&!userInitiated();
+      if(mustUseDelta()&&(!old.length||!(cached?.revision>=0)))return null;
       let data=await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
       if(!data||!isCurrent())return null;
       let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
-        if(incrementalOnly||!canFetch())return null;
+        if(mustUseDelta())return null;
         data=await fetchMessages(conversationMessagesPath(id,0));
         if(!data||!isCurrent())return null;
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
       const current=tasks.find(t=>t.session_id===id);
-      if(id!==selected&&current?.content_stamp===stamp&&!current.board_archived){
+      if(id!==selected&&current?.content_stamp===stamp&&data.stamp===stamp&&!current.board_archived){
         const latest=messageCache.peek(id);
         if(!latest||latest===cached||latest.stamp!==stamp){
           messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope});
           if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox,{knownMessages:merged})
         }
+        if(hasFreshPrefetch(current,messageCache.peek(id)))completed.delete(id);
       }
       return {...data,unchanged:false,start:undefined,messages:merged}
     }catch(e){return null}
@@ -374,7 +421,7 @@ function prefetchSessionIntent(id){
   if(id===selected||document.visibilityState==='hidden')return;
   const task=tasks.find(t=>t.session_id===id);
   if(task?.content_stamp){
-    cancelOtherMessagePrefetches(id,{intentOnly:true});
+    cancelOtherMessagePrefetches(id,{intentOnly:true,keepStamp:task.content_stamp});
     return prefetchSession(task,{intent:true})
   }
 }
@@ -383,11 +430,21 @@ function prefetchActivity(task){
   return Number(task.last_activity_at||task.updated_at||0)
 }
 
-function prefetchPriority(task,completed=pendingCompletedPrefetches,scope=activeConversationCacheScope()){
-  if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
-  if(task.status==='completed'&&(task.unread||completed.has(task.session_id)||prefetchActivity(task)>Date.now()/1000-60))return 2;
-  return 3
+function isPriorityCompletedPrefetch(task,completed=pendingCompletedPrefetches()){
+  return task.status==='completed'&&(task.unread||completed.has(task.session_id)||prefetchActivity(task)>Date.now()/1000-120)
 }
+
+function hasFreshPrefetch(task,cached){
+  return !!(cached&&cached.stamp===task.content_stamp&&cached.revision>=0)
+}
+
+function prefetchPriority(task,completed=pendingCompletedPrefetches(),scope=activeConversationCacheScope()){
+  if(isPriorityCompletedPrefetch(task,completed))return 0;
+  if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
+  return 2
+}
+
+function removeCompletedPrefetch(id){pendingCompletedPrefetches().delete(id)}
 
 async function prefetchConversations(completedIds=[]){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
@@ -395,12 +452,9 @@ async function prefetchConversations(completedIds=[]){
   if(prefetchEpoch!==epoch){
     prefetchEpoch=epoch;
     prefetching=false;
-    pendingCompletedPrefetches.clear();
   }
-  for(const id of completedIds){
-    pendingCompletedPrefetches.add(id);
-    if(pendingCompletedPrefetches.size>CONVERSATION_PREFETCH_LIMIT)pendingCompletedPrefetches.delete(pendingCompletedPrefetches.values().next().value);
-  }
+  const completed=pendingCompletedPrefetches();
+  for(const id of completedIds)completed.add(id);
   if(document.visibilityState==='hidden')return;
   if(prefetching){prefetchAgain=true;return}
   prefetching=true;
@@ -409,6 +463,8 @@ async function prefetchConversations(completedIds=[]){
     const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
     const remote=isRemoteBoardTransport();
     const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
+    let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
+    let remoteOther=REMOTE_OTHER_PREFETCH_LIMIT;
     do{
       prefetchAgain=false;
       await messageCache.syncSources?.(tasks);
@@ -417,44 +473,55 @@ async function prefetchConversations(completedIds=[]){
       if(!canContinue())break;
       if(prefetchAgain)continue;
       const byPriority=[[],[],[]];
+      const available=new Set();
       for(const task of tasks){
-        if(!task?.session_id||task.session_id===selected||task.board_archived||!task.content_stamp)continue;
-        if(remote){
-          const cached=messageCache.peek?.(task.session_id);
-          if(canPrefetchRemoteDelta(task,cached))byPriority[0].push(task);
-          continue
-        }
-        const priority=prefetchPriority(task);
-        if(priority!==3||task.status==='completed')byPriority[priority-1].push(task);
+        if(!task?.session_id||task.session_id===selected||task.board_archived)continue;
+        available.add(task.session_id);
+        if(!task.content_stamp)continue;
+        const cached=messageCache.peek?.(task.session_id);
+        if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
+        const priority=prefetchPriority(task,completed);
+        if(remote&&priority!==0&&!canPrefetchRemoteDelta(task,cached))continue;
+        if(priority!==2||task.status==='completed')byPriority[priority].push(task);
       }
+      for(const id of completed)if(!available.has(id))completed.delete(id);
       const priorityActivity=task=>Math.max(messageCache.openedAt?.(task.session_id)||0,prefetchActivity(task)*1000);
-      byPriority[0].sort((a,b)=>priorityActivity(b)-priorityActivity(a));
-      byPriority[1].sort((a,b)=>Number(pendingCompletedPrefetches.has(b.session_id))-Number(pendingCompletedPrefetches.has(a.session_id))
+      byPriority[0].sort((a,b)=>Number(completed.has(b.session_id))-Number(completed.has(a.session_id))
         ||prefetchActivity(b)-prefetchActivity(a));
-      pendingCompletedPrefetches.clear();
+      byPriority[1].sort((a,b)=>priorityActivity(b)-priorityActivity(a));
       const recentOrder=typeof promptTime==='function'?promptTime:prefetchActivity;
       byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
-      byPriority[2].splice(RECENT_HISTORY_PREFETCH_LIMIT);
-      // Cap the window before checking freshness, so warm entries keep their slots across polls.
-      let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
       for(const [priority,group] of byPriority.entries()){
-        if(priority===1)remaining=Math.min(remaining,messageCache.prefetchSlots?.(activeConversationCacheScope())??remaining);
         if(!remaining||!canRequest())break;
-        const batch=group.slice(0,remaining);
-        remaining-=batch.length;
+        const canStart=()=>remaining>0&&(!remote||priority===0||remoteOther>0)&&canRequest();
+        const claimRequest=()=>{
+          if(!canStart())return false;
+          remaining--;
+          if(remote&&priority!==0)remoteOther--;
+          return true
+        };
+        let batch=group;
+        if(priority===2){
+          const ordinarySlots=messageCache.prefetchSlots?.(activeConversationCacheScope())??RECENT_HISTORY_PREFETCH_LIMIT;
+          const completedSlots=byPriority[0].filter(task=>!messageCache.openedAt?.(task.session_id)&&!isActiveConversation(task)).length;
+          batch=group.slice(0,Math.min(RECENT_HISTORY_PREFETCH_LIMIT,Math.max(0,ordinarySlots-completedSlots)));
+        }
         let next=0;
         async function worker(){
-          while(next<batch.length&&canRequest()){
+          while(next<batch.length&&canStart()&&!prefetchAgain){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
-            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived){
-              await prefetchSession(task,{scheduled:true,incrementalOnly:remote,canRequest});
+            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
+              &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
+              await prefetchSession(task,{
+                scheduled:true,incrementalOnly:remote&&(priority!==0||!task.unread),canRequest,claimRequest,
+              });
             }
           }
         }
         await Promise.all(Array.from({length:Math.min(concurrency,batch.length)},worker));
       }
-    }while(canRequest()&&prefetchAgain&&!remote)
+    }while(remaining>0&&canRequest()&&prefetchAgain)
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 

@@ -75,6 +75,10 @@ class AntigravityHttpTests(unittest.TestCase):
         antigravity_state.set_antigravity_transport_mode('cli', self.data)
 
         self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        # An OS-assigned port can coincide with a real Tower service port blocked by the test guard.
+        while self.board.server_address[1] in {50542, 50543, 50544}:
+            self.board.server_close()
+            self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         patcher = patch.object(paths, 'PORT', self.port)

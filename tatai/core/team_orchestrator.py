@@ -2365,7 +2365,7 @@ def _split_question_explanation_indices(assistant_msgs, *, pending_question):
     previous_explanation = None
     for index, msg in enumerate(assistant_msgs):
         # Delegation is a boundary even if its cleaned display text is empty.
-        if '<tower-delegate' in (msg.get('text') or '').lower():
+        if _extract_raw_delegation_mentions(msg.get('text')):
             previous_explanation = None
         elif not _is_tool_only_assistant_step(msg):
             previous_explanation = index
@@ -2440,7 +2440,7 @@ def _worker_waiting_on_human(board, worker_sid):
 def _extract_latest_assistant_reply(
     board, worker_sid, baseline_msg_count, *, flush_wait=3.0, final_only=False, with_cursor=False,
 ):
-    """Extract the latest assistant reply text from `worker_sid` added at or after `baseline_msg_count`.
+    """Extract the latest assistant reply, retaining final segments from the same turn.
 
     Reads the raw host transcript (avoiding recursion when `worker_sid == root_sid`), waits briefly
     for host disk flush if needed, and never recycles pre-turn baseline messages as the new reply.
@@ -2450,6 +2450,41 @@ def _extract_latest_assistant_reply(
 
     def result(text, index):
         return (text, baseline_msg_count + index + 1) if with_cursor else text
+
+    def collect_reply(messages, *, require_final_tail):
+        parts = []
+        cursor = -1
+        fallback = None
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if turn_triggers.is_turn_boundary_message(message) or message.get('kind') == 'compaction':
+                if not parts and fallback is None and not require_final_tail:
+                    # The bridge's last text may belong to the preceding turn.
+                    return '', -1
+                break
+            if message.get('role') != 'assistant':
+                continue
+            reply = (message.get('text') or '').strip()
+            if not is_final_answer(message):
+                if require_final_tail and not parts:
+                    return None
+                if reply and fallback is None:
+                    fallback = reply, index
+                continue
+            if not reply:
+                continue
+            explicit_final = message.get('phase') == 'final_answer'
+            has_wait = bool(teams.parse_wait_directive(reply))
+            if cursor < 0:
+                if not explicit_final or has_wait:
+                    # Keep an active wait directive intact for the caller to handle.
+                    return reply, index
+                cursor = index
+            if explicit_final and not has_wait and (not parts or parts[-1] != reply):
+                parts.append(reply)
+        if parts:
+            return '\n\n'.join(reversed(parts)), cursor
+        return fallback
 
     deadline = time.monotonic() + max(0.0, float(flush_wait))
     new_msgs = []
@@ -2461,18 +2496,9 @@ def _extract_latest_assistant_reply(
             # Keep the last readable transcript for fallback if a flush interrupts reading.
             pass
 
-        # Only a reply after the latest user input, assistant activity or compaction is final now.
-        for index in range(len(new_msgs) - 1, -1, -1):
-            message = new_msgs[index]
-            role = message.get('role')
-            if role == 'assistant':
-                if not is_final_answer(message):
-                    break
-                reply = (message.get('text') or '').strip()
-                if reply:
-                    return result(reply, index)
-            elif role == 'user' or (role == 'system' and message.get('kind') == 'compaction'):
-                break
+        reply = collect_reply(new_msgs, require_final_tail=True)
+        if reply:
+            return result(*reply)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2482,18 +2508,9 @@ def _extract_latest_assistant_reply(
     if final_only:
         return result('', -1)
 
-    latest_assistant = None
-    for index in range(len(new_msgs) - 1, -1, -1):
-        message = new_msgs[index]
-        if message.get('role') != 'assistant':
-            continue
-        reply = (message.get('text') or '').strip()
-        if reply and is_final_answer(message):
-            return result(reply, index)
-        if reply and latest_assistant is None:
-            latest_assistant = reply, index
-    if latest_assistant:
-        return result(*latest_assistant)
+    reply = collect_reply(new_msgs, require_final_tail=False)
+    if reply is not None:
+        return result(*reply)
 
     with board.lock:
         fstate = board.followups.get(worker_sid) or {}
@@ -3033,7 +3050,7 @@ def _launch_or_resume_codex_worker(
             thread_name=codex_worker_title,
         )
         bridge.start()
-        if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+        if not app_server_bridge.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
             raise RuntimeError(bridge.start_error or 'Codex 创建子会话超时')
         worker_sid = bridge.task_id
         now = time.time()
@@ -4231,7 +4248,7 @@ def _await_worker_reply(
             state = (teams.get_team_session(root_sid) or {}).get('state') or {}
             if state.get('post_stop_turn') == 'query':
                 return reply
-            cleaned = teams.WAIT_TAG_RE.sub('', reply or '').strip()
+            cleaned = teams.strip_wait_tags(teams.strip_hallucinated_turn_tail(reply)).strip()
             note = f'（注：当前执行通道不支持回合结束后自动异步唤醒，已将阶段进度直接交回继续推进；未完等待项：{brief}）'
             return f'{cleaned}\n\n{note}' if cleaned else note
         waits += 1
@@ -6157,7 +6174,10 @@ def _execute_role_attempt(
 
     _check_step_cancellation(stop_event)
     canceled = canceled or (cancel_event is not None and cancel_event.is_set())
-    if not canceled and not (raw_reply or '').strip():
+    raw_reply, truncated = teams.truncate_hallucinated_turn_tail(raw_reply)
+    if truncated:
+        _LOG.warning("Discarded a replayed host envelope in team %s role %s", root_sid, role['id'])
+    if not canceled and not raw_reply.strip():
         f_err = ''
         if worker_sid:
             with board.lock:
@@ -14161,10 +14181,10 @@ def _extract_raw_delegation_mentions(raw_text):
     if not isinstance(raw_text, str) or '<tower-delegate' not in raw_text.lower():
         return []
     mentions = []
-    control_reply = teams.strip_acceptance_tags(teams.strip_runbook_notes(raw_text, strip_open_tail=False))
-    for match in teams.DELEGATE_TAG_RE.finditer(control_reply):
+    control_reply = teams.strip_acceptance_tags(teams.strip_runbook_notes(teams.strip_hallucinated_turn_tail(raw_text)))
+    for match in teams._iter_delegation_matches(control_reply):
         attrs = {}
-        rest = match.group(1)
+        rest = match[1]
         while rest.strip():
             attr = teams.DELEGATE_ATTR_RE.match(rest)
             if not attr or attr[1].lower() in attrs:
@@ -14387,10 +14407,14 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 },
             })
         elif kind == 'checkpoint':
+            meta = dict(meta)
+            for field in ('design_proposal', 'summary', 'feishu_summary'):
+                if isinstance(meta.get(field), str):
+                    meta[field] = teams.clean_display_reply(meta[field])
             messages.append({
                 'role': 'assistant',
                 'phase': 'final_answer',
-                'text': e['text'],
+                'text': teams.clean_display_reply(e['text']),
                 'timestamp': timestamp,
                 'team_meta': {
                     **meta,
@@ -14495,10 +14519,12 @@ def _reconcile_team_transcript(board, root_session_id, messages, enabled):
 
 
 def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
-                         include_question_cards=False, project_triggers=True):
-    """Build the unified timeline, preserving a stable ledger and a fresh live tail."""
+                         include_question_cards=False, project_triggers=True, copy_result=True):
+    """Build the unified timeline. Borrowed results must be treated as read-only."""
     with _session_transcript_lock(board, root_session_id, team=True):
-        result = _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+        result = _read_team_transcript(
+            board, root_session_id, native_images, ledger_only, include_question_cards, copy_result=copy_result,
+        )
     return with_system_trigger_messages(board, root_session_id, result) if project_triggers else result
 
 
@@ -14513,7 +14539,8 @@ def _copy_team_transcript(value):
     return value
 
 
-def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
+def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards, *,
+                          copy_result=True):
     info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
         board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
     )
@@ -14528,7 +14555,8 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(board, root_session_id, cached['result']['messages'], enabled)
-        return _copy_team_transcript(cached['result'])
+        result = cached['result']
+        return _copy_team_transcript(result) if copy_result else result
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
     prefix = get_formatted_transcript(board, prefix_id, prefix_key)
@@ -14620,7 +14648,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             split_explanations = _split_question_explanation_indices(assistant_msgs, pending_question=pending_question)
             for index, lm in enumerate(assistant_msgs):
                 raw_live_text = lm.get('text') or ''
-                live_has_delegate = '<tower-delegate' in raw_live_text.lower()
+                live_has_delegate = bool(_extract_raw_delegation_mentions(raw_live_text))
                 split_explanation = index in split_explanations
                 asks_question = split_explanation or _message_asks_question(lm) or (
                     lm is last_assistant and not live_has_delegate and pending_question
@@ -14761,4 +14789,5 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             snapshot = _copy_team_transcript(res) if project_root or delta else res
             put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
                                     native_images=resolved_images, content_stamp=wire_stamp)
-    return _copy_team_transcript(res)
+            res = snapshot
+    return _copy_team_transcript(res) if copy_result else res

@@ -118,6 +118,9 @@
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
   .process-details>summary.process-summary{padding:6px 11px;font-size:12px}
+  .autonomous-cycle-summary{min-height:44px;padding-inline:8px;column-gap:6px}
+  .autonomous-cycle-metrics{flex-basis:100%;order:1}
+  .autonomous-cycle-body{padding:8px;gap:10px}
   .system-trigger-summary{gap:5px;min-height:36px;padding:0 6px}
   .system-trigger-icon{width:12px;height:12px}
   .system-trigger-badge,.system-trigger-note-inline{padding-inline:4px}

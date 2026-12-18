@@ -528,6 +528,53 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             self.assertTrue(by_id[root_id]['running'], f'Expected running=True for {name}')
             self.assertEqual([s['name'] for s in by_id[root_id]['active_subagents']], [name])
 
+    def test_background_command_completion_preserves_both_final_answers(self):
+        native = '5a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        sid = session_hosts.register('antigravity', native, str(self.workspace))
+        board = self._make_board()
+        path = self._transcript_path(native)
+        board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'native_session_id': native, 'status': 'running',
+        }
+        board.antigravity_transcripts[sid] = str(path)
+        conclusion = '排查结论：主流程正常，观察到的延迟来自后台补查。'
+        supplement = '后台补查已收尾，与上述结论一致。'
+        rows = self._background_command(native, 1_800_000_000) + [{
+            'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+            'created_at': '2027-01-15T10:22:00Z', 'content': conclusion,
+        }]
+        notification = {
+            'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM', 'status': 'DONE',
+            'created_at': '2027-01-15T10:50:00Z',
+            'content': (
+                'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+                '<SYSTEM_MESSAGE>\n'
+                f'[Message] sender={native}/task-1 priority=MESSAGE_PRIORITY_HIGH '
+                f'content=Task id "{native}/task-1" finished with result:\n完成\n'
+                '</SYSTEM_MESSAGE>'
+            ),
+        }
+        closeout = {
+            'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+            'created_at': '2027-01-15T10:51:00Z', 'content': supplement,
+        }
+
+        # Reproduce the live transcript cache already holding the first reply before the append.
+        _write_jsonl(path, rows)
+        self.assertEqual(agy_transcript.read_antigravity_transcript(board, sid)['messages'][-1]['phase'], 'commentary')
+        with path.open('a', encoding='utf-8') as stream:
+            for row in (notification, closeout):
+                stream.write(json.dumps(row, ensure_ascii=False) + '\n')
+        board.sessions[sid]['status'] = 'completed'
+        warm = agy_transcript.read_antigravity_transcript(board, sid)['messages']
+        cold_raw, _ = agy_sessions.read_messages(path)
+        cold = agy_sessions.with_phases(cold_raw)
+        for messages in (warm, cold):
+            first, second = messages[-2:]
+            self.assertEqual([first['text'], second['text']], [conclusion, supplement])
+            self.assertEqual([first['phase'], second['phase']], ['final_answer', 'final_answer'])
+            self.assertFalse(any(item.get('scheduled_turn') for item in (first, second)))
+
     def test_tatai_read_antigravity_transcript_incremental_multi_day_cron_final_answers(self):
         board = self._make_board()
         root_id = 'ffff1111-bbbb-4ccc-8ddd-eeeeeeee0002'

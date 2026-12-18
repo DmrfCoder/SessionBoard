@@ -798,7 +798,7 @@ test('pointerdown starts a delta read that the click reuses while keeping cached
   row.dispatchEvent({type: 'mouseenter', sourceCapabilities: {firesTouchEvents: true}});
   assert.equal(h.requests.length, 0, 'touch-generated hover does not prefetch');
   row.dispatchEvent({type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: true});
-  assert.equal(h.requests[0].url, `/api/sessions/${SID_A}/messages?since=2&rev=2&stamp=running`);
+  assert.equal(h.requests[0].url, `/api/sessions/${SID_A}/messages?since=2&rev=2&stamp=running&pv=2`);
 
   row.dispatchEvent({type: 'click', preventDefault() {}});
   assert.equal(messageRequests(h).length, 1);
@@ -841,13 +841,13 @@ test('refresh starts three concurrent reads for changed and unread completed tas
   const messageIds = () => h.requests.filter((request) => request.url.includes('/messages')).map((request) => request.url.split('/')[3]);
   await h.scope.refreshOnce();
   await firstBatchStarted;
-  assert.deepEqual(messageIds(), [SID_B, SID_D, SID_A, SID_C], 'running, then changed completed, then unread completed');
+  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C], 'changed and unread completed sessions fill the three slots before running');
 
   sessions = [{...running, status: 'completed', content_stamp: 'b2'}, ...sessions.slice(1)];
   await h.scope.refreshOnce();
   for (const id of [SID_D, SID_A, SID_C]) pending.get(id)();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(messageIds(), [SID_B, SID_D, SID_A, SID_C, SID_B]);
+  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C, SID_B]);
   assert.equal(h.scope.messageCache.peek(SID_B)?.stamp, 'b2');
 });
 
@@ -942,7 +942,7 @@ test('Mobile cross-device flow renders pending outbox immediately and bounds the
     .filter((r) => r.url.includes('/messages'))
     .map((r) => r.url.split('/')[3]);
   assert.equal(prefetchedSids.length, 4, 'the batch warms all four stale sessions');
-  assert.deepEqual(prefetchedSids, [SID_A, SID_B, SID_C, SID_D], 'running first, then unread and read completed sessions');
+  assert.deepEqual(prefetchedSids, [SID_C, SID_A, SID_B, SID_D], 'unread completed first, then active and history');
   assert.ok(prefetchedSids.includes(SID_A), 'must prefetch running/pending_outbox session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_B), 'must prefetch running session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_C), 'must prefetch unread session');

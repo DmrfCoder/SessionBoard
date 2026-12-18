@@ -204,6 +204,22 @@ details.team-handoff-card[open] .team-handoff-preview{display:none}
 .final-only-mode>.team-step-folded,.final-only-mode>.team-handoff-card{display:none}
 .final-only-mode .team-orchestration-body .message.process:has(.chat-search-hit.is-active){display:block}
 @media(prefers-reduced-motion:reduce){.team-orchestration-summary::before{transition:none}}
+.autonomous-cycle-group{min-width:0;max-width:100%;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-muted)}
+.autonomous-cycle-summary{display:flex;align-items:center;flex-wrap:wrap;gap:3px 9px;min-height:38px;padding:6px 12px;list-style:none;cursor:pointer;color:var(--text-secondary);font-size:12px;overflow-wrap:anywhere}
+.autonomous-cycle-summary::-webkit-details-marker{display:none}
+.autonomous-cycle-summary::before{content:"";width:6px;height:6px;flex:none;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform .14s ease}
+.autonomous-cycle-group[open]>.autonomous-cycle-summary::before{transform:rotate(45deg)}
+.autonomous-cycle-summary:focus-visible{outline:2px solid var(--status-run);outline-offset:-2px;border-radius:9px}
+.autonomous-cycle-summary strong{color:var(--text-primary)}
+.autonomous-cycle-count,.autonomous-cycle-metrics{font-variant-numeric:tabular-nums}
+.autonomous-cycle-metrics:empty{display:none}
+.autonomous-cycle-action{margin-inline-start:auto;white-space:nowrap}
+.autonomous-cycle-group[open]>.autonomous-cycle-summary .autonomous-cycle-action>span:first-child,
+.autonomous-cycle-group:not([open])>.autonomous-cycle-summary .autonomous-cycle-action>span:last-child{display:none}
+.autonomous-cycle-body{display:flex;flex-direction:column;gap:14px;min-width:0;padding:12px;border-top:1px solid var(--border-subtle);border-radius:0 0 9px 9px;background:var(--bg-surface)}
+.final-only-mode>.autonomous-cycle-group:not(:has(.chat-search-hit.is-active)){display:none}
+.final-only-mode .autonomous-cycle-body .message.process:has(.chat-search-hit.is-active){display:block}
+@media(prefers-reduced-motion:reduce){.autonomous-cycle-summary::before{transition:none}}
 
 /* Per-hop 1-line collapsible bar for intermediate multi-agent replies */
 .team-step-folded{box-sizing:border-box;min-width:0;max-width:100%;margin:0}

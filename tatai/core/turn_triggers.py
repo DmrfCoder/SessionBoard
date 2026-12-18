@@ -34,6 +34,10 @@ _WATCH_STATES = {
     'relay': '中继唤醒',
 }
 _DEPLOY_PREFIX = 'Tower 发布终态回执已送达。'
+_DEPLOY_REQUEST_PREFIX = 'worktree_post_deploy_'
+_DEPLOY_SUMMARY_START = re.compile(r'^Tower\s+发布终态回执\s*(?:[·・•|｜:：]\s*|(?=第\s*\d+\s*批))')
+_DEPLOY_BATCH = re.compile(r'^第\s*([0-9]{1,18})\s*批')
+_DEPLOY_SEPARATOR = re.compile(r'[·・•|｜:：]')
 _DEPLOY_STATUS_RE = re.compile(r'^<tower-worktree-status>\s*(.*?)</tower-worktree-status>', re.MULTILINE | re.DOTALL)
 _write_lock = Lock()
 _write_rev = 0
@@ -384,19 +388,32 @@ def _project_legacy_trigger(message):
     meta = _team_meta(message)
     raw_text = _text(message.get('text'))
     text = _text(presented_prompt(raw_text)[0]).strip()
+    status = _DEPLOY_STATUS_RE.search(raw_text)
+    summary = _DEPLOY_SUMMARY_START.match(text.split('\n', 1)[0])
+    has_deploy_request = _text(message.get('request_id')).startswith(_DEPLOY_REQUEST_PREFIX)
+    full_receipt = (text.startswith(_DEPLOY_PREFIX)
+                    or (status and raw_text[status.end():].lstrip().startswith(_DEPLOY_PREFIX)))
+    if summary or has_deploy_request or full_receipt or meta.get('internal_worktree_task') == 'post_deploy_continue':
+        pending = dict(meta)
+        if summary:
+            suffix = summary.string[summary.end():].strip()
+            batch = _DEPLOY_BATCH.match(suffix)
+            if batch:
+                if pending.get('batch_seq') is None:
+                    pending['batch_seq'] = int(batch[1])
+                suffix = suffix[batch.end():]
+            parts = [part.strip() for part in _DEPLOY_SEPARATOR.split(suffix) if part.strip()]
+            if parts and not pending.get('batch_state'):
+                pending['batch_state'] = parts[-1]
+        if not pending.get('receipt') and status:
+            pending['receipt'] = status[1].splitlines()
+        return build_post_deploy_continue_trigger(pending, prompt=text if full_receipt else raw_text)
     prompt, attrs = _schedule_parts(text)
     prompt, context = _watch_parts(prompt)
     if context is not None:
         return build_async_watch_trigger(attrs, attrs, prompt=prompt, context=context)
     if attrs:
         return build_schedule_trigger(attrs, attrs, prompt=prompt, is_new_session=attrs.get('target_kind') == 'new_session')
-    status = _DEPLOY_STATUS_RE.search(raw_text)
-    if (meta.get('internal_worktree_task') == 'post_deploy_continue' or text.startswith(_DEPLOY_PREFIX)
-            or (status and raw_text[status.end():].lstrip().startswith(_DEPLOY_PREFIX))):
-        pending = dict(meta)
-        if not pending.get('receipt') and status:
-            pending['receipt'] = status[1].splitlines()
-        return build_post_deploy_continue_trigger(pending, prompt=text)
     if meta.get('gate_rework'):
         state = meta['gate_rework'] if isinstance(meta['gate_rework'], dict) else {'round': meta.get('from_gate_round')}
         return build_gate_rework_trigger(state, prompt=text, note=meta.get('user_note', ''))
@@ -412,7 +429,8 @@ def _project_legacy_trigger(message):
 def is_legacy_system_trigger_text(text):
     """Recognize reserved automatic-turn markers in older host or ledger text."""
     text = _text(text).lstrip()
-    if '<tower-async-watch>' in text or '<tower-schedule-run' in text or text.startswith(_DEPLOY_PREFIX):
+    if ('<tower-async-watch>' in text or '<tower-schedule-run' in text
+            or text.startswith(_DEPLOY_PREFIX) or _DEPLOY_SUMMARY_START.match(text)):
         return True
     status = _DEPLOY_STATUS_RE.match(text)
     return bool(status and text[status.end():].lstrip().startswith(_DEPLOY_PREFIX))
@@ -423,6 +441,7 @@ def _potential_legacy_trigger(message):
     meta = _team_meta(message)
     return bool(
         is_legacy_system_trigger_text(text) or _DEPLOY_PREFIX in text
+        or _text(message.get('request_id')).startswith(_DEPLOY_REQUEST_PREFIX)
         or message.get('workflow_trigger') is True
         or meta.get('internal_worktree_task') == 'post_deploy_continue'
         or meta.get('gate_rework') or meta.get('async_review_fix') or meta.get('source') == 'larkai_workflow'
