@@ -2365,7 +2365,7 @@ def _split_question_explanation_indices(assistant_msgs, *, pending_question):
     previous_explanation = None
     for index, msg in enumerate(assistant_msgs):
         # Delegation is a boundary even if its cleaned display text is empty.
-        if '<tower-delegate' in (msg.get('text') or '').lower():
+        if _extract_raw_delegation_mentions(msg.get('text')):
             previous_explanation = None
         elif not _is_tool_only_assistant_step(msg):
             previous_explanation = index
@@ -2474,7 +2474,7 @@ def _extract_latest_assistant_reply(
             if not reply:
                 continue
             explicit_final = message.get('phase') == 'final_answer'
-            has_wait = teams.WAIT_TAG_RE.search(reply) is not None
+            has_wait = bool(teams.parse_wait_directive(reply))
             if cursor < 0:
                 if not explicit_final or has_wait:
                     # Keep an active wait directive intact for the caller to handle.
@@ -4248,7 +4248,7 @@ def _await_worker_reply(
             state = (teams.get_team_session(root_sid) or {}).get('state') or {}
             if state.get('post_stop_turn') == 'query':
                 return reply
-            cleaned = teams.WAIT_TAG_RE.sub('', reply or '').strip()
+            cleaned = teams.strip_wait_tags(teams.strip_hallucinated_turn_tail(reply)).strip()
             note = f'（注：当前执行通道不支持回合结束后自动异步唤醒，已将阶段进度直接交回继续推进；未完等待项：{brief}）'
             return f'{cleaned}\n\n{note}' if cleaned else note
         waits += 1
@@ -6174,7 +6174,10 @@ def _execute_role_attempt(
 
     _check_step_cancellation(stop_event)
     canceled = canceled or (cancel_event is not None and cancel_event.is_set())
-    if not canceled and not (raw_reply or '').strip():
+    raw_reply, truncated = teams.truncate_hallucinated_turn_tail(raw_reply)
+    if truncated:
+        _LOG.warning("Discarded a replayed host envelope in team %s role %s", root_sid, role['id'])
+    if not canceled and not raw_reply.strip():
         f_err = ''
         if worker_sid:
             with board.lock:
@@ -14178,10 +14181,10 @@ def _extract_raw_delegation_mentions(raw_text):
     if not isinstance(raw_text, str) or '<tower-delegate' not in raw_text.lower():
         return []
     mentions = []
-    control_reply = teams.strip_acceptance_tags(teams.strip_runbook_notes(raw_text, strip_open_tail=False))
-    for match in teams.DELEGATE_TAG_RE.finditer(control_reply):
+    control_reply = teams.strip_acceptance_tags(teams.strip_runbook_notes(teams.strip_hallucinated_turn_tail(raw_text)))
+    for match in teams._iter_delegation_matches(control_reply):
         attrs = {}
-        rest = match.group(1)
+        rest = match[1]
         while rest.strip():
             attr = teams.DELEGATE_ATTR_RE.match(rest)
             if not attr or attr[1].lower() in attrs:
@@ -14404,10 +14407,14 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 },
             })
         elif kind == 'checkpoint':
+            meta = dict(meta)
+            for field in ('design_proposal', 'summary', 'feishu_summary'):
+                if isinstance(meta.get(field), str):
+                    meta[field] = teams.clean_display_reply(meta[field])
             messages.append({
                 'role': 'assistant',
                 'phase': 'final_answer',
-                'text': e['text'],
+                'text': teams.clean_display_reply(e['text']),
                 'timestamp': timestamp,
                 'team_meta': {
                     **meta,
@@ -14641,7 +14648,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             split_explanations = _split_question_explanation_indices(assistant_msgs, pending_question=pending_question)
             for index, lm in enumerate(assistant_msgs):
                 raw_live_text = lm.get('text') or ''
-                live_has_delegate = '<tower-delegate' in raw_live_text.lower()
+                live_has_delegate = bool(_extract_raw_delegation_mentions(raw_live_text))
                 split_explanation = index in split_explanations
                 asks_question = split_explanation or _message_asks_question(lm) or (
                     lm is last_assistant and not live_has_delegate and pending_question
