@@ -581,6 +581,14 @@ const RECENT_FINISHED_ICON_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="cur
 const seenRunningInView=new Set();
 const runningRecentFinished=new Map();
 
+function isNonTerminalAutoProgress(task){
+  if(!task||isTaskPending(task)||taskRowError(task))return false;
+  return (task.async_watches||[]).some(watch=>watch.status==='active')
+    ||task.handoff_report_pending===true||task.worktree_deploy_running===true
+    ||(typeof taskDeployCallbackBadge==='function'&&taskDeployCallbackBadge(task)?.tone==='watching')
+    ||task.worktree_conflict_running===true;
+}
+
 function syncRunningRecentFinished(){
   const listTasks=ordinaryListTasks();
   const byId=new Map();
@@ -594,6 +602,9 @@ function syncRunningRecentFinished(){
     if(isActivelyRunning){
       seenRunningInView.add(sid);
       runningRecentFinished.delete(sid);
+    }else if(!task.board_archived&&isNonTerminalAutoProgress(task)){
+      seenRunningInView.delete(sid);
+      runningRecentFinished.delete(sid);
     }else if(seenRunningInView.has(sid)){
       seenRunningInView.delete(sid);
       if(!task.board_archived)runningRecentFinished.set(sid,now);
@@ -604,7 +615,7 @@ function syncRunningRecentFinished(){
   }
   for(const sid of runningRecentFinished.keys()){
     const task=byId.get(sid);
-    if(!task||task.board_archived)runningRecentFinished.delete(sid);
+    if(!task||task.board_archived||isNonTerminalAutoProgress(task))runningRecentFinished.delete(sid);
   }
 }
 

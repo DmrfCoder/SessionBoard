@@ -30,6 +30,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai import storage
+from tatai.core import schedule_store
 from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups, single_model_task_view
 from tatai.core.ids import SESSION_ID_RE
@@ -1641,10 +1642,15 @@ class Board(ThreadingHTTPServer):
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
         completed_root = False
         ignored_removed = False
+        repeated_completion = False
         expired_archive = None
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
         is_deploy_report = waiting_for_deploy = False
+        waiting_for_watch = (
+            continuation_root is None and event == 'task_complete'
+            and schedule_store.session_has_active_watch(session_id)
+        )
         if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
             with self.lock:
                 task = self.sessions.get(session_id)
@@ -1690,9 +1696,16 @@ class Board(ThreadingHTTPServer):
                     if team_orchestrator.is_team_run_active(session_id):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
+                        was_running = current.get('status') == 'running'
+                        repeated_completion = event == 'task_complete' and current.get('last_event') == event
+                        waiting_for_watch = waiting_for_watch and not current.get('last_error')
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
-                        if waiting_for_deploy or is_deploy_report:
+                        if waiting_for_watch:
+                            current['app_unread'] = False
+                        elif waiting_for_deploy or is_deploy_report:
                             current['app_unread'] = is_deploy_report and event == 'task_complete'
+                        elif event == 'task_complete' and was_running:
+                            current['app_unread'] = True
                         expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -1709,7 +1722,7 @@ class Board(ThreadingHTTPServer):
             if not is_deploy_report:
                 wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
+            if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
@@ -1723,6 +1736,11 @@ class Board(ThreadingHTTPServer):
         cleaned_model = None
         dispatch_queued_next = False
         preserve_task_status = bool(values.pop('_preserve_task_status', False))
+        completed = values.get('status') == 'completed'
+        waiting_for_watch = (
+            completed and not preserve_task_status and not (values.get('error') or values.get('stopped'))
+            and schedule_store.session_has_active_watch(session_id)
+        )
         if 'model' in values:
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
@@ -1742,6 +1760,7 @@ class Board(ThreadingHTTPServer):
             state = self.followups.get(session_id)
             if state is None:
                 return
+            repeated_completion = completed and state.get('status') == 'completed'
             state.update(values)
             state['updated_at'] = time.time()
             mark_event_dirty = getattr(self, 'mark_event_dirty', None)
@@ -1780,12 +1799,13 @@ class Board(ThreadingHTTPServer):
                 else:
                     started = task.pop('turn_started_at', None)
                     # A host Stop can be followed by a second completion from the same board request.
-                    if not (task.get('provider') == 'antigravity' and task.get('status') == 'completed'
+                    if not repeated_completion and not (task.get('provider') == 'antigravity' and task.get('status') == 'completed'
                             and task.get('completed_at')
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
-                    task.update(observed_by_board=True, status_pending=False, status='completed',
-                                app_unread=(values.get('status') == 'completed' and not waiting_for_deploy))
+                    task.update(observed_by_board=True, status_pending=False, status='completed')
+                    if not repeated_completion or waiting_for_deploy or waiting_for_watch:
+                        task['app_unread'] = completed and not waiting_for_deploy and not waiting_for_watch
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1887,7 +1907,7 @@ class Board(ThreadingHTTPServer):
             if not is_deploy_report:
                 wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
-            if not waiting_for_deploy and not team_orchestrator.is_team_run_active(session_id):
+            if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
 
     def available_models(self):

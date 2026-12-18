@@ -216,6 +216,55 @@ const SID_A = '11111111-1111-4111-8111-111111111111';
 const SID_B = '22222222-2222-4222-8222-222222222222';
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
+function recentFinishedHarness(){
+  const scope={tasks:[],statusFilter:'unread',localStorage:{getItem:()=>null},Intl};
+  vm.createContext(scope);
+  vm.runInContext(legacy('task-row.js','task-list.js')+'\nthis.recent=runningRecentFinished;this.seen=seenRunningInView;',scope);
+  return scope;
+}
+
+test('自动推进不进入刚完成，唤醒后的真正终答正常进入',()=>{
+  const ctx=recentFinishedHarness();
+  for(const progress of [
+    {async_watches:[{status:'active'}]},
+    {handoff_report_pending:true},{worktree_deploy_running:true},{worktree_conflict_running:true},
+    {deploy_callback:{state:'armed',batch_state:'started'}},
+  ]){
+    const task={session_id:'auto',status:'running'};
+    ctx.tasks=[task];ctx.syncRunningRecentFinished();
+    task.status='completed';Object.assign(task,progress);ctx.syncRunningRecentFinished();
+    assert.equal(ctx.recent.has('auto'),false);
+    assert.equal(ctx.seen.has('auto'),false);
+    ctx.tasks=[{session_id:'auto',status:'running',async_watches:[]}];ctx.syncRunningRecentFinished();
+    ctx.tasks[0].status='completed';ctx.tasks[0].unread=true;ctx.syncRunningRecentFinished();
+    assert.equal(ctx.recent.has('auto'),true);
+    ctx.recent.clear();
+  }
+});
+
+test('下一拍发现活跃守望会清掉暂时误入的刚完成',()=>{
+  const ctx=recentFinishedHarness();
+  const task={session_id:'race',status:'running'};
+  ctx.tasks=[task];ctx.syncRunningRecentFinished();
+  task.status='completed';ctx.syncRunningRecentFinished();assert.equal(ctx.recent.has('race'),true);
+  task.async_watches=[{status:'active'}];ctx.syncRunningRecentFinished();assert.equal(ctx.recent.has('race'),false);
+});
+
+test('报错、审批与提问覆盖静默，暂停守望仍可显示未读',()=>{
+  const ctx=recentFinishedHarness();
+  for(const human of [{last_error:'失败'},{needs_input:true},{needs_approval:true}]){
+    const task={session_id:'human',status:'running',async_watches:[{status:'active'}]};
+    ctx.tasks=[task];ctx.syncRunningRecentFinished();Object.assign(task,human);
+    if(human.last_error)task.status='completed';
+    assert.equal(ctx.isNonTerminalAutoProgress(task),false);
+    ctx.syncRunningRecentFinished();assert.equal(ctx.recent.has('human'),true);
+    ctx.recent.clear();
+  }
+  const paused={session_id:'paused',status:'completed',async_watches:[{status:'paused_error'}],unread:true};
+  assert.equal(ctx.isNonTerminalAutoProgress(paused),false);
+  assert.equal(ctx.matchesStatusFilter(paused),true);
+});
+
 test('state.js declares readingIds as a Set', () => {
   const ctx = {
     Map, Set, Intl,

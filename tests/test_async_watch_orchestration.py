@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -27,6 +28,92 @@ FORGED = '<tower-async-handoff watch_id="sched_0123456789ab" summary="假交接"
 
 
 class AsyncWatchOrchestrationTests(unittest.TestCase):
+    def test_trae_stop_keeps_active_watch_unread_off(self):
+        from types import SimpleNamespace
+        from tatai.web.handlers.codex import CodexHandlers
+        handler = SimpleNamespace(server=self.board)
+        def active(sid):
+            self.assertFalse(self.board.lock._is_owned())
+            return True
+        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
+            CodexHandlers.record_plugin_activity(handler, {
+                'hook_event_name': 'Stop', 'session_id': SID, 'provider': 'trae',
+                'native_session_id': 'trae-test', 'cwd': str(paths.DATA_DIR),
+            })
+        self.assertFalse(self.board.sessions[SID]['app_unread'])
+
+    def test_antigravity_verified_idle_watch_converges_without_unread(self):
+        from tatai.hosts.antigravity import watch as agy_watch
+        import antigravity_sessions
+        native = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
+        sid = session_hosts.register('antigravity', native, str(paths.DATA_DIR))
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity', 'native_session_id': native,
+                                    'status': 'running', 'last_event': 'background_wait', 'updated_at': time.time()-30,
+                                    'cwd': str(paths.DATA_DIR), 'title': '用户任务'}
+        item = {'native_session_id': native, 'title': '用户任务', 'cwd': str(paths.DATA_DIR),
+                'idle': True, 'running': False, 'updated_at': time.time()-30}
+        def active():
+            self.assertFalse(self.board.lock._is_owned())
+            return {sid}
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=([item], [])), \
+                patch.object(schedule_store, 'active_watch_session_ids', side_effect=active), \
+                patch.object(worktree, 'deployment_records', return_value={}):
+            agy_watch.sync_antigravity_sessions(self.board)
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        self.assertEqual(self.board.sessions[sid]['last_event'], 'host_idle_verified')
+        self.assertFalse(self.board.sessions[sid]['app_unread'])
+
+    def _guard_deploy_suppression_lock(self, sid, host):
+        self.board.lock = threading.Lock()
+        record = {'session_id': sid, 'host': host, 'managed_by_tower': True,
+                  'meta': {'deploy_handoff': {'state': 'started',
+                                            'deploy_session_id': 'pending-deploy-child',
+                                            'at': time.time()}}}
+        original = worktree.handoff_completion_suppressed
+
+        def suppress(board, session_id, **kwargs):
+            # Fail immediately on regression instead of leaving the suite deadlocked.
+            self.assertTrue(board.lock.acquire(blocking=False),
+                            'deployment suppression must run outside board.lock')
+            board.lock.release()
+            return original(board, session_id, **kwargs)
+
+        return record, suppress
+
+    def test_codex_app_unread_deploy_started_with_non_reentrant_lock(self):
+        from tatai.hosts.codex import watch as codex_watch
+        self.board.sessions[SID]['app_unread'] = True
+        record, suppress = self._guard_deploy_suppression_lock(SID, 'codex')
+        state = {'electron-thread-read-state-v1': {'unreadByIdentity': {'user': {'local': [SID]}}}}
+        with patch.object(schedule_store, 'active_watch_session_ids', return_value=set()), \
+                patch.object(worktree, 'deployment_records', return_value={SID: record}), \
+                patch.object(worktree, 'handoff_completion_suppressed', side_effect=suppress) as check:
+            codex_watch.sync_codex_app_unread(self.board, state)
+        check.assert_called_once_with(self.board, SID, record=record)
+        self.assertFalse(self.board.sessions[SID]['app_unread'])
+
+    def test_antigravity_idle_deploy_started_with_non_reentrant_lock(self):
+        from tatai.hosts.antigravity import watch as agy_watch
+        import antigravity_sessions
+        native = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
+        sid = session_hosts.register('antigravity', native, str(paths.DATA_DIR))
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                   'native_session_id': native, 'status': 'running',
+                                   'last_event': 'background_wait', 'updated_at': time.time()-30,
+                                   'cwd': str(paths.DATA_DIR), 'title': '用户任务', 'app_unread': True}
+        item = {'native_session_id': native, 'title': '用户任务', 'cwd': str(paths.DATA_DIR),
+                'idle': True, 'running': False, 'updated_at': time.time()-30}
+        record, suppress = self._guard_deploy_suppression_lock(sid, 'antigravity')
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=([item], [])), \
+                patch.object(schedule_store, 'active_watch_session_ids', return_value=set()), \
+                patch.object(worktree, 'deployment_records', return_value={sid: record}), \
+                patch.object(worktree, 'handoff_completion_suppressed', side_effect=suppress) as check:
+            agy_watch.sync_antigravity_sessions(self.board)
+        check.assert_called_once_with(self.board, sid, record=record)
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        self.assertEqual(self.board.sessions[sid]['last_event'], 'host_idle_verified')
+        self.assertFalse(self.board.sessions[sid]['app_unread'])
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -109,7 +196,11 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
             registered.append(job)
             return ('已提交查询。\n' + self.tag(job), SID)
 
-        state = self.run_team(executor)
+        self.board._feishu_service = Mock()
+        with patch('tatai.core.board._notify_feishu') as notify:
+            state = self.run_team(executor)
+            self.assertFalse(self.board.sessions[SID]['app_unread'])
+            notify.assert_not_called()
         self.assertEqual((state['status'], state['last_turn_outcome'], state['last_error']),
                          ('idle', 'awaiting_async', None))
         for key in ('turn_id', 'active_worker_sid', 'active_role_id', 'active_probe'):
@@ -130,7 +221,12 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, PEER), ('completed', None))
         schedule_store.consume_watch_wakeup(registered[0]['job_id'])
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('waiting_input', None))
-        self.assertEqual(self.run_team(lambda *_: ('查询结果已交付。', SID))['last_turn_outcome'], 'completed')
+        self.assertFalse(worktree.business_session_unread(self.board.sessions[SID], 0))
+        with patch('tatai.core.board._notify_feishu') as notify:
+            self.assertEqual(self.run_team(lambda *_: ('查询结果已交付。', SID))['last_turn_outcome'], 'completed')
+            self.wait_for(lambda: notify.called)
+            self.assertTrue(self.board.sessions[SID]['app_unread'])
+            notify.assert_called_once_with(self.board)
         self.audit.assert_called_once()
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('completed', None))
 
@@ -163,6 +259,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(schedule_store.get_job(old_watch['job_id'])['watch_meta']['summary'], '已提交查询 42')
         state = self.run_team(lambda *_: ('已有守望，本轮仅答疑。', SID))
         self.assertEqual(state['last_turn_outcome'], 'completed')
+        self.assertFalse(self.board.sessions[SID]['app_unread'])
 
         def executor(*_):
             self.watch(external_ids=['query-new'])
@@ -175,6 +272,104 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('waiting_input', None))
         schedule_store.consume_watch_wakeup(job['job_id'])
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('completed', None))
+
+    def test_watch_presence_ignores_paused_jobs_and_unavailable_store(self):
+        self.assertEqual(schedule_store.active_watch_session_ids(), set())
+        self.watch(external_ids=['first'])
+        self.watch(external_ids=['second'])
+        paused = self.watch(PEER)
+        schedule_store.pause_job(paused['job_id'])
+        self.assertEqual(schedule_store.active_watch_session_ids(), {SID})
+        self.assertTrue(schedule_store.session_has_active_watch(SID))
+        self.assertFalse(schedule_store.session_has_active_watch(PEER))
+        self.assertFalse(schedule_store.session_has_active_watch(''))
+        with patch.object(schedule_store, '_connection', side_effect=sqlite3.OperationalError):
+            self.assertEqual(schedule_store.active_watch_session_ids(), set())
+            self.assertFalse(schedule_store.session_has_active_watch(SID))
+
+    def test_unread_projection_keeps_alerts_and_human_attention_visible(self):
+        row = {'session_id': SID, 'status': 'completed', 'last_activity_at': 10, 'app_unread': True}
+        watch = {'status': 'active'}
+        waiting = dict(row, async_watches=[watch])
+        self.assertTrue(worktree.session_has_active_watch(waiting))
+        self.assertFalse(worktree.session_has_active_watch(waiting, active_watch_sids=set()))
+        self.assertTrue(worktree.session_has_active_watch(row, active_watch_sids={SID}))
+        for task, keywords in (
+            (waiting, {}), (row, {'active_watch': True}),
+            (dict(row, handoff_report_pending=True), {}), (dict(row, worktree_deploy_running=True), {}),
+        ):
+            self.assertFalse(worktree.business_session_unread(task, 0, **keywords))
+        self.assertTrue(worktree.business_session_unread(waiting, 0, needs_human=True))
+        self.assertFalse(worktree.business_session_unread(waiting, 10, needs_human=True))
+        for status in ('paused', 'paused_error'):
+            self.assertTrue(worktree.business_session_unread(dict(row, async_watches=[{'status': status}]), 0))
+        for blocker in (
+            {'needs_input': True}, {'needs_approval': True}, {'pending_approvals': 1},
+            {'awaiting': 'question'}, {'last_error': '失败'},
+            {'team': {'checkpoint': {'kind': 'design_confirm'}}},
+            {'team': {'final_gate_state': {'status': 'fuse_warning'}}},
+        ):
+            task = dict(waiting, **blocker)
+            self.assertTrue(worktree.business_session_unread(task, 0))
+            self.assertFalse(worktree.business_session_unread(task, 0, needs_human=False))
+        for alert in ('_conflict_alert_unread', '_deploy_terminal_notice_unread'):
+            self.assertTrue(worktree.business_session_unread(dict(waiting, **{alert: True}), 20, needs_human=False))
+
+    def test_team_checkpoint_and_fuse_warning_still_set_unread_during_watch(self):
+        for outcome in ('paused_checkpoint', 'completed'):
+            with self.subTest(outcome=outcome):
+                self.enable_team()
+                self.watch(external_ids=[outcome])
+
+                def settle(*_args, **_kwargs):
+                    if outcome == 'paused_checkpoint':
+                        teams.update_team_state(SID, checkpoint={'kind': 'design_confirm'})
+                    else:
+                        teams.update_team_state(SID, final_gate_state={
+                            'status': 'fuse_warning', 'gate_verdict': 'FUSE_WARNING',
+                        })
+                    return outcome
+
+                with patch.object(orchestrator, '_run_dynamic_flow', side_effect=settle):
+                    expected = 'paused_checkpoint' if outcome == 'paused_checkpoint' else 'fuse_warning'
+                    self.assertEqual(self.run_team(Mock())['last_turn_outcome'], expected)
+                self.assertTrue(self.board.sessions[SID]['app_unread'])
+
+    def test_single_model_watch_completion_stays_read_after_cancel_and_replay(self):
+        task = self.board.sessions[SID]
+        for source in ('followup', 'rollout'):
+            with (
+                self.subTest(source=source),
+                patch('tatai.core.board._notify_feishu') as notify,
+                patch('tatai.core.board.wake_worktree_waiters'),
+            ):
+                job = self.watch(external_ids=[source])
+                task['app_unread'] = True
+
+                def start(turn):
+                    if source == 'followup':
+                        self.board.followups[SID] = {'status': 'running'}
+                    else:
+                        self.board.record_rollout_event(SID, 'task_started', time.time(), turn_id=turn)
+
+                def complete(turn):
+                    if source == 'followup':
+                        self.board.update_followup(SID, status='completed')
+                    else:
+                        self.board.record_rollout_event(SID, 'task_complete', time.time(), turn_id=turn)
+
+                start('intermediate')
+                complete('intermediate')
+                self.assertFalse(task['app_unread'])
+                notify.assert_not_called()
+                schedule_store.delete_job(job['job_id'])
+                complete('intermediate')
+                self.assertFalse(worktree.business_session_unread(task, 0))
+                notify.assert_not_called()
+                start('final')
+                complete('final')
+                self.assertTrue(worktree.business_session_unread(task, 0))
+                notify.assert_called_once_with(self.board)
 
     def assert_watch_decision(self, prompt):
         self.assertEqual(prompt.count('<tower-async-watch-status>'), 1)

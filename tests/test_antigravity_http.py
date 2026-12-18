@@ -39,6 +39,20 @@ PNG_BYTES = (
 
 
 class AntigravityHttpTests(unittest.TestCase):
+    def test_stop_active_watch_is_silent_but_error_is_unread(self):
+        from tatai.core import schedule_store
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        def active(_sid):
+            self.assertFalse(self.board.lock._is_owned())
+            return True
+        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
+            self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
+        self.assertFalse(self.board.sessions[sid]['app_unread'])
+        self.hook('PreInvocation', invocationNum=2)
+        with patch.object(schedule_store, 'session_has_active_watch', return_value=True):
+            self.hook('Stop', executionNum=2, terminationReason='ERROR', error='真实错误')
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

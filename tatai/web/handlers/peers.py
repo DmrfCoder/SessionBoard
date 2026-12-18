@@ -12,6 +12,8 @@ import json
 import socket
 from urllib.parse import urlsplit
 
+from tatai.core import schedule_store, teams
+from tatai.core.board import board_archived
 from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
 from tatai.remote.peer_hub import PeerError
 from tatai.remote.routes import safe_path
@@ -68,38 +70,65 @@ class PeerHandlers:
 
         total = running = unread = pending = attention = 0
         try:
-            with self.server.lock:
-                archived = getattr(self.server, 'archived_sessions', {}) or {}
-                read_markers = getattr(self.server, 'read_markers', {}) or {}
-                conflicts = worktree.conflict_records(self.server)
-                for sid, task in self.server.sessions.items():
-                    if record := conflicts.get(sid):
-                        task = worktree.apply_conflict_activity_guard(self.server, task, record)
-                    arch_ts = archived.get(sid)
-                    last_act = task.get('last_activity_at') or task.get('updated_at') or 0
-                    is_arch = isinstance(arch_ts, (int, float)) and (
-                        task.get('status') == 'running' or last_act <= arch_ts
-                    )
-                    if is_arch:
-                        continue
-                    total += 1
-                    is_pend = bool(
-                        task.get('needs_approval')
-                        or int(task.get('pending_approvals') or 0) > 0
-                        or task.get('awaiting') == 'question'
-                        or (task.get('status') == 'running' and task.get('needs_input'))
-                    )
-                    is_unread = worktree.business_session_unread(task, read_markers.get(sid, 0))
-                    if is_pend:
-                        pending += 1
-                    elif task.get('status') == 'running':
-                        running += 1
-                    if is_unread:
-                        unread += 1
-                    if is_unread or is_pend or task.get('awaiting') or task.get('needs_input'):
-                        attention += 1
+            active_watch_sids = schedule_store.active_watch_session_ids()
         except Exception:
-            pass
+            active_watch_sids = set()
+        try:
+            deploy_records = worktree.deployment_records(self.server)
+        except Exception:
+            deploy_records = {}
+        try:
+            conflicts = worktree.conflict_records(self.server)
+        except Exception:
+            conflicts = {}
+        try:
+            team_summaries = teams.all_team_summaries()
+        except Exception:
+            team_summaries = {}
+        try:
+            with self.server.lock:
+                archived = dict(getattr(self.server, 'archived_sessions', {}) or {})
+                read_markers = dict(getattr(self.server, 'read_markers', {}) or {})
+                items = {sid: dict(task) for sid, task in self.server.sessions.items() if isinstance(task, dict)}
+        except Exception:
+            items = {}
+        for sid, task in items.items():
+            if record := conflicts.get(sid):
+                task = worktree.apply_conflict_activity_guard(self.server, task, record)
+            if record := deploy_records.get(sid):
+                projection = dict(task)
+                try:
+                    worktree.project_deploy_activity(self.server, projection, record)
+                except Exception:
+                    pass
+                else:
+                    task = projection
+            if board_archived(task, archived.get(sid)):
+                continue
+            total += 1
+            status = task.get('status')
+            team = (team_summaries.get(sid) or {}).get('public') or task.get('team') or {}
+            team_idle = team and team.get('status') != 'running'
+            if team_idle and status == 'running':
+                status = 'completed'
+            needs_ruling = team_idle and (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+            needs_input = task.get('needs_input') or team.get('checkpoint')
+            needs_approval = task.get('needs_approval') or int(task.get('pending_approvals') or 0) > 0
+            awaiting = task.get('awaiting')
+            is_pend = needs_ruling or needs_approval or awaiting == 'question' or (status == 'running' and needs_input)
+            needs_human = needs_ruling or needs_approval or needs_input or awaiting or task.get('last_error')
+            is_unread = worktree.business_session_unread(
+                task, read_markers.get(sid, 0), status=status,
+                active_watch=sid in active_watch_sids, needs_human=bool(needs_human),
+            )
+            if is_pend:
+                pending += 1
+            elif status == 'running':
+                running += 1
+            if is_unread:
+                unread += 1
+            if is_unread or is_pend or awaiting or needs_input:
+                attention += 1
 
         return {
             'id': 'local',

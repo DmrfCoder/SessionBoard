@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from tatai.remote.relay_server import RelayServer
 from tatai.remote.service import RelayConfig, RelayService
 from tatai.storage import wal_keeper
 from tatai.web import handler as web_handler
+from tatai.web.handlers import peers as peer_handlers
 
 DEPS = crypto_available() and websockets_available()
 requires_deps = unittest.skipUnless(DEPS, 'cryptography or websockets unavailable')
@@ -38,6 +40,38 @@ if DEPS:
     from tests.test_relay_connector import fast_policy, free_port, wait_for
 
 SAMPLE_SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+
+
+class PeerLocalAttentionTest(unittest.TestCase):
+    def test_active_watch_and_deploy_callback_mute_counts_but_human_attention_survives(self):
+        watch = {'session_id': SAMPLE_SID, 'status': 'completed', 'app_unread': True, 'last_activity_at': 8}
+        deploy = dict(watch, session_id='deploy-parent')
+        handler = peer_handlers.PeerHandlers()
+        handler.server = SimpleNamespace(
+            sessions={SAMPLE_SID: watch, 'deploy-parent': deploy}, lock=threading.Lock(),
+        )
+        deployment = {'meta': {'deploy_handoff': {'integrator_session_id': 'integrator'}}}
+
+        def projected_counts():
+            view = handler._local_computer_info()
+            return view['unreadCount'], view['attentionCount']
+
+        with (
+            patch.object(peer_handlers.schedule_store, 'active_watch_session_ids', return_value={SAMPLE_SID}),
+            patch.object(peer_handlers.worktree, 'deployment_records', return_value={'deploy-parent': deployment}),
+            patch.object(peer_handlers.worktree, 'conflict_records', return_value={}),
+            patch.object(peer_handlers.worktree, 'handoff_completion_suppressed', return_value=True),
+            patch.object(peer_handlers.worktree, '_deploy_status', return_value='queued'),
+            patch.object(peer_handlers.teams, 'all_team_summaries', return_value={}) as summaries,
+        ):
+            self.assertEqual(projected_counts(), (0, 0))
+            self.assertTrue(deploy['app_unread'])
+            self.assertNotIn('handoff_report_pending', deploy)
+            watch['last_error'] = '查询失败，待处理'
+            self.assertEqual(projected_counts(), (1, 1))
+            watch.pop('last_error')
+            summaries.return_value = {SAMPLE_SID: {'public': {'checkpoint': {'kind': 'design_confirm'}}}}
+            self.assertEqual(projected_counts(), (1, 1))
 
 
 class _PeerMockBoard:

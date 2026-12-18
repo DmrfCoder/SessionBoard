@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from tests import test_sessions_cache_perf as cache_fixture
 from tatai.core import schedule_store
+from tatai.core.board import _EVENT_SESSION_MAPS, _TrackedSessionsMap
 from tatai.web import routes, summary
 
 SID = cache_fixture.SID
@@ -109,6 +110,58 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         self.assertNotIn('async_watches', rows[0])
         rows = routes._session_summary_rows(self.server, is_local=True, include_watches=True)
         self.assertEqual(rows[0]['async_watches'][0]['summary'], '等待查询')
+
+    def test_active_watch_mutes_rows_without_exposing_watch_details(self):
+        self.session['app_unread'] = True
+        self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
+        self.watch()
+        _, _, guest = self.sessions(kind='share_guest', local=False)
+        for row in (
+            routes._session_summary_rows(self.server, is_local=True, include_watches=False)[0],
+            routes.serialize_session_by_id(self.server, SID),
+            guest[0],
+        ):
+            self.assertFalse(row['unread'])
+            self.assertNotIn('async_watches', row)
+        self.session['last_error'] = '查询需要处理'
+        self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
+
+    def test_summary_cache_tracks_watch_set_independently_of_session_revision(self):
+        self.session['app_unread'] = True
+        neighbor = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+        self.server.sessions = _TrackedSessionsMap({
+            SID: self.session, neighbor: dict(self.session, session_id=neighbor, app_unread=False),
+        })
+        self.session = self.server.sessions[SID]
+        self.server.sessions.clear_aliases()
+        self.server.memory_state_revision = lambda: (
+            self.server.sessions.mutation_revision(), (None,) * len(_EVENT_SESSION_MAPS),
+        )
+        self.server.session_row_revisions = self.server.sessions.row_revisions
+        self.stack.enter_context(patch.object(summary.codex_app, 'relay_connected', return_value=False))
+        self.stack.enter_context(patch.object(summary, 'direct_bridge_available', return_value=False))
+        updater = self.stack.enter_context(patch.object(summary.runtime_updater, 'board_runtime_updater'))
+        updater.return_value.summary_block.return_value = {}
+
+        def attention():
+            view = summary.build_summary(self.server)
+            return view['unread_count'], view['attention_count']
+
+        self.assertEqual(attention(), (1, 1))
+        self.assertIsNotNone(self.server._summary_row_cache)
+        job = self.watch()
+        with patch.object(summary, '_summary_row_contribution', wraps=summary._summary_row_contribution) as count:
+            self.assertEqual(attention(), (0, 0))
+        self.assertEqual([call.args[1]['session_id'] for call in count.call_args_list], [SID])
+        schedule_store.pause_job(job['job_id'])
+        self.assertEqual(attention(), (1, 1))
+        schedule_store.resume_job(job['job_id'])
+        self.assertEqual(attention(), (0, 0))
+        self.session['last_error'] = '查询需要处理'
+        self.assertEqual(attention(), (1, 1))
+        self.session.pop('last_error')
+        schedule_store.delete_job(job['job_id'])
+        self.assertEqual(attention(), (1, 1))
 
     def test_predicate_serializer_and_summary_watching_count(self):
         self.watch(target_kind='script_check', schedule_kind='interval', delay_seconds=None,

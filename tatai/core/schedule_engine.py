@@ -26,6 +26,7 @@ from tatai.core import (
     watch_observer,
 )
 from tatai.core.followup_state import session_busy
+from tatai.core.observed import persist_observed
 from tatai.core.permissions import scheduled_session_launch
 from tatai.hosts.antigravity.app import cancel_antigravity_invocation
 from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, effective_antigravity_transport
@@ -578,6 +579,8 @@ class ScheduleEngine:
 
     def _finish(self, job, run, status, **fields):
         handed_off = fields.pop('handed_off', False)
+        canceled = status == 'canceled'
+        delivered_reply = status == 'succeeded' and run.get('request_id') and fields.get('summary')
         if run.get('watch_trigger') == 'probe_error' and fields.get('notify_status') != 'suppressed_canceled':
             status = 'failed'
             fields['error'] = run['error']
@@ -592,7 +595,31 @@ class ScheduleEngine:
             raise
         if settled.get('notify_status') == 'suppressed_handoff':
             self._bump()
+        if (job['job_kind'] == 'async_watch' and not (delivered_reply or handed_off or canceled)
+                and settled['status'] in {'failed', 'skipped'} and settled.get('notify_status') is None):
+            self._mark_watch_pause_unread(job, settled)
         return self._notify(job, settled, auto_paused=settled['auto_paused'])
+
+    def _mark_watch_pause_unread(self, job, run):
+        current = schedule_store.get_job(job['job_id'])
+        # A pause/cancel or retry can supersede the failed run before it is published.
+        if not current or current['status'] != 'paused_error':
+            return
+        sid = current['created_by_session_id']
+        if not sid or schedule_store.session_has_active_watch(sid):
+            return
+        when = run['finished_at']
+        with self.board.lock:
+            task = self.board.sessions.get(sid)
+            if not task or task.get('status') == 'running':
+                return
+            task.update(
+                app_unread=True,
+                last_activity_at=max(task.get('last_activity_at') or 0, when),
+                updated_at=max(task.get('updated_at') or 0, when),
+            )
+        persist_observed(self.board)
+        self._bump()
 
     def _notify(self, job, run, *, auto_paused=False):
         if run.get('notify_status') is not None:

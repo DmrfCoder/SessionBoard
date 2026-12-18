@@ -13679,6 +13679,9 @@ def start_team_turn(
                     waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
             except Exception:
                 _LOG.exception('Unable to update deployment report state for %s', root_session_id)
+            waiting_for_watch = outcome == 'awaiting_async' or (
+                outcome == 'completed' and not gate_warning and schedule_store.session_has_active_watch(root_session_id)
+            )
             done_at = time.time()
             claim_workspaces = set()
             # Settle durable team state before updating board.sessions/board.followups so UI polls
@@ -13742,7 +13745,7 @@ def start_team_turn(
                     _settle_team_board_session(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
-                        unread=not waiting_for_deploy and outcome in {'completed', 'awaiting_async', 'paused_checkpoint'},
+                        unread=not waiting_for_deploy and not waiting_for_watch and outcome in {'completed', 'paused_checkpoint'},
                         preserve_business_activity=is_worktree_conflict,
                     )
                     fstate = board.followups.get(root_session_id)
@@ -13797,7 +13800,7 @@ def start_team_turn(
                         _active_runs.pop(root_session_id, None)
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
-            if notify is not None and not waiting_for_deploy:
+            if notify is not None and not waiting_for_deploy and not waiting_for_watch:
                 try:
                     from tatai.core.board import _notify_feishu
                     _notify_feishu(board)

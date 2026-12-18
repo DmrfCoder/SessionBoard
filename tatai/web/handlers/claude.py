@@ -571,6 +571,7 @@ class ClaudeHandlers:
             policy_block = bool(policy.get('block'))
             pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
             soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
+            waiting_non_terminal = self._claude_waiting_non_terminal(event)
             with self.server.lock:
                 if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
@@ -585,6 +586,7 @@ class ClaudeHandlers:
                     continuing = True
                 post_io = self._record_claude_activity_locked(
                     event, continuing=continuing, standby_until=standby_until,
+                    waiting_non_terminal=waiting_non_terminal,
                 )
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
@@ -759,13 +761,25 @@ class ClaudeHandlers:
 
     def record_claude_activity(self, event, continuing=False, standby_until=None):
         """Drive Claude session observation from official Hook events while keeping child CLI runs merged."""
+        waiting_non_terminal = self._claude_waiting_non_terminal(event, continuing)
         with self.server.lock:
             post_io = self._record_claude_activity_locked(
                 event, continuing=continuing, standby_until=standby_until,
+                waiting_non_terminal=waiting_non_terminal,
             )
         self._finish_claude_activity_io(post_io)
 
-    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None):
+    def _claude_waiting_non_terminal(self, event, continuing=False):
+        if event.get('hook_event_name') != 'Stop' or continuing:
+            return False
+        from tatai.core import schedule_store
+        from tatai.web.handlers import worktree
+        try:
+            return schedule_store.session_has_active_watch(event['session_id']) or worktree.handoff_completion_suppressed(self.server, event['session_id'])
+        except Exception:
+            return False
+
+    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, waiting_non_terminal=False):
         """Update in-memory Claude session state under `self.server.lock` and return deferred I/O work."""
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
@@ -918,7 +932,7 @@ class ClaudeHandlers:
                     current.pop('active_subagents', None)
                     getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
                     current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
-                                   last_activity_at=now, last_event=name, app_unread=turn_end)
+                                   last_activity_at=now, last_event=name, app_unread=turn_end and (name == 'StopFailure' or not waiting_non_terminal))
                     if event.get('prompt_id') and name == 'Stop':
                         current['turn_id'] = event['prompt_id']
                     if name == 'StopFailure':

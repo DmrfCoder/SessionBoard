@@ -16,7 +16,7 @@ if str(REPO_ROOT / 'scripts') not in sys.path:
 
 from claude_followups import Waits  # noqa: E402
 from tatai import paths  # noqa: E402
-from tatai.core import teams  # noqa: E402
+from tatai.core import schedule_store, teams  # noqa: E402
 from tatai.hosts.antigravity.state import antigravity_waits  # noqa: E402
 from tatai.hosts.claude.state import claude_waits  # noqa: E402
 from tatai.integrations.channel import Action, Delivery  # noqa: E402
@@ -328,6 +328,83 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
         self.assertEqual(channel.delivered[-1][0], 'question')
         self.assertIn('Agy Q', channel.delivered[-1][1]['title'])
         antigravity_waits(board).close(agy_ticket['id'])
+
+    def test_watch_handoff_is_persistently_silent_and_new_final_is_delivered(self):
+        for index, action in enumerate(
+            (schedule_store.pause_job, schedule_store.delete_job, schedule_store.consume_watch_wakeup), start=1,
+        ):
+            with self.subTest(action=action.__name__):
+                board = _ObservableFakeBoard()
+                now = self.now[0]
+                sid = f'11111111-1111-4111-8111-{index:012d}'
+                task = board.sessions[sid] = {
+                    'session_id': sid, 'status': 'running', 'observed_by_board': True,
+                    'created_at': now, 'last_activity_at': now,
+                }
+                job = schedule_store.create_job({
+                    'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+                    'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
+                })
+                svc, channel = self._make_ready_service(board)
+                intermediate = {'text': '查询已提交，守望中。', 'timestamp': now}
+                with patch.object(svc, '_read_final_message', return_value=intermediate) as read:
+                    board.notify_session(sid, 'running')
+                    svc.scan_once()
+                    self.assertIn(sid, svc._state['active_sessions'])
+                    task.update(status='completed', last_activity_at=now + 1)
+                    board.notify_session(sid, 'completed')
+                    with patch.object(schedule_store, 'active_watch_session_ids',
+                                      wraps=schedule_store.active_watch_session_ids) as batch:
+                        svc.scan_once()
+                    batch.assert_called_once_with()
+                    key = svc._state['last_completion_keys'][sid]
+                    self.assertNotIn(sid, svc._state['active_sessions'])
+                    self.assertEqual(svc._load_state()['last_completion_keys'][sid], key)
+                    self.assertEqual(channel.delivered, [])
+
+                    action(job['job_id'])
+                    svc._completion_scan_fp.clear()
+                    board.notify_session(sid, 'updated')
+                    svc.scan_once()
+                    self.assertEqual(channel.delivered, [])
+                    if action is schedule_store.consume_watch_wakeup:
+                        task['status'] = 'running'
+                        board.notify_session(sid, 'running')
+                        svc.scan_once()
+                        read.return_value = {'text': '查询结果已交付。', 'timestamp': now + 5}
+                        task.update(status='completed', last_activity_at=now + 5)
+                        board.notify_session(sid, 'completed')
+                        svc.scan_once()
+                        self.assertEqual(len(channel.delivered), 1)
+                        self.assertEqual(channel.delivered[0][1]['summary'], '查询结果已交付。')
+                        self.assertNotEqual(svc._state['last_completion_keys'][sid], key)
+                svc.stop()
+
+    def test_watch_does_not_silence_failures_or_manual_attention(self):
+        for task_fields, team_pub in (
+            ({'last_error': '查询失败'}, {}),
+            ({'needs_input': True}, {}),
+            ({'needs_approval': True}, {}),
+            ({'pending_approvals': 1}, {}),
+            ({'awaiting': 'question'}, {}),
+            ({}, {'checkpoint': {'kind': 'stage_budget'}}),
+            ({}, {'final_gate_state': {'status': 'fuse_warning'}}),
+        ):
+            with self.subTest(task_fields=task_fields, team=team_pub):
+                board = _ObservableFakeBoard()
+                sid = '11111111-1111-4111-8111-111111111111'
+                task = board.sessions[sid] = {
+                    'session_id': sid, 'status': 'completed', 'observed_by_board': True,
+                    'created_at': self.now[0], 'last_activity_at': self.now[0], **task_fields,
+                }
+                svc, channel = self._make_ready_service(board)
+                with patch.object(schedule_store, 'session_has_active_watch', return_value=True) as watch, \
+                     patch.object(svc, '_read_final_message', return_value={'text': '待确认', 'timestamp': time.time_ns()}):
+                    svc._scan_task_completion(task, svc._settings, channel, team_pub=team_pub)
+                watch.assert_called_once_with(sid)
+                self.assertEqual(len(channel.delivered), 1)
+                self.assertEqual(channel.delivered[0][1]['failed'], bool(task.get('last_error')))
+                svc.stop()
 
     def test_design_confirm_checkpoint_card_and_no_duplicate_completion(self):
         from tatai.core import team_orchestrator

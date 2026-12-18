@@ -35,6 +35,29 @@ class NoHistoryScan(_TrackedSessionsMap):
 
 
 class CodexWatchPerfTests(unittest.TestCase):
+    def test_app_unread_watch_suppression_keeps_human_intervention(self):
+        from tatai.core import schedule_store
+        from tatai.web.handlers import worktree
+        sid = 'watch-session'
+        self.board.sessions[sid] = self.row(self.now, app_unread=False)
+        state = {'electron-thread-read-state-v1': {'unreadByIdentity': {'user': {'local': [sid]}}}}
+        def active():
+            self.assertFalse(self.board.lock._is_owned())
+            return {sid}
+        with patch.object(schedule_store, 'active_watch_session_ids', side_effect=active), \
+                patch.object(worktree, 'deployment_records', return_value={}):
+            watch.sync_codex_app_unread(self.board, state)
+            self.assertFalse(self.board.sessions[sid]['app_unread'])
+            for field, value in [('last_error', '真实错误'), ('needs_input', True), ('needs_approval', True), ('pending_approvals', 1)]:
+                self.board.sessions[sid][field] = value
+                watch.sync_codex_app_unread(self.board, state)
+                self.assertTrue(self.board.sessions[sid]['app_unread'])
+                self.board.sessions[sid].pop(field)
+        with patch.object(schedule_store, 'active_watch_session_ids', return_value=set()), \
+                patch.object(worktree, 'deployment_records', return_value={}):
+            watch.sync_codex_app_unread(self.board, state)
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

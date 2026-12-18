@@ -208,6 +208,7 @@ def _summary_counts(board):
     team_rev_fn = getattr(teams, 'team_summaries_revision', None)
     team_rev = team_rev_fn() if callable(team_rev_fn) else None
     team_summaries = teams.all_team_summaries()
+    active_watch_sids = frozenset(schedule_store.active_watch_session_ids())
     _, deployments, children, integrators, conflicts, _ = worktree_view_snapshot(board)
     wt_cache = getattr(board, '_worktree_snapshot_cache', None)
     wt_gen = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
@@ -244,11 +245,13 @@ def _summary_counts(board):
         memory_rev, team_rev, team_summaries if team_rev is None else id(team_summaries),
         (wt_gen, conflicts, integrators, hidden_deploys, deploy_views),
         pending_approval_sids, (c_questions, a_questions), child_ids, hidden_team_workers, followups, booted_at,
+        active_watch_sids,
     )
     dependencies = {
         'child_ids': child_ids, 'hidden_team_workers': hidden_team_workers, 'hidden_deploys': hidden_deploys,
         'conflicts': conflicts, 'deploy_views': deploy_views, 'c_questions': c_questions, 'a_questions': a_questions,
         'followups': followups, 'pending_approval_sids': pending_approval_sids, 'team_summaries': team_summaries,
+        'active_watch_sids': active_watch_sids,
     }
     row_revision_fn = getattr(board, 'session_row_revisions', None)
     cacheable = (memory_rev is not None and callable(row_revision_fn)
@@ -371,7 +374,7 @@ def _count_summary_rows(board, items, **dependencies):
 
 def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
                               conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
-                              followups, pending_approval_sids, team_summaries, read_markers):
+                              followups, pending_approval_sids, team_summaries, read_markers, active_watch_sids):
     import observed_sessions
     from tatai.web.handlers import worktree
 
@@ -416,7 +419,7 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
     needs_approval = needs_approval or sid in pending_approval_sids
     needs_action = needs_input or needs_approval
 
-    team = (team_summaries.get(sid) or {}).get('public')
+    team = (team_summaries.get(sid) or {}).get('public') or item.get('team')
     needs_ruling = False
     if team:
         if team.get('status') != 'running':
@@ -425,9 +428,13 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
             needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
         needs_input = needs_input or bool(team.get('checkpoint'))
 
-    is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
     awaiting = item.get('awaiting')
     needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
+    needs_human = needs_ruling or needs_approval or needs_input or awaiting or item.get('last_error')
+    is_unread = worktree.business_session_unread(
+        item, read_markers.get(sid, 0), status=status,
+        active_watch=sid in active_watch_sids, needs_human=bool(needs_human),
+    )
     is_pending = (
         needs_ruling or needs_approval or has_q or awaiting == 'question'
         or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
