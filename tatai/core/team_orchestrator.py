@@ -968,6 +968,33 @@ def _ensure_native_resume_watcher(board, session_ids):
         _publish_team_settlement(board)
 
 
+def _inflight_freshness_ts(root_sid, info, st, inflight):
+    """Return the latest activity timestamp for an interrupted in-flight team turn."""
+    last_ts = _timestamp_epoch(inflight.get('updated_at')) or _timestamp_epoch((info or {}).get('updated_at')) or 0.0
+    if st.get('active_probe'):
+        last_ts = max(last_ts, _timestamp_epoch((info or {}).get('updated_at')))
+    attached_worker_sids = set()
+    active_wsid = st.get('active_worker_sid')
+    if isinstance(active_wsid, str) and active_wsid:
+        attached_worker_sids.add(active_wsid)
+    for attach in (inflight.get('worker_attaches') or {}).values():
+        if isinstance(attach, dict) and isinstance(attach.get('worker_sid'), str) and attach['worker_sid']:
+            attached_worker_sids.add(attach['worker_sid'])
+    if attached_worker_sids:
+        for worker in ((info or {}).get('workers') or {}).values():
+            if isinstance(worker, dict) and worker.get('worker_session_id') in attached_worker_sids:
+                last_ts = max(last_ts, _timestamp_epoch(worker.get('updated_at')))
+    turn_start_seq = int(st.get('turn_start_seq') or 0)
+    try:
+        entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    except Exception:
+        entries = []
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get('entry_kind') == 'user_confirmation':
+            last_ts = max(last_ts, _timestamp_epoch(entry.get('created_at')))
+    return last_ts
+
+
 def reconcile_interrupted_team_sessions(board):
     """On service startup, schedule auto-resume for live checkpoints or mark stale `running` team sessions failed."""
     reconciled = 0
@@ -1049,9 +1076,7 @@ def reconcile_interrupted_team_sessions(board):
             if not auto_enabled:
                 failure_reason = 'Tower 服务重启导致上一轮多模型协同中断（已关闭重启自动恢复），请点击「重试」继续。'
             else:
-                last_ts = _timestamp_epoch(inflight.get('updated_at')) or _timestamp_epoch((info or {}).get('updated_at')) or 0.0
-                if st.get('active_probe'):
-                    last_ts = max(last_ts, _timestamp_epoch((info or {}).get('updated_at')))
+                last_ts = _inflight_freshness_ts(root_sid, info, st, inflight)
                 raw_attempts = st.get('restart_recovery_attempts') or []
                 recent_attempts = [
                     float(t) for t in raw_attempts

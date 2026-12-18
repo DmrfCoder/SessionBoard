@@ -702,6 +702,99 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: teams.get_team_session(sid)['state']['status'] == 'idle'))
         self.assertNotIn(sid, team_orchestrator.antigravity_stops(self.board))
 
+    def test_user_confirmation_and_worker_activity_refresh_restart_freshness_window(self):
+        now = time.time()
+        stale_ts = now - (team_orchestrator.RESTART_AUTO_RESUME_MAX_AGE + 300)
+
+        # 1. Answering a question card refreshes inflight_checkpoint.updated_at on a running turn
+        sid_confirm = 'restart-fresh-confirm'
+        wsid_confirm = 'worker-fresh-confirm'
+        self._seed_session(sid_confirm, self._make_dynamic_cfg(auto_resume=True))
+        teams.bind_worker_session(sid_confirm, 'lead', wsid_confirm, 'antigravity', 'native-confirm')
+        turn_seq = teams.append_ledger_entry(sid_confirm, 'user', '部署本机客户端')
+        teams.update_team_state(
+            sid_confirm,
+            status='running',
+            turn_start_seq=turn_seq,
+            active_role_id='lead',
+            active_worker_sid=wsid_confirm,
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'lead',
+                'pending_instruction': '继续安装',
+                'updated_at': stale_ts,
+                'worker_attaches': {'lead': {'worker_sid': wsid_confirm, 'baseline_count': 0}},
+            },
+        )
+        teams.record_user_question_confirmation(
+            wsid_confirm,
+            {'q0': '强制立即覆盖安装'},
+            questions=[{'id': 'q0', 'question': '如何处理在途协同任务？'}],
+            source='board_desktop',
+            provider='antigravity',
+            ticket_id='desktop-1:worker-fresh-confirm',
+        )
+        refreshed = teams.get_team_session(sid_confirm)['state']['inflight_checkpoint']
+        self.assertGreater(refreshed['updated_at'], stale_ts)
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock.assert_called_once()
+        st_confirm = teams.get_team_session(sid_confirm)['state']
+        self.assertEqual(st_confirm['status'], 'paused_checkpoint')
+        self.assertEqual(st_confirm['checkpoint']['kind'], 'service_restart')
+
+        # 2. Even if inflight_checkpoint.updated_at is stale, recent attached worker activity keeps it resumable
+        sid_worker = 'restart-fresh-worker'
+        wsid_worker = 'worker-fresh-active'
+        self._seed_session(sid_worker, self._make_dynamic_cfg(auto_resume=True))
+        teams.bind_worker_session(sid_worker, 'lead', wsid_worker, 'antigravity', 'native-worker')
+        turn_seq2 = teams.append_ledger_entry(sid_worker, 'user', '部署本机客户端')
+        teams.advance_worker_cursor(sid_worker, 'lead', turn_seq2)
+        teams.update_team_state(
+            sid_worker,
+            status='running',
+            turn_start_seq=turn_seq2,
+            active_role_id='lead',
+            active_worker_sid=wsid_worker,
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'lead',
+                'pending_instruction': '继续安装',
+                'updated_at': stale_ts,
+                'worker_attaches': {'lead': {'worker_sid': wsid_worker, 'baseline_count': 0}},
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock2:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock2.assert_called_once()
+        st_worker = teams.get_team_session(sid_worker)['state']
+        self.assertEqual(st_worker['status'], 'paused_checkpoint')
+        self.assertEqual(st_worker['checkpoint']['kind'], 'service_restart')
+
+        # 3. Stale checkpoint + recent user_confirmation ledger entry without checkpoint touch still resumes
+        sid_ledger = 'restart-fresh-ledger'
+        wsid_ledger = 'worker-fresh-ledger'
+        self._seed_session(sid_ledger, self._make_dynamic_cfg(auto_resume=True))
+        turn_seq3 = teams.append_ledger_entry(sid_ledger, 'user', '部署本机客户端')
+        teams.append_ledger_entry(sid_ledger, 'user_confirmation', '- 是否强制安装？：是', role_id='lead')
+        teams.update_team_state(
+            sid_ledger,
+            status='running',
+            turn_start_seq=turn_seq3,
+            active_role_id='lead',
+            active_worker_sid=wsid_ledger,
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'lead',
+                'pending_instruction': '继续安装',
+                'updated_at': stale_ts,
+                'worker_attaches': {'lead': {'worker_sid': wsid_ledger, 'baseline_count': 0}},
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock3:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock3.assert_called_once()
+        st_ledger = teams.get_team_session(sid_ledger)['state']
+        self.assertEqual(st_ledger['status'], 'paused_checkpoint')
+        self.assertEqual(st_ledger['checkpoint']['kind'], 'service_restart')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3163,7 +3163,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 'SELECT * FROM team_workers WHERE root_session_id=?',
                 (root_session_id,),
             ):
-                worker = {key: w[key] for key in ('role_id', 'worker_session_id', 'provider', 'native_session_id', 'cursor_seq')}
+                worker = {key: w[key] for key in ('role_id', 'worker_session_id', 'provider', 'native_session_id', 'cursor_seq', 'updated_at')}
                 worker['app_model'] = w['app_model'] if 'app_model' in w.keys() else None
                 workers[w['role_id']] = worker
             snapshot = json.loads(row['config_json'])
@@ -4702,6 +4702,38 @@ def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=Fals
         return state
 
 
+def touch_inflight_checkpoint(root_session_id, data_dir=None):
+    """Refresh `inflight_checkpoint.updated_at` while a running turn is still active."""
+    if not isinstance(root_session_id, str) or not root_session_id:
+        return False
+    now = time.time()
+    with _lock:
+        conn = _open_db(data_dir, write=True)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute(
+                'SELECT state_json FROM team_sessions WHERE root_session_id=?',
+                (root_session_id,),
+            ).fetchone()
+            if not row:
+                return False
+            state = json.loads(row['state_json'])
+            inflight = state.get('inflight_checkpoint')
+            if state.get('status') != 'running' or not isinstance(inflight, dict):
+                return False
+            updated = dict(inflight)
+            updated['updated_at'] = now
+            state['inflight_checkpoint'] = updated
+            with _session_commit(conn, data_dir, root_session_id, session=True):
+                conn.execute(
+                    'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
+                    (json.dumps(state, ensure_ascii=False), now, root_session_id),
+                )
+            return True
+        finally:
+            conn.close()
+
+
 def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, verified_snapshot=None, data_dir=None):
     """Record the human ruling and its ledger event in the same transaction."""
     clean_note = note.strip()
@@ -5167,7 +5199,9 @@ def record_user_question_confirmation(
         'ticket_id': tid,
         'worker_session_id': session_id,
     }
-    return append_ledger_entry(root_sid, 'user_confirmation', text, role_id=role_id, meta=meta, data_dir=data_dir)
+    seq = append_ledger_entry(root_sid, 'user_confirmation', text, role_id=role_id, meta=meta, data_dir=data_dir)
+    touch_inflight_checkpoint(root_sid, data_dir=data_dir)
+    return seq
 
 
 def list_ledger_entries(root_session_id, *, after_seq=0, data_dir=None):
