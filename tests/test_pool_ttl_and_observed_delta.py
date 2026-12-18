@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 import sys
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from unittest.mock import patch
 from tatai import paths, storage
@@ -97,6 +98,31 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
             with closing(self.borrow(path, True)) as third:
                 self.assertIsNot(third._entry.conn, physical)
             self.assertGreater(pool.pool_stats()['evicted_ttl'], before)
+
+    def test_hot_returns_keep_page_cache_until_shrink_interval(self):
+        path = self.root / 'hot.sqlite3'
+        clock = SimpleNamespace(monotonic=lambda: now)
+        now = 100.0
+        statements = []
+        with patch.object(pool, 'time', clock), patch.object(pool, 'SHRINK_INTERVAL_S', 10):
+            conn = self.borrow(path)
+            physical = conn._entry.conn
+            physical.set_trace_callback(statements.append)
+            try:
+                self.assertEqual(conn.execute('PRAGMA cache_size').fetchone()[0], -2000)
+                for _ in range(20):
+                    self.assertIs(conn._entry.conn, physical)
+                    conn.close()
+                    conn = self.borrow(path)
+                self.assertEqual(statements.count('PRAGMA shrink_memory'), 0)
+
+                now += 11
+                conn.close()
+                self.borrow(path).close()
+                self.assertEqual(statements.count('PRAGMA shrink_memory'), 1)
+            finally:
+                physical.set_trace_callback(None)
+                conn.close()
 
     def test_domain_fingerprints_external_and_worktree(self):
         with db.open_db(self.root):

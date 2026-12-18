@@ -679,9 +679,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     if row_cache is not None:
         store = worktree.worktree_store(server)
         settings = store.get_settings() if wt_snapshot is None else wt_snapshot['settings']
-        wt_cached = getattr(server, '_worktree_snapshot_cache', None)
         context = (is_local, include_questions, agy_mode, agy_bridge_ready, settings['auto_merge_on_complete'],
-                   tuple((project_roots or {}).items()), wt_cached[0] if wt_cached else None)
+                   tuple((project_roots or {}).items()))
         eligible_rows = row_cache.rows if row_cache.context[:-1] == context else {}
         by_id, by_path = worktree._bound_records(store, records=records)
         waiter_rows = store.list_waiters() if wt_snapshot is None else wt_snapshot['waiters']

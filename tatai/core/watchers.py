@@ -21,14 +21,31 @@ def sync_antigravity_sessions(board, gemini_home=None):
 
 
 def _antigravity_poll_interval(board, changed, idle_ticks):
+    if changed:
+        return 2.0, 0
     with board.lock:
-        active = any(
-            task.get('provider') == 'antigravity' and (
-                task.get('status') in ('running', 'launching') or task.get('status_pending')
-                or bool(board.followups.get(sid))
-            ) for sid, task in board.sessions.items()
-        )
-    idle_ticks = 0 if changed or active else idle_ticks + 1
+        active_ids = getattr(board, 'active_session_ids', None)
+        if callable(active_ids):
+            try:
+                active = bool(active_ids(provider='antigravity', include_pending=True))
+            except TypeError:
+                pending_ids = getattr(board, 'pending_session_ids', None)
+                active = bool(active_ids(provider='antigravity') or (callable(pending_ids) and pending_ids(provider='antigravity')))
+        else:
+            active = any(
+                task.get('provider') == 'antigravity'
+                and (task.get('status') in {'running', 'launching'} or task.get('status_pending'))
+                for task in board.sessions.values() if isinstance(task, dict)
+            )
+        if not active:
+            active = any(
+                isinstance(state, dict) and state.get('status') in {
+                    'starting', 'running', 'waiting_relay', 'needs_approval', 'dispatching', 'sending',
+                }
+                and (board.sessions.get(sid) or {}).get('provider') == 'antigravity'
+                for sid, state in (getattr(board, 'followups', None) or {}).items()
+            )
+    idle_ticks = 0 if active else idle_ticks + 1
     return min(6.0, max(2.0, idle_ticks * 2.0)), idle_ticks
 
 

@@ -2,6 +2,7 @@
 - GET /internal/service/activity (active board turns & pending follow-ups, token-authenticated)
 - GET /api/summary (lightweight in-memory session counts & host connection summary)
 """
+from dataclasses import dataclass
 import json
 import secrets
 import threading
@@ -26,6 +27,24 @@ PENDING_FOLLOWUP_STATUSES = frozenset({'waiting_session', 'waiting_relay'})
 TERMINAL_FOLLOWUP_STATUSES = frozenset({'completed', 'failed', 'canceled', 'dismissed'})
 INFLIGHT_RECEIPT_STATES = frozenset({'dispatching', 'sending'})
 RUNNING_SESSION_STATUSES = frozenset({'running', 'starting'})
+SUMMARY_HOSTS = ('codex', 'claude', 'antigravity', 'trae')
+SUMMARY_BOARD_MAPS = (
+    ('rollout_paths', 'rollout_paths'), ('archived_sessions', 'archived_map'), ('read_markers', 'read_markers'),
+)
+
+
+@dataclass
+class _SummaryRowCache:
+    session_map: dict
+    memory_maps: tuple
+    fingerprint: tuple
+    map_revisions: tuple
+    dependencies: dict
+    revisions: dict
+    rows: dict
+    aliases: dict
+    base_counts: tuple
+    counts: tuple
 
 
 def _authorized_internal(handler):
@@ -194,8 +213,8 @@ def _summary_counts(board):
     wt_gen = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
 
     memory_rev_fn = getattr(board, 'memory_state_revision', None)
+    memory_rev = memory_rev_fn() if callable(memory_rev_fn) else None
     with board.lock:
-        memory_rev = memory_rev_fn() if callable(memory_rev_fn) else None
         # Also track map replacement, since new maps have their own revision counters.
         session_map = getattr(board, 'sessions', {})
         state = vars(board)
@@ -222,147 +241,202 @@ def _summary_counts(board):
         worktree.project_deploy_activity(board, item, deployments[sid])
 
     fingerprint = (
-        memory_rev, team_rev, team_summaries, (wt_gen, conflicts, integrators, hidden_deploys, deploy_views),
+        memory_rev, team_rev, team_summaries if team_rev is None else id(team_summaries),
+        (wt_gen, conflicts, integrators, hidden_deploys, deploy_views),
         pending_approval_sids, (c_questions, a_questions), child_ids, hidden_team_workers, followups, booted_at,
     )
-    with board.lock:
-        cacheable = (memory_rev is not None and memory_rev_fn() == memory_rev
-                     and (c_waits is None or c_questions is not None)
-                     and (a_waits is None or a_questions is not None))
-        previous = getattr(board, '_summary_count_cache', None)
-        if (cacheable and previous is not None and previous[0] is session_map
-                and all(old is current for old, current in zip(previous[1], memory_maps))
-                and previous[2] == fingerprint):
-            return previous[3]
+    dependencies = {
+        'child_ids': child_ids, 'hidden_team_workers': hidden_team_workers, 'hidden_deploys': hidden_deploys,
+        'conflicts': conflicts, 'deploy_views': deploy_views, 'c_questions': c_questions, 'a_questions': a_questions,
+        'followups': followups, 'pending_approval_sids': pending_approval_sids, 'team_summaries': team_summaries,
+    }
+    row_revision_fn = getattr(board, 'session_row_revisions', None)
+    cacheable = (memory_rev is not None and callable(row_revision_fn)
+                 and (c_waits is None or c_questions is not None)
+                 and (a_waits is None or a_questions is not None))
+    previous = getattr(board, '_summary_row_cache', None)
+    if (not cacheable or previous is None or previous.session_map is not session_map
+            or any(old is not current for old, current in zip(previous.memory_maps, memory_maps))):
+        previous = None
+    if previous is not None and previous.fingerprint[0] == memory_rev:
+        revisions = previous.revisions
+    else:
+        revisions = row_revision_fn() if cacheable else None
 
-        rollout_paths = set(getattr(board, 'rollout_paths', {}))
-        read_markers = dict(getattr(board, 'read_markers', {}))
-        archived_map = dict(getattr(board, 'archived_sessions', {}))
-        items = [dict(item) for item in getattr(board, 'sessions', {}).values() if isinstance(item, dict)]
-    items.extend(integrators)
-    counts = _count_summary_rows(
-        board, items, child_ids=child_ids, hidden_team_workers=hidden_team_workers, hidden_deploys=hidden_deploys,
-        rollout_paths=rollout_paths, conflicts=conflicts, deploy_views=deploy_views, archived_map=archived_map,
-        c_waits=c_waits, a_waits=a_waits, c_questions=c_questions, a_questions=a_questions, followups=followups,
-        pending_approval_sids=pending_approval_sids, team_summaries=team_summaries, read_markers=read_markers,
+    with board.lock:
+        current_sessions = getattr(board, 'sessions', {})
+        # The board's revision accessors acquire the lock themselves. Validate their
+        # snapshot while holding it, before reading or reusing any session rows.
+        current_rev = (getattr(current_sessions, '_mutation_revision', None),
+                       tuple(getattr(mapping, '_revision', None) for mapping in memory_maps))
+        if (current_rev != memory_rev or current_sessions is not session_map
+                or any(old is not state.get(name) for name, old in zip(_EVENT_SESSION_MAPS, memory_maps))):
+            previous = None
+            revisions = None
+        if previous is not None and previous.fingerprint == fingerprint:
+            return previous.counts
+
+        # Reuse the large read/archive snapshots when only session rows changed.
+        map_revisions = tuple(getattr(state.get(source), '_revision', None) for source, _ in SUMMARY_BOARD_MAPS)
+        for index, (source, target) in enumerate(SUMMARY_BOARD_MAPS):
+            if previous is not None and previous.map_revisions[index] == map_revisions[index]:
+                dependencies[target] = previous.dependencies[target]
+            else:
+                value = state.get(source, {})
+                dependencies[target] = frozenset(value) if source == 'rollout_paths' else dict(value)
+        if revisions is None:
+            items = [dict(item) for item in current_sessions.values() if isinstance(item, dict)]
+        else:
+            dirty = revisions.keys() if previous is None else _summary_dirty_rows(previous, revisions, dependencies)
+            changed_rows = {sid: dict(item) for sid in dirty if isinstance(item := current_sessions.get(sid), dict)}
+
+    inputs = dict(dependencies, c_waits=c_waits, a_waits=a_waits)
+    if revisions is None:
+        return _count_summary_rows(board, [*items, *integrators], **inputs)
+
+    changed_contributions = {sid: _summary_row_contribution(board, item, **inputs)
+                             for sid, item in changed_rows.items()}
+    integrator_contributions = [_summary_row_contribution(board, item, **inputs) for item in integrators]
+    rows = previous.rows if previous is not None else {}
+    aliases = previous.aliases if previous is not None else {}
+    base_counts = _summary_totals(previous.base_counts if previous is not None else None)
+    if previous is not None:
+        for sid in dirty:
+            _add_summary_contribution(base_counts, rows.pop(sid, None), -1)
+            aliases.pop(sid, None)
+    for sid, contribution in changed_contributions.items():
+        rows[sid] = contribution
+        item = changed_rows[sid]
+        if item.get('session_id') != sid or item.get('launch_id'):
+            aliases[sid] = (item.get('session_id'), item.get('launch_id'))
+        _add_summary_contribution(base_counts, contribution)
+    counts = _summary_totals(base_counts)
+    for contribution in integrator_contributions:
+        _add_summary_contribution(counts, contribution)
+
+    counts = tuple(counts)
+    board._summary_row_cache = _SummaryRowCache(
+        session_map, memory_maps, fingerprint, map_revisions, dependencies, revisions, rows, aliases,
+        tuple(base_counts), counts,
     )
-    if cacheable:
-        board._summary_count_cache = (session_map, memory_maps, fingerprint, counts)
     return counts
 
 
-def _count_summary_rows(board, items, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
-                        conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
-                        followups, pending_approval_sids, team_summaries, read_markers):
+def _summary_dirty_rows(previous, revisions, dependencies):
+    dirty = set()
+    if revisions is not previous.revisions:
+        dirty.update(previous.revisions.keys() - revisions.keys())
+        dirty.update(sid for sid, revision in revisions.items() if previous.revisions.get(sid) != revision)
+
+    affected = set()
+    for name, new in dependencies.items():
+        old = previous.dependencies[name]
+        if old is new:
+            continue
+        if isinstance(new, (set, frozenset)) or new is None:
+            affected.update((old or frozenset()) ^ (new or frozenset()))
+        else:
+            affected.update(old.keys() - new.keys())
+            affected.update(sid for sid, value in new.items() if sid not in old or old[sid] != value)
+    if affected:
+        dirty.update(affected)
+        dirty.update(sid for sid, (source_sid, launch_id) in previous.aliases.items()
+                     if source_sid in affected or launch_id in affected)
+    return dirty
+
+
+def _summary_totals(previous=None):
+    if previous is None:
+        return [0] * 7 + [dict.fromkeys(SUMMARY_HOSTS, 0), dict.fromkeys(SUMMARY_HOSTS, 0)]
+    return [*previous[:7], previous[7].copy(), previous[8].copy()]
+
+
+def _add_summary_contribution(totals, contribution, direction=1):
+    if contribution is None:
+        return
+    for index in range(7):
+        totals[index] += direction * contribution[index]
+    host, running = contribution[7:]
+    if host in totals[7]:
+        totals[7][host] += direction
+        totals[8][host] += direction * running
+
+
+def _count_summary_rows(board, items, **dependencies):
+    totals = _summary_totals()
+    for item in items:
+        _add_summary_contribution(totals, _summary_row_contribution(board, item, **dependencies))
+    return tuple(totals)
+
+
+def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
+                              conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
+                              followups, pending_approval_sids, team_summaries, read_markers):
     import observed_sessions
     from tatai.web.handlers import worktree
 
-    host_sessions = {'codex': 0, 'claude': 0, 'antigravity': 0, 'trae': 0}
-    host_running = {'codex': 0, 'claude': 0, 'antigravity': 0, 'trae': 0}
-    running_count = 0
-    needs_action_count = 0
-    unread_count = 0
-    total_count = 0
-    pending_count = 0
-    active_running_count = 0
-    attention_count = 0
+    sid = item.get('session_id')
+    if (
+        not sid
+        or sid in child_ids
+        or sid in hidden_team_workers
+        or sid in hidden_deploys
+        or item.get('launch_id') in hidden_deploys
+        or item.get('worktree_deploy_source')
+        or item.get('is_team_worker')
+        or observed_sessions.is_ignored_background_session(item)
+    ):
+        return None
+    provider = item.get('provider') or 'codex'
+    visible = item.get('observed_by_board') or item.get('created_by_board') or provider == 'trae' or sid in rollout_paths
+    if not visible:
+        return None
 
-    for item in items:
-        sid = item.get('session_id')
-        if (
-            not sid
-            or sid in child_ids
-            or sid in hidden_team_workers
-            or sid in hidden_deploys
-            or item.get('launch_id') in hidden_deploys
-            or item.get('worktree_deploy_source')
-            or item.get('is_team_worker')
-            or observed_sessions.is_ignored_background_session(item)
-        ):
-            continue
-        provider = item.get('provider') or 'codex'
-        visible = (
-            item.get('observed_by_board')
-            or item.get('created_by_board')
-            or provider == 'trae'
-            or sid in rollout_paths
-        )
-        if not visible:
-            continue
+    if sid in deploy_views:
+        item = deploy_views[sid]
+    elif record := conflicts.get(sid):
+        item = worktree.apply_conflict_activity_guard(board, item, record)
+    status = item.get('status')
+    is_running = status in RUNNING_SESSION_STATUSES
+    if board_archived(item, archived_map.get(sid)):
+        return (0, 0, 0, 0, 0, 0, 0, provider, is_running)
 
-        if sid in deploy_views:
-            item = deploy_views[sid]
-        elif record := conflicts.get(sid):
-            item = worktree.apply_conflict_activity_guard(board, item, record)
-        status = item.get('status')
-        is_running = status in RUNNING_SESSION_STATUSES
-        if provider in host_sessions:
-            host_sessions[provider] += 1
-            if is_running:
-                host_running[provider] += 1
+    has_q = False
+    needs_approval = bool(item.get('needs_approval'))
+    needs_input = bool(item.get('needs_input'))
+    if provider == 'claude':
+        has_q = _has_hook_question(sid, c_waits, c_questions)
+    elif provider == 'antigravity':
+        has_q = _has_hook_question(sid, a_waits, a_questions)
+        needs_input = needs_input or bool(status == 'running' and item.get('desktop_awaiting_question'))
+    elif provider == 'codex':
+        followup_status, has_q = followups.get(sid, (None, False))
+        needs_approval = needs_approval or followup_status == 'needs_approval'
+    needs_input = needs_input or has_q
+    needs_approval = needs_approval or sid in pending_approval_sids
+    needs_action = needs_input or needs_approval
 
-        if board_archived(item, archived_map.get(sid)):
-            continue
+    team = (team_summaries.get(sid) or {}).get('public')
+    needs_ruling = False
+    if team:
+        if team.get('status') != 'running':
+            if status == 'running':
+                status = 'completed'
+            needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+        needs_input = needs_input or bool(team.get('checkpoint'))
 
-        total_count += 1
-        if is_running:
-            running_count += 1
-
-        has_q = False
-        if provider == 'claude':
-            has_q = _has_hook_question(sid, c_waits, c_questions)
-            needs_input = bool(item.get('needs_input')) or has_q
-            needs_approval = bool(item.get('needs_approval'))
-        elif provider == 'antigravity':
-            has_q = _has_hook_question(sid, a_waits, a_questions)
-            needs_input = (
-                has_q
-                or bool(item.get('needs_input'))
-                or bool(status == 'running' and item.get('desktop_awaiting_question'))
-            )
-            needs_approval = bool(item.get('needs_approval'))
-        elif provider == 'codex':
-            followup_status, has_q = followups.get(sid, (None, False))
-            needs_approval = bool(item.get('needs_approval')) or followup_status == 'needs_approval'
-            needs_input = bool(item.get('needs_input')) or has_q
-        else:
-            needs_input = bool(item.get('needs_input'))
-            needs_approval = bool(item.get('needs_approval'))
-
-        if sid in pending_approval_sids:
-            needs_approval = True
-        if needs_input or needs_approval:
-            needs_action_count += 1
-
-        team = (team_summaries.get(sid) or {}).get('public')
-        needs_ruling = False
-        if team:
-            if team.get('status') != 'running':
-                if status == 'running':
-                    status = 'completed'
-                needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-            needs_input = needs_input or bool(team.get('checkpoint'))
-
-        is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
-        if is_unread:
-            unread_count += 1
-
-        awaiting = item.get('awaiting')
-        needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
-        is_pending = (
-            needs_ruling or needs_approval or has_q or awaiting == 'question'
-            or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
-            or (status == 'running' and needs_input)
-        )
-        if is_pending:
-            pending_count += 1
-        elif status in ('running', 'launching') or item.get('is_draft_creating'):
-            active_running_count += 1
-        if is_unread or is_pending or awaiting or needs_input:
-            attention_count += 1
-
-    return (running_count, needs_action_count, unread_count, total_count, pending_count,
-            active_running_count, attention_count, host_sessions, host_running)
+    is_unread = worktree.business_session_unread(item, read_markers.get(sid, 0), status=status)
+    awaiting = item.get('awaiting')
+    needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
+    is_pending = (
+        needs_ruling or needs_approval or has_q or awaiting == 'question'
+        or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
+        or (status == 'running' and needs_input)
+    )
+    active = not is_pending and (status in ('running', 'launching') or item.get('is_draft_creating'))
+    attention = is_unread or is_pending or awaiting or needs_input
+    return (is_running, bool(needs_action), is_unread, 1, bool(is_pending), bool(active), bool(attention),
+            provider, is_running)
 
 
 def build_summary(board):

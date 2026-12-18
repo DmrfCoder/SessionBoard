@@ -3,20 +3,22 @@ from collections import Counter
 from contextlib import closing
 import json
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import sys
 import tempfile
-from threading import RLock
+from threading import RLock, Thread
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from tatai import paths
+from tatai import paths, storage
 from tatai.core import teams
 from tatai.hosts.claude.state import claude_waits
 from tatai.integrations.channel import Delivery
+from tatai.integrations.feishu import service as feishu_service
 from tatai.integrations.feishu.service import FeishuService
 from tatai.storage.conn_pool import _PooledConnectionProxy, close_pooled_connections
 from tatai.storage.wal_keeper import close_wal_keeper
@@ -223,6 +225,7 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
     def test_five_scans_only_touch_the_five_active_teams(self):
         _, service, delivered, _, _ = self.make_service()
         teams.all_team_summaries()
+        teams.all_session_stamp_meta()
         execute = _PooledConnectionProxy.execute
         with patch.object(teams, 'team_summary_info', wraps=teams.team_summary_info) as lookup, \
              patch.object(teams, 'all_team_summaries', wraps=teams.all_team_summaries) as snapshots, \
@@ -242,6 +245,157 @@ class TeamsProjectionAndFeishuTests(unittest.TestCase):
             sql.assert_not_called()
         self.assertEqual(delivered, [])
         self.assertEqual(teams.cache_stats()['team_sessions'], 0)
+
+    def test_event_burst_coalesces_all_dirty_ids_and_stop_interrupts_cooldown(self):
+        _, service, _, _, notify = self.make_service()
+        service.set_runtime_options(scan_interval=60, event_coalesce_interval=0.5)
+        scans = Queue()
+        cooling = Queue()
+        stop_wait = service._stop_event.wait
+
+        def scan(*, blocking=True):
+            with service._candidate_lock:
+                scans.put(set(service._dirty_candidates))
+                service._dirty_candidates.clear()
+
+        def wait(timeout):
+            cooling.put(timeout)
+            return stop_wait(timeout)
+
+        with (
+            patch.object(service, 'scan_once', side_effect=scan),
+            patch.object(service._stop_event, 'wait', side_effect=wait),
+        ):
+            scanner = service._scanner = Thread(target=service._scan_loop, daemon=True)
+            scanner.start()
+            try:
+                self.assertEqual(scans.get(timeout=2), set())
+                for sid in self.sids[:50]:
+                    notify(sid, 'updated')
+                self.assertGreater(cooling.get(timeout=2), 0)
+                self.assertEqual(scans.get(timeout=2), set(self.sids[:50]))
+                self.assertTrue(scans.empty())
+
+                service.set_runtime_options(event_coalesce_interval=60)
+                notify(self.sids[50], 'updated')
+                self.assertGreater(cooling.get(timeout=2), 30)
+                service.scan_once()
+                self.assertEqual(scans.get_nowait(), {self.sids[50]})
+            finally:
+                service.stop()
+            self.assertFalse(scanner.is_alive())
+            self.assertTrue(scans.empty())
+
+    def test_completion_reuses_unchanged_ledger_and_checks_next_append(self):
+        _, service, delivered, _, _ = self.make_service()
+        sid = self.sids[0]
+        task = {'session_id': sid, 'status': 'completed', 'created_at': self.now + 1}
+        teams.append_ledger_entry(sid, 'user_confirmation', meta={'kind': 'design_confirm_dismissed'})
+        with (
+            patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as entries,
+            patch.object(teams, 'ledger_stamp', side_effect=AssertionError('queried a single ledger stamp')),
+            patch.object(service, '_read_final_message', return_value={'text': '方案完成'}),
+        ):
+            def check_completion():
+                service._scan_task_completion(
+                    task, service._settings, service._channel, team_pub={'status': 'idle'},
+                    team_flags=({sid}, set(), {}), team_stamp_meta=teams.all_session_stamp_meta(),
+                    team_ledger_stamps=teams.all_ledger_stamps(), deploy_records={},
+                )
+
+            check_completion()
+            # Alter the completion key without changing the team's ledger.
+            task['last_error'] = '暂缓回执'
+            check_completion()
+            entries.assert_called_once_with(sid)
+            self.assertEqual(delivered, [])
+            teams.append_ledger_entry(sid, 'user', text='重新开始')
+            task['last_error'] = '后续执行失败'
+            check_completion()
+            self.assertEqual(entries.call_count, 2)
+            self.assertEqual(len(delivered), 1)
+
+    def test_historical_burst_skips_transcripts_and_keeps_recent_completion_keys(self):
+        board, service, delivered, _, notify = self.make_service()
+        historical_ids = [f'historical-{number}' for number in range(3000)]
+        recent_keys = {f'recent-{number}': f'key-{number}' for number in range(500)}
+        service._state['last_completion_keys'].update(recent_keys)
+        for sid in historical_ids:
+            board.sessions[sid] = {
+                'session_id': sid, 'status': 'completed', 'created_by_board': True,
+                'created_at': self.now - 7200, 'updated_at': self.now - 3600,
+            }
+            notify(sid, 'updated')
+
+        with (
+            patch.object(feishu_service, 'read_transcript') as transcript,
+            patch.object(storage, 'save_feishu_state') as save,
+            patch.object(service, '_completion_source_sig') as signature,
+            patch.object(teams, 'all_session_stamp_meta') as stamp_meta,
+            patch.object(teams, 'all_ledger_stamps') as ledger_stamps,
+            patch.object(teams, 'runtime_flags', return_value=(set(), set(historical_ids), {})),
+        ):
+            service.scan_once()
+        transcript.assert_not_called()
+        save.assert_not_called()
+        signature.assert_not_called()
+        stamp_meta.assert_not_called()
+        ledger_stamps.assert_not_called()
+        self.assertEqual(service._state['last_completion_keys'], recent_keys)
+        self.assertEqual(service._dirty_candidates, set())
+        self.assertEqual(delivered, [])
+
+        sid = historical_ids[0]
+        board.sessions[sid].update(status='running', updated_at=self.now + 1)
+        notify(sid, 'status')
+        service.scan_once()
+        self.assertIn(sid, service._state['active_sessions'])
+        board.sessions[sid].update(status='completed', updated_at=self.now + 2, turn_id='new-turn')
+        notify(sid, 'status')
+        with (
+            patch.object(service, '_read_final_message', return_value={'text': '已完成新回合'}) as final,
+            patch.object(storage, 'save_feishu_state', wraps=storage.save_feishu_state) as save,
+            patch.object(service, '_reconcile_resolved_questions', side_effect=lambda *_: save.assert_called_once()),
+        ):
+            service.scan_once()
+            notify(sid, 'updated')
+            service.scan_once()
+        final.assert_called()
+        save.assert_called_once()
+        self.assertEqual([notice.kind for notice, _ in delivered], ['completion'])
+        self.assertIn(sid, service._state['last_completion_keys'])
+
+    def test_twenty_active_registrations_save_once_even_if_reconciliation_fails(self):
+        board, service, _, _, notify = self.make_service()
+        active = {f'new-active-{number}' for number in range(20)}
+        for sid in active:
+            board.sessions[sid] = {'session_id': sid, 'status': 'running', 'created_by_board': True}
+            notify(sid, 'status')
+
+        with (
+            patch.object(storage, 'save_feishu_state', wraps=storage.save_feishu_state) as save,
+            patch.object(service, '_reconcile_resolved_questions', side_effect=RuntimeError('interrupted scan')),
+            self.assertRaisesRegex(RuntimeError, 'interrupted scan'),
+        ):
+            service.scan_once()
+        save.assert_called_once()
+        stored_state = storage.load_feishu_state(self.data)[feishu_service.STATE_NAMESPACE]
+        self.assertTrue(active <= set(stored_state['active_sessions']))
+        self.assertFalse(service._scan_lock.locked())
+
+    def test_display_events_do_not_wake_scanner_but_generic_and_routing_events_do(self):
+        _, service, _, _, notify = self.make_service()
+        sid = self.sids[42]
+        for kind in ('app_unread', 'model', 'last_turn_tokens', 'view_ts'):
+            notify(sid, kind)
+        self.assertEqual(service._dirty_candidates, set())
+        self.assertFalse(service._scan_wakeup.is_set())
+        for kind in (None, 'updated', 'status', 'title', 'needs_input', 'project_name', 'desktop_local_id'):
+            notify(sid, kind)
+            self.assertEqual(service._dirty_candidates, {sid})
+            self.assertTrue(service._scan_wakeup.is_set())
+            service._dirty_candidates.clear()
+            service._scan_wakeup.clear()
 
     def test_transitions_deliver_completion_checkpoint_stage_and_worker_question(self):
         board, service, delivered, updated, notify = self.make_service()

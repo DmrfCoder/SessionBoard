@@ -6,6 +6,7 @@ it never imports cross-host dispatchers such as `tatai.core.dispatch`; instead
 `tatai.core.watchers` calls it and launches `dispatch_ready_cli_followups` when
 `dispatch_queued` is non-empty.
 """
+from itertools import islice
 from pathlib import Path
 import threading
 import time
@@ -281,11 +282,8 @@ def _notify_events(board):
 
 
 def _collect_active_and_unread_natives_locked(board, active_native_ids, unread_native_ids):
-    """Collect lowercase Antigravity native UUIDs for active, unread, launch, and stop sessions.
-
-    Must be called while holding `board.lock`.
-    """
-    def _add_sid(sid, target):
+    """Collect active native IDs. Plain session maps may supply bounded annotation hints."""
+    def add_sid(sid, target):
         row = board.sessions.get(sid)
         if isinstance(row, dict):
             nid = row.get('native_session_id')
@@ -298,70 +296,53 @@ def _collect_active_and_unread_natives_locked(board, active_native_ids, unread_n
                 target.add(tail.lower())
 
     active_fn = getattr(board, 'active_session_ids', None)
-    unread_fn = getattr(board, 'unread_session_ids', None)
-    read_markers = getattr(board, 'read_markers', None)
-    if not isinstance(read_markers, dict):
-        read_markers = {}
-    followups = getattr(board, 'followups', None)
-    if not isinstance(followups, dict):
-        followups = {}
-
-    if callable(active_fn) and callable(unread_fn):
+    if callable(active_fn):
         try:
-            active_sids = active_fn(provider='antigravity', include_pending=True) or ()
+            active_sids = active_fn(provider='antigravity', include_pending=True)
         except TypeError:
-            active_sids = active_fn(provider='antigravity') or ()
-        for sid in active_sids:
-            _add_sid(sid, active_native_ids)
-        pending_fn = getattr(board, 'pending_session_ids', None)
-        if callable(pending_fn):
-            for sid in pending_fn(provider='antigravity') or ():
-                _add_sid(sid, active_native_ids)
-        for fsid, fstate in followups.items():
-            if not isinstance(fstate, dict) or fstate.get('status') not in {'starting', 'running', 'waiting_relay'}:
-                continue
-            frow = board.sessions.get(fsid)
-            if isinstance(frow, dict):
-                if frow.get('provider') != 'antigravity':
-                    continue
-                _add_sid(fsid, active_native_ids)
-            elif isinstance(fsid, str) and fsid.startswith('antigravity:'):
-                _add_sid(fsid, active_native_ids)
-        for sid in unread_fn(provider='antigravity') or ():
+            active_sids = active_fn(provider='antigravity')
+            pending_fn = getattr(board, 'pending_session_ids', None)
+            if callable(pending_fn):
+                for sid in pending_fn(provider='antigravity') or ():
+                    add_sid(sid, active_native_ids)
+    else:
+        active_sids = (sid for sid, row in board.sessions.items() if isinstance(row, dict)
+                       and row.get('provider') == 'antigravity'
+                       and (row.get('status') in {'running', 'launching'} or row.get('status_pending')))
+    for sid in active_sids or ():
+        add_sid(sid, active_native_ids)
+
+    for sid, state in (getattr(board, 'followups', None) or {}).items():
+        if not isinstance(state, dict) or state.get('status') not in {'starting', 'running', 'waiting_relay'}:
+            continue
+        row = board.sessions.get(sid)
+        if (isinstance(row, dict) and row.get('provider') == 'antigravity') or (
+            row is None and isinstance(sid, str) and sid.startswith('antigravity:')
+        ):
+            add_sid(sid, active_native_ids)
+
+    if not callable(getattr(board.sessions, 'unread_session_ids', None)):
+        # Older callers have no tracked session map. Keep their small priority hint;
+        # the discovery index's annotation rotation handles all remaining files.
+        unread_fn = getattr(board, 'unread_session_ids', None)
+        markers = getattr(board, 'read_markers', None) or {}
+        if callable(unread_fn):
+            unread_sids = islice(unread_fn(provider='antigravity') or (), antigravity_sessions._UNREAD_ANN_SHARD_SIZE)
+        else:
+            unread_sids = (sid for sid, row in board.sessions.items() if isinstance(row, dict)
+                           and row.get('provider') == 'antigravity')
+        for sid in unread_sids:
             row = board.sessions.get(sid)
             if not isinstance(row, dict):
                 continue
-            seen_at = read_markers.get(sid, 0) or 0
-            act_at = row.get('last_activity_at') or row.get('updated_at') or 0
-            has_unread = bool(
-                row.get('app_unread') is True
-                or (row.get('app_unread') is None and row.get('unread') is True)
-            )
-            if row.get('_conflict_alert_unread') or (has_unread and act_at > seen_at):
-                _add_sid(sid, unread_native_ids)
-    else:
-        for sid, row in board.sessions.items():
-            if not isinstance(row, dict) or row.get('provider') != 'antigravity':
-                continue
-            nid = row.get('native_session_id')
-            if not isinstance(nid, str) or not nid:
-                continue
-            nid_low = nid.lower()
-            fstate = followups.get(sid) or {}
-            if (
-                row.get('status') == 'running'
-                or row.get('status_pending')
-                or fstate.get('status') in {'starting', 'running', 'waiting_relay'}
-            ):
-                active_native_ids.add(nid_low)
-            seen_at = read_markers.get(sid, 0) or 0
-            act_at = row.get('last_activity_at') or row.get('updated_at') or 0
-            has_unread = bool(
-                row.get('app_unread') is True
-                or (row.get('app_unread') is None and row.get('unread') is True)
-            )
-            if row.get('_conflict_alert_unread') or (has_unread and act_at > seen_at):
-                unread_native_ids.add(nid_low)
+            activity = row.get('last_activity_at') or row.get('updated_at') or 0
+            unread = row.get('app_unread')
+            if unread is None:
+                unread = row.get('unread')
+            if row.get('_conflict_alert_unread') or (unread is True and activity > (markers.get(sid, 0) or 0)):
+                add_sid(sid, unread_native_ids)
+                if len(unread_native_ids) >= antigravity_sessions._UNREAD_ANN_SHARD_SIZE // 2:
+                    break
 
     for info in antigravity_launches(board).values():
         if not isinstance(info, dict):
@@ -371,9 +352,9 @@ def _collect_active_and_unread_natives_locked(board, active_native_ids, unread_n
             active_native_ids.add(nid.lower())
         lsid = info.get('session_id')
         if isinstance(lsid, str) and lsid:
-            _add_sid(lsid, active_native_ids)
+            add_sid(lsid, active_native_ids)
     for sid in antigravity_stops(board):
-        _add_sid(sid, active_native_ids)
+        add_sid(sid, active_native_ids)
 
 
 def sync_antigravity_sessions(board, gemini_home=None):
@@ -426,11 +407,13 @@ def sync_antigravity_sessions(board, gemini_home=None):
         )
         sessions = delta.items
         subagent_natives = delta.new_subagents
+        promoted_natives = delta.promoted_subagents
         is_full = delta.full
         discovered_native_ids = delta.all_native_ids
     else:
         sessions, subagent_natives = antigravity_sessions.discover_sessions(gemini_home=gemini_home)
         is_full = True
+        promoted_natives = ()
         discovered_native_ids = frozenset(
             str(item.get('native_session_id') or '').lower()
             for item in sessions
@@ -444,12 +427,19 @@ def sync_antigravity_sessions(board, gemini_home=None):
 
     changed = False
     now = time.time()
-    if subagent_natives:
-        sub_sids = [session_hosts.canonical('antigravity', sub_native) for sub_native in subagent_natives]
+    if subagent_natives or promoted_natives:
+        sub_sids = [session_hosts.canonical('antigravity', native) for native in subagent_natives]
+        promoted_sids = [session_hosts.canonical('antigravity', native) for native in promoted_natives]
         with board.lock:
+            discovery_exclusions = vars(board).setdefault('_agy_discovery_exclusions', set())
+            for sid in promoted_sids:
+                if sid in discovery_exclusions:
+                    discovery_exclusions.discard(sid)
+                    board.excluded_sessions.discard(sid)
             for sub_sid in sub_sids:
                 if sub_sid not in board.excluded_sessions:
                     board.excluded_sessions.add(sub_sid)
+                    discovery_exclusions.add(sub_sid)
                 if board.sessions.pop(sub_sid, None) is not None:
                     board.followups.pop(sub_sid, None)
                     changed = True
@@ -709,7 +699,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     view_markers.append((sid, view_at))
                 if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
                     changed = True
-                summary_title = item.get('summary_title')
+                summary_title = item.get('annotation_title') or item.get('summary_title')
                 if not summary_title and current.get('title') == 'Antigravity 任务':
                     summary_title = item.get('title')
                 if summary_title and current.get('title') != summary_title:
@@ -1014,16 +1004,13 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 row = board.sessions.get(psid)
                 if isinstance(row, dict):
                     cand_dict[psid] = row
-            if any(
-                isinstance(r.get('native_session_id'), str) and r.get('created_by_board') and not r.get('last_event')
-                for r in cand_dict.values()
-            ):
-                all_sids_low = {str(s).lower(): s for s in board.sessions}
-                for r in list(cand_dict.values()):
-                    nid = r.get('native_session_id')
-                    if isinstance(nid, str) and nid.lower() in all_sids_low:
-                        real_sid = all_sids_low[nid.lower()]
-                        cand_dict[real_sid] = board.sessions[real_sid]
+            for row in tuple(cand_dict.values()):
+                nid = row.get('native_session_id')
+                if isinstance(nid, str) and row.get('created_by_board') and not row.get('last_event'):
+                    real_sid = nid.lower()  # UUID session keys are canonical lowercase.
+                    real_row = board.sessions.get(real_sid)
+                    if real_row is not None:
+                        cand_dict[real_sid] = real_row
             phantom_sids = prune_phantom_antigravity_launches(
                 cand_dict,
                 has_transcript=lambda nid: disk_found.get(nid, False),
