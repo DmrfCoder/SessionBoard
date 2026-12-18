@@ -468,6 +468,20 @@ def sync_codex_app_unread(board, state=None):
     cache['prev_unread'] = set(unread_ids)
     changed = False
     markers_to_advance = []
+    from tatai.core import schedule_store
+    from tatai.web.handlers import worktree
+    try:
+        active_watch_sids = schedule_store.active_watch_session_ids()
+    except Exception:
+        active_watch_sids = set()
+    try:
+        deploy_records = worktree.deployment_records(board)
+        deploy_waiting_sids = {
+            dsid for dsid, record in deploy_records.items()
+            if worktree.handoff_completion_suppressed(board, dsid, record=record)
+        }
+    except Exception:
+        deploy_waiting_sids = set()
     with board.lock:
         read_markers = getattr(board, 'read_markers', None)
         board_unread = getattr(board.sessions, 'unread_session_ids', None)
@@ -486,6 +500,14 @@ def sync_codex_app_unread(board, state=None):
                 and task.get('last_activity_at', 0) > seen_marker
             )
             next_unread = True if keep_fork_unread else (session_id in unread_ids)
+            needs_human = (task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
+                           or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
+                           or (task.get('team') or {}).get('checkpoint')
+                           or (task.get('team') or {}).get('final_gate_state', {}).get('status') == 'fuse_warning'
+                           or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
+            if not needs_human and (session_id in active_watch_sids
+                    or session_id in deploy_waiting_sids):
+                next_unread = False
             if bool(task.get('app_unread')) != bool(next_unread):
                 task['app_unread'] = next_unread
                 changed = True

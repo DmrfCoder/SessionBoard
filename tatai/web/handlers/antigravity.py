@@ -1743,6 +1743,7 @@ class AntigravityHandlers:
                     ))
                     pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
                     soft_question = pretool_block and not policy.get('enforced') and questions
+                    waiting_non_terminal = self._antigravity_waiting_non_terminal(event)
                     with self.server.lock:
                         if pretool_block and not soft_question:
                             output, wait, continuing, standby_until = None, None, False, None
@@ -1758,6 +1759,7 @@ class AntigravityHandlers:
                         post_io = self._record_antigravity_activity_locked(
                             event, continuing=continuing, standby_until=standby_until,
                             prefetched_title=prefetched_title,
+                            waiting_non_terminal=waiting_non_terminal,
                         )
                         dispatch_pending = (
                             not continuing
@@ -2145,14 +2147,26 @@ class AntigravityHandlers:
     def record_antigravity_activity(self, event, continuing=False, standby_until=None):
         """Drive Antigravity session observation from official Hook events while keeping child CLI runs merged."""
         prefetched_title = self._prefetch_antigravity_title(event)
+        waiting_non_terminal = self._antigravity_waiting_non_terminal(event, continuing)
         with self.server.lock:
             post_io = self._record_antigravity_activity_locked(
                 event, continuing=continuing, standby_until=standby_until,
                 prefetched_title=prefetched_title,
+                waiting_non_terminal=waiting_non_terminal,
             )
         self._finish_antigravity_activity_io(post_io)
 
-    def _record_antigravity_activity_locked(self, event, continuing=False, standby_until=None, prefetched_title=None):
+    def _antigravity_waiting_non_terminal(self, event, continuing=False):
+        if event.get('hook_event_name') != 'Stop' or continuing or event.get('error') or event.get('user_canceled'):
+            return False
+        from tatai.core import schedule_store
+        from tatai.web.handlers import worktree
+        try:
+            return schedule_store.session_has_active_watch(event['session_id']) or worktree.handoff_completion_suppressed(self.server, event['session_id'])
+        except Exception:
+            return False
+
+    def _record_antigravity_activity_locked(self, event, continuing=False, standby_until=None, prefetched_title=None, waiting_non_terminal=False):
         """Update in-memory Antigravity session state under `self.server.lock` and return deferred I/O work."""
         if event.get('subagent'):
             return None
@@ -2354,7 +2368,7 @@ class AntigravityHandlers:
                             current.pop('current_turn_usage', None)
                             current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
                                            completed_at=now,
-                                           last_activity_at=now, last_event=name, app_unread=not event.get('user_canceled'))
+                                           last_activity_at=now, last_event=name, app_unread=bool(event.get('error')) or (not event.get('user_canceled') and not waiting_non_terminal))
                             if event.get('error'):
                                 current['last_error'] = event['error']
                             else:

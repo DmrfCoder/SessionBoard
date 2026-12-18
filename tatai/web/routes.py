@@ -664,13 +664,18 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         server, records=deployments, integrator_children=children, launches=launches,
     )
     visibility = SimpleNamespace(rollout_paths=rollout_paths)
-    watches = {}
+    watches = None
     render_watches = include_questions or include_watches
     if render_watches or row_cache is not None:
         try:
             watches = schedule_store.list_watches_by_session(include_paused=True)
         except Exception as exc:
             _LOG.warning('Unable to load session watches (%s)', type(exc).__name__)
+    active_watch_sids = (
+        {sid for sid, jobs in watches.items() if any(job['status'] == 'active' for job in jobs)}
+        if watches is not None else schedule_store.active_watch_session_ids()
+    )
+    watches = watches or {}
     from tatai.core import team_orchestrator
     active_team_runs = team_orchestrator.active_team_run_ids()
 
@@ -696,7 +701,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         live_ids = question_ids.union(
             followups, pending_counts, pending_outbox_map, outbox_stamps, watches, claude_stop_requests,
             antigravity_stop_requests, by_id, waiters, deployments, conflicts, post_deploy, pending_cli,
-            active_team_ids, active_team_runs,
+            active_team_ids, active_team_runs, active_watch_sids,
         )
         external_checkouts, checked_folders = {}, {}
         data_dir = str(store.data_dir)
@@ -976,7 +981,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         sid = task['session_id']
         if task.get('worktree_conflict_running'):
             task['supports_mid_turn_followup'] = False
-        task['unread'] = worktree.business_session_unread(task, read_markers.get(sid, 0))
+        task['unread'] = worktree.business_session_unread(
+            task, read_markers.get(sid, 0), active_watch=sid in active_watch_sids,
+        )
         for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread', '_deploy_terminal_notice_unread'):
             task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))

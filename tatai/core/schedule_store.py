@@ -1149,6 +1149,29 @@ def has_active_watch(session_id, *, created_after=None, job_id=None):
     ]
 
 
+def active_watch_session_ids() -> set[str]:
+    try:
+        with _connection() as conn:
+            if conn is None:
+                return set()
+            return {row[0] for row in conn.execute("""
+                SELECT DISTINCT created_by_session_id FROM schedule_jobs
+                WHERE job_kind = 'async_watch' AND status = 'active'
+                  AND created_by_session_id IS NOT NULL
+            """)}
+    except (OSError, sqlite3.Error, ScheduleValidationError):
+        return set()
+
+
+def session_has_active_watch(session_id) -> bool:
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        return bool(has_active_watch(session_id))
+    except (OSError, sqlite3.Error, ScheduleValidationError):
+        return False
+
+
 def _update_watch_metadata(conn, job, meta, **fields):
     _update(conn, 'schedule_jobs', 'job_id', job['job_id'],
             dict(fields, watch_meta_json=json.dumps(meta, ensure_ascii=False)))

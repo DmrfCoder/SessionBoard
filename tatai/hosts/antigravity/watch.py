@@ -568,6 +568,20 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if tail_path else False
                 )
 
+        from tatai.core import schedule_store
+        from tatai.web.handlers import worktree
+        try:
+            active_watch_sids = schedule_store.active_watch_session_ids()
+        except Exception:
+            active_watch_sids = set()
+        try:
+            deploy_records = worktree.deployment_records(board)
+            deploy_waiting_sids = {
+                dsid for dsid, record in deploy_records.items()
+                if worktree.handoff_completion_suppressed(board, dsid, record=record)
+            }
+        except Exception:
+            deploy_waiting_sids = set()
         with board.lock:
             tracked_phantoms = getattr(board, '_agy_phantom_launch_sids', None)
             for item, native_id, sid in registered:
@@ -893,7 +907,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 current.pop('current_turn_tokens', None)
                                 current.pop('current_turn_usage', None)
                                 current.pop('desktop_awaiting_question', None)
-                                current.update(status='completed', status_pending=False, app_unread=True, last_event='host_idle_verified',
+                                waiting_non_terminal = sid in active_watch_sids or sid in deploy_waiting_sids
+                                current.update(status='completed', status_pending=False, app_unread=bool(current.get('last_error')) or not waiting_non_terminal, last_event='host_idle_verified',
                                                updated_at=now, completed_at=now)
                                 antigravity_stops(board).pop(sid, None)
                                 changed = True

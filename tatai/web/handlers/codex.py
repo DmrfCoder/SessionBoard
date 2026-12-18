@@ -364,6 +364,10 @@ class CodexHandlers:
         key = hashlib.sha256(json.dumps({k: payload.get(k) for k in ('session_id', 'turn_id', 'hook_event_name', 'prompt', 'last_assistant_message')}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         now = time.time()
         dispatch_pending = False
+        watch_active = False
+        if payload.get('provider') == 'trae' and name == 'Stop':
+            from tatai.core import schedule_store
+            watch_active = schedule_store.session_has_active_watch(sid)
         with self.server.lock:
             seen = getattr(self.server, 'plugin_hook_seen', {})
             self.server.plugin_hook_seen = {k: t for (k, t) in seen.items() if now - t < 15}
@@ -378,7 +382,7 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 cwd = payload.get('cwd')
-                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop', origin='app', endpoint='trae')
+                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop' and not watch_active, origin='app', endpoint='trae')
             if name == 'UserPromptSubmit':
                 if current is None:
                     prompt_title = clean_automatic_title(payload.get('prompt'))

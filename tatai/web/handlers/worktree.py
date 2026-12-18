@@ -339,12 +339,34 @@ def apply_conflict_activity_guard(board, task, record=None):
     return view
 
 
-def business_session_unread(task, seen_at, *, status=None):
-    return bool(task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread') or (
+def session_has_active_watch(task, *, active_watch_sids=None) -> bool:
+    if active_watch_sids is not None:
+        return task.get('session_id') in active_watch_sids
+    return any(watch.get('status') == 'active' for watch in (task.get('async_watches') or ()))
+
+
+def business_session_unread(task, seen_at, *, status=None, active_watch=False, needs_human=None) -> bool:
+    if task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'):
+        return True
+    waiting_non_terminal = (
+        active_watch or session_has_active_watch(task)
+        or task.get('handoff_report_pending') or task.get('worktree_deploy_running')
+    )
+    if waiting_non_terminal:
+        if needs_human is None:
+            team = task.get('team') or {}
+            needs_human = (
+                task.get('needs_input') or task.get('needs_approval')
+                or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting') or task.get('last_error')
+                or team.get('checkpoint') or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+            )
+        if not needs_human:
+            return False
+    return bool(
         (task.get('_conflict_business_activity') or (status or task.get('status')) == 'completed')
         and task.get('app_unread')
         and (task.get('last_activity_at') or task.get('updated_at') or 0) > seen_at
-    ))
+    )
 
 
 def mark_conflict_guard_read(board, sid, *, task=None):

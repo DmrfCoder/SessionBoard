@@ -19,7 +19,9 @@ sys.path.insert(1, str(ROOT / 'scripts'))
 
 from tatai import paths
 from tatai.core import permissions, schedule_engine as engine_mod, schedule_store as store, turn_triggers
+from tatai.core.board import Board
 from tatai.core.schedule_engine import ScheduleEngine
+from tatai.web.handlers.worktree import business_session_unread
 
 
 class FakeBoard:
@@ -735,6 +737,41 @@ class ScheduleEngineTests(unittest.TestCase):
         judge.assert_called_once()
         self.complete()
         self.assertEqual(self.settled(third)['status'], 'failed')
+        self.assertFalse(self.board.sessions['s-1'].get('app_unread'))
+
+    def test_probe_paused_without_wakeup_marks_unread_and_can_be_read(self):
+        self.session(status='completed', app_unread=False, updated_at=self.wall - 15)
+        self.board.read_markers = {'s-1': self.wall - 15}
+        self.use_patch(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json')
+        job = self.predicate('raise RuntimeError("探针失效")', max_consecutive_failures=1, max_wakeups=1)
+        jid = job['job_id']
+        self.assertIsNotNone(store.consume_watch_wakeup(jid, complete=False, now=self.wall))
+        with patch.object(engine_mod, 'persist_observed') as persist:
+            result = self.settled(self.engine.trigger_now(jid))
+            persist.assert_called_once_with(self.board)
+        self.assertEqual((result['status'], result['request_id']), ('failed', None))
+        self.assertEqual(store.get_job(jid)['status'], 'paused_error')
+        self.assertEqual(self.dispatched, [])
+        task = self.board.sessions['s-1']
+        self.assertEqual((task['updated_at'], task['last_activity_at']), (self.wall, self.wall))
+        self.assertTrue(business_session_unread(task, self.board.read_markers['s-1']))
+        self.assertTrue(Board.mark_read(self.board, 's-1'))
+        self.assertFalse(business_session_unread(task, self.board.read_markers['s-1']))
+
+    def test_probe_wakeup_dispatch_failure_only_marks_an_idle_session_without_another_watch(self):
+        for another_watch in (False, True):
+            with self.subTest(another_watch=another_watch):
+                self.session(app_unread=False)
+                job = self.predicate('raise RuntimeError("探针失效")', max_consecutive_failures=1)
+                other = self.job(job_kind='async_watch') if another_watch else None
+                with patch.object(self.engine, 'followup_dispatcher', side_effect=RuntimeError('唤醒分发失败')):
+                    result = self.settled(self.engine.trigger_now(job['job_id']))
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
+                self.assertEqual(self.board.sessions['s-1']['app_unread'], not another_watch)
+                store.delete_job(job['job_id'])
+                if other:
+                    store.delete_job(other['job_id'])
 
     def test_observe_unverified_baseline_waits_and_changed_state_falls_back_to_wakeup(self):
         self.session()
@@ -930,6 +967,7 @@ class ScheduleEngineTests(unittest.TestCase):
                 self.assertEqual(store.watch_chain_state(job['root_run_id'])['remaining_wakeups'], 1)
                 self.assertEqual(self.dispatched, [])
                 self.assertEqual(self.board.notices, [])
+                self.assertFalse(self.board.sessions['s-1'].get('app_unread'))
                 if action == 'delete':
                     self.assertIsNone(store.get_run(rid))
                 else:

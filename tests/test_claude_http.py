@@ -32,6 +32,20 @@ PNG = b'\x89PNG\r\n\x1a\n' + b'\x01' * 8
 
 
 class ClaudeHTTPTests(unittest.TestCase):
+    def test_stop_active_watch_is_silent_but_stop_failure_is_unread(self):
+        from tatai.core import schedule_store
+        sid = self.hook('UserPromptSubmit', prompt='检查任务')[1]['session_id']
+        def active(_sid):
+            self.assertFalse(self.board.lock._is_owned())
+            return True
+        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
+            self.hook('Stop')
+        self.assertFalse(self.board.sessions[sid]['app_unread'])
+        self.hook('UserPromptSubmit', prompt='再次检查')
+        with patch.object(schedule_store, 'session_has_active_watch', return_value=True):
+            self.hook('StopFailure', error='真实错误')
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
