@@ -36832,6 +36832,31 @@ function markRead(id,{quiet=false,redraw=true}={}){
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
 let messagesInflightTarget=null;
+let syncRetryTimer=null,syncRetryDelay=0;
+const SYNC_RETRY_BASE_MS=2000,SYNC_RETRY_MAX_MS=15000;
+
+function clearSyncRetry(){
+  if(syncRetryTimer!==null){clearTimeout(syncRetryTimer);syncRetryTimer=null}
+  syncRetryDelay=0
+}
+
+function scheduleSyncRetry(id,generation){
+  if(syncRetryTimer!==null){clearTimeout(syncRetryTimer);syncRetryTimer=null}
+  if(!syncFailed||selected!==id||generation!==selectionGeneration)return;
+  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+  const delay=syncRetryDelay?Math.min(SYNC_RETRY_MAX_MS,syncRetryDelay*2):SYNC_RETRY_BASE_MS;
+  syncRetryDelay=delay;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const timer=setTimeout(()=>{
+    if(syncRetryTimer===timer)syncRetryTimer=null;
+    if(!syncFailed||selected!==id||generation!==selectionGeneration)return;
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
+    if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+    void refreshMessages()
+  },delay);
+  timer?.unref?.();
+  syncRetryTimer=timer
+}
 
 function hasCurrentMessageRequest(task){
   return !!(foregroundMessagesBusy()&&messagesInflightTarget&&task?.content_stamp
@@ -36907,6 +36932,7 @@ function selectedMessagesAreFresh(task){
 }
 
 function finishCachedMessageSync(){
+  clearSyncRetry();
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   lastMessagesAt=Date.now();
@@ -36995,11 +37021,13 @@ async function loadMessages(){
       target.stamp=currentTask()?.content_stamp;
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
-      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'});
+      const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
+      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'},timeoutMs);
     }
     if(controller.signal.aborted)return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
+    clearSyncRetry();
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
@@ -37034,34 +37062,40 @@ async function loadMessages(){
     if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox,{knownMessages:merged})}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
-    if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
-      const revisionChanged=data.revision!==shownRevision;
+    try{
+      if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
+        const revisionChanged=data.revision!==shownRevision;
+        shownRevision=data.revision;
+        const pruned=pruneOptimisticForSelected(id);
+        if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+        showSync();
+        if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
+        if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
+        maybeMarkSelectedRead(!refreshAfterPrefetch);
+        return
+      }
       shownRevision=data.revision;
-      const pruned=pruneOptimisticForSelected(id);
-      if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+      serverMessages=merged;
+      messageCache.save(id,serverMessages,data.revision,shownStamp,{source:'user'});
+      if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
+      if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
+      pruneOptimisticForSelected(id);
       showSync();
-      if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
-      if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-      maybeMarkSelectedRead(!refreshAfterPrefetch);
-      return
+      renderConversation();
+      if(typeof showTask==='function')showTask();
+      maybeMarkSelectedRead(!refreshAfterPrefetch)
+    }catch(renderErr){
+      if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
+      showSync();
     }
-    shownRevision=data.revision;
-    serverMessages=merged;
-    messageCache.save(id,serverMessages,data.revision,shownStamp,{source:'user'});
-    if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
-    if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
-    pruneOptimisticForSelected(id);
-    showSync();
-    renderConversation();
-    if(typeof showTask==='function')showTask();
-    maybeMarkSelectedRead(!refreshAfterPrefetch)
   }catch(e){
-    if(selected!==id||generation!==selectionGeneration)return;
+    if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     syncFailed=true;
     showSync();
+    scheduleSyncRetry(id,generation);
     if(shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))
   }finally{
     if(messagesInflightTarget===target)messagesInflightTarget=null;
@@ -44735,6 +44769,7 @@ function select(id,markAsRead=false,opts=null){
   if(typeof abortFollowupFetch==='function')abortFollowupFetch();
   if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   syncFailed=false;
+  if(typeof clearSyncRetry==='function')clearSyncRetry();
   staleSince=0;
   shownStamp=null;
   fullReload=false;
@@ -45970,6 +46005,7 @@ function handleComputerSwitched(detail){
   refreshBusy=null;
   refreshAgain=false;
   syncFailed=false;
+  if(typeof clearSyncRetry==='function')clearSyncRetry();
   staleSince=0;
   shownStamp=null;
   lastSelectedSyncSig='';
