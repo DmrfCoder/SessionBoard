@@ -646,13 +646,37 @@ def delete_managed_scripts(job_id):
 
 
 @contextmanager
-def _connection(*, write=False):
-    directory = Path(paths.DATA_DIR)
+def _connection(*, write=False, data_dir=None, query_only=False, immutable=False):
+    directory = Path(paths.DATA_DIR if data_dir is None else data_dir)
     database = directory / 'schedules.sqlite3'
     if not write and not database.exists():
         # An empty store is a valid read result, not an initialization request.
         yield None
         return
+
+    def open_reader():
+        if not stat.S_ISREG(database.lstat().st_mode):
+            raise ScheduleValidationError('调度数据库必须是普通文件')
+        mode = '?mode=ro&immutable=1' if immutable else '?mode=ro'
+        conn = sqlite3.connect(database.absolute().as_uri() + mode, uri=True, timeout=5,
+                               isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA query_only=ON')
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    if query_only:
+        # The immutable snapshot ignores WAL and must never enter the regular reader pool.
+        reader = open_reader() if immutable else acquire_connection(
+            database, readonly=True, mode_tag='schedule_store', open_fn=open_reader,
+        )
+        with closing(reader) as conn:
+            yield conn
+        return
+
     def open_connection():
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -1443,6 +1467,66 @@ def get_run(run_id):
         if conn is None:
             return None
         return _find_run(conn, run_id, required=False)
+
+
+def list_runs_with_jobs_for_session(session_id, request_ids=None, *, data_dir=None):
+    """Read historical runs by target session or by a known transcript request ID."""
+    ids = list(dict.fromkeys(value for value in request_ids or () if isinstance(value, str) and value))
+    if not session_id and not ids:
+        return []
+    try:
+        return _read_runs_with_jobs(session_id, ids, data_dir=data_dir)
+    except (sqlite3.OperationalError, OSError) as exc:
+        if isinstance(exc, sqlite3.OperationalError):
+            message = str(exc).lower()
+            if 'no such table' in message:
+                return []
+            if not any(reason in message for reason in (
+                'disk i/o error', 'readonly database', 'unable to open database', 'database or disk is full',
+            )):
+                raise
+    try:
+        return _read_runs_with_jobs(session_id, ids, data_dir=data_dir, immutable=True)
+    except (sqlite3.OperationalError, OSError):
+        return []
+
+
+def _read_runs_with_jobs(session_id, ids, *, data_dir=None, immutable=False):
+    with _connection(data_dir=data_dir, query_only=True, immutable=immutable) as conn:
+        if conn is None:
+            return []
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0:
+            return []
+        watch_fields = ', '.join(
+            f'j.{name}' if version >= 2 else f'NULL AS {name}' for name in _WATCH_COLUMNS if name != 'dedupe_key'
+        )
+        query = f'''
+            SELECT r.*, j.name, j.target_kind, j.target_config_json,
+                   j.schedule_kind, j.cron_expr, j.interval_seconds, {watch_fields}
+              FROM schedule_runs r JOIN schedule_jobs j ON j.job_id = r.job_id
+        '''
+        rows = {}
+        if session_id:
+            rows.update((row['run_id'], row) for row in conn.execute(
+                query + ' WHERE r.target_session_id = ?', (session_id,),
+            ))
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            rows.update((row['run_id'], row) for row in conn.execute(
+                query + f' WHERE r.request_id IN ({placeholders})', chunk,
+            ))
+    runs = []
+    for row in sorted(rows.values(), key=lambda row: (row['started_at'], row['run_id']), reverse=True):
+        run = _run(row)
+        run.setdefault('watch_trigger', None)
+        run['job_kind'] = run['job_kind'] or 'schedule'
+        run['target_config'] = json.loads(run.pop('target_config_json'))
+        meta = run.pop('watch_meta_json')
+        run['watch_meta'] = json.loads(meta) if meta is not None else None
+        runs.append(run)
+    return runs
 
 
 def list_running_runs():

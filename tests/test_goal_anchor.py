@@ -261,6 +261,29 @@ class GoalAnchorTests(unittest.TestCase):
         self.assertTrue(all('（中间省略）' in goal for goal in goals))
         self.assertEqual([goal[0] for goal in goals], list('02345'))
 
+    def test_goal_recovery_skips_automatic_turns_and_cleans_human_attachments(self):
+        human = ('<session-board-request>req_human</session-board-request>\n验证手机回放'
+                 '\n<tower-async-watch-status>{"stdout_tail":"运行中"}</tower-async-watch-status>'
+                 '\n<tower-async-watch-paused>{"remaining_wakeups":2}</tower-async-watch-paused>')
+        automatic = (
+            '禁止重复提交\n<tower-async-watch>{"remaining_wakeups":2}</tower-async-watch>',
+            '执行巡检\n<tower-schedule-run job_id="job" run_id="run"></tower-schedule-run>',
+            'Tower 发布终态回执已送达。继续处理',
+            '<tower-worktree-status>签名通过</tower-worktree-status>\nTower 发布终态回执已送达。继续处理',
+            '<tower-post-deploy-report request_id="req_report">只读回报</tower-post-deploy-report>',
+        )
+        followup = '【看板追问】\n'
+        write_steps(self.transcript, [
+            step('SYSTEM_MESSAGE', n, content=followup + text)
+            for n, text in enumerate((human, *automatic))
+        ])
+        self.assertEqual(goal_anchor.extract_goals_from_antigravity_transcript(self.transcript), ['验证手机回放'])
+        ledger = [{'entry_kind': 'user', 'text': text} for text in (human, *automatic)]
+        ledger.append({'entry_kind': 'user', 'text': '返修清单', 'meta': {'gate_rework': True}})
+        self.assertTrue(goal_anchor.continue_team_goal('继续', ledger).endswith('验证手机回放'))
+        self.assertEqual(goal_anchor.continue_team_goal(automatic[0], ledger), '验证手机回放')
+        self.assertEqual(goal_anchor.continue_team_goal(human, []), '验证手机回放')
+
     def test_threshold_cycle_and_existing_database(self):
         with sqlite3.connect(self.data / 'goal-anchors.sqlite3') as db:
             db.execute('CREATE TABLE goal_anchors(session_id TEXT PRIMARY KEY,last_reinjected_step INTEGER NOT NULL)')

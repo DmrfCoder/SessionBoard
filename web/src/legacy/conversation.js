@@ -108,7 +108,7 @@ function conversationIsRunning(task,status){
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert','stage_duration_notice']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert','stage_duration_notice']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert','stage_duration_notice','system_trigger']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
@@ -219,7 +219,7 @@ function hasTeamFinalReplyAfter(groups,end){
     if(group.conflictProcess)continue;
     const first=group.items?.[0];
     if(first?.team_meta?.kind==='user_confirmation')continue;
-    if(group.optimistic||first?.role==='user')break;
+    if(group.optimistic||first?.role==='user'||first?.kind==='system_trigger')break;
     if(group.items.some(item=>{
       const kind=item.team_meta?.kind||item.kind;
       return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
@@ -412,9 +412,9 @@ function conversationMessageSignature(item){
 }
 
 function isOptimisticEcho(item,optimisticMeta){
-  return item.role==='user'&&optimisticMeta.some(({requestId,text})=>item.request_id
+  return (item.role==='user'||item.kind==='system_trigger')&&optimisticMeta.some(({requestId,text,system_trigger})=>item.request_id
     ?item.request_id===requestId
-    :!!text&&typeof item.text==='string'&&item.text.includes(text));
+    :item.role==='user'&&system_trigger!==true&&!String(requestId||'').startsWith('workflow_')&&!!text&&typeof item.text==='string'&&item.text.includes(text));
 }
 
 function precedingDesignReplyText(groups,nodes,index){
@@ -532,15 +532,15 @@ function renderConversation(){
   let latestUserTimeSec=0;
   for(const m of serverMessages){
     if(m?.role==='user'&&m.worktree_conflict_child!==true&&m.worktree_deploy_child!==true&&
-      m.team_meta?.kind!=='user_confirmation'&&m.kind!=='user_confirmation'){
+      m.team_meta?.kind!=='user_confirmation'&&m.kind!=='user_confirmation'&&m.kind!=='system_trigger'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
   }
   const optimistic=optimisticItems(selected);
-  const optimisticMeta=optimistic.map(({requestId,text})=>({requestId,text}));
+  const optimisticMeta=optimistic.map(({requestId,text,system_trigger})=>({requestId,text,system_trigger}));
   for(const item of optimistic){
-    if(!SETTLED_STATES.has(item.state)){
+    if(!SETTLED_STATES.has(item.state)&&item.system_trigger!==true&&!String(item.requestId||'').startsWith('workflow_')){
       const ot=parseMsgTimeSec(item.createdAt);
       if(ot>latestUserTimeSec)latestUserTimeSec=ot;
     }
@@ -641,6 +641,7 @@ function renderConversation(){
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
+      const triggerDetails=cached?.node.querySelector('.system-trigger-details');
       const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
         ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key,renderContext);
       if(group.process){
@@ -650,6 +651,10 @@ function renderConversation(){
       }else if(teamStepOpen!==undefined){
         const nextDetails=node.tagName==='DETAILS'?node:node.querySelector('.team-step-details');
         if(nextDetails)nextDetails.open=teamStepOpen;
+      }
+      if(triggerDetails){
+        const nextDetails=node.querySelector('.system-trigger-details');
+        if(nextDetails?.dataset.foldKey===triggerDetails.dataset.foldKey)nextDetails.open=triggerDetails.open;
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};

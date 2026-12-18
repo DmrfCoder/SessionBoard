@@ -34,7 +34,9 @@ def concise_messages(messages, *, running=False):
             continue
         team = message.get('team_meta') or {}
         # The offline reader and older local servers can return unannotated ledger entries.
-        if (message.get('role') == 'user' and not message.get('worktree_deploy_child')
+        if message.get('kind') == 'system_trigger':
+            offline_conflict = False
+        elif (message.get('role') == 'user' and not message.get('worktree_deploy_child')
                 and message.get('kind') != 'user_confirmation' and team.get('kind') != 'user_confirmation'):
             offline_conflict = (
                 team.get('internal_worktree_task') == 'resolve_conflict'
@@ -268,7 +270,13 @@ def ledger_message(row, meta):
         return meta['single_model_message']
     kind = row['entry_kind']
     message = {'role': 'user', 'text': row['text'], 'timestamp': row['created_at']}
-    if kind not in {'user', 'user_confirmation'}:
+    if kind == 'system_trigger':
+        message.update(role='event', kind=kind, phase='event')
+        if meta.get('request_id'):
+            message['request_id'] = meta['request_id']
+        if isinstance(meta.get('trigger'), dict):
+            message['trigger'] = meta['trigger']
+    elif kind not in {'user', 'user_confirmation'}:
         message.update(role='assistant', phase='final_answer')
     if kind != 'user' or meta:
         message['team_meta'] = {**meta, 'kind': meta.get('kind') if kind == 'system' and meta.get('kind') else kind,

@@ -13,6 +13,8 @@ through these helpers so that:
 from datetime import datetime
 import time
 
+from tatai.core.turn_triggers import is_turn_boundary_message
+
 
 def parse_timestamp_seconds(value):
     """Parse an ISO-8601 string or Unix epoch (s or ms) into float epoch seconds."""
@@ -178,15 +180,15 @@ def attach_turn_metrics(
     if not isinstance(messages, list):
         return None, 0
 
-    # Partition messages into turns. Consecutive user messages before any assistant output
-    # advance the turn start timestamp to the latest user message that triggered the reply.
+    # Consecutive boundaries before any assistant output advance the turn start
+    # to the latest input that triggered the reply.
     turns = []
     current_turn = None
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = msg.get('role')
-        if role == 'user':
+        if is_turn_boundary_message(msg):
             ts = parse_timestamp_seconds(msg.get('timestamp'))
             if current_turn is not None and not current_turn['assistant_indices']:
                 if ts is not None:

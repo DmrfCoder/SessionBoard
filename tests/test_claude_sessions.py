@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import claude_sessions as cs
@@ -26,6 +29,26 @@ def assistant(blocks, mid='msg_1', usage=None, model='claude-opus-5-5'):
 
 
 class ParseLineTests(unittest.TestCase):
+    def test_cli_leading_request_is_clean_and_survives_formatting(self):
+        from tatai.hosts.claude.transcript import read_claude_transcript
+        request_id = 'schedule_run_xxx'
+        prompt = f'<session-board-request>{request_id}</session-board-request>\n继续检查任务'
+        record = {'type': 'user', 'turnOrigin': 'sdk',
+                  'message': {'role': 'user', 'content': prompt}}
+        item = cs.parse_line(record)
+        self.assertEqual(item['request_id'], request_id)
+        self.assertEqual(item['text'], '继续检查任务')
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / (NATIVE + '.jsonl')
+            transcript.write_text(json.dumps(record) + '\n')
+            board = SimpleNamespace(lock=threading.RLock(), sessions={NATIVE: {
+                'native_session_id': NATIVE, 'status': 'idle', 'cwd': folder,
+            }}, claude_transcripts={NATIVE: transcript}, transcripts={})
+            with patch('cli_continuations.get', return_value=None):
+                message = read_claude_transcript(board, NATIVE)['messages'][0]
+            self.assertEqual(message['request_id'], request_id)
+            self.assertEqual(message['text'], '继续检查任务')
+
     def test_person_text_and_image_are_kept(self):
         image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}}
         item = cs.parse_line(human([image, {'type': 'text', 'text': ' 看看这个 '}]))

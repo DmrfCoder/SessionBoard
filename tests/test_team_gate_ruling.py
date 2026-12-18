@@ -129,16 +129,19 @@ class TeamGateRulingTests(unittest.TestCase):
         self.assertEqual(teams.public_session_info(SID), result['team'])
         self.assertEqual(self.task['status'], 'running')
         thread.return_value.start.assert_called_once()
-        outbox.assert_called_once()
+        outbox.assert_not_called()
         entry, = teams.list_ledger_entries(SID)
-        self.assertEqual(entry['entry_kind'], 'user')
-        self.assertEqual(entry['meta'], {
-            'gate_rework': True, 'from_gate_round': 3, 'request_id': result['client_request_id'],
-        })
-        self.assertIn('移动端实测：仍未通过，缺少截图', entry['text'])
-        self.assertNotIn('原始回执共', entry['text'])
-        self.assertNotIn('failed', entry['text'])
-        self.assertTrue(entry['text'].endswith('我的补充要求：请覆盖窄屏。'))
+        self.assertEqual(entry['entry_kind'], 'system_trigger')
+        self.assertIs(entry['meta']['gate_rework'], True)
+        self.assertEqual(entry['meta']['from_gate_round'], 3)
+        self.assertEqual(entry['meta']['request_id'], result['client_request_id'])
+        trigger = entry['meta']['trigger']
+        self.assertEqual(trigger['kind'], 'gate_rework')
+        self.assertEqual(trigger['user_note'], '请覆盖窄屏。')
+        self.assertIn('移动端实测：仍未通过，缺少截图', trigger['prompt'])
+        self.assertNotIn('原始回执共', trigger['prompt'])
+        self.assertNotIn('failed', trigger['prompt'])
+        self.assertTrue(trigger['prompt'].endswith('我的补充要求：请覆盖窄屏。'))
         self.assertEqual(self.handler.server.followups[SID]['client_request_id'], result['client_request_id'])
         self.assertEqual(self.post('gate_accept', gate_round=3)[0], 409)
 

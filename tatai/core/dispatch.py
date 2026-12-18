@@ -1,6 +1,7 @@
 """Dispatching board follow-ups across hosts: the CLI or App Server turn for a queued or typed
 follow-up, the queue that waits for a session to go idle, mapping child continuations back to their
 root session, terminal resume commands and the confirmation hand-off."""
+from contextlib import contextmanager
 import logging
 from pathlib import Path
 import secrets
@@ -16,7 +17,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import hook_protocol, teams
+from tatai.core import hook_protocol, teams, turn_triggers
 from tatai.core.followup_state import (
     _is_cli_runner, _set_followup_state, pending_cli_followups, persist_queued_cli_followups,
     pop_next_cli_followup, queued_followups_list, session_busy,
@@ -36,9 +37,49 @@ from tatai.hosts.origins import resolve_session_origin
 from tatai.hosts import registry as host_registry
 
 
+_AUTOMATIC_INPUT_KINDS = frozenset({'scheduled', 'system', 'workflow_internal'})
+
+
+def _automatic_followup(spec):
+    return bool(spec.get('system_trigger') or spec.get('internal_worktree_task')
+                or spec.get('input_kind') in _AUTOMATIC_INPUT_KINDS)
+
+
+def suppress_followup_outbox(board, session_id, request_id):
+    if not request_id:
+        return
+    with board.lock:
+        state = board.followups.get(session_id)
+        if state and state.get('client_request_id') == request_id:
+            state['suppress_outbox'] = True
+
+
+@contextmanager
+def _preserve_outbox_suppression(board, session_id, spec):
+    hide_outbox = _automatic_followup(spec)
+    request_id = spec.get('request_id')
+    if hide_outbox:
+        suppress_followup_outbox(board, session_id, request_id)
+    try:
+        yield
+    finally:
+        if hide_outbox:
+            # Host launchers replace the reservation with their live transport state.
+            suppress_followup_outbox(board, session_id, request_id)
+
+
+def _record_system_trigger(board, session_id, spec):
+    trigger = spec.get('system_trigger')
+    kind = trigger.get('kind') if isinstance(trigger, dict) else None
+    if isinstance(kind, str) and kind in turn_triggers.TRIGGER_KINDS:
+        turn_triggers.record_turn_trigger(
+            session_id, spec['request_id'], trigger, data_dir=getattr(board, 'data_dir', None),
+        )
+
+
 def register_followup_intent(board, session_id, spec, delivered_prompt):
     """Register a prepared dispatch after its final queue and workspace wrapping."""
-    internal = spec.get('internal_worktree_task') or spec.get('internal_team_step')
+    internal = _automatic_followup(spec) or spec.get('internal_team_step')
     raw_text = spec.get('intent_text', spec.get('clean_prompt'))
     if raw_text is None:
         raw_text = editable_prompt(delivered_prompt)
@@ -53,12 +94,14 @@ def register_followup_intent(board, session_id, spec, delivered_prompt):
     )
 
 
-def cli_dispatch_prompt(board, provider, session_id, prompt, request_id):
+def cli_dispatch_prompt(board, provider, session_id, prompt, request_id, *, force_request_tag=False):
     # Host launchers may prepend a handoff after registration. Keep an exact
     # correlation ID inside that handoff; plain CLI prompts use the fingerprint.
     leading_id = hook_protocol.extract_leading_request_id(prompt)
     if leading_id == request_id:
         return prompt
+    if force_request_tag:
+        return f'<session-board-request>{request_id}</session-board-request>\n{prompt}' if request_id else prompt
     _, previous = hook_protocol.resolve_user_input(
         board, {'provider': provider, 'cli_runner': True}, host_root=session_id, raw_prompt_text=prompt,
     )
@@ -302,7 +345,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     """Deliver a desktop follow-up with the isolated prompt and original App project."""
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
 
-    with worktree_gc_admission(board, session_id):
+    with worktree_gc_admission(board, session_id), _preserve_outbox_suppression(board, session_id, spec):
         restore_cleaned_worktree_cwd(board, session_id)
         return _dispatch_antigravity_sidecar_followup(board, session_id, spec)
 
@@ -318,9 +361,12 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     if continuation and (not record or not record['managed_by_tower']
                          or record['worktree_path'] == record['repo_root']):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
+    _record_system_trigger(board, session_id, spec)
     if not record:
         if main_readonly_root(board, session_id):
             spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
+        if _automatic_followup(spec) and hook_protocol.extract_leading_request_id(spec['prompt']) != spec['request_id']:
+            spec = dict(spec, prompt=antigravity_queue.delivery_text(spec['prompt'], spec['request_id']))
         register_followup_intent(board, session_id, spec, spec['prompt'])
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
@@ -355,6 +401,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'updated_at': now, 'submitted_at': now, 'client_request_id': request_id,
             'confirmation_stage': spec.get('stage'), 'confirmation_pending': False,
             'original_prompt': clean_prompt,
+            **({'suppress_outbox': True} if _automatic_followup(spec) else {}),
             'image_paths': [str(p) for p in spec.get('image_paths') or ()],
             **{key: spec[key] for key in (
                 'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
@@ -476,7 +523,7 @@ def launch_cli_followup_spec(board, session_id, spec):
     """Launch one Turbo CLI / AppServer continuation turn for Codex, Claude, or Antigravity."""
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
 
-    with worktree_gc_admission(board, session_id):
+    with worktree_gc_admission(board, session_id), _preserve_outbox_suppression(board, session_id, spec):
         if spec.get('internal_worktree_task') != 'post_deploy_report':
             restore_cleaned_worktree_cwd(board, session_id)
         return _launch_cli_followup_spec(board, session_id, spec)
@@ -540,7 +587,10 @@ def _launch_cli_followup_spec(board, session_id, spec):
                 armed_at_admission = True
 
     if provider in {'codex', 'claude', 'antigravity'}:
-        prompt = cli_dispatch_prompt(board, provider, session_id, prompt, request_id)
+        prompt = cli_dispatch_prompt(
+            board, provider, session_id, prompt, request_id, force_request_tag=_automatic_followup(spec),
+        )
+        _record_system_trigger(board, session_id, spec)
         register_followup_intent(board, session_id, spec, prompt)
 
     if provider == 'codex':
@@ -593,6 +643,7 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
             reservation = {
                 'provider': provider, 'status': 'starting', 'client_request_id': request_id,
                 'submitted_at': now, 'updated_at': now, 'original_prompt': prompt,
+                'suppress_outbox': True,
                 '_worktree_continuation_reservation': True,
             }
             board.followups[sid] = reservation

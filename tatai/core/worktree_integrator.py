@@ -1974,7 +1974,7 @@ def schedule_post_deploy_continuations(board, batch):
 
 
 def flush_pending_post_deploy_continuations(board, *, batch_id=None):
-    from tatai.core import dispatch, team_orchestrator, teams
+    from tatai.core import dispatch, team_orchestrator, teams, turn_triggers
     from tatai.core.followup_state import session_busy
     from tatai.web.handlers.worktree import _record_sid
 
@@ -2012,9 +2012,13 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
                 raise RuntimeError('原会话的隔离 Worktree 已不存在或不可续跑')
             task_kind = 'post_deploy_report' if reporting else 'post_deploy_continue'
             prompt = _post_deploy_report_prompt(pending) if reporting else _post_deploy_prompt(pending)
+            if not reporting:
+                trigger = turn_triggers.build_post_deploy_continue_trigger(pending, prompt=prompt)
+                turn_triggers.record_turn_trigger(sid, pending['request_id'], trigger, data_dir=store.data_dir)
             if teams.is_team_session(sid):
                 turn_options = {'record_user_entry': False, 'turn_read_only': True} if reporting else {
                     'display_text': f"Tower 发布终态回执 · 第 {pending['batch_seq']} 批 · {pending['batch_state']}",
+                    'system_trigger': trigger,
                 }
                 team_orchestrator.start_team_turn(
                     board, sid, prompt=prompt, request_id=pending['request_id'], require_idle=True,

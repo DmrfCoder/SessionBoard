@@ -728,10 +728,12 @@ class CrossDeviceSyncTests(unittest.TestCase):
             x1 = codex_transcript._read_codex_transcript(board, codex_sid)
             self.assertEqual(len(x1['messages']), 2)
             self.assertEqual(cap_spy.call_count, 2)
-            board.transcripts.pop(codex_sid, None)
             x2 = codex_transcript._read_codex_transcript(board, codex_sid)
             self.assertEqual(x2, x1)
             self.assertEqual(cap_spy.call_count, 2, 'warm Codex transcript read must hit formatted cache')
+            board.transcripts.pop(codex_sid, None)
+            self.assertEqual(codex_transcript._read_codex_transcript(board, codex_sid), x1)
+            self.assertEqual(cap_spy.call_count, 4, 'evicted image index must be rebuilt')
             self.assertEqual(core_transcripts.read_transcript_image(board, codex_sid, 1, 0), ('image/png', PNG_BYTES))
             with codex_path.open('a', encoding='utf-8') as out:
                 out.write(json.dumps({
@@ -1007,7 +1009,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
 
         # Immutable fallback raising OSError also degrades to [].
         def fail_normal_oserror_immutable(target, *args, **kwargs):
-            if kwargs.get('uri'):
+            if 'mode=ro&immutable=1' in str(target):
                 raise OSError(28, 'No space left on device')
             raise sqlite3.OperationalError('disk I/O error')
 
@@ -1015,6 +1017,9 @@ class CrossDeviceSyncTests(unittest.TestCase):
             self.assertEqual(followup_outbox._readonly_rows('SELECT * FROM board_outbox'), [])
         with patch.object(cli_continuations.sqlite3, 'connect', side_effect=fail_normal_oserror_immutable):
             self.assertEqual(cli_continuations._readonly_rows('SELECT * FROM cli_continuations'), [])
+
+        with patch.object(followup_outbox.sqlite3, 'connect', side_effect=OSError(28, 'No space left on device')):
+            self.assertEqual(followup_outbox._readonly_rows('SELECT * FROM board_outbox'), [])
 
         # Non-I/O OperationalError (e.g. bad SQL) still raises rather than being swallowed.
         with self.assertRaises(sqlite3.OperationalError):

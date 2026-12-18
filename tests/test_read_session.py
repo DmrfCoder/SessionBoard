@@ -24,6 +24,33 @@ SID = 'aaaabbbb-1111-4444-8111-ccccdddd0000'
 WORKER_SID = 'aaaabbbb-1111-4444-8111-ccccdddd0001'
 
 
+class SystemTriggerReaderTests(unittest.TestCase):
+    def test_concise_preserves_event_and_separates_process_groups(self):
+        event = {'role': 'event', 'kind': 'system_trigger', 'phase': 'event',
+                 'text': '定时任务触发', 'request_id': 'schedule_run_xxx',
+                 'trigger': {'kind': 'schedule', 'raw_context': {'noise': '内部上下文'}}}
+        before = {'role': 'assistant', 'phase': 'commentary', 'text': '旧过程'}
+        after = {'role': 'assistant', 'phase': 'commentary', 'text': '新过程'}
+        self.assertEqual(read_session.concise_messages([before, event, after]), [event])
+        self.assertEqual(read_session.concise_messages([before, event, after], running=True), [event, after])
+
+    def test_offline_ledger_preserves_structured_event(self):
+        trigger = {'kind': 'schedule', 'label': '定时任务', 'raw_context': {'noise': '内部上下文'}}
+        row = {'entry_kind': 'system_trigger', 'text': '定时任务触发', 'created_at': 100, 'role_id': None}
+        message = read_session.ledger_message(row, {'request_id': 'schedule_run_xxx', 'trigger': trigger})
+        self.assertEqual(message['role'], 'event')
+        self.assertEqual(message['phase'], 'event')
+        self.assertEqual(message['request_id'], 'schedule_run_xxx')
+        self.assertEqual(message['trigger'], trigger)
+        self.assertEqual(read_session.concise_messages([message]), [message])
+
+    def test_event_ends_legacy_conflict_child_filter(self):
+        conflict = {'role': 'user', 'text': 'internal', 'request_id': 'worktree_conflict_old'}
+        event = {'role': 'event', 'kind': 'system_trigger', 'phase': 'event', 'text': '定时任务触发'}
+        final = {'role': 'assistant', 'phase': 'final_answer', 'text': '结果'}
+        self.assertEqual(read_session.concise_messages([conflict, event, final]), [event, final])
+
+
 class TeamCacheWALTests(unittest.TestCase):
     def test_external_writer_refreshes_history_and_workers_without_checkpoint(self):
         with tempfile.TemporaryDirectory() as folder:

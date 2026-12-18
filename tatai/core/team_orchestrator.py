@@ -63,7 +63,7 @@ from tatai.core.convergence_guard import (
     step_has_stall_signal as _step_has_stall_signal,
     step_status_and_progress as _step_status_and_progress,
 )
-from tatai.core import hook_protocol
+from tatai.core import hook_protocol, turn_triggers
 from tatai.core.dispatch import cli_dispatch_prompt, dispatch_antigravity_sidecar_followup, register_followup_intent
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -78,7 +78,10 @@ from tatai.core.transcript_cache import (
     _session_transcript_lock, get_formatted_transcript, get_transcript_snapshot,
     put_formatted_transcript, put_transcript_snapshot,
 )
-from tatai.core.transcripts import is_worktree_conflict_request, is_worktree_conflict_trigger, read_raw_host_transcript
+from tatai.core.transcripts import (
+    human_outbox_messages, is_worktree_conflict_request, is_worktree_conflict_trigger,
+    read_raw_host_transcript, with_system_trigger_messages,
+)
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.core.write_attribution import (
     ActiveWorkspaceClaims,
@@ -6553,7 +6556,7 @@ def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_s
     from tatai.web.handlers import worktree
 
     for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)):
-        if entry['entry_kind'] == 'user':
+        if entry['entry_kind'] in {'user', 'system_trigger'}:
             break
         if entry['entry_kind'] != 'role_reply':
             continue
@@ -12739,6 +12742,7 @@ def start_team_turn(
     turn_read_only=False,
     display_text=None,
     user_meta=None,
+    system_trigger=None,
     require_idle=False,
     workflow_actor_sid=None,
     override_checkpoint=None,
@@ -12792,12 +12796,15 @@ def start_team_turn(
         _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
+    is_system_trigger = isinstance(system_trigger, dict) and bool(system_trigger.get('kind'))
+    is_scheduled_launch = is_system_trigger and system_trigger['kind'] == 'schedule_new'
     is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
     internal_repair = bool(
         is_worktree_conflict or (user_meta or {}).get('gate_rework') or (user_meta or {}).get('async_review_fix')
     )
     is_internal_turn = bool(
-        resume_checkpoint or not record_user_entry or internal_repair or worktree_task or req_id.startswith('workflow_')
+        resume_checkpoint or not record_user_entry or is_system_trigger
+        or internal_repair or worktree_task or req_id.startswith('workflow_')
     )
     now = time.time()
     clean_text = (prompt or '').strip()
@@ -12808,7 +12815,9 @@ def start_team_turn(
     explicit_mentioned_role = None if is_internal_turn else (pre_mentioned_role or intent_role)
     post_stop_intent = (
         _classify_post_stop_turn(intent_prompt, active_cfg_roles)
-        if _manual_stop_is_active(state) and not (resume_checkpoint or is_worktree_conflict or is_post_deploy_report) else None
+        if _manual_stop_is_active(state) and not (
+            resume_checkpoint or is_worktree_conflict or is_post_deploy_report or is_system_trigger
+        ) else None
     )
     post_stop_turn = state.get('post_stop_turn') if resume_checkpoint else post_stop_intent
     post_stop_readonly_query = post_stop_turn == 'query'
@@ -12820,6 +12829,7 @@ def start_team_turn(
         not resume_checkpoint
         and paused
         and not is_post_deploy_report
+        and not is_system_trigger
         and checkpoint.get('kind') == 'design_confirm'
         and not has_other_mention
         and clean_text
@@ -12843,8 +12853,13 @@ def start_team_turn(
                 stage_duration_notified_windows=0,
                 stage_budget_bypassed=enable_stage_bypass or checkpoint.get('stage_budget_bypassed') is True,
             )
-        user_entry_seq = None
-        if record_user_entry and (user_text or image_ids):
+        turn_entry_seq = None
+        if record_user_entry and is_system_trigger:
+            turn_entry_seq = teams.append_ledger_entry(
+                root_session_id, 'system_trigger', system_trigger.get('summary') or user_text,
+                meta={**(user_meta or {}), 'request_id': req_id, 'trigger': system_trigger},
+            )
+        elif record_user_entry and (user_text or image_ids):
             user_meta = dict(user_meta or {})
             user_meta.setdefault('request_id', req_id)
             if post_stop_readonly_query and not resume_checkpoint:
@@ -12853,7 +12868,7 @@ def start_team_turn(
                 user_meta['image_ids'] = list(image_ids)
             if quote:
                 user_meta['quote'] = quote
-            user_entry_seq = teams.append_ledger_entry(root_session_id, 'user', user_text or '（查看图片）', meta=user_meta)
+            turn_entry_seq = teams.append_ledger_entry(root_session_id, 'user', user_text or '（查看图片）', meta=user_meta)
 
         turn_read_only = bool(
             turn_read_only
@@ -12861,24 +12876,26 @@ def start_team_turn(
             or design_reply_intent == 'cancel'
             or (resume_checkpoint and (checkpoint.get('turn_read_only') or state.get('turn_read_only')))
         )
-        turn_start_seq = None
-        if resume_checkpoint or is_design_cp_reply or not record_user_entry:
+        turn_start_seq = turn_entry_seq if is_system_trigger else None
+        if turn_start_seq is None and (resume_checkpoint or is_design_cp_reply or not record_user_entry):
             prev_seq = state.get('turn_start_seq')
             if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq >= 0:
                 turn_start_seq = prev_seq
         if turn_start_seq is None:
-            turn_start_seq = user_entry_seq
+            turn_start_seq = turn_entry_seq
         if turn_start_seq is None:
             entries = teams.list_ledger_entries(root_session_id)
             if not record_user_entry:
-                last_user = next((e for e in reversed(entries) if e.get('entry_kind') == 'user'), None)
-                turn_start_seq = last_user['seq'] if last_user is not None else (entries[-1]['seq'] if entries else 0)
+                boundary = next((e for e in reversed(entries) if e['entry_kind'] in {'user', 'system_trigger'}), None)
+                turn_start_seq = boundary['seq'] if boundary is not None else (entries[-1]['seq'] if entries else 0)
             else:
                 turn_start_seq = entries[-1]['seq'] if entries else 0
         if not turn_read_only and not is_worktree_conflict:
             teams.auto_waive_discussion_acceptance_items(root_session_id)
-            if record_user_entry and user_text and design_reply_intent != 'approve':
-                _, criteria_prompt = teams.parse_user_mention(user_text, roles)
+            criteria_text = (system_trigger.get('prompt') or user_text) if is_scheduled_launch else user_text
+            if (record_user_entry and criteria_text and design_reply_intent != 'approve'
+                    and (not is_system_trigger or is_scheduled_launch)):
+                _, criteria_prompt = teams.parse_user_mention(criteria_text, roles)
                 teams.upsert_acceptance_items(
                     root_session_id,
                     teams.extract_user_acceptance_items(criteria_prompt),
@@ -13016,9 +13033,12 @@ def start_team_turn(
             state_updates['hop_count'] = 0
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
-        if clean_text and not (resume_checkpoint or is_worktree_conflict or is_design_cp_reply or is_post_deploy_report):
-            state_updates['last_user_prompt'] = clean_text
-            state_updates['revision_count'] = 0
+        if not (resume_checkpoint or is_worktree_conflict or is_design_cp_reply or is_post_deploy_report):
+            goal_text = (system_trigger.get('prompt') or clean_text) if is_system_trigger else clean_text
+            if goal_text:
+                if not is_system_trigger or not state.get('last_user_prompt'):
+                    state_updates['last_user_prompt'] = goal_text
+                state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
             if (not is_internal_turn and explicit_mentioned_role is None and team_cfg.get('mode') != 'pipeline'
                     and not state.get('sticky_role_id') and state.get('last_turn_was_proposal')):
@@ -13057,7 +13077,9 @@ def start_team_turn(
                     updated_at=now,
                 )
                 if not is_worktree_conflict:
-                    task.update(last_activity_at=now, app_unread=False)
+                    task['last_activity_at'] = now
+                    if not is_system_trigger:
+                        task['app_unread'] = False
                 task.pop('last_error', None)
                 task.pop('completed_at', None)
             board.followups[root_session_id] = {
@@ -13069,9 +13091,11 @@ def start_team_turn(
                 'updated_at': now,
                 'submitted_at': now,
                 'client_request_id': req_id,
-                'original_prompt': clean_text,
+                'original_prompt': (
+                    state.get('last_user_prompt') or state_updates.get('last_user_prompt') or ''
+                ) if is_system_trigger else clean_text,
             }
-            if user_entry_seq is None or is_worktree_conflict:
+            if turn_entry_seq is None or is_worktree_conflict or is_system_trigger:
                 board.followups[root_session_id]['suppress_outbox'] = True
             if is_post_deploy_report:
                 board.followups[root_session_id]['internal_worktree_task'] = worktree_task
@@ -13103,7 +13127,9 @@ def start_team_turn(
                 )
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
-        if user_entry_seq is not None and not is_worktree_conflict:
+        if turn_entry_seq is not None and not is_worktree_conflict and (
+            not is_system_trigger or req_id.startswith('workflow_')
+        ):
             followup_outbox.upsert(
                 req_id,
                 root_session_id,
@@ -13114,9 +13140,11 @@ def start_team_turn(
                 state='delivered',
                 baseline_count=0,
                 baseline_matches=0,
-                workflow={'display_text': user_text, 'read_only': turn_read_only} if require_idle else None,
+                workflow={'display_text': user_text, 'read_only': turn_read_only}
+                if require_idle or req_id.startswith('workflow_') else None,
                 now=now,
             )
+            # A committed team entry acknowledges delivery, including system-triggered workflows.
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
         _, scheduled_intent = hook_protocol.resolve_user_input(
             board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
@@ -13162,7 +13190,7 @@ def start_team_turn(
                 stripped_prompt = clean_text
             prior_goals = [
                 dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
-                for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != user_entry_seq
+                for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != turn_entry_seq
                 and not is_worktree_conflict_trigger({'role': 'user', 'text': entry['text'],
                                                       'team_meta': entry.get('meta') or {}})
             ]
@@ -14168,13 +14196,13 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
     role_id = teams.base_role_id(entry.get('role_id') or '')
     mention = str(meta.get('mention') or '').strip().lstrip('@')
 
-    # Find turn boundary backward (latest human user message or mode divider).
+    # A system event ends the search for a direct human mention in this turn.
     turn_user_idx = -1
     for back in range(idx - 1, -1, -1):
         prev = entries[back]
         p_kind = prev.get('entry_kind')
         p_meta = prev.get('meta') or {}
-        if p_kind == 'system' and p_meta.get('kind') == 'mode_divider':
+        if p_kind == 'system_trigger' or (p_kind == 'system' and p_meta.get('kind') == 'mode_divider'):
             break
         if p_kind == 'user':
             if teams.sanitize_team_user_message(prev.get('text') or '') is not None:
@@ -14186,7 +14214,9 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
             nxt = entries[fwd]
             n_kind = nxt.get('entry_kind')
             n_meta = nxt.get('meta') or {}
-            if n_kind == 'user' and teams.sanitize_team_user_message(nxt.get('text') or '') is not None:
+            if n_kind == 'system_trigger' or (
+                n_kind == 'user' and teams.sanitize_team_user_message(nxt.get('text') or '') is not None
+            ):
                 break
             if n_kind == 'system' and n_meta.get('kind') == 'mode_divider':
                 break
@@ -14304,14 +14334,18 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
             if meta.get('request_id'):
                 msg['request_id'] = meta['request_id']
                 msg['team_meta'] = {key: meta.get(key) for key in ('source', 'node_key', 'stage_mode')}
+            historical_keys = (
+                'internal_worktree_task', 'batch_id', 'batch_seq', 'batch_state', 'gate_rework',
+                'from_gate_round', 'user_note', 'async_review_fix', 'alert_id',
+            )
             if is_worktree_conflict_request(meta):
-                msg.setdefault('team_meta', {}).update({
-                    key: meta[key] for key in (
-                        'internal_worktree_task', 'attempt', 'target_branch', 'conflict_files', 'job_id', 'manual',
-                    ) if key in meta
-                })
+                historical_keys += ('attempt', 'target_branch', 'conflict_files', 'job_id', 'manual')
+            historical_meta = {key: meta[key] for key in historical_keys if key in meta}
+            if historical_meta:
+                msg.setdefault('team_meta', {}).update(historical_meta)
             img_ids = meta.get('image_ids') or []
-            msg['text'] = strip_prompt_prefixes(cleaned_user)
+            if meta.get('internal_worktree_task') != 'post_deploy_continue':
+                msg['text'] = strip_prompt_prefixes(cleaned_user)
             refs = public_referenced_sessions(meta.get('referenced_sessions'))
             if refs:
                 msg['referenced_sessions'] = refs
@@ -14324,6 +14358,12 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                     if isinstance(iid, str) and iid
                 ]
             messages.append(msg)
+        elif kind == 'system_trigger':
+            trigger = meta.get('trigger')
+            if isinstance(trigger, dict) and trigger.get('kind'):
+                messages.append(turn_triggers.make_system_trigger_message(
+                    trigger, timestamp=timestamp, request_id=meta.get('request_id'), text=e['text'],
+                ))
         elif kind in {'plan', 'gate'}:
             messages.append({
                 'role': 'assistant',
@@ -14443,22 +14483,23 @@ def cached_team_transcript(board, root_session_id, *, ledger_only=False, include
     return get_transcript_snapshot(board, 'team', (root_session_id, ledger_only, include_question_cards), key)
 
 
-def _reconcile_team_transcript(root_session_id, messages, enabled):
+def _reconcile_team_transcript(board, root_session_id, messages, enabled):
+    from tatai.core.transcripts import outbox_reconcile_messages
     if followup_outbox.has_unlanded(root_session_id):
-        landed = [m for m in messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation'
-                  and not is_worktree_conflict_trigger(m)]
+        landed = outbox_reconcile_messages(board, root_session_id, messages)
         if enabled:
             # Identical text from an earlier turn does not land a queued follow-up.
-            landed = [{'role': 'user', 'request_id': m['request_id']}
-                      for m in landed if m.get('role') == 'user' and m.get('request_id')]
+            landed = [{key: m[key] for key in ('role', 'kind', 'request_id') if key in m}
+                      for m in landed if m.get('request_id')]
         followup_outbox.reconcile(root_session_id, landed)
 
 
 def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
-                         include_question_cards=False):
+                         include_question_cards=False, project_triggers=True):
     """Build the unified timeline, preserving a stable ledger and a fresh live tail."""
     with _session_transcript_lock(board, root_session_id, team=True):
-        return _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+        result = _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+    return with_system_trigger_messages(board, root_session_id, result) if project_triggers else result
 
 
 def _copy_team_transcript(value):
@@ -14486,7 +14527,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
         if native_images is not None:
             native_images.update(cached['native_images'])
         if not ledger_only:
-            _reconcile_team_transcript(root_session_id, cached['result']['messages'], enabled)
+            _reconcile_team_transcript(board, root_session_id, cached['result']['messages'], enabled)
         return _copy_team_transcript(cached['result'])
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
@@ -14525,7 +14566,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                 if _timestamp_epoch(msg.get('timestamp')) >= prefix['baseline_at']:
                     projected.append(msg)
                 continue
-            if msg.get('role') == 'user':
+            if turn_triggers.is_turn_boundary_message(msg):
                 external_turn = bool(
                     msg.get('workflow_trigger') and msg.get('request_id') not in known_requests
                     and _timestamp_epoch(msg.get('timestamp')) >= prefix['baseline_at']
@@ -14569,7 +14610,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                 scoped = wmsgs
             last_user_idx = -1
             for idx in range(len(scoped) - 1, -1, -1):
-                if scoped[idx].get('role') == 'user':
+                if turn_triggers.is_turn_boundary_message(scoped[idx]):
                     last_user_idx = idx
                     break
             live_tail = scoped[last_user_idx + 1:] if last_user_idx >= 0 else scoped
@@ -14650,7 +14691,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     if native_images is not None:
         native_images.update(resolved_images)
     if not ledger_only:
-        _reconcile_team_transcript(root_session_id, messages, enabled)
+        _reconcile_team_transcript(board, root_session_id, messages, enabled)
     # The live tail can change without moving the ledger cursor or the message count.
     # Keep the digest within JavaScript's safe integer range for browser round trips.
     revision_input = (

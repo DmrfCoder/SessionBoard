@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 import trae_native_bridge
-from tatai.core import hook_bridge, team_orchestrator, teams
+from tatai.core import hook_bridge, team_orchestrator, teams, transcripts, turn_triggers
 from tatai.web.auth import Principal, authorize_request
 from tatai.web.handlers import followups, workflow
 from tests import test_board_http as board_fixture
@@ -96,6 +96,12 @@ class WorkflowHTTPTests(TestCase):
                     self.assertTrue(result['ok'])
                     self.assertEqual(result['outbox'][0]['text'], '发送工作流任务')
                     rid = result['client_request_id']
+                    trigger = turn_triggers.load_session_triggers(SID, [rid])[rid]
+                    self.assertEqual((trigger['kind'], trigger['prompt']), ('workflow', '完整的工作流任务。'))
+                    raw = {'messages': [{'role': 'user', 'text': trigger['prompt'], 'request_id': rid}], 'revision': 0}
+                    with patch.object(transcripts, 'read_raw_host_transcript', return_value=raw):
+                        event, = transcripts.read_transcript(self.board, SID)['messages']
+                    self.assertEqual((event['role'], event['kind']), ('event', 'system_trigger'))
                     rows = followup_outbox.list_unlanded_by_session(for_recovery=True)[SID]
                     row = next(row for row in rows if row['requestId'] == rid)
                     self.assertEqual(row['text'], '完整的工作流任务。')
@@ -110,6 +116,9 @@ class WorkflowHTTPTests(TestCase):
                         self.assertEqual(args[2]['provider'], provider)
                         self.assertIn('完整的工作流任务。', args[2]['prompt'])
                         self.assertTrue(args[2]['workflow_read_only'])
+                        self.assertEqual(args[2]['input_kind'], 'workflow_internal')
+                        self.assertEqual(args[2]['intent_source'], 'workflow')
+                        self.assertEqual(args[2]['system_trigger'], trigger)
                     self.assertEqual(followup_outbox.reconcile(SID, [
                         {'role': 'user', 'text': '完整的工作流任务。'},
                     ]), 1)
@@ -181,13 +190,22 @@ class WorkflowHTTPTests(TestCase):
         self.assertTrue(all(perm == 'read_only' and '本轮为研发工作流只读阶段' in prompt
                             for _, perm, prompt in executed))
         self.assertIn('完整的工作流任务。', executed[0][2])
-        users = [entry for entry in teams.list_ledger_entries(SID) if entry['entry_kind'] == 'user']
-        self.assertEqual(len(users), 1)
-        self.assertEqual(users[0]['text'], '发送工作流任务')
-        self.assertEqual(users[0]['meta'], {
+        entries = teams.list_ledger_entries(SID)
+        self.assertFalse(any(entry['entry_kind'] == 'user' for entry in entries))
+        entry, = [entry for entry in entries if entry['entry_kind'] == 'system_trigger']
+        self.assertEqual(entry['text'], '发送工作流任务')
+        meta = dict(entry['meta'])
+        trigger = meta.pop('trigger')
+        rid = reply['client_request_id']
+        self.assertEqual(meta, {
             'source': 'larkai_workflow', 'node_key': 'design',
-            'stage_mode': 'readonly', 'request_id': 'dispatch-1',
+            'stage_mode': 'readonly', 'workflow_request_id': 'dispatch-1', 'request_id': rid,
         })
+        self.assertEqual(turn_triggers.load_session_triggers(SID, [rid])[rid], trigger)
+        events = transcripts.read_transcript(self.board, SID, ledger_only=True)['messages']
+        event, = [row for row in events if row.get('request_id') == rid and row['role'] == 'event']
+        self.assertEqual(event['kind'], 'system_trigger')
+        self.assertEqual(event['trigger'], trigger)
         self.assertEqual(self.call(STATUS + '?session_id=' + SID)[1]['team_status'], 'idle')
 
     def test_workflow_bound_to_separate_coordinator_keeps_its_host_and_team_ledger(self):
@@ -218,7 +236,47 @@ class WorkflowHTTPTests(TestCase):
         self.assertEqual(launch.call_args.args[-1]['worker_session_id'], actor)
         self.assertEqual(teams.get_team_session(SID)['state']['status'], 'idle')
         self.assertTrue(self.call(status_path + '&request_id=dispatch-1')[1]['request'])
-        self.assertEqual(len([x for x in teams.list_ledger_entries(SID) if x['entry_kind'] == 'user']), 1)
+        self.assertEqual(len([x for x in teams.list_ledger_entries(SID) if x['entry_kind'] == 'system_trigger']), 1)
+
+    def test_gate_and_review_cards_dispatch_system_events(self):
+        cfg = teams.daily_dev_preset()
+        cfg['workspace_root'] = str(self.folder)
+        cfg['final_gate'] = {'enabled': False}
+        teams.enable_team_session(SID, cfg)
+        gate = {'status': 'fuse_warning', 'round': 3, 'summary': '缺少窄屏验证'}
+        teams.update_team_state(SID, status='idle', final_gate_state=gate)
+        actual_start = team_orchestrator.start_team_turn
+
+        def start(*args, **kwargs):
+            return actual_start(*args, worker_executor=lambda *_: ('已验证。', SID), **kwargs)
+
+        def dispatch_card(action, **fields):
+            with patch.object(team_orchestrator, 'start_team_turn', side_effect=start) as send:
+                status, reply = self.call(f'/api/sessions/{SID}/team', {'action': action, **fields})
+                self.assertEqual(status, 202, reply)
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(SID)))
+                called = send.call_args.kwargs
+            request_id = reply['client_request_id']
+            entries = teams.list_ledger_entries(SID)
+            entry, = [row for row in entries if row['meta'].get('request_id') == request_id
+                      and row['entry_kind'] == 'system_trigger']
+            rows = transcripts.read_transcript(self.board, SID, ledger_only=True)['messages']
+            event, = [row for row in rows if row.get('request_id') == request_id and row['role'] == 'event']
+            self.assertEqual(event['kind'], 'system_trigger')
+            self.assertEqual(event['trigger'], entry['meta']['trigger'])
+            self.assertEqual(event['trigger']['prompt'], called['prompt'])
+            self.assertFalse(any(row['role'] == 'user' for row in rows))
+            return event['trigger']
+
+        rework = dispatch_card('gate_rework', gate_round=3, note=' 请覆盖窄屏 ')
+        self.assertEqual((rework['kind'], rework['user_note']), ('gate_rework', '请覆盖窄屏'))
+        self.assertIn('缺少窄屏验证', rework['prompt'])
+        alert_meta = {'alert_id': 'review-fixture', 'kind': 'async_review_alert', 'status': 'pending',
+                      'summary': '后台发现空值处理问题', 'findings': [{'title': '补齐空值处理'}]}
+        teams.append_ledger_entry(SID, 'system', '后台审查', meta=alert_meta)
+        review = dispatch_card('async_review_fix', alert_id=alert_meta['alert_id'])
+        self.assertEqual((review['kind'], review['alert_id']), ('async_review_fix', alert_meta['alert_id']))
+        self.assertIn('补齐空值处理', review['prompt'])
 
     def _enable_tiered_workflow_team(self, *, use_role_aliases=False):
         cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')

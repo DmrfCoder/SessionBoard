@@ -932,7 +932,114 @@ function worktreeConflictTriggerNode(item){
   return note
 }
 
+const systemTriggerTypes={
+  async_watch:['systemTriggerWatch','异步守望','M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
+  schedule:['systemTriggerSchedule','定时任务','M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z'],
+  schedule_new:['systemTriggerScheduleNew','定时新建会话','M12 7v5l3 2M19 15v6m-3-3h6m-1-6a9 9 0 1 0-9 9h1'],
+  post_deploy_continue:['systemTriggerDeploy','部署后续跑','M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5'],
+  workflow:['systemTriggerWorkflow','工作流触发','M6 3v11m12-7a7 7 0 0 1-7 7H9m0 3a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm12-13a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z'],
+  gate_rework:['systemTriggerRework','终验返修','M14 6l4 4 3-3a6 6 0 0 1-8 7l-6.5 6.5a2.1 2.1 0 0 1-3-3L10 11a6 6 0 0 1 7-8Z'],
+  async_review_fix:['systemTriggerReviewFix','后台审查修复','M14 6l4 4 3-3a6 6 0 0 1-8 7l-6.5 6.5a2.1 2.1 0 0 1-3-3L10 11a6 6 0 0 1 7-8Z'],
+};
+
+function systemTriggerNode(item,msgKey){
+  const trigger=item.trigger||{};
+  const kind=trigger.kind||'';
+  const knownType=Object.hasOwn(systemTriggerTypes,kind);
+  const [labelKey,labelFallback,iconPath]=knownType?systemTriggerTypes[kind]:['systemTriggerLabel',trigger.label||'系统触发','M13 2 4 14h7l-1 8 10-12h-8Z'];
+  const label=uiText('conversation.'+labelKey,labelFallback);
+  const summaryText=trigger.summary||item.text||label;
+  const note=trigger.user_note;
+  const sid=typeof selected!=='undefined'?selected:'',foldKey=(sid||'')+':systrig:'+(item.request_id||msgKey);
+  const part=(tag,cls,text)=>{
+    const node=document.createElement(tag);
+    node.className=cls;
+    if(text!==undefined)node.textContent=text;
+    return node
+  };
+  const section=part('section','message system-trigger');
+  section.dataset.kind='system_trigger';
+  section.dataset.triggerKind=kind;
+  const details=part('details','system-trigger-details');
+  details.open=readFoldExpanded(foldKey)===true;
+  details.dataset.foldKey=foldKey;
+  details.addEventListener('toggle',()=>writeFoldExpanded(foldKey,details.open));
+  const summary=part('summary','system-trigger-summary');
+  const svgNS='http://www.w3.org/2000/svg';
+  const icon=document.createElementNS(svgNS,'svg');
+  icon.setAttribute('class','system-trigger-icon');
+  icon.setAttribute('viewBox','0 0 24 24');
+  icon.setAttribute('aria-hidden','true');
+  const path=document.createElementNS(svgNS,'path');
+  path.setAttribute('d',iconPath);
+  icon.append(path);
+  const badge=part('span','system-trigger-badge',label);
+  badge.title=label;
+  const headline=part('span','system-trigger-summary-text',summaryText);
+  headline.title=summaryText;
+  summary.append(icon,badge,headline);
+  if(note){
+    const noteText=uiText('conversation.systemTriggerNoteInline','备注：{note}',{note});
+    const inline=part('span','system-trigger-note-inline',noteText);
+    inline.title=noteText;
+    summary.append(inline)
+  }
+  const time=formatMessageTime(item.timestamp);
+  if(time){
+    const when=part('time','system-trigger-time',time);
+    when.title=time;
+    const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(item.timestamp):0;
+    if(ms)when.dateTime=new Date(ms).toISOString();
+    summary.append(when)
+  }
+  const chev=part('span','system-trigger-chev');
+  chev.setAttribute('aria-hidden','true');
+  chev.append(part('span','system-trigger-chev-label',uiText('conversation.systemTriggerDetails','详情')));
+  summary.append(chev);
+
+  const body=part('div','system-trigger-body');
+  const actions=part('div','system-trigger-actions');
+  actions.append(part('span','',uiText('conversation.systemTriggerDescription','Tower 自动触发了这一轮。')),
+    copyButton({text:trigger.prompt||summaryText}));
+  body.append(actions);
+  if(note){
+    const noteBlock=part('div','system-trigger-user-note');
+    noteBlock.append(part('strong','',uiText('conversation.systemTriggerUserNote','补充备注')),part('div','',note));
+    body.append(noteBlock)
+  }
+  if(Array.isArray(trigger.details)&&trigger.details.length){
+    const fields=part('dl','system-trigger-kv');
+    for(const field of trigger.details){
+      fields.append(part('dt','',field.label),part('dd','',field.value))
+    }
+    body.append(fields)
+  }
+  if(trigger.prompt){
+    const heading=kind==='workflow'||kind==='schedule_new'
+      ?uiText('conversation.systemTriggerTaskPrompt','任务指令')
+      :uiText('conversation.systemTriggerResumePrompt','续跑指令');
+    body.append(part('strong','system-trigger-prompt-label',heading),part('pre','system-trigger-prompt',trigger.prompt))
+  }
+  const raw=trigger.raw_context;
+  const rawText=typeof raw==='string'?raw:raw&&typeof raw==='object'&&Object.keys(raw).length?JSON.stringify(raw,null,2):'';
+  if(rawText){
+    const rawDetails=part('details','system-trigger-raw');
+    const rawLabel=uiText('conversation.systemTriggerRaw','原始状态数据');
+    const copyRaw=copyButton({text:rawText});
+    copyRaw.title=uiText('conversation.systemTriggerCopyRaw','复制原始状态数据');
+    copyRaw.setAttribute('aria-label',copyRaw.title);
+    const rawActions=part('div','system-trigger-actions');
+    rawActions.append(copyRaw);
+    rawDetails.append(part('summary','',rawLabel),rawActions,part('pre','',rawText));
+    body.append(rawDetails)
+  }
+  details.append(summary,body);
+  section.append(details);
+  return section
+}
+
 function messageNode(item,msgKey='',renderContext=null){
+  if(item.role==='event'&&item.kind==='system_trigger')return systemTriggerNode(item,msgKey);
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);

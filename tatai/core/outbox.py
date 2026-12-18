@@ -112,7 +112,8 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None, i
                 raw_paths = st.get('image_paths') or []
                 image_ids = [Path(p).name for p in raw_paths if isinstance(p, str) and p]
                 exact = any(
-                    isinstance(m, dict) and m.get('role') == 'user' and m.get('request_id') == req_id
+                    isinstance(m, dict) and (m.get('role') == 'user' or m.get('kind') == 'system_trigger')
+                    and m.get('request_id') == req_id
                     for m in (messages or [])
                 )
                 already_landed = exact or (

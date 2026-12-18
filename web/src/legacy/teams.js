@@ -3274,7 +3274,8 @@ function resolvedTeamGateFromMessages(task) {
     const message = serverMessages[i];
     const meta = message.team_meta;
     const kind = meta?.kind || message.kind;
-    if (kind === 'mode_divider' || (message.role === 'user' && kind !== 'user_confirmation')) break;
+    if (kind === 'mode_divider' || message.kind === 'system_trigger' ||
+        (message.role === 'user' && kind !== 'user_confirmation')) break;
     if (kind !== 'gate') continue;
     const verdict = meta?.gate_verdict ?? message.gate_verdict;
     const round = meta?.round ?? message.round;
@@ -3527,15 +3528,14 @@ function buildTeamFlowModel(task, msgs) {
   const roleById = new Map(allRoles.map((r) => [r.id, r]));
   const list = Array.isArray(msgs) ? msgs : [];
 
-  // Scope flow diagram to the latest turn (from the last user message onward)
-  let lastUserIdx = -1;
+  // Scope the flow diagram to the latest turn.
+  let turnStart = 0;
   for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i]?.role === 'user') {
-      lastUserIdx = i;
+    if (list[i]?.role === 'user' || list[i]?.kind === 'system_trigger') {
+      turnStart = i + 1;
       break;
     }
   }
-  const turnStart = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
   let planStages = null;
   const executed = [];
   let pendingHandoff = null;

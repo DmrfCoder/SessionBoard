@@ -140,6 +140,15 @@ def _is_manual_queued_followup(spec):
     )
 
 
+def _workflow_dispatch_fields(workflow):
+    if not workflow:
+        return {}
+    fields = {'input_kind': 'workflow_internal', 'intent_source': 'workflow'}
+    if workflow.get('system_trigger'):
+        fields['system_trigger'] = workflow['system_trigger']
+    return fields
+
+
 def refresh_followup_watch_context(board, sid, spec, *, request_sid=None, is_team=False):
     """Refresh queued host text without changing the user-visible message."""
     if not _is_manual_queued_followup(spec):
@@ -1130,6 +1139,7 @@ class FollowupHandlers:
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
+        workflow_dispatch = _workflow_dispatch_fields(workflow)
         launch_now = False
         direct_app = direct_bridge_available() if use_app_sidecar else False
         sidecar = antigravity_sidecar(self.server) if (use_app_sidecar and not direct_app) else None
@@ -1303,6 +1313,7 @@ class FollowupHandlers:
                     'image_paths': image_paths,
                     'created_at': now,
                     **guest_extra,
+                    **workflow_dispatch,
                 }
                 if should_queue:
                     q_items = enqueue_cli_followup(self.server, session_id, spec)
@@ -1375,6 +1386,7 @@ class FollowupHandlers:
                     'image_paths': image_paths,
                     'created_at': now,
                     **guest_extra,
+                    **workflow_dispatch,
                 }
                 if should_queue:
                     q_items = enqueue_cli_followup(self.server, session_id, spec)
@@ -1942,6 +1954,7 @@ class FollowupHandlers:
             register_followup_intent(self.server, session_id, {
                 'provider': 'trae', 'request_id': request_id, 'clean_prompt': intent_text,
                 'image_paths': image_paths, 'quote': quote,
+                **_workflow_dispatch_fields(workflow),
             }, request_prompt)
             bridge.start()
             public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
@@ -2094,6 +2107,7 @@ class FollowupHandlers:
                 'image_paths': image_paths,
                 'created_at': now,
                 **guest_extra,
+                **_workflow_dispatch_fields(workflow),
             }
             saved_image_paths = [str(p) for p in image_paths]
             active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})

@@ -29,6 +29,25 @@ def _write_jsonl(path, records):
 
 
 class CodexTranscriptPhaseTests(unittest.TestCase):
+    def test_leading_request_survives_user_and_delegation_formatting(self):
+        request_id = 'schedule_run_xxx'
+        prompt = f'<session-board-request>{request_id}</session-board-request>\n继续检查任务'
+        payloads = [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': prompt}]},
+            {'type': 'function_call_output', 'namespace': 'codex_app', 'name': 'send_message_to_thread',
+             'output': f'<codex_delegation><input>{prompt}</input></codex_delegation>'},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text',
+             'text': f'# Context\n## My request:\n{prompt}'}]},
+        ]
+        for index, payload in enumerate(payloads):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as folder:
+                rollout = Path(folder) / 'rollout.jsonl'
+                _write_jsonl(rollout, [{'type': 'response_item', 'payload': payload}])
+                board = _DummyBoard(f'request-test-{index}', rollout)
+                message = _read_codex_transcript(board, f'request-test-{index}')['messages'][0]
+                self.assertEqual(message['request_id'], request_id)
+                self.assertEqual(message['text'], '继续检查任务')
+
     def test_missing_phase_promoted_to_final_answer_on_task_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             rollout = Path(tmp) / 'rollout-01.jsonl'

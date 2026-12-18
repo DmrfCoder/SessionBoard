@@ -22,7 +22,8 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core import (
-    dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts, watch_observer,
+    dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts, turn_triggers,
+    watch_observer,
 )
 from tatai.core.followup_state import session_busy
 from tatai.core.permissions import scheduled_session_launch
@@ -635,13 +636,19 @@ class ScheduleEngine:
     def _metadata(self, entry, **fields):
         entry.run.update(schedule_store.update_run(entry.run['run_id'], **fields))
 
-    def _session(self, entry, target_kind, config, depth):
+    def _session(self, entry, target_kind, config, depth, *, system_trigger=None, display_prompt=None):
         deadline = self.monotonic() + self.turn_timeout_seconds
         prompt = _marked_prompt(entry.job, entry.run, depth, config['prompt'])
-        if target_kind == 'new_session':
-            self._launch_session(entry, config, prompt, deadline)
+        is_new_session = target_kind == 'new_session'
+        if system_trigger is None:
+            system_trigger = turn_triggers.build_schedule_trigger(
+                entry.job, entry.run, prompt=config['prompt'], is_new_session=is_new_session,
+            )
+        clean_display = config['prompt'] if display_prompt is None else display_prompt
+        if is_new_session:
+            self._launch_session(entry, config, prompt, deadline, system_trigger, clean_display)
         else:
-            skipped = self._followup(entry, config, prompt, deadline)
+            skipped = self._followup(entry, config, prompt, deadline, system_trigger, clean_display)
             if skipped:
                 return skipped
         return self._await_turn(entry, deadline)
@@ -660,7 +667,7 @@ class ScheduleEngine:
                 and not restore_cleaned_worktree_cwd(self.board, sid, record=record)):
             raise _TurnFailed('目标会话的托管 Worktree 已回收，恢复工作目录失败')
 
-    def _followup(self, entry, config, prompt, deadline):
+    def _followup(self, entry, config, prompt, deadline, system_trigger, clean_display):
         board = self.board
         root = config['session_id']
         request_id = 'schedule_' + entry.run['run_id']
@@ -686,9 +693,9 @@ class ScheduleEngine:
                     self._restore_worktree(sid, task)
                     self._check_deadline(entry, deadline)
                     if team:
-                        if self._start_team(entry, sid, config, prompt, request_id):
+                        if self._start_team(entry, sid, prompt, request_id, system_trigger, clean_display):
                             return None
-                    elif self._start_host(entry, sid, provider, config, prompt, request_id):
+                    elif self._start_host(entry, sid, provider, config, prompt, request_id, system_trigger, clean_display):
                         return None
             if entry.job['overlap_policy'] != 'queue' and entry.job['job_kind'] != 'async_watch':
                 return {'status': 'skipped', 'summary': '目标会话正忙，按重叠策略跳过', 'target_session_id': sid}
@@ -719,17 +726,20 @@ class ScheduleEngine:
             entry.run['request_id'] = None
             self._metadata(entry, request_id=None)
 
-    def _start_team(self, entry, sid, config, prompt, request_id):
+    def _start_team(self, entry, sid, prompt, request_id, system_trigger, clean_display):
         self._reserve_followup(entry, sid, request_id)
         entry.active_sid = sid
         try:
+            data_dir = getattr(self.board, 'data_dir', None)
+            turn_triggers.record_turn_trigger(sid, request_id, system_trigger, data_dir=data_dir)
             hook_protocol.register_dispatch_intent(
-                self.board, session_id=sid, request_id=request_id, raw_text=config['prompt'],
+                self.board, session_id=sid, request_id=request_id, raw_text=clean_display,
                 delivered_prompt=prompt, input_kind='scheduled', source='schedule',
             )
             self._check(entry)
             accepted = team_orchestrator.start_team_turn(
-                self.board, sid, prompt=prompt, display_text=config['prompt'], request_id=request_id, require_idle=True,
+                self.board, sid, prompt=prompt, display_text=clean_display, request_id=request_id,
+                require_idle=True, system_trigger=system_trigger,
             )
         except team_orchestrator.TeamBusyError:
             self._release_followup(entry)
@@ -738,14 +748,22 @@ class ScheduleEngine:
             self._release_followup(entry)
             raise
         if accepted and accepted != request_id:
+            turn_triggers.record_turn_trigger(sid, accepted, system_trigger, data_dir=data_dir)
             self._metadata(entry, request_id=accepted)
         return True
 
-    def _start_host(self, entry, sid, provider, config, prompt, request_id):
+    def _start_host(self, entry, sid, provider, config, prompt, request_id, system_trigger=None, clean_display=None):
         board = self.board
+        if clean_display is None:
+            clean_display = config['prompt']
+        if system_trigger is None:
+            system_trigger = turn_triggers.build_schedule_trigger(
+                getattr(entry, 'job', {}), getattr(entry, 'run', {}), prompt=clean_display,
+            )
         reservation = {
             'provider': provider, 'client_request_id': request_id, 'status': 'starting',
-            'submitted_at': self.clock(), 'original_prompt': config['prompt'], '_schedule_admission': True,
+            'submitted_at': self.clock(), 'original_prompt': clean_display, '_schedule_admission': True,
+            'suppress_outbox': True,
         }
         with board.lock:
             if sid not in board.sessions or session_busy(board, sid):
@@ -755,9 +773,13 @@ class ScheduleEngine:
             previous = board.followups.get(sid)
             board.followups[sid] = reservation
         sidecar = provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app'
+        delivered_prompt = (
+            antigravity_followups.delivery_text(prompt, request_id) if sidecar else
+            dispatch.cli_dispatch_prompt(board, provider, sid, prompt, request_id, force_request_tag=True)
+        )
         spec = {
-            'provider': provider, 'request_id': request_id, 'clean_prompt': config['prompt'],
-            'raw_prompt': prompt, 'prompt': antigravity_followups.delivery_text(prompt, request_id) if sidecar else prompt,
+            'provider': provider, 'request_id': request_id, 'clean_prompt': clean_display,
+            'raw_prompt': prompt, 'prompt': delivered_prompt, 'system_trigger': system_trigger,
             'model': config.get('model'), 'effort': config.get('effort'),
             'input_kind': 'scheduled', 'intent_source': 'schedule',
         }
@@ -766,6 +788,9 @@ class ScheduleEngine:
         try:
             self._reserve_followup(entry, sid, request_id)
             try:
+                turn_triggers.record_turn_trigger(
+                    sid, request_id, system_trigger, data_dir=getattr(board, 'data_dir', None),
+                )
                 self._check(entry)
             except (_Canceled, _Stopped):
                 self._release_followup(entry)
@@ -775,23 +800,24 @@ class ScheduleEngine:
                 dispatch.register_followup_intent(board, sid, spec, spec['prompt'])
                 self.followup_dispatcher(board, sid, spec)
             else:
-                followup_outbox.upsert(request_id, sid, provider, config['prompt'], state='delivered')
+                # The schedule run owns cancellation and recovery. A browser outbox
+                # receipt would independently render a pending human message.
                 board.record_followup_request(sid, request_id)
                 launch = dispatch.dispatch_antigravity_sidecar_followup if sidecar else dispatch.launch_cli_followup_spec
                 launch(board, sid, spec)
-        except Exception as exc:
+        except Exception:
             with board.lock:
                 if board.followups.get(sid) is reservation and reservation.get('_schedule_admission'):
                     if previous is None:
                         board.followups.pop(sid, None)
                     else:
                         board.followups[sid] = previous
-            if self.followup_dispatcher is None and not isinstance(exc, (_Canceled, _Stopped)):
-                followup_outbox.sync_from_followup(sid, request_id, status='failed', error=str(exc)[:300])
             raise
+        finally:
+            dispatch.suppress_followup_outbox(board, sid, request_id)
         return True
 
-    def _launch_session(self, entry, config, prompt, deadline):
+    def _launch_session(self, entry, config, prompt, deadline, system_trigger, clean_display):
         team_id = config.get('team_id')
         mode = config.get('worktree_mode') or 'direct'
         if mode not in ('direct', 'worktree', 'readonly_main'):
@@ -812,19 +838,23 @@ class ScheduleEngine:
         launch = WorktreeLaunch(self.board, payload)
         launch_id = launch.reservation_id
         request_id = 'launch_' + launch_id
+        data_dir = getattr(self.board, 'data_dir', None)
+        turn_triggers.record_turn_trigger('', request_id, system_trigger, data_dir=data_dir)
         self._metadata(entry, request_id=request_id)
         # The session is not bound yet. Carry the correlation ID through the
         # launcher's worktree, language and host-specific wrappers.
         delivered_prompt = f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
-        launch.payload = {**payload, 'prompt': delivered_prompt}
+        launch.payload = {**payload, 'prompt': delivered_prompt, 'client_request_id': request_id}
         hook_protocol.register_dispatch_intent(
-            self.board, request_id=request_id, raw_text=config['prompt'], delivered_prompt=delivered_prompt,
+            self.board, request_id=request_id, raw_text=clean_display, delivered_prompt=delivered_prompt,
             input_kind='scheduled', source='schedule',
         )
         if payload['host'] == 'antigravity':
             sidecar_request_id = 'launch_' + launch_id.replace('-', '')
+            if sidecar_request_id != request_id:
+                turn_triggers.record_turn_trigger('', sidecar_request_id, system_trigger, data_dir=data_dir)
             hook_protocol.register_dispatch_intent(
-                self.board, request_id=sidecar_request_id, provider='antigravity', raw_text=config['prompt'],
+                self.board, request_id=sidecar_request_id, provider='antigravity', raw_text=clean_display,
                 delivered_prompt=antigravity_followups.delivery_text(delivered_prompt, sidecar_request_id),
                 input_kind='scheduled', source='schedule',
             )
@@ -870,13 +900,34 @@ class ScheduleEngine:
                 raise
 
     def _attach_new_turn(self, entry, sid):
-        request_id = entry.run['request_id']
+        launch_request_id = entry.run['request_id']
+        request_id = launch_request_id
+        launch_ids = dict.fromkeys((launch_request_id, launch_request_id.replace('-', '')))
+        with self.board.lock:
+            is_team = (self.board.sessions.get(sid) or {}).get('is_team_root')
+        if is_team:
+            # The current team turn can have moved on, or its live state can be
+            # gone after a restart. Recover the exact first-turn ID from the ledger.
+            for item in teams.list_ledger_entries(sid):
+                if item['entry_kind'] == 'user' and hook_protocol.extract_leading_request_id(item['text']) == launch_request_id:
+                    request_id = item['meta'].get('request_id') or request_id
+                    break
         with self.board.lock:
             followup = self.board.followups.get(sid)
             if followup is not None:
-                request_id = followup.get('client_request_id') or request_id
-                if not followup.get('client_request_id'):
-                    followup['client_request_id'] = request_id
+                live_request_id = followup.get('client_request_id')
+                if live_request_id in launch_ids:
+                    request_id = live_request_id
+                if not live_request_id or live_request_id == request_id:
+                    followup.update(client_request_id=request_id, suppress_outbox=True)
+        data_dir = getattr(self.board, 'data_dir', None)
+        for rid in launch_ids:
+            turn_triggers.bind_turn_trigger_session(rid, sid, data_dir=data_dir)
+        if request_id not in launch_ids:
+            # Team launchers can allocate their first turn ID independently.
+            trigger = turn_triggers.load_session_triggers(sid, [launch_request_id], data_dir=data_dir)
+            if launch_request_id in trigger:
+                turn_triggers.record_turn_trigger(sid, request_id, trigger[launch_request_id], data_dir=data_dir)
         self._metadata(entry, target_session_id=sid, request_id=request_id)
         entry.active_sid = sid
 
@@ -889,7 +940,7 @@ class ScheduleEngine:
         return task, state
 
     def _transcript_result(self, sid, run):
-        """Match this specific prompt and stop at the next user turn."""
+        """Match this run and stop at the next human or automatic turn."""
         try:
             messages = transcripts.read_transcript(self.board, sid).get('messages') or ()
         except Exception as exc:
@@ -900,11 +951,12 @@ class ScheduleEngine:
         for message in messages:
             role = message.get('role')
             text = message.get('text') or ''
-            if role == 'user':
+            if turn_triggers.is_turn_boundary_message(message):
                 if matched:
                     return matched, answer, True
                 matched = bool(
                     (run.get('request_id') and message.get('request_id') == run['request_id'])
+                    or (message.get('trigger') or {}).get('run_id') == run['run_id']
                     or (isinstance(text, str) and marker in text and '<tower-schedule-run' in text)
                 )
             elif matched and role == 'assistant':
@@ -1169,6 +1221,7 @@ class ScheduleEngine:
         job, run = entry.job, entry.run
         meta = job['watch_meta']
         target = dict(schedule_store._followup_config(job))
+        base_prompt = target['prompt']
         chain = schedule_store.watch_chain_state(job['root_run_id'])
         remaining = chain['remaining_wakeups']
         context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'summary')}
@@ -1197,7 +1250,12 @@ class ScheduleEngine:
             + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'
         )
         depth = job['spawn_depth'] + (job['target_kind'] == 'script_check')
-        result = self._session(entry, 'session_followup', target, depth)
+        trigger = turn_triggers.build_async_watch_trigger(
+            job, run, prompt=base_prompt, context=context, remaining_wakeups=remaining,
+        )
+        result = self._session(
+            entry, 'session_followup', target, depth, system_trigger=trigger, display_prompt=base_prompt,
+        )
         if result['status'] == 'skipped':
             current = schedule_store.get_run(run['run_id'])
             if not current or current['status'] != 'running':

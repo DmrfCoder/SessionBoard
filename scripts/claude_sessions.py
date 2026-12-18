@@ -16,6 +16,7 @@ import cli_continuations
 from claude_followups import BOARD_QUESTION_GUIDANCE
 from observed_sessions import clean_model_name
 from tatai.core.prompts import clean_automatic_title
+from tatai.core.hook_protocol import extract_leading_request_id
 
 PROJECTS_DIR = Path.home() / '.claude' / 'projects'
 DESKTOP_SESSIONS_DIR = Path.home() / 'Library' / 'Application Support' / 'Claude' / 'claude-code-sessions'
@@ -297,6 +298,11 @@ def parse_line(record):
                 envelope = BOARD_REQUEST.search(value)
                 request_id = request_id or (envelope[1] if envelope else None)
             elif _human(record) and value and not value.startswith(HIDDEN_USER_PREFIXES):
+                leading_id = extract_leading_request_id(value)
+                if leading_id:
+                    request_id = request_id or leading_id
+                    value = value.replace(f'<session-board-request>{leading_id}</session-board-request>', '', 1).lstrip()
+                    board = True
                 cleaned = cli_continuations.strip_handoff(value).strip()
                 if cleaned:
                     texts.append(cleaned)

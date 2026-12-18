@@ -12,7 +12,7 @@ import claude_launch
 import folder_picker
 
 from tatai import identity, paths
-from tatai.core import team_orchestrator, teams
+from tatai.core import team_orchestrator, teams, turn_triggers
 from tatai.core.observed import persist_observed
 from tatai.core.followup_state import session_busy, single_model_task_view
 from tatai.core.prompts import append_referenced_sessions_prompt
@@ -578,11 +578,15 @@ class TeamHandlers:
                     raise RuntimeError('当前会话不处于终验门禁待裁决状态')
                 if gate_round is not None and gate_round != gate.get('round'):
                     raise RuntimeError('终验状态已变化，请刷新后重试')
+                rework_prompt = teams.build_gate_rework_prompt(gate, note=note)
+                system_trigger = turn_triggers.build_gate_rework_trigger(gate, prompt=rework_prompt, note=note)
                 req_id = team_orchestrator.start_team_turn(
                     self.server, session_id,
-                    prompt=teams.build_gate_rework_prompt(gate, note=note),
+                    prompt=rework_prompt,
                     record_user_entry=True,
-                    user_meta={'gate_rework': True, 'from_gate_round': gate.get('round')},
+                    user_meta={'gate_rework': True, 'from_gate_round': gate.get('round'),
+                               **({'user_note': note.strip()} if note.strip() else {})},
+                    system_trigger=system_trigger,
                 )
                 status, result = 202, {'client_request_id': req_id, 'team': teams.public_session_info(session_id)}
         self.send_json(status, {'ok': True, **result})
@@ -619,12 +623,14 @@ class TeamHandlers:
             if (alert.get('meta') or {}).get('status') == 'fix_dispatched':
                 raise RuntimeError('该高危审查提醒已派发修复')
             fix_prompt = _build_async_review_fix_prompt(alert)
+            system_trigger = turn_triggers.build_async_review_fix_trigger(alert.get('meta') or alert, prompt=fix_prompt)
             req_id = team_orchestrator.start_team_turn(
                 self.server,
                 session_id,
                 prompt=fix_prompt,
                 record_user_entry=True,
                 user_meta={'async_review_fix': True, 'alert_id': alert_id},
+                system_trigger=system_trigger,
             )
             teams.resolve_async_review_alert(session_id, alert_id, status='fix_dispatched')
             self.server.bump_event_seq()

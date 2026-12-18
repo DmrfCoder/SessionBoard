@@ -10,6 +10,7 @@ import sqlite3
 import antigravity_sessions
 import cli_continuations
 
+from tatai.core import turn_triggers
 from tatai.core.prompts import presented_prompt
 
 
@@ -137,18 +138,27 @@ def _records(path, before_step=None, after_step=None):
         return
 
 
+def _is_automatic_goal(text):
+    return turn_triggers.is_legacy_system_trigger_text(text) or bool(
+        isinstance(text, str) and '<tower-post-deploy-report' in text
+    )
+
+
 def _user_goal(record):
     if record.get('type') not in {'USER_INPUT', 'SYSTEM_MESSAGE'}:
         return ''
     content = record.get('content')
-    if antigravity_sessions._is_auto_nudge_content(content):
+    if (antigravity_sessions._is_auto_nudge_content(content) or record.get('workflow_trigger') is True
+            or antigravity_sessions.extract_workflow_trigger(content)[0] is not None):
         return ''
     text, _ = antigravity_sessions.extract_board_followup(content)
     if text is None and record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
         text = antigravity_sessions.clean_user_input(content)
-    if not text:
+    if not text or _is_automatic_goal(text):
         return ''
     text, _, _, _ = presented_prompt(cli_continuations.strip_handoff(text))
+    if _is_automatic_goal(text):
+        return ''
     team = _TEAM_CONTEXT.match(text)
     if team:
         goal = _TEAM_GOAL.search(team[1])
@@ -207,8 +217,17 @@ def extract_latest_snapshot(transcript_path, *, before_step=None, after_step=Non
 def _latest_substantive_user_goal(ledger, *, allow_choice_fallback=False):
     fallback = ''
     for entry in reversed(ledger or ()):
-        text = (entry.get('text') or '').strip()
-        if entry.get('entry_kind') != 'user' or text == '（查看图片）' or not is_substantive_goal(text):
+        if entry.get('entry_kind') != 'user' or entry.get('kind') == 'system_trigger':
+            continue
+        raw = entry.get('text') or ''
+        meta = entry.get('meta') or {}
+        if (_is_automatic_goal(raw) or meta.get('trigger')
+                or meta.get('internal_worktree_task') == 'post_deploy_continue'
+                or meta.get('gate_rework') or meta.get('async_review_fix')
+                or meta.get('source') == 'larkai_workflow'):
+            continue
+        text = presented_prompt(raw)[0].strip()
+        if _is_automatic_goal(text) or text == '（查看图片）' or not is_substantive_goal(text):
             continue
         if is_short_choice_approval(text):
             if allow_choice_fallback and not fallback:
@@ -222,6 +241,10 @@ def continue_team_goal(goal, ledger):
     """Recover the latest meaningful user instruction for a short team follow-up."""
     if not goal:
         return goal
+    clean = presented_prompt(goal)[0]
+    if _is_automatic_goal(goal) or _is_automatic_goal(clean):
+        return _latest_substantive_user_goal(ledger)
+    goal = clean.strip() if isinstance(clean, str) else clean
     if is_short_choice_approval(goal):
         prior = _latest_substantive_user_goal(ledger, allow_choice_fallback=False)
         return f'{_CHOICE_GOAL_PREFIX}{goal.strip()}{_CHOICE_GOAL_SEP}{prior}' if prior else goal

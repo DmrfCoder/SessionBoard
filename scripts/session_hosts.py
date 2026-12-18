@@ -685,8 +685,15 @@ def require_command(session_id, command, *, consume=True):
 
 
 def transcript(session_id):
+    from tatai.core.hook_protocol import extract_leading_request_id
+    from tatai.core.prompts import strip_prompt_prefixes
     with closing(database()) as db:
         rows = db.execute('SELECT * FROM trae_messages WHERE session_id=? ORDER BY id', (session_id,)).fetchall()
+        requests = db.execute('SELECT request_id,turn_id,prompt FROM trae_requests '
+                              'WHERE session_id=? AND turn_id IS NOT NULL', (session_id,)).fetchall()
+    by_turn = {}
+    for request in requests:
+        by_turn.setdefault(request['turn_id'], []).append(request)
     messages = []
     for r in rows:
         item = {'role':r['role'], 'phase':'final_answer' if r['role']=='assistant' else None,
@@ -694,6 +701,20 @@ def transcript(session_id):
                 'images':[], 'quote':None, 'confirmation_stage':None, 'context_attached':False}
         if r['role'] == 'assistant':
             item['reply_source'] = 'app'
+        elif r['role'] == 'user':
+            request_id = extract_leading_request_id(r['text'])
+            if request_id:
+                item['text'] = item['text'].replace(f'<session-board-request>{request_id}</session-board-request>', '', 1).lstrip()
+            else:
+                matches = by_turn.get(r['turn_id'], [])
+                exact = [request for request in matches if request['prompt'] == r['text']]
+                selected = exact if exact else matches
+                if len(selected) == 1:
+                    request_id = selected[0]['request_id']
+            if request_id:
+                item['request_id'] = request_id
+            if '<tower-async-watch-status>' in item['text'] or '<tower-async-watch-paused>' in item['text']:
+                item['text'] = strip_prompt_prefixes(item['text'])
         messages.append(item)
     return {'messages':messages, 'revision':rows[-1]['id'] if rows else 0,
             'source':'trae_hooks', 'history_scope':'since_hook_install'}

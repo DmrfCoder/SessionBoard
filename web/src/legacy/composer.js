@@ -38,7 +38,8 @@ function trailingTranscriptSystemError(msgs){
 
 function didFollowupPromptLand(f,msgs){
   if(!f||!Array.isArray(msgs)||!msgs.length)return false;
-  if(f.client_request_id&&msgs.some(m=>m?.role==='user'&&m.request_id&&m.request_id===f.client_request_id))return true;
+  if(f.client_request_id&&msgs.some(m=>(m?.role==='user'||m?.kind==='system_trigger')&&m.request_id===f.client_request_id))return true;
+  if(f.suppress_outbox===true)return false;
   let lastUserIdx=-1;
   for(let i=msgs.length-1;i>=0;i--){
     if(msgs[i]?.role==='user'){lastUserIdx=i;break}
@@ -99,8 +100,9 @@ function retryableTurnError(task){
 
   if(activeFollowup?.status==='failed'){
     if(activeFollowup.stopped||activeFollowup.delivery_uncertain)return null;
-    const matchedOpt=(activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
-      ||optList.slice().reverse().find(x=>x.state==='failed'&&Array.isArray(x.photos)&&x.photos.length);
+    const suppressed=activeFollowup.suppress_outbox===true;
+    const matchedOpt=!suppressed&&((activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
+      ||optList.slice().reverse().find(x=>x.state==='failed'&&Array.isArray(x.photos)&&x.photos.length));
     if(matchedOpt){
       return {source:'optimistic',mode:'resend',error:activeFollowup.error||matchedOpt.error||'发送失败',optimisticItem:matchedOpt}
     }
@@ -108,7 +110,7 @@ function retryableTurnError(task){
     const landed=didFollowupPromptLand(activeFollowup,msgs);
     const origPrompt=typeof activeFollowup.original_prompt==='string'?activeFollowup.original_prompt.trim():'';
     const origImageIds=Array.isArray(activeFollowup.image_ids)?activeFollowup.image_ids.filter(x=>typeof x==='string'&&x):[];
-    if(!landed&&(origPrompt||origImageIds.length)){
+    if(!suppressed&&!landed&&(origPrompt||origImageIds.length)){
       return {
         source:'followup_unlanded',
         mode:'resend',

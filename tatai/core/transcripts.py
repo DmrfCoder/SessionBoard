@@ -19,6 +19,7 @@ import followup_outbox
 from inline_images import read_saved_image
 import session_hosts
 
+from tatai.core import turn_triggers
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.prompts import editable_prompt
 from tatai.core.transcript_cache import (
@@ -131,9 +132,8 @@ def annotate_worktree_conflict_messages(board, session_id, messages):
     start = None
     for index, message in enumerate(messages):
         trigger = is_worktree_conflict_trigger(message)
-        if trigger or (message.get('role') == 'user' and not message.get('worktree_deploy_child')
-                       and message.get('kind') != 'user_confirmation'
-                       and (message.get('team_meta') or {}).get('kind') != 'user_confirmation'):
+        if (trigger or turn_triggers.is_human_user_message(message)
+                or turn_triggers.is_system_trigger_message(message)):
             if start is not None:
                 groups.append((start, index))
             start = index if trigger else None
@@ -183,6 +183,39 @@ def _with_worktree_conflict_messages(board, session_id, result):
     return dict(result, messages=annotated, revision=revision)
 
 
+def with_system_trigger_messages(board, session_id, result):
+    messages = result.get('messages') or []
+    projected = turn_triggers.project_system_trigger_messages(board, session_id, messages)
+    if projected is messages:
+        return result
+    changes = [(index, message) for index, (before, message) in enumerate(zip(messages, projected))
+               if message is not before]
+    if not changes:
+        return result
+    encoded = json.dumps((result.get('revision'), changes), sort_keys=True, separators=(',', ':')).encode('ascii')
+    revision = int(hashlib.sha1(encoded).hexdigest()[:12], 16)
+    return dict(result, messages=projected, revision=revision)
+
+
+def human_outbox_messages(board, session_id, messages):
+    """Match the outbox against human inputs, including in unprojected host logs."""
+    candidates = [message for message in messages if turn_triggers.is_human_user_message(message)
+                  and not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
+    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates)
+    return [message for message in projected if turn_triggers.is_human_user_message(message)]
+
+
+def outbox_reconcile_messages(board, session_id, messages):
+    """Keep human inputs and exact automatic receipts, excluding silent plumbing."""
+    candidates = [message for message in messages
+                  if isinstance(message, dict)
+                  and (turn_triggers.is_human_user_message(message) or message.get('kind') == 'system_trigger')
+                  and not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
+    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates)
+    return [message for message in projected
+            if turn_triggers.is_human_user_message(message) or message.get('kind') == 'system_trigger']
+
+
 def transcript_prefix_sig(messages):
     """Deterministic prefix signature matching dashboard JS `prefixSig` (UTF-16 code unit length)."""
     total_len = 0
@@ -206,7 +239,7 @@ def transcript_since(data, since):
 
     Earlier turns never change, but the latest turn's final-answer phase and
     next-step box are settled again as it grows, so the reply restarts at the
-    last user message the browser already has. `start` tells it where to splice,
+    last turn boundary the browser already has. `start` tells it where to splice,
     and `prefix_sig` verifies `messages[:start]` has not shifted (e.g. from an
     earlier CLI continuation splice).
     """
@@ -222,7 +255,7 @@ def transcript_since(data, since):
         return data
     start = 0
     for index in range(since - 1, -1, -1):
-        if messages[index].get('role') == 'user':
+        if turn_triggers.is_turn_boundary_message(messages[index]):
             start = index
             break
     return dict(
@@ -299,9 +332,7 @@ def read_raw_host_transcript(board, session_id):
                     put_transcript_snapshot(board, 'host', session_id, stamp, result,
                                             image_entry=image_entry, content_stamp=wire_stamp)
     if followup_outbox.has_unlanded(session_id):
-        landed = [message for message in result.get('messages') or []
-                  if not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
-        followup_outbox.reconcile(session_id, landed)
+        followup_outbox.reconcile(session_id, outbox_reconcile_messages(board, session_id, result.get('messages') or []))
     result = dict(result, messages=list(result['messages']))
     if 'current_turn_metrics' in result:
         result['current_turn_metrics'] = dict(result['current_turn_metrics'])
@@ -314,6 +345,7 @@ def _read_session_transcript(board, session_id, *, ledger_only, include_question
         from tatai.core import team_orchestrator
         return team_orchestrator.read_team_transcript(
             board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+            project_triggers=False,
         )
     return read_raw_host_transcript(board, session_id)
 
@@ -495,6 +527,7 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
         visible.append(message)
     if changed:
         result = dict(result, messages=visible)
+    result = with_system_trigger_messages(board, session_id, result)
     record = worktree.deployment_records(board).get(session_id)
     if not record:
         return result
@@ -577,10 +610,19 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
         )
     else:
         snapshot = get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
-    if snapshot and any(is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
-                        or _has_deploy_callback_tag(message)
-                        for message in snapshot['result']['messages']):
-        return None
+    if snapshot:
+        result = snapshot['result']
+        messages = result['messages']
+        if any(
+            is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
+            or _has_deploy_callback_tag(message) for message in messages
+        ):
+            return None
+        # Human follow-ups also have request IDs. Validate candidates against
+        # the trigger stores before bypassing an otherwise reusable snapshot.
+        if (turn_triggers.has_potential_system_trigger(messages)
+                and with_system_trigger_messages(board, session_id, result) is not result):
+            return None
     return snapshot
 
 

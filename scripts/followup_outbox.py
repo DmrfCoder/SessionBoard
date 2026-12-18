@@ -120,17 +120,17 @@ def _pooled_readonly(path):
 
 def _readonly_rows(sql, params=()):
     path = session_hosts.DB
-    if not path.is_file():
-        return []
     try:
+        if not path.is_file():
+            return []
         with closing(_pooled_readonly(path)) as db:
             rows = [dict(r) for r in db.execute(sql, params).fetchall()]
         return rows
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, OSError) as exc:
         msg = str(exc).lower()
         if 'no such table' in msg:
             return []
-        if _is_sqlite_io_error(exc):
+        if isinstance(exc, OSError) or _is_sqlite_io_error(exc) or 'readonly database' in msg:
             try:
                 uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
                 with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
@@ -297,11 +297,15 @@ def count_matches(messages, text, image_ids=None, request_id=None):
         return 0
     count = 0
     has_images = bool(image_ids)
+    workflow = isinstance(request_id, str) and request_id.startswith('workflow_')
     for message in messages:
         if not isinstance(message, dict) or message.get('role') != 'user':
             continue
         if request_id and message.get('request_id') == request_id:
             count += 1
+            continue
+        if workflow and message.get('request_id'):
+            # Older transcripts can lack a marker, but a different marker rules out a match.
             continue
         msg_text = message.get('text')
         if text:
@@ -310,6 +314,10 @@ def count_matches(messages, text, image_ids=None, request_id=None):
         elif has_images and message.get('images'):
             count += 1
     return count
+
+
+def _is_workflow_row(row):
+    return row['request_id'].startswith('workflow_') or 'display_text' in row
 
 
 def format_public(row):
@@ -339,6 +347,7 @@ def format_public(row):
         'baselineMatches': int(row.get('baseline_matches') or 0),
         'createdAt': float(row.get('created_at') or 0.0),
         'updatedAt': float(row.get('updated_at') or 0.0),
+        **({'system_trigger': True, 'triggerKind': 'workflow'} if _is_workflow_row(row) else {}),
     }
 
 
@@ -582,7 +591,7 @@ def list_unlanded_by_session(*, for_recovery=False):
 
 
 def reconcile(session_id, messages, *, now=None):
-    """Auto-mark unlanded outbox rows as landed once their user message appears in `messages`."""
+    """Settle outbox rows once their transcript entry appears."""
     if not session_id or not messages:
         return 0
     rows = _unlanded_snapshot()[2].get(session_id)
@@ -591,7 +600,7 @@ def reconcile(session_id, messages, *, now=None):
     exact_ids = {
         m.get('request_id')
         for m in messages
-        if isinstance(m, dict) and m.get('role') == 'user'
+        if isinstance(m, dict) and (m.get('role') == 'user' or m.get('kind') == 'system_trigger')
         and isinstance(m.get('request_id'), str) and m.get('request_id')
     }
     to_land = []
@@ -605,7 +614,7 @@ def reconcile(session_id, messages, *, now=None):
         elif state in RECONCILABLE_STATES:
             raw_ids = _parse_json(row.get('image_ids_json'), [])
             image_ids = raw_ids if isinstance(raw_ids, list) else []
-            if exact or count_matches(messages, row['text'] or '', image_ids) > int(row['baseline_matches'] or 0):
+            if exact or count_matches(messages, row['text'] or '', image_ids, rid) > int(row['baseline_matches'] or 0):
                 to_land.append(rid)
     if not to_land:
         return 0

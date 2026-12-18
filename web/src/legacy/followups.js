@@ -104,7 +104,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
 function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===id&&typeof serverMessages!=='undefined'
   ?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null)}={}){
   const list=optimisticItems(id);
-  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions]));
+  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions,x.system_trigger,x.triggerKind]));
   const before=snap(list);
   const byId=new Map(list.map(x=>[x.requestId,x]));
   const retryingIds=new Set(list.filter(x=>x.state==='sending'&&x.retryOf).map(x=>x.retryOf));
@@ -116,15 +116,18 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
     if(action?.kind==='delete')continue;
     const text=action?.kind==='edit'&&action.until>0&&row.state==='queued'?action.text:row.text;
     // An older outbox response may arrive after the corresponding transcript.
-    if(['queued','sent','delivered'].includes(row.state)){
+    const systemTrigger=row.system_trigger===true||String(row.requestId).startsWith('workflow_');
+    if(systemTrigger||['queued','sent','delivered'].includes(row.state)){
       const matched=Number.isInteger(row.baselineCount)||Number.isInteger(row.baselineMatches)
         ?itemAppearsInMessages(row,knownMessages)
-        :knownMessages?.some(m=>m.role==='user'&&m.request_id===row.requestId);
+        :knownMessages?.some(m=>(m.role==='user'||m.kind==='system_trigger')&&m.request_id===row.requestId);
       if(matched)continue
     }
     serverIds.add(row.requestId);
     const existing=byId.get(row.requestId);
     if(existing){
+      if(row.system_trigger===true)existing.system_trigger=true;
+      existing.triggerKind=row.triggerKind;
       if(existing.state!=='sending'){
         existing.text=text??existing.text??'';
         existing.imageIds=Array.isArray(row.imageIds)?row.imageIds.slice():(existing.imageIds||[]);
@@ -147,6 +150,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       next.push(existing)
     }else{
       next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+        ...(row.system_trigger===true?{system_trigger:true}:{}),
+        ...(row.triggerKind?{triggerKind:row.triggerKind}:{}),
         ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
     }
   }
@@ -161,7 +166,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
     // An immediate POST can be accepted into the outbox before the host starts it.
     const accepted=['sent','delivered'].includes(item.state)||(item.state==='queued'&&item.willQueue===false);
     const appeared=accepted&&itemAppearsInMessages(item,knownMessages);
-    const superseded=accepted&&!appeared&&(item.fromServer||item.fromOutbox)&&acceptedOutboxWasSuperseded(id,item,knownMessages);
+    const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
+    const superseded=accepted&&!appeared&&!systemTrigger&&(item.fromServer||item.fromOutbox)&&acceptedOutboxWasSuperseded(id,item,knownMessages);
     const keepLocal=!superseded&&(item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(accepted&&!appeared)||(activeAnswered&&!appeared)||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId));
     if(keepLocal)next.push(item);else{
       if(appeared&&typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,knownMessages);
@@ -176,7 +182,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
 
 function itemAppearsInMessages(item,msgs){
   if(!Array.isArray(msgs)||!msgs.length)return false;
-  if(msgs.some(m=>m.role==='user'&&m.request_id&&m.request_id===item.requestId))return true;
+  if(msgs.some(m=>(m.role==='user'||m.kind==='system_trigger')&&m.request_id&&m.request_id===item.requestId))return true;
+  if(item.system_trigger===true||String(item.requestId||'').startsWith('workflow_'))return false;
   const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
   if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
   return msgs.slice(item.baselineCount||0).some(matches)
@@ -227,6 +234,7 @@ async function sendFollowup(item){
   if(item.retryFreshId){
     retried=true;
     if(!item.retryOf)item.retryOf=item.requestId;
+    if(String(item.requestId||'').startsWith('workflow_'))item.system_trigger=true;
     item.requestId=typeof newRequestId==='function'?newRequestId():item.requestId+'_r';
     item.retryFreshId=false;
     item.createdAt=Date.now()/1000;

@@ -36,8 +36,11 @@ function pruneOptimisticForSelected(id){
   let removed=false;
   for(let index=optimistic.length-1;index>=0;index--){
     const item=optimistic[index];
-    if(item.state==='failed')continue;
-    const appears=serverMessages.some(message=>message.role==='user'&&message.request_id&&message.request_id===item.requestId)||item.baselineMatches!==undefined&&landedCount(item)>item.baselineMatches||item.baselineMatches===undefined&&serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length)));
+    const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
+    if(item.state==='failed'&&!systemTrigger)continue;
+    const exact=serverMessages.some(message=>(message.role==='user'||message.kind==='system_trigger')&&message.request_id&&message.request_id===item.requestId);
+    const appears=exact||!systemTrigger&&(item.baselineMatches!==undefined?landedCount(item)>item.baselineMatches:
+      serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
     if(appears){
       if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,serverMessages);
       for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);

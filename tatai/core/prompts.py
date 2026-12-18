@@ -22,6 +22,18 @@ _REPLY_STYLE_RE = re.compile(
     rf'(?:\r?\n\r?\n)?{REPLY_STYLE_START}(?:(?!{REPLY_STYLE_START}).)*?{REPLY_STYLE_END}',
     re.DOTALL,
 )
+_REQUEST_PREFIX_RE = re.compile(
+    r'^\s*<session-board-request>[A-Za-z0-9_-]+</session-board-request>\s*',
+)
+_WATCH_ATTACHMENT_RE = re.compile(
+    r'(?:\r?\n\r?\n)?<tower-async-watch-(status|paused)>.*?</tower-async-watch-\1>',
+    re.DOTALL,
+)
+_TITLE_TRIGGER_TAGS = (
+    'tower-async-watch', 'tower-async-watch-status', 'tower-async-watch-paused', 'tower-schedule-run',
+)
+_TITLE_TRIGGER_START = re.compile(r'<(' + '|'.join(_TITLE_TRIGGER_TAGS) + r')(?=[\s>]|$)')
+_TITLE_TRIGGER_BLOCK = re.compile(_TITLE_TRIGGER_START.pattern + r'[^>]*>.*?</\1>', re.DOTALL)
 USER_REPLY_STYLE_RULE = (
     '对外回复纪律：用精简大白话先给结论再讲核心逻辑，能短勿长。'
     '默认不出现内部文件路径、行号、函数/类/字段名、提交哈希与 file:// 代码链接（覆盖宿主默认加链接规则）；'
@@ -156,14 +168,24 @@ def strip_reply_style(text):
 
 
 def _strip_prompt_blocks(text):
-    return strip_reply_style(strip_visual_guidance(strip_referenced_sessions_blocks(text)))
+    text = strip_reply_style(strip_visual_guidance(strip_referenced_sessions_blocks(text)))
+    return _REQUEST_PREFIX_RE.sub('', _WATCH_ATTACHMENT_RE.sub('', text), count=1)
+
+
+def _strip_transport_prefixes(text):
+    while True:
+        visible = _strip_worktree_prefixes(text)
+        if prefix := _REQUEST_PREFIX_RE.match(visible):
+            text = visible[prefix.end():]
+        else:
+            return visible
 
 
 def strip_prompt_prefixes(text):
     """Remove internal blocks and peel off the Worktree and desktop prefixes."""
-    text = _strip_worktree_prefixes(_strip_prompt_blocks(text))
+    text = _strip_transport_prefixes(_strip_prompt_blocks(text))
     if workspace := WORKSPACE_PREFIX_RE.match(text):
-        text = _strip_worktree_prefixes(text[workspace.end():])
+        text = _strip_transport_prefixes(text[workspace.end():])
     return text
 
 
@@ -171,6 +193,15 @@ def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
+    title = _TITLE_TRIGGER_BLOCK.sub('', title)
+    if incomplete := _TITLE_TRIGGER_START.search(title):
+        title = title[:incomplete.start()].rstrip()
+    prefix, marker, fragment = title.rpartition('<')
+    partial_tag = re.sub(r'(?:…|\.{3})$', '', fragment).rstrip()
+    if marker and partial_tag.startswith(('tower-async', 'tower-sch')) and any(
+        tag.startswith(partial_tag) for tag in _TITLE_TRIGGER_TAGS
+    ):
+        title = prefix.rstrip()
     has_reply_style = REPLY_STYLE_START in title
     if has_reply_style:
         title = strip_reply_style(title).partition(REPLY_STYLE_START)[0].rstrip()
@@ -284,7 +315,8 @@ def presented_prompt(content, *, keep_worktree_context=False):
             continue
         if text.startswith('请先理解并复述下面的用户需求') and opening in text and text.endswith(closing):
             text = text.split(opening, 1)[1][:-len(closing)]
-            text = (WORKSPACE_PREFIX_RE.sub('', text, count=1) if keep_worktree_context else strip_prompt_prefixes(text))
+            text = (WORKSPACE_PREFIX_RE.sub('', _strip_prompt_blocks(text), count=1)
+                    if keep_worktree_context else strip_prompt_prefixes(text))
             stage = 'preview'
             continue
         if text.startswith('请回答下面的用户新问题。') and quote_header in text and quote_separator in text:
@@ -294,7 +326,7 @@ def presented_prompt(content, *, keep_worktree_context=False):
             except (ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, dict) and parsed.get('role') in {'user', 'assistant'} and isinstance(parsed.get('text'), str):
-                text = question if keep_worktree_context else strip_prompt_prefixes(question)
+                text = _strip_prompt_blocks(question) if keep_worktree_context else strip_prompt_prefixes(question)
                 quote = quote or parsed
                 continue
         visible, board_images = _presented_image_prompt(text)

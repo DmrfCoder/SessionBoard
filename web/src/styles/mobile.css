@@ -118,6 +118,14 @@
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
   .process-details>summary.process-summary{padding:6px 11px;font-size:12px}
+  .system-trigger-summary{gap:5px;min-height:36px;padding:0 6px}
+  .system-trigger-icon{width:12px;height:12px}
+  .system-trigger-badge,.system-trigger-note-inline{padding-inline:4px}
+  .system-trigger-time,.system-trigger-send-state{max-width:24%}
+  .system-trigger-kv{grid-template-columns:minmax(0,1fr);row-gap:2px}
+  .system-trigger-kv dt:not(:first-child){margin-top:4px}
+  .system-trigger-raw>summary,.system-trigger-actions .copy-button,.system-trigger.is-pending button{min-height:36px}
+  .system-trigger-raw>summary{align-content:center}
   .process-entry{grid-template-columns:minmax(0,1fr);gap:2px}
   .process-list{margin-left:4px;padding-left:10px}
   .message-head{font-size:11.5px;margin-bottom:5px}

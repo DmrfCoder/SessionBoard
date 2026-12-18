@@ -16,7 +16,7 @@ import cli_continuations
 import observed_sessions
 import session_hosts
 
-from tatai.core import teams, worktree_guard
+from tatai.core import teams, turn_triggers, worktree_guard
 from tatai.core.board import board_archived
 from tatai.core.followup_state import single_model_task_view
 from tatai.core.prompts import clean_automatic_title, strip_prompt_prefixes
@@ -28,7 +28,7 @@ SEARCH_BUDGET_SECONDS = 2.5
 _CACHE_SESSIONS = 512
 _CACHE_TEXT_BUDGET = 16 * 1024 * 1024
 _ROLES = {'user', 'assistant'}
-_LEDGER_ROLES = {'user': 'user', 'role_reply': 'assistant'}
+_LEDGER_ROLES = {'user': 'user', 'role_reply': 'assistant', 'system_trigger': 'event'}
 _WORKTREE_TAGS = {
     worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1],
     worktree_guard.WORKTREE_STATUS_MARKER[1:-1],
@@ -115,11 +115,20 @@ class _Message(NamedTuple):
 def _index_message(message, *, raw_prompt=False):
     role = message.get('role')
     text = message.get('text')
-    deployment_event = role == 'event' and message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'}
-    if ((role not in _ROLES and not deployment_event) or not isinstance(text, str) or message.get('tool_only')
+    system_trigger = message.get('kind') == 'system_trigger' or message.get('entry_kind') == 'system_trigger'
+    if system_trigger:
+        role = 'event'
+        trigger = message.get('trigger') or {}
+        text = ' '.join(value for value in (trigger.get('summary'), trigger.get('user_note')) if isinstance(value, str))
+    public_event = system_trigger or (
+        role == 'event' and message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'}
+    )
+    if ((role not in _ROLES and not public_event) or not isinstance(text, str) or message.get('tool_only')
             or message.get('kind') in {'compaction', 'system', 'tool', 'tool_call', 'tool_result'}):
         return None
     if role == 'user':
+        if turn_triggers.is_legacy_system_trigger_text(text):
+            return None
         user_text = teams.sanitize_team_user_message(text)
         if user_text is None:
             return None
@@ -264,24 +273,37 @@ def _session_messages(board, task, cache, deadline):
             sources.append((target, target_task))
     native_sources = [(native_sid, *_native_reader(board, native_sid, native_task))
                       for native_sid, native_task in sources]
-    key = (sid, ledger_stamp, tuple((native_sid, stamp) for native_sid, _, stamp in native_sources))
+    key = (sid, ledger_stamp, turn_triggers.trigger_write_rev(),
+           tuple((native_sid, stamp) for native_sid, _, stamp in native_sources))
     cached = cache.get(key)
     if cached is not None:
         return cached
 
     entries = teams.list_ledger_entries(sid) if has_history else []
-    messages = []
+    ledger_rows = []
     for entry in entries:
         if time.monotonic() >= deadline:
             return ()
         role = _LEDGER_ROLES.get(entry['entry_kind'])
         if role is None:
             continue
-        imported = (entry.get('meta') or {}).get('single_model_message') or {}
-        message = _index_message({**imported, 'role': role, 'text': entry['text'],
-                                  'timestamp': imported.get('timestamp') or entry.get('created_at')},
-                                 raw_prompt=True)
-        if message is not None:
+        meta = entry.get('meta') or {}
+        imported = meta.get('single_model_message') or {}
+        if meta.get('gate_rework') and 'user_note' not in meta:
+            _, _, note = entry['text'].partition('\n我的补充要求：')
+            if note:
+                meta = {**meta, 'user_note': note}
+        ledger_rows.append({
+            **imported, 'entry_kind': entry['entry_kind'], 'role': role, 'text': entry['text'], 'team_meta': meta,
+            'request_id': meta.get('request_id') or imported.get('request_id'),
+            'trigger': meta.get('trigger') or imported.get('trigger'),
+            'timestamp': imported.get('timestamp') or entry.get('created_at'),
+        })
+    messages = []
+    for row in turn_triggers.project_system_trigger_messages(board, sid, ledger_rows):
+        if time.monotonic() >= deadline:
+            return ()
+        if (message := _index_message(row, raw_prompt=True)) is not None:
             messages.append(message)
     ledger_copies = Counter((m.role, m.text) for m in messages)
     baseline = state.get('single_model_baseline_count')
@@ -292,7 +314,7 @@ def _session_messages(board, task, cache, deadline):
         raw = get_adapter(stamp[0]).read_messages(reader, native_sid).get('messages') or ()
         if native_sid != sid and isinstance(baseline, int):
             raw = raw[baseline:]
-        for item in raw:
+        for item in turn_triggers.project_system_trigger_messages(board, native_sid, raw):
             if time.monotonic() >= deadline:
                 return ()
             message = _index_message(item)

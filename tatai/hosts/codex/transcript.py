@@ -13,6 +13,7 @@ from inline_images import capture_images
 
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
+from tatai.core.hook_protocol import extract_leading_request_id
 from tatai.core.prompts import (
     BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, REPLY_STYLE_START, SESSION_REFS_START,
     VISUAL_GUIDANCE_START, editable_prompt,
@@ -430,12 +431,14 @@ def _sync_codex_file_entry(board, cache_key, path):
                 continue
             delegation = delegated_prompt(payload)
             if delegation is not None:
+                request_id = extract_leading_request_id(delegation)
                 entry['turn_source'] = 'app'
                 entry['items'].append({
                     'kind': 'delegation',
                     'text': delegation,
                     'timestamp': record.get('timestamp'),
                     '_path': path,
+                    **({'request_id': request_id} if request_id else {}),
                 })
                 continue
             if payload.get('type') in {'function_call', 'custom_tool_call', 'web_search_call'}:
@@ -485,6 +488,7 @@ def _sync_codex_file_entry(board, cache_key, path):
             if role not in {'user', 'assistant'}:
                 continue
             content = message_text(payload)
+            request_id = None
             raw_images = []
             if role == 'user':
                 raw_texts = []
@@ -502,6 +506,9 @@ def _sync_codex_file_entry(board, cache_key, path):
                     entry['turn_source'] = 'cli'
                 elif content or raw_images:
                     entry['turn_source'] = entry.get('file_source') or 'app'
+                request_id = next((rid for text in raw_texts
+                                   if (rid := extract_leading_request_id(text))), None)
+                request_id = request_id or extract_leading_request_id(content)
             if content or raw_images:
                 raw_phase = payload.get('phase') if role == 'assistant' else None
                 item_dict = {
@@ -512,6 +519,7 @@ def _sync_codex_file_entry(board, cache_key, path):
                     'timestamp': record.get('timestamp'),
                     'raw_images': raw_images,
                     '_path': path,
+                    **({'request_id': request_id} if request_id else {}),
                 }
                 if role == 'assistant':
                     item_dict['reply_source'] = (
@@ -868,8 +876,11 @@ def _read_codex_transcript(board, session_id):
         for item in merged_items:
             message_index = len(formatted)
             if item.get('kind') == 'delegation':
-                refs = extract_referenced_sessions(item['text'])
-                (delegation, quote, stage, board_images) = presented_prompt(item['text'])
+                content = item['text']
+                if item.get('request_id'):
+                    content = content.replace(f"<session-board-request>{item['request_id']}</session-board-request>", '', 1).lstrip()
+                refs = extract_referenced_sessions(content)
+                (delegation, quote, stage, board_images) = presented_prompt(content)
                 if not delegation and not board_images:
                     continue
                 formatted.append({
@@ -882,6 +893,7 @@ def _read_codex_transcript(board, session_id):
                     'confirmation_stage': stage,
                     'from_board': True,
                     'via_cli': bool(item.get('via_cli')),
+                    **({'request_id': item['request_id']} if item.get('request_id') else {}),
                     **({'referenced_sessions': refs} if refs else {}),
                 })
                 continue
@@ -895,6 +907,8 @@ def _read_codex_transcript(board, session_id):
             (quote, stage) = (None, None)
             refs = []
             if role == 'user':
+                if item.get('request_id'):
+                    content = content.replace(f"<session-board-request>{item['request_id']}</session-board-request>", '', 1).lstrip()
                 refs = extract_referenced_sessions(content)
                 (content, quote, stage, board_images) = presented_prompt(content)
                 images.extend(board_images)
@@ -917,6 +931,8 @@ def _read_codex_transcript(board, session_id):
             }
             if tool_steps:
                 msg['tool_steps'] = tool_steps
+            if item.get('request_id'):
+                msg['request_id'] = item['request_id']
             if refs:
                 msg['referenced_sessions'] = refs
             if isinstance(item.get('_codex_turn_metrics'), dict):

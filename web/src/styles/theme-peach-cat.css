@@ -369,6 +369,21 @@ html[data-theme="peach-cat"] .message.process[data-stalled="1"] .process-details
   background: var(--peach-mac-lemon);
 }
 
+html[data-theme="peach-cat"] .message.system-trigger {
+  --trigger-bg: var(--peach-surface);
+  --trigger-border: color-mix(in srgb, var(--peach-ink) 28%, var(--peach-surface));
+  --trigger-badge-bg: var(--peach-mac-lav);
+}
+html[data-theme="peach-cat"] .system-trigger[data-trigger-kind="async_watch"] { --trigger-badge-bg: var(--peach-mac-sky); }
+html[data-theme="peach-cat"] .system-trigger:is([data-trigger-kind="schedule"], [data-trigger-kind="schedule_new"]) { --trigger-badge-bg: var(--peach-mac-mint); }
+html[data-theme="peach-cat"] .system-trigger[data-trigger-kind="post_deploy_continue"] { --trigger-badge-bg: var(--peach-mac-peach); }
+html[data-theme="peach-cat"] .system-trigger:is([data-trigger-kind="gate_rework"], [data-trigger-kind="async_review_fix"]) { --trigger-badge-bg: var(--peach-mac-lemon); }
+html[data-theme="peach-cat"] .system-trigger-badge {
+  background: var(--trigger-badge-bg);
+  color: var(--peach-ink);
+}
+html[data-theme="peach-cat"] .system-trigger-note-inline { background: var(--peach-pink-soft); }
+
 html[data-theme="peach-cat"] :is(.code-block-wrap, .markdown pre, .process-content pre) {
   background: var(--peach-code-bg);
   color: #FCECF4;

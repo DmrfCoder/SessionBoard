@@ -153,6 +153,7 @@ async function dismissOutbox(item){
 
 function optimisticNode(item){
   const section=document.createElement('section');
+  const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
   const isMuted=['failed','canceled','uncertain'].includes(item.state);
   const head=document.createElement('div');
   head.className='message-head';
@@ -162,11 +163,30 @@ function optimisticNode(item){
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
   const queuedForLater=item.state==='queued'&&(item.willQueue===true||(typeof queuedMessages!=='undefined'&&queuedMessages?.some(row=>row?.request_id===item.requestId)));
   const sendText=item.state==='creating'?(item.progress||'正在创建会话…'):item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
-  state.textContent=sendText;
-  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
+  state.textContent=systemTrigger?(sendText||uiText('conversation.systemTriggerPending','待发送')):sendText;
+  if(systemTrigger){
+    section.className='message system-trigger is-pending'+(isMuted?' is-muted':'');
+    section.dataset.kind='system_trigger';
+    const triggerTypes={async_watch:['systemTriggerWatch','异步守望'],schedule:['systemTriggerSchedule','定时任务'],schedule_new:['systemTriggerScheduleNew','定时新建会话'],post_deploy_continue:['systemTriggerDeploy','部署后续跑'],workflow:['systemTriggerWorkflow','工作流触发'],gate_rework:['systemTriggerRework','终验返修'],async_review_fix:['systemTriggerReviewFix','后台审查修复']};
+    const triggerKind=Object.hasOwn(triggerTypes,item.triggerKind)?item.triggerKind:'workflow';
+    section.dataset.triggerKind=triggerKind;
+    head.className='system-trigger-summary';
+    label.className='system-trigger-badge';
+    const [labelKey,labelFallback]=triggerTypes[triggerKind];
+    label.textContent=uiText('conversation.'+labelKey,labelFallback);
+    state.classList.add('system-trigger-send-state');
+    state.title=state.textContent;
+    const text=document.createElement('span');
+    text.className='system-trigger-summary-text';
+    text.textContent=item.text||'';
+    text.title=text.textContent;
+    head.append(label,text,state);
+  }else{
+    section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
+    head.append(label,state);
+  }
   if(item.state==='sending')section.setAttribute('aria-busy','true');
-  head.append(label,state);
-  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
+  if(!systemTrigger&&Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
     if(!Number.isNaN(d.getTime())){
       const time=typeof formatMessageTime==='function'?formatMessageTime(d.getTime()):
@@ -186,7 +206,7 @@ function optimisticNode(item){
     state.title='打开接手这条追问的新会话';
     state.addEventListener('click',()=>{navigateToTask(target,true);refresh()})
   }
-  if(item.state==='failed'){
+  if(!systemTrigger&&item.state==='failed'){
     const retry=document.createElement('button');
     retry.className='retry-button';
     retry.type='button';
@@ -206,6 +226,10 @@ function optimisticNode(item){
     dismiss.title=item.state==='uncertain'?'移除这条待核对记录':'从所有设备移除这条未执行的追问记录';
     dismiss.addEventListener('click',()=>dismissOutbox(item));
     head.append(dismiss)
+  }
+  if(systemTrigger){
+    section.append(head);
+    return section
   }
   const bubble=document.createElement('div');
   bubble.className='bubble markdown';

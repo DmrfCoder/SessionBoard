@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(1, str(ROOT / 'scripts'))
 
 from tatai import paths
-from tatai.core import permissions, schedule_engine as engine_mod, schedule_store as store
+from tatai.core import permissions, schedule_engine as engine_mod, schedule_store as store, turn_triggers
 from tatai.core.schedule_engine import ScheduleEngine
 
 
@@ -323,7 +323,13 @@ class ScheduleEngineTests(unittest.TestCase):
         transport.assert_called_once()
         self.assertTrue(sidecar.call_args.args[2]['raw_prompt'].endswith('</tower-schedule-run>'))
         self.assertEqual(sidecar.call_args.args[2]['transport'], 'app_sidecar')
-        self.assertEqual(outbox.call_count, 3)
+        outbox.assert_not_called()
+        for _, spec in self.dispatched:
+            rid = spec['request_id']
+            self.assertIn(f'<session-board-request>{rid}</session-board-request>', spec['prompt'])
+            self.assertEqual(turn_triggers.load_session_triggers('s-1', [rid])[rid], spec['system_trigger'])
+            self.assertEqual(spec['clean_prompt'], '分析本轮数据')
+        self.assertTrue(self.board.followups['s-1']['suppress_outbox'])
 
     def test_team_followup_waits_while_checkpoint_or_run_is_live(self):
         self.session()
@@ -341,14 +347,19 @@ class ScheduleEngineTests(unittest.TestCase):
         run = self.engine.trigger_now(self.job()['job_id'])
         self.assertTrue(self.dispatch_event.wait(2))
         self.assertTrue(starter.call_args.kwargs['require_idle'])
+        trigger = starter.call_args.kwargs['system_trigger']
+        self.assertEqual(trigger['kind'], 'schedule')
+        self.assertEqual(turn_triggers.load_session_triggers('s-1')[starter.call_args.kwargs['request_id']], trigger)
         team_state['status'] = 'paused_checkpoint'
         self.complete()
         self.assertEqual(self.engine._turn_result(SimpleNamespace(run=store.get_run(run['run_id']))), (None, True))
         self.use_patch(engine_mod.transcripts, 'read_transcript', Mock(return_value={'messages': [
-            {'role': 'user', 'request_id': starter.call_args.kwargs['request_id']},
+            turn_triggers.make_system_trigger_message(trigger, request_id='host-alias'),
             {'role': 'assistant', 'text': '阶段内容', 'team_meta': {'is_intermediate': True}},
             {'role': 'assistant', 'text': '编队最终总结'},
-            {'role': 'user', 'text': '另一轮'},
+            turn_triggers.make_system_trigger_message(
+                turn_triggers.build_schedule_trigger({'name': '另一轮'}, {'run_id': 'next-run'}, prompt='后续任务'),
+            ),
             {'role': 'assistant', 'text': '另一轮总结'},
         ]}))
         team_state['status'] = 'idle'
@@ -389,6 +400,12 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual(launches[0]['folderPath'], str(self.data))
         self.assertEqual(launches[0]['referenced_sessions'], refs)
         self.assertEqual((launches[0]['model'], launches[0]['effort']), ('test', 'high'))
+        rid = store.get_run(run['run_id'])['request_id']
+        self.assertEqual(launches[0]['client_request_id'], rid)
+        self.assertIn(f'<session-board-request>{rid}</session-board-request>', launches[0]['prompt'])
+        trigger = turn_triggers.load_session_triggers('s-1')[rid]
+        self.assertEqual((trigger['kind'], trigger['prompt'], trigger['show_preview']), ('schedule_new', '开始', True))
+        self.assertEqual(turn_triggers.load_session_triggers('', [rid]), {})
         self.complete()
         self.assertEqual(self.settled(run)['summary'], '新建结果')
 
@@ -413,6 +430,73 @@ class ScheduleEngineTests(unittest.TestCase):
         self.complete()
         final = self.settled(run)
         self.assertEqual((final['status'], final['summary']), ('succeeded', '回传已绑定'))
+
+    def test_new_antigravity_session_binds_both_launch_request_ids(self):
+        launch_id = '11111111-2222-4333-8444-555555555555'
+        request_id, sidecar_id = 'launch_' + launch_id, 'launch_' + launch_id.replace('-', '')
+        launch = Mock(reservation_id=launch_id)
+
+        def create(_handler):
+            self.assertEqual(set(turn_triggers.load_session_triggers('', [request_id, sidecar_id])),
+                             {request_id, sidecar_id})
+            self.session(provider='antigravity', launch_id=launch_id, status='running')
+            with self.board.lock:
+                self.board.followups['s-1'] = {
+                    'client_request_id': sidecar_id, 'status': 'running', 'bridge': SimpleNamespace(latest_text='回传'),
+                }
+            return 201, {'threadId': 's-1'}
+
+        launch.run.side_effect = create
+        self.use_patch(engine_mod, 'WorktreeLaunch', Mock(return_value=launch))
+        new = self.make_engine(session_launcher=lambda _board: SimpleNamespace())
+        job = self.job(target_kind='new_session', target_config={
+            'host': 'antigravity', 'cwd': str(self.data), 'prompt': '开始',
+        })
+        run = new.trigger_now(job['job_id'])
+        self.until(lambda: store.get_run(run['run_id'])['target_session_id'])
+        self.assertEqual(set(turn_triggers.load_session_triggers('s-1')), {request_id, sidecar_id})
+        self.assertEqual(store.get_run(run['run_id'])['request_id'], sidecar_id)
+        self.complete()
+        self.assertEqual(self.settled(run)['summary'], '回传')
+
+    def test_new_team_launch_projects_its_independently_allocated_first_turn(self):
+        launch_id = '11111111-2222-4333-8444-555555555555'
+        team_request_id = 'team_req_initial'
+        launch = Mock(reservation_id=launch_id)
+
+        def create(_handler):
+            self.session(launch_id, is_team_root=True, status='running')
+            engine_mod.teams.enable_team_session(launch_id, {
+                'id': 'schedule-team', 'mode': 'dynamic',
+                'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}],
+            }, virtual_root=True)
+            engine_mod.teams.append_ledger_entry(
+                launch_id, 'user', launch.payload['prompt'], meta={'request_id': team_request_id},
+            )
+            with self.board.lock:
+                self.board.followups[launch_id] = {
+                    'client_request_id': team_request_id, 'status': 'running', 'team_turn': True,
+                    'bridge': SimpleNamespace(latest_text='首轮结果'),
+                }
+            return 201, {'threadId': launch_id}
+
+        launch.run.side_effect = create
+        self.use_patch(engine_mod, 'WorktreeLaunch', Mock(return_value=launch))
+        new = self.make_engine(session_launcher=lambda _board: SimpleNamespace())
+        self.use_patch(engine_mod.teams, 'load_catalog', Mock(return_value={
+            'presets': [{'id': 'schedule-team', 'roles': []}],
+        }))
+        job = self.job(target_kind='new_session', target_config={
+            'host': 'codex', 'cwd': str(self.data), 'prompt': '检查巡检报告', 'team_id': 'schedule-team',
+        })
+        run = new.trigger_now(job['job_id'])
+        self.until(lambda: store.get_run(run['run_id'])['target_session_id'])
+        self.assertEqual(store.get_run(run['run_id'])['request_id'], team_request_id)
+        event, = engine_mod.transcripts.read_transcript(self.board, launch_id)['messages']
+        self.assertEqual((event['role'], event['trigger']['kind']), ('event', 'schedule_new'))
+        self.assertEqual(event['trigger']['prompt'], '检查巡检报告')
+        self.complete(launch_id)
+        self.assertEqual(self.settled(run)['summary'], '首轮结果')
 
     def test_restarts_reattach_live_turn_and_settle_orphan_or_persisted_reply(self):
         live_job = self.job()
@@ -757,10 +841,48 @@ class ScheduleEngineTests(unittest.TestCase):
         for label in ('TQS-42', 'result.csv', '复用结果', '两路查询', job['root_run_id'],
                       '严禁重复提交已有外部作业', 'parent_job_id="parent-job"', 'job_kind="async_watch"'):
             self.assertIn(label, prompt)
+        spec = self.dispatched[0][1]
+        trigger = turn_triggers.load_session_triggers('s-1')[spec['request_id']]
+        self.assertEqual((trigger['kind'], trigger['prompt']), ('async_watch', spec['clean_prompt']))
+        self.assertNotIn('<tower-async-watch>', spec['clean_prompt'])
+        self.assertNotIn('<tower-schedule-run', trigger['prompt'])
+        self.assertEqual(self.observe_context()[1], trigger['raw_context'])
         self.complete()
         self.assertEqual(self.settled(second)['watch_trigger'], 'ready')
         with self.assertRaises(store.ScheduleValidationError):
             self.engine.trigger_now(jid)
+
+    def test_watch_dispatches_full_model_prompt_but_writes_only_structured_team_trigger(self):
+        sid = 's-1'
+        self.session(sid, is_team_root=True)
+        engine_mod.teams.is_team_session.return_value = True
+        engine_mod.teams.enable_team_session(sid, {
+            'id': 'watch-team', 'mode': 'dynamic',
+            'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}],
+        }, virtual_root=True)
+        job = self.job(job_kind='async_watch', watch_meta={'external_ids': ['external-31']})
+        run = store.create_manual_run(job['job_id'], now=self.wall)
+        job = store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
+        entry = engine_mod._Execution(job, store.get_run(run['run_id']))
+        orch = engine_mod.team_orchestrator
+        self.addCleanup(orch._active_runs.pop, sid, None)
+        self.addCleanup(orch._active_stop_events.pop, sid, None)
+        with (
+            patch.object(orch, 'start_team_turn', wraps=orch.start_team_turn) as start,
+            patch.object(orch.threading, 'Thread'),
+            patch.object(self.engine, '_await_turn', return_value={'status': 'succeeded'}),
+        ):
+            self.engine._watch_callback(entry)
+        options = start.call_args.kwargs
+        self.assertIn('<tower-async-watch>', options['prompt'])
+        self.assertIn('"external_ids": ["external-31"]', options['prompt'])
+        self.assertIn('严禁重复提交已有外部作业', options['prompt'])
+        self.assertIn('<tower-schedule-run ', options['prompt'])
+        self.assertEqual(options['display_text'], '分析本轮数据')
+        ledger, = engine_mod.teams.list_ledger_entries(sid)
+        self.assertEqual(ledger['entry_kind'], 'system_trigger')
+        self.assertEqual(ledger['meta']['trigger'], options['system_trigger'])
+        self.assertEqual(turn_triggers.load_session_triggers(sid)[options['request_id']], options['system_trigger'])
 
     def test_expired_watch_wakes_once_even_when_misfire_policy_would_skip(self):
         self.session()

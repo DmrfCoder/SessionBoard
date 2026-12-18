@@ -337,6 +337,54 @@
 .message.process .message-head{display:none}
 .final-only-mode .message.process:not([data-live="1"]){display:none}
 
+.message.system-trigger{align-self:stretch;width:100%;max-width:100%;--trigger-tone:var(--text-secondary);--trigger-bg:var(--bg-canvas);--trigger-border:var(--border-subtle)}
+.system-trigger[data-trigger-kind="async_watch"]{--trigger-tone:#306481}
+.system-trigger:is([data-trigger-kind="schedule"],[data-trigger-kind="schedule_new"]){--trigger-tone:#35705e}
+.system-trigger[data-trigger-kind="post_deploy_continue"]{--trigger-tone:#4d6197}
+.system-trigger[data-trigger-kind="workflow"]{--trigger-tone:#6f5686}
+.system-trigger:is([data-trigger-kind="gate_rework"],[data-trigger-kind="async_review_fix"]){--trigger-tone:#876030}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="peach-cat"]) .message.system-trigger{--trigger-tone:#b6becb}
+  html:not([data-theme="peach-cat"]) .message.system-trigger[data-trigger-kind="async_watch"]{--trigger-tone:#83bddc}
+  html:not([data-theme="peach-cat"]) .message.system-trigger:is([data-trigger-kind="schedule"],[data-trigger-kind="schedule_new"]){--trigger-tone:#87c6ae}
+  html:not([data-theme="peach-cat"]) .message.system-trigger[data-trigger-kind="post_deploy_continue"]{--trigger-tone:#a4b7ef}
+  html:not([data-theme="peach-cat"]) .message.system-trigger[data-trigger-kind="workflow"]{--trigger-tone:#c6a6df}
+  html:not([data-theme="peach-cat"]) .message.system-trigger:is([data-trigger-kind="gate_rework"],[data-trigger-kind="async_review_fix"]){--trigger-tone:#dbb482}
+}
+.system-trigger-details,.system-trigger-raw{min-width:0;max-width:100%}
+.system-trigger-summary{display:flex;align-items:center;gap:7px;min-width:0;min-height:30px;padding:3px 9px;border:1px solid var(--trigger-border);border-radius:9px;background:var(--trigger-bg);color:var(--text-secondary);font-size:12px;line-height:1.35;list-style:none}
+summary.system-trigger-summary,.system-trigger-raw>summary{cursor:pointer}
+summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{background:var(--bg-hover)}
+.system-trigger-summary::-webkit-details-marker{display:none}
+.system-trigger-summary::marker{content:""}
+.system-trigger-icon{flex:none;width:14px;height:14px;fill:none;stroke:var(--trigger-tone);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.system-trigger-badge,.system-trigger-note-inline{padding:1px 6px;border-radius:5px;font-size:11px;font-weight:630}
+.system-trigger-badge{flex:0 1 auto;max-width:34%;color:var(--trigger-tone);background:color-mix(in srgb,var(--trigger-tone) 9%,var(--bg-surface))}
+.system-trigger-summary-text{flex:1}
+.system-trigger :is(.system-trigger-badge,.system-trigger-summary-text,.system-trigger-note-inline,.system-trigger-time,.system-trigger-send-state){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.system-trigger-note-inline{flex:0 1 auto;max-width:42%;background:var(--bg-muted);color:var(--text-primary)}
+.system-trigger-time,.system-trigger-chev,.system-trigger-send-state{color:var(--text-tertiary);font-size:11px}
+.system-trigger-time{max-width:30%;font-variant-numeric:tabular-nums}
+.system-trigger-send-state{max-width:36%}
+.system-trigger-chev{display:inline-flex;flex:none;align-items:center;gap:5px;margin-left:2px;white-space:nowrap}
+.system-trigger-chev::after{content:"";width:5px;height:5px;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(-45deg);transition:transform .12s ease}
+.system-trigger-details[open]>.system-trigger-summary .system-trigger-chev::after{transform:translateY(-1px) rotate(45deg)}
+.system-trigger-details[open]>.system-trigger-summary .system-trigger-chev-label{visibility:hidden}
+.system-trigger-body{display:grid;gap:9px;min-width:0;margin-top:4px;padding:9px 11px;border:1px solid var(--trigger-border);border-radius:9px;background:var(--trigger-bg);color:var(--text-secondary);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.system-trigger-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;color:var(--text-tertiary)}
+.system-trigger-actions .copy-button{flex:none;min-height:26px;margin-left:auto;padding:2px 7px;border:1px solid var(--trigger-border);border-radius:5px;background:var(--bg-surface);color:var(--text-secondary);font-size:11px;cursor:pointer}
+.system-trigger-actions .copy-button:hover{background:var(--bg-hover)}
+.system-trigger-user-note{padding:6px 8px;border-left:2px solid var(--trigger-tone);border-radius:4px;background:var(--bg-muted);color:var(--text-primary)}
+.system-trigger-user-note div,.system-trigger-kv dd{white-space:pre-wrap}
+.system-trigger-kv{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);gap:3px 12px;margin:0}
+.system-trigger-kv dt{color:var(--text-tertiary);min-width:0;max-width:160px}
+.system-trigger-kv dd{min-width:0;margin:0}
+.system-trigger-prompt-label{color:var(--text-primary);margin-bottom:-5px}
+.system-trigger-body pre{min-width:0;max-height:220px;margin:0;padding:8px 9px;overflow:auto;border:1px solid var(--trigger-border);border-radius:6px;background:var(--bg-surface);color:var(--text-secondary);font:11.5px/1.5 var(--font-mono,monospace);white-space:pre-wrap;overflow-wrap:anywhere}
+.system-trigger-raw>summary{width:fit-content;max-width:100%;padding:2px 4px;border-radius:4px;color:var(--text-secondary)}
+.system-trigger-raw .system-trigger-actions{margin:3px 0}
+.system-trigger.is-pending .system-trigger-summary{border-style:dashed}
+
 .message-head{display:flex;align-items:center;flex-wrap:wrap;gap:5px 7px;color:var(--text-tertiary);font-size:12px;margin-bottom:6px}
 .message-head strong{color:var(--text-primary);font-weight:640;flex-shrink:0;white-space:nowrap}
 .message-head .quote-button{border:0;background:none;color:var(--text-tertiary);font-size:11.5px;padding:1px 4px;border-radius:4px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease,background .12s ease}
@@ -1034,6 +1082,14 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
   .process-details>summary.process-summary{padding:6px 11px;font-size:12px}
+  .system-trigger-summary{gap:5px;min-height:36px;padding:0 6px}
+  .system-trigger-icon{width:12px;height:12px}
+  .system-trigger-badge,.system-trigger-note-inline{padding-inline:4px}
+  .system-trigger-time,.system-trigger-send-state{max-width:24%}
+  .system-trigger-kv{grid-template-columns:minmax(0,1fr);row-gap:2px}
+  .system-trigger-kv dt:not(:first-child){margin-top:4px}
+  .system-trigger-raw>summary,.system-trigger-actions .copy-button,.system-trigger.is-pending button{min-height:36px}
+  .system-trigger-raw>summary{align-content:center}
   .process-entry{grid-template-columns:minmax(0,1fr);gap:2px}
   .process-list{margin-left:4px;padding-left:10px}
   .message-head{font-size:11.5px;margin-bottom:5px}
@@ -4318,6 +4374,21 @@ html[data-theme="peach-cat"] :is(
 html[data-theme="peach-cat"] .message.process[data-stalled="1"] .process-details > summary.process-summary {
   background: var(--peach-mac-lemon);
 }
+
+html[data-theme="peach-cat"] .message.system-trigger {
+  --trigger-bg: var(--peach-surface);
+  --trigger-border: color-mix(in srgb, var(--peach-ink) 28%, var(--peach-surface));
+  --trigger-badge-bg: var(--peach-mac-lav);
+}
+html[data-theme="peach-cat"] .system-trigger[data-trigger-kind="async_watch"] { --trigger-badge-bg: var(--peach-mac-sky); }
+html[data-theme="peach-cat"] .system-trigger:is([data-trigger-kind="schedule"], [data-trigger-kind="schedule_new"]) { --trigger-badge-bg: var(--peach-mac-mint); }
+html[data-theme="peach-cat"] .system-trigger[data-trigger-kind="post_deploy_continue"] { --trigger-badge-bg: var(--peach-mac-peach); }
+html[data-theme="peach-cat"] .system-trigger:is([data-trigger-kind="gate_rework"], [data-trigger-kind="async_review_fix"]) { --trigger-badge-bg: var(--peach-mac-lemon); }
+html[data-theme="peach-cat"] .system-trigger-badge {
+  background: var(--trigger-badge-bg);
+  color: var(--peach-ink);
+}
+html[data-theme="peach-cat"] .system-trigger-note-inline { background: var(--peach-pink-soft); }
 
 html[data-theme="peach-cat"] :is(.code-block-wrap, .markdown pre, .process-content pre) {
   background: var(--peach-code-bg);
@@ -10610,6 +10681,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       confirmationQuestion: "问",
       confirmationAnswer: "答",
       questionPrompt: "待确认说明",
+      systemTriggerLabel: "系统触发",
+      systemTriggerWatch: "异步守望",
+      systemTriggerSchedule: "定时任务",
+      systemTriggerScheduleNew: "定时新建会话",
+      systemTriggerDeploy: "部署后续跑",
+      systemTriggerWorkflow: "工作流触发",
+      systemTriggerRework: "终验返修",
+      systemTriggerReviewFix: "后台审查修复",
+      systemTriggerNoteInline: "备注：{note}",
+      systemTriggerDetails: "详情",
+      systemTriggerDescription: "Tower 自动触发了这一轮。",
+      systemTriggerUserNote: "补充备注",
+      systemTriggerTaskPrompt: "任务指令",
+      systemTriggerResumePrompt: "续跑指令",
+      systemTriggerRaw: "原始状态数据",
+      systemTriggerCopyRaw: "复制原始状态数据",
+      systemTriggerPending: "待发送",
       processLog: "过程记录",
       finalReply: "最终回复",
       processSummary: "过程记录 · 点击展开或收起",
@@ -10877,6 +10965,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/i18n/en-US.js
   var EN_US = {
+    common: {
+      copied: "Copied",
+      copyFailed: "Copy failed"
+    },
     schedules: {
       title: "Schedules",
       sessionEntry: "Schedule a reminder for this session",
@@ -11054,7 +11146,27 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       confirmationFeishu: "Feishu",
       confirmationQuestion: "Q",
       confirmationAnswer: "A",
-      questionPrompt: "Confirmation requested"
+      questionPrompt: "Confirmation requested",
+      copyMessage: "Copy",
+      copyMessageTitle: "Copy the message text",
+      copyMessageAria: "Copy message",
+      systemTriggerLabel: "System trigger",
+      systemTriggerWatch: "Async watch",
+      systemTriggerSchedule: "Scheduled task",
+      systemTriggerScheduleNew: "Scheduled new session",
+      systemTriggerDeploy: "Post-deploy continuation",
+      systemTriggerWorkflow: "Workflow trigger",
+      systemTriggerRework: "Review rework",
+      systemTriggerReviewFix: "Background review fix",
+      systemTriggerNoteInline: "Note: {note}",
+      systemTriggerDetails: "Details",
+      systemTriggerDescription: "Tower triggered this turn automatically.",
+      systemTriggerUserNote: "Additional note",
+      systemTriggerTaskPrompt: "Task instructions",
+      systemTriggerResumePrompt: "Continuation instructions",
+      systemTriggerRaw: "Raw state data",
+      systemTriggerCopyRaw: "Copy raw state data",
+      systemTriggerPending: "Pending"
     },
     codeBlock: {
       htmlVisualTitle: "Interactive HTML diagram",
@@ -22771,7 +22883,7 @@ function normalizeEpochMs(val){
 function selectedTurnMetrics(task){
   if(!task||typeof selected==='undefined'||selected!==task.session_id)return null;
   const history=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
-  const latestTurnMessage=history.findLast(m=>(m?.role==='user'||m?.role==='assistant')&&
+  const latestTurnMessage=history.findLast(m=>(m?.role==='user'||m?.role==='assistant'||m?.kind==='system_trigger')&&
     m.kind!=='user_confirmation'&&m.team_meta?.kind!=='user_confirmation'&&m.kind!=='compaction');
   if(task.worktree_conflict_running!==true&&latestTurnMessage?.worktree_conflict_child!==true&&
     typeof currentTurnMetrics!=='undefined'&&currentTurnMetrics&&typeof currentTurnMetrics==='object')return currentTurnMetrics;
@@ -22779,7 +22891,7 @@ function selectedTurnMetrics(task){
     const m=history[i];
     if(m?.worktree_conflict_child===true||m?.kind==='user_confirmation'||m?.team_meta?.kind==='user_confirmation')continue;
     if(m?.role==='assistant'&&m.turn_metrics&&typeof m.turn_metrics==='object')return m.turn_metrics;
-    if(m?.role==='user')break
+    if(m?.role==='user'||m?.kind==='system_trigger')break
   }
   return null
 }
@@ -22791,21 +22903,14 @@ function liveTurnStartMs(task,liveMetrics){
       normalizeEpochMs(handoff?.request_at)||normalizeEpochMs(handoff?.at)
   }
   const m=liveMetrics||selectedTurnMetrics(task);
-  const fromMetrics=normalizeEpochMs(m?.started_at);
-  if(fromMetrics>0)return fromMetrics;
-  const fromTurn=normalizeEpochMs(task?.turn_started_at);
-  if(fromTurn>0)return fromTurn;
-  const fromPrompt=normalizeEpochMs(task?.prompt_at);
-  if(fromPrompt>0)return fromPrompt;
-  if(task&&typeof selected!=='undefined'&&selected===task.session_id&&typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
-    for(let i=serverMessages.length-1;i>=0;i--){
-      if(serverMessages[i]?.role==='user'&&serverMessages[i].worktree_conflict_child!==true){
-        const ums=normalizeEpochMs(serverMessages[i]?.timestamp);
-        if(ums>0)return ums;
-        break
-      }
-    }
-  }
+  const boundary=task&&typeof selected!=='undefined'&&selected===task.session_id&&
+    typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)
+    ?serverMessages.findLast(item=>(item?.role==='user'||item?.kind==='system_trigger')&&item.worktree_conflict_child!==true):null;
+  const boundaryMs=normalizeEpochMs(boundary?.timestamp);
+  const start=normalizeEpochMs(m?.started_at)||normalizeEpochMs(task?.turn_started_at);
+  if(boundary?.kind==='system_trigger'&&boundaryMs>0)return Math.max(start,boundaryMs);
+  const fallback=start||normalizeEpochMs(task?.prompt_at)||boundaryMs;
+  if(fallback>0)return fallback;
   if(typeof followup!=='undefined'&&followup&&['starting','running'].includes(followup.status)){
     const fms=normalizeEpochMs(followup.submitted_at);
     if(fms>0)return fms
@@ -27199,7 +27304,8 @@ function resolvedTeamGateFromMessages(task) {
     const message = serverMessages[i];
     const meta = message.team_meta;
     const kind = meta?.kind || message.kind;
-    if (kind === 'mode_divider' || (message.role === 'user' && kind !== 'user_confirmation')) break;
+    if (kind === 'mode_divider' || message.kind === 'system_trigger' ||
+        (message.role === 'user' && kind !== 'user_confirmation')) break;
     if (kind !== 'gate') continue;
     const verdict = meta?.gate_verdict ?? message.gate_verdict;
     const round = meta?.round ?? message.round;
@@ -27452,15 +27558,14 @@ function buildTeamFlowModel(task, msgs) {
   const roleById = new Map(allRoles.map((r) => [r.id, r]));
   const list = Array.isArray(msgs) ? msgs : [];
 
-  // Scope flow diagram to the latest turn (from the last user message onward)
-  let lastUserIdx = -1;
+  // Scope the flow diagram to the latest turn.
+  let turnStart = 0;
   for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i]?.role === 'user') {
-      lastUserIdx = i;
+    if (list[i]?.role === 'user' || list[i]?.kind === 'system_trigger') {
+      turnStart = i + 1;
       break;
     }
   }
-  const turnStart = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
   let planStages = null;
   const executed = [];
   let pendingHandoff = null;
@@ -31710,7 +31815,8 @@ function trailingTranscriptSystemError(msgs){
 
 function didFollowupPromptLand(f,msgs){
   if(!f||!Array.isArray(msgs)||!msgs.length)return false;
-  if(f.client_request_id&&msgs.some(m=>m?.role==='user'&&m.request_id&&m.request_id===f.client_request_id))return true;
+  if(f.client_request_id&&msgs.some(m=>(m?.role==='user'||m?.kind==='system_trigger')&&m.request_id===f.client_request_id))return true;
+  if(f.suppress_outbox===true)return false;
   let lastUserIdx=-1;
   for(let i=msgs.length-1;i>=0;i--){
     if(msgs[i]?.role==='user'){lastUserIdx=i;break}
@@ -31771,8 +31877,9 @@ function retryableTurnError(task){
 
   if(activeFollowup?.status==='failed'){
     if(activeFollowup.stopped||activeFollowup.delivery_uncertain)return null;
-    const matchedOpt=(activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
-      ||optList.slice().reverse().find(x=>x.state==='failed'&&Array.isArray(x.photos)&&x.photos.length);
+    const suppressed=activeFollowup.suppress_outbox===true;
+    const matchedOpt=!suppressed&&((activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
+      ||optList.slice().reverse().find(x=>x.state==='failed'&&Array.isArray(x.photos)&&x.photos.length));
     if(matchedOpt){
       return {source:'optimistic',mode:'resend',error:activeFollowup.error||matchedOpt.error||'发送失败',optimisticItem:matchedOpt}
     }
@@ -31780,7 +31887,7 @@ function retryableTurnError(task){
     const landed=didFollowupPromptLand(activeFollowup,msgs);
     const origPrompt=typeof activeFollowup.original_prompt==='string'?activeFollowup.original_prompt.trim():'';
     const origImageIds=Array.isArray(activeFollowup.image_ids)?activeFollowup.image_ids.filter(x=>typeof x==='string'&&x):[];
-    if(!landed&&(origPrompt||origImageIds.length)){
+    if(!suppressed&&!landed&&(origPrompt||origImageIds.length)){
       return {
         source:'followup_unlanded',
         mode:'resend',
@@ -33896,7 +34003,114 @@ function worktreeConflictTriggerNode(item){
   return note
 }
 
+const systemTriggerTypes={
+  async_watch:['systemTriggerWatch','异步守望','M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
+  schedule:['systemTriggerSchedule','定时任务','M12 7v5l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z'],
+  schedule_new:['systemTriggerScheduleNew','定时新建会话','M12 7v5l3 2M19 15v6m-3-3h6m-1-6a9 9 0 1 0-9 9h1'],
+  post_deploy_continue:['systemTriggerDeploy','部署后续跑','M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5'],
+  workflow:['systemTriggerWorkflow','工作流触发','M6 3v11m12-7a7 7 0 0 1-7 7H9m0 3a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm12-13a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z'],
+  gate_rework:['systemTriggerRework','终验返修','M14 6l4 4 3-3a6 6 0 0 1-8 7l-6.5 6.5a2.1 2.1 0 0 1-3-3L10 11a6 6 0 0 1 7-8Z'],
+  async_review_fix:['systemTriggerReviewFix','后台审查修复','M14 6l4 4 3-3a6 6 0 0 1-8 7l-6.5 6.5a2.1 2.1 0 0 1-3-3L10 11a6 6 0 0 1 7-8Z'],
+};
+
+function systemTriggerNode(item,msgKey){
+  const trigger=item.trigger||{};
+  const kind=trigger.kind||'';
+  const knownType=Object.hasOwn(systemTriggerTypes,kind);
+  const [labelKey,labelFallback,iconPath]=knownType?systemTriggerTypes[kind]:['systemTriggerLabel',trigger.label||'系统触发','M13 2 4 14h7l-1 8 10-12h-8Z'];
+  const label=uiText('conversation.'+labelKey,labelFallback);
+  const summaryText=trigger.summary||item.text||label;
+  const note=trigger.user_note;
+  const sid=typeof selected!=='undefined'?selected:'',foldKey=(sid||'')+':systrig:'+(item.request_id||msgKey);
+  const part=(tag,cls,text)=>{
+    const node=document.createElement(tag);
+    node.className=cls;
+    if(text!==undefined)node.textContent=text;
+    return node
+  };
+  const section=part('section','message system-trigger');
+  section.dataset.kind='system_trigger';
+  section.dataset.triggerKind=kind;
+  const details=part('details','system-trigger-details');
+  details.open=readFoldExpanded(foldKey)===true;
+  details.dataset.foldKey=foldKey;
+  details.addEventListener('toggle',()=>writeFoldExpanded(foldKey,details.open));
+  const summary=part('summary','system-trigger-summary');
+  const svgNS='http://www.w3.org/2000/svg';
+  const icon=document.createElementNS(svgNS,'svg');
+  icon.setAttribute('class','system-trigger-icon');
+  icon.setAttribute('viewBox','0 0 24 24');
+  icon.setAttribute('aria-hidden','true');
+  const path=document.createElementNS(svgNS,'path');
+  path.setAttribute('d',iconPath);
+  icon.append(path);
+  const badge=part('span','system-trigger-badge',label);
+  badge.title=label;
+  const headline=part('span','system-trigger-summary-text',summaryText);
+  headline.title=summaryText;
+  summary.append(icon,badge,headline);
+  if(note){
+    const noteText=uiText('conversation.systemTriggerNoteInline','备注：{note}',{note});
+    const inline=part('span','system-trigger-note-inline',noteText);
+    inline.title=noteText;
+    summary.append(inline)
+  }
+  const time=formatMessageTime(item.timestamp);
+  if(time){
+    const when=part('time','system-trigger-time',time);
+    when.title=time;
+    const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(item.timestamp):0;
+    if(ms)when.dateTime=new Date(ms).toISOString();
+    summary.append(when)
+  }
+  const chev=part('span','system-trigger-chev');
+  chev.setAttribute('aria-hidden','true');
+  chev.append(part('span','system-trigger-chev-label',uiText('conversation.systemTriggerDetails','详情')));
+  summary.append(chev);
+
+  const body=part('div','system-trigger-body');
+  const actions=part('div','system-trigger-actions');
+  actions.append(part('span','',uiText('conversation.systemTriggerDescription','Tower 自动触发了这一轮。')),
+    copyButton({text:trigger.prompt||summaryText}));
+  body.append(actions);
+  if(note){
+    const noteBlock=part('div','system-trigger-user-note');
+    noteBlock.append(part('strong','',uiText('conversation.systemTriggerUserNote','补充备注')),part('div','',note));
+    body.append(noteBlock)
+  }
+  if(Array.isArray(trigger.details)&&trigger.details.length){
+    const fields=part('dl','system-trigger-kv');
+    for(const field of trigger.details){
+      fields.append(part('dt','',field.label),part('dd','',field.value))
+    }
+    body.append(fields)
+  }
+  if(trigger.prompt){
+    const heading=kind==='workflow'||kind==='schedule_new'
+      ?uiText('conversation.systemTriggerTaskPrompt','任务指令')
+      :uiText('conversation.systemTriggerResumePrompt','续跑指令');
+    body.append(part('strong','system-trigger-prompt-label',heading),part('pre','system-trigger-prompt',trigger.prompt))
+  }
+  const raw=trigger.raw_context;
+  const rawText=typeof raw==='string'?raw:raw&&typeof raw==='object'&&Object.keys(raw).length?JSON.stringify(raw,null,2):'';
+  if(rawText){
+    const rawDetails=part('details','system-trigger-raw');
+    const rawLabel=uiText('conversation.systemTriggerRaw','原始状态数据');
+    const copyRaw=copyButton({text:rawText});
+    copyRaw.title=uiText('conversation.systemTriggerCopyRaw','复制原始状态数据');
+    copyRaw.setAttribute('aria-label',copyRaw.title);
+    const rawActions=part('div','system-trigger-actions');
+    rawActions.append(copyRaw);
+    rawDetails.append(part('summary','',rawLabel),rawActions,part('pre','',rawText));
+    body.append(rawDetails)
+  }
+  details.append(summary,body);
+  section.append(details);
+  return section
+}
+
 function messageNode(item,msgKey='',renderContext=null){
+  if(item.role==='event'&&item.kind==='system_trigger')return systemTriggerNode(item,msgKey);
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
   if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
@@ -35379,6 +35593,7 @@ async function dismissOutbox(item){
 
 function optimisticNode(item){
   const section=document.createElement('section');
+  const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
   const isMuted=['failed','canceled','uncertain'].includes(item.state);
   const head=document.createElement('div');
   head.className='message-head';
@@ -35388,11 +35603,30 @@ function optimisticNode(item){
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
   const queuedForLater=item.state==='queued'&&(item.willQueue===true||(typeof queuedMessages!=='undefined'&&queuedMessages?.some(row=>row?.request_id===item.requestId)));
   const sendText=item.state==='creating'?(item.progress||'正在创建会话…'):item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
-  state.textContent=sendText;
-  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
+  state.textContent=systemTrigger?(sendText||uiText('conversation.systemTriggerPending','待发送')):sendText;
+  if(systemTrigger){
+    section.className='message system-trigger is-pending'+(isMuted?' is-muted':'');
+    section.dataset.kind='system_trigger';
+    const triggerTypes={async_watch:['systemTriggerWatch','异步守望'],schedule:['systemTriggerSchedule','定时任务'],schedule_new:['systemTriggerScheduleNew','定时新建会话'],post_deploy_continue:['systemTriggerDeploy','部署后续跑'],workflow:['systemTriggerWorkflow','工作流触发'],gate_rework:['systemTriggerRework','终验返修'],async_review_fix:['systemTriggerReviewFix','后台审查修复']};
+    const triggerKind=Object.hasOwn(triggerTypes,item.triggerKind)?item.triggerKind:'workflow';
+    section.dataset.triggerKind=triggerKind;
+    head.className='system-trigger-summary';
+    label.className='system-trigger-badge';
+    const [labelKey,labelFallback]=triggerTypes[triggerKind];
+    label.textContent=uiText('conversation.'+labelKey,labelFallback);
+    state.classList.add('system-trigger-send-state');
+    state.title=state.textContent;
+    const text=document.createElement('span');
+    text.className='system-trigger-summary-text';
+    text.textContent=item.text||'';
+    text.title=text.textContent;
+    head.append(label,text,state);
+  }else{
+    section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
+    head.append(label,state);
+  }
   if(item.state==='sending')section.setAttribute('aria-busy','true');
-  head.append(label,state);
-  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
+  if(!systemTrigger&&Number.isFinite(item.createdAt)&&item.createdAt>=1e9){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
     if(!Number.isNaN(d.getTime())){
       const time=typeof formatMessageTime==='function'?formatMessageTime(d.getTime()):
@@ -35412,7 +35646,7 @@ function optimisticNode(item){
     state.title='打开接手这条追问的新会话';
     state.addEventListener('click',()=>{navigateToTask(target,true);refresh()})
   }
-  if(item.state==='failed'){
+  if(!systemTrigger&&item.state==='failed'){
     const retry=document.createElement('button');
     retry.className='retry-button';
     retry.type='button';
@@ -35432,6 +35666,10 @@ function optimisticNode(item){
     dismiss.title=item.state==='uncertain'?'移除这条待核对记录':'从所有设备移除这条未执行的追问记录';
     dismiss.addEventListener('click',()=>dismissOutbox(item));
     head.append(dismiss)
+  }
+  if(systemTrigger){
+    section.append(head);
+    return section
   }
   const bubble=document.createElement('div');
   bubble.className='bubble markdown';
@@ -35606,7 +35844,7 @@ function conversationIsRunning(task,status){
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider','async_review_alert','stage_duration_notice']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert','stage_duration_notice']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event','worktree_integration_event','async_review_alert','stage_duration_notice','system_trigger']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
@@ -35717,7 +35955,7 @@ function hasTeamFinalReplyAfter(groups,end){
     if(group.conflictProcess)continue;
     const first=group.items?.[0];
     if(first?.team_meta?.kind==='user_confirmation')continue;
-    if(group.optimistic||first?.role==='user')break;
+    if(group.optimistic||first?.role==='user'||first?.kind==='system_trigger')break;
     if(group.items.some(item=>{
       const kind=item.team_meta?.kind||item.kind;
       return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
@@ -35910,9 +36148,9 @@ function conversationMessageSignature(item){
 }
 
 function isOptimisticEcho(item,optimisticMeta){
-  return item.role==='user'&&optimisticMeta.some(({requestId,text})=>item.request_id
+  return (item.role==='user'||item.kind==='system_trigger')&&optimisticMeta.some(({requestId,text,system_trigger})=>item.request_id
     ?item.request_id===requestId
-    :!!text&&typeof item.text==='string'&&item.text.includes(text));
+    :item.role==='user'&&system_trigger!==true&&!String(requestId||'').startsWith('workflow_')&&!!text&&typeof item.text==='string'&&item.text.includes(text));
 }
 
 function precedingDesignReplyText(groups,nodes,index){
@@ -36030,15 +36268,15 @@ function renderConversation(){
   let latestUserTimeSec=0;
   for(const m of serverMessages){
     if(m?.role==='user'&&m.worktree_conflict_child!==true&&m.worktree_deploy_child!==true&&
-      m.team_meta?.kind!=='user_confirmation'&&m.kind!=='user_confirmation'){
+      m.team_meta?.kind!=='user_confirmation'&&m.kind!=='user_confirmation'&&m.kind!=='system_trigger'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
   }
   const optimistic=optimisticItems(selected);
-  const optimisticMeta=optimistic.map(({requestId,text})=>({requestId,text}));
+  const optimisticMeta=optimistic.map(({requestId,text,system_trigger})=>({requestId,text,system_trigger}));
   for(const item of optimistic){
-    if(!SETTLED_STATES.has(item.state)){
+    if(!SETTLED_STATES.has(item.state)&&item.system_trigger!==true&&!String(item.requestId||'').startsWith('workflow_')){
       const ot=parseMsgTimeSec(item.createdAt);
       if(ot>latestUserTimeSec)latestUserTimeSec=ot;
     }
@@ -36139,6 +36377,7 @@ function renderConversation(){
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
+      const triggerDetails=cached?.node.querySelector('.system-trigger-details');
       const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
         ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key,renderContext);
       if(group.process){
@@ -36148,6 +36387,10 @@ function renderConversation(){
       }else if(teamStepOpen!==undefined){
         const nextDetails=node.tagName==='DETAILS'?node:node.querySelector('.team-step-details');
         if(nextDetails)nextDetails.open=teamStepOpen;
+      }
+      if(triggerDetails){
+        const nextDetails=node.querySelector('.system-trigger-details');
+        if(nextDetails?.dataset.foldKey===triggerDetails.dataset.foldKey)nextDetails.open=triggerDetails.open;
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
@@ -36399,8 +36642,11 @@ function pruneOptimisticForSelected(id){
   let removed=false;
   for(let index=optimistic.length-1;index>=0;index--){
     const item=optimistic[index];
-    if(item.state==='failed')continue;
-    const appears=serverMessages.some(message=>message.role==='user'&&message.request_id&&message.request_id===item.requestId)||item.baselineMatches!==undefined&&landedCount(item)>item.baselineMatches||item.baselineMatches===undefined&&serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length)));
+    const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
+    if(item.state==='failed'&&!systemTrigger)continue;
+    const exact=serverMessages.some(message=>(message.role==='user'||message.kind==='system_trigger')&&message.request_id&&message.request_id===item.requestId);
+    const appears=exact||!systemTrigger&&(item.baselineMatches!==undefined?landedCount(item)>item.baselineMatches:
+      serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
     if(appears){
       if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,serverMessages);
       for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
@@ -37669,7 +37915,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
 function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===id&&typeof serverMessages!=='undefined'
   ?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null)}={}){
   const list=optimisticItems(id);
-  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions]));
+  const snap=items=>JSON.stringify(items.map(x=>[x.requestId,x.text,x.imageIds,x.images,x.quote,x.model,x.effort,x.state,x.stopped,x.error,x.baselineCount,x.baselineMatches,x.createdAt,x.updatedAt,x.movedTo,x.referenced_sessions,x.system_trigger,x.triggerKind]));
   const before=snap(list);
   const byId=new Map(list.map(x=>[x.requestId,x]));
   const retryingIds=new Set(list.filter(x=>x.state==='sending'&&x.retryOf).map(x=>x.retryOf));
@@ -37681,15 +37927,18 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
     if(action?.kind==='delete')continue;
     const text=action?.kind==='edit'&&action.until>0&&row.state==='queued'?action.text:row.text;
     // An older outbox response may arrive after the corresponding transcript.
-    if(['queued','sent','delivered'].includes(row.state)){
+    const systemTrigger=row.system_trigger===true||String(row.requestId).startsWith('workflow_');
+    if(systemTrigger||['queued','sent','delivered'].includes(row.state)){
       const matched=Number.isInteger(row.baselineCount)||Number.isInteger(row.baselineMatches)
         ?itemAppearsInMessages(row,knownMessages)
-        :knownMessages?.some(m=>m.role==='user'&&m.request_id===row.requestId);
+        :knownMessages?.some(m=>(m.role==='user'||m.kind==='system_trigger')&&m.request_id===row.requestId);
       if(matched)continue
     }
     serverIds.add(row.requestId);
     const existing=byId.get(row.requestId);
     if(existing){
+      if(row.system_trigger===true)existing.system_trigger=true;
+      existing.triggerKind=row.triggerKind;
       if(existing.state!=='sending'){
         existing.text=text??existing.text??'';
         existing.imageIds=Array.isArray(row.imageIds)?row.imageIds.slice():(existing.imageIds||[]);
@@ -37712,6 +37961,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       next.push(existing)
     }else{
       next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+        ...(row.system_trigger===true?{system_trigger:true}:{}),
+        ...(row.triggerKind?{triggerKind:row.triggerKind}:{}),
         ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
     }
   }
@@ -37726,7 +37977,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
     // An immediate POST can be accepted into the outbox before the host starts it.
     const accepted=['sent','delivered'].includes(item.state)||(item.state==='queued'&&item.willQueue===false);
     const appeared=accepted&&itemAppearsInMessages(item,knownMessages);
-    const superseded=accepted&&!appeared&&(item.fromServer||item.fromOutbox)&&acceptedOutboxWasSuperseded(id,item,knownMessages);
+    const systemTrigger=item.system_trigger===true||String(item.requestId||'').startsWith('workflow_');
+    const superseded=accepted&&!appeared&&!systemTrigger&&(item.fromServer||item.fromOutbox)&&acceptedOutboxWasSuperseded(id,item,knownMessages);
     const keepLocal=!superseded&&(item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(accepted&&!appeared)||(activeAnswered&&!appeared)||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId));
     if(keepLocal)next.push(item);else{
       if(appeared&&typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,knownMessages);
@@ -37741,7 +37993,8 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
 
 function itemAppearsInMessages(item,msgs){
   if(!Array.isArray(msgs)||!msgs.length)return false;
-  if(msgs.some(m=>m.role==='user'&&m.request_id&&m.request_id===item.requestId))return true;
+  if(msgs.some(m=>(m.role==='user'||m.kind==='system_trigger')&&m.request_id&&m.request_id===item.requestId))return true;
+  if(item.system_trigger===true||String(item.requestId||'').startsWith('workflow_'))return false;
   const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
   if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
   return msgs.slice(item.baselineCount||0).some(matches)
@@ -37792,6 +38045,7 @@ async function sendFollowup(item){
   if(item.retryFreshId){
     retried=true;
     if(!item.retryOf)item.retryOf=item.requestId;
+    if(String(item.requestId||'').startsWith('workflow_'))item.system_trigger=true;
     item.requestId=typeof newRequestId==='function'?newRequestId():item.requestId+'_r';
     item.retryFreshId=false;
     item.createdAt=Date.now()/1000;

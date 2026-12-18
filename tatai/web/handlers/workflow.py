@@ -1,6 +1,7 @@
 """Local machine API for dispatching workflow turns through the board."""
 import hashlib
 import ipaddress
+import sqlite3
 import threading
 from urllib.parse import parse_qs, urlsplit
 
@@ -8,7 +9,7 @@ import cli_continuations
 import followup_outbox
 import session_hosts
 
-from tatai.core import team_orchestrator, teams
+from tatai.core import team_orchestrator, teams, turn_triggers
 from tatai.core.followup_state import session_busy
 from tatai.web.limits import MAX_PROMPT_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
@@ -166,15 +167,25 @@ def trigger(handler, path, match):
             send_busy(handler)
             return
 
+        system_trigger = turn_triggers.build_workflow_trigger(
+            display_text=display, prompt=prompt, source=source, node_key=node_key, stage_mode=stage_mode,
+        )
+        try:
+            turn_triggers.record_turn_trigger(root_sid if status['team_enabled'] else sid, delivery_id,
+                                              system_trigger, data_dir=getattr(board, 'data_dir', None))
+        except (RuntimeError, OSError, sqlite3.Error) as exc:
+            handler.send_json(503, {'ok': False, 'error': str(exc)[:400]})
+            return
         if status['team_enabled']:
             try:
                 team_orchestrator.start_team_turn(
                     board, root_sid, prompt=prompt, request_id=delivery_id,
                     display_text=display,
                     user_meta={'source': source, 'node_key': node_key,
-                               'stage_mode': stage_mode, 'request_id': request_id},
+                               'stage_mode': stage_mode, 'workflow_request_id': request_id},
                     turn_read_only=stage_mode == 'readonly', require_idle=True,
                     workflow_actor_sid=sid if sid != root_sid else None,
+                    system_trigger=system_trigger,
                 )
             except team_orchestrator.TeamBusyError:
                 send_busy(handler)
@@ -190,6 +201,7 @@ def trigger(handler, path, match):
             handler.handle_followup(sid, workflow={
                 'provider': status['provider'], 'prompt': prompt, 'display_text': display,
                 'client_request_id': delivery_id, 'read_only': stage_mode == 'readonly',
+                'system_trigger': system_trigger,
             })
 
 

@@ -200,7 +200,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.assertEqual(self.meta().get('post_deploy_continue_count'), 0)
         self.assertEqual(self.meta()['continued_batch_ids'], [])
 
-        def admitted(board, sid, *, prompt, request_id, require_idle, display_text, user_meta):
+        def admitted(board, sid, *, prompt, request_id, require_idle, display_text, user_meta, system_trigger):
             self.assertFalse(board.lock._is_owned())
             self.assertTrue(require_idle)
             self.assertEqual(user_meta, {
@@ -209,6 +209,9 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
             })
             self.assertIn('第 1 批 · blocked', prompt)
             self.assertEqual(display_text, 'Tower 发布终态回执 · 第 1 批 · blocked')
+            self.assertEqual(system_trigger['kind'], 'post_deploy_continue')
+            self.assertIn('第 1 批 · blocked', system_trigger['summary'])
+            self.assertEqual(system_trigger['prompt'], prompt)
             self.assertNotIn('password=secret', prompt)
             self.arm(prompt, internal=True, request_id=request_id)
         self.start_team.side_effect = admitted

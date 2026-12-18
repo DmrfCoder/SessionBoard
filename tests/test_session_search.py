@@ -21,7 +21,7 @@ import cli_continuations
 import session_hosts
 
 from tatai import paths
-from tatai.core import session_search, teams, worktree_guard
+from tatai.core import session_search, teams, turn_triggers, worktree_guard
 from tatai.core.transcripts import read_transcript
 from tatai.hosts.registry import get_adapter
 from tatai.web import auth, handler
@@ -144,7 +144,7 @@ class SessionSearchTest(unittest.TestCase):
 
     def test_history_hides_worktree_injection_in_bubbles_titles_and_search_previews(self):
         record = {'managed_by_tower': True, 'repo_root': '/fixture/main',
-                  'worktree_path': '/fixture/isolated checkout', 'branch_name': 'tower/test'}
+                  'worktree_path': '/fixture/isolated checkout', 'branch_name': 'tower/test', 'meta': {}}
         self.codex(SID, codex_message(worktree_deploy_prompt('Codex 修改筛选', record)))
         self.add_session(OTHER, provider='claude')
         claude_path = self.folder / 'claude' / 'project' / f'{OTHER}.jsonl'
@@ -201,6 +201,50 @@ class SessionSearchTest(unittest.TestCase):
         self.assertEqual([row['text'] for row in messages if row['role'] == 'user'], ['台账预览', '导入单模型消息'])
         self.assertEqual(self.search('台账预览')['matches'][0]['snippet'], '台账预览')
         self.assertEqual(self.search('主仓只读问答模式')['matches'], [])
+
+    def test_search_indexes_only_public_trigger_summary_and_note(self):
+        self.add_session(is_team_root=True)
+        teams.enable_team_session(SID, teams.daily_dev_preset(), virtual_root=True)
+        watch_json = '{"remaining_wakeups": 2, "stdout_tail": "探针日志"}'
+        for trigger in (
+            turn_triggers.build_async_watch_trigger(
+                {'name': '云端作业'}, {}, prompt=watch_json, context=json.loads(watch_json),
+            ),
+            turn_triggers.build_gate_rework_trigger({}, prompt=watch_json, note='先修回放'),
+        ):
+            teams.append_ledger_entry(SID, 'system_trigger', watch_json, meta={'trigger': trigger})
+        teams.append_ledger_entry(SID, 'user', f'禁止重复提交\n<tower-async-watch>\n{watch_json}\n</tower-async-watch>')
+        teams.append_ledger_entry(SID, 'user', f'旧返修模板\n{watch_json}\n我的补充要求：补测冷启动',
+                                  meta={'gate_rework': True})
+        teams.append_ledger_entry(SID, 'user', '旧部署回执模板',
+                                  meta={'internal_worktree_task': 'post_deploy_continue'})
+        teams.append_ledger_entry(SID, 'user', '旧审查修复模板', meta={'async_review_fix': True})
+
+        for term in ('remaining_wakeups', 'stdout_tail', '禁止重复提交', '旧返修模板', '旧部署回执模板', '旧审查修复模板'):
+            self.assertEqual(self.search(term)['matches'], [], term)
+        for term in ('云端作业', '剩余唤醒 2 次', '先修回放', '补测冷启动', '发布终态回执', '后台审查修复'):
+            self.assertEqual(self.search(term)['matches'][0]['role'], 'event', term)
+
+    def test_search_projects_stored_trigger_and_legacy_native_workflow(self):
+        self.codex(SID, codex_message('<session-board-request>req_trigger</session-board-request>\n内部原始模板'))
+        self.assertEqual(self.search('内部原始模板')['matches'][0]['role'], 'user')
+        trigger = turn_triggers.build_trigger_payload('schedule', summary='远端巡检', prompt='内部原始模板')
+        turn_triggers.record_turn_trigger(SID, 'req_trigger', trigger, data_dir=self.folder)
+        self.assertEqual(self.search('内部原始模板')['matches'], [])
+        self.assertEqual(self.search('远端巡检')['matches'][0]['role'], 'event')
+
+        self.add_session(OTHER, provider='antigravity')
+        agy_path = self.folder / 'agy_transcript.jsonl'
+        self.board.antigravity_transcripts[OTHER] = agy_path
+        write_jsonl(agy_path, [{
+            'step_index': 0, 'type': 'SYSTEM_MESSAGE', 'created_at': STAMP,
+            'content': '<larkai-antigravity-native>旧工作流节点</larkai-antigravity-native>',
+        }])
+        workflow, = get_adapter('antigravity').read_messages(self.board, OTHER)['messages']
+        projected, = turn_triggers.project_system_trigger_messages(self.board, SID, [workflow])
+        self.assertEqual(projected['trigger']['kind'], 'workflow')
+        self.assertEqual(projected['trigger']['prompt'], workflow['text'])
+        self.assertEqual(self.search('旧工作流节点')['matches'][0]['role'], 'event')
 
     def test_multiterm_matches_prefer_latest_complete_message_and_clip_snippet(self):
         long_text = '前' * 160 + '\n SEARCH 中文！ C++ \t' + '后' * 160

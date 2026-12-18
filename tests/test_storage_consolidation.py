@@ -264,8 +264,8 @@ class StorageConsolidationTests(unittest.TestCase):
         with storage.open_db(self.data, readonly=True) as conn:
             self.assertEqual(storage.read_schema_version(conn), schema_before)
 
-    def test_worktree_schema_upgrades_v1_and_v2_without_overwriting_rows(self):
-        for version in (1, 2):
+    def test_schema_upgrades_previous_versions_without_overwriting_rows(self):
+        for version in (1, 2, 3):
             with self.subTest(version=version):
                 data = self.root / f'v{version}'
                 data.mkdir(mode=0o700)
@@ -275,7 +275,7 @@ class StorageConsolidationTests(unittest.TestCase):
                         conn.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (number, name, 10))
                     conn.execute(f'PRAGMA user_version={version}')
                     conn.execute('INSERT INTO read_markers VALUES (?, ?, ?)', (SID_CODEX, 1, 2))
-                    if version == 2:
+                    if version >= 2:
                         conn.execute(
                             "INSERT INTO worktree_repo_prefs VALUES ('/repo', 'use_worktree', 30)",
                         )
@@ -284,10 +284,10 @@ class StorageConsolidationTests(unittest.TestCase):
                 store = get_worktree_store(data)
                 self.assertEqual(store.list_integration_jobs(), [])
                 with storage.open_db(data, readonly=True) as conn:
-                    self.assertEqual(storage.read_schema_version(conn), 3)
+                    self.assertEqual(storage.read_schema_version(conn), storage.SCHEMA_VERSION)
                     self.assertEqual(tuple(conn.execute('SELECT * FROM read_markers').fetchone()), (SID_CODEX, 1, 2))
                     migrations = conn.execute('SELECT version, applied_at FROM schema_migrations ORDER BY version').fetchall()
-                    self.assertEqual([row['version'] for row in migrations], [1, 2, 3])
+                    self.assertEqual([row['version'] for row in migrations], [v for v, _, _ in MIGRATIONS])
                     self.assertEqual([row['applied_at'] for row in migrations[:version]], [10] * version)
                     indexes = {row['name']: row['unique'] for row in conn.execute(
                         'PRAGMA index_list(worktree_integration_jobs)',
@@ -295,7 +295,7 @@ class StorageConsolidationTests(unittest.TestCase):
                     self.assertEqual(indexes['idx_wt_int_jobs_turn'], 1)
                     self.assertIn('idx_wt_int_jobs_repo_state', indexes)
                     self.assertIn('idx_wt_int_jobs_session', indexes)
-                if version == 2:
+                if version >= 2:
                     self.assertEqual(store.get_repo_preference('/repo'), 'use_worktree')
 
     @staticmethod
@@ -450,17 +450,17 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(report['corrupt_skipped'], {})
         self.assertEqual(report['unsafe_skipped'], {})
 
-        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000, synchronous=NORMAL, schema v3.
+        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000 and the current schema.
         db_file = self.data / storage.DB_FILENAME
         self.assertTrue(db_file.is_file())
         self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
         with storage.open_db(self.data, readonly=True) as conn:
-            self.assertEqual(storage.read_schema_version(conn), 3)
-            self.assertEqual(storage.SCHEMA_VERSION, 3)
+            self.assertEqual(storage.read_schema_version(conn), storage.SCHEMA_VERSION)
             tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({
                 'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs',
                 'worktree_integration_jobs', 'worktree_repo_leases', 'worktree_repo_integrators',
+                'turn_triggers',
             } <= tables)
             self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'wal')
             self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
@@ -862,7 +862,7 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         st_after = json.loads(out)
         self.assertTrue(st_after['db_exists'])
-        self.assertEqual(st_after['schema_version'], 3)
+        self.assertEqual(st_after['schema_version'], storage.SCHEMA_VERSION)
         self.assertEqual(st_after['tables']['worktree_integration_jobs'], 0)
         self.assertEqual(st_after['tables']['observed_sessions'], 3)
         self.assertEqual(st_after['tables']['read_markers'], 2)

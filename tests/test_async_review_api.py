@@ -224,14 +224,15 @@ class AsyncReviewAlertPersistenceAndApiTests(unittest.TestCase):
         self.assertEqual(body['team']['async_review_state']['status'], 'fix_dispatched')
         self.assertGreaterEqual(self.handler.server.bump_event_seq.call_count, 1)
         thread.return_value.start.assert_called_once()
-        outbox.assert_called_once()
+        outbox.assert_not_called()
 
         entries = teams.list_ledger_entries(SID)
-        user_entry = next(e for e in entries if e['entry_kind'] == 'user')
+        user_entry = next(e for e in entries if e['entry_kind'] == 'system_trigger')
         self.assertEqual(user_entry['meta']['async_review_fix'], True)
         self.assertEqual(user_entry['meta']['alert_id'], ALERT_ID)
-        self.assertIn('[P0] tatai/core/teams.py:120 - 竞态写入未加锁', user_entry['text'])
-        self.assertIn('[P1] tatai/web/handlers/teams.py:42 - 缺少空值校验', user_entry['text'])
+        self.assertEqual(user_entry['meta']['trigger']['kind'], 'async_review_fix')
+        self.assertIn('[P0] tatai/core/teams.py:120 - 竞态写入未加锁', user_entry['meta']['trigger']['prompt'])
+        self.assertIn('[P1] tatai/web/handlers/teams.py:42 - 缺少空值校验', user_entry['meta']['trigger']['prompt'])
 
         # Reset session status to idle; re-dispatching the same alert is rejected with 409.
         team_orchestrator._active_stop_events.pop(SID, None)
@@ -246,15 +247,17 @@ class AsyncReviewAlertPersistenceAndApiTests(unittest.TestCase):
         with (
             patch.object(async_code_review, 'build_async_review_fix_prompt', return_value='CUSTOM FIX PROMPT') as mock_builder,
             patch.object(team_orchestrator.threading, 'Thread'),
-            patch.object(team_orchestrator.followup_outbox, 'upsert'),
+            patch.object(team_orchestrator.followup_outbox, 'upsert') as outbox,
         ):
             status, _ = self.post('async_review_fix', alert_id='ar-custom-builder')
         self.assertEqual(status, 202)
+        outbox.assert_not_called()
         mock_builder.assert_called_once()
         self.assertEqual(mock_builder.call_args.args[0]['alert_id'], 'ar-custom-builder')
         entries = teams.list_ledger_entries(SID)
-        user_entry = next(e for e in entries if e['entry_kind'] == 'user')
-        self.assertEqual(user_entry['text'], 'CUSTOM FIX PROMPT')
+        user_entry = next(e for e in entries if e['entry_kind'] == 'system_trigger')
+        self.assertEqual(user_entry['meta']['trigger']['kind'], 'async_review_fix')
+        self.assertEqual(user_entry['meta']['trigger']['prompt'], 'CUSTOM FIX PROMPT')
 
         # Inline fallback still works if async_code_review is unavailable.
         team_orchestrator._active_stop_events.pop(SID, None)
@@ -262,12 +265,15 @@ class AsyncReviewAlertPersistenceAndApiTests(unittest.TestCase):
         with (
             patch.object(async_code_review, 'build_async_review_fix_prompt', None),
             patch.object(team_orchestrator.threading, 'Thread'),
-            patch.object(team_orchestrator.followup_outbox, 'upsert'),
+            patch.object(team_orchestrator.followup_outbox, 'upsert') as fallback_outbox,
         ):
             status_fb, _ = self.post('async_review_fix', alert_id='ar-fallback')
         self.assertEqual(status_fb, 202)
+        fallback_outbox.assert_not_called()
         fb_entry = teams.list_ledger_entries(SID)[-1]
-        self.assertIn('[P0] tatai/core/teams.py:120 竞态写入未加锁', fb_entry['text'])
+        self.assertEqual(fb_entry['entry_kind'], 'system_trigger')
+        self.assertEqual(fb_entry['meta']['trigger']['kind'], 'async_review_fix')
+        self.assertIn('[P0] tatai/core/teams.py:120 竞态写入未加锁', fb_entry['meta']['trigger']['prompt'])
 
 
 if __name__ == '__main__':

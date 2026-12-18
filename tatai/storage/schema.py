@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -252,6 +252,21 @@ CREATE TABLE IF NOT EXISTS worktree_repo_integrators (
 );
 '''
 
+SCHEMA_V4_NAME = 'turn_triggers_table'
+
+SCHEMA_V4_DDL = '''
+CREATE TABLE IF NOT EXISTS turn_triggers (
+    session_id   TEXT NOT NULL,
+    request_id   TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_turn_triggers_request ON turn_triggers(request_id);
+CREATE INDEX IF NOT EXISTS idx_turn_triggers_created ON turn_triggers(created_at DESC);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -270,12 +285,14 @@ DATA_TABLES = (
     'worktree_integration_jobs',
     'worktree_repo_leases',
     'worktree_repo_integrators',
+    'turn_triggers',
 )
 
 MIGRATIONS = (
     (1, SCHEMA_V1_NAME, SCHEMA_V1_DDL),
     (2, SCHEMA_V2_NAME, SCHEMA_V2_DDL),
     (3, SCHEMA_V3_NAME, SCHEMA_V3_DDL),
+    (4, SCHEMA_V4_NAME, SCHEMA_V4_DDL),
 )
 
 
