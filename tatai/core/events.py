@@ -793,11 +793,22 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
             snapshot = _PrewarmSnapshot() if prewarm else None
             signature = board_signature(board, transcript_snapshot=snapshot)
             if prewarm:
-                for sid in detect_prewarm_candidates(
-                    previous, snapshot, max_per_tick=3, now=time.time() if tracked else None,
-                ):
-                    queue_transcript_prewarm(board, sid)
-                previous = snapshot
+                # Keep deferred/failed candidates dirty; only successful queueing
+                # acknowledges their stamp. Bound the initial cold-start cohort.
+                candidates = detect_prewarm_candidates(
+                    previous, snapshot, now=time.time() if tracked else None,
+                )
+                deferred = set(candidates)
+                for sid in candidates[:3]:
+                    if queue_transcript_prewarm(board, sid) is not False:
+                        deferred.discard(sid)
+                updated = dict(snapshot)
+                for sid in deferred:
+                    if previous is not None and sid in previous:
+                        updated[sid] = previous[sid]
+                    else:
+                        updated.pop(sid, None)
+                previous = updated
         except Exception:
             signature = last
         if signature != last:

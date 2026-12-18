@@ -6,12 +6,14 @@ adapter interface exists (M1-4) this module imports them directly.
 from ast import literal_eval
 import base64
 import binascii
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 from queue import Full, Queue
 import re
 import threading
+import zlib
 
 import antigravity_sessions
 import claude_sessions
@@ -20,7 +22,7 @@ from inline_images import read_saved_image
 import session_hosts
 
 from tatai.core import turn_triggers
-from tatai.core.events import content_stamp, raw_transcript_cache_stamp
+from tatai.core.events import _worktree_snapshot, content_stamp, raw_transcript_cache_stamp
 from tatai.core.prompts import editable_prompt
 from tatai.core.transcript_cache import (
     _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
@@ -30,6 +32,7 @@ from tatai.core.worktree_guard import CANCEL_DEPLOY_CALLBACK_TAG, POST_DEPLOY_RE
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
+from tatai.storage import db, wal_keeper
 
 WORKTREE_CONFLICT_PROMPT = '【Tower 内部任务】解冲突并复测'
 _POST_DEPLOY_REPORT_TRIGGER = re.compile(rf'(?m)^<{POST_DEPLOY_REPORT_TAG}(?=[\s>])')
@@ -246,18 +249,86 @@ def transcript_prefix_sig(messages):
     return f"{len(messages)}:{total_len}:{','.join(tags)}"
 
 
-def transcript_since(data, since):
-    """Only what a browser holding `since` messages lacks.
+def _signature_bool(value, *, absent='0'):
+    return '1' if value is True else '0' if value is False else absent
 
-    Earlier turns never change, but the latest turn's final-answer phase and
-    next-step box are settled again as it grows, so the reply restarts at the
-    last turn boundary the browser already has. `start` tells it where to splice,
-    and `prefix_sig` verifies `messages[:start]` has not shifted (e.g. from an
-    earlier CLI continuation splice).
-    """
+
+def transcript_prefix_sig_v2(messages):
+    """Fingerprint the reusable prefix with the v2 wire field order."""
+    total_utf16_len = 0
+    rows = []
+    for message in messages:
+        m = message if isinstance(message, dict) else {}
+        text = m.get('text')
+        text = text if isinstance(text, str) else ''
+        total_utf16_len += len(text.encode('utf-16-le')) // 2
+        images, steps = m.get('images'), m.get('tool_steps')
+        commit, trigger, team = m.get('post_deploy_commit'), m.get('trigger'), m.get('team_meta')
+        team = team if isinstance(team, dict) else {}
+        attempt = m.get('worktree_conflict_attempt')
+        rows.append('\x1f'.join((
+            str(m.get('role') or ''),
+            str(m.get('reply_source') or ''),
+            str(m.get('phase') or ''),
+            str(m.get('kind') or ''),
+            str(m.get('request_id') or ''),
+            str(len(images)) if isinstance(images, list) else '0',
+            str(len(steps)) if isinstance(steps, list) else '0',
+            _signature_bool(m.get('asks_question')),
+            _signature_bool(m.get('worktree_conflict_child')),
+            str(m.get('worktree_conflict_state') or ''),
+            _signature_bool(m.get('worktree_conflict_manual')),
+            str(attempt) if attempt is not None else '',
+            _signature_bool(m.get('worktree_deploy_child')),
+            str(m.get('event_state') or ''),
+            str(m.get('event_kind') or ''),
+            _signature_bool(m.get('dismissed')),
+            f"{commit.get('status') or ''}/{commit.get('commit') or ''}" if isinstance(commit, dict) else '',
+            str(trigger.get('kind') or '') if isinstance(trigger, dict) else '',
+            str(team.get('kind') or ''),
+            str(team.get('role_id') or ''),
+            _signature_bool(team.get('is_intermediate'), absent=''),
+            str(team.get('status') or ''),
+            _signature_bool(team.get('resolved'), absent=''),
+            str(team.get('gate_verdict') or ''),
+            str(team.get('checkpoint_kind') or ''),
+            str(team.get('alert_id') or ''),
+            str(team.get('alert_state') or team.get('resolution') or ''),
+            text,
+        )))
+    payload = '\x1e'.join(rows).encode('utf-8')
+    forward = zlib.crc32(payload) & 0xFFFFFFFF
+    reverse = zlib.crc32(payload[::-1]) & 0xFFFFFFFF
+    return f'v2:{len(messages)}:{total_utf16_len}:{forward:08x}:{reverse:08x}'
+
+
+def _team_incremental_start(messages, index):
+    # Replay the live suffix and the adjacent reply, which may be reclassified
+    # as intermediate once the ledger receives another handoff or reply.
+    while index > 0:
+        message = messages[index]
+        if not isinstance(message, dict) or (
+                turn_triggers._team_meta(message).get('kind') != 'role_live'
+                and message.get('worktree_conflict_state') != 'running'
+                and message.get('event_state') not in {'queued', 'running'}):
+            break
+        index -= 1
+    previous = index
+    while (previous > 0 and isinstance(messages[previous], dict)
+           and turn_triggers._team_meta(messages[previous]).get('kind') == 'system'):
+        previous -= 1
+    if isinstance(messages[previous], dict) and turn_triggers._team_meta(messages[previous]).get('kind') == 'role_reply':
+        return previous
+    return index
+
+
+def transcript_since(data, since, *, protocol_version=1):
+    """Return a replayable suffix and the signature of the prefix to keep."""
     messages = data.get('messages') or []
-    if any(message.get('worktree_conflict_child')
-           or message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'} for message in messages):
+    if protocol_version < 2 and any(
+        message.get('worktree_conflict_child')
+        or message.get('kind') in {'worktree_deploy_event', 'worktree_integration_event'} for message in messages
+    ):
         return data
     try:
         since = int(since)
@@ -265,18 +336,26 @@ def transcript_since(data, since):
         return data
     if since <= 0 or since > len(messages):
         return data
-    start = 0
-    for index in range(since - 1, -1, -1):
-        if turn_triggers.is_turn_boundary_message(messages[index]):
-            start = index
-            break
-    return dict(
+    last = messages[since - 1]
+    if protocol_version >= 2 and isinstance(last, dict) and isinstance(last.get('team_meta'), dict):
+        start = _team_incremental_start(messages, since - 1)
+    else:
+        start = 0
+        for index in range(since - 1, -1, -1):
+            if turn_triggers.is_turn_boundary_message(messages[index]):
+                start = index
+                break
+    prefix = messages[:start]
+    result = dict(
         data,
         messages=messages[start:],
         start=start,
         total=len(messages),
-        prefix_sig=transcript_prefix_sig(messages[:start]),
+        prefix_sig=transcript_prefix_sig(prefix),
     )
+    if protocol_version >= 2:
+        result['prefix_sig_v2'] = transcript_prefix_sig_v2(prefix)
+    return result
 
 
 def _read_host_transcript(board, session_id, provider):
@@ -351,15 +430,23 @@ def read_raw_host_transcript(board, session_id):
     return result
 
 
-def _read_session_transcript(board, session_id, *, ledger_only, include_question_cards):
+def _read_session_transcript(board, session_id, *, ledger_only, include_question_cards, copy_result):
     from tatai.core import teams
     if ledger_only or teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
         return team_orchestrator.read_team_transcript(
             board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
-            project_triggers=False,
+            project_triggers=False, copy_result=copy_result,
         )
     return read_raw_host_transcript(board, session_id)
+
+
+def _deployment_commit_for_timeline(receipt):
+    # Stored receipts use state. Expose it under the v2 signature's status
+    # field as well so an in-place transition can invalidate an old prefix.
+    if isinstance(receipt, dict) and 'state' in receipt and 'status' not in receipt:
+        return dict(receipt, status=receipt['state'])
+    return receipt
 
 
 def _deployment_event(entry, state, task, post_deploy):
@@ -380,7 +467,8 @@ def _deployment_event(entry, state, task, post_deploy):
         'target_branch': entry.get('target_branch'), 'merged_commit': entry.get('merged_commit'),
         'deploy_session_id': entry.get('session_id') or entry.get('deploy_session_id'),
         'title': title, 'text': (entry.get('message') or text) if state == 'blocked' else text,
-        'post_deploy_commit': post_deploy, 'timestamp': stamp or entry.get('at') or entry.get('request_at'),
+        'post_deploy_commit': _deployment_commit_for_timeline(post_deploy),
+        'timestamp': stamp or entry.get('at') or entry.get('request_at'),
     }
 
 
@@ -471,7 +559,8 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
         if batch['completed_at']:
             events.append({
                 **base, 'event_state': states[batch['state']], 'timestamp': batch['completed_at'],
-                'text': batch['message'], 'post_deploy_commit': batch['post_deploy_commit'],
+                'text': batch['message'],
+                'post_deploy_commit': _deployment_commit_for_timeline(batch['post_deploy_commit']),
             })
         if not child_sid or child_sid in visited:
             continue
@@ -508,10 +597,105 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     return result
 
 
-def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False,
-                    _visited=None, _image_sources=None):
-    from tatai.core import teams, worktree_integrator
+def _full_snapshot_context(board, session_id, *, ledger_only, include_question_cards):
+    """Describe every input to a settled timeline without loading any messages."""
+    from tatai.core import team_orchestrator, teams
     from tatai.web.handlers import worktree
+
+    view = _session_task(board, session_id, single_model=True)
+    if not ledger_only and view.get('status') not in {'completed', 'idle', 'paused', 'failed', 'stopped'}:
+        return None
+
+    # The trigger table lives in the board DB, and older triggers can resolve
+    # through the schedule DB. Include both, even after the prompt disappears
+    # from the projected timeline. Known local trigger writes have their own revision.
+    data_dir = db.db_path(vars(board).get('data_dir')).parent
+    trigger_stamp = (turn_triggers.trigger_write_rev(), db.effective_worktree_db_signature(data_dir),
+                     wal_keeper.db_and_wal_signature(data_dir / 'schedules.sqlite3'))
+    store = worktree.worktree_store(board)
+    snapshot = _worktree_snapshot(board, store)
+    records = store.list_worktrees() if snapshot is None else snapshot['worktrees']
+    deployments = worktree.deployment_records(board, records=records)
+    conflicts = worktree.conflict_records(board, records=records)
+    bound, _ = worktree._bound_records(store, records=records)
+    integrators = {row['session_id'] for row in snapshot['repo_integrators']} if snapshot is not None else set()
+    outbox_sessions = set()
+    visited = set()
+
+    def dependencies(sid, *, ledger_only):
+        if sid in visited:
+            return ()
+        visited.add(sid)
+        if sid in integrators:
+            return None
+        task = _session_task(board, sid)
+        if task.get('status') in {'queued', 'running', 'starting'} or task.get('status_pending'):
+            return None
+        outbox_sessions.add(sid)
+        raw_stamp = team_key = None
+        if ledger_only or teams.has_team_history(sid):
+            info, _, _, _, target, _, team_key = team_orchestrator._team_transcript_context(
+                board, sid, ledger_only, include_question_cards,
+            )
+            if (team_key is None or ((info or {}).get('state') or {}).get('status') == 'running'
+                    or team_orchestrator.is_team_run_active(sid)):
+                return None
+            # The team key includes the ledger stamp and any projected root or
+            # coordinator transcript versions. A virtual root needs no native file.
+            outbox_sessions.add(target)
+        else:
+            raw_stamp = raw_transcript_cache_stamp(board, task)
+            if raw_stamp is None:
+                return None
+
+        conflict = bound.get(sid)
+        conflict_jobs = ()
+        if conflict and conflict['managed_by_tower'] and worktree._record_sid(conflict) == sid:
+            if worktree.conflict_activity_signature(conflict)[0]:
+                return None
+            record_id = conflict['session_id']
+            jobs = (store.list_integration_jobs(worktree_session_id=record_id) if snapshot is None else
+                    [job for job in snapshot['integration_jobs'] if job['worktree_session_id'] == record_id])
+            if any(job['state'] in {'resolving_conflict', 'conflict_returning'} or any(
+                attempt.get('state') == 'running' for attempt in (job['meta'].get('conflict_requests') or {}).values()
+            ) for job in jobs):
+                return None
+            conflict_jobs = tuple(job for job in jobs if job['conflict_attempts'] or job['meta'].get('conflict_requests'))
+
+        deploy = ()
+        if record := deployments.get(sid):
+            children = worktree._record_children(board, record)
+            handoff = record['meta'].get('deploy_handoff') or {}
+            active = worktree._active_deploy_child(board, children)
+            state = worktree._deploy_status(board, handoff, active)
+            if active or state in {'queued', 'running'}:
+                return None
+            child_versions = []
+            for entry in children:
+                child_sid = entry['session_id']
+                child_task = _session_task(board, child_sid)
+                times = tuple(child_task.get(field) for field in ('completed_at', 'last_activity_at', 'updated_at'))
+                child_key = ()
+                if child_task or teams.has_team_history(child_sid):
+                    child_key = dependencies(child_sid, ledger_only=not child_task)
+                    if child_key is None:
+                        return None
+                child_versions.append((times, child_key))
+            deploy = (state, tuple(child_versions))
+        return raw_stamp, team_key, conflict_jobs, deploy
+
+    versions = dependencies(session_id, ledger_only=ledger_only)
+    if versions is None:
+        return None
+    stamp = (teams.ledger_stamp(session_id) if not view else
+             content_stamp(board, view, include_outbox=False, deploy_records=deployments, conflict_records=conflicts))
+    return (stamp, versions, trigger_stamp), outbox_sessions
+
+
+def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False,
+                    copy_result=True, _visited=None, _image_sources=None):
+    """Read the complete timeline. Borrowed results must be treated as read-only."""
+    from tatai.core import worktree_integrator
 
     visited = set() if _visited is None else _visited
     if session_id in visited:
@@ -519,8 +703,42 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     visited.add(session_id)
     if integrator := worktree_integrator.integrator_row(board, session_id):
         return _integrator_transcript(board, integrator, visited, include_question_cards, _image_sources)
+    context = None
+    cache_id = (session_id, ledger_only, include_question_cards)
+    if _visited is None and _image_sources is None:
+        context = _full_snapshot_context(
+            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+        )
+        if context is not None:
+            key, outbox_sessions = context
+            cached = get_transcript_snapshot(board, 'full', cache_id, key)
+            if cached is not None and not any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions):
+                return deepcopy(cached['result']) if copy_result else cached['result']
+
+    result = _read_projected_transcript(
+        board, session_id, visited, _image_sources, ledger_only=ledger_only,
+        include_question_cards=include_question_cards, copy_result=copy_result and context is None,
+    )
+    if context is not None:
+        # A final append, trigger write, or state change may race the cold read.
+        current = _full_snapshot_context(
+            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+        )
+        if current == context:
+            put_transcript_snapshot(board, 'full', cache_id, key, result, content_stamp=key[0])
+        if copy_result:
+            return deepcopy(result)
+    return result
+
+
+def _read_projected_transcript(board, session_id, visited, image_sources, *, ledger_only,
+                               include_question_cards, copy_result):
+    from tatai.core import teams
+    from tatai.web.handlers import worktree
+
     result = _read_session_transcript(
         board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+        copy_result=copy_result,
     )
     result = _with_worktree_conflict_messages(board, session_id, result)
     messages = result.get('messages') or []
@@ -580,7 +798,8 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
         if not task and not teams.has_team_history(sid):
             continue
         child = read_transcript(board, sid, ledger_only=not task,
-                                include_question_cards=include_question_cards, _visited=visited)
+                                include_question_cards=include_question_cards, copy_result=copy_result,
+                                _visited=visited)
         revisions.append((sid, child.get('revision'), len(child.get('messages') or [])))
         if sid == active_sid:
             live_metrics = child.get('current_turn_metrics')
@@ -600,7 +819,7 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     if handoff and not handoff_sid:
         events.append(_deployment_event(handoff, state, {}, handoff.get('post_deploy_commit')))
     rows.extend(_timestamped_messages(events, session_id))
-    messages = _timeline_messages(rows, session_id, _image_sources)
+    messages = _timeline_messages(rows, session_id, image_sources)
     revision = int(hashlib.sha1(repr((revisions, events)).encode('utf-8')).hexdigest()[:12], 16)
     result = dict(result, messages=messages, revision=revision)
     parent_running = _session_task(board, session_id, single_model=True).get('status') == 'running'
@@ -612,12 +831,22 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
 
 
 def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):
-    """Look up response metadata without reading native logs or the team ledger."""
+    """Borrow a read-only snapshot without reading native logs or the team ledger."""
     from tatai.core.worktree_integrator import integrator_row
     from tatai.web.handlers.worktree import deployment_records
 
+    if integrator_row(board, session_id):
+        return None
+    context = _full_snapshot_context(
+        board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+    )
+    if context is not None:
+        key, outbox_sessions = context
+        snapshot = get_transcript_snapshot(board, 'full', (session_id, ledger_only, include_question_cards), key)
+        if snapshot is not None:
+            return snapshot if not any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions) else None
     # Host and team snapshots do not include deployment timelines.
-    if integrator_row(board, session_id) or session_id in deployment_records(board):
+    if session_id in deployment_records(board):
         return None
     if has_history or ledger_only:
         from tatai.core.team_orchestrator import cached_team_transcript
@@ -648,17 +877,17 @@ def warm_transcript_cache(board, session_id):
         return None
     stamp = content_stamp(board, view)
     native_stamp = _host_snapshot_stamp(board, session_id)
-    result = read_transcript(board, session_id, include_question_cards=True)
+    result = read_transcript(board, session_id, include_question_cards=True, copy_result=False)
     # The first read can discover a transcript path, or race the final log append.
     view = _session_task(board, session_id, single_model=True)
     if view.get('status') == 'completed' and (
         content_stamp(board, view) != stamp or _host_snapshot_stamp(board, session_id) != native_stamp
     ):
-        result = read_transcript(board, session_id, include_question_cards=True)
+        result = read_transcript(board, session_id, include_question_cards=True, copy_result=False)
     return result
 
 
-def queue_transcript_prewarm(board, session_id):
+def queue_transcript_prewarm(board, session_id) -> bool:
     with _transcript_lock(board):
         state = vars(board).get('_transcript_prewarm')
         if state is None:
@@ -670,8 +899,9 @@ def queue_transcript_prewarm(board, session_id):
             try:
                 jobs.put_nowait(session_id)
             except Full:
-                return
+                return False
             pending.add(session_id)
+        return True
 
 
 def _run_transcript_prewarm(board, jobs, pending):

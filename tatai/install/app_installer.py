@@ -869,6 +869,26 @@ def _is_idempotent_current(data_dir, *, expected_release, expected_version, expe
     return {'locator': locator, 'owner': owner}
 
 
+def sync_registered_host_plugins(data_dir, *, plugins_root=None, home=None):
+    """Best-effort synchronization of enabled, project-owned host plugins."""
+    data = Path(data_dir)
+    registration = data / 'antigravity-integration.json'
+    if not registration.is_file():
+        return {}
+    try:
+        saved = json.loads(registration.read_text(encoding='utf-8'))
+        if not isinstance(saved, dict) or not saved.get('enabled'):
+            return {}
+        source = Path(plugins_root) if plugins_root is not None else data / 'runtime' / 'plugins'
+        source = source / identity.ANTIGRAVITY_PLUGIN
+        if not source.is_dir():
+            return {'antigravity': {'ok': False, 'synced': False, 'reason': 'missing_package'}}
+        import antigravity_integration
+        return {'antigravity': antigravity_integration.sync_if_stale(data, source=source, home=home)}
+    except Exception as exc:
+        return {'antigravity': {'ok': False, 'synced': False, 'error': str(exc)[:500]}}
+
+
 def install_or_upgrade_from_bundle(
     bundle_resources_dir,
     data_dir,
@@ -879,6 +899,7 @@ def install_or_upgrade_from_bundle(
     prune_stale=True,
     clear_disabled=True,
     block_if_active_teams=False,
+    home=None,
 ):
     """Sync bundled payload, plugins, & Python runtime into `<data_dir>/runtime/` atomically."""
     bundle = read_bundle_manifests(bundle_resources_dir)
@@ -910,6 +931,7 @@ def install_or_upgrade_from_bundle(
     if fast is not None:
         return _attach_active_team_guard({
             'ok': True,
+            'host_plugins_synced': sync_registered_host_plugins(data, home=home),
             'changed': False,
             'skipped': True,
             'upgraded': False,
@@ -941,6 +963,7 @@ def install_or_upgrade_from_bundle(
         loc = preserved_ota['locator']
         return _attach_active_team_guard({
             'ok': True,
+            'host_plugins_synced': sync_registered_host_plugins(data, home=home),
             'changed': False,
             'skipped': True,
             'upgraded': False,
@@ -978,6 +1001,7 @@ def install_or_upgrade_from_bundle(
         if fast_locked is not None:
             return _attach_active_team_guard({
                 'ok': True,
+                'host_plugins_synced': sync_registered_host_plugins(data, home=home),
                 'changed': False,
                 'skipped': True,
                 'upgraded': False,
@@ -1085,6 +1109,7 @@ def install_or_upgrade_from_bundle(
         )
         result = _attach_active_team_guard({
             'ok': True,
+            'host_plugins_synced': sync_registered_host_plugins(data, home=home),
             'schema': 1,
             'action': 'app-install',
             'changed': True,
@@ -1202,6 +1227,7 @@ def stage_and_activate_ota_runtime(
     block_if_active_teams=True,
     prune_stale=True,
     locked=False,
+    home=None,
 ):
     """Stage a verified OTA payload+plugins tree and atomically switch `runtime-location.json`.
 
@@ -1324,6 +1350,7 @@ def stage_and_activate_ota_runtime(
 
         result = _attach_active_team_guard({
             'ok': True,
+            'host_plugins_synced': sync_registered_host_plugins(data, home=home),
             'action': 'ota-install',
             'changed': prev_release_root != str(target_release),
             'upgraded': True,

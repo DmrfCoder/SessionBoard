@@ -34,6 +34,38 @@ hook_client = importlib.util.module_from_spec(_client_spec)
 _client_spec.loader.exec_module(hook_client)
 
 
+class HookClientEnvironmentTests(unittest.TestCase):
+    def enrich(self, env, payload=None):
+        with patch.dict(os.environ, env, clear=True), patch.object(hook_client.os, 'getppid', return_value=5432):
+            return hook_client._enrich_payload(json.dumps(payload or {}).encode(), 'PreInvocation')
+
+    def test_plugin_rejects_foreign_provider_and_legacy_codex_leak(self):
+        base = {'SESSION_BOARD_CLI_RUNNER': '1', 'SESSION_BOARD_ROOT_SESSION': 'old-codex',
+                'SESSION_BOARD_AGY_LAUNCH_ID': 'old-launch'}
+        for extra in ({'SESSION_BOARD_CLI_PROVIDER': 'codex'}, {'CODEX_THREAD_ID': 'old-codex'}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.enrich({**base, **extra}), {'hookEventName': 'PreInvocation'})
+
+    def test_plugin_legacy_and_tower_identity_provenance(self):
+        for prefix, provider in (('SESSION_BOARD_', ''), ('TOWER_', 'antigravity')):
+            with self.subTest(prefix=prefix):
+                value = self.enrich({prefix + 'CLI_RUNNER': '1', prefix + 'ROOT_SESSION': 'root',
+                                     prefix + 'AGY_LAUNCH_ID': 'launch', prefix + 'CLI_PROVIDER': provider})
+                self.assertTrue(value['cliRunner'])
+                self.assertTrue(value['cliRunnerEnv'])
+                self.assertEqual(value['hookPpid'], 5432)
+                self.assertEqual(value['rootSessionId'], 'root')
+                self.assertEqual(value['launchId'], 'launch')
+                if provider:
+                    self.assertEqual(value['cliProvider'], provider)
+
+    def test_plugin_explicit_fields_are_not_overridden_or_marked(self):
+        explicit = {'cliRunner': False, 'rootSessionId': 'explicit', 'launchId': 'explicit'}
+        value = self.enrich({'TOWER_CLI_RUNNER': '1', 'TOWER_ROOT_SESSION': 'environment',
+                             'TOWER_AGY_LAUNCH_ID': 'environment', 'TOWER_CLI_PROVIDER': 'antigravity'}, explicit)
+        self.assertEqual(value, {**explicit, 'hookEventName': 'PreInvocation'})
+
+
 class _ByteStream:
     def __init__(self, content=b''):
         self.buffer = io.BytesIO(content)
@@ -150,6 +182,8 @@ class AntigravityHookFastPathTests(unittest.TestCase):
         self.assertEqual(body['hookEventName'], 'PreToolUse')
         self.assertEqual(body['launchId'], '22222222-2222-4222-8222-222222222222')
         self.assertTrue(body['cliRunner'])
+        self.assertTrue(body['cliRunnerEnv'])
+        self.assertEqual(body['hookPpid'], os.getppid())
         self.assertEqual(body['rootSessionId'], '33333333-3333-4333-8333-333333333333')
         self.assertEqual(body['lsHttpPort'], 41234)
         thread.join(timeout=1)

@@ -262,6 +262,41 @@ def _resolve_response(value, token, parent, payload):
     return output
 
 
+def _enrich_runner_identity(payload):
+    """Only inherit this host's identity; retain explicit Hook input unchanged."""
+    current_name = getattr(_identity, 'ENV_CLI_PROVIDER', None) or getattr(_identity, 'ENV_CLI_RUNNER', 'SESSION_BOARD_CLI_RUNNER')
+    current_prefix = current_name.rsplit('CLI_', 1)[0]
+    prefixes = tuple(dict.fromkeys((current_prefix, 'TOWER_', 'TATAI_', 'SESSION_BOARD_')))
+    selected = next((prefix for prefix in prefixes
+                     if os.environ.get(prefix + 'CLI_RUNNER') == '1'
+                     or os.environ.get(prefix + 'ROOT_SESSION') or os.environ.get(prefix + 'AGY_LAUNCH_ID')), None)
+    if selected is None:
+        return
+    raw_provider = os.environ.get(selected + 'CLI_PROVIDER')
+    if not raw_provider:
+        raw_provider = next((os.environ.get(prefix + 'CLI_PROVIDER') for prefix in prefixes
+                             if os.environ.get(prefix + 'CLI_PROVIDER')), '')
+    provider = (raw_provider or '').strip().lower()
+    root_session = os.environ.get(selected + 'ROOT_SESSION')
+    if provider and provider != 'antigravity':
+        return
+    if not provider and root_session and os.environ.get('CODEX_THREAD_ID') == root_session:
+        return
+    fields = [('cliRunner', os.environ.get(selected + 'CLI_RUNNER') == '1'),
+              ('rootSessionId', root_session)]
+    fields.append(('launchId', os.environ.get(selected + 'AGY_LAUNCH_ID')))
+    inherited = False
+    for key, value in fields:
+        if key not in payload and value:
+            payload[key] = value
+            inherited = True
+    if inherited:
+        payload['cliRunnerEnv'] = True
+        payload['hookPpid'] = os.getppid()
+        if provider:
+            payload.setdefault('cliProvider', provider)
+
+
 def main():
     parent = os.getppid()
     explicit = arg_event(sys.argv[1:])
@@ -290,14 +325,7 @@ def main():
         if explicit:
             payload['hookEventName'] = explicit
         event_name = payload.get('hookEventName') or explicit
-        launch_id = os.environ.get('SESSION_BOARD_AGY_LAUNCH_ID')
-        if launch_id and 'launchId' not in payload:
-            payload['launchId'] = launch_id
-        if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
-            payload['cliRunner'] = True
-        root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
-        if root_session and 'rootSessionId' not in payload:
-            payload['rootSessionId'] = root_session
+        _enrich_runner_identity(payload)
         ls_addr = os.environ.get('ANTIGRAVITY_LS_ADDRESS') or ''
         if ':' in ls_addr and 'lsHttpPort' not in payload:
             try:

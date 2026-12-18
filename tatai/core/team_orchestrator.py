@@ -2468,7 +2468,7 @@ def _extract_latest_assistant_reply(
             if not is_final_answer(message):
                 if require_final_tail and not parts:
                     return None
-                if reply and fallback is None:
+                if reply and fallback is None and not message.get('tool_only'):
                     fallback = reply, index
                 continue
             if not reply:
@@ -3050,7 +3050,7 @@ def _launch_or_resume_codex_worker(
             thread_name=codex_worker_title,
         )
         bridge.start()
-        if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+        if not app_server_bridge.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
             raise RuntimeError(bridge.start_error or 'Codex 创建子会话超时')
         worker_sid = bridge.task_id
         now = time.time()
@@ -3223,7 +3223,8 @@ def _launch_or_resume_claude_worker(
             root_session_id=worker_sid,
             cwd=cwd,
             command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=worker_sid, data_dir=paths.DATA_DIR, port=paths.PORT),
+            env=cli_turn_runner.clean_cli_env(provider='claude', root_session_id=worker_sid,
+                                             data_dir=paths.DATA_DIR, port=paths.PORT),
             target_native_id=native,
             clean_prompt=clean_prompt,
             turn_id=turn_id,
@@ -3585,7 +3586,8 @@ def _launch_or_resume_antigravity_worker(
                 schedule_hide_background_conversation(native_id, force=True)
 
         prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
-        env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=paths.DATA_DIR, port=paths.PORT)
+        env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
+                                           data_dir=paths.DATA_DIR, port=paths.PORT)
         if _use_legacy_agy_cli():
             cmd = cli_turn_runner.build_antigravity_command(
                 cwd, prompt_with_imgs, mode='new', model=model, effort=effort,
@@ -4107,7 +4109,7 @@ def _reverify_empty_antigravity_reply(
         if stop_event is not None and stop_event.is_set():
             return '', baseline
         reply, cursor = _extract_latest_assistant_reply(
-            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+            board, worker_sid, baseline, flush_wait=0.0, final_only=True, with_cursor=True,
         )
         if (reply or '').strip():
             return reply, cursor
@@ -4128,7 +4130,9 @@ def _reverify_empty_antigravity_reply(
                 **({'cancel_event': cancel_event} if cancel_event is not None else {}),
                 deadline=deadline, **completion_kw,
             )
-            reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+            reply, cursor = _extract_latest_assistant_reply(
+                board, worker_sid, baseline, final_only=True, with_cursor=True,
+            )
             if (reply or '').strip():
                 return reply, cursor
             now_m = time.monotonic()
@@ -4169,7 +4173,7 @@ def _reverify_empty_antigravity_reply(
 
     if stop_event is None or not stop_event.is_set():
         reply, cursor = _extract_latest_assistant_reply(
-            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+            board, worker_sid, baseline, flush_wait=0.0, final_only=True, with_cursor=True,
         )
         if (reply or '').strip():
             return reply, cursor
@@ -4208,13 +4212,22 @@ def _await_worker_reply(
         board, worker_sid, stop_event, is_root_worker=is_root_worker, **deadline_kw, **completion_kw,
     )
     guard = mid_turn_inject_guard
-    reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+    with board.lock:
+        wtask_prov = ((getattr(board, 'sessions', None) or {}).get(worker_sid) or {}).get('provider')
+    prefer_final_first = (wtask_prov == 'antigravity')
+    reply, cursor = _extract_latest_assistant_reply(
+        board, worker_sid, baseline, final_only=prefer_final_first, with_cursor=True,
+    )
     if not (reply or '').strip():
         reply, cursor = _reverify_empty_antigravity_reply(
             board, worker_sid, baseline, stop_event,
             is_root_worker=is_root_worker, deadline=deadline, wait_stats=wait_stats,
             **({'cancel_event': cancel_event} if cancel_event is not None else {}),
         )
+        if not (reply or '').strip() and prefer_final_first:
+            reply, cursor = _extract_latest_assistant_reply(
+                board, worker_sid, baseline, flush_wait=0.0, final_only=False, with_cursor=True,
+            )
     waits = 0
     validated_injection = None
     while True:
@@ -5010,8 +5023,6 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
                 kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
                 continue
-            if not isinstance(exc, RuntimeError):
-                raise
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
@@ -5070,6 +5081,8 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 role = next_role
                 kwargs.update(harness_override=None, codex_options=None, resume_attach=None)
                 continue
+            if not isinstance(exc, RuntimeError):
+                raise
             if workflow_actor or not is_quota_exhausted_error(exc) or (
                 stop_event is not None and stop_event.is_set()
             ):
@@ -14522,10 +14535,12 @@ def _reconcile_team_transcript(board, root_session_id, messages, enabled):
 
 
 def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
-                         include_question_cards=False, project_triggers=True):
-    """Build the unified timeline, preserving a stable ledger and a fresh live tail."""
+                         include_question_cards=False, project_triggers=True, copy_result=True):
+    """Build the unified timeline. Borrowed results must be treated as read-only."""
     with _session_transcript_lock(board, root_session_id, team=True):
-        result = _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+        result = _read_team_transcript(
+            board, root_session_id, native_images, ledger_only, include_question_cards, copy_result=copy_result,
+        )
     return with_system_trigger_messages(board, root_session_id, result) if project_triggers else result
 
 
@@ -14540,7 +14555,8 @@ def _copy_team_transcript(value):
     return value
 
 
-def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
+def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards, *,
+                          copy_result=True):
     info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
         board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
     )
@@ -14555,7 +14571,8 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(board, root_session_id, cached['result']['messages'], enabled)
-        return _copy_team_transcript(cached['result'])
+        result = cached['result']
+        return _copy_team_transcript(result) if copy_result else result
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
     prefix = get_formatted_transcript(board, prefix_id, prefix_key)
@@ -14788,4 +14805,5 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             snapshot = _copy_team_transcript(res) if project_root or delta else res
             put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
                                     native_images=resolved_images, content_stamp=wire_stamp)
-    return _copy_team_transcript(res)
+            res = snapshot
+    return _copy_team_transcript(res) if copy_result else res

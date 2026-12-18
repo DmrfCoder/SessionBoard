@@ -44,6 +44,38 @@ def _spool_observation(event):
         return None
 
 
+def _enrich_runner_identity(payload):
+    """Only inherit this host's identity; retain explicit Hook input unchanged."""
+    current_name = getattr(_identity, 'ENV_CLI_PROVIDER', None) or getattr(_identity, 'ENV_CLI_RUNNER', 'SESSION_BOARD_CLI_RUNNER')
+    current_prefix = current_name.rsplit('CLI_', 1)[0]
+    prefixes = tuple(dict.fromkeys((current_prefix, 'TOWER_', 'TATAI_', 'SESSION_BOARD_')))
+    selected = next((prefix for prefix in prefixes
+                     if os.environ.get(prefix + 'CLI_RUNNER') == '1'
+                     or os.environ.get(prefix + 'ROOT_SESSION')), None)
+    if selected is None:
+        return
+    raw_provider = os.environ.get(selected + 'CLI_PROVIDER')
+    if not raw_provider:
+        raw_provider = next((os.environ.get(prefix + 'CLI_PROVIDER') for prefix in prefixes
+                             if os.environ.get(prefix + 'CLI_PROVIDER')), '')
+    provider = (raw_provider or '').strip().lower()
+    root_session = os.environ.get(selected + 'ROOT_SESSION')
+    if provider and provider != 'codex':
+        return
+    fields = [('cli_runner', os.environ.get(selected + 'CLI_RUNNER') == '1'),
+              ('root_session_id', root_session)]
+    inherited = False
+    for key, value in fields:
+        if key not in payload and value:
+            payload[key] = value
+            inherited = True
+    if inherited:
+        payload['cli_runner_env'] = True
+        payload['hook_ppid'] = os.getppid()
+        if provider:
+            payload.setdefault('cli_provider', provider)
+
+
 def main():
     if os.environ.get('TOWER_IGNORE_SESSION') == '1' or os.environ.get('SESSION_BOARD_IGNORE') == '1':
         return
@@ -59,10 +91,7 @@ def main():
             return
         if event.get('ephemeral') is True or ('transcript_path' in event and not event.get('transcript_path')):
             return
-        if os.environ.get(_ENV_CLI_RUNNER) == '1':
-            event['cli_runner'] = True
-        if os.environ.get(_ENV_ROOT_SESSION):
-            event.setdefault('root_session_id', os.environ[_ENV_ROOT_SESSION])
+        _enrich_runner_identity(event)
         from service_control import ensure_server
         if not ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             _spool_observation(event)

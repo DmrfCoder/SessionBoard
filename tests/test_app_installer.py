@@ -1,6 +1,7 @@
 """Tests for tatai.install.app_installer and tatai.install.cli (M4-5)."""
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import struct
@@ -102,6 +103,79 @@ class AppInstallerTests(unittest.TestCase):
                 python_src=py_src,
             )
         return resources, info
+
+    def _registered_antigravity_bundle(self, name):
+        resources, info = self._build_bundle(name)
+        source = ROOT / 'plugins/session-board-antigravity'
+        shutil.copytree(source, self.root / ('proj-' + name) / 'plugins/session-board-antigravity')
+        app_installer.assemble_bundle_plugins(self.root / ('proj-' + name), resources / 'plugins')
+        # The fake payload must expose the hook entry for integration.plan().
+        payload = resources / 'payload'
+        (payload / 'scripts/antigravity_hook.py').write_text('# fake hook')
+        shutil.copyfile(ROOT / 'tatai/identity.py', payload / 'tatai/identity.py')
+        manifest = json.loads((payload / 'manifest.json').read_text())
+        files = install.file_manifest(payload)
+        files.pop('manifest.json', None)
+        manifest.update(files=files, content_hash=install.manifest_hash(files),
+                        version=app_installer.service_runtime.build_version(payload))
+        (payload / 'manifest.json').write_text(json.dumps(manifest))
+        self.home = self.root / 'home'
+        (self.home / '.gemini').mkdir(parents=True)
+        (self.data / 'antigravity-integration.json').write_text(json.dumps({'enabled': True, 'content_hash': 'old'}))
+        return resources, manifest
+
+    def test_host_plugins_bundle_first_install_fast_path_and_ota(self):
+        import antigravity_integration as agy
+        resources, manifest = self._registered_antigravity_bundle('host-sync')
+        with patch.object(agy, 'try_cli_path', return_value=None):
+            first = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.home)
+            self.assertTrue(first['host_plugins_synced']['antigravity']['synced'])
+            target = agy._plugins_dir(self.home) / agy.PLUGIN
+            (target / 'scripts/read_session.py').write_text('# drift')
+            second = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.home)
+            self.assertFalse(second['changed'])
+            self.assertTrue(second['host_plugins_synced']['antigravity']['synced'])
+            third = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.home)
+            self.assertEqual(third['host_plugins_synced']['antigravity']['reason'], 'up_to_date')
+            (target / 'scripts/read_session.py').write_text('# drift again')
+            ota = app_installer.stage_and_activate_ota_runtime(
+                resources, self.data, expected_content_hash=manifest['content_hash'],
+                release_version='9.0.0', home=self.home)
+            self.assertTrue(ota['host_plugins_synced']['antigravity']['synced'])
+            report = json.loads((Path(ota['report_dir']) / 'report.json').read_text())
+            self.assertEqual(report['host_plugins_synced'], ota['host_plugins_synced'])
+
+    def test_host_sync_runs_on_locked_fast_and_preserved_ota_paths(self):
+        resources, _ = self._build_bundle('sync-fast')
+        app_installer.install_or_upgrade_from_bundle(resources, self.data)
+        summary = {'antigravity': {'ok': True, 'synced': True}}
+        with patch.object(app_installer, 'sync_registered_host_plugins', return_value=summary) as sync:
+            with patch.object(app_installer, '_is_idempotent_current', side_effect=[None, {
+                    'locator': {}, 'owner': {}}]):
+                locked = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.root)
+                self.assertEqual(locked['host_plugins_synced'], summary)
+                sync.assert_called_with(self.data, home=self.root)
+            with patch.object(app_installer, '_is_idempotent_current', return_value=None), \
+                    patch.object(app_installer, '_preserved_newer_ota_runtime', return_value={
+                        'locator': {}, 'owner': {}, 'release_root': self.root}):
+                preserved = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.root)
+                self.assertTrue(preserved['preserved_ota'])
+                self.assertEqual(preserved['host_plugins_synced'], summary)
+
+    def test_host_sync_unregistered_and_exception_do_not_block_install(self):
+        import antigravity_integration as agy
+        resources, _ = self._build_bundle('no-host')
+        with patch.object(agy, 'sync_if_stale', side_effect=AssertionError('must not inspect home')):
+            result = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.root / 'absent')
+            self.assertEqual(result['host_plugins_synced'], {})
+            self.assertFalse((self.root / 'absent').exists())
+        (self.data / 'antigravity-integration.json').write_text(json.dumps({'enabled': True}))
+        src = self.data / 'runtime/plugins/session-board-antigravity'
+        src.mkdir()
+        with patch.object(agy, 'sync_if_stale', side_effect=RuntimeError('host unavailable')):
+            result = app_installer.install_or_upgrade_from_bundle(resources, self.data, home=self.root / 'absent')
+            self.assertTrue(result['ok'])
+            self.assertFalse(result['host_plugins_synced']['antigravity']['ok'])
 
     def test_detect_macho_architectures_supports_fat_thin_and_shim(self):
         # 1. Universal FAT Mach-O with arm64 + x86_64

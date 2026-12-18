@@ -486,7 +486,7 @@ def launch_codex_main_readonly(launch):
                 thread_name=title,
             )
             bridge.start()
-            if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+            if not codex.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
                 raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
             sid = bridge.task_id
         else:

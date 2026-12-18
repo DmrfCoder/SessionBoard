@@ -293,7 +293,7 @@ class WorktreeConflictIsolationTests(GitWorktreeFixture):
         return result, request._session_followup_payload.call_args.kwargs['messages']
 
     def test_native_cache_and_final_only_follow_conflict_state_without_log_append(self):
-        job, prompt, _ = self.prepare()
+        job, prompt, request_id = self.prepare()
         self.board.followups[self.sid]['status'] = 'completed'
         path = self.data / 'rollout.jsonl'
         native = []
@@ -318,6 +318,25 @@ class WorktreeConflictIsolationTests(GitWorktreeFixture):
         self.assertNotEqual(running['revision'], blocked['revision'])
         self.assertNotEqual(running['stamp'], blocked['stamp'])
         self.assertEqual(blocked['messages'][-1]['worktree_conflict_state'], 'blocked')
+        snapshot = transcripts.cached_transcript_snapshot(
+            self.board, self.sid, has_history=False, include_question_cards=True,
+        )
+        self.assertEqual(snapshot['result']['messages'], blocked['messages'])
+        with patch.object(transcripts, '_read_projected_transcript', side_effect=AssertionError('rebuilt conflict timeline')):
+            self.assertTrue(self.read_messages(since=4, rev=blocked['revision'], stamp=blocked['stamp'])[0]['unchanged'])
+
+        # Editing an attempt in place can leave the board stamp and native log
+        # intact, but it must invalidate the projected snapshot.
+        attempts = self.store.get_integration_job(job['job_id'])['meta']['conflict_requests']
+        self.store.patch_integration_job_meta(job['job_id'], {
+            'conflict_requests': {**attempts, request_id: dict(attempts[request_id], state='completed')},
+        })
+        self.assertIsNone(transcripts.cached_transcript_snapshot(
+            self.board, self.sid, has_history=False, include_question_cards=True,
+        ))
+        updated, _ = self.read_messages(since=4, rev=blocked['revision'], stamp=blocked['stamp'])
+        self.assertEqual(updated['messages'][-1]['worktree_conflict_state'], 'completed')
+        self.assertNotEqual(updated['revision'], blocked['revision'])
         final, _ = self.read_messages(final_only=1)
         self.assertEqual([m['text'] for m in final['messages']], ['业务', '业务终答'])
 

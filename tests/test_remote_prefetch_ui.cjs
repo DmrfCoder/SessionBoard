@@ -20,12 +20,13 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
   const requests = [];
   const opened = new Set();
   const cached = new Map();
+  const disk = new Map();
   const nodes = new Map();
   let epoch = 0;
   let active = 0;
   let peak = 0;
   const f = {
-    requests, opened, cached,
+    requests, opened, cached, disk,
     get peak() { return peak; },
     gate: async () => {},
     messageResponse: url => ({messages: [], revision: 2, stamp: 'new', ...(url.includes('?since=') && {start: 1})}),
@@ -61,7 +62,7 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
     messageCache: {
       peek: id => cached.get(id),
       openedAt: id => opened.has(id) ? 1 : 0,
-      load: async id => cached.get(id),
+      load: async id => cached.get(id) || disk.get(id),
       save: (id, messages, revision, stamp) => cached.set(id, {messages, revision, stamp}),
     },
   });
@@ -69,12 +70,12 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
   return f;
 }
 
-test('remote list cold start makes zero background message requests', async () => {
+test('remote list cold start only fetches cold unread completions', async () => {
   const f = fixture({relay: true});
   f.scope.tasks[0].status = 'running';
   f.scope.tasks[1].unread = true;
-  await f.scope.prefetchConversations(['s1']);
-  assert.deepEqual(f.requests, []);
+  await f.scope.prefetchConversations(['s1', 's2']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages']);
 });
 
 test('a remote computer refreshes at most two opened stale caches, one at a time', async () => {
@@ -88,8 +89,8 @@ test('a remote computer refreshes at most two opened stale caches, one at a time
   for (const task of f.scope.tasks.slice(5, 10)) task.updated_at += 100;
   await f.scope.prefetchConversations();
   assert.deepEqual(f.requests, [
-    '/api/sessions/s0/messages?since=1&rev=1&stamp=old',
-    '/api/sessions/s1/messages?since=1&rev=1&stamp=old',
+    '/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2',
+    '/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2',
   ]);
   assert.equal(f.peak, 1);
   assert.equal(f.cached.get('s0').stamp, 'new');
@@ -106,7 +107,7 @@ test('remote background prefix drift does not retry with full history', async ()
   f.warm('s0');
   f.messageResponse = () => ({start: 1, prefix_sig: 'changed', messages: [], revision: 2, stamp: 'new'});
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&rev=1&stamp=old']);
+  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2']);
   assert.equal(f.cached.get('s0').stamp, 'old');
 });
 
@@ -122,7 +123,71 @@ test('background prefetch waits for the selected message request', async () => {
   f.scope.messagesBusy = null;
   foreground.resolve();
   await scheduled;
-  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&rev=1&stamp=old']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2']);
+});
+
+for (const relay of [false, true]) {
+  test(`${relay ? 'remote' : 'local'} prioritizes completed sessions over six active reads and retains interrupted candidates`, async () => {
+    const f = fixture({relay, count: 10});
+    for (const task of f.scope.tasks.slice(0, 6)) {
+      Object.assign(task, {status: 'running', updated_at: Date.now() / 1000});
+      f.warm(task.session_id);
+    }
+    const completed = ['s6', 's7', 's8', 's9'];
+    f.scope.tasks[6].unread = true;
+    for (const id of completed.slice(1)) {
+      f.disk.set(id, {messages: [{role: 'user', text: id}], revision: 1, stamp: 'old'});
+    }
+    assert.equal(f.cached.has('s7'), false);
+    const gate = deferred();
+    f.gate = () => gate.promise;
+    const prefetch = f.scope.prefetchConversations(completed);
+    await turn();
+    const ids = () => f.requests.map(url => url.split('/')[3]);
+    assert.deepEqual(ids(), completed.slice(0, relay ? 1 : 3));
+    const foreground = deferred();
+    f.scope.messagesBusy = foreground.promise;
+    gate.resolve();
+    await prefetch;
+    assert.deepEqual(ids(), completed.slice(0, relay ? 1 : 3));
+    assert.equal(vm.runInContext('pendingCompletedPrefetches().has("s9")', f.scope), true);
+
+    f.scope.messagesBusy = null;
+    foreground.resolve();
+    await f.scope.prefetchConversations();
+    assert.deepEqual(ids().slice(0, 4), completed);
+    assert.match(f.requests[1], /\/s7\/messages\?since=1&rev=1&stamp=old&pv=2$/);
+    assert.equal(vm.runInContext('pendingCompletedPrefetches().size', f.scope), 0);
+    if (relay) assert.equal(f.peak, 1);
+  });
+}
+
+test('remote completion requests have a four-request budget and fresh entries consume none', async () => {
+  const f = fixture({relay: true, count: 8});
+  for (const task of f.scope.tasks) task.unread = true;
+  f.warm('s0', {stamp: 'new'});
+  await f.scope.prefetchConversations();
+  assert.deepEqual(f.requests.map(url => url.split('/')[3]), ['s1', 's2', 's3', 's4']);
+  assert.equal(f.peak, 1);
+});
+
+test('switching computers preserves the original completion queue without mixing session IDs', async () => {
+  const f = fixture({relay: true, count: 2});
+  let scope = 'pc:first:';
+  f.scope.activeComputerScope = () => scope;
+  f.scope.document.visibilityState = 'hidden';
+  f.disk.set('s0', {messages: [{role: 'user', text: 'cached'}], revision: 1, stamp: 'old'});
+  await f.scope.prefetchConversations(['s0']);
+  scope = 'pc:second:';
+  f.switchComputer();
+  f.scope.document.visibilityState = 'visible';
+  await f.scope.prefetchConversations();
+  assert.deepEqual(f.requests, []);
+
+  scope = 'pc:first:';
+  f.switchComputer();
+  await f.scope.prefetchConversations();
+  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2']);
 });
 
 test('local direct still prefetches cold history with three workers', async () => {
@@ -186,7 +251,7 @@ for (const autoSelect of [false, true]) {
     await turn();
     assert.deepEqual(f.requests, [
       '/api/sessions/s0/messages',
-      '/api/sessions/s1/messages?since=1&rev=1&stamp=old',
+      '/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2',
     ]);
   });
 }

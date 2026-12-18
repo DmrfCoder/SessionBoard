@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 from threading import RLock
@@ -243,6 +244,55 @@ class WorktreeDeployHiddenTests(GitWorktreeFixture):
         self.child_task['last_activity_at'] += 1
         self.assertNotEqual(events.content_stamp(self.board, self.parent_task), before)
         self.assertNotEqual(events.board_signature(self.board), signature)
+
+    def test_settled_deployment_reuses_full_snapshot_until_a_dependency_changes(self):
+        def write_answer(sid, text):
+            log = self.data / f'{sid}.jsonl'
+            log.write_text(json.dumps({
+                'timestamp': '2026-12-18T10:00:00Z', 'type': 'response_item',
+                'payload': {'type': 'message', 'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': text}]},
+            }) + '\n')
+            self.board.rollout_paths[sid] = log
+
+        write_answer(self.parent, 'work finished')
+        write_answer(self.child, 'deployed before')
+        self.queue()
+        self.finish()
+        transcripts.read_transcript(self.board, self.parent)
+        self.assertIsNone(transcripts.cached_transcript_snapshot(self.board, self.parent, has_history=False))
+
+        self.child_task['status'] = 'completed'
+        handoff = self.store.get_worktree(self.parent)['meta']['deploy_handoff']
+        handoff = dict(handoff, state='settled', post_deploy_commit={'state': 'committing'})
+        self.store.update_worktree_meta(self.parent, {'deploy_handoff': handoff})
+        settled = transcripts.read_transcript(self.board, self.parent)
+        with patch.object(transcripts, '_read_projected_transcript', side_effect=AssertionError('rebuilt full deployment')):
+            cached = transcripts.cached_transcript_snapshot(self.board, self.parent, has_history=False)
+            self.assertEqual(cached['result'], settled)
+            self.assertEqual(transcripts.read_transcript(self.board, self.parent), settled)
+
+        stamp = events.content_stamp(self.board, self.parent_task)
+        write_answer(self.child, 'deployed update')
+        self.assertIsNone(transcripts.cached_transcript_snapshot(self.board, self.parent, has_history=False))
+        updated = transcripts.read_transcript(self.board, self.parent)
+        self.assertNotEqual(events.content_stamp(self.board, self.parent_task), stamp)
+        self.assertIn('deployed update', [message['text'] for message in updated['messages']])
+
+        self.store.update_worktree_meta(self.parent, {
+            'deploy_handoff': dict(handoff, post_deploy_commit={'state': 'blocked'}),
+        })
+        commit_blocked = transcripts.read_transcript(self.board, self.parent)
+        self.assertNotEqual(transcripts.transcript_prefix_sig_v2(updated['messages']),
+                            transcripts.transcript_prefix_sig_v2(commit_blocked['messages']))
+
+        self.store.update_worktree_meta(self.parent, {
+            'deploy_handoff': dict(handoff, state='blocked', message='deployment blocked'),
+        })
+        self.assertIsNone(transcripts.cached_transcript_snapshot(self.board, self.parent, has_history=False))
+        blocked = transcripts.read_transcript(self.board, self.parent)
+        event = next(message for message in blocked['messages'] if message.get('kind') == 'worktree_deploy_event')
+        self.assertEqual((event['event_state'], event['text']), ('blocked', 'deployment blocked'))
 
     def test_interrupt_prefers_native_parent_then_forwards_all_modes(self):
         old_sid = self.child

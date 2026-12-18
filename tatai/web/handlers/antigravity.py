@@ -34,6 +34,7 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import (
     append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language, with_reply_style, with_visual_guidance,
 )
@@ -1100,7 +1101,8 @@ class AntigravityHandlers:
                 if not finish_antigravity_launch(self.server, launch_id, sid=sid):
                     _notify_board_changed(self.server)
 
-            env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
+            env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
+                                               data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
             if _use_legacy_agy_cli():
                 cmd = cli_turn_runner.build_antigravity_command(
                     root,
@@ -1525,14 +1527,39 @@ class AntigravityHandlers:
     def handle_antigravity_hook(self):
         try:
             import antigravity_hook_dispatch
+            raw = self.read_plugin_json()
             event = antigravity_hook_dispatch.normalize(
-                self.read_plugin_json(),
+                raw,
                 gemini_home=antigravity_sessions.GEMINI_HOME,
             )
             sid = event['session_id']
+            if event.get('isolated_foreign_root'):
+                with self.server.lock:
+                    output, wait, _, _ = self.antigravity_decide(event)
+                if event.get('_persist_excluded'):
+                    persist_observed(self.server)
+                self.send_json(200, {'output': output, 'wait': wait, 'session_id': sid})
+                return
+            if validate_hook_runner_claims(self.server, 'antigravity', event) and 'transcriptPath' in raw:
+                event['isolated_background'] = antigravity_hook_dispatch.is_isolated_or_ephemeral_transcript(
+                    dict(raw, launchId=event.get('launch_id'), cliRunner=event.get('cli_runner')),
+                    event['native_session_id'], gemini_home=antigravity_sessions.GEMINI_HOME,
+                )
             if event.get('last_assistant_message'):
                 event['last_assistant_message'] = goal_anchor.strip_goal_snapshots(event['last_assistant_message'])
             native_id = event.get('native_session_id')
+            launch_id = event.get('launch_id')
+            found_req_id = None
+            if not launch_id and not event.get('cli_runner'):
+                if event.get('raw_last_user_input'):
+                    _, found_req_id = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
+                if not found_req_id and not event.get('transcript_path'):
+                    home = antigravity_sessions.GEMINI_HOME
+                    path = antigravity_sessions.find_transcript(native_id, gemini_home=home)
+                    if path is not None:
+                        event['transcript_path'] = antigravity_hook_dispatch.transcript_path(
+                            {'transcriptPath': str(path)}, native_id, gemini_home=home,
+                        )
             # The cached parent index also covers hooks that arrive before the transcript.
             root_native_id, agent_name = antigravity_sessions.subagent_parent_info(native_id)
             if root_native_id or (event.get('transcript_path')
@@ -1574,12 +1601,8 @@ class AntigravityHandlers:
                 observe_main_deploy_hook(self.server, mapped_root or sid, event, output)
                 self.send_json(200, {'output': output, 'wait': None, 'session_id': sid})
                 return
-            launch_id = event.get('launch_id')
             if not launch_id and not event.get('cli_runner'):
                 sidecar = antigravity_sidecar(self.server)
-                found_req_id = None
-                if event.get('raw_last_user_input'):
-                    _, found_req_id = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
                 if not found_req_id and event.get('transcript_path'):
                     found_req_id = antigravity_sessions.first_board_request_id(event['transcript_path'])
                 matched_launch = (
@@ -1669,6 +1692,13 @@ class AntigravityHandlers:
                                     'model': launch_info.get('model') or event.get('model') or '',
                                     'workspace': launch_info.get('cwd') or event.get('cwd') or '',
                                 }
+                existing_task = self.server.sessions.get(root_sid) or {}
+                if event.get('isolated_background') and (
+                    launch_id or launch_info or bound_in_team_workers or event.get('team_root_session_id')
+                    or existing_task.get('created_by_board') or existing_task.get('launch_id')
+                    or event.get('transcript_path')
+                ):
+                    event['isolated_background'] = False
                 takeover_stop = False
                 if event['hook_event_name'] == 'Stop' and not is_child and not event.get('cli_runner'):
                     takeover = active_antigravity_desktop_takeover(self.server, root_sid)
@@ -1736,7 +1766,7 @@ class AntigravityHandlers:
                             })
             try:
                 with recovery_lock:
-                    policy = hook_bridge.request_policy(self.server, event)
+                    policy = {} if event.get('isolated_background') else hook_bridge.request_policy(self.server, event)
                     event['goal_archive_step'] = policy.get('goal_archive_step')
                     policy_block = bool(policy.get('block') or (
                         event['hook_event_name'] == 'PreToolUse' and policy.get('stop_reason')
@@ -1813,6 +1843,14 @@ class AntigravityHandlers:
         except Exception as exc:
             self.send_json(503, {'error': str(exc)[:500]})
 
+    def _exclude_antigravity_session_locked(self, event):
+        sid = event['session_id']
+        self.server.excluded_sessions.add(sid)
+        if self.server.sessions.pop(sid, None) is not None:
+            event['_persist_excluded'] = True
+        self.server.followups.pop(sid, None)
+        event['subagent'] = True
+
     def antigravity_decide(self, event):
         """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""
         name, sid = event['hook_event_name'], event['session_id']
@@ -1822,6 +1860,9 @@ class AntigravityHandlers:
         default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
             antigravity_queue.allow_stop_output() if name == 'Stop' else {})
         denial = self._worktree_tool_denial(event, root_sid)
+        if event.get('isolated_foreign_root'):
+            self._exclude_antigravity_session_locked(event)
+            return (denial or self._review_tool_denial(event, root_sid) or default_out, None, False, None)
         if denial:
             return (denial, None, False, None)
         if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
@@ -1862,11 +1903,10 @@ class AntigravityHandlers:
             and not existing_task.get('launch_id')
             and (event.get('isolated_background') or matched_ignored_bg)
         ):
-            self.server.excluded_sessions.add(sid)
-            existed = self.server.sessions.pop(sid, None) is not None
-            self.server.followups.pop(sid, None)
-            if existed:
-                event['_persist_excluded'] = True
+            if name == 'SessionStart' and not matched_ignored_bg:
+                # The first invocation can arrive with the launch marker or persisted transcript.
+                return (default_out, None, False, None)
+            self._exclude_antigravity_session_locked(event)
             if (
                 matched_ignored_bg
                 and not event.get('isolated_background')
@@ -1879,7 +1919,6 @@ class AntigravityHandlers:
                     preferred_port=event.get('ls_http_port'),
                     gemini_home=antigravity_sessions.GEMINI_HOME,
                 )
-            event['subagent'] = True
             return (default_out, None, False, None)
         from tatai.core import teams as _teams
         team_root = _teams.root_for_worker_session(sid)
@@ -2230,7 +2269,9 @@ class AntigravityHandlers:
                 fstate = self.server.followups.get(sid) or {}
                 active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
                 if current is None:
-                    if name in {'PostToolUse', 'PostInvocation'}:
+                    if name in {'PostToolUse', 'PostInvocation'} or (
+                        name == 'SessionStart' and event.get('isolated_background')
+                    ):
                         return None
                     title = prefetched_title
                     if not title and hook_prompt:
@@ -2286,7 +2327,10 @@ class AntigravityHandlers:
                     if (name == 'PreInvocation'
                             or (activity_hook and status == 'running')
                             or (name == 'SessionStart' and status != 'completed')
-                            or (name == 'PreToolUse' and not recent_completion and turn_tag != previous_turn)):
+                            or (name == 'PreToolUse' and (
+                                current.get('last_event') == 'host_idle_verified'
+                                or (not recent_completion and turn_tag != previous_turn)
+                            ))):
                         current['turn_id'] = turn_tag
                         if hook_prompt:
                             current['last_user_input'] = hook_prompt

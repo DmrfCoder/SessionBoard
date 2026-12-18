@@ -529,6 +529,36 @@ class HookBridgeTests(unittest.TestCase):
             self.request('PreInvocation', **fields)
             self.assertTrue(needs())
 
+    def test_preflight_reason_and_fallback_diagnostic(self):
+        def reason():
+            return hook_bridge.entry_policy_preflight_reason(
+                self.board, 'antigravity', WORKER, root_session_id=ROOT)
+        with patch.object(hook_bridge.archive_bridge, '_read_token', return_value='test-token'), \
+                patch.object(hook_bridge.archive_bridge, '_is_disabled', return_value=False):
+            self.assertEqual(reason(), 'missing_guard')
+            key = (('antigravity', WORKER), None)
+            guard = hook_bridge._PolicyGuard()
+            self.board._hook_policy_guard = {key: guard}
+            self.assertEqual(reason(), 'unsettled')
+            guard.entry_degraded = True
+            self.assertEqual(reason(), 'entry_degraded')
+            guard.entry_degraded = False
+            guard.initial_prompt_entry_settled = True
+            self.assertIsNone(reason())
+            self.board._hook_policy_guard = {}
+            with patch.object(hook_bridge, 'request_policy', return_value={'context': 'same'}) as request, \
+                    patch('sys.stderr', new=StringIO()) as stderr:
+                result = hook_bridge.probe_entry_policy(
+                    self.board, provider='antigravity', session_id=WORKER,
+                    root_session_id=ROOT, role_id='3-1')
+            self.assertEqual(result, {'context': 'same'})
+            self.assertEqual(request.call_count, 1)
+            record = hook_bridge.get_policy_diagnostics(self.board)[-1]
+            self.assertEqual((record['kind'], record['reason']), ('entry_preflight_fallback', 'missing_guard'))
+            self.assertIn('reason=missing_guard', stderr.getvalue())
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, clear=True), [])
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board)[-1], record)
+
     def test_probe_entry_policy_uses_normal_prompt_hook_and_worker_identity(self):
         self._enable_tiered_team()
         self.board.sessions[WORKER] = {'native_session_id': 'native-worker'}

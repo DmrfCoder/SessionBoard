@@ -136,6 +136,7 @@ class ShareRouteIsolationTest(unittest.TestCase):
             f'/api/sessions/{SID_1}/messages',
             f'/api/sessions/{SID_1}/messages?since=5',
             f'/api/sessions/{SID_1}/messages?since=5&rev=12&stamp=12345%3Arunning%3Ao1%3A1796105619.123456%3Aabcdef',
+            f'/api/sessions/{SID_1}/messages?since=5&rev=12&stamp=12345%3Arunning%3Ao1%3A1796105619.123456%3Aabcdef&pv=2',
             f'/api/sessions/{SID_1}/followup',
             f'/api/sessions/{SID_1}/questions',
             f'/api/sessions/{SID_1}/images/0/0',

@@ -108,7 +108,7 @@ test('click opens the complete preloaded card synchronously while questions and 
   assert.deepEqual(f.questionText(), ['现在继续？']);
   assert.deepEqual(f.elements('input').map(el => [el.value, el.disabled]), [['确认', false], ['暂停', false]]);
   assert.equal(f.elements('small')[0].textContent, '继续执行');
-  assert.deepEqual(f.requests.map(r => r.path), [questionsPath(A), messagesPath(A)]);
+  assert.deepEqual(f.requests.map(r => r.path), [messagesPath(A), questionsPath(A)]);
 });
 
 test('switching starts questions for B while A is in flight and ignores A after B renders', async () => {
@@ -119,7 +119,7 @@ test('switching starts questions for B while A is in flight and ignores A after 
   f.scope.select(B);
   const b = f.scope.refreshQuestions();
   assert.notEqual(b, a);
-  assert.deepEqual(f.requests.map(r => r.path), [questionsPath(A), messagesPath(A), questionsPath(B)]);
+  assert.deepEqual(f.requests.map(r => r.path), [messagesPath(A), questionsPath(A), questionsPath(B)]);
 
   f.latest(questionsPath(B)).reply({connected: true, pending: [question('b', '会话 B 的问题')]});
   await b;

@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 
+from tatai import identity
 from tatai.core.approvals import model as approval_model
 from tatai.core.approvals import policy as approval_policy
 
@@ -36,9 +37,8 @@ _VERSION_RE = re.compile(
 _CLEAN_ENV_DROP_PREFIXES = ('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_', 'ANTIGRAVITY_', 'SESSION_BOARD_')
 _CLEAN_ENV_DROP_EXACT = frozenset({
     'CLAUDECODE', 'CLAUDE_PID', 'BOARD_DATA_DIR', 'BOARD_PORT',
-    'TATAI_DATA_DIR', 'TATAI_PORT', 'TATAI_CLI_RUNNER', 'TATAI_ROOT_SESSION',
-    'TATAI_AGY_LAUNCH_ID', 'TATAI_STATUSLINE_DATA_DIR', 'PLUGIN_DATA',
-})
+    'TATAI_DATA_DIR', 'TATAI_PORT', 'TATAI_STATUSLINE_DATA_DIR', 'PLUGIN_DATA', 'CODEX_THREAD_ID',
+}) | identity.RUNNER_IDENTITY_ENV_KEYS
 
 
 class SemVer:

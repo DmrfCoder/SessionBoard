@@ -378,6 +378,29 @@ class AcpTierTests(AcpRunnerTestBase):
             self.assertEqual(acp.build_acp_command('auto_edit'), ['/opt/x/agy', 'acp'])
 
 
+    def test_optional_isolation_flags_and_ephemeral_environment(self):
+        app_data = str(self.work / 'isolated data')
+        inherited = {
+            f'{prefix}_{suffix}': 'old'
+            for prefix in ('SESSION_BOARD', 'TATAI', 'TOWER')
+            for suffix in ('CLI_RUNNER', 'ROOT_SESSION', 'AGY_LAUNCH_ID')
+        }
+        ignore = {'TOWER_IGNORE_SESSION': '1', 'SESSION_BOARD_IGNORE': '1', 'LARKAI_HOOK_BRIDGE_DISABLED': '1'}
+        with patch.dict('os.environ', inherited):
+            default = self.runner('turbo', env=None)
+            isolated = self.runner('turbo', env=None, ephemeral=True, app_data_dir=app_data,
+                                   include_default_customizations=False)
+        self.assertEqual(default.command, [str(self.agy), 'acp', '--dangerously-skip-permissions'])
+        self.assertEqual(default.env[acp.identity.ENV_CLI_RUNNER], '1')
+        self.assertEqual(default.env[acp.identity.ENV_ROOT_SESSION], 'root-1')
+        self.assertEqual(isolated.command, default.command + [
+            '--app-data-dir', app_data, '--include-default-customizations=false',
+        ])
+        self.assertTrue(inherited.keys().isdisjoint(isolated.env))
+        self.assertEqual({key: isolated.env[key] for key in ignore}, ignore)
+        self.assertEqual(self.runner('turbo', env=inherited, ephemeral=True).env, inherited)
+
+
 class AcpDecisionTests(AcpRunnerTestBase):
     def test_deny_and_stop_cancels_the_turn(self):
         self.scenario(steps=[command_tool(after_allow=[{'op': 'text', 'text': 'never'}])])

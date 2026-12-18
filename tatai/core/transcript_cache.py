@@ -23,24 +23,49 @@ _MISSING = object()
 
 
 def _estimated_bytes(key, value, limit):
-    """Account for retained Python containers and payloads once per insertion or update."""
-    total = 256  # Cache bookkeeping and the LRU node.
+    """Account scalar payloads inline and visit each retained container once."""
+    total = 256
     seen = set()
     pending = [key, value]
+    containers = (dict, list, tuple, set, frozenset)
     while pending:
         item = pending.pop()
+        if not isinstance(item, containers):
+            total += sys.getsizeof(item)
+            if total > limit:
+                return total
+            continue
         identity = id(item)
         if identity in seen:
             continue
         seen.add(identity)
         total += sys.getsizeof(item)
-        if total > limit:
-            break
         if isinstance(item, dict):
-            pending.extend(item)
-            pending.extend(item.values())
-        elif isinstance(item, (list, tuple, set, frozenset)):
-            pending.extend(item)
+            total += len(item) * 64  # usual short keys, separately retained
+            for name in item:
+                if isinstance(name, str):
+                    if len(name) > 64:
+                        total += sys.getsizeof(name)
+                elif isinstance(name, containers):
+                    pending.append(name)
+                else:
+                    total += sys.getsizeof(name)
+            values = item.values()
+        else:
+            values = item
+        for child in values:
+            if isinstance(child, (str, bytes, bytearray)):
+                total += sys.getsizeof(child)
+            elif child is None or isinstance(child, (int, float, bool)):
+                total += 32
+            elif isinstance(child, containers):
+                pending.append(child)
+            else:
+                total += sys.getsizeof(child)
+            if total > limit:
+                return total
+        if total > limit:
+            return total
     return total
 
 

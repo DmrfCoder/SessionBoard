@@ -152,7 +152,7 @@ class TranscriptMemoryBoundsTests(unittest.TestCase):
             return codex._read_codex_transcript(board, current)
 
         with (
-            patch.object(cache, 'IMAGE_CACHE_MAX_BYTES', 2200),
+            patch.object(cache, 'IMAGE_CACHE_MAX_BYTES', 3000),
             patch.object(transcripts, '_read_host_transcript', side_effect=read_host) as read,
             patch.object(transcripts.session_hosts, 'owner', return_value={'provider': 'codex'}),
             patch.object(transcripts, '_host_snapshot_stamp', return_value='native'),

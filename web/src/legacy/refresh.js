@@ -33,6 +33,11 @@ function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChange
   return {isEffectiveRunning,behind,questions,followupActive:active&&!behind}
 }
 
+function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
+  return behind&&(statusChanged||syncSigChanged||syncFailed
+    ||typeof hasCurrentMessageRequest!=='function'||!hasCurrentMessageRequest(current))
+}
+
 function saveSessionListSnapshot(installedHosts=null){
   if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
   let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
@@ -111,7 +116,8 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
       const statusChanged=previous?.session_id===current.session_id&&previous.status!==current.status;
       const sync=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
       if(outboxChanged)renderConversation();
-      await Promise.all([sync.questions?refreshQuestions():null,sync.behind?refreshMessages():null,sync.followupActive?refreshFollowup():null]);
+      const pullMessages=shouldRefreshListedMessages(current,{...sync,statusChanged,syncSigChanged});
+      await Promise.all([sync.questions?refreshQuestions():null,pullMessages?refreshMessages():null,sync.followupActive?refreshFollowup():null]);
       if(staleComputer())return;
       showSync();
     }catch(e){showRefreshError()}
@@ -194,7 +200,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
       await Promise.all([
         selected&&!draft&&questions?refreshQuestions():null,
-        selected&&!draft&&behind?refreshMessages():null,
+        selected&&!draft&&shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged})?refreshMessages():null,
         selected&&!draft&&followupActive?refreshFollowup():null,
         current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null
       ]);

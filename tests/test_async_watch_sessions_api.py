@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from tests import test_sessions_cache_perf as cache_fixture
 from tatai.core import schedule_store
+from tatai.core.board import _EVENT_SESSION_MAPS, _TrackedSessionsMap
 from tatai.web import routes, summary
 
 SID = cache_fixture.SID
@@ -127,7 +128,16 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
 
     def test_summary_cache_tracks_watch_set_independently_of_session_revision(self):
         self.session['app_unread'] = True
-        self.server.memory_state_revision = lambda: (bool(self.session.get('last_error')),)
+        neighbor = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+        self.server.sessions = _TrackedSessionsMap({
+            SID: self.session, neighbor: dict(self.session, session_id=neighbor, app_unread=False),
+        })
+        self.session = self.server.sessions[SID]
+        self.server.sessions.clear_aliases()
+        self.server.memory_state_revision = lambda: (
+            self.server.sessions.mutation_revision(), (None,) * len(_EVENT_SESSION_MAPS),
+        )
+        self.server.session_row_revisions = self.server.sessions.row_revisions
         self.stack.enter_context(patch.object(summary.codex_app, 'relay_connected', return_value=False))
         self.stack.enter_context(patch.object(summary, 'direct_bridge_available', return_value=False))
         updater = self.stack.enter_context(patch.object(summary.runtime_updater, 'board_runtime_updater'))
@@ -138,9 +148,11 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             return view['unread_count'], view['attention_count']
 
         self.assertEqual(attention(), (1, 1))
-        self.assertIsNotNone(self.server._summary_count_cache)
+        self.assertIsNotNone(self.server._summary_row_cache)
         job = self.watch()
-        self.assertEqual(attention(), (0, 0))
+        with patch.object(summary, '_summary_row_contribution', wraps=summary._summary_row_contribution) as count:
+            self.assertEqual(attention(), (0, 0))
+        self.assertEqual([call.args[1]['session_id'] for call in count.call_args_list], [SID])
         schedule_store.pause_job(job['job_id'])
         self.assertEqual(attention(), (1, 1))
         schedule_store.resume_job(job['job_id'])

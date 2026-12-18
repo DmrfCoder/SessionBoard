@@ -6,11 +6,13 @@ reads them; it never writes into host brain directories.
 """
 import copy
 from collections import OrderedDict, deque
+from collections.abc import KeysView
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 from functools import lru_cache
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -772,6 +774,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         if (not reset_state and isinstance(state, dict) and isinstance(state.get('daemon_task_ids'), (set, list)))
         else set()
     )
+    short_timer_ids = set(state.get('short_timer_ids', ())) if not reset_state and isinstance(state, dict) else set()
     last_step_ts = (
         float(state['last_step_ts'])
         if (not reset_state and isinstance(state, dict) and isinstance(state.get('last_step_ts'), (int, float)))
@@ -804,6 +807,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             pending = []
             pending_questions = None
             daemon_task_ids = set()
+            short_timer_ids = set()
             last_step_ts = 0.0
             last_reply_tool_less = False
             in_scheduled_turn = False
@@ -812,6 +816,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             if isinstance(state, dict):
                 state['pending_questions'] = None
                 state['daemon_task_ids'] = set()
+                state['short_timer_ids'] = set()
                 state['last_step_ts'] = 0.0
                 state['last_reply_tool_less'] = False
                 state['in_scheduled_turn'] = False
@@ -840,10 +845,10 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             step_type = record.get('type')
             if step_type == 'SYSTEM_MESSAGE' and item is None:
                 scheduled_wakeup = (
-                    _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less)
+                    _is_scheduled_turn_wakeup(record, daemon_task_ids, short_timer_ids, last_step_ts, last_reply_tool_less)
                     or _is_system_restart_wakeup(record, last_reply_tool_less)
                 )
-                if scheduled_wakeup or (last_reply_tool_less and _is_background_task_wakeup(record)):
+                if scheduled_wakeup or (last_reply_tool_less and _is_background_task_wakeup(record, short_timer_ids)):
                     _mark_prev_assistant_turn_end(messages, state)
                     last_reply_tool_less = False
                     pending_questions = None
@@ -901,6 +906,10 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
                             is_daemon_or_cron = has_daemon_or_cron and not has_other_bg
                         if is_daemon_or_cron or CRON_DESC_RE.search(content):
                             daemon_task_ids.add(bg_match.group(1))
+                        else:
+                            duration = _timer_duration_seconds(matched_call, content)
+                            if duration is not None and duration < 300:
+                                short_timer_ids.add(bg_match.group(1))
                 elif record.get('status') == 'DONE' and isinstance(content, str):
                     allow_task_list = (
                         matched_call is None
@@ -925,6 +934,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
     if isinstance(state, dict):
         state['pending_questions'] = pending_questions
         state['daemon_task_ids'] = daemon_task_ids
+        state['short_timer_ids'] = short_timer_ids
         state['last_step_ts'] = last_step_ts
         state['last_reply_tool_less'] = last_reply_tool_less
         state['in_scheduled_turn'] = in_scheduled_turn
@@ -1329,10 +1339,10 @@ def _extract_scheduled_task_message(record):
     return None, None
 
 
-def _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less):
+def _is_scheduled_turn_wakeup(record, daemon_task_ids, short_timer_ids, last_step_ts, last_reply_tool_less):
     """Return True if `record` is a scheduled/cron SYSTEM_MESSAGE initiating a new turn."""
     sender_tid, _body = _extract_scheduled_task_message(record)
-    if not sender_tid:
+    if not sender_tid or sender_tid in short_timer_ids:
         return False
     if daemon_task_ids and sender_tid in daemon_task_ids:
         return True
@@ -1355,7 +1365,7 @@ def _is_system_restart_wakeup(record, last_reply_tool_less):
     )
 
 
-def _is_background_task_wakeup(record):
+def _is_background_task_wakeup(record, short_timer_ids):
     """Recognize host task notifications that wake the model within the current turn."""
     raw = record.get('content')
     if (not isinstance(raw, str) or _is_auto_nudge_content(raw)
@@ -1364,6 +1374,8 @@ def _is_background_task_wakeup(record):
     blocks = [match[1].strip() for match in SYSTEM_WRAPPER_RE.finditer(raw)] or [raw.strip()]
     for block in blocks:
         header = TASK_MSG_HEADER_RE.match(block)
+        if header and header.group(1) in short_timer_ids:
+            continue
         body = block[header.end():].lstrip() if header else block
         task_ref = TASK_MSG_ID_RE.match(body)
         if task_ref:
@@ -1664,47 +1676,192 @@ def has_active_background_task(path, *, now=None, is_subagent=False):
     return bool(active_background_tasks(path, now=now, is_subagent=is_subagent))
 
 
-def _scan_single_app_summary_db(base, app):
-    """Read a single app's `conversation_summaries.db` (read only).
+_SUMMARY_COLUMNS = (
+    'conversation_id', 'status', 'not_fully_idle', 'killed', 'last_modified_time',
+    'parent_conversation_id', 'nesting_depth', 'agent_name', 'title', 'workspace_uris',
+    'last_user_input_time',
+)
+_SUMMARY_ID_BATCH = 400
 
-    Returns `(raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, failed, present)`.
-    """
-    raw_summaries = {}
-    raw_subagents = set()
-    raw_parent_by_child = {}
-    raw_child_rows = {}
+
+@dataclass
+class _SummaryCursor:
+    columns: tuple
+    all_row_ids: set
+    max_modified_time: object
+    max_user_input_time: object
+    max_rowid: int | None
+    running_or_not_idle_ids: set
+    parent_table_subagents: set
+    parent_table_map: dict
+
+
+@dataclass
+class _SummaryRead:
+    rows: list
+    cursor: _SummaryCursor | None = None
+    affected: set | None = None
+    failed: bool = False
+    present: bool = True
+    parent_subagents: set = field(default_factory=set)
+    parents: dict = field(default_factory=dict)
+
+
+def _parent_table_rows(conn, tables):
+    subagents, parents = set(), {}
+    if 'conversation_parents' not in tables:
+        return subagents, parents
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(conversation_parents)')}
+    if 'conversation_id' not in columns:
+        return subagents, parents
+    parent = 'parent_id' if 'parent_id' in columns else 'NULL'
+    for cid, parent_id in conn.execute(f'SELECT conversation_id, {parent} FROM conversation_parents'):
+        if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+            subagents.add(cid)
+            if isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id) and parent_id != cid:
+                parents[cid] = parent_id
+    return subagents, parents
+
+
+def _summary_watermarks(conn, columns):
+    # Separate scalar subqueries let SQLite use the COUNT and indexed MAX fast paths.
+    user_max = (
+        '(SELECT MAX(last_user_input_time) FROM conversation_summaries)'
+        if 'last_user_input_time' in columns else 'NULL'
+    )
+    return conn.execute(
+        'SELECT (SELECT COUNT(*) FROM conversation_summaries), '
+        '(SELECT MAX(last_modified_time) FROM conversation_summaries), ' + user_max,
+    ).fetchone()
+
+
+def _summary_max_rowid(conn):
+    try:
+        return conn.execute('SELECT MAX(_rowid_) FROM conversation_summaries').fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if 'no such column' in str(exc):
+            return None  # Legacy WITHOUT ROWID layouts can still use the timestamp indexes.
+        raise
+
+
+def _summary_rows_by_id(conn, projection, ids):
+    ids = iter(ids)
+    while batch := tuple(islice(ids, _SUMMARY_ID_BATCH)):
+        placeholders = ','.join('?' for _ in batch)
+        yield from conn.execute(f'{projection} WHERE conversation_id IN ({placeholders})', batch)
+
+
+def _is_valid_summary_id(value):
+    return isinstance(value, str) and UUID_RE.fullmatch(value) is not None
+
+
+def _summary_row_running(data):
+    return data.get('status') == 'CASCADE_RUN_STATUS_RUNNING' or bool(data.get('not_fully_idle'))
+
+
+def _summary_columns(conn, fields=_SUMMARY_COLUMNS):
+    available = {row[1] for row in conn.execute('PRAGMA table_info(conversation_summaries)')}
+    return tuple(name for name in fields if name in available)
+
+
+def _read_summary_rows(conn, previous):
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE name IN ('conversation_summaries', 'conversation_parents')",
+    )}
+    parent_subagents, parents = _parent_table_rows(conn, tables)
+    columns = _summary_columns(conn)
+    available = set(columns)
+    if 'conversation_id' not in available:
+        raise sqlite3.OperationalError('conversation_summaries has no conversation_id')
+    projection = f"SELECT {', '.join(columns)} FROM conversation_summaries"
+    has_modified = 'last_modified_time' in available
+    can_increment = (previous is not None and previous.columns == columns
+                     and previous.max_modified_time is not None and has_modified)
+    if not can_increment:
+        rows = [dict(row) for row in conn.execute(projection)]
+        ids = {row['conversation_id'] for row in rows if _is_valid_summary_id(row['conversation_id'])}
+        cursor = None
+        if has_modified and len(ids) == len(rows):
+            _, modified_max, user_max = _summary_watermarks(conn, available)
+            running = {row['conversation_id'] for row in rows if _summary_row_running(row)}
+            cursor = _SummaryCursor(columns, ids, modified_max, user_max, _summary_max_rowid(conn),
+                                    running, parent_subagents, parents)
+        return _SummaryRead(rows, cursor, parent_subagents=parent_subagents, parents=parents)
+
+    parent_changed = previous.parent_table_subagents ^ parent_subagents
+    parent_changed.update(cid for cid in previous.parent_table_map.keys() | parents.keys()
+                          if previous.parent_table_map.get(cid) != parents.get(cid))
+    count, modified_max, user_max = _summary_watermarks(conn, available)
+    # Separate indexed range and PK lookups avoid a planner full-scan when a legacy
+    # database has an index for only one of the timestamp columns.
+    rows_by_id = {}
+    ranges = [('last_modified_time', previous.max_modified_time)]
+    if 'last_user_input_time' in available and previous.max_user_input_time is not None:
+        ranges.append(('last_user_input_time', previous.max_user_input_time))
+    max_rowid = _summary_max_rowid(conn) if previous.max_rowid is not None else None
+    if max_rowid is not None:
+        # A newly inserted historical row can predate both timestamp watermarks.
+        # Include the boundary rowid because SQLite can reuse a just-deleted maximum rowid.
+        ranges.append(('_rowid_', previous.max_rowid))
+    for column, watermark in ranges:
+        for row in conn.execute(f'{projection} WHERE {column} >= ?', (watermark,)):
+            rows_by_id[row['conversation_id']] = dict(row)
+    to_recheck = (previous.running_or_not_idle_ids | parent_changed) - rows_by_id.keys()
+    for row in _summary_rows_by_id(conn, projection, to_recheck):
+        rows_by_id[row['conversation_id']] = dict(row)
+    seen_ids = {cid for cid in rows_by_id if _is_valid_summary_id(cid)}
+    added, deleted = seen_ids - previous.all_row_ids, set()
+    if (count != len(previous.all_row_ids) + len(added)
+            or (max_rowid is not None and max_rowid < previous.max_rowid)):
+        current_ids = {cid for (cid,) in conn.execute('SELECT conversation_id FROM conversation_summaries')
+                       if _is_valid_summary_id(cid)}
+        deleted = previous.all_row_ids - current_ids
+        added = current_ids - previous.all_row_ids
+        for row in _summary_rows_by_id(conn, projection, added - seen_ids):
+            rows_by_id[row['conversation_id']] = dict(row)
+        if count != len(current_ids):
+            return _read_summary_rows(conn, None)
+
+    affected = rows_by_id.keys() | deleted | parent_changed
+    # Publish the new cursor only after every query in this snapshot succeeded.
+    previous.all_row_ids.difference_update(deleted)
+    previous.all_row_ids.update(added)
+    previous.running_or_not_idle_ids.difference_update(affected)
+    previous.running_or_not_idle_ids.update(cid for cid, row in rows_by_id.items()
+                                          if _is_valid_summary_id(cid) and _summary_row_running(row))
+    cursor = _SummaryCursor(columns, previous.all_row_ids, modified_max, user_max, max_rowid,
+                            previous.running_or_not_idle_ids, parent_subagents, parents)
+    return _SummaryRead(list(rows_by_id.values()), cursor, affected, parent_subagents=parent_subagents, parents=parents)
+
+
+def _read_app_summary_db(base, app, previous=None):
     db_path = base / app / 'conversation_summaries.db'
     try:
-        info = db_path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, False
+        if not stat.S_ISREG(db_path.lstat().st_mode):
+            return _SummaryRead([], present=False)
     except OSError:
-        return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, False
+        return _SummaryRead([], present=False)
     conn = _open_readonly_sqlite(db_path, timeout=1.5, allow_immutable_fallback=False)
     if conn is None:
-        return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, True, True
-    try:
+        return _SummaryRead([], failed=True)
+    with closing(conn):
         try:
-            for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
-                cid, parent_id = row[0], row[1]
-                if isinstance(cid, str) and UUID_RE.fullmatch(cid):
-                    raw_subagents.add(cid)
-                    if isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id) and parent_id != cid:
-                        raw_parent_by_child[cid] = parent_id
+            conn.execute('BEGIN')
+            return _read_summary_rows(conn, previous)
         except sqlite3.Error:
-            try:
-                for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
-                    cid = row[0]
-                    if isinstance(cid, str) and UUID_RE.fullmatch(cid):
-                        raw_subagents.add(cid)
-            except sqlite3.Error:
-                pass
-        rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
-    except sqlite3.Error:
-        return {}, set(), {}, {}, True, True
-    finally:
-        conn.close()
+            if previous is not None:
+                # Re-read from a fresh snapshot with the projected full-scan path.
+                try:
+                    conn.rollback()
+                    conn.execute('BEGIN')
+                    return _read_summary_rows(conn, None)
+                except sqlite3.Error:
+                    pass
+            return _SummaryRead([], failed=True)
 
+
+def _project_summary_rows(rows, app, raw_subagents, raw_parent_by_child):
+    raw_summaries, raw_child_rows = {}, {}
     for row in rows:
         data = dict(row)
         cid = data.get('conversation_id')
@@ -1776,7 +1933,18 @@ def _scan_single_app_summary_db(base, app):
             'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
             'app_dir': app,
         }
-    return raw_summaries, raw_subagents, raw_parent_by_child, raw_child_rows, False, True
+    return raw_summaries, raw_subagents, raw_child_rows
+
+
+
+
+def _scan_single_app_summary_db(base, app):
+    """Read a single app's summary, subagent and parent projections (read only)."""
+    result = _read_app_summary_db(base, app)
+    summaries, subagents, children = _project_summary_rows(
+        result.rows, app, set(result.parent_subagents), result.parents,
+    )
+    return summaries, subagents, result.parents, children, result.failed, result.present
 
 
 def _child_rows_to_map(child_rows):
@@ -1900,16 +2068,18 @@ def _collect_descendants(cid, children_map):
     descendants = []
     if cid and children_map:
         visited = {cid}
-        queue = list(children_map.get(cid) or [])
+        children = children_map.get(cid) or ()
+        queue = deque(children.values() if isinstance(children, dict) else children)
         while queue:
-            child = queue.pop(0)
+            child = queue.popleft()
             child_cid = child.get('cid')
             if not child_cid or child_cid in visited:
                 continue
             visited.add(child_cid)
             descendants.append(child)
             if child_cid in children_map:
-                queue.extend(children_map[child_cid])
+                children = children_map[child_cid]
+                queue.extend(children.values() if isinstance(children, dict) else children)
     return descendants
 
 
@@ -1974,8 +2144,9 @@ def _subagent_parent_row(connections, native_id):
                                'WHERE conversation_id=?', (native_id,)).fetchone()
         except sqlite3.Error:
             try:
-                row = conn.execute('SELECT * FROM conversation_summaries WHERE conversation_id=?',
-                                   (native_id,)).fetchone()
+                columns = _summary_columns(conn, ('conversation_id', 'parent_conversation_id', 'agent_name', 'title'))
+                row = conn.execute(f"SELECT {', '.join(columns)} FROM conversation_summaries WHERE conversation_id=?",
+                                   (native_id,)).fetchone() if 'conversation_id' in columns else None
             except sqlite3.Error:
                 row = None
         if row:
@@ -2249,7 +2420,7 @@ def _transcript_tail_is_final_answer(path):
     return inspect_transcript_tail(path)['tail_is_final_answer']
 
 
-def _probe_children_map(conn, root_id, default_app):
+def _probe_children_map(conn, root_id, default_app, columns):
     """Collect non-killed descendant rows for `root_id` from a single summaries DB."""
     children_map = {}
     seen = {root_id}
@@ -2268,10 +2439,10 @@ def _probe_children_map(conn, root_id, default_app):
                     child_ids_from_parents.add((prow[0], prow[1]))
         except sqlite3.Error:
             pass
+        projection = f"SELECT {', '.join(columns)} FROM conversation_summaries"
         rows = conn.execute(
-            f'SELECT * FROM conversation_summaries WHERE parent_conversation_id IN ({placeholders})',
-            tuple(frontier),
-        ).fetchall()
+            f'{projection} WHERE parent_conversation_id IN ({placeholders})', frontier,
+        ) if 'parent_conversation_id' in columns else ()
         next_frontier = []
         for row in rows:
             data = dict(row)
@@ -2294,12 +2465,8 @@ def _probe_children_map(conn, root_id, default_app):
             })
         missing = [(ccid, pid) for ccid, pid in child_ids_from_parents if ccid not in seen]
         if missing:
-            m_placeholders = ','.join('?' for _ in missing)
             pid_by_cid = dict(missing)
-            for row in conn.execute(
-                f'SELECT * FROM conversation_summaries WHERE conversation_id IN ({m_placeholders})',
-                tuple(pid_by_cid),
-            ):
+            for row in _summary_rows_by_id(conn, projection, pid_by_cid):
                 data = dict(row)
                 ccid = data.get('conversation_id')
                 if not isinstance(ccid, str) or data.get('killed') or ccid in seen:
@@ -2319,6 +2486,14 @@ def _probe_children_map(conn, root_id, default_app):
                 })
         frontier = next_frontier
     return children_map
+
+
+_TERMINAL_NON_RUNNING_STATUSES = frozenset({
+    'CASCADE_RUN_STATUS_IDLE', 'CASCADE_RUN_STATUS_CANCELED',
+    'CASCADE_RUN_STATUS_ERROR', 'CASCADE_RUN_STATUS_FAILED',
+})
+_CANCELING_STATUS = 'CASCADE_RUN_STATUS_CANCELING'
+_STALE_NON_IDLE_GRACE_SECONDS = 15.0
 
 
 def probe_conversation_status(native_id, transcript_path=None, gemini_home=None):
@@ -2354,8 +2529,15 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
                 any_failed = True
                 continue
             try:
+                columns = _summary_columns(conn, (
+                    'conversation_id', 'status', 'not_fully_idle', 'killed',
+                    'last_modified_time', 'parent_conversation_id', 'agent_name', 'title',
+                ))
+                if 'conversation_id' not in columns:
+                    any_failed = True
+                    continue
                 row = conn.execute(
-                    'SELECT * FROM conversation_summaries WHERE conversation_id = ?',
+                    f"SELECT {', '.join(columns)} FROM conversation_summaries WHERE conversation_id = ?",
                     (native_id,),
                 ).fetchone()
                 if row is None:
@@ -2369,8 +2551,11 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
                 status = data.get('status') or ''
                 not_idle = bool(data.get('not_fully_idle'))
                 local_children = {}
-                if status != 'CASCADE_RUN_STATUS_RUNNING' and not_idle:
-                    local_children = _probe_children_map(conn, native_id, app)
+                if status != 'CASCADE_RUN_STATUS_RUNNING' and (
+                    not_idle or status in {'', _CANCELING_STATUS}
+                    or (status in _TERMINAL_NON_RUNNING_STATUSES and status != 'CASCADE_RUN_STATUS_IDLE')
+                ):
+                    local_children = _probe_children_map(conn, native_id, app, columns)
                 best_summary = {
                     'status': status,
                     'not_fully_idle': not_idle,
@@ -2428,31 +2613,11 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
     not_idle = bool(summary.get('not_fully_idle', False))
     summary['status'] = status
     summary['not_fully_idle'] = not_idle
-    if status == 'CASCADE_RUN_STATUS_RUNNING':
-        summary['running'] = True
-        summary['idle'] = False
-    elif status == 'CASCADE_RUN_STATUS_IDLE':
-        if not not_idle:
-            summary['running'] = False
-            summary['idle'] = True
-        else:
-            active = _has_active_background_work(
-                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
-            )
-            summary['running'] = active
-            summary['idle'] = not active
-    else:
-        if not not_idle:
-            summary['running'] = False
-            summary['idle'] = False
-        else:
-            active = _has_active_background_work(
-                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
-            )
-            summary['running'] = active
-            summary['idle'] = False
-
-    parent_running = bool(summary.get('running'))
+    parent_running = status == 'CASCADE_RUN_STATUS_RUNNING' or (
+        not_idle and _has_active_background_work(
+            cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
+        )
+    )
     subagent_activity_at = 0.0
     active_subagents = []
     root_path = None
@@ -2500,10 +2665,36 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
                 'updated_at': desc_updated_at,
             })
 
+    idle = False
+    if not parent_running and not active_subagents:
+        if status in _TERMINAL_NON_RUNNING_STATUSES:
+            idle = True
+        elif status in {'', _CANCELING_STATUS}:
+            # CLI sessions can exit without updating the summary back to IDLE.
+            if root_path is None:
+                root_path = _resolve_root_transcript(cid, transcripts=transcripts, gemini_home=gemini_home)
+            tail = inspect_transcript_tail(root_path)
+            if not tail['tail_awaiting_reply']:
+                if status == '' and not not_idle and tail['tail_is_final_answer']:
+                    idle = True
+                else:
+                    transcript_mtime = 0.0
+                    if root_path is not None:
+                        try:
+                            transcript_mtime = root_path.stat().st_mtime
+                        except OSError:
+                            pass
+                    last_activity = max(summary.get('updated_at') or 0.0, subagent_activity_at,
+                                        transcript_mtime, tail['tail_step_at'])
+                    current_time = time.time() if now is None else now
+                    idle = last_activity > 0 and current_time - last_activity >= _STALE_NON_IDLE_GRACE_SECONDS
+
+    summary['running'] = parent_running or bool(active_subagents)
+    summary['idle'] = idle
     if subagent_activity_at > 0:
         summary['subagent_activity_at'] = subagent_activity_at
-    if parent_running and active_subagents:
-        active_subagents.sort(key=lambda s: (s.get('updated_at') or 0.0, s.get('name') or ''), reverse=True)
+    if active_subagents:
+        active_subagents.sort(key=lambda s: (s.get('updated_at') or 0.0, s.get('name') or '', s['id']), reverse=True)
         summary['active_subagents'] = active_subagents[:6]
     else:
         summary['active_subagents'] = []
@@ -2581,6 +2772,8 @@ def _read_annotation_cached(ann_path_str, st):
 
 
 _ANN_FULL_SCAN_MIN_INTERVAL = 10.0
+_COLD_SHARD_SIZE = 16
+_UNREAD_ANN_SHARD_SIZE = 16
 
 
 def _scan_single_app_annotations(base, app, *, prev_anns=None):
@@ -2911,7 +3104,7 @@ def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, a
     summary_title = summary.get('summary_title')
     if not summary and not prompt_title:
         return None, False
-    effective_title = summary_title or prompt_title or 'Antigravity 任务'
+    effective_title = summary_title or prompt_title or ann_title or 'Antigravity 任务'
     if is_ignored_background_session(
         title=effective_title,
         extra_titles=(ann_title, prompt_title),
@@ -2963,8 +3156,10 @@ def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, a
             idle = True
     item = {
         'native_session_id': cid,
-        'title': summary_title or prompt_title or 'Antigravity 任务',
+        'title': effective_title,
+        'annotation_title': ann_title,
         'summary_title': summary_title,
+        'transcript_title': prompt_title,
         'cwd': summary.get('cwd'),
         'created_at': created_at,
         'updated_at': updated_at,
@@ -3078,7 +3273,8 @@ class DeltaResult:
     full: bool
     items: list
     new_subagents: set
-    all_native_ids: frozenset
+    all_native_ids: KeysView  # read-only membership view of the current discovery index
+    promoted_subagents: set = field(default_factory=set)
 
 
 def _dir_mtime_ns(path):
@@ -3114,7 +3310,7 @@ class AntigravityDiscoveryIndex:
         self.app_subagents = {}
         self.app_pbc = {}
         self.app_child_rows = {}
-        self.app_children = {}
+        self.app_cursors = {}
         self.app_failed = set()
         self.app_present = set()
         self.brain_dir_stamps = {}
@@ -3130,11 +3326,12 @@ class AntigravityDiscoveryIndex:
         self.subagents = set()
         self.records = {}
         self.running_cids = set()
-        self.all_native_ids = frozenset()
+        self._cold_ring = OrderedDict()
+        self._annotation_ring = OrderedDict()
         self._merged_summaries = {}
         self._parent_by_child = {}
         self._children_map = {}
-        self._shard_cursor = 0
+        self._child_parent_by_cid = {}
 
     def _merge_ann_for_cid(self, cid):
         view_ts = None
@@ -3161,18 +3358,154 @@ class AntigravityDiscoveryIndex:
         cur = cid
         seen = {cur}
         for _ in range(8):
-            parent = self._parent_by_child.get(cur)
-            if not parent:
-                for app in APP_DIRS:
-                    crow = self.app_child_rows.get(app, {}).get(cur)
-                    if crow and crow.get('parent_id'):
-                        parent = crow['parent_id']
-                        break
+            parent = self._parent_by_child.get(cur) or self._child_parent_by_cid.get(cur)
             if not parent or parent in seen:
                 break
             seen.add(parent)
             out_set.add(parent)
             cur = parent
+
+    def _sync_annotation_ring(self, cid):
+        if cid in self.records and any(cid in self.app_anns[app] for app in APP_DIRS):
+            self._annotation_ring.setdefault(cid, None)
+        else:
+            self._annotation_ring.pop(cid, None)
+
+    def _refresh_annotation(self, cid, scanned_apps, *, known_only=False):
+        changed = False
+        for app in APP_DIRS:
+            if app in scanned_apps or self.ann_dir_stamps.get(app) is None:
+                continue
+            anns = self.app_anns[app]
+            before = anns.get(cid)
+            if before is None and known_only:
+                continue
+            path = before[0] if before is not None else str(self.base / app / 'annotations' / f'{cid}.pbtxt')
+            try:
+                info = os.lstat(path)
+            except OSError:
+                info = None
+            if info is None or not stat.S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
+                if before is not None:
+                    anns.pop(cid, None)
+                    changed = True
+                continue
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if before is None or before[1] != stamp:
+                anns[cid] = (path, stamp, *_read_annotation_cached(path, info))
+                changed = True
+        if changed:
+            self._sync_annotation_ring(cid)
+        return changed
+
+    def _remove_record(self, cid):
+        self.records.pop(cid, None)
+        self.running_cids.discard(cid)
+        self._sync_cold_ring(cid)
+        self._annotation_ring.pop(cid, None)
+        self.transcript_by_cid.pop(cid, None)
+
+    def _sync_cold_ring(self, cid):
+        # A brain directory can appear before the host creates its first transcript.
+        if cid not in self.subagents and (
+            cid in self.records or any(cid in ids for ids in self.brain_cids_by_app.values())
+        ):
+            self._cold_ring.setdefault(cid, None)
+        else:
+            self._cold_ring.pop(cid, None)
+
+    @staticmethod
+    def _rotate(ring, limit):
+        batch = tuple(islice(ring, limit))
+        for cid in batch:
+            ring.move_to_end(cid)
+        return batch
+
+    def _refresh_summary_app(self, app, previous=None):
+        result = _read_app_summary_db(self.base, app, previous)
+        self.app_cursors[app] = result.cursor
+        if result.failed:
+            self.app_failed.add(app)
+        else:
+            self.app_failed.discard(app)
+        if result.present:
+            self.app_present.add(app)
+        else:
+            self.app_present.discard(app)
+
+        affected = result.affected
+        parent_subs = set(result.parent_subagents) if affected is None else result.parent_subagents & affected
+        summaries, subagents, children = _project_summary_rows(result.rows, app, parent_subs, result.parents)
+        previous_sums = self.app_summaries.setdefault(app, {})
+        previous_subs = self.app_subagents.setdefault(app, set())
+        previous_parents = self.app_pbc.setdefault(app, {})
+        previous_children = self.app_child_rows.setdefault(app, {})
+        if affected is None:
+            affected = (previous_sums.keys() | previous_subs | previous_parents.keys() | previous_children.keys()
+                        | summaries.keys() | subagents | result.parents.keys() | children.keys())
+        changed = set()
+        for cid in affected:
+            if (cid in previous_subs) != (cid in subagents):
+                changed.add(cid)
+                if cid in subagents:
+                    previous_subs.add(cid)
+                else:
+                    previous_subs.discard(cid)
+            for old, current in ((previous_sums, summaries), (previous_parents, result.parents),
+                                 (previous_children, children)):
+                value = current.get(cid)
+                if old.get(cid) != value:
+                    changed.add(cid)
+                    if value is None:
+                        old.pop(cid, None)
+                    else:
+                        old[cid] = value
+        return changed
+
+    def _refresh_merged_summaries(self, touched):
+        # Capture ancestors before reparenting so the old branch is refreshed too.
+        affected = set(touched)
+        for cid in touched:
+            self._add_ancestors(cid, affected)
+
+        sums, subs, parents, children = _merge_app_summaries(
+            {app: {cid: row for cid in touched if (row := self.app_summaries[app].get(cid)) is not None}
+             for app in APP_DIRS},
+            {app: self.app_subagents[app] & touched for app in APP_DIRS},
+            {app: {cid: row for cid in touched if (row := self.app_pbc[app].get(cid)) is not None}
+             for app in APP_DIRS},
+            {app: {cid: row for cid in touched if (row := self.app_child_rows[app].get(cid)) is not None}
+             for app in APP_DIRS},
+        )
+        new_subagents = subs - self.subagents
+        promoted = (self.db_subagents & touched) - subs - self.transcript_subagents
+        for cid in touched:
+            self._merged_summaries.pop(cid, None)
+            self._parent_by_child.pop(cid, None)
+            if cid in subs:
+                self.db_subagents.add(cid)
+                self.subagents.add(cid)
+                self._remove_record(cid)
+            else:
+                self.db_subagents.discard(cid)
+                if cid not in self.transcript_subagents:
+                    self.subagents.discard(cid)
+            prev_parent = self._child_parent_by_cid.pop(cid, None)
+            if prev_parent is not None:
+                siblings = self._children_map[prev_parent]
+                siblings.pop(cid, None)
+                if not siblings:
+                    self._children_map.pop(prev_parent)
+        self._merged_summaries.update(sums)
+        self._parent_by_child.update(parents)
+        for parent, rows in children.items():
+            members = self._children_map.setdefault(parent, {})
+            for row in rows:
+                members[row['cid']] = row
+                self._child_parent_by_cid[row['cid']] = parent
+        for cid in touched:
+            self._add_ancestors(cid, affected)
+        return affected, new_subagents, promoted
 
     def _cold_scan(self):
         self.app_db_stamps = {}
@@ -3180,7 +3513,7 @@ class AntigravityDiscoveryIndex:
         self.app_subagents = {}
         self.app_pbc = {}
         self.app_child_rows = {}
-        self.app_children = {}
+        self.app_cursors = {}
         self.app_failed = set()
         self.app_present = set()
         self.brain_dir_stamps = {}
@@ -3194,21 +3527,14 @@ class AntigravityDiscoveryIndex:
         self.transcript_subagents = set()
         self.records = {}
         self.running_cids = set()
+        self._cold_ring = OrderedDict()
+        self._annotation_ring = OrderedDict()
         self.dirty_cids.clear()
 
         for app in APP_DIRS:
             db_path = self.base / app / 'conversation_summaries.db'
             self.app_db_stamps[app] = db_and_wal_signature(db_path)
-            raw_sums, raw_subs, raw_pbc, raw_children, failed, present = _scan_single_app_summary_db(self.base, app)
-            self.app_summaries[app] = raw_sums
-            self.app_subagents[app] = raw_subs
-            self.app_pbc[app] = raw_pbc
-            self.app_child_rows[app] = raw_children
-            self.app_children[app] = _child_rows_to_map(raw_children)
-            if failed:
-                self.app_failed.add(app)
-            if present:
-                self.app_present.add(app)
+            self._refresh_summary_app(app)
 
             ann_dir = self.base / app / 'annotations'
             self.ann_dir_stamps[app] = _dir_mtime_ns(ann_dir)
@@ -3235,7 +3561,8 @@ class AntigravityDiscoveryIndex:
         self._merged_summaries = merged_sums
         self.db_subagents = db_subs
         self._parent_by_child = pbc
-        self._children_map = children_map
+        self._children_map = {parent: {row['cid']: row for row in rows} for parent, rows in children_map.items()}
+        self._child_parent_by_cid = {cid: parent for parent, children in self._children_map.items() for cid in children}
         self.subagents = set(db_subs)
 
         meta_by_cid = {}
@@ -3299,88 +3626,50 @@ class AntigravityDiscoveryIndex:
                 continue
             if item is not None:
                 self.records[cid] = item
+                self._cold_ring[cid] = None
+                self._sync_annotation_ring(cid)
                 if item.get('running'):
                     self.running_cids.add(cid)
 
-        self.all_native_ids = frozenset(self.records.keys())
+        for ids in self.brain_cids_by_app.values():
+            for cid in ids:
+                self._sync_cold_ring(cid)
         self.initialized = True
-        self._shard_cursor = 0
+        self._rotate(self._annotation_ring, _COLD_SHARD_SIZE)
         items = sorted(self.records.values(), key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
         return DeltaResult(
             full=True,
             items=items,
             new_subagents=set(self.subagents),
-            all_native_ids=self.all_native_ids,
+            all_native_ids=self.records.keys(),
         )
 
     def _delta_scan(self, active_native_ids=(), unread_native_ids=(), *, hydrate_all=False):
-        changed_db_cids = set()
-        new_subagents = set()
-        db_changed = False
+        touched = set()
         prev_failed = set(self.app_failed)
 
-        # 1. Check DB + WAL signatures (at most 6 stat() calls)
+        # 1. Check DB + WAL signatures (at most 6 stat() calls).
         for app in APP_DIRS:
-            db_path = self.base / app / 'conversation_summaries.db'
-            cur_sig = db_and_wal_signature(db_path)
-            if cur_sig == self.app_db_stamps.get(app) and app not in self.app_failed:
+            cur_sig = db_and_wal_signature(self.base / app / 'conversation_summaries.db')
+            prev_sig = self.app_db_stamps.get(app)
+            if cur_sig == prev_sig and app not in self.app_failed:
                 continue
-            db_changed = True
             self.app_db_stamps[app] = cur_sig
-            prev_sums = self.app_summaries.get(app, {})
-            prev_subs = self.app_subagents.get(app, set())
-            prev_children = self.app_child_rows.get(app, {})
+            same_file = prev_sig and prev_sig[0] and cur_sig[0] and prev_sig[0][:2] == cur_sig[0][:2]
+            previous = self.app_cursors.get(app) if same_file and app not in self.app_failed else None
+            touched.update(self._refresh_summary_app(app, previous))
 
-            raw_sums, raw_subs, raw_pbc, raw_children, failed, present = _scan_single_app_summary_db(self.base, app)
-            self.app_summaries[app] = raw_sums
-            self.app_subagents[app] = raw_subs
-            self.app_pbc[app] = raw_pbc
-            self.app_child_rows[app] = raw_children
-            self.app_children[app] = _child_rows_to_map(raw_children)
-            if failed:
-                self.app_failed.add(app)
-            else:
-                self.app_failed.discard(app)
-            if present:
-                self.app_present.add(app)
-            else:
-                self.app_present.discard(app)
-
-            for cid in prev_sums.keys() | raw_sums.keys():
-                if prev_sums.get(cid) != raw_sums.get(cid):
+        changed_db_cids, new_subagents, promoted = self._refresh_merged_summaries(touched) if touched else (set(), set(), set())
+        flipped_failed = prev_failed ^ self.app_failed
+        if flipped_failed:
+            for cid, rec in self.records.items():
+                if cid not in self._merged_summaries and (rec.get('app_dir') in flipped_failed or rec.get('status_unknown')):
                     changed_db_cids.add(cid)
-            added_subs = raw_subs - prev_subs
-            if added_subs:
-                new_subagents.update(added_subs)
-                changed_db_cids.update(added_subs)
-            changed_db_cids.update(prev_subs - raw_subs)
-            for ccid in prev_children.keys() | raw_children.keys():
-                p_row = prev_children.get(ccid)
-                n_row = raw_children.get(ccid)
-                if p_row != n_row:
-                    for row in (p_row, n_row):
-                        if row and row.get('parent_id'):
-                            changed_db_cids.add(row['parent_id'])
-                            self._add_ancestors(row['parent_id'], changed_db_cids)
-
-        if db_changed:
-            merged_sums, db_subs, pbc, children_map = _merge_app_summaries(
-                self.app_summaries, self.app_subagents, self.app_pbc, self.app_child_rows,
-            )
-            self._merged_summaries = merged_sums
-            self.db_subagents = db_subs
-            self._parent_by_child = pbc
-            self._children_map = children_map
-            self.subagents = db_subs | self.transcript_subagents
-            for sub_cid in new_subagents:
-                self.records.pop(sub_cid, None)
-                self.running_cids.discard(sub_cid)
-                self.transcript_by_cid.pop(sub_cid, None)
-            flipped_failed = prev_failed ^ self.app_failed
-            if flipped_failed:
-                for cid, rec in self.records.items():
-                    if not merged_sums.get(cid) and (rec.get('app_dir') in flipped_failed or rec.get('status_unknown')):
-                        changed_db_cids.add(cid)
+        for cursor in self.app_cursors.values():
+            if cursor is not None:
+                for cid in cursor.running_or_not_idle_ids:
+                    if cid in self.subagents:
+                        self._add_ancestors(cid, changed_db_cids)
 
         # 2. Check brain & annotations dir mtimes (6 stat() calls)
         dir_delta_cids = set()
@@ -3393,13 +3682,15 @@ class AntigravityDiscoveryIndex:
                 self._ann_last_full_scan_at[app] = time.monotonic()
                 self.ann_dir_stamps[app] = cur_ann_mtime
                 ann_dir_scanned_apps.add(app)
-                prev_anns = self.app_anns.get(app, {})
+                prev_anns = self.app_anns[app]
                 new_anns = _scan_single_app_annotations(self.base, app, prev_anns=prev_anns) if cur_ann_mtime is not None else {}
+                self.app_anns[app] = new_anns
                 for cid in prev_anns.keys() | new_anns.keys():
                     if prev_anns.get(cid) != new_anns.get(cid):
                         dir_delta_cids.add(cid)
-                        self._merge_ann_for_cid_app_delta(cid, app, new_anns.get(cid))
-                self.app_anns[app] = new_anns
+                        self._sync_annotation_ring(cid)
+                        if cid not in self.records:
+                            self._merge_ann_for_cid(cid)
 
             brain_dir = self.base / app / 'brain'
             cur_brain_mtime = _dir_mtime_ns(brain_dir)
@@ -3422,58 +3713,51 @@ class AntigravityDiscoveryIndex:
                 for rcid in removed_brain:
                     self.app_transcripts.get(app, {}).pop(rcid, None)
                 self.brain_cids_by_app[app] = new_brain
+                for cid in added_brain | removed_brain:
+                    self._sync_cold_ring(cid)
 
-        # 3. Build candidate set C
+        # 3. Check active/changed transcripts and a fixed cold shard for no-Hook activity.
         drained_dirty = set(self.dirty_cids)
         self.dirty_cids.clear()
         active_set = {x.strip().lower() for x in active_native_ids if isinstance(x, str) and x.strip()}
-        unread_set = {x.strip().lower() for x in unread_native_ids if isinstance(x, str) and x.strip()}
-
-        cold_pool = [cid for cid in self.records if cid not in self.subagents]
-        shard_cids = set()
-        if cold_pool:
-            n = len(cold_pool)
-            start = self._shard_cursor % n
-            count = min(16, n)
-            for i in range(count):
-                shard_cids.add(cold_pool[(start + i) % n])
-            self._shard_cursor = (start + count) % n
-
         prev_running = set(self.running_cids)
-        candidates = (
-            drained_dirty
-            | changed_db_cids
-            | dir_delta_cids
-            | active_set
-            | unread_set
-            | prev_running
-            | shard_cids
-        ) - self.subagents
+        hot = drained_dirty | changed_db_cids | dir_delta_cids | active_set | prev_running
+        for cid in hot & self.subagents:
+            self._add_ancestors(cid, hot)
+        hot.difference_update(self.subagents)
+        candidates = hot.union(self._rotate(self._cold_ring, _COLD_SHARD_SIZE))
 
-        # 4. Re-stat & rebuild ONLY cid in C
-        now = time.time()
+        # Rotate known annotation files independently of unread state. Desktop can overwrite
+        # a file in place without touching the directory and titles can change on read sessions too.
+        # Legacy callers may offer a small priority batch, leaving room for the persistent ring.
+        hints = {cid.strip().lower() for cid in islice(unread_native_ids, _UNREAD_ANN_SHARD_SIZE // 2)
+                 if isinstance(cid, str) and UUID_RE.fullmatch(cid.strip().lower())}
+        annotation_shard = self._rotate(self._annotation_ring, _UNREAD_ANN_SHARD_SIZE - len(hints))
+        annotation_candidates = (hints | set(annotation_shard)) - self.subagents - hot
         delta_items = []
+        for cid in annotation_candidates:
+            if not self._refresh_annotation(cid, ann_dir_scanned_apps, known_only=cid not in hints):
+                continue
+            view_ts, title, archived = self._merge_ann_for_cid(cid)
+            if cid in candidates:
+                continue
+            old = self.records.get(cid)
+            if old is None:
+                continue
+            if is_ignored_background_session(title=title):
+                candidates.add(cid)
+                continue
+            item = dict(old, last_view_at=view_ts, annotation_title=title, archived=archived,
+                        title=old['summary_title'] or old['transcript_title'] or title or 'Antigravity 任务')
+            if item != old:
+                self.records[cid] = item
+                delta_items.append(item)
+
+        now = time.time()
         path_updates = {}
         for cid in candidates:
-            # Re-stat known annotations in apps whose ann_dir didn't already scan this tick
-            for app in APP_DIRS:
-                if app in ann_dir_scanned_apps:
-                    continue
-                prev_entry = self.app_anns.get(app, {}).get(cid)
-                if prev_entry is None and cid not in (active_set | unread_set | drained_dirty | prev_running | changed_db_cids | dir_delta_cids):
-                    continue
-                ann_path_str = prev_entry[0] if prev_entry is not None else str(self.base / app / "annotations" / f"{cid}.pbtxt")
-                try:
-                    st_ann = os.lstat(ann_path_str)
-                    if not stat.S_ISREG(st_ann.st_mode) or st_ann.st_size > 256 * 1024:
-                        self.app_anns[app].pop(cid, None)
-                    else:
-                        stamp = (st_ann.st_ino, st_ann.st_mtime_ns, st_ann.st_size)
-                        if prev_entry is None or prev_entry[1] != stamp:
-                            ts, file_title, file_archived = _read_annotation_cached(ann_path_str, st_ann)
-                            self.app_anns.setdefault(app, {})[cid] = (ann_path_str, stamp, ts, file_title, file_archived)
-                except OSError:
-                    self.app_anns[app].pop(cid, None)
+            if cid in hot:
+                self._refresh_annotation(cid, ann_dir_scanned_apps)
             view_ts, ann_title, ann_archived = self._merge_ann_for_cid(cid)
 
             # Re-stat transcripts in apps that hold brain/<cid>
@@ -3512,9 +3796,7 @@ class AntigravityDiscoveryIndex:
                 self.transcript_subagents.add(cid)
                 self.subagents.add(cid)
                 new_subagents.add(cid)
-                self.records.pop(cid, None)
-                self.running_cids.discard(cid)
-                self.transcript_by_cid.pop(cid, None)
+                self._remove_record(cid)
                 continue
 
             if best_chosen is not None:
@@ -3538,16 +3820,17 @@ class AntigravityDiscoveryIndex:
                 self.transcript_subagents.add(cid)
                 self.subagents.add(cid)
                 new_subagents.add(cid)
-                self.records.pop(cid, None)
-                self.running_cids.discard(cid)
+                self._remove_record(cid)
                 continue
             if item is None:
-                self.records.pop(cid, None)
-                self.running_cids.discard(cid)
+                self._remove_record(cid)
                 continue
 
             prev_record = self.records.get(cid)
             self.records[cid] = item
+            if prev_record is None:
+                self._cold_ring[cid] = None
+                self._sync_annotation_ring(cid)
             if item.get('running'):
                 self.running_cids.add(cid)
             else:
@@ -3560,29 +3843,23 @@ class AntigravityDiscoveryIndex:
                 for cid, chosen in path_updates.items():
                     _lru_set(_paths, cid, chosen, _PATHS_CACHE_MAX)
 
-        self.all_native_ids = frozenset(self.records.keys())
-
         if hydrate_all:
             items = sorted(self.records.values(), key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
             return DeltaResult(
                 full=True,
                 items=items,
                 new_subagents=set(self.subagents),
-                all_native_ids=self.all_native_ids,
+                all_native_ids=self.records.keys(),
+                promoted_subagents=promoted - self.subagents,
             )
         delta_items.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
         return DeltaResult(
             full=False,
             items=delta_items,
             new_subagents=new_subagents,
-            all_native_ids=self.all_native_ids,
+            all_native_ids=self.records.keys(),
+            promoted_subagents=promoted - self.subagents,
         )
-
-    def _merge_ann_for_cid_app_delta(self, cid, updated_app, new_entry):
-        if new_entry is None:
-            self.app_anns.get(updated_app, {}).pop(cid, None)
-        else:
-            self.app_anns.setdefault(updated_app, {})[cid] = new_entry
 
     def scan_delta(self, *, active_native_ids=(), unread_native_ids=(), force_full=False, hydrate_all=False):
         with self._lock:

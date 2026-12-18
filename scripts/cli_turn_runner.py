@@ -310,17 +310,21 @@ CLAUDE_PROCESS_GONE_REASON = 'Claude 进程已退出，请重新发起'
 
 from tatai import identity as _identity
 
-def clean_cli_env(*, root_session_id=None, launch_id=None, data_dir=None, port=None):
+def clean_cli_env(*, provider=None, root_session_id=None, launch_id=None, data_dir=None, port=None):
     """Build a clean subprocess environment tagged as a board-managed CLI runner."""
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_', 'ANTIGRAVITY_'))
         and key not in {'CLAUDECODE', 'CLAUDE_PID'}
+        and key not in _identity.RUNNER_IDENTITY_ENV_KEYS
+        and (key != 'CODEX_THREAD_ID' or provider == 'codex')
     }
     env.setdefault('TERM', 'xterm-256color')
     env.setdefault('LANG', 'en_US.UTF-8')
     env[_identity.ENV_CLI_RUNNER] = '1'
+    if provider:
+        env[_identity.ENV_CLI_PROVIDER] = str(provider)
     if root_session_id:
         env[_identity.ENV_ROOT_SESSION] = str(root_session_id)
     if launch_id:
