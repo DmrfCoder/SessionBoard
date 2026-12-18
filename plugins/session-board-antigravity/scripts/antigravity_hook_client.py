@@ -17,6 +17,7 @@ import sys
 import time
 
 DATA = Path.home() / '.codex/session-board-ui'
+DATA_DIR_ENV = 'BOARD_DATA_DIR'
 _INITIAL_DATA = DATA
 DEFAULT_PORT = 50544
 MAX_INPUT = 2 * 1024 * 1024
@@ -45,7 +46,7 @@ PARENT_CHECK_INTERVAL = 0.2
 def _data_dir():
     if DATA != _INITIAL_DATA:
         return Path(DATA)
-    env_dir = os.environ.get('BOARD_DATA_DIR')
+    env_dir = os.environ.get(DATA_DIR_ENV)
     return Path(env_dir) if env_dir else DATA
 
 
@@ -158,6 +159,42 @@ def _post_with_token_refresh(path, payload, token, data_dir, timeout, parent):
         return _post(path, payload, fresh, timeout=timeout), fresh
 
 
+def _enrich_runner_identity(payload):
+    """Only inherit this host's identity; retain explicit Hook input unchanged."""
+    # The installer rewrites the data directory variable for each brand.
+    brand = DATA_DIR_ENV.removesuffix('_DATA_DIR')
+    current_prefix = 'SESSION_BOARD_' if brand == 'BOARD' else brand + '_'
+    prefixes = tuple(dict.fromkeys((current_prefix, 'TOWER_', 'TATAI_', 'SESSION_BOARD_')))
+    selected = next((prefix for prefix in prefixes
+                     if os.environ.get(prefix + 'CLI_RUNNER') == '1'
+                     or os.environ.get(prefix + 'ROOT_SESSION') or os.environ.get(prefix + 'AGY_LAUNCH_ID')), None)
+    if selected is None:
+        return
+    raw_provider = os.environ.get(selected + 'CLI_PROVIDER')
+    if not raw_provider:
+        raw_provider = next((os.environ.get(prefix + 'CLI_PROVIDER') for prefix in prefixes
+                             if os.environ.get(prefix + 'CLI_PROVIDER')), '')
+    provider = (raw_provider or '').strip().lower()
+    root_session = os.environ.get(selected + 'ROOT_SESSION')
+    if provider and provider != 'antigravity':
+        return
+    if not provider and root_session and os.environ.get('CODEX_THREAD_ID') == root_session:
+        return
+    fields = [('cliRunner', os.environ.get(selected + 'CLI_RUNNER') == '1'),
+              ('rootSessionId', root_session)]
+    fields.append(('launchId', os.environ.get(selected + 'AGY_LAUNCH_ID')))
+    inherited = False
+    for key, value in fields:
+        if key not in payload and value:
+            payload[key] = value
+            inherited = True
+    if inherited:
+        payload['cliRunnerEnv'] = True
+        payload['hookPpid'] = os.getppid()
+        if provider:
+            payload.setdefault('cliProvider', provider)
+
+
 def _enrich_payload(raw, explicit):
     if len(raw) > MAX_INPUT:
         return None
@@ -169,14 +206,7 @@ def _enrich_payload(raw, explicit):
         return None
     if explicit:
         payload['hookEventName'] = explicit
-    launch_id = os.environ.get('SESSION_BOARD_AGY_LAUNCH_ID')
-    if launch_id and 'launchId' not in payload:
-        payload['launchId'] = launch_id
-    if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
-        payload['cliRunner'] = True
-    root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
-    if root_session and 'rootSessionId' not in payload:
-        payload['rootSessionId'] = root_session
+    _enrich_runner_identity(payload)
     ls_addr = os.environ.get('ANTIGRAVITY_LS_ADDRESS') or ''
     if ':' in ls_addr and 'lsHttpPort' not in payload:
         try:
@@ -370,7 +400,7 @@ def main():
         if (data_dir / 'runtime/releases').resolve() not in root.parents:
             raise ValueError('invalid independent board runtime')
         env = dict(os.environ)
-        env.update(BOARD_DATA_DIR=str(data_dir))
+        env[DATA_DIR_ENV] = str(data_dir)
         command = [sys.executable, '-B', str(root / 'scripts/antigravity_hook.py')]
         if event_name:
             command += ['--event', event_name]

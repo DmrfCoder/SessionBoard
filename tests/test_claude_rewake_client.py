@@ -37,7 +37,9 @@ class RuntimeTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         for name in ('CLAUDE_CODE_ENTRYPOINT', 'SESSION_BOARD_CLI_RUNNER', 'SESSION_BOARD_ROOT_SESSION',
-                     'BOARD_DATA_DIR', 'BOARD_PORT'):
+                     'SESSION_BOARD_CLI_PROVIDER', 'TATAI_CLI_PROVIDER', 'TOWER_CLI_PROVIDER',
+                     'TATAI_CLI_RUNNER', 'TOWER_CLI_RUNNER', 'TATAI_ROOT_SESSION', 'TOWER_ROOT_SESSION',
+                     'CODEX_THREAD_ID', 'BOARD_DATA_DIR', 'BOARD_PORT'):
             os.environ.pop(name, None)
 
     def run_hook(self, response=None, *, event='Stop', rewake=True, extra=None, parent=None, post=None):

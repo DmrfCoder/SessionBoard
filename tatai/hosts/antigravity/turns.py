@@ -159,7 +159,8 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             cli_id=active_runner.native_session_id,
         )
 
-    env = cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT)
+    env = cli_turn_runner.clean_cli_env(provider='antigravity', root_session_id=session_id,
+                                       data_dir=paths.DATA_DIR, port=paths.PORT)
     if use_legacy:
         cmd = cli_turn_runner.build_antigravity_command(
             cwd,

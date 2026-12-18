@@ -16,6 +16,7 @@ import cli_continuations
 from observed_sessions import clean_model_name
 import session_hosts
 from tatai.core.hook_protocol import bounded_tool_response
+from tatai.core.runner_identity import hook_runner_metadata
 
 EVENTS = frozenset({'SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop'})
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
@@ -289,6 +290,7 @@ def normalize(raw, *, gemini_home=None):
         'error': error,
         'launch_id': launch_id,
         'cli_runner': raw.get('cliRunner') is True,
+        **hook_runner_metadata(raw),
         'root_session_id': root_sid,
         'isolated_foreign_root': isolated_foreign_root,
         'isolated_background': isolated_background,

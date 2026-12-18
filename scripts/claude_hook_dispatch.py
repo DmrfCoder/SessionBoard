@@ -10,6 +10,7 @@ import re
 
 import session_hosts
 from tatai.core.hook_protocol import bounded_tool_response
+from tatai.core.runner_identity import hook_runner_metadata
 
 EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
                     'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SubagentStop',
@@ -86,6 +87,7 @@ def normalize(raw):
         'agent_type': _text(raw.get('agent_type'), 100),
         'subagent': agent_id is not None or name == 'SubagentStop',
         'cli_runner': raw.get('cliRunner') is True,
+        **hook_runner_metadata(raw),
         'root_session_id': root_sid,
         'entrypoint': _text(raw.get('entrypoint'), 80),
         'transcript_path': transcript_path(raw, native),

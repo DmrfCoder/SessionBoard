@@ -31,6 +31,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
+from tatai import identity
 from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
 from tatai.core.prompts import BOARD_IMAGES_MARKER, image_prompt
 
@@ -2054,10 +2055,11 @@ class AppServerBridge:
                 "TOWER_CODEX_BRIDGE_IDLE_TIMEOUT", self.IDLE_RECEIVE_TIMEOUT_SECONDS, float,
             )
             codex = resolve_codex_cli()
-            env = dict(os.environ)
-            env["SESSION_BOARD_CLI_RUNNER"] = "1"
+            env = {key: value for key, value in os.environ.items() if key not in identity.RUNNER_IDENTITY_ENV_KEYS}
+            env[identity.ENV_CLI_RUNNER] = '1'
+            env[identity.ENV_CLI_PROVIDER] = 'codex'
             if self.board_session_id:
-                env["SESSION_BOARD_ROOT_SESSION"] = str(self.board_session_id)
+                env[identity.ENV_ROOT_SESSION] = str(self.board_session_id)
             model_provider, wire_model = resolve_model_provider_and_wire_model(self.model)
             explicit_provider, _ = parse_model_spec(self.model)
             if explicit_provider == AIDEN_GW_PROVIDER and model_provider != AIDEN_GW_PROVIDER:

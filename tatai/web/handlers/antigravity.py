@@ -34,6 +34,7 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import (
     append_referenced_sessions_prompt, editable_prompt, image_prompt, with_reply_language, with_reply_style, with_visual_guidance,
 )
@@ -1100,7 +1101,8 @@ class AntigravityHandlers:
                 if not finish_antigravity_launch(self.server, launch_id, sid=sid):
                     _notify_board_changed(self.server)
 
-            env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
+            env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
+                                               data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
             if _use_legacy_agy_cli():
                 cmd = cli_turn_runner.build_antigravity_command(
                     root,
@@ -1525,8 +1527,9 @@ class AntigravityHandlers:
     def handle_antigravity_hook(self):
         try:
             import antigravity_hook_dispatch
+            raw = self.read_plugin_json()
             event = antigravity_hook_dispatch.normalize(
-                self.read_plugin_json(),
+                raw,
                 gemini_home=antigravity_sessions.GEMINI_HOME,
             )
             sid = event['session_id']
@@ -1537,6 +1540,11 @@ class AntigravityHandlers:
                     persist_observed(self.server)
                 self.send_json(200, {'output': output, 'wait': wait, 'session_id': sid})
                 return
+            if validate_hook_runner_claims(self.server, 'antigravity', event) and 'transcriptPath' in raw:
+                event['isolated_background'] = antigravity_hook_dispatch.is_isolated_or_ephemeral_transcript(
+                    dict(raw, launchId=event.get('launch_id'), cliRunner=event.get('cli_runner')),
+                    event['native_session_id'], gemini_home=antigravity_sessions.GEMINI_HOME,
+                )
             if event.get('last_assistant_message'):
                 event['last_assistant_message'] = goal_anchor.strip_goal_snapshots(event['last_assistant_message'])
             native_id = event.get('native_session_id')
