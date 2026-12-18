@@ -44,6 +44,18 @@ def _has_deploy_callback_tag(message):
     return message.get('role') == 'assistant' and isinstance(text, str) and CANCEL_DEPLOY_CALLBACK_TAG in text.lower()
 
 
+def _has_hallucinated_turn_tail(message):
+    text = message.get('text')
+    if message.get('role') != 'assistant' or not isinstance(text, str) or '<' not in text:
+        return False
+    lowered = text.lower()
+    if not any(marker in lowered for marker in (
+            '<system_message>', '<session-board-request>', '<tower-team-context>', '<tower-worktree-context>')):
+        return False
+    from tatai.core import teams
+    return teams.truncate_hallucinated_turn_tail(text)[1]
+
+
 def is_worktree_conflict_request(meta):
     return (meta.get('internal_worktree_task') == 'resolve_conflict'
             or str(meta.get('request_id') or '').startswith('worktree_conflict_'))
@@ -524,6 +536,10 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
             if cleaned != text:
                 message = {**message, 'text': cleaned}
                 changed = True
+        if _has_hallucinated_turn_tail(message):
+            from tatai.core import teams
+            message = {**message, 'text': teams.strip_hallucinated_turn_tail(message['text'])}
+            changed = True
         visible.append(message)
     if changed:
         result = dict(result, messages=visible)
@@ -615,7 +631,7 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
         messages = result['messages']
         if any(
             is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
-            or _has_deploy_callback_tag(message) for message in messages
+            or _has_deploy_callback_tag(message) or _has_hallucinated_turn_tail(message) for message in messages
         ):
             return None
         # Human follow-ups also have request IDs. Validate candidates against

@@ -567,7 +567,7 @@ _TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED = ' '.join((
     '中等独立需求由你制定子方案，交 @2-1 / @1-2 编码、@operator / @qa 验证，按需派单。'
     '向下派单改源码后保持只读审查，由你核对证据并收口。写过的代码由其他角色复核。'
     '首接跨模块架构选型、多方向并行拆分或高风险不确定需求时，使用 '
-    '<tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate> 单独交棒。'
+    '`<tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate>` 单独交棒。'
     '作为受委派角色时，按工单权限执行只读规划或独立审查，向当前主控回报。'
 ).split())
 _FACTORY_QA_PROMPT = (
@@ -616,7 +616,7 @@ _FIRST_LINE_V6_ESCALATION_POLICY = (
 _TIERED_DEV_V4_TRIAGE_SUFFIX = (
     _FIRST_LINE_SMALL_TASK_SCOPE
     + _FIRST_LINE_V6_ESCALATION_POLICY
-    + '升级时单独输出 <tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate>，由 @3-1 接管到交付。'
+    + '升级时单独输出 `<tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate>`，由 @3-1 接管到交付。'
     '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
 )
 _TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT = (
@@ -628,7 +628,7 @@ _TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT = (
     '作为一线首接时，已知事实且无需跨会话翻长日志的简单问答直接回答，零派单。'
     '凡需翻看外部会话、海量日志或全仓定位，一律作为只读调研。'
     '严禁一线主控长时间自行翻查原始日志。'
-    '首棒派 <tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
+    '首棒派 `<tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>`，'
     '这张调研工单计为 1 步只读摸底。收到回执后按边界直答、收口或单独升级。'
     '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
     + _TIERED_DEV_V4_TRIAGE_SUFFIX
@@ -641,7 +641,7 @@ _TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT = (
 _TIERED_DEV_V6_TRIAGE_SUFFIX = (
     _FIRST_LINE_SMALL_TASK_SCOPE
     + _FIRST_LINE_V6_ESCALATION_POLICY
-    + '升级时单独输出 <tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
+    + '升级时单独输出 `<tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>`，'
     '让 @3-1 无需重复摸底即可直接接管拆单到交付。'
     '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
 )
@@ -651,7 +651,7 @@ _TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT = (
     '以及 1–2 条轻量只读命令即可核清的状态/配置核查（不翻海量日志、不跨会话、不扫全仓），直接回答，零派单。'
     '凡需翻看外部会话、海量日志、跨多模块或全仓定位，一律作为只读调研，'
     '严禁一线主控长时间自行翻查原始日志或扫全仓。'
-    '首棒派 <tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>'
+    '首棒派 `<tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>`'
     '（多模块互不重叠时可并发拆多张 @1-2 mode="research" 分片），'
     '这张调研工单计为 1 步只读摸底。收到回执后按边界直答、收口或单独升级。'
     '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
@@ -674,7 +674,7 @@ _TIERED_DEV_V7_TRIAGE_SUFFIX = (
     _FIRST_LINE_SMALL_TASK_SCOPE
     + _FIRST_LINE_V7_ESCALATION_POLICY
     + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，单独输出 '
-    '<tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
+    '`<tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>`，'
     '一次性交棒 @3-1 压平 2–3 波并行闭环，让 @3-1 无需重复摸底即可直接接管拆单到交付。'
     '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
 )
@@ -693,7 +693,7 @@ def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @
         f'及单一外部会话/日志取证：直派单个专职低阶（{heavy_mentions}），不升级；'
         '③ 可并行 + 局部只读/验证（跨多模块独立调研、多端同步取证、全仓定位）：'
         '一律作为只读调研或并行验证，严禁一线主控长时间自行翻查原始日志或扫全仓，'
-        f'首棒一波并发派单回收（单点派 <tower-delegate to="{mention}" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
+        f'首棒一波并发派单回收（单点派 `<tower-delegate to="{mention}" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>`，'
         f'跨多模块或全仓定位互不重叠时并发拆多张 @{mention} mode="research" 分片，多端同步取证可并发派出），不升级；'
         '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，'
         + ('收到精简回执后按边界直答、收口或单独升级。' if allow_escalation else '收到精简回执后由当前主控统筹推进。')
@@ -5591,7 +5591,7 @@ def strip_team_envelopes(text):
 
 def extract_and_strip_spec(text):
     """Extract the last non-empty `<tower-spec>` block and strip all spec tags cleanly."""
-    raw = text if isinstance(text, str) else ''
+    raw = strip_hallucinated_turn_tail(text)
     if not raw:
         return ('', '')
     spec_text = ''
@@ -5633,9 +5633,128 @@ def _iter_control_matches(text, pattern, group):
                 yield token
 
 
+def _control_scan_re(pattern, flags=0):
+    return re.compile(r'(?P<control>' + pattern + r')|' + _INLINE_CODE_PATTERN, flags | re.DOTALL)
+
+
+_DELEGATE_SCAN_RE = _control_scan_re(
+    r'<tower-delegate\s+[^<>]*?>|(?P<close></tower-delegate>)', re.IGNORECASE,
+)
+_VERDICT_SCAN_RE = _control_scan_re(
+    r'<tower-verdict\s+status=["\']?(?:PASS|REVISE)["\']?\s*>|(?P<close></tower-verdict>)',
+    re.IGNORECASE,
+)
+_WAIT_SCAN_RE = _control_scan_re(r'<tower-wait>|(?P<close></tower-wait>)', re.IGNORECASE)
+_ARCHIVE_POLICY_SCAN_RE = _control_scan_re(ARCHIVE_POLICY_TAG_RE.pattern, re.IGNORECASE)
+_TURN_ENVELOPE_START = (
+    r'^[ \t]*(?:The following is a (?=<SYSTEM_MESSAGE> not actually sent by the user\.))?'
+    r'<(?P<envelope>SYSTEM_MESSAGE|session-board-request|tower-team-context|tower-worktree-context)>'
+)
+_TURN_ENVELOPE_RE = _control_scan_re(_TURN_ENVELOPE_START, re.MULTILINE | re.IGNORECASE)
+_TURN_ENVELOPE_FEATURES = {
+    'system_message': r'\[Message\] timestamp=|<session-board-request>|<tower-team-context>|<tower-worktree-context>|【看板追问】',
+    'session-board-request': r'(?!)',  # Requires a complete request block.
+    'tower-team-context': r'<tower-archive-policy>|协同编队：|你的当前身份：|默认职责：',
+    'tower-worktree-context': r'本会话在 Tower Git Worktree 隔离目录',
+}
+_TURN_ENVELOPE_BOUNDARIES = {
+    name: _control_scan_re(rf'(?P<close></{name}>)|(?:{features})', re.IGNORECASE)
+    for name, features in _TURN_ENVELOPE_FEATURES.items()
+}
+_TURN_TRANSITION_RE = re.compile(
+    r'[ \t]*(?:ユーザー|User[:：]?|System[:：]?|收到的结果如下[:：]|结果如下[:：]|'
+    r'你委派的专职角色已完成执行，结果如下[:：])[ \t]*',
+    re.IGNORECASE,
+)
+
+
+def truncate_hallucinated_turn_tail(text) -> tuple[str, bool]:
+    """Remove a replayed host envelope while preserving the preceding assistant reply."""
+    if not isinstance(text, str):
+        return '', False
+    if '<' not in text:
+        return text, False
+    lowered = text.lower()
+    if not any(marker in lowered for marker in (
+            '<system_message>', '<session-board-request>', '<tower-team-context>', '<tower-worktree-context>')):
+        return text, False
+    stripped = False
+    while re.search(_TURN_ENVELOPE_START, text, re.MULTILINE | re.IGNORECASE):
+        for opening in _iter_control_matches(text, _TURN_ENVELOPE_RE, 'control'):
+            name = opening['envelope'].lower()
+            lead = opening['control'].lstrip().lower().startswith('the following')
+            payload = text[opening.end():]
+            feature = False
+            closing = None
+            for marker in _iter_control_matches(payload, _TURN_ENVELOPE_BOUNDARIES[name], 'control'):
+                if marker['close']:
+                    closing = marker
+                    break
+                feature = True
+            if not (lead or feature or (name == 'session-board-request' and closing)):
+                continue
+
+            cut = opening.start()
+            previous_line = text[:cut].removesuffix('\n').removesuffix('\r')
+            transition_start = previous_line.rfind('\n') + 1
+            if _TURN_TRANSITION_RE.fullmatch(previous_line[transition_start:]):
+                cut = transition_start
+            if text[:cut].strip() or not closing:
+                return text[:cut].rstrip(), True
+            text = payload[closing.end():].lstrip()
+            stripped = True
+            break
+        else:
+            break
+    return text, stripped
+
+
+def strip_hallucinated_turn_tail(text) -> str:
+    return truncate_hallucinated_turn_tail(text)[0]
+
+
+def _replace_control_matches(text, matches, replacement=None):
+    parts, pos = [], 0
+    for match in matches:
+        parts.append(text[pos:match.start()])
+        if replacement is not None:
+            parts.append(replacement(match))
+        pos = match.end()
+    parts.append(text[pos:])
+    return ''.join(parts)
+
+
+def _iter_paired_control_matches(text, boundary_pattern, block_pattern):
+    # Real control blocks can contain fenced code, including literal closing tags.
+    opening = None
+    for token in _iter_control_matches(text, boundary_pattern, 'control'):
+        if token['close']:
+            if opening is not None:
+                yield block_pattern.fullmatch(text, opening, token.end())
+                opening = None
+        elif opening is None:
+            opening = token.start()
+
+
+def _iter_delegation_matches(text):
+    return _iter_paired_control_matches(text, _DELEGATE_SCAN_RE, DELEGATE_TAG_RE)
+
+
+def _iter_verdict_matches(text):
+    return _iter_paired_control_matches(text, _VERDICT_SCAN_RE, VERDICT_TAG_RE)
+
+
+def _iter_wait_matches(text):
+    return _iter_paired_control_matches(text, _WAIT_SCAN_RE, WAIT_TAG_RE)
+
+
+def strip_wait_tags(text):
+    return _replace_control_matches(text, _iter_wait_matches(text))
+
+
 def extract_and_strip_step_status_details(text) -> tuple[str | None, str, str]:
     """Extract the last valid status and its progress, stripping tags outside Markdown code."""
-    raw = text if isinstance(text, str) else ''
+    raw = strip_hallucinated_turn_tail(text)
     if '<tower-step-status' not in raw.lower():
         return (None, '', raw)
     matches = list(_iter_control_matches(raw, _STEP_STATUS_SCAN_RE, 'tag'))
@@ -5666,7 +5785,7 @@ def extract_and_strip_step_status(text) -> tuple[str | None, str]:
 
 def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
     """Extract `<tower-design-confirm/>` or `<tower-design-confirm>...</tower-design-confirm>` outside code."""
-    raw = text if isinstance(text, str) else ''
+    raw = strip_hallucinated_turn_tail(text)
     if '<tower-design-confirm' not in raw.lower():
         return (False, '', raw)
     matches = list(_iter_control_matches(raw, _DESIGN_CONFIRM_SCAN_RE, 'tag'))
@@ -5769,7 +5888,8 @@ def strip_runbook_notes(text, *, strip_open_tail=False):
 
 def parse_probe_directive(text) -> dict | None:
     """Parse one executable probe outside Markdown, with delegation and review taking precedence."""
-    if not isinstance(text, str) or '<tower-probe' not in text.lower():
+    text = strip_hallucinated_turn_tail(text)
+    if '<tower-probe' not in text.lower():
         return None
     control = strip_acceptance_tags(strip_runbook_notes(text))
     matches = list(_iter_control_matches(control, _PROBE_SCAN_RE, 'kind'))
@@ -5805,7 +5925,7 @@ def strip_probe_tags(text) -> str:
 
 def extract_async_handoff_directive(text):
     """Strip handoff controls and return their payload, preserving Markdown examples."""
-    raw = text if isinstance(text, str) else ''
+    raw = strip_hallucinated_turn_tail(text)
     matches = list(_iter_control_matches(raw, _ASYNC_HANDOFF_SCAN_RE, 'tag'))
     if not matches:
         return raw, None
@@ -5825,15 +5945,18 @@ def clean_display_reply(text):
     """Strip internal team envelopes and control blocks from a displayed reply."""
     if not isinstance(text, str):
         return ''
-    s = strip_probe_tags(strip_runbook_notes(strip_team_envelopes(text)))
-    s = ARCHIVE_POLICY_TAG_RE.sub('', s)
+    s = strip_hallucinated_turn_tail(text)
+    s = strip_probe_tags(strip_runbook_notes(strip_team_envelopes(s)))
+    s = _replace_control_matches(s, _iter_control_matches(s, _ARCHIVE_POLICY_SCAN_RE, 'control'))
     s = strip_acceptance_tags(s)
     s, _ = extract_async_handoff_directive(s)
     _, s = extract_and_strip_step_status(s)
     _, _, s = extract_and_strip_design_confirm(s)
-    s = DELEGATE_TAG_RE.sub('', s)
-    s = WAIT_TAG_RE.sub('', s)
-    s = VERDICT_TAG_RE.sub(lambda m: f"\n\n> **评审结论（{m.group(1).upper()}）**：{m.group(2).strip()}", s)
+    s = _replace_control_matches(s, _iter_delegation_matches(s))
+    s = strip_wait_tags(s)
+    s = _replace_control_matches(
+        s, _iter_verdict_matches(s), lambda m: f"\n\n> **评审结论（{m[1].upper()}）**：{m[2].strip()}",
+    )
     return s.strip()
 
 
@@ -5854,15 +5977,16 @@ def supports_async_wait(host, harness='auto', *, antigravity_transport_mode=None
 
 def parse_wait_directive(text):
     """Return a brief for a standalone wait directive at the end of a role reply."""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or '<tower-wait>' not in text.lower():
         return None
-    text = strip_acceptance_tags(strip_runbook_notes(text))
-    if DELEGATE_TAG_RE.search(text) or VERDICT_TAG_RE.search(text):
+    text = strip_acceptance_tags(strip_runbook_notes(strip_hallucinated_turn_tail(text)))
+    if (next(_iter_delegation_matches(text), None)
+            or next(_iter_verdict_matches(text), None)):
         return None
-    matches = list(WAIT_TAG_RE.finditer(text.rstrip()))
+    matches = list(_iter_wait_matches(text))
     if len(matches) != 1 or text[matches[0].end():].strip():
         return None
-    return ' '.join(matches[0].group(1).split())[:240] or None
+    return ' '.join(matches[0][1].split())[:240] or None
 
 
 VALID_DELEGATE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -5984,9 +6108,10 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
         by_key[r['id'].lower()] = r
         by_key[r['name'].lower()] = r
     delegations = []
-    for match in DELEGATE_TAG_RE.finditer(strip_acceptance_tags(text)):
+    control = strip_acceptance_tags(strip_hallucinated_turn_tail(text))
+    for match in _iter_delegation_matches(control):
         attrs = {}
-        rest = match.group(1)
+        rest = match[1]
         while rest.strip():
             attr = DELEGATE_ATTR_RE.match(rest)
             if not attr or attr[1].lower() in attrs:
@@ -5996,7 +6121,7 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
         if rest.strip():
             continue
         raw_target = attrs.get('to', '').strip().lstrip('@').lower()
-        brief = match.group(2).strip()
+        brief = match[2].strip()
         target = by_key.get(raw_target)
         if target and brief:
             fallback_cli = attrs.get('fallback') == 'cli'
@@ -6067,34 +6192,40 @@ def parse_verdict(text, *, default='PASS'):
     """Parse a review verdict, or return the caller's fallback for an unmarked reply."""
     if not isinstance(text, str) or not text.strip():
         return (default, '')
-    matches = list(VERDICT_TAG_RE.finditer(text))
+    text = strip_hallucinated_turn_tail(text)
+    matches = list(_iter_verdict_matches(text))
     if matches:
         last = matches[-1]
-        return (last.group(1).upper(), last.group(2).strip())
-    tail = text[-1000:]
-    explicit = re.search(
-        r'(?:评审结论|验收结论|审查结论|最终结论|结论|Verdict)\s*[：:]\s*\*?\*?\s*(PASS|REVISE|FAIL|REJECT|通过|不通过|未通过|打回|需返修)\b',
-        tail,
-        re.IGNORECASE,
-    )
+        return (last[1].upper(), last[2].strip())
+    explicit = _verdict_prose_match(text, _VERDICT_EXPLICIT_RE)
     if explicit:
-        tok = explicit.group(1).upper()
+        tok = explicit[2].upper()
         if tok in {'REVISE', 'FAIL', 'REJECT', '不通过', '未通过', '打回', '需返修'}:
             return ('REVISE', text.strip()[-1500:])
         return ('PASS', '')
-    has_fail_cue = bool(re.search(
-        r'(?:验收不通过|评审不通过|未通过验收|打回返修|需要返修|需打回|存在(?:严重|阻塞|P0)[^。\n]{0,16}(?:问题|缺陷)|暂不通过|未能通过)',
-        tail,
-        re.IGNORECASE,
-    ))
-    has_pass_cue = bool(re.search(
-        r'(?:验收通过|评审通过|审查通过|全部通过|已通过验收|\bPASS\b)',
-        tail,
-        re.IGNORECASE,
-    ))
+    has_fail_cue = _verdict_prose_match(text, _VERDICT_FAIL_RE)
+    has_pass_cue = _verdict_prose_match(text, _VERDICT_PASS_RE)
     if has_fail_cue and not has_pass_cue:
         return ('REVISE', text.strip()[-1500:])
     return ('PASS' if has_pass_cue else default, '')
+
+
+_VERDICT_EXPLICIT_RE = _control_scan_re(
+    r'(?:评审结论|验收结论|审查结论|最终结论|结论|Verdict)\s*[：:]\s*\*?\*?\s*(PASS|REVISE|FAIL|REJECT|通过|不通过|未通过|打回|需返修)\b',
+    re.IGNORECASE,
+)
+_VERDICT_FAIL_RE = _control_scan_re(
+    r'验收不通过|评审不通过|未通过验收|打回返修|需要返修|需打回|存在(?:严重|阻塞|P0)[^。\n]{0,16}(?:问题|缺陷)|暂不通过|未能通过',
+    re.IGNORECASE,
+)
+_VERDICT_PASS_RE = _control_scan_re(
+    r'验收通过|评审通过|审查通过|全部通过|已通过验收|\bPASS\b', re.IGNORECASE,
+)
+
+
+def _verdict_prose_match(text, pattern):
+    return next((match for match in _iter_control_matches(text, pattern, 'control')
+                 if match.start() >= len(text) - 1000), None)
 
 
 _HOST_ALIASES = {
@@ -6824,7 +6955,7 @@ def build_worker_prompt_with_delta(
     if is_coordinator and team_config.get('mode') == 'dynamic':
         parts.append(
             ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')
-            + '<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />，立即让出本回合。'
+            + '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
         )
     parts.append(_worker_visual_guidance(role_spec))
     if is_coordinator:
@@ -6852,7 +6983,7 @@ def build_worker_prompt_with_delta(
         parts.append(
             "【方案确认门禁 · 本步只读规划】本步允许自由委派只读调研或规划（mode=\"research\" / mode=\"plan\"），严禁修改源码或直接启动编码波次。\n"
             "• 若本轮是问答、复盘、诊断或纯方案探讨，直接清晰回答并结束本轮即可（无需附带任何确认标签）；\n"
-            "• 若已定稿并准备进入编码，先呈现精简方案（事实对照、契约变更、取舍与文件边界），再输出 <tower-spec> 与首波编码 <tower-delegate>——编排器会在执行首个写入工单前自动暂停呈报方案，待用户确认后放行。"
+            "• 若已定稿并准备进入编码，先呈现精简方案（事实对照、契约变更、取舍与文件边界），再输出 <tower-spec> 与首波编码 `<tower-delegate>`——编排器会在执行首个写入工单前自动暂停呈报方案，待用户确认后放行。"
         )
     is_review_step = (
         action == 'review'
@@ -7022,7 +7153,7 @@ def build_worker_prompt_with_delta(
             first_line_protocol += (
                 f'方案与大改必升 @{coord_m}：新方案、机制/状态机/策略/协议/高敏核心变更、跨模块或需 ≥2 路并行编码、'
                 '复盘定治理路线、终验暴露系统性缺陷。最多 1 步只读摸底，带齐事实/路径/边界末尾单发 '
-                f'<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate> 一次交棒'
+                f'`<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate>` 一次交棒'
                 '（重大取舍或不可逆风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."）。'
                 f'凡需靠{ARCHITECT_PATCH_SMELLS}掩盖根因，即便仅改 1–2 文件也须升 @{coord_m}。'
             )
@@ -7038,12 +7169,12 @@ def build_worker_prompt_with_delta(
                 parts.append('编队主控禁止直接调用浏览器工具。')
             elif is_tiered_coord:
                 parts.append(
-                    f'编队主控禁止直接调用浏览器工具，请派 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>。'
+                    f'编队主控禁止直接调用浏览器工具，请派 `<tower-delegate to="{mention}">浏览器操作任务</tower-delegate>`。'
                 )
             else:
                 parts.append(
                     '编队主控禁止直接调用浏览器工具。Tower 会在工具执行前硬拦截。'
-                    f'需要操作浏览器时，使用 <tower-delegate to="{mention}">浏览器操作任务</tower-delegate>'
+                    f'需要操作浏览器时，使用 `<tower-delegate to="{mention}">浏览器操作任务</tower-delegate>`'
                     f' 委派给 @{mention}。'
                 )
 
@@ -7053,7 +7184,7 @@ def build_worker_prompt_with_delta(
         if is_architect and entry_review is not None:
             review_target_hint = f'（显式审查派 @{entry_review["mention"]} mode="review"）'
         elif entry_review is not None:
-            review_target_hint = f'（如用户明确要求审查，优先 <tower-delegate to="{entry_review["mention"]}" mode="review">）'
+            review_target_hint = f'（如用户明确要求审查，优先 `<tower-delegate to="{entry_review["mention"]}" mode="review">`）'
         else:
             rev_role = next((r for r in downward_roles if r['id'] in {'reviewer', 'code-reviewer'}), None)
             review_target_hint = (
@@ -7088,7 +7219,7 @@ def build_worker_prompt_with_delta(
         if is_tiered_coord:
             parts.append(
             '探针默认 180 秒、上限 300 秒。仅白名单单行只读命令，禁 Worktree 主仓路径、同发派单/裁决。'
-                '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>'
+                '`<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change">命令</tower-probe>`'
             '（expect 单选，change 可加 baseline）。也可用 waiting + progress。'
             )
         else:
@@ -7096,9 +7227,9 @@ def build_worker_prompt_with_delta(
                 '预计 3 分钟内完成的工作可用回合内探针，默认 180 秒，上限 300 秒。'
                 '等待探针请用单行白名单只读命令，可用 |、&&、||、2>&1 和 >/dev/null。'
                 '禁用 ;、$(...)、写操作和 Worktree 主仓路径，探针勿与委派或裁决同发。'
-                '<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>'
+                '`<tower-probe interval="30" timeout="180" cmd_timeout="20" expect="exit0|nonempty|change" label="说明">只读命令</tower-probe>`'
                 '（expect 选一项，change 可加 baseline）。'
-                '例如 <tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>。'
+                '例如 `<tower-probe>test -f state.json && jq -e \'.done\' state.json</tower-probe>`。'
                 '也可用 waiting + progress 回报外部状态。'
             )
     if allow_delegation and downward_roles:
@@ -7116,7 +7247,7 @@ def build_worker_prompt_with_delta(
             ops_hint = f'@{ops_role["mention"]} 默认 effort="medium"，深层排障才用 "high"。' if ops_role else ''
             light_order = (
                 f'@{light_role["mention"]}（mode="code"）附 level="1-2" verify="targeted"'
-                if light_role else f'<tower-delegate to="{coder_mention}" verify="targeted">'
+                if light_role else f'`<tower-delegate to="{coder_mention}" verify="targeted">`'
             )
             fast_track = '' if is_first_line else (
                 f'Fast-Track：已知事实零派单；小修直派 {light_order}，跳冗余调研/审查。'
@@ -7129,11 +7260,11 @@ def build_worker_prompt_with_delta(
         delegation_notes = (
             'effort 按职级；无需桌面/登录态才可 fallback="cli"。同角色复用会话与缓存。'
             'slice/scope 无重叠自动并发，只读可并发，依赖/重叠标 parallel="false"。'
-            '仅用 <tower-delegate> 派名册角色，禁宿主子 Agent/Task。'
+            '仅用 `<tower-delegate>` 派名册角色，禁宿主子 Agent/Task。'
             if is_tiered_coord else
             '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
             '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
-            '调研、编码、审查与取证一律用 <tower-delegate> 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
+            '调研、编码、审查与取证一律用 `<tower-delegate>` 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
         )
         delegation_heading = (
@@ -7143,8 +7274,8 @@ def build_worker_prompt_with_delta(
         )
         parts.append(
             delegation_heading
-            + f'<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>\n'
+            + f'`<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
+            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>`\n'
             'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
             'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
             + spec_hint
@@ -7153,22 +7284,22 @@ def build_worker_prompt_with_delta(
         )
         if is_coordinator and not design_confirm_mode and not is_first_line:
             parts.append(
-                '方案确认：咨询/先看方案直答，勿派编码；正常直派。重大架构取舍或不可逆高危确需用户拍板才附 <tower-design-confirm/>。'
+                '方案确认：咨询直答，常规直派；重大取舍或不可逆高危确需拍板才附 `<tower-design-confirm/>`。'
                 if is_tiered_coord else
-                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 <tower-design-confirm/>。'
+                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 `<tower-design-confirm/>`。'
             )
     if expect_verdict:
         parts.append(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"
-            "- 若质量达标可通过：<tower-verdict status=\"PASS\">简要通过说明</tower-verdict>\n"
-            "- 若存在必须修复的实质缺陷需打回上一棒返修：<tower-verdict status=\"REVISE\">逐条列出必须修复的具体问题与位置</tower-verdict>"
+            "- 若质量达标可通过：`<tower-verdict status=\"PASS\">简要通过说明</tower-verdict>`\n"
+            "- 若存在必须修复的实质缺陷需打回上一棒返修：`<tower-verdict status=\"REVISE\">逐条列出必须修复的具体问题与位置</tower-verdict>`"
         )
     elif not is_coordinator:
         parts.append(
-            "步骤状态标记：推荐在回复末尾单独一行直接输出 <tower-step-status>ok</tower-step-status>、"
-            "<tower-step-status>failed</tower-step-status> 或 <tower-step-status>blocked</tower-step-status>"
-            "（不要用反引号包裹，分别表示已完成且验证通过、执行失败或需要介入的外部阻塞）。"
-            '外部异步任务仍在运行或排队时使用 <tower-step-status progress="...">waiting</tower-step-status>。'
+            "步骤状态标记：推荐在回复末尾单独一行直接输出 `<tower-step-status>ok</tower-step-status>`、"
+            "`<tower-step-status>failed</tower-step-status>` 或 `<tower-step-status>blocked</tower-step-status>`"
+            "（实际输出时不要用反引号包裹，分别表示已完成且验证通过、执行失败或需要介入的外部阻塞）。"
+            '外部异步任务仍在运行或排队时使用 `<tower-step-status progress="...">waiting</tower-step-status>`。'
             "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
@@ -7209,17 +7340,17 @@ def build_worker_prompt_with_delta(
     if async_wait_enabled:
         parts.append(
             "后台等待协议：仅等已启动且 3 分钟内返回的命令/子代理。"
-            "末尾仅附 <tower-wait>等待事项</tower-wait>，禁同发委派/裁决。收到即续办，交付无标签。"
+            "末尾仅附 `<tower-wait>等待事项</tower-wait>`，禁同发委派/裁决。收到即续办，交付无标签。"
             if is_tiered_coord else
             "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
             "使用此协议时，"
-            "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"
-            "等待标签不得与 <tower-delegate> 或 <tower-verdict> 同用。"
+            "在回复末尾仅附一个 `<tower-wait>简要说明正在等待什么</tower-wait>`。"
+            "等待标签不得与 `<tower-delegate>` 或 `<tower-verdict>` 同用。"
             "收到回执后继续当前任务。直接向用户交付时不附任何控制标签。"
         )
     else:
         parts.append(
-            "当前执行通道不支持宿主后台等待标签，严禁输出 <tower-wait>。"
+            "当前执行通道不支持宿主后台等待标签，严禁输出 `<tower-wait>`。"
             "外部长任务使用 tower-schedule watch。执行角色注册后将 job_id、外部任务 ID 和当前状态回传主控。"
         )
 
