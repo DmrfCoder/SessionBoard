@@ -18,7 +18,7 @@ import { RelayFetchResponse, RelayHeaders, abortError, networkError } from './re
 import { openStream } from './streams.js';
 
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT']);
-const MAX_ETAG_BODY = 2 * 1024 * 1024;
+const MAX_ETAG_BODY = 4 * 1024 * 1024;
 const textEncoder = new TextEncoder();
 
 function headerEntries(headers) {
@@ -98,7 +98,7 @@ async function gunzipBytes(bytes, maxBytes = MAX_RESPONSE_BODY) {
   return joinChunks(chunks, size);
 }
 
-function createEtagCache({maxEntries = 64, maxBytes = 4 * 1024 * 1024} = {}) {
+function createEtagCache({maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
   const entries = new Map();
   let size = 0;
   let disposed = false;

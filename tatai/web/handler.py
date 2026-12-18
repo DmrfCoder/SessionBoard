@@ -189,7 +189,7 @@ class BaseHandler(BaseHTTPRequestHandler):
                 return
             extra['ETag'] = tag
         if len(encoded) >= GZIP_MIN_BYTES and _accepts_gzip(headers):
-            encoded = gzip.compress(encoded, compresslevel=5, mtime=0)
+            encoded = gzip.compress(encoded, compresslevel=1 if len(encoded) >= 65536 else 5, mtime=0)
             extra['Content-Encoding'] = 'gzip'
         self.send_bytes(status, encoded, 'application/json; charset=utf-8', extra_headers=extra)
 

@@ -197,12 +197,55 @@ function prefixSig(list){
   return list.length+':'+total+':'+tags.join(',')
 }
 
+const prefixCrc32Table=Uint32Array.from({length:256},(_,byte)=>{
+  let crc=byte;
+  for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+  return crc
+});
+
+function prefixSigV2(list){
+  const record=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:null;
+  const str=value=>String(value||'');
+  const bool=(value,absent='0')=>value===true?'1':value===false?'0':absent;
+  const count=value=>Array.isArray(value)?String(value.length):'0';
+  let total=0;
+  const rows=list.map(message=>{
+    const m=record(message)||{};
+    const text=typeof m.text==='string'?m.text:'';
+    const pc=record(m.post_deploy_commit),trigger=record(m.trigger),team=record(m.team_meta)||{};
+    total+=text.length;
+    return [
+      str(m.role),str(m.reply_source),str(m.phase),str(m.kind),str(m.request_id),
+      count(m.images),count(m.tool_steps),bool(m.asks_question),bool(m.worktree_conflict_child),
+      str(m.worktree_conflict_state),bool(m.worktree_conflict_manual),
+      m.worktree_conflict_attempt==null?'':String(m.worktree_conflict_attempt),
+      bool(m.worktree_deploy_child),str(m.event_state),str(m.event_kind),bool(m.dismissed),
+      pc?str(pc.status)+'/'+str(pc.commit):'',str(trigger?.kind),
+      str(team.kind),str(team.role_id),bool(team.is_intermediate,''),str(team.status),
+      bool(team.resolved,''),str(team.gate_verdict),str(team.checkpoint_kind),str(team.alert_id),
+      str(team.alert_state||team.resolution),text,
+    ].join('\x1f')
+  });
+  const bytes=new TextEncoder().encode(rows.join('\x1e'));
+  let forward=0xffffffff,reverse=0xffffffff;
+  for(let i=0,end=bytes.length-1;i<bytes.length;i++){
+    forward=(forward>>>8)^prefixCrc32Table[(forward^bytes[i])&255];
+    reverse=(reverse>>>8)^prefixCrc32Table[(reverse^bytes[end-i])&255];
+  }
+  const hex=crc=>((crc^0xffffffff)>>>0).toString(16).padStart(8,'0');
+  return 'v2:'+list.length+':'+total+':'+hex(forward)+':'+hex(reverse)
+}
+
 function mergeMessages(old,data){
-  if(data&&data.unchanged===true&&Number.isInteger(data.start)&&data.start===old.length)return old;
   if(!Number.isInteger(data.start))return data.messages||[];
-  if(data.start>old.length)return null;
-  if(data.prefix_sig!==undefined&&prefixSig(old.slice(0,data.start))!==data.prefix_sig)return null;
-  return old.slice(0,data.start).concat(data.messages||[])
+  if(data.start<0||data.start>old.length)return null;
+  if(data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
+  const prefix=old.slice(0,data.start);
+  if(data.prefix_sig_v2!==undefined){
+    if(prefixSigV2(prefix)!==data.prefix_sig_v2)return null;
+  }else if(data.prefix_sig!==undefined&&prefixSig(prefix)!==data.prefix_sig)return null;
+  if(data.unchanged===true)return data.start===old.length?old:null;
+  return prefix.concat(data.messages||[])
 }
 
 function idbConversationStore(){

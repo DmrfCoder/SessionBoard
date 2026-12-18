@@ -14495,10 +14495,12 @@ def _reconcile_team_transcript(board, root_session_id, messages, enabled):
 
 
 def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
-                         include_question_cards=False, project_triggers=True):
-    """Build the unified timeline, preserving a stable ledger and a fresh live tail."""
+                         include_question_cards=False, project_triggers=True, copy_result=True):
+    """Build the unified timeline. Borrowed results must be treated as read-only."""
     with _session_transcript_lock(board, root_session_id, team=True):
-        result = _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+        result = _read_team_transcript(
+            board, root_session_id, native_images, ledger_only, include_question_cards, copy_result=copy_result,
+        )
     return with_system_trigger_messages(board, root_session_id, result) if project_triggers else result
 
 
@@ -14513,7 +14515,8 @@ def _copy_team_transcript(value):
     return value
 
 
-def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
+def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards, *,
+                          copy_result=True):
     info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
         board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
     )
@@ -14528,7 +14531,8 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(board, root_session_id, cached['result']['messages'], enabled)
-        return _copy_team_transcript(cached['result'])
+        result = cached['result']
+        return _copy_team_transcript(result) if copy_result else result
 
     prefix_id = ('team_ledger', root_session_id, include_question_cards)
     prefix = get_formatted_transcript(board, prefix_id, prefix_key)
@@ -14761,4 +14765,5 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             snapshot = _copy_team_transcript(res) if project_root or delta else res
             put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
                                     native_images=resolved_images, content_stamp=wire_stamp)
-    return _copy_team_transcript(res)
+            res = snapshot
+    return _copy_team_transcript(res) if copy_result else res
