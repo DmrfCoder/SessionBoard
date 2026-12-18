@@ -37,6 +37,7 @@ import uuid
 import antigravity_launch
 import cli_turn_runner
 
+from tatai import identity
 from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
 
 PROTOCOL_VERSION = 1
@@ -66,7 +67,7 @@ class AcpError(RuntimeError):
         self.data = data
 
 
-def build_acp_command(tier, *, agy_bin=None):
+def build_acp_command(tier, *, agy_bin=None, app_data_dir=None, include_default_customizations=True):
     """`[agy, 'acp']`, plus `--dangerously-skip-permissions` for turbo. The binary comes from the
     caller or `antigravity_launch.resolve_agy()`; never hard-coded."""
     if tier not in TIER_MODES:
@@ -77,6 +78,10 @@ def build_acp_command(tier, *, agy_bin=None):
     command = [agy, 'acp']
     if tier == apolicy.TURBO:
         command.append('--dangerously-skip-permissions')
+    if app_data_dir:
+        command.extend(['--app-data-dir', str(app_data_dir)])
+    if include_default_customizations is False:
+        command.append('--include-default-customizations=false')
     return command
 
 
@@ -193,6 +198,9 @@ class AcpTurnRunner:
         effort=None,
         extra_dirs=(),
         agy_bin=None,
+        app_data_dir=None,
+        include_default_customizations=True,
+        ephemeral=False,
         command=None,
         env=None,
         turn_id=None,
@@ -233,8 +241,18 @@ class AcpTurnRunner:
         self.model = model
         self.effort = effort
         self.extra_dirs = [str(d) for d in (extra_dirs or ()) if d]
-        self.command = list(command) if command else build_acp_command(effective_tier, agy_bin=agy_bin)
+        self.command = list(command) if command else build_acp_command(
+            effective_tier, agy_bin=agy_bin, app_data_dir=app_data_dir,
+            include_default_customizations=include_default_customizations,
+        )
         self.env = env if env is not None else cli_turn_runner.clean_cli_env(root_session_id=root_session_id)
+        if ephemeral and env is None:
+            for key in (identity.ENV_CLI_RUNNER, identity.ENV_ROOT_SESSION, identity.ENV_AGY_LAUNCH_ID):
+                self.env.pop(key, None)
+            for prefix in ('SESSION_BOARD', 'TATAI', 'TOWER'):
+                for suffix in ('CLI_RUNNER', 'ROOT_SESSION', 'AGY_LAUNCH_ID'):
+                    self.env.pop(f'{prefix}_{suffix}', None)
+            self.env.update(TOWER_IGNORE_SESSION='1', SESSION_BOARD_IGNORE='1', LARKAI_HOOK_BRIDGE_DISABLED='1')
         self.active_turn_id = turn_id or 'antigravity-' + uuid.uuid4().hex[:12]
         self.data_dir = Path(data_dir) if data_dir else None
         self.store = store

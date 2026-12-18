@@ -97,6 +97,68 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             {'type': 'GENERIC', 'source': 'MODEL', 'status': 'RUNNING', 'created_at': at, 'content': content},
         ]
 
+    def test_cli_canceling_converges_after_grace_in_probe_and_discovery(self):
+        native = '4a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native, app='antigravity-cli')
+        started = 1_800_000_000
+        at = datetime.fromtimestamp(started, timezone.utc).isoformat()
+        _write_jsonl(path, [
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': at, 'content': '执行评测'},
+            {'type': 'GENERIC', 'status': 'ERROR', 'created_at': at, 'content': '权限被拒'},
+        ])
+        os.utime(path, (started, started))
+        _create_summaries_db(self.gemini, 'antigravity-cli', [
+            (native, '评测', '', 2, at, self.ws_json, 'CASCADE_RUN_STATUS_CANCELING', '', '', 0, 1, 0, at, 0),
+        ])
+        for age, idle in ((14, False), (15, True)):
+            with self.subTest(age=age), patch.object(agy_sessions.time, 'time', return_value=started + age):
+                probe = agy_sessions.probe_conversation_status(native, gemini_home=self.gemini)
+                self.assertTrue(probe['known'])
+                [discovered], _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+                delta = agy_sessions.discover_sessions_delta(gemini_home=self.gemini, active_native_ids=[native])
+                self.assertEqual(delta.full, age == 14)
+                for item in (probe, discovered, *delta.items):
+                    self.assertEqual((item['running'], item['idle']), (False, idle))
+                self.assertEqual(len(delta.items), 1)
+
+    def test_cli_summary_idle_requires_safe_tail_and_no_active_work(self):
+        native = '4b4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        child = '4c4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native, app='antigravity-cli')
+        started = 1_800_000_000
+        at = datetime.fromtimestamp(started, timezone.utc).isoformat()
+        user = {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': at, 'content': '执行评测'}
+        final = {'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'created_at': at, 'content': '评测结束'}
+        fault = {'type': 'GENERIC', 'status': 'ERROR', 'created_at': at, 'content': '权限被拒'}
+        stay_canceling = 'CASCADE_RUN_STATUS_CANCELING'
+        for status, not_idle, tail, child_active, age, idle in (
+            (stay_canceling, 1, user, False, 40, False),
+            (stay_canceling, 1, fault, True, 40, False),
+            (stay_canceling, 1, self._background_command(native, started)[-1], False, 40, False),
+            ('', 0, final, False, 1, True),
+            ('', 0, final, True, 40, False),
+            ('', 0, fault, False, 15, True),
+            ('', 1, final, False, 1, False),
+            ('CASCADE_RUN_STATUS_CANCELED', 1, fault, False, 1, True),
+            ('CASCADE_RUN_STATUS_ERROR', 1, fault, False, 1, True),
+            ('CASCADE_RUN_STATUS_FAILED', 1, fault, False, 1, True),
+            ('CASCADE_RUN_STATUS_OTHER', 0, fault, False, 40, False),
+        ):
+            with self.subTest(status=status, not_idle=not_idle, tail=tail, child_active=child_active, age=age):
+                _write_jsonl(path, [user, tail])
+                os.utime(path, (started, started))
+                rows = [(native, '评测', '', 2, at, self.ws_json, status, '', '', 0, not_idle, 0, at, 0)]
+                if child_active:
+                    rows.append((child, '子代理', '', 1, at, self.ws_json,
+                                 'CASCADE_RUN_STATUS_RUNNING', 'coder', native, 1, 1, 0, at, 0))
+                _create_summaries_db(self.gemini, 'antigravity-cli', rows)
+                with patch.object(agy_sessions.time, 'time', return_value=started + age):
+                    probe = agy_sessions.probe_conversation_status(native, gemini_home=self.gemini)
+                self.assertTrue(probe['known'])
+                self.assertEqual(probe['idle'], idle)
+                if idle:
+                    self.assertFalse(probe['running'])
+
     def test_final_team_protocol_releases_prior_background_tasks(self):
         native = '5a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
         path = self._transcript_path(native)

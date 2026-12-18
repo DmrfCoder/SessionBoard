@@ -153,11 +153,17 @@ class AntigravityEmptyReplyReverifyTests(unittest.TestCase):
                 with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=empty_tr), \
                      patch.object(team_orchestrator, '_probe_antigravity_worker_status') as mock_probe:
                     t0 = time.monotonic()
-                    reply = team_orchestrator._await_worker_reply(
-                        self.board, self.root_sid, self.worker_sid, 0, stop_ev, allow_wait=False,
-                    )
+                    if stop_ev.is_set():
+                        with self.assertRaises(InterruptedError):
+                            team_orchestrator._await_worker_reply(
+                                self.board, self.root_sid, self.worker_sid, 0, stop_ev, allow_wait=False,
+                            )
+                    else:
+                        reply = team_orchestrator._await_worker_reply(
+                            self.board, self.root_sid, self.worker_sid, 0, stop_ev, allow_wait=False,
+                        )
+                        self.assertEqual(reply, '')
                     elapsed = time.monotonic() - t0
-                self.assertEqual(reply, '')
                 self.assertLess(elapsed, 0.1)
                 mock_probe.assert_not_called()
 

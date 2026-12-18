@@ -2297,6 +2297,14 @@ def _probe_children_map(conn, root_id, default_app):
     return children_map
 
 
+_TERMINAL_NON_RUNNING_STATUSES = frozenset({
+    'CASCADE_RUN_STATUS_IDLE', 'CASCADE_RUN_STATUS_CANCELED',
+    'CASCADE_RUN_STATUS_ERROR', 'CASCADE_RUN_STATUS_FAILED',
+})
+_CANCELING_STATUS = 'CASCADE_RUN_STATUS_CANCELING'
+_STALE_NON_IDLE_GRACE_SECONDS = 15.0
+
+
 def probe_conversation_status(native_id, transcript_path=None, gemini_home=None):
     """Probe single-conversation run status without full DB scan or immutable WAL fallback."""
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
@@ -2345,7 +2353,10 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
                 status = data.get('status') or ''
                 not_idle = bool(data.get('not_fully_idle'))
                 local_children = {}
-                if status != 'CASCADE_RUN_STATUS_RUNNING' and not_idle:
+                if status != 'CASCADE_RUN_STATUS_RUNNING' and (
+                    not_idle or status in {'', _CANCELING_STATUS}
+                    or (status in _TERMINAL_NON_RUNNING_STATUSES and status != 'CASCADE_RUN_STATUS_IDLE')
+                ):
                     local_children = _probe_children_map(conn, native_id, app)
                 best_summary = {
                     'status': status,
@@ -2404,31 +2415,11 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
     not_idle = bool(summary.get('not_fully_idle', False))
     summary['status'] = status
     summary['not_fully_idle'] = not_idle
-    if status == 'CASCADE_RUN_STATUS_RUNNING':
-        summary['running'] = True
-        summary['idle'] = False
-    elif status == 'CASCADE_RUN_STATUS_IDLE':
-        if not not_idle:
-            summary['running'] = False
-            summary['idle'] = True
-        else:
-            active = _has_active_background_work(
-                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
-            )
-            summary['running'] = active
-            summary['idle'] = not active
-    else:
-        if not not_idle:
-            summary['running'] = False
-            summary['idle'] = False
-        else:
-            active = _has_active_background_work(
-                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
-            )
-            summary['running'] = active
-            summary['idle'] = False
-
-    parent_running = bool(summary.get('running'))
+    parent_running = status == 'CASCADE_RUN_STATUS_RUNNING' or (
+        not_idle and _has_active_background_work(
+            cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
+        )
+    )
     subagent_activity_at = 0.0
     active_subagents = []
     root_path = None
@@ -2476,9 +2467,35 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
                 'updated_at': desc_updated_at,
             })
 
+    idle = False
+    if not parent_running and not active_subagents:
+        if status in _TERMINAL_NON_RUNNING_STATUSES:
+            idle = True
+        elif status in {'', _CANCELING_STATUS}:
+            # CLI sessions can exit without updating the summary back to IDLE.
+            if root_path is None:
+                root_path = _resolve_root_transcript(cid, transcripts=transcripts, gemini_home=gemini_home)
+            tail = inspect_transcript_tail(root_path)
+            if not tail['tail_awaiting_reply']:
+                if status == '' and not not_idle and tail['tail_is_final_answer']:
+                    idle = True
+                else:
+                    transcript_mtime = 0.0
+                    if root_path is not None:
+                        try:
+                            transcript_mtime = root_path.stat().st_mtime
+                        except OSError:
+                            pass
+                    last_activity = max(summary.get('updated_at') or 0.0, subagent_activity_at,
+                                        transcript_mtime, tail['tail_step_at'])
+                    current_time = time.time() if now is None else now
+                    idle = last_activity > 0 and current_time - last_activity >= _STALE_NON_IDLE_GRACE_SECONDS
+
+    summary['running'] = parent_running or bool(active_subagents)
+    summary['idle'] = idle
     if subagent_activity_at > 0:
         summary['subagent_activity_at'] = subagent_activity_at
-    if parent_running and active_subagents:
+    if active_subagents:
         active_subagents.sort(key=lambda s: (s.get('updated_at') or 0.0, s.get('name') or ''), reverse=True)
         summary['active_subagents'] = active_subagents[:6]
     else:
