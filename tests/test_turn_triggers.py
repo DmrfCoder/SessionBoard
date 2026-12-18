@@ -236,6 +236,33 @@ class TurnTriggerTests(unittest.TestCase):
                 self.assertEqual(event['trigger']['kind'], kind)
                 self.assertFalse(triggers.is_human_user_message(event))
 
+    def test_legacy_deploy_receipt_projects_without_existing_database(self):
+        for text, request_id, seq, state in (
+            ('请接着核对部署结果', 'worktree_post_deploy_oldbatch_session-a', None, None),
+            ('Tower 发布终态回执 · 第 2 批 · settled', None, 2, 'settled'),
+            ('Tower 发布终态回执｜第 24 批 | 已验证', None, 24, '已验证'),
+            ('Tower 发布终态回执 第 12 批：deployed', None, 12, 'deployed'),
+        ):
+            with self.subTest(text=text):
+                message = {'role': 'user', 'text': text, 'timestamp': 100}
+                if request_id:
+                    message['request_id'] = request_id
+                event, = self.project(message)
+                self.assertEqual((event['role'], event['kind']), ('event', 'system_trigger'))
+                self.assertEqual(event['request_id'], request_id)
+                self.assertEqual(event['timestamp'], 100)
+                trigger = event['trigger']
+                self.assertEqual(trigger['kind'], 'post_deploy_continue')
+                self.assertEqual((trigger['batch_seq'], trigger['batch_state']), (seq, state))
+                self.assertEqual(trigger['prompt'], text)
+                if seq:
+                    self.assertEqual(trigger['summary'], f'Tower 发布终态回执 · 第 {seq} 批 · {state}')
+                    self.assertTrue(triggers.is_legacy_system_trigger_text(text))
+                self.assertEqual(message['role'], 'user')
+        self.assertFalse(db.db_exists(self.data))
+        manual = {'role': 'user', 'text': 'Tower 发布终态回执是什么？'}
+        self.assertEqual(self.project(manual), [manual])
+
     def test_manual_prompt_attachments_are_removed_and_do_not_trigger_projection(self):
         question = '继续帮我核对回执'
         status = '<tower-async-watch-status>\n{"active": []}\n</tower-async-watch-status>'

@@ -383,6 +383,12 @@ html[data-theme="peach-cat"] .system-trigger-badge {
   color: var(--peach-ink);
 }
 html[data-theme="peach-cat"] .system-trigger-note-inline { background: var(--peach-pink-soft); }
+html[data-theme="peach-cat"] .autonomous-cycle-group {
+  border-color: color-mix(in srgb, var(--peach-ink) 28%, var(--peach-surface));
+  background: var(--peach-mac-lav);
+}
+html[data-theme="peach-cat"] .autonomous-cycle-summary { color: var(--peach-ink); }
+html[data-theme="peach-cat"] .autonomous-cycle-body { background: var(--peach-surface); }
 
 html[data-theme="peach-cat"] :is(.code-block-wrap, .markdown pre, .process-content pre) {
   background: var(--peach-code-bg);

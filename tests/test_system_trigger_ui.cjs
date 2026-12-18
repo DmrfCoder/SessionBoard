@@ -57,13 +57,21 @@ class Element extends TextNode {
     this.append(...nodes);
   }
   querySelectorAll(selector) {
+    if (selector.includes(', ')) return selector.split(', ').flatMap(part => this.querySelectorAll(part));
+    const attribute = /^\[data-([\w-]+)(?:="([^"]+)")?\]$/.exec(selector);
     const [tag, ...classes] = selector.split('.');
     return this.children.flatMap(node => [
-      ...((!tag || node.tagName === tag.toUpperCase()) && classes.every(name => node.classList.contains(name)) ? [node] : []),
+      ...(attribute
+        ? [node].filter(el => {
+          const value = el.dataset[attribute[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())];
+          return value !== undefined && (attribute[2] === undefined || value === attribute[2]);
+        })
+        : (!tag || node.tagName === tag.toUpperCase()) && classes.every(name => node.classList.contains(name)) ? [node] : []),
       ...node.querySelectorAll(selector),
     ]);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  contains(child) { return child === this || this.children.some(node => node.contains(child)); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(name, handler) { this.listeners[name] = handler; }
@@ -262,6 +270,99 @@ test('编排在系统事件处切轮，最终答复模式保留事件且审批�
   assert.notEqual(rebuilt, visible);
   assert.equal(rebuilt.open, true, 'refresh before the native toggle event preserves the current state');
   assert.match(rebuilt.children[0].textContent, /更新后的摘要/);
+});
+
+test('单模型和编队都只折叠早期自主轮次，新轮追加和刷新保留展开态', () => {
+  for (const team of [false, true]) {
+    const {ctx, messages, task} = fixture('messages.js', 'conversation.js', 'worktree.js', 'outbox.js', 'usage.js');
+    if (team) task.team = {enabled: true, status: 'settled'};
+    const final = text => ({role: 'assistant', phase: 'final_answer', text, turn_metrics: {tokens: 38, duration_ms: 1000}});
+    const deploy = systemTrigger('post_deploy_continue');
+    const watch = systemTrigger('async_watch');
+    ctx.serverMessages = [user, final('已提交'), deploy, final('已部署'), watch, final('回测完成')];
+    ctx.renderConversation();
+    const fold = messages.querySelector('.autonomous-cycle-group');
+    const body = fold.querySelector('.autonomous-cycle-body');
+    assert.equal(fold.open, false);
+    assert.match(fold.children[0].textContent, /2 轮中间进展.*1 次部署.*76 tok/);
+    assert.match(body.textContent, /已提交.*已部署/s);
+    assert.doesNotMatch(body.textContent, /回测完成/);
+    assert.equal(messages.children[0].classList.contains('user'), true);
+    assert.equal(messages.children.at(-2).dataset.triggerKind, 'async_watch');
+    assert.match(messages.children.at(-1).textContent, /回测完成/);
+    fold.open = true;
+    fold.fire('toggle');
+    ctx.serverMessages.push(systemTrigger('schedule'), final('最新进展'));
+    ctx.renderConversation();
+    assert.equal(messages.querySelector('.autonomous-cycle-group'), fold);
+    assert.match(fold.children[0].textContent, /3 轮中间进展.*1 次部署.*1 次守望/);
+    assert.equal(fold.open, true);
+    ctx.messageNodes.clear();
+    ctx.renderConversation();
+    assert.equal(messages.querySelector('.autonomous-cycle-group').open, true);
+    assert.match(messages.children.at(-1).textContent, /最新进展/);
+  }
+});
+
+test('硬边界把旧轮次切段并留在主流，单编排段保持原样', () => {
+  const {ctx, task} = fixture('messages.js', 'conversation.js', 'followups.js');
+  const final = {role: 'assistant', phase: 'final_answer', text: '报告'};
+  const watch = systemTrigger('async_watch');
+  const restart = {kind:'checkpoint',team_meta:{kind:'checkpoint',checkpoint_kind:'service_restart',checkpoint_id:'current'}};
+  task.team = {status:'paused_checkpoint', checkpoint:{kind:'service_restart',checkpoint_id:'current'}};
+  const protectedGroups = [
+    {items:[user]}, {items:[{role:'user',kind:'user_confirmation'}]}, {questionPrompt:true,items:[final]},
+    {items:[restart]}, {items:[{kind:'gate',gate_verdict:'FUSE_WARNING'}]}, {items:[{kind:'gate',gate_verdict:'ACCEPTED'}]},
+    {items:[systemTrigger('workflow')]}, {items:[systemTrigger('schedule_new')]},
+    {items:[{team_meta:{kind:'system',event:'l4_archive_blocked'}}]},
+    ...['mode_divider','async_review_alert','error','probe_wait_start','probe_wait_done','stage_duration_notice','stage_budget_bypassed']
+      .map(kind=>({items:[{role:'assistant',kind}]})),
+    {optimistic:{requestId:'queued'}},
+  ];
+  for (const group of protectedGroups) {
+    ctx.messageNodes.clear();
+    const entries = [{items:[final]}, {items:[watch]}, {items:[final]}, group,
+      {items:[final]}, {items:[watch]}, {items:[final]}].map((g,start)=>({node:new Element('div'),groups:[{start,...g}]}));
+    const nodes = ctx.foldAutonomousCycles(entries,new Set(),task);
+    assert.equal(nodes.filter(node=>node.classList.contains('autonomous-cycle-group')).length,2);
+    assert.equal(nodes[3],entries[3].node);
+  }
+  const entries = [{items:[final],orchestration:true}, {items:[watch]}, {items:[final]}]
+    .map((group,start)=>({node:new Element('div'),groups:[{start,...group}]}));
+  assert.equal(ctx.foldAutonomousCycles(entries,new Set(),task)[0],entries[0].node);
+});
+
+test('最终答复模式下搜索可展开旧轮，流程与部署定位能恢复完整对话', () => {
+  const {ctx,messages} = fixture('messages.js','conversation.js','teams.js','worktree.js','ui-polish.js');
+  ctx.$ = id => id==='messages' ? messages : null;
+  ctx.setFinalOnly = next => { ctx.finalOnly=next; messages.classList.remove('final-only-mode'); };
+  const batch = new Element('section');
+  batch.dataset.batchId='deploy-42';
+  batch.dataset.scrollKey='server-1';
+  batch.textContent='发布批次定位命中词';
+  let scrolled=0;
+  batch.scrollIntoView=()=>scrolled++;
+  const entries = [{role:'event',kind:'worktree_deploy_event'},systemTrigger('async_watch')]
+    .map((item,start)=>({node:start===0?batch:new Element('section'),groups:[{start,items:[item]}]}));
+  messages.classList.add('final-only-mode');
+  messages.append(...ctx.foldAutonomousCycles(entries,new Set(),{}));
+  const fold=messages.querySelector('.autonomous-cycle-group');
+  vm.runInContext("chatSearchOpen=true; chatSearchQuery='发布批次定位命中词'",ctx);
+  assert.equal(ctx.applyChatSearch({scroll:false}),1);
+  assert.equal(fold.open,true);
+  assert.ok(fold.querySelector('.chat-search-hit.is-active'));
+  fold.open=false;
+  assert.equal(ctx.scrollToTeamServerMessage(1),true);
+  assert.equal(fold.open,true);
+  assert.equal(ctx.finalOnly,false);
+  messages.classList.add('final-only-mode');
+  ctx.finalOnly=true;
+  fold.open=false;
+  vm.runInContext("pendingWorktreeBatch={sessionId:selected,batchId:'deploy-42',epoch:worktreeEpoch()}",ctx);
+  ctx.scrollToPendingWorktreeBatch();
+  assert.equal(fold.open,true);
+  assert.equal(ctx.finalOnly,false);
+  assert.equal(scrolled,2);
 });
 
 test('编队流程、终验状态和耗时统计只读取系统事件之后的轮次', () => {

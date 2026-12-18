@@ -3172,7 +3172,8 @@ function scrollToTeamMessageElement(container, target, highlight) {
     for (let node = target.parentNode; node && node !== container; node = node.parentNode) {
       if (node.tagName === 'DETAILS') ancestors.push(node);
     }
-    if (ancestors.some((node) => node.classList.contains('team-orchestration-group')) &&
+    if (ancestors.some((node) => node.classList.contains('team-orchestration-group') ||
+        node.classList.contains('autonomous-cycle-group')) &&
         container.classList?.contains('final-only-mode') && typeof setFinalOnly === 'function') {
       setFinalOnly(false);
     }

@@ -81,7 +81,7 @@ class WorkerReplyExtractionTests(unittest.TestCase):
         self.assertEqual(self.read_transcript.call_count, 2)
         self.clock.sleep.assert_called_once_with(0.25)
 
-    def test_returns_last_tail_final_immediately_with_or_without_phase(self):
+    def test_returns_tail_final_immediately_and_merges_only_explicit_phases(self):
         for final_phase in ({'phase': 'final_answer'}, {}):
             with self.subTest(final_phase=final_phase):
                 self.read_transcript.reset_mock()
@@ -93,9 +93,41 @@ class WorkerReplyExtractionTests(unittest.TestCase):
                     {'role': 'assistant', 'phase': 'final_answer', 'text': ' '},
                 ]}
 
-                self.assertEqual(self.extract(), '完整结果')
+                expected = '部分结果\n\n完整结果' if final_phase else '完整结果'
+                self.assertEqual(self.extract(), expected)
                 self.read_transcript.assert_called_once_with(self.board, self.worker_sid)
                 self.clock.sleep.assert_not_called()
+
+    def test_merges_final_segments_across_background_wakeup(self):
+        def final(text):
+            return {'role': 'assistant', 'phase': 'final_answer', 'text': text}
+
+        earlier = final('完整排查结论')
+        latest = final('后台补查已收尾，与上述结论一致')
+        commentary = {'role': 'assistant', 'phase': 'commentary', 'text': '思考过程'}
+        messages = [
+            final('基线之前的结论'), earlier, commentary, earlier, final('  '),
+            final('回测进行中\n<tower-wait>等待回执</tower-wait>'),
+            {**final('工具输出'), 'tool_only': True}, latest,
+        ]
+        self.read_transcript.return_value = {'messages': messages}
+        self.assertEqual(self.extract(1, flush_wait=0, final_only=True, with_cursor=True),
+                         ('完整排查结论\n\n后台补查已收尾，与上述结论一致', len(messages)))
+        self.read_transcript.return_value = {'messages': messages + [commentary]}
+        self.assertEqual(self.extract(1, flush_wait=0, final_only=True, with_cursor=True), ('', 1))
+
+    def test_merges_only_after_the_latest_user_or_compaction_boundary(self):
+        before = {'role': 'assistant', 'phase': 'final_answer', 'text': '前一轮的结论'}
+        after = {'role': 'assistant', 'phase': 'final_answer', 'text': '最新结论'}
+        for boundary in (
+            {'role': 'user', 'text': '用户追问'},
+            {'role': 'system', 'kind': 'compaction', 'text': '上下文已压缩'},
+        ):
+            with self.subTest(boundary=boundary):
+                self.read_transcript.return_value = {'messages': [before, boundary, after]}
+                self.assertEqual(self.extract(flush_wait=0, with_cursor=True), ('最新结论', 3))
+                self.read_transcript.return_value = {'messages': [before, boundary]}
+                self.assertEqual(self.extract(flush_wait=0, with_cursor=True), ('', 0))
 
     def test_each_boundary_delays_an_earlier_final_until_timeout(self):
         boundaries = [
@@ -114,7 +146,8 @@ class WorkerReplyExtractionTests(unittest.TestCase):
                     boundary,
                 ]}
 
-                self.assertEqual(self.extract(flush_wait=0.125), '已有回复')
+                expected = '' if boundary['role'] != 'assistant' else '已有回复'
+                self.assertEqual(self.extract(flush_wait=0.125), expected)
                 self.assertEqual(self.read_transcript.call_count, 2)
                 self.clock.sleep.assert_called_once_with(0.125)
 
