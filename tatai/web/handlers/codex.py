@@ -9,7 +9,13 @@ import re
 import threading
 import time
 
-from app_server_bridge import AppServerBridge, BridgeError, query_app_server, start_named_thread
+from app_server_bridge import (
+    AppServerBridge,
+    BridgeError,
+    query_app_server,
+    start_named_thread,
+    wait_for_bridge_thread_ready,
+)
 import cli_continuations
 import folder_picker
 
@@ -213,7 +219,7 @@ class CodexHandlers:
                     **({'read_only': True} if readonly else {}),
                 )
                 bridge.start()
-                if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+                if not wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
                     raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
                 session_id = bridge.task_id
             else:

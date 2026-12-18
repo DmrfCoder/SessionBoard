@@ -3050,7 +3050,7 @@ def _launch_or_resume_codex_worker(
             thread_name=codex_worker_title,
         )
         bridge.start()
-        if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+        if not app_server_bridge.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
             raise RuntimeError(bridge.start_error or 'Codex 创建子会话超时')
         worker_sid = bridge.task_id
         now = time.time()

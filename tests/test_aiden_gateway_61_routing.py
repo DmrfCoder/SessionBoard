@@ -275,6 +275,21 @@ class AidenErrorClassificationTests(unittest.TestCase):
             with self.subTest(msg=msg):
                 self.assertFalse(bridge_module.is_aiden_queue_or_quota_error(msg))
 
+    def test_rejects_local_codex_bridge_concurrency_and_startup_errors(self):
+        local_errors = [
+            "Codex 并发已满，排队等待超过 120 秒",
+            "Codex 短查询并发已满，排队等待超过 30 秒",
+            "Codex 创建子会话超时",
+            "Codex 创建任务超时",
+            "Codex 进程已退出，请重新发起",
+            "等待 Codex App Server 响应超时",
+            "Codex App Server 已退出",
+            "这条追问已在看板上停止，没有执行完",
+        ]
+        for msg in local_errors:
+            with self.subTest(msg=msg):
+                self.assertFalse(bridge_module.is_aiden_queue_or_quota_error(msg))
+
 
 class AppServerBridgeWireModelStrippingTests(unittest.TestCase):
     def _run_bridge_with_model(self, *, task_id=None, model="aiden_gw/gpt-6.1-sol", start_params=None, fork_on_resume=False):
