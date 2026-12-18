@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS workflow_outbox(
 '''
 
 _cache_lock = threading.Lock()
+_snapshot_load_lock = threading.Lock()
 _write_gen = 0
 _stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_session': {}}
 
@@ -173,42 +174,49 @@ def _unlanded_snapshot():
         fp = (str(path), _file_sig(path), _file_sig(wal), _write_gen)
         if _stamp_cache['fp'] == fp:
             return _stamp_cache['by_session'], _stamp_cache['items_by_session'], _stamp_cache['raw_by_session']
-    rows = _readonly_rows(
-        'SELECT * FROM board_outbox WHERE landed=0 ORDER BY session_id, created_at, request_id'
-    )
-    workflow = {}
-    if any(row['request_id'].startswith('workflow_') for row in rows):
-        workflow = {
-            row['request_id']: row for row in _readonly_rows(
-                'SELECT workflow_outbox.* FROM workflow_outbox JOIN board_outbox USING(request_id) WHERE board_outbox.landed=0'
-            )
-        }
-    for row in rows:
-        row.update(workflow.get(row['request_id'], {}))
-    raw_by_session = {}
-    items_by_session = {}
-    for row in rows:
-        sid = row['session_id']
-        raw_by_session.setdefault(sid, []).append(row)
-        items_by_session.setdefault(sid, []).append(format_public(row))
-    by_session = {}
-    for sid, items in raw_by_session.items():
-        max_upd = max(float(item['updated_at'] or 0.0) for item in items)
-        parts = [
-            f"{item['request_id']}:{item['state']}:{int(item['stopped'] or 0)}:{item['error'] or ''}:{float(item['updated_at'] or 0.0):.6f}"
-            for item in items
-        ]
-        digest = hashlib.sha1('\n'.join(parts).encode('utf-8')).hexdigest()[:8]
-        by_session[sid] = (len(items), max_upd, digest)
-    with _cache_lock:
-        if _write_gen == fp[3]:
-            _stamp_cache.update(
-                fp=fp,
-                by_session=by_session,
-                items_by_session=items_by_session,
-                raw_by_session=raw_by_session,
-            )
-    return by_session, items_by_session, raw_by_session
+    with _snapshot_load_lock:
+        with _cache_lock:
+            fp = (str(path), _file_sig(path), _file_sig(wal), _write_gen)
+            if _stamp_cache['fp'] == fp:
+                return _stamp_cache['by_session'], _stamp_cache['items_by_session'], _stamp_cache['raw_by_session']
+        rows = _readonly_rows(
+            'SELECT * FROM board_outbox WHERE landed=0 ORDER BY session_id, created_at, request_id'
+        )
+        workflow = {}
+        if any(row['request_id'].startswith('workflow_') for row in rows):
+            workflow = {
+                row['request_id']: row for row in _readonly_rows(
+                    'SELECT workflow_outbox.* FROM workflow_outbox JOIN board_outbox USING(request_id) WHERE board_outbox.landed=0'
+                )
+            }
+        for row in rows:
+            row.update(workflow.get(row['request_id'], {}))
+        raw_by_session = {}
+        items_by_session = {}
+        for row in rows:
+            sid = row['session_id']
+            raw_by_session.setdefault(sid, []).append(row)
+            items_by_session.setdefault(sid, []).append(format_public(row))
+        by_session = {}
+        for sid, items in raw_by_session.items():
+            max_upd = max(float(item['updated_at'] or 0.0) for item in items)
+            parts = [
+                f"{item['request_id']}:{item['state']}:{int(item['stopped'] or 0)}:{item['error'] or ''}:{float(item['updated_at'] or 0.0):.6f}"
+                for item in items
+            ]
+            digest = hashlib.sha1('\n'.join(parts).encode('utf-8')).hexdigest()[:8]
+            by_session[sid] = (len(items), max_upd, digest)
+        with _cache_lock:
+            if _write_gen == fp[3]:
+                end_sig = (_file_sig(path), _file_sig(wal))
+                if end_sig == (fp[1], fp[2]):
+                    _stamp_cache.update(
+                        fp=fp,
+                        by_session=by_session,
+                        items_by_session=items_by_session,
+                        raw_by_session=raw_by_session,
+                    )
+        return by_session, items_by_session, raw_by_session
 
 
 def _unlanded_stamps():

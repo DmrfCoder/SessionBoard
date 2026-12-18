@@ -9,7 +9,7 @@ import hashlib
 import heapq
 import os
 import sqlite3
-from threading import Event
+from threading import Event, Lock
 import time
 from types import SimpleNamespace
 
@@ -265,17 +265,24 @@ def _worktree_snapshot(board, store):
     if cached is not None and cached[0] == key and time.time() < cached[2]:
         return cached[1]
 
-    snapshot = read_snapshot()
-    expires_at = min((lease['expires_at'] for lease in snapshot['repo_leases']), default=float('inf'))
-    now = time.time()
-    if expires_at <= now:
-        # A lease may expire while SQLite is acquiring the read snapshot.
-        snapshot = {**snapshot, 'repo_leases': [lease for lease in snapshot['repo_leases']
-                                              if lease['expires_at'] > now]}
+    load_lock = vars(board).setdefault('_worktree_snapshot_lock', Lock())
+    with load_lock:
+        key = fingerprint()
+        cached = vars(board).get('_worktree_snapshot_cache')
+        if cached is not None and cached[0] == key and time.time() < cached[2]:
+            return cached[1]
+
+        snapshot = read_snapshot()
         expires_at = min((lease['expires_at'] for lease in snapshot['repo_leases']), default=float('inf'))
-    if fingerprint() == key:
-        board._worktree_snapshot_cache = (key, snapshot, expires_at)
-    return snapshot
+        now = time.time()
+        if expires_at <= now:
+            # A lease may expire while SQLite is acquiring the read snapshot.
+            snapshot = {**snapshot, 'repo_leases': [lease for lease in snapshot['repo_leases']
+                                                  if lease['expires_at'] > now]}
+            expires_at = min((lease['expires_at'] for lease in snapshot['repo_leases']), default=float('inf'))
+        if fingerprint() == key:
+            board._worktree_snapshot_cache = (key, snapshot, expires_at)
+        return snapshot
 
 
 def worktree_view_snapshot(board, *, session_id=None):
