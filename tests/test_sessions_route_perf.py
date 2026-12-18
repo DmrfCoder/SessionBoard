@@ -27,6 +27,7 @@ from tatai.storage.wal_keeper import close_wal_keeper
 from tatai.web import routes, summary
 from tatai.web.auth import Principal
 from tatai.web.handler import BaseHandler
+from test_sessions_worktree_perf import NonReentrantLock
 
 
 class SessionsRoutePerfTest(unittest.TestCase):
@@ -292,6 +293,26 @@ class SessionsRoutePerfTest(unittest.TestCase):
              patch.dict(self.server._sessions_cache, clear=True):
             self.assertEqual(self.request(), incremental)
 
+        store = self.server.worktree_store
+        store.create_worktree(
+            'team-0', repo_root=str(self.data), worktree_path=str(self.data / 'checkout'),
+            branch_name='isolated', base_ref='main', base_commit='head', host='codex',
+            managed_by_tower=True, status='active',
+        )
+        self.request()
+        compiled.clear()
+        store.update_worktree('team-0', branch_name='isolated-updated')
+        with patch.object(routes.json, 'dumps', side_effect=track_encoding):
+            incremental = self.request()
+        self.assertCountEqual(compiled, [f'team-{i}' for i in range(5)])
+        cache = next(iter(self.server._session_row_caches.values()))
+        self.assertEqual(sum(sid.startswith('cold-') for sid in cache.rows), 4000)
+        self.assertEqual(next(row['worktree']['branch_name'] for row in json.loads(incremental[2])['sessions']
+                              if row['session_id'] == 'team-0'), 'isolated-updated')
+        with patch.object(type(self.server), 'session_row_revisions', return_value=None), \
+             patch.dict(self.server._sessions_cache, clear=True):
+            self.assertEqual(self.request(), incremental)
+
     def test_pending_hook_reservation_excludes_cold_rows(self):
         self.add_session('cold-agy', provider='antigravity')
         self.request()
@@ -313,19 +334,23 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.add_session(f'cold-{i}')
         self.server.sessions.clear_aliases()
         store = permissions.board_approvals(self.server)
-        with patch.object(summary, '_count_summary_rows', wraps=summary._count_summary_rows) as count:
+        with patch.object(summary, '_summary_row_contribution', wraps=summary._summary_row_contribution) as count:
             first = summary.build_summary(self.server)
             self.assertEqual(first['total_count'], 4893)
+            self.assertEqual(count.call_count, 4893)
             self.server.bump_event_seq()
             self.server.remote_summary = lambda: {'sessions': 7}
-            with patch.object(core_board._TrackedSessionsMap, 'values', side_effect=AssertionError('copied sessions')):
+            count.reset_mock()
+            with patch.object(core_board._TrackedSessionsMap, 'values', side_effect=AssertionError('copied sessions')), \
+                 patch.object(core_board._TrackedSessionsMap, 'items', side_effect=AssertionError('scanned sessions')):
                 second = summary.build_summary(self.server)
+                count.assert_not_called()
+                self.server.sessions['cold-0']['status'] = 'running'
+                self.assertEqual(summary.build_summary(self.server)['running_count'], first['running_count'] + 1)
+                self.assertEqual([call.args[1]['session_id'] for call in count.call_args_list], ['cold-0'])
             self.assertGreater(second['event_seq'], first['event_seq'])
             self.assertEqual(second['remote']['sessions'], 7)
-            count.assert_called_once()
 
-            self.server.sessions['cold-0']['status'] = 'running'
-            self.assertEqual(summary.build_summary(self.server)['running_count'], first['running_count'] + 1)
             self.server.sessions['cold-1']['app_unread'] = True
             unread = summary.build_summary(self.server)['unread_count']
             self.assertEqual(unread, first['unread_count'] + 1)
@@ -343,7 +368,55 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.assertEqual(summary.build_summary(self.server)['pending_count'], first['pending_count'] + 1)
             waits.close(ticket['id'])
             self.assertEqual(summary.build_summary(self.server)['pending_count'], first['pending_count'])
-            self.assertEqual(count.call_count, 9)
+
+    def test_summary_delta_matches_full_counts_for_external_dependencies(self):
+        board = self.server
+        store = board.worktree_store
+        self.add_session('base', app_unread=True)
+        self.add_session('deploy-child', status='running', launch_id='owned-launch')
+        self.add_session('launch-alias', status='running', launch_id='owned-launch')
+
+        def compare_counts():
+            incremental = summary._summary_counts(board)
+            with patch.object(board, 'memory_state_revision', return_value=None):
+                self.assertEqual(summary._summary_counts(board), incremental)
+            return incremental
+
+        initial = compare_counts()
+        self.add_session('added', status='running', provider='claude')
+        self.assertEqual(compare_counts()[0], initial[0] + 1)
+        board.sessions['added']['provider'] = 'antigravity'
+        self.assertEqual(compare_counts()[7]['antigravity'], 1)
+        del board.sessions['added']
+        self.assertEqual(compare_counts(), initial)
+        board.read_markers['base'] = time.time()
+        read = compare_counts()
+        self.assertEqual(read[2], initial[2] - 1)
+        board.archived_sessions['base'] = time.time()
+        self.assertEqual(compare_counts()[3], read[3] - 1)
+        del board.archived_sessions['base']
+
+        store.create_worktree(
+            'base', repo_root=str(self.data), worktree_path=str(self.data / 'checkout'),
+            branch_name='isolated', base_ref='main', base_commit='head', host='codex',
+            managed_by_tower=True, status='active',
+        )
+        store.update_worktree_meta('base', {'conflict_activity_guard': {
+            'active': True, 'alert_unread': True, 'baseline': {'status': 'running'},
+        }})
+        conflict = compare_counts()
+        self.assertEqual(conflict[2], read[2] + 1)
+        self.assertEqual(conflict[0], read[0] + 1)
+        store.update_worktree_meta('base', {
+            'conflict_activity_guard': None, 'deploy_session_ids': ['deploy-child'],
+            'deploy_handoff': {'launch_id': 'owned-launch'},
+        })
+        deployment = compare_counts()
+        self.assertEqual(deployment[3], read[3] - 2)
+        store.upsert_repo_integrator(str(self.data), 'integrator', title='部署', host='claude', status='idle')
+        self.assertEqual(compare_counts()[7]['claude'], 1)
+        store.delete_repo_integrator(str(self.data))
+        self.assertEqual(compare_counts(), deployment)
 
     def test_summary_with_310_teams_never_loads_details(self):
         self.seed_teams()
@@ -358,6 +431,14 @@ class SessionsRoutePerfTest(unittest.TestCase):
         self.assertEqual(result['active_running_count'], 5)
         self.assertEqual(teams.cache_stats()['team_sessions'], 0)
         detail.assert_not_called()
+
+    def test_summary_delta_with_non_reentrant_board_lock(self):
+        self.server.lock = NonReentrantLock()
+        self.add_session('active', status='running')
+        self.server.sessions.clear_aliases()
+        self.assertEqual(summary.build_summary(self.server)['running_count'], 1)
+        self.server.sessions['active']['status'] = 'completed'
+        self.assertEqual(summary.build_summary(self.server)['running_count'], 0)
 
     def test_cold_sweep_refreshes_external_edits_and_refills_route_cache(self):
         self.add_session('cold')

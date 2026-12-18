@@ -14,6 +14,8 @@ MAX_CONNECTIONS_PER_THREAD = 6
 IDLE_TTL_SECONDS = 90.0
 MAX_TOTAL_IDLE_CONNECTIONS = 24
 READONLY_CACHE_SIZE_KIB = -512
+READWRITE_CACHE_SIZE_KIB = -2000
+SHRINK_INTERVAL_S = 30.0
 _EVICTED_TTL = 0
 _EVICTED_CAP = 0
 _LOCAL = threading.local()
@@ -88,11 +90,9 @@ class _Entry:
         self.text_factory = conn.text_factory
         self.busy_timeout = conn.execute('PRAGMA busy_timeout').fetchone()[0]
         self.reset_timeout = False
-        if self.readonly:
-            try:
-                conn.execute(f'PRAGMA cache_size={READONLY_CACHE_SIZE_KIB}').close()
-            except sqlite3.Error:
-                pass
+        cache_size = READONLY_CACHE_SIZE_KIB if self.readonly else READWRITE_CACHE_SIZE_KIB
+        conn.execute(f'PRAGMA cache_size={cache_size}').close()
+        self.last_shrink_at = time.monotonic()
         conn.set_authorizer(self.authorize)
 
     def authorize(self, action, arg1, arg2, database, _source):
@@ -212,11 +212,12 @@ class _PooledConnectionProxy:
             if entry.reset_timeout and not entry.retired:
                 if conn.execute('PRAGMA busy_timeout').fetchone()[0] != entry.busy_timeout:
                     conn.execute(f'PRAGMA busy_timeout={entry.busy_timeout}')
-            if not entry.retired:
+            if not entry.retired and time.monotonic() - entry.last_shrink_at >= SHRINK_INTERVAL_S:
                 try:
                     conn.execute('PRAGMA shrink_memory').close()
                 except sqlite3.Error:
                     pass
+                entry.last_shrink_at = time.monotonic()
         except sqlite3.Error:
             entry.retired = True
         finally:

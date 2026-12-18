@@ -8,6 +8,7 @@ desktop App's per-session display metadata (title, archive flag, local id).
 import base64
 import binascii
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -39,6 +40,8 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 _cache_lock = threading.Lock()
 _paths = {}
+_desktop_metadata_lock = threading.Lock()
+_desktop_metadata_cache = {}
 
 
 def find_transcript(native_id, hint=None):
@@ -712,35 +715,73 @@ def turn_stats(path):
     return result
 
 
+def _desktop_entries(directory, *, directories_only=False):
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if not directories_only or entry.is_dir():
+                        yield entry
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+def _read_desktop_metadata(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    native, local_id = data.get('cliSessionId'), data.get('sessionId')
+    if not isinstance(native, str) or not UUID_RE.fullmatch(native):
+        return None
+    item = {}
+    if isinstance(local_id, str) and LOCAL_ID_RE.fullmatch(local_id):
+        item['desktop_local_id'] = local_id
+    if title := clean_automatic_title(data.get('title')):
+        item['title'] = title[:500]
+    if isinstance(data.get('isArchived'), bool):
+        item['archived'] = data['isArchived']
+    return native, item
+
+
+def desktop_metadata_with_revision(root=None):
+    """Return a copy of desktop metadata and its revision for this root."""
+    root = Path(root or DESKTOP_SESSIONS_DIR).absolute()
+    with _desktop_metadata_lock:
+        previous, metadata, revision = _desktop_metadata_cache.get(root, ({}, {}, 0))
+        files = {}
+        for account in _desktop_entries(root, directories_only=True):
+            for organization in _desktop_entries(account.path, directories_only=True):
+                for entry in _desktop_entries(organization.path):
+                    if not (entry.name.startswith('local_') and entry.name.endswith('.json')):
+                        continue
+                    try:
+                        stat = entry.stat()
+                        stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                        cached = previous.get(entry.path)
+                        if cached is not None and stamp == cached[0]:
+                            files[entry.path] = cached
+                            continue
+                        item = _read_desktop_metadata(entry.path) if stat.st_size <= 2 * 1024 * 1024 else None
+                    except OSError:
+                        # Retry transient failures on the next scan.
+                        continue
+                    files[entry.path] = (stamp, item)
+        # Preserve the last entry's precedence if two files name the same session.
+        if files != previous or list(files) != list(previous):
+            metadata = dict(item for _, item in files.values() if item is not None)
+            revision += 1
+        _desktop_metadata_cache[root] = files, metadata, revision
+        return {native: item.copy() for native, item in metadata.items()}, revision
+
+
 def desktop_metadata(root=None):
     """Map Claude session UUID -> desktop display metadata. Best effort only."""
-    root = Path(root) if root else DESKTOP_SESSIONS_DIR
-    result = {}
-    try:
-        files = list(root.glob('*/*/local_*.json'))
-    except OSError:
-        return result
-    for path in files:
-        try:
-            if path.stat().st_size > 2 * 1024 * 1024:
-                continue
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        native, local_id = data.get('cliSessionId'), data.get('sessionId')
-        if not isinstance(native, str) or not UUID_RE.fullmatch(native):
-            continue
-        item = {}
-        if isinstance(local_id, str) and LOCAL_ID_RE.fullmatch(local_id):
-            item['desktop_local_id'] = local_id
-        if title := clean_automatic_title(data.get('title')):
-            item['title'] = title[:500]
-        if isinstance(data.get('isArchived'), bool):
-            item['archived'] = data['isArchived']
-        result[native] = item
-    return result
+    return desktop_metadata_with_revision(root)[0]
 
 
 def plan_usage(path=None):

@@ -81,12 +81,18 @@ log = logging.getLogger('tatai.integrations.feishu')
 STATE_NAMESPACE = 'direct_v1'
 MERGE_SECONDS = 10 * 60
 DEFAULT_SCAN_INTERVAL = 2.0
+DEFAULT_EVENT_COALESCE_INTERVAL = 0.5
 IDLE_SCAN_INTERVAL = 15.0
 TEST_CARD_TTL = 30 * 60
 MAX_APPROVAL_HISTORY = 200
 MAX_COMPLETION_KEYS = 500
 MAX_COMPLETION_CARDS = 200
 MAX_TEST_CARDS = 20
+_DISPLAY_ONLY_SESSION_EVENTS = frozenset({
+    'app_unread', 'unread', 'project_root', 'model', 'effort',
+    'context_tokens', 'context_window', 'last_turn_tokens', 'total_tokens',
+    'last_turn_duration_ms', 'view_ts',
+})
 
 HOST_LABELS = {
     'claude': 'Claude',
@@ -272,6 +278,11 @@ def _team_public(sid, team_pub=_UNSET):
     return team_pub or {}
 
 
+def _historical_activity(task, now):
+    last_act = task.get('last_activity_at') or task.get('updated_at') or 0
+    return isinstance(last_act, (int, float)) and 0 < last_act < now - 600
+
+
 def _completion_key(task, final_msg):
     err = str(task.get('last_error') or '')
     if final_msg is not None:
@@ -422,6 +433,7 @@ class FeishuService:
         self._test_cards = {}             # request_id -> test card record
         self._last_test_card = None
         self._completion_scan_fp = {}     # session_id -> lightweight skip fingerprint
+        self._design_dismissal_cache = {}  # session_id -> (ledger stamp, dismissed)
         self._deploy_scan_snapshot = None
 
     # -- runtime option helpers ---------------------------------------------------------------
@@ -849,6 +861,8 @@ class FeishuService:
 
     def _on_session_mutated(self, sid, event_kind=None):
         """Record a mutated session ID and wake the background scanner in O(1)."""
+        if event_kind in _DISPLAY_ONLY_SESSION_EVENTS:
+            return
         if sid:
             with self._candidate_lock:
                 self._dirty_candidates.add(sid)
@@ -2421,7 +2435,14 @@ class FeishuService:
                 self.scan_once(blocking=False)
             except Exception as exc:
                 log.warning('feishu scanner pass failed: %s', scrub(exc, 160))
-            self._scan_wakeup.wait(self._scan_interval())
+            finished = self._monotonic()
+            if self._scan_wakeup.wait(self._scan_interval()):
+                interval = self._runtime_options.get('event_coalesce_interval')
+                if not isinstance(interval, (int, float)) or not 0 <= interval <= threading.TIMEOUT_MAX:
+                    interval = DEFAULT_EVENT_COALESCE_INTERVAL
+                remaining = interval - (self._monotonic() - finished)
+                if remaining > 0 and self._stop_event.wait(remaining):
+                    break
 
     def _collect_event_driven_candidates(self, dirty_sids, *, active_team_ids=None):
         """Collect O(active + pending + dirty) candidate session ID sets without O(N) board iteration."""
@@ -2503,6 +2524,12 @@ class FeishuService:
         """One synchronous scan pass for completions/errors and pending questions."""
         if not self._scan_lock.acquire(blocking=blocking):
             return
+        state_dirty = False
+
+        def save_bookkeeping():
+            nonlocal state_dirty
+            state_dirty = True
+
         try:
             with self._lock:
                 if not self._running or not self._settings.get('enabled'):
@@ -2522,6 +2549,10 @@ class FeishuService:
                 cold_reconciled = self._cold_reconciled
                 sent_notice_keys = self._state.get('deploy_notice_keys') or {}
                 deploy_sids = {sid for sid, key in deploy_keys.items() if key not in sent_notice_keys}
+                active_rows = self._state['active_sessions']
+                active_sids = set(active_rows)
+                known_completions = self._state['last_completion_keys'].keys() | active_sids
+                scan_active = (active_rows, active_sids)
 
             active_q_keys = set()
             active_c_keys = set()
@@ -2556,6 +2587,24 @@ class FeishuService:
                 team_flags = None
             all_summaries = getattr(teams, 'all_team_summaries', None)
             team_summaries = all_summaries() if callable(all_summaries) else {}
+            team_stamp_meta = None
+            team_ledger_stamps = None
+            team_completion_ids = None if team_flags is None else team_flags[0] | team_flags[1]
+            now = self._clock()
+            if any(
+                task.get('status') == 'completed' and (not event_driven or task['session_id'] in c_sids)
+                and (team_completion_ids is None or task['session_id'] in team_completion_ids)
+                and (task['session_id'] in known_completions or not _historical_activity(task, now))
+                for task in sessions
+            ):
+                try:
+                    team_stamp_meta = teams.all_session_stamp_meta()
+                except (OSError, sqlite3.Error):
+                    pass
+                try:
+                    team_ledger_stamps = teams.all_ledger_stamps()
+                except (OSError, sqlite3.Error):
+                    pass
             team_public_by_sid = {}
 
             def summary_for(sid):
@@ -2587,12 +2636,15 @@ class FeishuService:
                 if not event_driven or sid in c_sids:
                     try:
                         self._scan_task_completion(task, settings, channel, team_flags=team_flags, team_pub=team_pub,
-                                                   team_summaries=team_summaries, deploy_records=deploy_records)
+                                                   team_summaries=team_summaries, deploy_records=deploy_records,
+                                                   team_stamp_meta=team_stamp_meta, team_ledger_stamps=team_ledger_stamps,
+                                                   save_bookkeeping=save_bookkeeping, scan_active=scan_active)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
                 if sid in deploy_sids:
                     try:
-                        self._scan_task_deploy_notices(task, settings, channel, deploy_records=deploy_records)
+                        self._scan_task_deploy_notices(task, settings, channel, deploy_records=deploy_records,
+                                                       save_bookkeeping=save_bookkeeping)
                     except Exception as exc:
                         log.warning('feishu deployment notice scan failed for %s: %s', sid, scrub(exc, 140))
             if has_observer and not event_driven:
@@ -2602,7 +2654,11 @@ class FeishuService:
             self._reconcile_resolved_questions(active_q_keys, channel)
             self._reconcile_resolved_confirmations(active_c_keys, channel, summary_for=summary_for)
         finally:
-            self._scan_lock.release()
+            try:
+                if state_dirty:
+                    self._save_state()
+            finally:
+                self._scan_lock.release()
 
     def _collect_questions_for_sid(self, sid, provider, *, status=''):
         found = []
@@ -3004,7 +3060,7 @@ class FeishuService:
                 oldest = next(iter(self._delivered_stage_notices))
                 self._delivered_stage_notices.pop(oldest, None)
 
-    def _scan_task_deploy_notices(self, task, settings, channel, *, deploy_records=None):
+    def _scan_task_deploy_notices(self, task, settings, channel, *, deploy_records=None, save_bookkeeping=None):
         """Send the saved deployment result independently of dialogue completion."""
         sid = task['session_id']
         if deploy_records is None:
@@ -3021,7 +3077,7 @@ class FeishuService:
             if historical:
                 sent[key] = notice['at']
         if historical:
-            self._save_state()
+            (save_bookkeeping or self._save_state)()
             return
         category = 'error' if notice['batch_state'] == 'blocked' else 'completion'
         if not should_notify(
@@ -3181,17 +3237,21 @@ class FeishuService:
             except Exception as exc:
                 log.warning('feishu question card sync update failed: %s', scrub(exc, 160))
 
-    def _completion_source_sig(self, sid, task, *, team_flags=None):
+    def _completion_source_sig(self, sid, task, *, team_flags=None, team_stamp_meta=None, team_ledger_stamps=None):
         """Cheap non-blocking file/ledger signature without triggering directory walks or transcript parses."""
         parts = []
         if team_flags is not None:
             team_ids, history_ids, _ = team_flags
             if sid in team_ids or sid in history_ids:
-                try:
-                    from tatai.core import teams as _teams
-                    parts.append(('team', _teams.ledger_stamp(sid)))
-                except Exception:
-                    pass
+                if team_ledger_stamps is not None:
+                    stamp = team_ledger_stamps.get(sid, teams.EMPTY_LEDGER_STAMP)
+                else:
+                    try:
+                        stamp = teams.ledger_stamp(sid)
+                    except Exception:
+                        stamp = None
+                if stamp is not None:
+                    parts.append(('team', stamp, team_stamp_meta.get(sid) if team_stamp_meta is not None else None))
         provider = task.get('provider') or 'codex'
         stores = vars(self.board)
         path = None
@@ -3209,7 +3269,7 @@ class FeishuService:
                 parts.append(('file_missing', str(path)))
         return tuple(parts) if parts else None
 
-    def _is_design_dismissed_turn(self, sid, task, *, team_flags=None, team_pub=_UNSET):
+    def _is_design_dismissed_turn(self, sid, task, *, team_flags=None, team_pub=_UNSET, ledger_stamp=None):
         """True when a completed team turn ended via design_confirm dismissal (no coding executed)."""
         if task.get('last_event') == 'team_design_dismissed':
             return True
@@ -3217,6 +3277,9 @@ class FeishuService:
             return False
         if _team_public(sid, team_pub).get('status') != 'idle':
             return False
+        cached = self._design_dismissal_cache.get(sid)
+        if ledger_stamp is not None and cached is not None and cached[0] == ledger_stamp:
+            return cached[1]
         try:
             entries = teams.list_ledger_entries(sid) or []
         except Exception:
@@ -3230,21 +3293,28 @@ class FeishuService:
                 if meta.get('kind') == 'design_confirm_dismissed':
                     dismissed_seq = entry.get('seq')
                 break
-        if dismissed_seq is None:
-            return False
-        for entry in reversed(entries):
-            if not isinstance(entry, dict):
-                continue
-            seq = entry.get('seq')
-            if isinstance(seq, int) and seq <= dismissed_seq:
-                break
-            if entry.get('entry_kind') in ('user', 'assistant', 'summary', 'role_reply', 'team_summary'):
-                return False
-        return True
+        dismissed = dismissed_seq is not None
+        if dismissed:
+            for entry in reversed(entries):
+                if not isinstance(entry, dict):
+                    continue
+                seq = entry.get('seq')
+                if isinstance(seq, int) and seq <= dismissed_seq:
+                    break
+                if entry.get('entry_kind') in ('user', 'assistant', 'summary', 'role_reply', 'team_summary'):
+                    dismissed = False
+                    break
+        if ledger_stamp is not None and entries:
+            self._design_dismissal_cache[sid] = ledger_stamp, dismissed
+            if len(self._design_dismissal_cache) > 512:
+                self._design_dismissal_cache.pop(next(iter(self._design_dismissal_cache)))
+        return dismissed
 
     def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET,
-                              team_summaries=None, deploy_records=None):
+                              team_summaries=None, deploy_records=None, team_stamp_meta=None, team_ledger_stamps=None,
+                              save_bookkeeping=None, scan_active=None):
         sid = task['session_id']
+        save_bookkeeping = save_bookkeeping or self._save_state
         try:
             from tatai.core import team_orchestrator
             if team_orchestrator.is_team_run_active(sid):
@@ -3267,7 +3337,7 @@ class FeishuService:
                     active.append(sid)
                     changed = True
             if changed:
-                self._save_state()
+                save_bookkeeping()
             return
         if status != 'completed':
             return
@@ -3287,11 +3357,20 @@ class FeishuService:
                     active.remove(sid)
                     changed = True
             if changed:
-                self._save_state()
+                save_bookkeeping()
             return
 
         now = self._clock()
-        source_sig = self._completion_source_sig(sid, task, team_flags=team_flags)
+        if _historical_activity(task, now):
+            with self._state_lock:
+                active = self._state['active_sessions']
+                # Use the pass's index for cold candidates. Seeding can replace the list.
+                active_lookup = scan_active[1] if scan_active is not None and scan_active[0] is active else active
+                if self._state['last_completion_keys'].get(sid) is None and sid not in active_lookup:
+                    return
+        source_sig = self._completion_source_sig(
+            sid, task, team_flags=team_flags, team_stamp_meta=team_stamp_meta, team_ledger_stamps=team_ledger_stamps,
+        )
         scan_fp = (
             task.get('status'),
             task.get('updated_at'),
@@ -3334,13 +3413,11 @@ class FeishuService:
                 self._completion_scan_fp[sid] = scan_fp
                 return
             started_at = self._state.get('started_at') or 0
-            last_active = task.get('last_activity_at')
-            historical_idle = isinstance(last_active, (int, float)) and 0 < last_active < now - 600
             if (previous is None and not was_active
-                    and (task.get('created_at', 0) < started_at or historical_idle)):
+                    and task.get('created_at', 0) < started_at):
                 keys[sid] = key
                 self._completion_scan_fp[sid] = scan_fp
-                self._save_state()
+                save_bookkeeping()
                 return
 
         # If this completed turn is awaiting requirement confirmation or ended via design_confirm dismiss,
@@ -3348,13 +3425,16 @@ class FeishuService:
         with self.board.lock:
             fstate_now = self.board.followups.get(sid)
             awaiting_confirm = bool(isinstance(fstate_now, dict) and fstate_now.get('confirmation_pending'))
-        if awaiting_confirm or self._is_design_dismissed_turn(sid, task, team_flags=team_flags, team_pub=tpub):
+        ledger_stamp = team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None
+        if awaiting_confirm or self._is_design_dismissed_turn(
+            sid, task, team_flags=team_flags, team_pub=tpub, ledger_stamp=ledger_stamp,
+        ):
             with self._state_lock:
                 self._state.setdefault('last_completion_keys', {})[sid] = key
                 self._completion_scan_fp[sid] = scan_fp
                 if sid in self._state.setdefault('active_sessions', []):
                     self._state['active_sessions'].remove(sid)
-            self._save_state()
+            save_bookkeeping()
             return
 
         failed = bool(task.get('last_error'))
@@ -3372,7 +3452,7 @@ class FeishuService:
                 self._state.setdefault('last_completion_keys', {})[sid] = key
                 if sid in self._state.setdefault('active_sessions', []):
                     self._state['active_sessions'].remove(sid)
-            self._save_state()
+            save_bookkeeping()
             return
 
         with self._state_lock:

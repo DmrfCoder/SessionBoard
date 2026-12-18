@@ -283,6 +283,43 @@ class FileTests(unittest.TestCase):
         self.assertEqual(cs.desktop_metadata(self.root),
                          {NATIVE: {'desktop_local_id': 'local_abc-1', 'title': '标题', 'archived': False}})
 
+    def test_desktop_metadata_reads_only_changed_files(self):
+        folder = self.root / 'acct' / 'org'
+        folder.mkdir(parents=True)
+        for number in range(1, 201):
+            native = f'0b1c2d3e-0000-4000-8000-{number:012x}'
+            (folder / f'local_{number}.json').write_text(json.dumps({
+                'cliSessionId': native, 'title': 'Original title',
+            }))
+
+        metadata, initial_revision = cs.desktop_metadata_with_revision(self.root)
+        self.assertEqual(len(metadata), 200)
+        metadata[NATIVE]['title'] = 'Caller mutation'
+        target = folder / 'local_1.json'
+        with patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opened:
+            metadata, revision = cs.desktop_metadata_with_revision(self.root)
+            self.assertEqual(revision, initial_revision)
+            self.assertEqual(metadata[NATIVE]['title'], 'Original title')
+            self.assertEqual(opened.call_count, 0)
+
+            # An absent root has its own revision and metadata.
+            self.assertEqual(cs.desktop_metadata_with_revision(self.root / 'other'), ({}, 0))
+            target.write_text(json.dumps({'cliSessionId': NATIVE, 'title': 'Updated'}))
+            opened.reset_mock()
+            metadata, changed_revision = cs.desktop_metadata_with_revision(self.root)
+            self.assertGreater(changed_revision, revision)
+            self.assertEqual(metadata[NATIVE]['title'], 'Updated')
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(opened.call_args.args[0], target)
+
+            target.unlink()
+            opened.reset_mock()
+            metadata, deleted_revision = cs.desktop_metadata_with_revision(self.root)
+            self.assertGreater(deleted_revision, changed_revision)
+            self.assertNotIn(NATIVE, metadata)
+            self.assertEqual(len(metadata), 199)
+            self.assertEqual(opened.call_count, 0)
+
 
 def wrap_up(**fields):
     return assistant([{'type': 'tool_use', 'id': 'toolu_w', 'name': cs.WRAP_UP_TOOL, 'input': fields}], mid='msg_w')

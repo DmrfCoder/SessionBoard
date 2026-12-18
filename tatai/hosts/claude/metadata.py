@@ -32,12 +32,21 @@ def apply_claude_metadata(board, metadata):
 
 
 def refresh_claude_metadata(board):
+    last_sessions_revision = last_metadata_revision = None
+    wanted = False
     while True:
         try:
             with board.lock:
-                wanted = any(task.get('provider') == 'claude' for task in board.sessions.values())
+                sessions_revision = board.memory_state_revision()
+                sessions_changed = sessions_revision is None or sessions_revision != last_sessions_revision
+                if sessions_changed:
+                    wanted = any(task.get('provider') == 'claude' for task in board.sessions.values())
             if wanted:
-                apply_claude_metadata(board, claude_sessions.desktop_metadata())
+                metadata, metadata_revision = claude_sessions.desktop_metadata_with_revision()
+                if sessions_changed or metadata_revision != last_metadata_revision:
+                    apply_claude_metadata(board, metadata)
+                last_metadata_revision = metadata_revision
+            last_sessions_revision = sessions_revision
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} claude: {type(exc).__name__}: {exc}\n')
