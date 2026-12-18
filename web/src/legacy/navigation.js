@@ -29,6 +29,7 @@ function select(id,markAsRead=false,opts=null){
   if(typeof abortFollowupFetch==='function')abortFollowupFetch();
   if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   syncFailed=false;
+  if(typeof clearSyncRetry==='function')clearSyncRetry();
   staleSince=0;
   shownStamp=null;
   fullReload=false;
