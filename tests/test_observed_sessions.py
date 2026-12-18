@@ -601,6 +601,7 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
                 'transcriptPath': str(iso_tpath),
             }, gemini_home=gemini)
             self.assertTrue(ev_iso['isolated_background'])
+            self.assertTrue(ev_iso['isolated_foreign_root'])
             with board.lock:
                 out, wait, cont, sb = handler.antigravity_decide(ev_iso)
                 handler.record_antigravity_activity(ev_iso, continuing=cont, standby_until=sb)
@@ -614,6 +615,7 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
                 'transcriptPath': '',
             }, gemini_home=gemini)
             self.assertTrue(ev_ephem['isolated_background'])
+            self.assertFalse(ev_ephem['isolated_foreign_root'])
             with board.lock:
                 out, wait, cont, sb = handler.antigravity_decide(ev_ephem)
                 handler.record_antigravity_activity(ev_ephem, continuing=cont, standby_until=sb)
@@ -632,6 +634,15 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
                 out, wait, cont, sb = handler.antigravity_decide(ev_human)
                 handler.record_antigravity_activity(ev_human, continuing=cont, standby_until=sb)
             self.assertIn(ev_human['session_id'], board.sessions)
+
+            import antigravity_sessions as agy_sessions_mod
+            empty_hook = {'hookEventName': 'PreInvocation', 'conversationId': human_native, 'transcriptPath': ''}
+            with patch.object(agy_sessions_mod, 'GEMINI_HOME', gemini):
+                self.assertFalse(antigravity_hook_dispatch.is_isolated_or_ephemeral_transcript(empty_hook, human_native))
+                other_home = self.root / 'other-gemini'
+                self.assertTrue(antigravity_hook_dispatch.is_isolated_or_ephemeral_transcript(
+                    empty_hook, human_native, gemini_home=other_home,
+                ))
 
             # 4. In-daemon `<larkai-archive-extractor-task>` / `.pbtxt` `title:"larkai-archive-extractor"`
             # is excluded immediately at SessionStart/PreInvocation, auto-archived on Antigravity LS,
@@ -681,7 +692,6 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
                 encoding='utf-8',
             )
 
-            import antigravity_sessions as agy_sessions_mod
             with patch.object(agy_sessions_mod, 'GEMINI_HOME', gemini):
                 ev_start = antigravity_hook_dispatch.normalize({
                     'hookEventName': 'SessionStart',
@@ -698,11 +708,12 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
                 while time.monotonic() < deadline and not archived_calls:
                     time.sleep(0.02)
                 self.assertEqual(len(archived_calls), 1)
-                self.assertEqual(archived_calls[0][0], '/product.v1.ConversationService/UpdateConversation')
+                self.assertEqual(archived_calls[0][0], agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH)
                 self.assertEqual(archived_calls[0][1], 'test-ls-csrf')
                 self.assertEqual(archived_calls[0][2], {
-                    'conversationId': bg_native,
+                    'cascadeId': bg_native,
                     'annotations': {'archived': True},
+                    'mergeAnnotations': True,
                 })
 
                 # Also verify `<larkai-archive-extractor-task>` Stop hook without .pbtxt is blocked

@@ -75,6 +75,46 @@ class AntigravityIntegrationTests(unittest.TestCase):
         (self.release / 'scripts/antigravity_hook.py').write_text('# stub\n', encoding='utf-8')
         (self.data / 'runtime-location.json').write_text(json.dumps({'root': str(self.release)}), encoding='utf-8')
 
+    def test_sync_unregistered_and_disabled_never_inspects_home(self):
+        with patch.object(agy_int, 'plan', side_effect=AssertionError('must not plan')), \
+                patch.object(agy_int, '_plugins_dir', side_effect=AssertionError('must not inspect home')):
+            self.assertEqual(agy_int.sync_if_stale(self.data, home=self.home)['reason'], 'not_registered')
+            (self.data / agy_int.REGISTRATION).write_text(json.dumps({'enabled': False}))
+            self.assertEqual(agy_int.sync_if_stale(self.data, home=self.home)['reason'], 'not_registered')
+
+    def test_sync_runtime_package_and_installed_drift_and_idempotence(self):
+        source = self.data / 'runtime/plugins' / agy_int.PLUGIN
+        shutil.copytree(PLUGIN_SOURCE, source)
+        (self.home / '.gemini').mkdir()
+        with patch.object(agy_int, 'try_cli_path', return_value=None):
+            agy_int.apply(self.data, source=source, home=self.home)
+            with patch.object(agy_int, 'apply', wraps=agy_int.apply) as apply:
+                self.assertEqual(agy_int.sync_if_stale(self.data, home=self.home)['reason'], 'up_to_date')
+                apply.assert_not_called()
+                target = agy_int._plugins_dir(self.home) / agy_int.PLUGIN
+                (target / 'scripts/read_session.py').write_text('# old installed file')
+                self.assertTrue(agy_int.sync_if_stale(self.data, home=self.home)['synced'])
+                (source / 'scripts/read_session.py').write_text('# updated runtime file')
+                result = agy_int.sync_if_stale(self.data, home=self.home)
+                self.assertTrue(result['synced'])
+                self.assertEqual((target / 'scripts/read_session.py').read_text(), '# updated runtime file')
+                self.assertEqual(agy_int.read_registration(self.data)['content_hash'], result['content_hash'])
+                shutil.rmtree(target)
+                self.assertTrue(agy_int.sync_if_stale(self.data, home=self.home)['synced'])
+
+    def test_sync_refuses_foreign_plugin_fail_open(self):
+        (self.data / agy_int.REGISTRATION).write_text(json.dumps({'enabled': True}))
+        source = self.data / 'runtime/plugins' / agy_int.PLUGIN
+        shutil.copytree(PLUGIN_SOURCE, source)
+        target = agy_int._plugins_dir(self.home) / agy_int.PLUGIN
+        target.mkdir(parents=True)
+        marker = target / 'plugin.json'
+        marker.write_text('foreign')
+        with patch.object(agy_int, 'try_cli_path', return_value=None), patch.object(agy_int, 'apply') as apply:
+            self.assertFalse(agy_int.sync_if_stale(self.data, home=self.home)['ok'])
+            apply.assert_not_called()
+        self.assertEqual(marker.read_text(), 'foreign')
+
     def test_package_validates_real_plugin_and_rejects_unreviewed_handler(self):
         info = agy_int.package(PLUGIN_SOURCE)
         self.assertEqual(info['version'], '1.1.0')

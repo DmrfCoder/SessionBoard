@@ -17,7 +17,7 @@ import confirmation_gate
 import feishu_bridge
 import server
 from tatai.core import board as core_board
-from tatai.core import archive_bridge
+from tatai.core import archive_bridge, hook_bridge
 from tatai.web import handler as web_handler
 from tatai.web.handlers import antigravity as antigravity_handler
 import claude_statusline
@@ -29,6 +29,7 @@ from tatai.core import watchers as core_watchers
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai import paths
 import session_hosts
+from tests.test_team_archive_policy import _MockLarkAIServer, _write_extension
 
 PNG_BYTES = (
     b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
@@ -104,6 +105,144 @@ class AntigravityHttpTests(unittest.TestCase):
             return body
         finally:
             conn.close()
+
+    def start_archive_policy(self):
+        context = '首轮问题档案上下文'
+        archive = _MockLarkAIServer(handler_fn=lambda *_: (200, {'additionalContext': context}))
+        self.addCleanup(archive.close)
+        directory = self.data / 'extensions'
+        env = patch.dict('os.environ', {'TOWER_HOOK_EXTENSIONS_DIR': str(directory)})
+        env.start()
+        self.addCleanup(env.stop)
+        token = self.data / 'archive.token'
+        token.write_text(archive.expected_token, encoding='utf-8')
+        _write_extension(directory, 'archive', archive.url, token)
+        return archive, {'systemMessage': {'systemMessage': context}}
+
+    def register_archive_test_launch(self):
+        launch_id = 'dcbfd789-267e-425d-991a-5996de1c40bd'
+        request_id = 'launch_' + launch_id.replace('-', '')
+        prompt = (f'{antigravity_sessions.BOARD_MARKER}\n'
+                  f'<session-board-request>{request_id}</session-board-request>\n实现新特性')
+        with self.board.lock:
+            antigravity_state.antigravity_launches(self.board)[launch_id] = {
+                'transport': 'app_sidecar', 'created_at': time.time(), 'cwd': str(self.workspace),
+                'prompt': '实现新特性', 'launch_req_id': request_id,
+            }
+        antigravity_state.antigravity_sidecar(self.board).register_launch_request(request_id, launch_id)
+        return launch_id, prompt
+
+    def test_desktop_empty_transcript_launch_reaches_archive_on_first_invocation(self):
+        archive, injected = self.start_archive_policy()
+        launch_id, prompt = self.register_archive_test_launch()
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', self.root / 'gemini'), \
+                patch.object(hook_bridge, 'request_policy', wraps=hook_bridge.request_policy) as policy:
+            start = self.hook('SessionStart', lastUserInput=None, transcriptPath='')
+            sid = start['session_id']
+            self.assertNotIn(sid, self.board.excluded_sessions)
+            self.assertNotIn(sid, self.board.sessions)
+            self.assertEqual(archive.requests, [])
+
+            # A launch binding also repairs exclusions left by earlier runs.
+            with self.board.lock:
+                self.board.excluded_sessions.add(sid)
+            invocation = self.hook('PreInvocation', lastUserInput=prompt, transcriptPath='')
+            policy.assert_called_once()
+            event = policy.call_args.args[1]
+            self.assertEqual(event['launch_id'], launch_id)
+            self.assertFalse(event['isolated_background'])
+            self.assertIn(injected, invocation['output']['injectSteps'])
+            self.assertNotIn(sid, self.board.excluded_sessions)
+            self.assertEqual(self.board.sessions[sid]['launch_id'], launch_id)
+            self.assertEqual([req['body']['hook_event_name'] for req in archive.requests], ['PreInvocation'])
+            guard = self.board._hook_policy_guard[(('antigravity', sid), 'archive')]
+            self.assertTrue(guard.initial_prompt_entry_settled)
+
+            # The binding also covers a later hook that omits the launch marker.
+            self.hook('PreInvocation', lastUserInput='再检查一次', transcriptPath='')
+            self.assertFalse(policy.call_args.args[1]['isolated_background'])
+            self.assertEqual(len(archive.requests), 2)
+
+    def test_desktop_session_start_can_match_launch_from_disk(self):
+        archive, injected = self.start_archive_policy()
+        launch_id, prompt = self.register_archive_test_launch()
+        gemini = self.root / 'gemini'
+        path = gemini / 'antigravity' / 'brain' / self.native / '.system_generated/logs/transcript_full.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                                   'content': prompt}) + '\n', encoding='utf-8')
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini):
+            # With the field omitted, the HTTP handler must discover the transcript itself.
+            start = self.hook('SessionStart', lastUserInput=None)
+        sid = start['session_id']
+        self.assertEqual(self.board.sessions[sid]['launch_id'], launch_id)
+        self.assertEqual(self.board.antigravity_transcripts[sid], str(path.resolve()))
+        self.assertIn(injected, start['output']['injectSteps'])
+        self.assertEqual([req['body']['hook_event_name'] for req in archive.requests], ['SessionStart'])
+
+    def test_manual_desktop_session_with_empty_transcript_still_reaches_archive(self):
+        archive, injected = self.start_archive_policy()
+        gemini = self.root / 'gemini'
+        meta = gemini / 'antigravity-ide' / 'conversations' / f'{self.native}.pb'
+        meta.parent.mkdir(parents=True)
+        meta.touch()
+        path = gemini / 'antigravity-ide' / 'brain' / self.native / '.system_generated/logs/transcript.jsonl'
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini), \
+                patch.object(hook_bridge, 'request_policy', wraps=hook_bridge.request_policy) as policy:
+            before = self.hook('PreInvocation', transcriptPath='  ')
+            sid = before['session_id']
+            event = policy.call_args.args[1]
+            self.assertFalse(event['isolated_background'])
+            self.assertIsNone(event['transcript_path'])
+            self.assertIsNone(event['launch_id'])
+            self.assertIn(injected, before['output']['injectSteps'])
+
+            path.parent.mkdir(parents=True)
+            path.write_text('{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"手动发起"}\n',
+                            encoding='utf-8')
+            meta.unlink()
+            after = self.hook('PreInvocation', transcriptPath='', lastUserInput='手动发起')
+            event = policy.call_args.args[1]
+            self.assertFalse(event['isolated_background'])
+            self.assertEqual(event['transcript_path'], str(path.resolve()))
+            self.assertEqual(self.board.antigravity_transcripts[sid], str(path.resolve()))
+            self.assertIn(injected, after['output']['injectSteps'])
+            self.assertEqual([req['body']['hook_event_name'] for req in archive.requests], ['PreInvocation'] * 2)
+
+    def test_outside_placeholder_path_is_neither_isolated_nor_trusted_transcript(self):
+        import antigravity_hook_dispatch
+
+        for path in (self.root / 'fake-agy-transcript.jsonl', self.root / 'transcript.jsonl'):
+            with self.subTest(path=path.name):
+                event = antigravity_hook_dispatch.normalize({
+                    'hookEventName': 'Stop', 'conversationId': self.native, 'transcriptPath': str(path),
+                }, gemini_home=self.root / 'gemini')
+                self.assertFalse(event['isolated_foreign_root'])
+                self.assertFalse(event['isolated_background'])
+                self.assertIsNone(event['transcript_path'])
+
+    def test_ephemeral_and_foreign_root_hooks_are_filtered_before_archive(self):
+        launch_id, prompt = self.register_archive_test_launch()
+        path = self.root / 'isolated' / 'brain' / self.native / '.system_generated/logs/transcript.jsonl'
+        path.parent.mkdir(parents=True)
+        path.write_text('{}\n', encoding='utf-8')
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', self.root / 'gemini'), \
+                patch.object(hook_bridge, 'request_policy', wraps=hook_bridge.request_policy) as policy:
+            for name, fields in (
+                ('PreInvocation', {'transcriptPath': str(path), 'lastUserInput': prompt}),
+                ('Stop', {'transcriptPath': str(path), 'launchId': launch_id, 'cliRunner': True}),
+                ('Stop', {'conversationId': '11111111-2222-4333-8444-555555555555', 'transcriptPath': ''}),
+            ):
+                with self.subTest(name=name, fields=fields):
+                    response = self.hook(name, **fields)
+                    self.assertIn(response['session_id'], self.board.excluded_sessions)
+                    self.assertNotIn(response['session_id'], self.board.sessions)
+            with patch.object(web_handler.Handler, '_worktree_tool_denial',
+                              return_value={'decision': 'deny', 'reason': '工作区只读'}):
+                response = self.hook('PreToolUse', transcriptPath=str(path), toolCall={'name': 'edit_file'})
+            self.assertEqual(response['output']['decision'], 'deny')
+            policy.assert_not_called()
+            self.assertIsNone(antigravity_state.antigravity_launches(self.board)[launch_id].get('session_id'))
 
     def test_policy_reports_interrupt_only_after_manually_stopped_turn_is_idle(self):
         sid = self.hook('PreInvocation')['session_id']
