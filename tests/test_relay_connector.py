@@ -1034,7 +1034,9 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=123+456:running:o9'), 200)
-        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2', '?since=1&rev=abc'):
+        self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted&pv=2'), 200)
+        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2',
+                    '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
 
     def test_row_get_archive_binding(self):
@@ -1248,7 +1250,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
-            ('GET', s + '/messages', ('rev', 'since', 'stamp'), None, 0, None),
+            ('GET', s + '/messages', ('pv', 'rev', 'since', 'stamp'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
