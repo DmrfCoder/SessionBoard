@@ -809,9 +809,39 @@ def sync_antigravity_sessions(board, gemini_home=None):
                             or current.get('last_event') == 'background_wait'
                         )
                         if not can_converge:
+                            tail_awaiting = bool(item.get('tail_awaiting_reply'))
+                            tail_final = bool(item.get('tail_is_final_answer'))
                             if not sidecar_running:
-                                streaks.pop(sid, None)
-                                can_converge = (now - float(current.get('updated_at') or 0) > 5)
+                                active_hook_turn = (
+                                    current.get('last_event') in {'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation'}
+                                    and bool(item.get('transcript_path'))
+                                    and not tail_final
+                                )
+                                if not active_hook_turn:
+                                    streaks.pop(sid, None)
+                                    can_converge = (now - float(current.get('updated_at') or 0) > 5)
+                                else:
+                                    last_touch = float(current.get('updated_at') or 0.0)
+                                    streak_key = current.get('turn_id') or current.get('prompt_at') or 0
+                                    activity_val = float(activity_at or 0.0)
+                                    prev = streaks.get(sid)
+                                    if (
+                                        prev is None
+                                        or prev.get('key') != streak_key
+                                        or activity_val > float(prev.get('activity_at') or 0.0) + 1e-6
+                                    ):
+                                        streak = 1
+                                    else:
+                                        streak = int(prev.get('count') or 0) + 1
+                                    streaks[sid] = {
+                                        'key': streak_key,
+                                        'count': streak,
+                                        'activity_at': activity_val,
+                                    }
+                                    can_converge = (
+                                        streak >= SIDECAR_UNREPLIED_IDLE_POLLS
+                                        and (now - last_touch) > SIDECAR_UNREPLIED_IDLE_SECONDS
+                                    )
                             else:
                                 submitted_at = float(fstate.get('submitted_at') or fstate.get('updated_at') or 0.0)
                                 last_touch = max(
@@ -819,8 +849,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     float(fstate.get('updated_at') or 0.0),
                                     submitted_at,
                                 )
-                                tail_awaiting = bool(item.get('tail_awaiting_reply'))
-                                tail_final = bool(item.get('tail_is_final_answer'))
                                 last_final_at = float(item.get('last_final_answer_at') or 0.0)
                                 has_post_dispatch_reply = bool(
                                     tail_final
@@ -836,7 +864,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 needs_unreplied_guard = bool(
                                     sidecar_running
                                     and not has_post_dispatch_reply
-                                    and (tail_awaiting or is_team_sidecar)
+                                    and (tail_awaiting or not tail_final or is_team_sidecar)
                                 )
                                 if not needs_unreplied_guard:
                                     streaks.pop(sid, None)

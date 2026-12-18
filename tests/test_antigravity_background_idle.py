@@ -1106,6 +1106,32 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         self.assertEqual(board_stop.sessions[sid]['status'], 'completed')
         self.assertEqual(board_stop.followups[sid]['status'], 'completed')
 
+        # 4) Non-team sidecar turn mid-tool-call (tail_awaiting=False, tail_final=False):
+        #    MUST NOT prematurely settle at +10s/+20s when summaries DB transiently reports IDLE.
+        board_tool, item_tool = setup_board(
+            is_team=False, tail_awaiting=False, tail_final=False, last_final_at=0.0,
+        )
+        for poll_at in (t0 + 10, t0 + 20, t0 + 35):
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item_tool)], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=poll_at):
+                agy_watch.sync_antigravity_sessions(board_tool, gemini_home=self.gemini)
+            self.assertEqual(board_tool.sessions[sid]['status'], 'running')
+            self.assertEqual(board_tool.followups[sid]['status'], 'running')
+
+        # 5) Active hook turn (non-sidecar, last_event='PreToolUse') with tail_final=False:
+        #    MUST NOT prematurely drop to completed at +10s/+20s.
+        board_hook, item_hook = setup_board(
+            is_team=False, tail_awaiting=False, tail_final=False, last_final_at=0.0,
+        )
+        board_hook.followups.clear()
+        board_hook.sessions[sid]['last_event'] = 'PreToolUse'
+        board_hook.sessions[sid]['turn_id'] = 'inv-1'
+        for poll_at in (t0 + 10, t0 + 20):
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item_hook)], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=poll_at):
+                agy_watch.sync_antigravity_sessions(board_hook, gemini_home=self.gemini)
+            self.assertEqual(board_hook.sessions[sid]['status'], 'running')
+
     def test_error_stopped_and_prior_turn_idle_subagent_orphan_does_not_block_root_completion(self):
         root_id = '8bfda651-8fbd-4eaf-b46c-0a1c5f89465e'
         sub_id = '716e4b9e-f330-418a-8490-2fe3d3f4f05d'

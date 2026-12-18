@@ -2468,7 +2468,7 @@ def _extract_latest_assistant_reply(
             if not is_final_answer(message):
                 if require_final_tail and not parts:
                     return None
-                if reply and fallback is None:
+                if reply and fallback is None and not message.get('tool_only'):
                     fallback = reply, index
                 continue
             if not reply:
@@ -4107,7 +4107,7 @@ def _reverify_empty_antigravity_reply(
         if stop_event is not None and stop_event.is_set():
             return '', baseline
         reply, cursor = _extract_latest_assistant_reply(
-            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+            board, worker_sid, baseline, flush_wait=0.0, final_only=True, with_cursor=True,
         )
         if (reply or '').strip():
             return reply, cursor
@@ -4128,7 +4128,9 @@ def _reverify_empty_antigravity_reply(
                 **({'cancel_event': cancel_event} if cancel_event is not None else {}),
                 deadline=deadline, **completion_kw,
             )
-            reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+            reply, cursor = _extract_latest_assistant_reply(
+                board, worker_sid, baseline, final_only=True, with_cursor=True,
+            )
             if (reply or '').strip():
                 return reply, cursor
             now_m = time.monotonic()
@@ -4169,7 +4171,7 @@ def _reverify_empty_antigravity_reply(
 
     if stop_event is None or not stop_event.is_set():
         reply, cursor = _extract_latest_assistant_reply(
-            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+            board, worker_sid, baseline, flush_wait=0.0, final_only=True, with_cursor=True,
         )
         if (reply or '').strip():
             return reply, cursor
@@ -4208,13 +4210,22 @@ def _await_worker_reply(
         board, worker_sid, stop_event, is_root_worker=is_root_worker, **deadline_kw, **completion_kw,
     )
     guard = mid_turn_inject_guard
-    reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+    with board.lock:
+        wtask_prov = ((getattr(board, 'sessions', None) or {}).get(worker_sid) or {}).get('provider')
+    prefer_final_first = (wtask_prov == 'antigravity')
+    reply, cursor = _extract_latest_assistant_reply(
+        board, worker_sid, baseline, final_only=prefer_final_first, with_cursor=True,
+    )
     if not (reply or '').strip():
         reply, cursor = _reverify_empty_antigravity_reply(
             board, worker_sid, baseline, stop_event,
             is_root_worker=is_root_worker, deadline=deadline, wait_stats=wait_stats,
             **({'cancel_event': cancel_event} if cancel_event is not None else {}),
         )
+        if not (reply or '').strip() and prefer_final_first:
+            reply, cursor = _extract_latest_assistant_reply(
+                board, worker_sid, baseline, flush_wait=0.0, final_only=False, with_cursor=True,
+            )
     waits = 0
     validated_injection = None
     while True:

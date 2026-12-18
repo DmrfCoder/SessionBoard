@@ -203,6 +203,56 @@ class AntigravityEmptyReplyReverifyTests(unittest.TestCase):
         self.assertEqual(probe_calls['n'], 4)
         self.assertLess(elapsed, 0.5)
 
+    def test_tool_only_stub_never_short_circuits_reverify_and_recovers_late_final_reply(self):
+        calls = {'n': 0}
+
+        def fake_transcript(_board, _sid):
+            calls['n'] += 1
+            msgs = [
+                {'role': 'user', 'text': '请汇总三路调研'},
+                {'role': 'assistant', 'tool_only': True, 'text': '调用 `read_file`：output.txt'},
+            ]
+            if calls['n'] >= 4:
+                msgs.append({
+                    'role': 'assistant',
+                    'tool_only': False,
+                    'text': '### 一句话结论\n\n这是延迟落盘的完整最终回复。',
+                })
+            return {'messages': msgs}
+
+        probe_payload = {
+            'known': True,
+            'running': False,
+            'idle': True,
+            'status_unknown': False,
+            'tail_awaiting_reply': False,
+            'tail_is_final_answer': False,
+            'has_transcript': True,
+        }
+        self.board.sessions[self.worker_sid]['last_event'] = 'Stop'
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=fake_transcript), \
+             patch.object(antigravity_sessions, 'probe_conversation_status', return_value=probe_payload, create=True):
+            reply = team_orchestrator._await_worker_reply(
+                self.board, self.root_sid, self.worker_sid, 0, Event(), allow_wait=False,
+            )
+
+        self.assertIn('延迟落盘的完整最终回复', reply)
+        self.assertNotIn('调用 `read_file`', reply)
+        self.assertGreaterEqual(calls['n'], 4)
+
+    def test_extract_latest_assistant_reply_never_falls_back_to_tool_only_stub(self):
+        tool_only_tr = {
+            'messages': [
+                {'role': 'user', 'text': '核对 diff'},
+                {'role': 'assistant', 'tool_only': True, 'text': '调用 `read_file`：diff_test.go'},
+            ],
+        }
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=tool_only_tr):
+            reply = team_orchestrator._extract_latest_assistant_reply(
+                self.board, self.worker_sid, 0, flush_wait=0.0, final_only=False,
+            )
+        self.assertEqual(reply, '')
+
 
 class AtomicTeamSettlementTests(unittest.TestCase):
     def setUp(self):

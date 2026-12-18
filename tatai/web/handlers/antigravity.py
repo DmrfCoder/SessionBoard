@@ -2305,7 +2305,10 @@ class AntigravityHandlers:
                     if (name == 'PreInvocation'
                             or (activity_hook and status == 'running')
                             or (name == 'SessionStart' and status != 'completed')
-                            or (name == 'PreToolUse' and not recent_completion and turn_tag != previous_turn)):
+                            or (name == 'PreToolUse' and (
+                                current.get('last_event') == 'host_idle_verified'
+                                or (not recent_completion and turn_tag != previous_turn)
+                            ))):
                         current['turn_id'] = turn_tag
                         if hook_prompt:
                             current['last_user_input'] = hook_prompt
