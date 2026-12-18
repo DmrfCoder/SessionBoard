@@ -6942,7 +6942,6 @@ def build_worker_prompt_with_delta(
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     manual_stop_notice='',
-    suppress_acceptance_block=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -7013,8 +7012,8 @@ def build_worker_prompt_with_delta(
     if clean_goal:
         parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
     if manual_stop_notice:
-        parts.append(f'权限边界：{manual_stop_notice}')
-    if is_coordinator and not suppress_acceptance_block:
+        parts.append(f'上下文提示：{manual_stop_notice}')
+    if is_coordinator:
         checklist = format_acceptance_block(root_session_id, data_dir=data_dir)
         if checklist:
             parts.append(checklist)
@@ -7232,7 +7231,7 @@ def build_worker_prompt_with_delta(
     if delta_block:
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
-    if is_first_line and not suppress_acceptance_block:
+    if is_first_line:
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
         ) or next(
@@ -7283,7 +7282,7 @@ def build_worker_prompt_with_delta(
                     f' 委派给 @{mention}。'
                 )
 
-    if is_coordinator and not suppress_acceptance_block:
+    if is_coordinator:
         entry_review_id = entry_id if entry_id != coord_id else '2-2'
         entry_review = next((r for r in other_roles if r['id'] == entry_review_id), None)
         if is_architect and entry_review is not None:
@@ -7408,7 +7407,7 @@ def build_worker_prompt_with_delta(
             "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
-    if is_architect and not suppress_acceptance_block:
+    if is_architect:
         entry = next((r for r in downward_roles if r['id'] == entry_id), None)
         light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,

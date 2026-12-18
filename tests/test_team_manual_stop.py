@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import session_hosts
 from tatai import paths
-from tatai.core import probe_wait, team_orchestrator as orchestrator, teams
+from tatai.core import probe_wait, goal_anchor, team_orchestrator as orchestrator, teams
 from tatai.core.board import Board
 from tatai.web.handler import Handler
 from tatai.web.handlers import worktree
@@ -23,6 +23,7 @@ WORKER_SID = 'manual-stop-controller'
 OLD_GOAL = '执行 wave03，汇总剩余样本。'
 OLD_CRITERION = '旧任务必须核对 wave03 全部输出'
 PROBE = '<tower-probe expect="nonempty">printf ready</tower-probe>'
+STOP_NOTICE = '上下文提示：上一轮曾被用户手动停止；本轮消息由用户本人手动发出，具备正常执行与委派权限'
 DELEGATE = '<tower-delegate to="researcher">核对当前任务的样本</tower-delegate>'
 
 
@@ -57,6 +58,7 @@ class TeamManualStopTests(unittest.TestCase):
         ))
         self.review = ctx.enter_context(patch.object(orchestrator, '_maybe_schedule_async_code_review', return_value=None))
         self.probe = ctx.enter_context(patch.object(probe_wait, 'run_probe_wait', return_value={'status': 'matched'}))
+        ctx.enter_context(patch.object(orchestrator.hook_bridge, 'needs_entry_policy_preflight', return_value=False))
         self.release = threading.Event()
         self.addCleanup(self.finish)
 
@@ -99,6 +101,10 @@ class TeamManualStopTests(unittest.TestCase):
         self.abort.assert_called_once_with(self.board, WORKER_SID, force=False)
         self.assertTrue(self.state()['manual_stop_active'])
         self.assertEqual(self.state()['manual_stop_seq'], before[-1]['seq'])
+        self.assertEqual(self.state()['status'], 'stopped')
+        self.assertEqual(self.state()['last_turn_outcome'], 'stopped')
+        for key in ('checkpoint', 'inflight_checkpoint', 'post_stop_turn'):
+            self.assertIsNone(self.state()[key])
         self.release.set()
         settled = self.settle('stopped')
         self.assertTrue(settled['manual_stop_active'])
@@ -106,154 +112,180 @@ class TeamManualStopTests(unittest.TestCase):
         self.assertEqual(teams.list_ledger_entries(SID), before)
         return settled['manual_stop_seq']
 
-    def run_query(self, prompt, model_reply, expected_reply, **options):
-        def executor(role, full_prompt, _instruction):
-            self.assertEqual(role['permission_mode'], 'read_only')
-            self.assertIn('上一轮已被用户手动停止 · 本轮仅作答不续跑', full_prompt)
-            self.assertNotIn('外部持久任务验收清单', full_prompt)
-            self.assertNotIn(OLD_CRITERION, full_prompt)
-            self.assertNotIn('<tower-probe', full_prompt)
-            self.assertNotIn('<tower-delegate', full_prompt)
-            return model_reply, WORKER_SID
+    def assert_normal_controller(self, role, prompt, *, notice=True, probe_enabled=True):
+        self.assertNotEqual(role.get('permission_mode'), 'read_only')
+        self.assertFalse(self.state()['manual_stop_active'])
+        self.assertEqual(self.state()['post_stop_turn'], 'followup' if notice else None)
+        if notice:
+            self.assertIn(STOP_NOTICE, prompt)
+        else:
+            self.assertNotIn(STOP_NOTICE, prompt)
+        for restriction in ('仅作答不续跑', '禁止委派', '回复继续执行解锁'):
+            self.assertNotIn(restriction, prompt)
+        self.assertIn('<tower-delegate', prompt)
+        if probe_enabled:
+            self.assertIn('<tower-probe', prompt)
 
-        worker = Mock(side_effect=executor)
-        self.start(prompt, worker, **options)
-        state = self.settle()
-        worker.assert_called_once()
-        self.assertEqual(worker.call_args.args[0]['id'], 'lead')
-        entries = teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
-        self.assertEqual([entry['entry_kind'] for entry in entries], ['role_reply'])
-        self.assertEqual(entries[0]['text'], expected_reply)
-        self.assertFalse(entries[0]['meta']['is_intermediate'])
-        self.assertTrue(state['manual_stop_active'])
-        self.probe.assert_not_called()
-        self.audit.assert_not_called()
-        self.review.assert_not_called()
-        return state
+    def test_stop_cancels_worker_and_discards_late_reply(self):
+        self.stop_running_task()
+        state = self.state()
+        self.assertEqual(state['status'], 'stopped')
+        self.assertEqual(state['last_turn_outcome'], 'stopped')
+        for key in ('checkpoint', 'inflight_checkpoint', 'post_stop_turn'):
+            self.assertIsNone(state[key])
 
-    def test_stop_then_mentioned_and_plain_queries_cannot_restart_old_task(self):
-        stop_seq = self.stop_running_task()
-        for question, output, answer in (
-            ('@3-1 任务进展如何了，为啥这么久了还没收敛', f'首批样本已核对。\n{PROBE}', '首批样本已核对。'),
-            ('为啥之前那么慢？', f'当时重试了两批样本。\n{DELEGATE}', '当时重试了两批样本。'),
-            ('停在哪里了', PROBE, '本轮未返回可展示的答复。'),
-        ):
-            with self.subTest(question=question):
-                state = self.run_query(question, output, answer)
-                self.assertEqual(state['manual_stop_seq'], stop_seq)
-        self.assertEqual([item['status'] for item in teams.list_acceptance_items(SID)], ['pending'])
-
-    def test_post_stop_classifies_watch_operations_and_status_separately(self):
-        actions = (
-            '查一下 1976558 现状并处置守望', '核查 1976558 并清理旧守望',
-            '把过期守望注销掉', '删除 sched_xxx', '恢复守望',
-            '核查后然后撤销任务', '核查后接着移除旧守望', '核查后顺便处理过期守望',
-            '核查后顺手关掉守望', '核查后再重置任务', '取消作业', '暂停定时',
-            '重建守望', '重提作业', '停掉守望', '删掉旧守望',
-        )
-        questions = (
-            '守望正常在跑吗', '停在哪里了', '处理到哪一步了', '怎么处置比较好？',
-            '能不能清理一下？', '先别处置守望', '不要继续跑', '之前已经清理了',
-            '处理状态怎么样', '处理逻辑是什么？', '不要核查并处置守望，状态如何？',
-        )
-        for expected, prompts in (('new_task', actions), ('query', questions)):
-            for prompt in prompts:
-                with self.subTest(prompt=prompt):
-                    self.assertIs(teams._has_imperative_execution_clause(prompt), expected == 'new_task')
-                    self.assertEqual(orchestrator._classify_post_stop_turn(prompt, []), expected)
-        self.assertEqual(teams.classify_turn_commitment(actions[0]), teams.TURN_COMMITMENT_AUTHORIZED)
-
-    def test_stopped_watch_query_gets_unlock_guidance_and_keeps_the_boundary(self):
-        teams.update_team_state(SID, status='stopped', record_manual_stop=True)
+    def test_manual_questions_mentions_quotes_and_watch_context_have_normal_permissions(self):
         context = '\n\n<tower-async-watch-status>\n{"name":"核查并清理旧守望"}\n</tower-async-watch-status>'
-        self.assertEqual(teams.strip_team_envelopes('守望正常在跑吗' + context), '守望正常在跑吗')
-        self.assertEqual(teams.classify_design_confirm_reply('可以' + context), 'approve')
-        worker = Mock(return_value=('守望仍在运行。', WORKER_SID))
-        self.start('守望正常在跑吗' + context, worker, display_text='守望正常在跑吗')
-        self.assertTrue(self.settle()['manual_stop_active'])
-        worker.assert_called_once()
-        self.assertEqual(worker.call_args.args[0]['permission_mode'], 'read_only')
-        self.assertIn('「继续执行」', worker.call_args.args[1])
-        self.assertIn('删除守望', worker.call_args.args[1])
-        self.assertEqual(next(e['text'] for e in teams.list_ledger_entries(SID) if e['entry_kind'] == 'user'),
-                         '守望正常在跑吗')
+        for prompt, options in (
+            ('为啥之前那么慢？', {}),
+            ('@3-1 任务进展如何了？', {}),
+            ('请回答新的问题。用户新问题：\n为啥这么久\n\n引用消息：\n修复并部署旧任务。',
+             {'display_text': '为啥这么久'}),
+            ('守望正常在跑吗' + context, {'display_text': '守望正常在跑吗'}),
+        ):
+            with self.subTest(prompt=prompt):
+                teams.update_team_state(SID, status='stopped', record_manual_stop=True)
 
-    def test_legacy_stop_protects_query_with_quoted_execution_context(self):
+                def executor(role, full_prompt, instruction):
+                    self.assert_normal_controller(role, full_prompt)
+                    return '此前停在复核阶段，本轮直接说明原因。', WORKER_SID
+
+                worker = Mock(side_effect=executor)
+                self.start(prompt, worker, **options)
+                state = self.settle()
+                worker.assert_called_once()
+                self.assertFalse(state['manual_stop_active'])
+                self.assertIsNone(state['post_stop_turn'])
+                reply, = teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
+                self.assertEqual(reply['text'], '此前停在复核阶段，本轮直接说明原因。')
+                self.assertFalse(reply['meta']['is_intermediate'])
+        self.probe.assert_not_called()
+
+    def test_second_manual_message_has_no_stop_notice(self):
+        self.stop_running_task()
+        for notice in (True, False):
+            def executor(role, prompt, instruction):
+                self.assert_normal_controller(role, prompt, notice=notice)
+                return '原因已说明。', WORKER_SID
+            self.start('为什么停了？', Mock(side_effect=executor))
+            self.assertIsNone(self.settle()['post_stop_turn'])
+
+    def test_legacy_stopped_outcome_also_unlocks_on_manual_message(self):
         teams.update_team_state(SID, status='idle', last_turn_outcome='stopped')
-        self.run_query(
-            '请回答新的问题。用户新问题：\n为啥这么久\n\n引用消息：\n修复并部署旧任务。',
-            f'任务已停在复核阶段。\n{DELEGATE}\n{PROBE}', '任务已停在复核阶段。', display_text='为啥这么久',
-        )
 
-    def test_codex_app_query_resumes_same_worker_on_readonly_cli_without_backend_wait(self):
+        def executor(role, prompt, instruction):
+            self.assert_normal_controller(role, prompt)
+            return '原因已说明。', WORKER_SID
+
+        self.start('为什么停了？', Mock(side_effect=executor))
+        self.assertFalse(self.settle()['manual_stop_active'])
+
+    def test_codex_app_manual_question_preserves_native_channel_and_worker(self):
         self.stop_running_task()
         lead = next(role for role in self.cfg['roles'] if role['id'] == 'lead')
         lead.update(host='codex', harness='app', model='gpt-5')
         teams.update_team_session_config(SID, self.cfg)
         teams.bind_worker_session(SID, 'lead', WORKER_SID, 'codex', WORKER_SID, app_model='gpt-5')
-        answer = '样本复核时已手动停止。'
         with (
-            patch.object(orchestrator, '_launch_or_resume_codex_worker', return_value=(WORKER_SID, 0, 'cli')) as launch,
+            patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
+            patch.object(orchestrator, '_launch_or_resume_codex_worker', return_value=(WORKER_SID, 0, 'app')) as launch,
             patch.object(orchestrator, '_await_worker_completion') as await_completion,
-            patch.object(orchestrator, '_extract_latest_assistant_reply', return_value=(
-                f'{answer}\n<tower-wait>继续等待旧任务</tower-wait>', 1,
-            )),
+            patch.object(orchestrator, '_extract_latest_assistant_reply', return_value=('样本复核时已手动停止。', 1)),
             patch.object(orchestrator, '_notify_role_delegation'),
             patch.object(self.board, 'available_models', return_value=[{'id': 'gpt-5'}]),
         ):
             self.start('停在哪里了', None)
             state = self.settle()
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.kwargs['harness_override'], 'cli')
-        self.assertEqual(launch.call_args.args[2]['permission_mode'], 'read_only')
+        self.assertIsNone(launch.call_args.kwargs['harness_override'])
+        self.assertNotEqual(launch.call_args.args[2]['permission_mode'], 'read_only')
+        self.assertEqual(launch.call_args.args[2]['harness'], 'app')
         self.assertEqual(launch.call_args.args[7]['worker_session_id'], WORKER_SID)
+        self.assertIn(STOP_NOTICE, launch.call_args.args[4])
         await_completion.assert_called_once()
-        reply, = teams.list_ledger_entries(SID, after_seq=state['turn_start_seq'])
-        self.assertEqual(reply['text'], answer)
-        self.assertTrue(state['manual_stop_active'])
-        self.audit.assert_not_called()
-
-    def test_explicit_resume_reuses_old_goal_and_reenables_probe_and_delegation(self):
-        self.stop_running_task()
-        self.run_query('停在哪里了', '停在样本复核。', '停在样本复核。')
-        worker = Mock(side_effect=[(PROBE, WORKER_SID), (DELEGATE, WORKER_SID),
-                                   ('样本已核对。', 'research-worker'), ('复核结束。', WORKER_SID)])
-        self.start('@3-1 恢复执行', worker)
-        state = self.settle()
         self.assertFalse(state['manual_stop_active'])
-        first_prompt = worker.call_args_list[0].args[1]
-        self.assertIn(f'请延续此前的核心目标与验收要求：{OLD_GOAL}', first_prompt)
-        self.assertIn(OLD_CRITERION, first_prompt)
-        self.assertIn('<tower-probe', first_prompt)
-        self.assertIn('<tower-delegate', first_prompt)
-        self.assertNotIn('上一轮已被用户手动停止', first_prompt)
-        self.assertEqual([call.args[0]['id'] for call in worker.call_args_list], ['lead', 'lead', 'researcher', 'lead'])
-        self.probe.assert_called_once()
-        self.audit.assert_called_once()
+        self.assertIsNone(state['post_stop_turn'])
 
-    def test_new_execution_receives_stop_notice_and_can_delegate(self):
+    def test_short_resume_commands_continue_goal_and_allow_probe_delegate_audit(self):
+        for command in ('@3-1 恢复执行', '继续执行', '恢复任务', '接着跑'):
+            with self.subTest(command=command):
+                teams.append_ledger_entry(SID, 'user', OLD_GOAL)
+                teams.update_team_state(SID, status='stopped', record_manual_stop=True)
+                replies = iter((PROBE, DELEGATE, '样本已核对。', '复核结束。'))
+
+                def executor(role, prompt, instruction):
+                    if role['id'] == 'lead':
+                        self.assert_normal_controller(role, prompt)
+                    else:
+                        self.assertNotIn(STOP_NOTICE, prompt)
+                    return next(replies), WORKER_SID if role['id'] == 'lead' else 'research-worker'
+
+                worker = Mock(side_effect=executor)
+                with patch.object(goal_anchor, 'continue_team_goal', wraps=goal_anchor.continue_team_goal) as anchor:
+                    self.start(command, worker)
+                    state = self.settle()
+                anchor.assert_called()
+                self.assertFalse(state['manual_stop_active'])
+                self.assertIsNone(state['post_stop_turn'])
+                self.assertIn(f'请延续此前的核心目标与验收要求：{OLD_GOAL}', worker.call_args_list[0].args[1])
+                self.assertIn(OLD_CRITERION, worker.call_args_list[0].args[1])
+                self.assertEqual([call.args[0]['id'] for call in worker.call_args_list],
+                                 ['lead', 'lead', 'researcher', 'lead'])
+                self.probe.assert_called_once()
+                self.audit.assert_called_once()
+                self.probe.reset_mock()
+                self.audit.reset_mock()
+
+    def test_new_manual_task_can_delegate_without_downstream_stop_notice(self):
         self.stop_running_task()
-        worker = Mock(side_effect=[(DELEGATE, WORKER_SID), ('已核对登录路径。', 'research-worker'),
-                                   ('登录问题已处理。', WORKER_SID)])
+        replies = iter((DELEGATE, '已核对登录路径。', '登录问题已处理。'))
+
+        def executor(role, prompt, instruction):
+            if role['id'] == 'lead':
+                self.assert_normal_controller(role, prompt)
+            else:
+                self.assertNotIn(STOP_NOTICE, prompt)
+            return next(replies), WORKER_SID if role['id'] == 'lead' else 'research-worker'
+
+        worker = Mock(side_effect=executor)
         self.start('别管旧任务了，帮我修 login.py 的 bug', worker)
-        state = self.settle()
-        self.assertFalse(state['manual_stop_active'])
-        first_prompt = worker.call_args_list[0].args[1]
-        self.assertIn('上一轮已被用户手动停止，本轮请仅响应用户的新指令', first_prompt)
-        self.assertIn('<tower-delegate', first_prompt)
-        self.assertIn('<tower-probe', first_prompt)
+        self.assertFalse(self.settle()['manual_stop_active'])
         self.assertEqual([call.args[0]['id'] for call in worker.call_args_list], ['lead', 'researcher', 'lead'])
         self.audit.assert_called_once()
 
-    def test_post_stop_intent_distinguishes_commands_questions_and_negation(self):
-        for expected, prompts in (
-            ('resume', ('继续', '继续跑', '恢复执行', '请恢复旧任务', '接着跑', '重新跑一下')),
-            ('query', ('为啥这么久', '停在哪里了', '继续吗？', '继续之前的任务吗', '不要继续跑', '先别恢复任务')),
-            ('new_task', ('别管旧任务了，帮我修 login.py 的 bug', '不要继续跑，帮我修 login.py 的 bug')),
-        ):
-            for prompt in prompts:
-                with self.subTest(prompt=prompt):
-                    self.assertEqual(orchestrator._classify_post_stop_turn(prompt, self.cfg['roles']), expected)
+    def test_manual_retry_without_new_ledger_entry_unlocks_execution(self):
+        self.stop_running_task()
+        before_users = [e for e in teams.list_ledger_entries(SID) if e['entry_kind'] == 'user']
+
+        def executor(role, prompt, instruction):
+            self.assert_normal_controller(role, prompt)
+            return '重试完成。', WORKER_SID
+
+        self.start('重试本轮操作', Mock(side_effect=executor), record_user_entry=False)
+        state = self.settle()
+        self.assertFalse(state['manual_stop_active'])
+        self.assertIsNone(state['post_stop_turn'])
+        self.assertEqual([e for e in teams.list_ledger_entries(SID) if e['entry_kind'] == 'user'], before_users)
+
+    def test_pipeline_first_step_receives_nonblocking_notice(self):
+        self.cfg.update(mode='pipeline', final_gate={'enabled': False})
+        self.cfg['roles'] = [dict(role, review_gate=False, pause_after=False)
+                             for role in self.cfg['roles'] if role['id'] in ('lead', 'researcher')]
+        teams.update_team_session_config(SID, self.cfg)
+        teams.update_team_state(SID, status='stopped', record_manual_stop=True)
+
+        def executor(role, prompt, instruction):
+            self.assertFalse(self.state()['manual_stop_active'])
+            if role['id'] == 'lead':
+                self.assert_normal_controller(role, prompt, probe_enabled=False)
+            else:
+                self.assertNotIn(STOP_NOTICE, prompt)
+            return '当前步骤已完成。', None
+
+        worker = Mock(side_effect=executor)
+        self.start('执行本轮新任务', worker)
+        self.assertIsNone(self.settle()['post_stop_turn'])
+        self.assertEqual([call.args[0]['id'] for call in worker.call_args_list], ['lead', 'researcher'])
 
     def test_restart_does_not_recover_late_updates_to_a_stopped_turn(self):
         stop_seq = self.stop_running_task()
@@ -263,4 +295,16 @@ class TeamManualStopTests(unittest.TestCase):
         watch.assert_not_called()
         self.assertEqual(self.state()['status'], 'stopped')
         self.assertEqual(self.state()['manual_stop_seq'], stop_seq)
-        self.assertIsNone(self.state()['inflight_checkpoint'])
+        self.assertTrue(self.state()['manual_stop_active'])
+        for key in ('checkpoint', 'inflight_checkpoint', 'post_stop_turn'):
+            self.assertIsNone(self.state()[key])
+
+    def test_checkpoint_resume_is_rejected_while_manual_stop_is_active(self):
+        self.stop_running_task()
+        worker = Mock()
+        with self.assertRaisesRegex(orchestrator.TeamBusyError, '上一轮已手动停止，请直接发送新消息继续'):
+            self.start('恢复旧检查点', worker, resume_checkpoint=True,
+                       override_checkpoint={'user_goal': OLD_GOAL})
+        worker.assert_not_called()
+        self.assertTrue(self.state()['manual_stop_active'])
+        self.assertFalse(orchestrator.is_team_run_active(SID))

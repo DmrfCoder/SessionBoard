@@ -83,9 +83,8 @@ _GUEST_READONLY_GUIDANCE = (
 )
 
 
-def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
+def _watch_context(session_ids):
     from tatai.core import schedule_store
-    from tatai.core.team_orchestrator import is_post_stop_readonly_followup
 
     details = {}
     for session_id in session_ids:
@@ -107,17 +106,14 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
                     detail[key] = meta[key]
     if not details:
         return ''
-    if is_post_stop_readonly_followup(board, sid, prompt, image_paths=image_paths, is_team=is_team):
-        guidance = '本轮为停后只读查询。仅根据台账回答，不运行探针、不修改守望。'
-    else:
-        guidance = (
-            '由主模型根据本轮意图决定守望去留。与外部作业无关或仅查看进度时，不要修改守望。'
-            '若要提前执行守望的后续动作、提前收尾或取消、替换对应外部作业，'
-            '须先用 tower-schedule delete <job_id> 注销对应守望。'
-            '仅中途干预且后续仍需继续等待时，可先用 tower-schedule pause <job_id> 暂停。'
-            '守望已暂停且确认需要续等时，可用 tower-schedule resume <job_id> 恢复。'
-            '多 Agent 由主控在执行第一步统筹落实并核对回执。'
-        )
+    guidance = (
+        '由主模型根据本轮意图决定守望去留。与外部作业无关或仅查看进度时，不要修改守望。'
+        '若要提前执行守望的后续动作、提前收尾或取消、替换对应外部作业，'
+        '须先用 tower-schedule delete <job_id> 注销对应守望。'
+        '仅中途干预且后续仍需继续等待时，可先用 tower-schedule pause <job_id> 暂停。'
+        '守望已暂停且确认需要续等时，可用 tower-schedule resume <job_id> 恢复。'
+        '多 Agent 由主控在执行第一步统筹落实并核对回执。'
+    )
     return (
         '\n\n<tower-async-watch-status>\n'
         '以下是关联守望的台账快照。此追问未暂停活跃守望。' + guidance +
@@ -127,9 +123,9 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
     )
 
 
-def _manual_watch_context(board, sid, request_sid=None, *, prompt=None, image_paths=None, is_team=False):
+def _manual_watch_context(board, sid, request_sid=None):
     session_ids = dict.fromkeys(value for value in (sid, request_sid) if value)
-    return _watch_context(board, sid, session_ids, prompt=prompt, image_paths=image_paths, is_team=is_team)
+    return _watch_context(session_ids)
 
 
 def _is_manual_queued_followup(spec):
@@ -154,11 +150,7 @@ def refresh_followup_watch_context(board, sid, spec, *, request_sid=None, is_tea
     if not _is_manual_queued_followup(spec):
         return spec
     request_sid = request_sid or spec.get('request_sid')
-    session_ids = dict.fromkeys(value for value in (sid, request_sid) if value)
-    context = _watch_context(
-        board, sid, session_ids, prompt=spec.get('intent_text') or spec.get('clean_prompt'),
-        image_paths=spec.get('image_paths') or spec.get('image_ids'), is_team=is_team,
-    )
+    context = _manual_watch_context(board, sid, request_sid)
     updated = dict(spec, paused_watch_prompt=context)
     # The sidecar envelope is already part of prompt. Replace only its embedded watch block.
     for key in ('prompt', 'raw_prompt'):
@@ -1256,9 +1248,7 @@ class FollowupHandlers:
                 self.send_json(409, {'error': '请先确认或取消上一次需求'})
                 return
             if workflow is None and not guest_ctx and not paused_watch_prompt:
-                paused_watch_prompt = _manual_watch_context(
-                    self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
-                )
+                paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
                 question += paused_watch_prompt
             stage = None
             request_prompt = question
@@ -1618,10 +1608,7 @@ class FollowupHandlers:
                             return
                         paused_watch_prompt = ''
                         if not guest_ctx and (prompt or image_paths):
-                            paused_watch_prompt = _manual_watch_context(
-                                self.server, session_id, prompt=None if resume_cp else intent_text,
-                                image_paths=image_paths, is_team=True,
-                            )
+                            paused_watch_prompt = _manual_watch_context(self.server, session_id)
                             effective_prompt += paused_watch_prompt
                         if not queued:
                             try:
@@ -1919,9 +1906,7 @@ class FollowupHandlers:
                     self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
                     return
                 if workflow is None and not guest_ctx:
-                    request_question += _manual_watch_context(
-                        self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
-                    )
+                    request_question += _manual_watch_context(self.server, session_id, request_session_id)
                 if confirmation_stage == 'restating':
                     request_prompt = make_confirmation_prompt(request_question)
                     begin_board_request(session_id, request_question)
@@ -2075,7 +2060,7 @@ class FollowupHandlers:
                 return
             if workflow is None and not guest_ctx:
                 paused_watch_prompt = paused_watch_prompt or _manual_watch_context(
-                    self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
+                    self.server, session_id, request_session_id,
                 )
                 request_question += paused_watch_prompt
             if confirmation:

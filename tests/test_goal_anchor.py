@@ -114,6 +114,26 @@ class GoalAnchorTests(unittest.TestCase):
         ):
             self.assertTrue(goal_anchor.is_substantive_goal(substantive), f'expected substantive: {substantive!r}')
 
+    def test_resume_acknowledgements_continue_the_existing_goal(self):
+        goal = '执行 wave03，汇总剩余样本。'
+        ledger = [{'entry_kind': 'user', 'text': goal}]
+        for command in ('恢复执行', '恢复任务', '接着跑'):
+            with self.subTest(command=command):
+                self.assertFalse(goal_anchor.is_substantive_goal(command))
+                self.assertEqual(goal_anchor.continue_team_goal(command, ledger),
+                                 goal_anchor._CONTINUE_GOAL_PREFIX + goal)
+
+    def test_team_goal_stops_before_context_notice_and_historical_permission_boundary(self):
+        goal = '修复登录并补齐测试。\n\n必须保留兼容性。'
+        for boundary in ('上下文提示', '权限边界'):
+            with self.subTest(boundary=boundary):
+                content = ('【看板追问】\n<tower-team-context>\n'
+                           '本轮用户原始总目标（最高优先级）：\n' + goal +
+                           '\n\n' + boundary + '：上一轮曾被用户手动停止；本轮权限正常。'
+                           '\n\n你的默认角色职责（基线参考）：协调\n</tower-team-context>')
+                write_steps(self.transcript, [step('SYSTEM_MESSAGE', 0, content=content)])
+                self.assertEqual(goal_anchor.extract_goals_from_antigravity_transcript(self.transcript), [goal])
+
     def test_strip_continue_goal_prefix(self):
         prefix = goal_anchor._CONTINUE_GOAL_PREFIX
         self.assertEqual(

@@ -491,27 +491,23 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(schedule_store.get_job(active['job_id'])['status'], 'active')
         self.assertEqual(schedule_store.get_job(paused['job_id'])['status'], 'paused')
 
-    def test_stopped_team_query_and_unlock_use_different_guidance_with_no_watch_mutation(self):
+    def test_stopped_team_manual_followups_share_model_watch_guidance_without_mutation(self):
         self.enable_team()
         teams.update_team_state(SID, status='stopped', record_manual_stop=True)
         job = self.watch()
-        handler = self.handler({'prompt': '停在哪里了', 'client_request_id': 'observe-team'})
-        with patch.object(orchestrator, 'start_team_turn', return_value='observe-team') as start:
-            handler.handle_followup(SID)
-        self.assertEqual(start.call_args.kwargs['display_text'], '停在哪里了')
-        sent = start.call_args.kwargs['prompt']
-        self.assertIn(job['job_id'], sent)
-        self.assertIn('仅根据台账回答，不运行探针、不修改守望', sent)
-        self.assertNotIn('tower-schedule delete', sent)
-        self.assertTrue(orchestrator.is_post_stop_readonly_followup(
-            self.board, SID, '守望正常在跑吗', is_team=True, image_paths=['picture.png'],
-        ))
-        intent = '查一下 1976558 现状并处置守望'
-        with patch.object(orchestrator, 'start_team_turn', return_value='unlock-team') as start:
-            self.handler({'prompt': intent, 'client_request_id': 'unlock-team'}).handle_followup(SID)
-        self.assertEqual(start.call_args.kwargs['display_text'], intent)
-        self.assert_watch_decision(start.call_args.kwargs['prompt'])
-        self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'active')
+        before = schedule_store.get_job(job['job_id'])
+        for index, intent in enumerate(('停在哪里了', '守望正常在跑吗', '查一下 1976558 现状并处置守望')):
+            with self.subTest(intent=intent):
+                rid = f'stopped-manual-{index}'
+                with patch.object(orchestrator, 'start_team_turn', return_value=rid) as start:
+                    self.handler({'prompt': intent, 'client_request_id': rid}).handle_followup(SID)
+                self.assertEqual(start.call_args.kwargs['display_text'], intent)
+                sent = start.call_args.kwargs['prompt']
+                self.assertIn('<tower-async-watch-status>', sent)
+                self.assertIn(job['job_id'], sent)
+                self.assert_watch_decision(sent)
+                self.assertNotIn('停后只读查询', sent)
+                self.assertEqual(schedule_store.get_job(job['job_id']), before)
 
     def test_status_query_send_now_refreshes_snapshot_without_pausing_new_watch(self):
         self.enable_team()

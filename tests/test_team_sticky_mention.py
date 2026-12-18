@@ -41,7 +41,7 @@ class TeamTurnSandbox:
                    for rid in ('2-2', '3-1', '2-1')],
             final_gate=dict(preset['final_gate'], enabled=False),
         )
-        self.board = Mock(lock=threading.RLock(), followups={}, _feishu_service=None, worktree_dispatch_lock=None,
+        self.board = Mock(data_dir=paths.DATA_DIR, lock=threading.RLock(), followups={}, _feishu_service=None, worktree_dispatch_lock=None,
                           _hook_policy_diagnostics=[],
                           sessions={self.sid: {'cwd': str(self.workspace), 'provider': 'antigravity'}})
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
@@ -83,7 +83,8 @@ class TeamTurnSandbox:
                 ):
                     self.assertTrue(engine._start_team(
                         SimpleNamespace(cancel=threading.Event(), job={'job_kind': 'reminder'}),
-                        self.sid, {'prompt': prompt}, prompt, 'schedule_watch_test',
+                        self.sid, prompt, 'schedule_watch_test',
+                        {'kind': 'async_watch', 'prompt': prompt}, prompt,
                     ))
             else:
                 orchestrator.start_team_turn(self.board, self.sid, prompt=prompt, worker_executor=worker, **options)
@@ -166,16 +167,38 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         self.check_public_default('3-1', '3-1')
         self.run_turn('这个字段有哪些取值？', ['3-1'])
 
-    def test_readonly_query_after_stop_follows_and_can_change_sticky_role(self):
+    def test_manual_followup_after_stop_follows_and_can_change_sticky_role(self):
         self.run_turn('@3-1 请解释接口。', ['3-1'])
         teams.update_team_state(self.sid, record_manual_stop=True, status='idle', last_turn_outcome='stopped')
-        for prompt, target in (('任务进展如何了？', '3-1'), ('@2-1 停在哪里了？', '2-1'), ('为什么停了？', '2-1')):
+        for index, (prompt, target) in enumerate((('任务进展如何了？', '3-1'), ('@2-1 停在哪里了？', '2-1'), ('为什么停了？', '2-1'))):
             with self.subTest(prompt=prompt):
-                replies = self.run_turn(prompt, [target], initial_role=target)
-                self.assertEqual(replies[0]['meta']['permission_mode'], 'read_only')
+                def executor(role, full_prompt, instruction):
+                    self.assertNotEqual(role['permission_mode'], 'read_only')
+                    self.assertFalse(self.state()['manual_stop_active'])
+                    notice = '上下文提示：上一轮曾被用户手动停止'
+                    self.assertEqual(notice in full_prompt, index == 0)
+                    return '已说明当前状态。', None
+
+                replies = self.run_turn(prompt, [target], initial_role=target, executor=executor)
+                self.assertNotEqual(replies[0]['meta']['permission_mode'], 'read_only')
                 self.assertFalse(replies[0]['meta']['is_intermediate'])
-                self.assertTrue(self.state()['manual_stop_active'])
+                self.assertFalse(self.state()['manual_stop_active'])
                 self.check_public_default(target, target)
+
+    def test_first_manual_followup_can_directly_target_a_non_controller(self):
+        teams.update_team_state(self.sid, record_manual_stop=True, status='stopped', last_turn_outcome='stopped')
+
+        def executor(role, full_prompt, instruction):
+            self.assertEqual(role['id'], '2-1')
+            self.assertNotEqual(role['permission_mode'], 'read_only')
+            self.assertFalse(self.state()['manual_stop_active'])
+            self.assertEqual(self.state()['post_stop_turn'], 'followup')
+            self.assertIn('上下文提示：上一轮曾被用户手动停止', full_prompt)
+            return '已说明停止原因。', None
+
+        self.run_turn('@2-1 为什么停了？', ['2-1'], initial_role='2-1', executor=executor)
+        self.assertIsNone(self.state()['post_stop_turn'])
+        self.check_public_default('2-1', '2-1')
 
     def test_internal_repair_keeps_sticky_role_and_uses_a_controller(self):
         for sticky, target in (('2-1', '2-2'), ('3-1', '3-1')):

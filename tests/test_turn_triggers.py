@@ -415,7 +415,6 @@ class TriggerTranscriptIntegrationTests(unittest.TestCase):
             patch.object(orch, '_run_dynamic_flow', return_value='completed') as run,
             patch.object(orch, '_notify_completed_turn_archive'),
             patch.object(orch, '_dispatch_next_team_followup'),
-            patch.object(orch, '_classify_post_stop_turn') as classify_post_stop,
             patch.object(teams, 'extract_user_acceptance_items') as extract,
         ):
             orch.start_team_turn(self.board, self.sid, prompt=prompt, request_id=rid, system_trigger=trigger)
@@ -431,8 +430,8 @@ class TriggerTranscriptIntegrationTests(unittest.TestCase):
             self.assertTrue(self.task['app_unread'])
             self.assertFalse(followup_outbox.has_request(self.sid, rid))
             extract.assert_not_called()
-            classify_post_stop.assert_not_called()
             self.assertTrue(state['manual_stop_active'])
+            self.assertIsNone(state['post_stop_turn'])
             result = transcripts.read_transcript(self.board, self.sid)
             self.assertEqual(result['messages'][-1], triggers.make_system_trigger_message(
                 trigger, timestamp=result['messages'][-1]['timestamp'], request_id=rid,
