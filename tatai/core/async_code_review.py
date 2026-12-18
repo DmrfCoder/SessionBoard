@@ -553,6 +553,13 @@ def schedule_async_code_review(
                     return
                 except Exception as exc:
                     last_error = str(exc)[:300]
+                    cand_model = candidate.get('model') or ''
+                    is_aiden_cand = (
+                        candidate.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER
+                        or app_server_bridge.parse_model_spec(cand_model)[0] == app_server_bridge.AIDEN_GW_PROVIDER
+                    )
+                    if is_aiden_cand and app_server_bridge.is_aiden_queue_or_quota_error(last_error):
+                        app_server_bridge.mark_aiden_model_cooldown(cand_model, reason=last_error[:160])
 
             duration_ms = round((time.monotonic() - started_mono) * 1000)
             with emit_lock:

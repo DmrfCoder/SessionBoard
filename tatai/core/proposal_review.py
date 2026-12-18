@@ -251,6 +251,21 @@ def normalize_proposal_review_result(raw) -> dict:
     }
 
 
+def _cooldown_failed_aiden_candidate(candidate, error_text):
+    if not isinstance(candidate, Mapping):
+        return
+    bridge = getattr(final_gate, 'app_server_bridge', None)
+    if bridge is None:
+        return
+    cand_model = candidate.get('model') or ''
+    is_aiden = (
+        candidate.get('model_provider') == getattr(bridge, 'AIDEN_GW_PROVIDER', 'aiden_gw')
+        or bridge.parse_model_spec(cand_model)[0] == getattr(bridge, 'AIDEN_GW_PROVIDER', 'aiden_gw')
+    )
+    if is_aiden and bridge.is_aiden_queue_or_quota_error(error_text):
+        bridge.mark_aiden_model_cooldown(cand_model, reason=str(error_text)[:160])
+
+
 def evaluate_proposal(
     target, cwd, *, turn_user_text, user_goal='', recent_user_turns=(), evidence_excerpts=(), draft='',
     timeout=PROPOSAL_REVIEW_TIMEOUT, stop_event=None, runner=None,
@@ -292,8 +307,10 @@ def evaluate_proposal(
             raise
         except (TimeoutError, subprocess.TimeoutExpired):
             last_error = '方案质检超时'
+            _cooldown_failed_aiden_candidate(candidate, last_error)
         except Exception as exc:
             last_error = f'{type(exc).__name__}: {exc}'[:300]
+            _cooldown_failed_aiden_candidate(candidate, str(exc))
 
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')

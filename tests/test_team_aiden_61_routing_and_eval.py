@@ -341,6 +341,50 @@ class AidenWorkerRuntimeFallbackTests(_IsolatedAidenTestCase):
         sys_entries = [e for e in teams.list_ledger_entries(root_sid) if e['entry_kind'] == 'system']
         self.assertFalse(any((e.get('meta') or {}).get('kind') == 'aiden_model_fallback' for e in sys_entries))
 
+    def test_aiden_403_model_unavailable_runtime_or_bridge_error_falls_back_to_official(self):
+        for exc_cls, suffix in (
+            (RuntimeError, 'rt'),
+            (app_server_bridge.BridgeError, 'br'),
+        ):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                app_server_bridge.clear_aiden_model_cooldowns()
+                root_sid = f'aiden-fb-403-{suffix}'
+                cfg = teams.validate_team_config(teams.tiered_dev_preset())
+                teams.enable_team_session(root_sid, cfg, virtual_root=True)
+                self.board.sessions[root_sid] = {
+                    'session_id': root_sid, 'provider': 'antigravity', 'cwd': str(self.workspace), 'status': 'running',
+                }
+                teams.append_ledger_entry(root_sid, 'user', '测试 403 模型不可用降级')
+                role = dict(
+                    next(r for r in teams.active_roles(cfg) if r['id'] == '1-2'),
+                    model='aiden_gw/gpt-6.1-sol',
+                    effort='medium',
+                    action_mode='ops',
+                    aiden_route_tier='aiden_primary',
+                )
+                seen_models = []
+
+                def fake_once(_board, _rsid, _cfg, step_role, _instr, **_opts):
+                    seen_models.append(step_role.get('model'))
+                    if step_role.get('model') == 'aiden_gw/gpt-6.1-sol':
+                        raise exc_cls(
+                            'Codex 执行失败：unexpected status 403 Forbidden: '
+                            'The requested model is currently unavailable for your account. Please try another model.'
+                        )
+                    return {'reply_meta': {'model': step_role.get('model')}, 'clean_reply': 'ok'}
+
+                with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://aiden.local'), \
+                     patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value=frozenset({'gpt-6.1-sol'})), \
+                     patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=44.38), \
+                     patch.object(team_orchestrator, '_execute_role_step_once', side_effect=fake_once):
+                    res = team_orchestrator._execute_role_step(
+                        self.board, root_sid, cfg, role, '核查任务状态', stop_event=Event(),
+                    )
+                self.assertEqual(seen_models, ['aiden_gw/gpt-6.1-sol', 'gpt-6.2-sol'])
+                self.assertEqual(res['reply_meta']['model'], 'gpt-6.2-sol')
+                self.assertTrue(app_server_bridge.is_aiden_model_in_cooldown('aiden_gw/gpt-6.1-sol'))
+                self.assertFalse(team_orchestrator.host_quota_exhausted('codex'))
+
 
 class CodexSessionProviderRotationTests(_IsolatedAidenTestCase):
     def _run_step_with_prev_model(self, root_sid: str, prev_model: str | None, next_model: str, new_wsid: str):

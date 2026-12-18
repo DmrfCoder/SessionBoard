@@ -290,6 +290,36 @@ class AidenErrorClassificationTests(unittest.TestCase):
             with self.subTest(msg=msg):
                 self.assertFalse(bridge_module.is_aiden_queue_or_quota_error(msg))
 
+    def test_accepts_any_non_local_aiden_unavailability_error(self):
+        universal_positives = [
+            "unexpected status 403 Forbidden: The requested model is currently unavailable for your account. Please try another model.",
+            "Codex 执行失败：unexpected status 401 Unauthorized",
+            "HTTP 404 Not Found: model_not_found",
+            "HTTP 460 Unknown Status Code: invalid_request_body",
+            "500 Internal Server Error",
+            "审查命令退出码 1",
+            "SSL: CERTIFICATE_VERIFY_FAILED",
+            "未知上游网关异常，请求被拒绝",
+        ]
+        for msg in universal_positives:
+            with self.subTest(msg=msg):
+                self.assertTrue(bridge_module.is_aiden_unavailable_error(msg))
+                self.assertTrue(bridge_module.is_aiden_queue_or_quota_error(msg))
+
+    def test_rejects_user_cancellation_errors(self):
+        for msg in ("协同任务已停止", "用户已停止当前任务", "已被用户取消"):
+            with self.subTest(msg=msg):
+                self.assertFalse(bridge_module.is_aiden_unavailable_error(msg))
+
+    def test_non_transient_403_model_unavailable_skips_retry(self):
+        msg = (
+            "unexpected status 403 Forbidden: The requested model is currently unavailable "
+            "for your account. Please try another model., url: http://127.0.0.1:24336/v1/responses"
+        )
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(msg, "httpConnectionFailed"))
+        self.assertFalse(bridge_module._is_transient_codex_turn_error("401 Unauthorized", "httpConnectionFailed"))
+        self.assertTrue(bridge_module._is_transient_codex_turn_error("503 Service Unavailable", "httpConnectionFailed"))
+
 
 class AppServerBridgeWireModelStrippingTests(unittest.TestCase):
     def _run_bridge_with_model(self, *, task_id=None, model="aiden_gw/gpt-6.1-sol", start_params=None, fork_on_resume=False):

@@ -264,7 +264,17 @@ _LOCAL_CODEX_BRIDGE_ERROR_RE = re.compile(
     r"|Codex\s*进程已退出"
     r"|Codex\s*App\s*Server\s*(?:已退出|连接已关闭|响应超时)"
     r"|等待\s*Codex\s*App\s*Server\s*响应超时"
-    r"|已在看板上(?:停止|拒绝)",
+    r"|已在看板上(?:停止|拒绝)"
+    r"|协同任务已停止|用户已停止|已被用户取消|拒绝了本次授权",
+    re.IGNORECASE,
+)
+# Pure Python programming/logic exceptions inside Tower itself are not Aiden
+# model/gateway unavailability signals.
+_INTERNAL_PYTHON_ERROR_RE = re.compile(
+    r"^\s*(?:SyntaxError|TypeError|NameError|KeyError|AttributeError"
+    r"|IndentationError|ImportError|ModuleNotFoundError|AssertionError"
+    r"|IndexError|ZeroDivisionError|UnboundLocalError)\s*:"
+    r"|^\s*ValueError\s*:\s*invalid\s+literal\b",
     re.IGNORECASE,
 )
 
@@ -763,16 +773,24 @@ def clear_aiden_model_cooldowns():
         _AIDEN_QUOTA_PCT_CACHE.clear()
 
 
-def is_aiden_queue_or_quota_error(error_text):
-    """Return True when `error_text` indicates gateway queue, rate-limit, quota, or availability failure."""
+def is_aiden_unavailable_error(error_text):
+    """Return True for any Aiden gateway/model failure except local bridge, cancel, or Python logic bugs."""
     if not error_text:
         return False
     text = error_text if isinstance(error_text, str) else str(error_text)
-    if not text.strip():
+    stripped = text.strip()
+    if not stripped:
         return False
-    if _LOCAL_CODEX_BRIDGE_ERROR_RE.search(text):
+    if _LOCAL_CODEX_BRIDGE_ERROR_RE.search(stripped):
         return False
-    return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(text))
+    if _INTERNAL_PYTHON_ERROR_RE.search(stripped):
+        return False
+    return True
+
+
+def is_aiden_queue_or_quota_error(error_text):
+    """Backward-compatible alias: any non-local Aiden failure triggers cooldown and fallback."""
+    return is_aiden_unavailable_error(error_text)
 
 
 def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
@@ -1057,8 +1075,22 @@ def _extract_turn_completed_error(params):
     return is_failed, err_msg, err_code
 
 
+_NON_TRANSIENT_CODEX_ERROR_RE = re.compile(
+    r"(?:\b(?:401|403|404)\b\s*(?:unauthorized|forbidden|not\s+found)?"
+    r"|currently\s+unavailable\s+for\s+your\s+account"
+    r"|please\s+try\s+another\s+model"
+    r"|model[\s_-]*not[\s_-]*found"
+    r"|permission[\s_-]*denied"
+    r"|invalid[\s_-]*api[\s_-]*key"
+    r"|unsupported[\s_-]*model)",
+    re.IGNORECASE,
+)
+
+
 def _is_transient_codex_turn_error(err_msg, err_code=""):
     """True when a Codex turn failed due to a transient routing/network/upstream error."""
+    if isinstance(err_msg, str) and _NON_TRANSIENT_CODEX_ERROR_RE.search(err_msg):
+        return False
     if isinstance(err_code, str) and err_code.strip().lower() in TRANSIENT_CODEX_ERROR_CODES:
         return True
     if isinstance(err_msg, str) and TRANSIENT_CODEX_ERROR_RE.search(err_msg):
