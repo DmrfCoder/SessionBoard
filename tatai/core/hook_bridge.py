@@ -742,7 +742,11 @@ def _policy_guard(board, key):
 
 
 def get_policy_diagnostics(board, *, session_id=None, root_session_id=None, clear=False) -> list[dict]:
-    """Return matching hook records. A session filter also matches CLI continuations."""
+    """Return matching records; legacy destructive drains consume blocking diagnostics only.
+
+    Preflight observations remain available to read-only diagnostic clients rather
+    than being rendered as repeated tool denials by the worker ledger consumer.
+    """
     with board.lock:
         records = getattr(board, '_hook_policy_diagnostics', ())
         if not records:
@@ -750,6 +754,9 @@ def get_policy_diagnostics(board, *, session_id=None, root_session_id=None, clea
         matches = []
         retained = deque(maxlen=_DIAGNOSTIC_LIMIT) if clear else None
         for record in records:
+            if clear and record.get('kind') == 'entry_preflight_fallback':
+                retained.append(record)
+                continue
             if (session_id is None or session_id in (record['session_id'], record['host_session_id'])) and (
                 root_session_id is None or root_session_id == record['root_session_id']
             ):
@@ -831,10 +838,10 @@ def _is_worktree_deploy_session(board, candidates) -> bool:
     return False
 
 
-def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id=None) -> bool:
+def entry_policy_preflight_reason(board, provider, session_id, *, root_session_id=None) -> str | None:
     """Check whether the worker's prompt-entry policy needs a retry before dispatch."""
     if _hook_bridge_disabled() or _is_worktree_deploy_session(board, (session_id, root_session_id)):
-        return False
+        return None
     extensions = [
         extension for extension in archive_bridge.hook_extensions()
         if extension.handles(_prompt_entry_event(provider))
@@ -850,9 +857,19 @@ def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id
         guards = getattr(board, '_hook_policy_guard', {})
         for extension in extensions:
             guard = guards.get((key, extension.id))
-            if guard is None or guard.entry_degraded or not guard.initial_prompt_entry_settled:
-                return True
-    return False
+            if guard is None:
+                return 'missing_guard'
+            if guard.entry_degraded:
+                return 'entry_degraded'
+            if not guard.initial_prompt_entry_settled:
+                return 'unsettled'
+    return None
+
+
+def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id=None) -> bool:
+    return entry_policy_preflight_reason(
+        board, provider, session_id, root_session_id=root_session_id,
+    ) is not None
 
 
 def _prompt_entry_event(provider):
@@ -869,6 +886,17 @@ def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id,
         'is_coordinator': bool(is_coordinator), 'archive_mode': archive_mode,
         'cwd': cwd, 'prompt': prompt, 'model': model,
     }
+    reason = entry_policy_preflight_reason(
+        board, provider, session_id, root_session_id=root_session_id,
+    ) or 'unsettled'
+    with board.lock:
+        _record_policy_diagnostic(board, None, {
+            'session_id': session_id, 'host_session_id': session_id,
+            'root_session_id': root_session_id, 'provider': provider,
+            'hook_event_name': probe_event['hook_event_name'],
+        }, kind='entry_preflight_fallback', reason=reason)
+    print(f'[hook-policy] WARNING: entry_preflight_fallback session_id={session_id!r} '
+          f'root_session_id={root_session_id!r} provider={provider} reason={reason}', file=sys.stderr)
     key = _session_key(probe_event)
     with board.lock:
         guards = getattr(board, '_hook_policy_guard', {})

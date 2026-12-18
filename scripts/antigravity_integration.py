@@ -443,6 +443,42 @@ def uninstall(data, cli=None, *, forget=False, home=None):
     return {'removed': removed, 'registration_kept': bool(registration) and not forget, 'data_preserved': str(data)}
 
 
+def sync_if_stale(data, source=None, cli=None, home=None):
+    """Refresh only an enabled own registration; never block runtime upgrades."""
+    try:
+        registration = read_registration(data)
+        if not registration or not registration.get('enabled'):
+            return {'ok': True, 'synced': False, 'reason': 'not_registered'}
+        if source is None:
+            source = Path(data) / 'runtime' / 'plugins' / PLUGIN
+        planned = plan(data, source=source)
+        resolved_cli = cli or try_cli_path()
+        target = _plugins_dir(home) / PLUGIN
+        installed_enabled = resolved_cli is None
+        if resolved_cli is not None:
+            for entry in plugins(resolved_cli, home=home):
+                if entry.get('name') == PLUGIN:
+                    path = entry.get('path')
+                    if not isinstance(path, str):
+                        raise AntigravityIntegrationError('Installed plugin has no verified path')
+                    target = Path(path)
+                    installed_enabled = entry.get('enabled') is not False
+                    break
+        if target.is_symlink() or (target.exists() and not _is_our_installed_dir(target)):
+            raise AntigravityIntegrationError('Refusing to replace a foreign Antigravity plugin')
+        if (registration.get('content_hash') == planned['content_hash']
+                and installed_enabled and target.is_dir()
+                and install.manifest_hash(install.file_manifest(target)) == planned['content_hash']):
+            return {'ok': True, 'synced': False, 'reason': 'up_to_date',
+                    'content_hash': planned['content_hash']}
+        report = apply(data, source=source, cli=resolved_cli, home=home)
+        return {'ok': True, 'synced': True, 'reason': 'updated', 'version': report['version'],
+                'content_hash': report['content_hash'],
+                'previous_content_hash': registration.get('content_hash')}
+    except Exception as exc:
+        return {'ok': False, 'synced': False, 'error': str(exc)[:500]}
+
+
 def reinstall_registered(data, home=None):
     """Restore the retained Antigravity selection after a backend (re)install."""
     try:

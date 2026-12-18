@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import sys
 import threading
 
 import cli_continuations
@@ -19,6 +20,7 @@ from tatai.core.hook_protocol import bounded_tool_response
 EVENTS = frozenset({'SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop'})
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 APP_DIRS = ('antigravity', 'antigravity-ide', 'antigravity-cli')
+TRANSCRIPT_NAMES = ('transcript_full.jsonl', 'transcript.jsonl')
 USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.DOTALL)
 STRIP_TAGS_RE = re.compile(r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>', re.DOTALL)
 ANNOTATION_TITLE_RE = re.compile(r'\btitle\s*:\s*"((?:[^"\\]|\\.)*)"')
@@ -54,18 +56,20 @@ def _protocol_user_input(raw_input):
     return request.group(1) if request else remainder
 
 
-def allowed_brain_roots(gemini_home=None):
+def _gemini_home(gemini_home):
     if gemini_home is None:
-        import sys
-        _agy_mod = sys.modules.get('antigravity_sessions')
-        gemini_home = getattr(_agy_mod, 'GEMINI_HOME', None)
-    base = Path(gemini_home) if gemini_home else (Path.home() / '.gemini')
+        gemini_home = getattr(sys.modules.get('antigravity_sessions'), 'GEMINI_HOME', None)
+    return Path(gemini_home) if gemini_home is not None else Path.home() / '.gemini'
+
+
+def allowed_brain_roots(gemini_home=None):
+    base = _gemini_home(gemini_home)
     roots = []
     for name in APP_DIRS:
         candidate = base / name / 'brain'
         try:
             roots.append(candidate.resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             roots.append(candidate)
     return roots
 
@@ -74,11 +78,7 @@ def annotation_info(native_id, gemini_home=None):
     """Read `(title, archived)` from Antigravity's `annotations/<uuid>.pbtxt` if present."""
     if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
         return None, False
-    if gemini_home is None:
-        import sys
-        _agy_mod = sys.modules.get('antigravity_sessions')
-        gemini_home = getattr(_agy_mod, 'GEMINI_HOME', None)
-    base = Path(gemini_home) if gemini_home else (Path.home() / '.gemini')
+    base = _gemini_home(gemini_home)
     found_title = None
     found_archived = False
     for name in APP_DIRS:
@@ -120,24 +120,65 @@ def annotation_info(native_id, gemini_home=None):
     return found_title, found_archived
 
 
-def is_isolated_or_ephemeral_transcript(raw, native_id, gemini_home=None):
-    """True when the Hook explicitly comes from an ephemeral or isolated non-default `--app-data-dir` run."""
-    if not isinstance(raw, dict) or 'transcriptPath' not in raw:
-        return False
-    if raw.get('launchId') or raw.get('cliRunner'):
-        return False
+def _matches_transcript_tail(path, native_id):
+    return (path.name in TRANSCRIPT_NAMES
+            and path.parts[-4:] == (native_id, '.system_generated', 'logs', path.name))
+
+
+def is_isolated_app_data_transcript(raw, native_id, gemini_home=None):
+    """A conversation transcript outside the default brain directories indicates a separate app data root."""
     value = raw.get('transcriptPath')
     if not isinstance(value, str) or not value.strip():
-        return True
+        return False
     try:
         resolved = Path(value).expanduser().resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
-    expected_tail = (native_id, '.system_generated', 'logs', resolved.name)
-    if resolved.name in {'transcript.jsonl', 'transcript_full.jsonl'} and resolved.parts[-4:] == expected_tail:
-        if not any(root in resolved.parents for root in allowed_brain_roots(gemini_home)):
-            return True
-    return False
+    return (_matches_transcript_tail(resolved, native_id)
+            and not any(root in resolved.parents for root in allowed_brain_roots(gemini_home)))
+
+
+def _persisted_host_file(home, relative_path):
+    try:
+        path = (home / relative_path).resolve()
+        if path.is_relative_to(home) and path.is_file():
+            return path
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _transcript_state(raw, native_id, gemini_home):
+    path = transcript_path(raw, native_id, gemini_home)
+    if path is not None:
+        return path, False, False
+    if is_isolated_app_data_transcript(raw, native_id, gemini_home):
+        return None, True, True
+    value = raw.get('transcriptPath')
+    if ('transcriptPath' not in raw or (isinstance(value, str) and value.strip())
+            or not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id)):
+        return None, False, False
+
+    home = _gemini_home(gemini_home).resolve()
+    logs = Path('brain') / native_id / '.system_generated' / 'logs'
+    for app in APP_DIRS:
+        for name in TRANSCRIPT_NAMES:
+            found = _persisted_host_file(home, Path(app) / logs / name)
+            if found is not None:
+                return str(found), False, False
+    if raw.get('launchId') or raw.get('cliRunner'):
+        return None, False, False
+    persisted = any(
+        _persisted_host_file(home, Path(app) / kind / f'{native_id}{suffix}') is not None
+        for app in APP_DIRS
+        for kind, suffix in (('conversations', '.pb'), ('annotations', '.pbtxt'))
+    )
+    return None, False, not persisted
+
+
+def is_isolated_or_ephemeral_transcript(raw, native_id, gemini_home=None):
+    """True for an explicit separate data root or an unpersisted Hook with an empty transcript path."""
+    return isinstance(raw, dict) and _transcript_state(raw, native_id, gemini_home)[2]
 
 
 def transcript_path(raw, native_id, gemini_home=None):
@@ -145,15 +186,11 @@ def transcript_path(raw, native_id, gemini_home=None):
     value = raw.get('transcriptPath')
     if not isinstance(value, str) or not value.strip():
         return None
-    expanded = Path(value).expanduser()
     try:
-        resolved = expanded.resolve()
-    except OSError:
+        resolved = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         return None
-    if resolved.name not in {'transcript.jsonl', 'transcript_full.jsonl'}:
-        return None
-    expected_tail = (native_id, '.system_generated', 'logs', resolved.name)
-    if resolved.parts[-4:] != expected_tail:
+    if not _matches_transcript_tail(resolved, native_id):
         return None
     if not any(root in resolved.parents for root in allowed_brain_roots(gemini_home)):
         return None
@@ -217,7 +254,7 @@ def normalize(raw, *, gemini_home=None):
     )
     ann_title, ann_archived = annotation_info(native, gemini_home)
     prompt = clean_user_input(raw.get('lastUserInput'))
-    transcript = transcript_path(raw, native, gemini_home)
+    transcript, isolated_foreign_root, isolated_background = _transcript_state(raw, native, gemini_home)
     last_assistant = _text(raw.get('lastAssistantMessage'), 16000)
     if name == 'Stop' and fully_idle and not error and not last_assistant and transcript:
         from antigravity_sessions import latest_final_answer_step
@@ -253,6 +290,7 @@ def normalize(raw, *, gemini_home=None):
         'launch_id': launch_id,
         'cli_runner': raw.get('cliRunner') is True,
         'root_session_id': root_sid,
-        'isolated_background': is_isolated_or_ephemeral_transcript(raw, native, gemini_home),
+        'isolated_foreign_root': isolated_foreign_root,
+        'isolated_background': isolated_background,
         'transcript_path': transcript,
     }

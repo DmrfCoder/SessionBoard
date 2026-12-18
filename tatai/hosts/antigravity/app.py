@@ -709,6 +709,9 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         info['session_id'] = sid
         if authoritative:
             info['bound_authoritative'] = True
+        excluded_sessions = getattr(board, 'excluded_sessions', None)
+        if excluded_sessions is not None:
+            excluded_sessions.discard(sid)
         existing = board.sessions.get(sid) or {}
         effective_cwd = root or existing.get('cwd')
         existing_title = existing.get('title')
