@@ -2440,7 +2440,7 @@ def _worker_waiting_on_human(board, worker_sid):
 def _extract_latest_assistant_reply(
     board, worker_sid, baseline_msg_count, *, flush_wait=3.0, final_only=False, with_cursor=False,
 ):
-    """Extract the latest assistant reply text from `worker_sid` added at or after `baseline_msg_count`.
+    """Extract the latest assistant reply, retaining final segments from the same turn.
 
     Reads the raw host transcript (avoiding recursion when `worker_sid == root_sid`), waits briefly
     for host disk flush if needed, and never recycles pre-turn baseline messages as the new reply.
@@ -2450,6 +2450,41 @@ def _extract_latest_assistant_reply(
 
     def result(text, index):
         return (text, baseline_msg_count + index + 1) if with_cursor else text
+
+    def collect_reply(messages, *, require_final_tail):
+        parts = []
+        cursor = -1
+        fallback = None
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if turn_triggers.is_turn_boundary_message(message) or message.get('kind') == 'compaction':
+                if not parts and fallback is None and not require_final_tail:
+                    # The bridge's last text may belong to the preceding turn.
+                    return '', -1
+                break
+            if message.get('role') != 'assistant':
+                continue
+            reply = (message.get('text') or '').strip()
+            if not is_final_answer(message):
+                if require_final_tail and not parts:
+                    return None
+                if reply and fallback is None:
+                    fallback = reply, index
+                continue
+            if not reply:
+                continue
+            explicit_final = message.get('phase') == 'final_answer'
+            has_wait = teams.WAIT_TAG_RE.search(reply) is not None
+            if cursor < 0:
+                if not explicit_final or has_wait:
+                    # Keep an active wait directive intact for the caller to handle.
+                    return reply, index
+                cursor = index
+            if explicit_final and not has_wait and (not parts or parts[-1] != reply):
+                parts.append(reply)
+        if parts:
+            return '\n\n'.join(reversed(parts)), cursor
+        return fallback
 
     deadline = time.monotonic() + max(0.0, float(flush_wait))
     new_msgs = []
@@ -2461,18 +2496,9 @@ def _extract_latest_assistant_reply(
             # Keep the last readable transcript for fallback if a flush interrupts reading.
             pass
 
-        # Only a reply after the latest user input, assistant activity or compaction is final now.
-        for index in range(len(new_msgs) - 1, -1, -1):
-            message = new_msgs[index]
-            role = message.get('role')
-            if role == 'assistant':
-                if not is_final_answer(message):
-                    break
-                reply = (message.get('text') or '').strip()
-                if reply:
-                    return result(reply, index)
-            elif role == 'user' or (role == 'system' and message.get('kind') == 'compaction'):
-                break
+        reply = collect_reply(new_msgs, require_final_tail=True)
+        if reply:
+            return result(*reply)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2482,18 +2508,9 @@ def _extract_latest_assistant_reply(
     if final_only:
         return result('', -1)
 
-    latest_assistant = None
-    for index in range(len(new_msgs) - 1, -1, -1):
-        message = new_msgs[index]
-        if message.get('role') != 'assistant':
-            continue
-        reply = (message.get('text') or '').strip()
-        if reply and is_final_answer(message):
-            return result(reply, index)
-        if reply and latest_assistant is None:
-            latest_assistant = reply, index
-    if latest_assistant:
-        return result(*latest_assistant)
+    reply = collect_reply(new_msgs, require_final_tail=False)
+    if reply is not None:
+        return result(*reply)
 
     with board.lock:
         fstate = board.followups.get(worker_sid) or {}

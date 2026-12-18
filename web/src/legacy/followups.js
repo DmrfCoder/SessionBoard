@@ -85,14 +85,28 @@ function outboxMessageTimeSec(value){
   return NaN
 }
 
+const protectedDiagnosticKinds=new Set(['checkpoint','design_confirm','l4_archive_blocked','probe_wait_start','probe_wait_done',
+  'stage_duration_notice','async_review_alert','stage_budget_bypassed','error','mode_divider','gate','user_confirmation','system_trigger']);
+
+function isTeamOrchestrationDiagnostic(item){
+  const meta=item?.team_meta;
+  const kind=meta?.kind||item?.kind;
+  if(protectedDiagnosticKinds.has(kind)||protectedDiagnosticKinds.has(item?.kind)||protectedDiagnosticKinds.has(meta?.event))return false;
+  return item?.role!=='user'&&(
+    ['hook_policy_diagnostic','readonly_host_failover'].includes(meta?.event)||
+    ['aiden_model_fallback','aiden_gemini_fallback','quota_fallback'].includes(kind));
+}
+
 function acceptedOutboxWasSuperseded(id,item,messages){
   if(!Array.isArray(messages)||!messages.length)return false;
   const baseline=Number.isInteger(item.baselineCount)?item.baselineCount:0;
+  const supersessionEvidence=message=>message&&!isTeamOrchestrationDiagnostic(message)&&
+    message.team_meta?.checkpoint_kind!=='service_restart'&&message.checkpoint_kind!=='service_restart';
   if(id===selected&&typeof followup!=='undefined'&&followup?.status==='completed'&&
-    followup.client_request_id===item.requestId&&messages.length>baseline)return true;
+    followup.client_request_id===item.requestId&&messages.slice(baseline).some(supersessionEvidence))return true;
   const itemSec=outboxMessageTimeSec(item.createdAt);
   return itemSec>=1e9&&messages.some(message=>{
-    if(!message)return false;
+    if(!supersessionEvidence(message))return false;
     const kind=message.team_meta?.kind||message.kind;
     const finalAnswer=message.role==='assistant'&&!message.is_intermediate&&!message.team_meta?.is_intermediate&&
       !String(kind||'').startsWith('probe_wait_')&&!String(message.kind||'').startsWith('probe_wait_')&&

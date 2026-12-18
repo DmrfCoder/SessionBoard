@@ -835,17 +835,20 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if isinstance(record, dict) and (
-            _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less)
-            or _is_system_restart_wakeup(record, last_reply_tool_less)
-        ):
-            _mark_prev_assistant_turn_end(messages, state)
-            last_reply_tool_less = False
-            pending_questions = None
-            in_scheduled_turn = True
         item = parse_line(record, pending_questions=pending_questions)
         if isinstance(record, dict):
             step_type = record.get('type')
+            if step_type == 'SYSTEM_MESSAGE' and item is None:
+                scheduled_wakeup = (
+                    _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less)
+                    or _is_system_restart_wakeup(record, last_reply_tool_less)
+                )
+                if scheduled_wakeup or (last_reply_tool_less and _is_background_task_wakeup(record)):
+                    _mark_prev_assistant_turn_end(messages, state)
+                    last_reply_tool_less = False
+                    pending_questions = None
+                    if scheduled_wakeup:
+                        in_scheduled_turn = True
             if include_compactions:
                 context, checkpoint = _observe_context(record, context, pending)
                 if checkpoint is not None:
@@ -938,7 +941,7 @@ def with_phases(messages, open_turn=False):
 
     Tool-only steps stay in commentary (collapsible process log). Formal replies
     calling `ask_question`, preceding a tool-only `ask_question`, promising a
-    question card, ending a turn before a scheduled wakeup, before the next user
+    question card, ending a turn before a background wakeup, before the next user
     message, or at turn completion are marked `final_answer`.
     """
     result = []
@@ -1350,6 +1353,27 @@ def _is_system_restart_wakeup(record, last_reply_tool_less):
         SYSTEM_RESTART_NOTICE_RE.match(block.group(1).strip())
         for block in SYSTEM_WRAPPER_RE.finditer(content)
     )
+
+
+def _is_background_task_wakeup(record):
+    """Recognize host task notifications that wake the model within the current turn."""
+    raw = record.get('content')
+    if (not isinstance(raw, str) or _is_auto_nudge_content(raw)
+            or record.get('source') in {'USER', 'USER_EXPLICIT'}):
+        return False
+    blocks = [match[1].strip() for match in SYSTEM_WRAPPER_RE.finditer(raw)] or [raw.strip()]
+    for block in blocks:
+        header = TASK_MSG_HEADER_RE.match(block)
+        body = block[header.end():].lstrip() if header else block
+        task_ref = TASK_MSG_ID_RE.match(body)
+        if task_ref:
+            if TASK_TERMINAL_RE.match(body[task_ref.end():]):
+                return True
+        elif header and body and not TASK_HEARTBEAT_RE.match(body):
+            return True
+        elif body.lower().startswith('background command ') and TASK_TERMINAL_RE.match(body):
+            return True
+    return False
 
 
 def _killed_task_ids(tool_calls):

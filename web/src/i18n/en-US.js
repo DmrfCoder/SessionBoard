@@ -201,6 +201,12 @@ export const EN_US = {
     systemTriggerRaw: 'Raw state data',
     systemTriggerCopyRaw: 'Copy raw state data',
     systemTriggerPending: 'Pending',
+    autonomousCycleTitle: 'Autonomous progress',
+    autonomousCycleCount: 'Earlier rounds · {count}',
+    autonomousCycleDeploy: 'Deployments · {count}',
+    autonomousCycleWatch: 'Watch wakeups · {count}',
+    autonomousCycleSchedule: 'Scheduled runs · {count}',
+    autonomousCycleRework: 'Rework · {count}',
   },
   codeBlock: {
     htmlVisualTitle: 'Interactive HTML diagram',

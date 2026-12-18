@@ -134,11 +134,23 @@ function collectText(node) {
   return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
 }
 
-test('probe system events do not supersede an accepted progress followup', () => {
+const orchestrationDiagnostics = [
+  {event:'hook_policy_diagnostic'}, {event:'readonly_host_failover'},
+  {kind:'aiden_model_fallback'}, {kind:'aiden_gemini_fallback'}, {kind:'quota_fallback'},
+];
+
+test('probe and diagnostic events do not supersede an accepted progress followup', () => {
   const scope = vm.createContext({selected: 'probe-followup'});
   vm.runInContext(legacy('followups.js'), scope);
   const accepted = {createdAt: 1797000000, baselineCount: 0, requestId: 'progress-query'};
   const later = {role: 'assistant', phase: 'final_answer', timestamp: accepted.createdAt + 2};
+  for (const team_meta of orchestrationDiagnostics) {
+    const diagnostic = {...later, team_meta};
+    assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted, [diagnostic]), false);
+    scope.followup={status:'completed',client_request_id:accepted.requestId};
+    assert.equal(scope.acceptedOutboxWasSuperseded('probe-followup', accepted, [diagnostic]), false);
+    scope.followup=null;
+  }
   for (const kind of ['probe_wait_start', 'probe_wait_done', 'probe_wait_rejected']) {
     for (const role of ['system', 'assistant']) {
       for (const metadata of [{team_meta: {kind}}, {kind}, {kind, team_meta: {kind: 'role_reply'}}]) {
@@ -2888,7 +2900,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
       setTimeout: () => 1,
       clearTimeout() {},
     });
-    vm.runInContext(legacy('usage.js', 'teams.js', 'messages.js', 'conversation.js', 'ui-polish.js'), foldScope);
+    vm.runInContext(legacy('usage.js', 'teams.js', 'messages.js', 'conversation.js', 'followups.js', 'ui-polish.js'), foldScope);
     foldScope.renderTeamFlowBar = () => {};
     const user = {role: 'user', text: '请验收'};
     const event = (kind, meta) => ({role: 'assistant', phase: 'final_answer', text: kind, team_meta: {kind, ...meta}});
@@ -2911,6 +2923,33 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.deepEqual(body.children, [at(1), at(2), at(3), at(4), at(5)]);
     assert.ok(at(3).classList.contains('team-plan-card'));
     assert.doesNotMatch(at(6).className, /\bprocess\b/);
+
+    const restart=event('checkpoint',{checkpoint_kind:'service_restart',checkpoint_id:'restart'});
+    const diagnostics=orchestrationDiagnostics.map(meta=>event('system',meta));
+    const protectedEvents=[
+      event('system',{event:'l4_archive_blocked'}),event('probe_wait_start'),event('probe_wait_done'),
+    ];
+    render([user,restart]);
+    assert.equal(at(1).hidden,true);
+    assert.equal(collectByClass(messages,'team-orchestration-group').length,0);
+    task.team.status='running';
+    render([user,handoff,restart,...diagnostics,step]);
+    const [diagnosticGroup]=collectByClass(messages,'team-orchestration-group');
+    assert.equal(diagnosticGroup.dataset.running,'1');
+    assert.match(collectText(diagnosticGroup.children[0]),/7 项/);
+    assert.deepEqual(diagnosticGroup.children[1].children,[1,2,3,4,5,6,7,8].map(at));
+    assert.equal(foldScope.hasTeamFinalReplyAfter(diagnostics.map(item=>({items:[item]})),0),false);
+    task.team.status='paused_checkpoint';
+    task.team.checkpoint={kind:'service_restart',checkpoint_id:'restart'};
+    render([user,handoff,restart,...protectedEvents,step]);
+    for(const index of [2,3,4,5])assert.equal(at(index).parentNode,messages);
+    assert.equal(at(2).hidden,false);
+    task.team.status='idle';
+    delete task.team.checkpoint;
+    vm.runInContext('foldExpandedByKey.clear()',foldScope);
+    render([user,handoff,step,plan,gate('PASS'),gate('REJECT'),final]);
+    [group]=collectByClass(messages,'team-orchestration-group');
+    [summary,body]=group.children;
 
     const protectedItems = [
       event('checkpoint', {is_intermediate: true}), gate('FUSE_WARNING'), gate('ACCEPTED'), gate('ERROR'), gate('NEEDS_REVIEW'),
