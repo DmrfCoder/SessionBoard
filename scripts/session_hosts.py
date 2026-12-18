@@ -109,6 +109,8 @@ def _check_safe_db_file(path):
 
 
 _read_cache_lock = threading.Lock()
+_owner_load_lock = threading.Lock()
+_observed_load_lock = threading.Lock()
 _write_gen = 0
 _owner_cache = {'fp': None, 'by_sid': {}}
 _pending_native_cache = {'fp': None, 'rows': []}
@@ -242,20 +244,36 @@ def _owner_map():
         fp = (str(path), _db_and_wal_signature(path), _write_gen)
         if _owner_cache['fp'] == fp:
             return _owner_cache['by_sid']
-    by_sid = {}
-    try:
-        with closing(_read_connection(path, mode='rw')) as db:
-            for row in db.execute('SELECT * FROM session_hosts').fetchall():
-                item = dict(row)
-                by_sid[item['session_id']] = item
-    except sqlite3.OperationalError as exc:
-        if 'no such table' not in str(exc).lower():
-            raise
-    with _read_cache_lock:
-        if _write_gen == fp[2]:
-            _owner_cache['fp'] = (str(path), _db_and_wal_signature(path), fp[2])
-            _owner_cache['by_sid'] = by_sid
-    return by_sid
+    with _owner_load_lock:
+        with _read_cache_lock:
+            fp = (str(path), _db_and_wal_signature(path), _write_gen)
+            if _owner_cache['fp'] == fp:
+                return _owner_cache['by_sid']
+        by_sid = {}
+        try:
+            with closing(_read_connection(path, mode='rw')) as db:
+                cursor = db.cursor()
+                cursor.row_factory = None
+                for sid, provider, native_id, cwd, updated_at in cursor.execute(
+                    'SELECT session_id, provider, native_session_id, cwd, updated_at FROM session_hosts'
+                ):
+                    by_sid[sid] = {
+                        'session_id': sid,
+                        'provider': provider,
+                        'native_session_id': native_id,
+                        'cwd': cwd,
+                        'updated_at': updated_at,
+                    }
+        except sqlite3.OperationalError as exc:
+            if 'no such table' not in str(exc).lower():
+                raise
+        with _read_cache_lock:
+            if _write_gen == fp[2]:
+                end_sig = _db_and_wal_signature(path)
+                if end_sig == fp[1]:
+                    _owner_cache['fp'] = (str(path), end_sig, fp[2])
+                    _owner_cache['by_sid'] = by_sid
+        return by_sid
 
 
 def owner(session_id):
@@ -280,46 +298,53 @@ def observed_sessions(include_prompt=True):
         if slot['fp'] == fp:
             return [dict(row) for row in slot['rows']]
 
-    cols = 'h.session_id,h.provider,h.native_session_id,h.cwd,h.updated_at,t.turn_id,t.open'
-    if prompt_flag:
-        cols += ',t.prompt'
-    sql = f'SELECT {cols} FROM session_hosts h LEFT JOIN trae_turns t ON t.session_id=h.session_id'
+    with _observed_load_lock:
+        with _read_cache_lock:
+            fp = (str(path), _db_and_wal_signature(path), _write_gen, prompt_flag)
+            slot = _observed_cache[prompt_flag]
+            if slot['fp'] == fp:
+                return [dict(row) for row in slot['rows']]
 
-    def read_database(mode):
-        with closing(_read_connection(path, mode=mode)) as db:
-            rows = db.execute(sql).fetchall()
-            if prompt_flag:
-                items = [dict(row) for row in rows]
-            else:
-                items = [{**dict(row), 'prompt': None} for row in rows]
-            items.sort(key=lambda r: (0, 0) if r.get('updated_at') is None else (1, r['updated_at']))
-            return items
+        cols = 'h.session_id,h.provider,h.native_session_id,h.cwd,h.updated_at,t.turn_id,t.open'
+        if prompt_flag:
+            cols += ',t.prompt'
+        sql = f'SELECT {cols} FROM session_hosts h LEFT JOIN trae_turns t ON t.session_id=h.session_id'
 
-    try:
-        items = read_database('ro')
-    except sqlite3.OperationalError as exc:
-        # Some SQLite/WAL builds accept the URI connection but defer CANTOPEN
-        # until SELECT. Retry only that known opening failure, with SQL writes
-        # prohibited immediately; never call this module's schema initializer.
-        if 'unable to open database file' not in str(exc).lower():
-            raise
-        if not path.is_file():
-            raise sqlite3.OperationalError('Session host DB disappeared during the read') from exc
+        def read_database(mode):
+            with closing(_read_connection(path, mode=mode)) as db:
+                rows = db.execute(sql).fetchall()
+                if prompt_flag:
+                    items = [dict(row) for row in rows]
+                else:
+                    items = [{**dict(row), 'prompt': None} for row in rows]
+                items.sort(key=lambda r: (0, 0) if r.get('updated_at') is None else (1, r['updated_at']))
+                return items
+
         try:
-            items = read_database('rw')
-        except sqlite3.OperationalError as retry_error:
-            if 'unable to open database file' not in str(retry_error).lower():
+            items = read_database('ro')
+        except sqlite3.OperationalError as exc:
+            # Some SQLite/WAL builds accept the URI connection but defer CANTOPEN
+            # until SELECT. Retry only that known opening failure, with SQL writes
+            # prohibited immediately; never call this module's schema initializer.
+            if 'unable to open database file' not in str(exc).lower():
                 raise
-            items = read_database('immutable')
+            if not path.is_file():
+                raise sqlite3.OperationalError('Session host DB disappeared during the read') from exc
+            try:
+                items = read_database('rw')
+            except sqlite3.OperationalError as retry_error:
+                if 'unable to open database file' not in str(retry_error).lower():
+                    raise
+                items = read_database('immutable')
 
-    with _read_cache_lock:
-        if _write_gen == fp[2]:
-            end_sig = _db_and_wal_signature(path)
-            if end_sig == fp[1]:
-                slot = _observed_cache[prompt_flag]
-                slot['fp'] = (str(path), end_sig, fp[2], prompt_flag)
-                slot['rows'] = items
-    return [dict(row) for row in items]
+        with _read_cache_lock:
+            if _write_gen == fp[2]:
+                end_sig = _db_and_wal_signature(path)
+                if end_sig == fp[1]:
+                    slot = _observed_cache[prompt_flag]
+                    slot['fp'] = (str(path), end_sig, fp[2], prompt_flag)
+                    slot['rows'] = items
+        return [dict(row) for row in items]
 
 
 def register(provider, native_id, cwd=None):

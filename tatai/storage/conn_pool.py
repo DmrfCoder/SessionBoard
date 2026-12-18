@@ -19,7 +19,7 @@ SHRINK_INTERVAL_S = 30.0
 _EVICTED_TTL = 0
 _EVICTED_CAP = 0
 _LOCAL = threading.local()
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _POOLS = WeakSet()
 _FATAL_ERRORS = {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_IOERR,
                  sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_INTERNAL, sqlite3.SQLITE_PROTOCOL}
@@ -70,10 +70,19 @@ class _ThreadPool:
         self.opening = set()
         self.closing = set()
 
-    def __del__(self):
+    def __del__(self, _lock=_LOCK, _close_fn=_close):
         # The thread-local reference goes away when its owner thread exits.
-        for entry in self.idle.values():
-            _close(entry.conn)
+        # Detach under _LOCK so concurrent eviction in other threads cannot
+        # mutate self.idle while we iterate.
+        if _lock is not None:
+            with _lock:
+                entries = list(self.idle.values())
+                self.idle.clear()
+        else:
+            entries = list(self.idle.values())
+            self.idle.clear()
+        for entry in entries:
+            _close_fn(entry.conn)
 
 
 class _Entry:
@@ -268,18 +277,20 @@ def _evict_idle_locked(now):
     for pool in list(_POOLS):
         for key, entry in list(pool.idle.items()):
             if now - entry.last_used_at >= IDLE_TTL_SECONDS:
-                pool.idle.pop(key)
-                pool.closing.add(entry)
-                to_close.append((pool, entry))
-                _EVICTED_TTL += 1
+                popped = pool.idle.pop(key, None)
+                if popped is not None:
+                    pool.closing.add(popped)
+                    to_close.append((pool, popped))
+                    _EVICTED_TTL += 1
             else:
                 idle.append((entry.last_used_at, pool, entry))
     idle.sort(key=lambda item: item[0])
     for _, pool, entry in idle[:max(0, len(idle) - MAX_TOTAL_IDLE_CONNECTIONS)]:
-        pool.idle.pop(entry.key)
-        pool.closing.add(entry)
-        to_close.append((pool, entry))
-        _EVICTED_CAP += 1
+        popped = pool.idle.pop(entry.key, None)
+        if popped is not None:
+            pool.closing.add(popped)
+            to_close.append((pool, popped))
+            _EVICTED_CAP += 1
     return to_close
 
 

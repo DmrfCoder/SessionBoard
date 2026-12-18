@@ -487,6 +487,185 @@ class HookLockDecouplingTests(unittest.TestCase):
         for label, depth in lock_depths_during_io:
             self.assertEqual(depth, 0, f'{label} ran while holding board.lock (depth={depth})')
 
+    def test_antigravity_hook_never_calls_teams_sqlite_while_holding_board_lock(self):
+        from tatai.web.handlers import antigravity as agy_handlers_mod
+        from tatai.web.handlers.antigravity import AntigravityHandlers
+
+        lock = _TrackingRLock()
+        sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        root_team = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        launch_id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+        server = SimpleNamespace(
+            lock=lock,
+            sessions={
+                sid: {
+                    'session_id': sid,
+                    'provider': 'antigravity',
+                    'title': 'Worker Test',
+                    'cwd': '/tmp/repo',
+                    'created_at': 1000.0,
+                    'updated_at': 1000.0,
+                    'status': 'running',
+                },
+            },
+            excluded_sessions=set(),
+            followups={},
+            events=Mock(),
+            antigravity_transcripts={},
+            antigravity_launches={
+                launch_id: {
+                    'launch_id': launch_id,
+                    'is_team_worker': True,
+                    'team_root_session_id': root_team,
+                    'team_role_id': 'dev',
+                    'cwd': '/tmp/repo',
+                },
+            },
+            _pending_observed_deletions=set(),
+        )
+        sent = []
+        handler = AntigravityHandlers.__new__(AntigravityHandlers)
+        handler.server = server
+        handler.headers = {'X-Board-Token': 'tok'}
+        handler.send_json = lambda code, body: sent.append((code, body))
+        handler.read_plugin_json = lambda: {
+            'hookEventName': 'PreInvocation',
+            'conversationId': sid,
+            'cwd': '/tmp/repo',
+            'launchId': launch_id,
+        }
+
+        depths = []
+
+        def track(label, rv=None):
+            def _fn(*_a, **_kw):
+                depths.append((label, server.lock.depth))
+                return rv
+            return _fn
+
+        with patch.object(agy_handlers_mod, 'bound_worktree', return_value=None), \
+             patch.object(agy_handlers_mod, 'persist_observed', side_effect=track('persist')), \
+             patch.object(agy_handlers_mod, 'observe_main_deploy_hook'), \
+             patch.object(agy_handlers_mod.session_hosts, 'register', return_value=sid), \
+             patch.object(agy_handlers_mod.hook_bridge, 'request_policy', return_value={}), \
+             patch.object(agy_handlers_mod._teams, 'root_for_worker_session', side_effect=track('root_for_worker', root_team)), \
+             patch.object(agy_handlers_mod._teams, 'get_team_session', side_effect=track('get_team_session', {'workers': {}})), \
+             patch.object(agy_handlers_mod._teams, 'record_worker_history', side_effect=track('record_worker_history', True)), \
+             patch.object(agy_handlers_mod._teams, 'consume_worker_delta_for_desktop_hook', side_effect=track('consume_worker_delta', None)), \
+             patch.object(agy_handlers_mod.cli_continuations, 'consume_unsynced_for_app', side_effect=track('consume_unsynced', None)):
+            handler.handle_antigravity_hook()
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], 200)
+        self.assertEqual(lock.depth, 0)
+        called_labels = {label for label, _ in depths}
+        self.assertIn('root_for_worker', called_labels)
+        self.assertIn('record_worker_history', called_labels)
+        self.assertIn('consume_unsynced', called_labels)
+        for label, depth in depths:
+            self.assertEqual(depth, 0, f'{label} ran while holding board.lock (depth={depth})')
+
+    def test_record_worker_history_is_idempotent_without_sessions_rev_churn(self):
+        import tempfile
+        from pathlib import Path
+        from tatai.core import teams
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            root = '11111111-1111-4111-8111-111111111111'
+            worker = '22222222-2222-4222-8222-222222222222'
+            self.assertTrue(
+                teams.record_worker_history(
+                    root, worker, role_id='dev', provider='antigravity',
+                    native_session_id=worker, data_dir=data,
+                )
+            )
+            conn = teams._open_db(data, write=False)
+            try:
+                rev1 = teams._sessions_revision(conn)
+            finally:
+                conn.close()
+            # Repeated calls with identical metadata must not write or bump __sessions_rev__.
+            for _ in range(5):
+                self.assertTrue(
+                    teams.record_worker_history(
+                        root, worker, role_id='dev', provider='antigravity',
+                        native_session_id=worker, data_dir=data,
+                    )
+                )
+            # Also verify cold-cache DB check skips write after _invalidate_cache().
+            teams._invalidate_cache()
+            self.assertTrue(
+                teams.record_worker_history(
+                    root, worker, role_id='dev', provider='antigravity',
+                    native_session_id=worker, data_dir=data,
+                )
+            )
+            conn = teams._open_db(data, write=False)
+            try:
+                rev2 = teams._sessions_revision(conn)
+            finally:
+                conn.close()
+            self.assertEqual(rev1, rev2)
+
+    def test_session_hosts_owner_map_single_flight_deduplicates_concurrent_reloads(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        import session_hosts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'session-hosts.sqlite3'
+            orig_db = session_hosts.DB
+            try:
+                session_hosts.DB = db_path
+                session_hosts._bump_read_cache()
+                sid = session_hosts.register('antigravity', '33333333-3333-4333-8333-333333333333', '/tmp/repo')
+                session_hosts._bump_read_cache()
+
+                opens = 0
+                opens_lock = threading.Lock()
+                orig_read_conn = session_hosts._read_connection
+                entered = threading.Event()
+                release = threading.Event()
+
+                def slow_read_conn(*args, **kwargs):
+                    nonlocal opens
+                    with opens_lock:
+                        opens += 1
+                    entered.set()
+                    release.wait(timeout=2.0)
+                    return orig_read_conn(*args, **kwargs)
+
+                results = []
+                errors = []
+                threads = []
+                with patch.object(session_hosts, '_read_connection', side_effect=slow_read_conn):
+                    def worker():
+                        try:
+                            results.append(session_hosts.owner(sid))
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    for _ in range(12):
+                        t = threading.Thread(target=worker)
+                        t.start()
+                        threads.append(t)
+                    self.assertTrue(entered.wait(timeout=2.0))
+                    # Give other threads time to queue on the single-flight lock.
+                    time.sleep(0.05)
+                    release.set()
+                    for t in threads:
+                        t.join(timeout=5.0)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 12)
+                self.assertEqual(opens, 1, f'expected 1 single-flight reload, got {opens}')
+                self.assertTrue(all(r['provider'] == 'antigravity' for r in results))
+            finally:
+                session_hosts.DB = orig_db
+                session_hosts._bump_read_cache()
+
 
 if __name__ == '__main__':
     unittest.main()

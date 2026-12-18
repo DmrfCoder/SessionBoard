@@ -204,3 +204,43 @@ class SQLiteConnectionPoolTests(unittest.TestCase):
             conn.execute('PRAGMA query_only=OFF')
         with db.open_db(self.root, readonly=True) as conn:
             self.assertEqual(conn.execute('PRAGMA query_only').fetchone()[0], 1)
+
+    def test_thread_pool_del_is_safe_under_concurrent_eviction(self):
+        import time
+        from tatai.storage import conn_pool
+
+        errors = []
+        stop = threading.Event()
+        db_file = self.root / 'concurrent-del.sqlite3'
+        with closing(self.borrow(db_file)):
+            pass
+
+        def evictor():
+            while not stop.is_set():
+                try:
+                    with conn_pool._LOCK:
+                        evicted = conn_pool._evict_idle_locked(time.monotonic() + conn_pool.IDLE_TTL_SECONDS + 1.0)
+                    conn_pool._close_entries(evicted)
+                except Exception as exc:
+                    errors.append(exc)
+
+        evict_thread = threading.Thread(target=evictor)
+        evict_thread.start()
+        try:
+            workers = []
+            for _ in range(20):
+                def run():
+                    try:
+                        with closing(self.borrow(db_file)) as conn:
+                            conn.execute('SELECT 1').fetchone()
+                    except Exception as exc:
+                        errors.append(exc)
+                t = threading.Thread(target=run)
+                t.start()
+                workers.append(t)
+            for t in workers:
+                t.join(timeout=5.0)
+        finally:
+            stop.set()
+            evict_thread.join(timeout=5.0)
+        self.assertEqual(errors, [])

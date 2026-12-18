@@ -1437,16 +1437,23 @@ class AntigravityHandlers:
         if explicit_mode is not None:
             return None
 
-        bound_team_root = None
-        for cand in candidates:
-            bound_team_root = _teams.root_for_worker_session(cand)
-            if bound_team_root:
-                break
-        if not bound_team_root:
-            return None
-        bound_team = _teams.get_team_session(bound_team_root) or {}
-        if not isinstance(bound_team, dict):
-            return None
+        prefetched_bound = event.get('_prefetched_bound_team')
+        if (isinstance(prefetched_bound, tuple) and len(prefetched_bound) == 3
+                and candidate_set <= prefetched_bound[0]):
+            bound_team_root, bound_team = prefetched_bound[1], prefetched_bound[2]
+            if not bound_team_root or not isinstance(bound_team, dict):
+                return None
+        else:
+            bound_team_root = None
+            for cand in candidates:
+                bound_team_root = _teams.root_for_worker_session(cand)
+                if bound_team_root:
+                    break
+            if not bound_team_root:
+                return None
+            bound_team = _teams.get_team_session(bound_team_root) or {}
+            if not isinstance(bound_team, dict):
+                return None
 
         active_roles = (bound_team.get('state') or {}).get('active_roles')
         if active_roles is None:
@@ -1645,9 +1652,16 @@ class AntigravityHandlers:
                 if record:
                     event['worktree_cwd'] = record['worktree_path']
             # Worker history can precede the binding during cold start.
+            # Resolve team lookups before entering board.lock so hooks never
+            # acquire teams._lock or touch SQLite while holding board.lock.
             bound_in_team_workers = False
+            sid_team_root = _teams.root_for_worker_session(sid)
+            event['_prefetched_team_root'] = sid_team_root
             if not is_post_heartbeat:
-                bound_team_root = _teams.root_for_worker_session(sid) or _teams.root_for_worker_session(root_sid)
+                bound_team_root = sid_team_root or (
+                    None if root_sid == sid else _teams.root_for_worker_session(root_sid)
+                )
+                bound_team = None
                 if bound_team_root:
                     bound_team = _teams.get_team_session(bound_team_root) or {}
                     worker_sids = {
@@ -1656,6 +1670,10 @@ class AntigravityHandlers:
                         if isinstance(worker, dict)
                     }
                     bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
+                prefetched_cands = frozenset(
+                    c for c in (sid, root_sid, event.get('root_session_id')) if isinstance(c, str) and c
+                )
+                event['_prefetched_bound_team'] = (prefetched_cands, bound_team_root, bound_team)
             delegation = None
             with self.server.lock:
                 _correlate_antigravity_app_input(self.server, event, root_sid)
@@ -1773,6 +1791,7 @@ class AntigravityHandlers:
                     ))
                     pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
                     soft_question = pretool_block and not policy.get('enforced') and questions
+                    event['_defer_decide_io'] = True
                     waiting_non_terminal = self._antigravity_waiting_non_terminal(event)
                     with self.server.lock:
                         if pretool_block and not soft_question:
@@ -1782,8 +1801,6 @@ class AntigravityHandlers:
                         if event.get('board_stopped'):
                             policy = {}
                             policy_block = False
-                        if wait is None:
-                            output = hook_bridge.merge_output(event, output, policy)
                         if policy_block and event['hook_event_name'] == 'Stop':
                             continuing = True
                         post_io = self._record_antigravity_activity_locked(
@@ -1799,6 +1816,20 @@ class AntigravityHandlers:
                             and event.get('fully_idle', True)
                             and root_sid in pending_cli_followups(self.server)
                         )
+                    pending_wh = event.pop('_pending_worker_history', None)
+                    if pending_wh is not None:
+                        _teams.record_worker_history(
+                            pending_wh[0],
+                            pending_wh[1],
+                            role_id=pending_wh[2],
+                            provider=pending_wh[3],
+                            native_session_id=pending_wh[4],
+                        )
+                    pending_pre = event.pop('_pending_preinvocation_inject', None)
+                    if pending_pre is not None:
+                        output = self._resolve_preinvocation_injection(event, *pending_pre)
+                    if wait is None:
+                        output = hook_bridge.merge_output(event, output, policy)
             finally:
                 if reservation is not None:
                     inflight.release(root_sid, reservation)
@@ -1850,6 +1881,33 @@ class AntigravityHandlers:
             event['_persist_excluded'] = True
         self.server.followups.pop(sid, None)
         event['subagent'] = True
+
+    def _resolve_preinvocation_injection(self, event, sid, root_sid, cli_runner):
+        """Consume pending CLI/team deltas and goal-anchor injections outside board.lock."""
+        delta = None
+        if not cli_runner:
+            delta = cli_continuations.consume_unsynced_for_app(root_sid)
+            if not delta:
+                from tatai.core import teams
+                delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
+        native_id = event.get('native_session_id')
+        path = event.get('goal_transcript') or antigravity_sessions.find_transcript(
+            native_id, event.get('transcript_path'),
+        )
+        anchor = None
+        if path:
+            anchor = goal_anchor.consume_compaction_reinjection(
+                paths.DATA_DIR, sid, path, recovery=event.get('goal_recovery'),
+                archive_step=event.get('goal_archive_step'), checklist_session_id=root_sid,
+            )
+            if anchor is None:
+                anchor = goal_anchor.consume_high_watermark_prompt(paths.DATA_DIR, sid, path)
+        contexts = [value for value in (anchor, delta) if value and value['system_message']]
+        if contexts:
+            # Antigravity's protobuf scrubber panics on systemMessage.metadata.
+            message = '\n\n'.join(value['system_message'] for value in contexts)
+            return {'injectSteps': [{'systemMessage': {'systemMessage': message}}]}
+        return {}
 
     def antigravity_decide(self, event):
         """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""
@@ -1921,7 +1979,11 @@ class AntigravityHandlers:
                 )
             return (default_out, None, False, None)
         from tatai.core import teams as _teams
-        team_root = _teams.root_for_worker_session(sid)
+        team_root = (
+            event['_prefetched_team_root']
+            if '_prefetched_team_root' in event
+            else _teams.root_for_worker_session(sid)
+        )
         if (
             team_root
             and team_root != sid
@@ -1943,13 +2005,23 @@ class AntigravityHandlers:
             if launch_entry.get('is_team_worker'):
                 l_root = launch_entry.get('team_root_session_id')
                 if l_root and l_root != sid:
-                    _teams.record_worker_history(
+                    wh_args = (
                         l_root,
                         sid,
-                        role_id=launch_entry.get('team_role_id'),
-                        provider='antigravity',
-                        native_session_id=event.get('native_session_id'),
+                        launch_entry.get('team_role_id'),
+                        'antigravity',
+                        event.get('native_session_id'),
                     )
+                    if event.get('_defer_decide_io'):
+                        event['_pending_worker_history'] = wh_args
+                    else:
+                        _teams.record_worker_history(
+                            l_root,
+                            sid,
+                            role_id=launch_entry.get('team_role_id'),
+                            provider='antigravity',
+                            native_session_id=event.get('native_session_id'),
+                        )
                     team_root = l_root
                 if not desktop_question and not event.get('annotation_archived') and event.get('native_session_id'):
                     from tatai.hosts.antigravity.app import schedule_hide_background_conversation
@@ -1980,32 +2052,10 @@ class AntigravityHandlers:
                 return (antigravity_queue.allow_stop_output(), None, False, None)
         if name == 'PreInvocation':
             waits.drop_session(root_sid, {'standby', 'question', 'permission'})
-            delta = None
-            if not cli_runner:
-                delta = cli_continuations.consume_unsynced_for_app(root_sid)
-                if not delta:
-                    from tatai.core import teams
-                    delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
-            native_id = event.get('native_session_id')
-            path = event.get('goal_transcript') or antigravity_sessions.find_transcript(
-                native_id, event.get('transcript_path'),
-            )
-            anchor = None
-            if path:
-                anchor = goal_anchor.consume_compaction_reinjection(
-                    paths.DATA_DIR, sid, path, recovery=event.get('goal_recovery'),
-                    archive_step=event.get('goal_archive_step'), checklist_session_id=root_sid,
-                )
-                if anchor is None:
-                    anchor = goal_anchor.consume_high_watermark_prompt(paths.DATA_DIR, sid, path)
-            contexts = [value for value in (anchor, delta) if value and value['system_message']]
-            if contexts:
-                # Antigravity's protobuf scrubber panics on systemMessage.metadata.
-                message = '\n\n'.join(value['system_message'] for value in contexts)
-                return ({
-                    'injectSteps': [{'systemMessage': {'systemMessage': message}}],
-                }, None, False, None)
-            return ({}, None, False, None)
+            if event.get('_defer_decide_io'):
+                event['_pending_preinvocation_inject'] = (sid, root_sid, cli_runner)
+                return ({}, None, False, None)
+            return (self._resolve_preinvocation_injection(event, sid, root_sid, cli_runner), None, False, None)
         if name in {'PostInvocation', 'PostToolUse'}:
             return ({}, None, False, None)
         if name == 'PreToolUse':

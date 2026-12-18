@@ -978,6 +978,8 @@ _team_summary_cache = {
 }
 _EMPTY_STAMP_META = MappingProxyType({})
 _session_stamp_cache = (None, _EMPTY_STAMP_META)
+_WORKER_HISTORY_KNOWN_LIMIT = 4096
+_worker_history_known = {'db_id': None, 'entries': OrderedDict()}
 EMPTY_LEDGER_STAMP = _EMPTY_LEDGER_STAMP = f"team:0:0:{hash('') & 0xffff:04x}"
 
 
@@ -1085,6 +1087,8 @@ def _invalidate_cache(*, clear_detail_cache=True):
             _team_summary_rev += 1
         _team_summary_cache.update(db_path=None, fingerprint=None, seeded_fp=None,
                                    entries=_EMPTY_TEAM_SUMMARIES)
+        _worker_history_known['db_id'] = None
+        _worker_history_known['entries'] = OrderedDict()
 
 
 def _db_fingerprint(db_path):
@@ -4966,10 +4970,42 @@ def base_role_id(role_key):
     return role_key
 
 
+def _worker_history_matches(existing, root_session_id, role_id, provider, native_session_id):
+    return (
+        existing is not None
+        and existing[0] == root_session_id
+        and (role_id is None or existing[1] == role_id)
+        and (provider is None or existing[2] == provider)
+        and (native_session_id is None or existing[3] == native_session_id)
+    )
+
+
+def _remember_worker_history(db_id, worker_session_id, value):
+    if db_id is None or not worker_session_id or value is None:
+        return
+    if _worker_history_known['db_id'] != db_id:
+        _worker_history_known['db_id'] = db_id
+        _worker_history_known['entries'] = OrderedDict()
+    entries = _worker_history_known['entries']
+    entries[worker_session_id] = value
+    entries.move_to_end(worker_session_id)
+    while len(entries) > _WORKER_HISTORY_KNOWN_LIMIT:
+        entries.popitem(last=False)
+
+
 def _upsert_worker_history(conn, root_session_id, worker_session_id, *, role_id=None, provider=None, native_session_id=None, now=None):
     """Permanently record a non-root worker session so rotations never lose hidden-worker attribution."""
     if not root_session_id or not worker_session_id or worker_session_id == root_session_id:
         return False
+    existing = conn.execute(
+        'SELECT root_session_id, role_id, provider, native_session_id '
+        'FROM team_worker_history WHERE worker_session_id=?',
+        (worker_session_id,),
+    ).fetchone()
+    if existing is not None:
+        cur = (existing[0], existing[1], existing[2], existing[3])
+        if _worker_history_matches(cur, root_session_id, role_id, provider, native_session_id):
+            return True
     ts = time.time() if now is None else float(now)
     conn.execute(
         '''INSERT INTO team_worker_history(
@@ -4992,6 +5028,31 @@ def record_worker_history(root_session_id, worker_session_id, *, role_id=None, p
         return False
     now = time.time()
     with _lock:
+        db_path = _db_file(data_dir)
+        fp = _db_fingerprint(db_path)
+        db_id = (str(db_path), fp[1], fp[2]) if fp is not None else None
+        if db_id is not None and _worker_history_known['db_id'] == db_id:
+            cached = _worker_history_known['entries'].get(worker_session_id)
+            if _worker_history_matches(cached, root_session_id, role_id, provider, native_session_id):
+                return True
+        if db_id is not None:
+            ro_conn = _open_db(data_dir, write=False)
+            if ro_conn is not None:
+                try:
+                    existing = ro_conn.execute(
+                        'SELECT root_session_id, role_id, provider, native_session_id '
+                        'FROM team_worker_history WHERE worker_session_id=?',
+                        (worker_session_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        cur = (existing[0], existing[1], existing[2], existing[3])
+                        _remember_worker_history(db_id, worker_session_id, cur)
+                        if _worker_history_matches(cur, root_session_id, role_id, provider, native_session_id):
+                            return True
+                except sqlite3.OperationalError:
+                    pass
+                finally:
+                    ro_conn.close()
         conn = _open_db(data_dir, write=True)
         try:
             with _session_commit(conn, data_dir, root_session_id, workers=True):
@@ -4999,6 +5060,16 @@ def record_worker_history(root_session_id, worker_session_id, *, role_id=None, p
                     conn, root_session_id, worker_session_id,
                     role_id=role_id, provider=provider, native_session_id=native_session_id, now=now,
                 )
+            if recorded:
+                after_fp = _db_fingerprint(db_path)
+                after_id = (str(db_path), after_fp[1], after_fp[2]) if after_fp is not None else None
+                row = conn.execute(
+                    'SELECT root_session_id, role_id, provider, native_session_id '
+                    'FROM team_worker_history WHERE worker_session_id=?',
+                    (worker_session_id,),
+                ).fetchone()
+                if row is not None:
+                    _remember_worker_history(after_id, worker_session_id, (row[0], row[1], row[2], row[3]))
         finally:
             conn.close()
     return recorded
