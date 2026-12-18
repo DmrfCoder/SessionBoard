@@ -886,6 +886,18 @@ sys.exit(1)
         _, f_sync = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_sync['followup']['status'], 'completed')
 
+        # 3) Live PreToolUse in the same turn self-heals a premature host_idle_verified back to running
+        with self.board.lock:
+            self.board.sessions[sid].update(
+                status='completed',
+                last_event='host_idle_verified',
+                turn_id='inv-2',
+                completed_at=time.time() - 1.0,
+            )
+        self.hook('PreToolUse', invocationNum=2, toolName='run_command', transcriptPath=str(tpath))
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+        self.assertIsNone(self.board.sessions[sid].get('completed_at'))
+
     def test_blocking_agentapi_keeps_polling_preinvocation_promotes_running_stop_not_overwritten_and_clean_bubble_and_restart_uploads(self):
         self.assertEqual(sidecar_worker.AGENTAPI_TIMEOUT, 3600)
 
