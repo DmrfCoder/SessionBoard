@@ -1564,6 +1564,7 @@ class FeishuService:
             data.update(job_id=job.get('job_id'), job_name=job.get('name'),
                         job_kind=job.get('job_kind'), watch_meta=job.get('watch_meta'),
                         target_kind=job.get('target_kind'), next_run_at=job.get('next_run_at'),
+                        timezone=job.get('timezone'),
                         session_id=sid, auto_paused=paused,
                         url=target_url if target_url is not None else
                         session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))

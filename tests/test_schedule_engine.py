@@ -612,6 +612,62 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual((final['status'], final['exit_code']), ('failed', -signal.SIGKILL))
         self.assertEqual(final['stdout_tail'], 'script ready\n')
 
+    def test_script_timeout_preserves_result_when_group_cleanup_gets_eperm(self):
+        proc = Mock(pid=89765, returncode=-signal.SIGTERM)
+        proc.poll.side_effect = [None, -signal.SIGTERM]
+        proc.wait.return_value = -signal.SIGTERM
+
+        def start(_command, *, stdout, stderr, **_kwargs):
+            stdout.write(b'query started\n')
+            stderr.write(b'waiting for remote job\n')
+            return proc
+
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 60]))
+        denied = PermissionError(1, 'Operation not permitted')
+        with patch.object(engine_mod, 'time', clock), \
+                patch.object(engine_mod.subprocess, 'Popen', side_effect=start), \
+                patch.object(engine_mod.os, 'killpg', side_effect=[None, denied]) as kill_group, \
+                patch.object(engine_mod.os, 'kill') as kill_pid:
+            result = engine_mod._execute_script(
+                'async_watch', {'script_type': 'py'}, '', cwd=None, env=None,
+                timeout=60, cancel=threading.Event(),
+            )
+        self.assertEqual(result, {
+            'status': 'failed', 'triggered_condition': False, 'exit_code': -signal.SIGTERM,
+            'stdout_tail': 'query started\n', 'stderr_tail': 'waiting for remote job\n',
+            'error': '托管脚本执行超时（60 秒），已终止进程组',
+        })
+        self.assertEqual([item.args for item in kill_group.call_args_list],
+                         [(proc.pid, signal.SIGTERM), (proc.pid, signal.SIGKILL)])
+        kill_pid.assert_not_called()
+
+    def test_group_signal_falls_back_to_live_leader_on_eperm(self):
+        proc = Mock(pid=89765)
+        proc.poll.return_value = None
+        denied = PermissionError(1, 'Operation not permitted')
+        for pid_error in (None, PermissionError, ProcessLookupError):
+            with self.subTest(pid_error=pid_error), \
+                    patch.object(engine_mod.os, 'killpg', side_effect=denied), \
+                    patch.object(engine_mod.os, 'kill', side_effect=pid_error) as kill_pid:
+                engine_mod._signal_process_group(proc, signal.SIGTERM)
+                kill_pid.assert_called_once_with(proc.pid, signal.SIGTERM)
+
+    def test_stop_process_group_reaps_an_already_exited_leader(self):
+        with subprocess.Popen([sys.executable, '-B', '-c', 'pass'], start_new_session=True) as proc:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                status = subprocess.run(
+                    ['ps', '-o', 'stat=', '-p', str(proc.pid)], capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                if status.startswith('Z'):
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail('子进程未进入待回收状态')
+            self.assertIsNone(proc.returncode)
+            engine_mod._stop_process_group(proc)
+            self.assertEqual(proc.returncode, 0)
+
     def test_cancel_prev_waits_for_old_script_to_stop_before_launching_new(self):
         entered, stopped = threading.Event(), threading.Event()
         job = self.script_job(overlap_policy='cancel_prev')

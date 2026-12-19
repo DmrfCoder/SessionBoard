@@ -1,4 +1,5 @@
 """Schedule notifications use bounded cards and the existing bound channels, without network."""
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -63,6 +64,36 @@ class ScheduleCardTests(unittest.TestCase):
         self.assertEqual(payload['card'], cards.schedule_card(notice.data))
         self.assertEqual(payload['idempotency_key'], 'sched:r1')
 
+    def test_schedule_times_use_the_job_timezone(self):
+        card = cards.schedule_card({
+            'scheduled_for': 1700000000.25, 'next_run_at': 1700003600, 'timezone': 'Asia/Shanghai',
+        })
+        body = json.dumps(card, ensure_ascii=False)
+        self.assertIn('触发时间：2023-11-15 06:13:20', body)
+        self.assertIn('下次触发：2023-11-15 07:13:20', body)
+        self.assertNotIn('1700000000.25', body)
+        self.assertNotIn('1700003600', body)
+
+    def test_schedule_times_preserve_formatted_strings(self):
+        card = cards.schedule_card({
+            'scheduled_for': '2023-11-15 06:13:20', 'next_run_at': '2023-11-15 07:13:20', 'timezone': 'UTC',
+        })
+        body = json.dumps(card, ensure_ascii=False)
+        self.assertIn('触发时间：2023-11-15 06:13:20', body)
+        self.assertIn('下次触发：2023-11-15 07:13:20', body)
+
+    def test_schedule_times_fall_back_to_local_timezone(self):
+        expected = datetime.fromtimestamp(1700000000, tz=datetime.now().astimezone().tzinfo)
+        for hints in ({}, {'timezone': 'Invalid/Zone'}):
+            with self.subTest(hints=hints):
+                card = cards.schedule_card({'scheduled_for': 1700000000, **hints})
+                self.assertIn(f'触发时间：{expected:%Y-%m-%d %H:%M:%S}', json.dumps(card, ensure_ascii=False))
+
+    def test_unformattable_schedule_times_remain_bounded_text(self):
+        for value in (True, float('inf'), float('nan'), 10**100):
+            with self.subTest(value=value):
+                self.assertEqual(cards._schedule_time(value, 'UTC'), cards.clip(value, 80))
+
 
 class ScheduleServiceTests(unittest.TestCase):
     def setUp(self):
@@ -78,6 +109,14 @@ class ScheduleServiceTests(unittest.TestCase):
 
     def send(self, **kwargs):
         return self.service.send_schedule_notice(self.job, self.run, **kwargs)
+
+    def test_schedule_notice_passes_job_timezone_to_card(self):
+        self.job['timezone'] = 'Asia/Shanghai'
+        self.run['scheduled_for'] = 1700000000.25
+        self.assertEqual(self.send(), 'sent')
+        notice = self.channel.deliver.call_args.args[0]
+        self.assertEqual(notice.data['timezone'], 'Asia/Shanghai')
+        self.assertIn('触发时间：2023-11-15 06:13:20', json.dumps(render(notice), ensure_ascii=False))
 
     def test_watch_exit_and_timeout_notice_keep_external_task_context(self):
         self.job.update(job_kind='async_watch', created_by_session_id='s1',

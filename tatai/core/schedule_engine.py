@@ -117,8 +117,13 @@ def _message_time(value, default):
 def _signal_process_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        # macOS can report EPERM for a group containing only zombies.
+        if proc.poll() is None:
+            try:
+                os.kill(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 def _stop_process_group(proc):

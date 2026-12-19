@@ -15,9 +15,13 @@ Rules:
 - Each card stays far below the 30 KB message limit: every text is clipped to a fixed length.
 """
 
+from datetime import datetime
+from math import inf
 import re
 import time
 from urllib.parse import urlsplit
+
+from tatai.core import schedule_cron
 
 VALUE_TAG = 'tt'
 VALUE_VERSION = 1
@@ -973,6 +977,23 @@ def text_card(text, title='塔台'):
     return _card(_header(title, 'blue'), [_plain(text, 2000)], text)
 
 
+def _schedule_time(value, tz_name=None):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < inf:
+        try:
+            zone = None
+            if isinstance(tz_name, str) and tz_name.strip():
+                try:
+                    zone, _ = schedule_cron.resolve_timezone(tz_name)
+                except ValueError:
+                    pass
+            if zone is None:
+                zone = datetime.now().astimezone().tzinfo
+            return datetime.fromtimestamp(value, tz=zone).strftime('%Y-%m-%d %H:%M:%S')
+        except (ValueError, OSError, OverflowError):
+            pass
+    return clip(value, 80)
+
+
 def schedule_card(data):
     """Bounded, plain-text schedule result shared by direct and relay channels."""
     status = str(data.get('status') or '')
@@ -998,7 +1019,7 @@ def schedule_card(data):
               'manual': '手动试跑'}.get(data.get('trigger_source'), '定时')
     elements.append(_plain('模式：%s · 来源：%s · 状态：%s' % (mode, source, clip(status, 24)), 140))
     if data.get('scheduled_for') is not None:
-        elements.append(_plain('触发时间：' + clip(data['scheduled_for'], 80), 100))
+        elements.append(_plain('触发时间：' + _schedule_time(data['scheduled_for'], data.get('timezone')), 100))
     details = []
     if data.get('duration_ms') is not None:
         details.append('耗时：%s ms' % clip(str(data['duration_ms']), 24))
@@ -1018,7 +1039,7 @@ def schedule_card(data):
         if data.get(key):
             elements.extend([_label(label), _plain(data[key], limit)])
     if data.get('next_run_at') is not None:
-        elements.append(_plain('下次触发：' + clip(data['next_run_at'], 80), 100))
+        elements.append(_plain('下次触发：' + _schedule_time(data['next_run_at'], data.get('timezone')), 100))
     url = _safe_url(data.get('url'))
     if url:
         label = '打开会话' if data.get('session_id') or data.get('target_session_id') else '打开看板'
