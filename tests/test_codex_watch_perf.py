@@ -1,6 +1,7 @@
 """Codex watcher regressions for workloads with a large session history."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -10,13 +11,14 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'scripts'))
 
 from tatai import paths
-from tatai.core.board import _TrackedSessionsMap
+from tatai.core import teams
+from tatai.core.board import Board, _TrackedSessionsMap
 from tatai.hosts.codex import watch
 
 
@@ -311,6 +313,117 @@ class CodexWatchPerfTests(unittest.TestCase):
             self.assertTrue(watch.poll_rollouts_once(self.board))
             self.assertAlmostEqual(self.board.sessions['root']['last_activity_at'], later, places=5)
             self.assertNotIn(sid, self.board._codex_watch_state['active_turns'])
+
+    def append_rollout(self, sid, kind, payload):
+        with (self.rollouts / f'rollout-{sid}.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'timestamp': datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
+                                     'type': kind, 'payload': payload}) + '\n')
+
+    def append_user_message(self, sid, text):
+        self.append_rollout(sid, 'response_item', {
+            'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}],
+        })
+
+    def test_first_rollout_scan_hides_new_worker_and_notifies_board(self):
+        sid = '019d0000-0000-7000-8000-000000000001'
+        root = '019d0000-0000-7000-8000-000000000002'
+        data_dir = self.root / 'data'
+        self.board.record_rollout_event = partial(Board.record_rollout_event, self.board)
+        self.board.bump_event_seq = Mock(
+            side_effect=lambda: watch.persist_observed.assert_called_once_with(self.board),
+        )
+        policy = json.dumps({'root_session_id': root, 'role_id': '1-2', 'user_input': False})
+        self.append_rollout(sid, 'session_meta', {'cwd': str(self.root)})
+        self.append_rollout(sid, 'event_msg', {'type': 'task_started', 'turn_id': 'turn'})
+        self.append_rollout(sid, 'event_msg', {
+            'type': 'user_message', 'message': f'<tower-archive-policy>{policy}</tower-archive-policy>',
+        })
+
+        self.assertNotIn(sid, self.board.sessions)
+        with patch.object(paths, 'DATA_DIR', data_dir):
+            watch.poll_rollouts_once(self.board)
+
+        self.assertTrue(self.board.sessions[sid]['is_team_worker'])
+        self.board.bump_event_seq.assert_called_once_with()
+        with closing(teams._open_db(data_dir)) as conn:
+            row = conn.execute('SELECT root_session_id, role_id FROM team_worker_history WHERE worker_session_id=?',
+                               (sid,)).fetchone()
+            self.assertEqual(tuple(row), (root, '1-2'))
+
+    def test_worker_recovery_waits_for_late_policy_and_hides_existing_session(self):
+        sid = '019d0000-0000-7000-8000-000000000001'
+        root = '019d0000-0000-7000-8000-000000000002'
+        data_dir = self.root / 'data'
+        self.board.sessions[sid] = self.row(self.now)
+        self.board.record_rollout_event = Mock()
+        self.board.bump_event_seq = Mock(
+            side_effect=lambda: watch.persist_observed.assert_called_once_with(self.board),
+        )
+        self.append_rollout(sid, 'session_meta', {'cwd': str(self.root)})
+        self.append_rollout(sid, 'event_msg', {'type': 'task_started', 'turn_id': 'turn'})
+        self.append_user_message(sid, '# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>Project rules</INSTRUCTIONS>')
+        self.append_user_message(sid, '<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>')
+
+        with patch.object(paths, 'DATA_DIR', data_dir), \
+                patch.object(teams, 'recover_worker_from_transcript_file', wraps=teams.recover_worker_from_transcript_file) as recover:
+            watch.poll_rollouts_once(self.board)
+            self.assertNotIn(sid, self.board._checked_team_worker_recovery)
+            self.assertFalse(self.board.sessions[sid].get('is_team_worker'))
+            recover.assert_not_called()
+            self.board.bump_event_seq.assert_not_called()
+            watch.persist_observed.reset_mock()
+            self.board.record_rollout_event.reset_mock()
+
+            policy = json.dumps({'root_session_id': root, 'role_id': '1-2', 'user_input': False})
+            self.append_rollout(sid, 'event_msg', {
+                'type': 'user_message', 'message': f'<tower-archive-policy>{policy}</tower-archive-policy>\n核对项目状态。',
+            })
+            watch.poll_rollouts_once(self.board)
+            self.assertTrue(self.board.sessions[sid]['is_team_worker'])
+            self.board.record_rollout_event.assert_not_called()
+            self.board.bump_event_seq.assert_called_once_with()
+            self.assertIn(sid, self.board._checked_team_worker_recovery)
+            with closing(teams._open_db(data_dir)) as conn:
+                row = conn.execute('SELECT root_session_id, role_id FROM team_worker_history WHERE worker_session_id=?',
+                                   (sid,)).fetchone()
+                self.assertEqual(tuple(row), (root, '1-2'))
+
+            self.append_rollout(sid, 'event_msg', {'type': 'task_complete', 'turn_id': 'turn'})
+            watch.poll_rollouts_once(self.board)
+            recover.assert_called_once()
+            self.board.bump_event_seq.assert_called_once_with()
+
+    def test_non_worker_recovery_checks_once_when_message_or_scan_limit_is_reached(self):
+        self.board.record_rollout_event = Mock()
+        with patch.object(paths, 'DATA_DIR', self.root / 'data'), \
+                patch.object(teams, 'recover_worker_from_transcript_file', wraps=teams.recover_worker_from_transcript_file) as recover:
+            for i, boundary in enumerate(('message', 'event', 'lines', 'bytes'), 1):
+                with self.subTest(boundary=boundary):
+                    sid = f'019d0000-0000-7000-8000-{i:012d}'
+                    recover.reset_mock()
+                    self.board.sessions[sid] = self.row(self.now)
+                    self.append_rollout(sid, 'session_meta', {'cwd': str(self.root)})
+                    if boundary == 'lines':
+                        for _ in range(38):
+                            self.append_rollout(sid, 'event_msg', {})
+                    watch.poll_rollouts_once(self.board)
+                    self.assertNotIn(sid, self.board._checked_team_worker_recovery)
+                    recover.assert_not_called()
+
+                    if boundary == 'message':
+                        self.append_user_message(sid, '请说明如何使用。')
+                    elif boundary == 'event':
+                        self.append_rollout(sid, 'event_msg', {'type': 'user_message', 'message': '请说明如何使用。'})
+                    else:
+                        payload = {'padding': 'x' * (512 * 1024)} if boundary == 'bytes' else {}
+                        self.append_rollout(sid, 'event_msg', payload)
+                    watch.poll_rollouts_once(self.board)
+                    self.assertIn(sid, self.board._checked_team_worker_recovery)
+                    self.assertFalse(self.board.sessions[sid].get('is_team_worker'))
+
+                    self.append_user_message(sid, '还有哪些参数？')
+                    watch.poll_rollouts_once(self.board)
+                    recover.assert_called_once()
 
     def test_idle_watchers_back_off(self):
         for loop, run_once, expected in (

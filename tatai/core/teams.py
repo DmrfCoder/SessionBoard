@@ -2868,6 +2868,30 @@ def resolve_default_role_id(config, state=None):
     return entry_role_id(cfg)
 
 
+def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
+    """Return the enabled dynamic controller and whether its turn has escalated."""
+    if config.get('mode') == 'pipeline':
+        return None, False
+    coord_id, entry_id = coordinator_role_id(config), entry_role_id(config)
+    controllers = [
+        role['id'] for role in active_roles(config)
+        if role.get('enabled', True) and (role['id'] in (coord_id, entry_id) or role.get('can_delegate'))
+    ]
+    if not controllers:
+        return None, False
+    checkpoint = (state.get('inflight_checkpoint') or {}) if state.get('status') == 'running' else {}
+    controller = checkpoint.get('dynamic_coordinator_role_id') or checkpoint.get('dynamic_resume_role_id')
+    escalated = checkpoint.get('escalated_to_coordinator') is True
+    if controller not in controllers:
+        if escalated and coord_id in controllers:
+            controller = coord_id
+        else:
+            default = resolve_default_role_id(config, state)
+            controller = next(role_id for role_id in (default, entry_id, coord_id, *controllers)
+                              if role_id in controllers)
+    return controller, escalated or (controller == coord_id and coord_id != entry_id)
+
+
 def resolve_single_model_target(session_id, data_dir=None):
     with _lock:
         return _cached_team_field('single_targets', data_dir).get(session_id)

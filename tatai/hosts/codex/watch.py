@@ -22,7 +22,9 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import clean_automatic_title
 from tatai.hosts.codex.app import app_unread_ids, codex_task
-from tatai.hosts.codex.transcript import _find_codex_rollout, is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
+from tatai.hosts.codex.transcript import (
+    _find_codex_rollout, is_subagent_meta, message_text, rollout_time, rollout_title, update_codex_context_stats,
+)
 from tatai.hosts.origins import apply_session_origin
 
 
@@ -30,6 +32,8 @@ _FULL_ROLLOUT_SWEEP_INTERVAL = 120.0
 _RECENT_DATE_DAYS = 7
 _RECENT_SESSION_SECONDS = 1800.0
 MAX_METADATA_BATCH = 64
+_WORKER_RECOVERY_MAX_LINES = 40
+_WORKER_RECOVERY_MAX_BYTES = 512 * 1024
 
 
 class _SessionChanges:
@@ -224,6 +228,24 @@ def _collect_rollout_candidates(board, offsets, active_turns, state):
     return candidates
 
 
+def _rollout_contains_user_message(lines):
+    for raw in lines:
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        payload = record.get('payload') if isinstance(record, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if record.get('type') == 'event_msg' and payload.get('type') == 'user_message':
+            return True
+        if (record.get('type') == 'response_item' and payload.get('type') == 'message'
+                and payload.get('role') == 'user' and isinstance(payload.get('content'), list)
+                and message_text(payload)):
+            return True
+    return False
+
+
 def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=None):
     """Run one incremental rollout scan pass across `paths.SESSIONS_DIR`."""
     state = getattr(board, '_codex_watch_state', None)
@@ -242,6 +264,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
     # Process older rollout files before newer ones so CLI continuations override earlier files.
     candidates.sort(key=lambda item: (item[0], item[1]))
     changed = False
+    worker_visibility_changed = False
 
     for (_, _, path, stat, session_id) in candidates:
         try:
@@ -261,6 +284,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
         changed = True
         root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
         from tatai.core import teams
+        stats = stats_by_session.setdefault(session_id, {})
         team_root = None
         if not root_for_codex:
             team_root = teams.root_for_worker_session(session_id)
@@ -270,24 +294,40 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     checked = set()
                     setattr(board, '_checked_team_worker_recovery', checked)
                 if session_id not in checked:
-                    checked.add(session_id)
-                    team_root = teams.recover_worker_from_transcript_file(
-                        session_id, 'codex', path, native_session_id=session_id,
+                    line_count = (stats.get('worker_recovery_lines', 0) if offset else 0) + len(lines)
+                    window_complete = (
+                        line_count >= _WORKER_RECOVERY_MAX_LINES
+                        or offsets[path] >= _WORKER_RECOVERY_MAX_BYTES
+                        or _rollout_contains_user_message(lines)
                     )
+                    # A fresh rollout can contain only startup events and injected context.
+                    if window_complete or any(b'<tower-archive-policy>' in line for line in lines):
+                        team_root = teams.recover_worker_from_transcript_file(
+                            session_id, 'codex', path, native_session_id=session_id,
+                            max_lines=_WORKER_RECOVERY_MAX_LINES, max_bytes=_WORKER_RECOVERY_MAX_BYTES,
+                        )
+                    if team_root or window_complete:
+                        checked.add(session_id)
+                        stats.pop('worker_recovery_lines', None)
+                    else:
+                        stats['worker_recovery_lines'] = line_count
         is_team_worker = bool(team_root and team_root != session_id)
-        stats = stats_by_session.setdefault(session_id, {})
         latest_activity = None
         with board.lock:
             board.rollout_paths[session_id] = path
             if root_for_codex:
                 board.sessions.pop(session_id, None)
             elif is_team_worker and session_id in board.sessions:
-                board.sessions[session_id]['is_team_worker'] = True
+                task = board.sessions[session_id]
+                if not task.get('is_team_worker'):
+                    task['is_team_worker'] = True
+                    worker_visibility_changed = True
             elif not is_team_worker and session_id in board.sessions and board.sessions[session_id].get('is_team_worker'):
                 from tatai.core import worktree_integrator
 
                 if worktree_integrator.integrator_parent(board, session_id):
                     board.sessions[session_id].pop('is_team_worker', None)
+                    worker_visibility_changed = True
         for raw in lines:
             try:
                 record = json.loads(raw)
@@ -391,6 +431,9 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
             target_sid = root_for_codex or session_id
             task = board.sessions.get(target_sid)
             if task:
+                if is_team_worker and not root_for_codex and not task.get('is_team_worker'):
+                    task['is_team_worker'] = True
+                    worker_visibility_changed = True
                 for key in (
                     'cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens',
                     'last_turn_usage', 'last_turn_duration_ms',
@@ -423,6 +466,10 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
     sync_codex_app_unread(board)
     if changed:
         persist_observed(board)
+    if worker_visibility_changed:
+        bump = getattr(board, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
     return state['active']
 
 

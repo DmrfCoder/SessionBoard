@@ -15,7 +15,7 @@ sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import session_hosts
 from tatai import paths
-from tatai.core import dispatch, final_gate, schedule_store, team_orchestrator as orchestrator, teams
+from tatai.core import dispatch, final_gate, schedule_store, team_orchestrator as orchestrator, teams, turn_triggers
 from tatai.core.board import Board
 from tatai.core.followup_state import enqueue_cli_followup
 from tatai.core.schedule_engine import ScheduleEngine
@@ -277,8 +277,8 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         teams.enable_team_session(SID, self.cfg)
         self.board.sessions[SID]['is_team_root'] = True
 
-    def run_team(self, worker, *, prompt='执行异步查询并拉取结果'):
-        orchestrator.start_team_turn(self.board, SID, prompt=prompt, worker_executor=worker)
+    def run_team(self, worker, *, prompt='执行异步查询并拉取结果', **options):
+        orchestrator.start_team_turn(self.board, SID, prompt=prompt, worker_executor=worker, **options)
         for thread in threading.enumerate():
             if thread.name == f'team-orch-{SID[:8]}':
                 thread.join(timeout=6)
@@ -429,12 +429,139 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.audit.assert_not_called()
         notify.assert_not_called()
 
+    def enable_tiered_watch_team(self):
+        self.cfg = teams.tiered_dev_preset()
+        self.cfg['roles'] = [dict(role, enabled=True, review_gate=False, pause_after=False)
+                             for role in self.cfg['roles'] if role['id'] in {'2-2', '3-1', '2-1', '1-2'}]
+        self.cfg['final_gate']['enabled'] = False
+        self.enable_team()
+
+    def test_escalated_watch_returns_to_architect_and_keeps_worker_reply_intermediate(self):
+        self.enable_tiered_watch_team()
+        wake_prompt = '结果已经就绪，请让 @1-2 核对回执，再给出最终结论。'
+        for explicit, sticky in ((True, '2-2'), (False, '2-1')):
+            with self.subTest(explicit=explicit):
+                earlier = self.watch(external_ids=['previous-job']) if explicit else None
+                child_watches = []
+
+                def suspend(role, _prompt, _instruction):
+                    if role['id'] == '2-2':
+                        return '<tower-delegate to="3-1" escalate="true">交由总控处理外部结果</tower-delegate>', None
+                    if role['id'] == '1-2':
+                        info = teams.get_team_session(SID)
+                        self.assertEqual(teams.resolve_active_controller_state(info['config'], info['state']), ('3-1', True))
+                        child_watches.append(self.watch(external_ids=['child-job']))
+                        return '已登记子任务的守望。', None
+                    if not child_watches:
+                        return '<tower-delegate to="1-2" mode="research">登记外部查询守望</tower-delegate>', None
+                    return ('等待外部查询。' + (self.tag(earlier) if explicit else '')), None
+
+                state = self.run_team(suspend, prompt='@2-2 处理外部查询。')
+                self.assertEqual(state['last_turn_outcome'], 'awaiting_async', state.get('last_error'))
+                child, = child_watches
+                for job in [child, *([earlier] if explicit else [])]:
+                    saved = schedule_store.get_job(job['job_id'])['watch_meta']
+                    self.assertEqual((saved['team_controller_role_id'], saved['team_escalated_to_coordinator']), ('3-1', True))
+                    if job is child:
+                        self.assertEqual(saved['handoff_at'], job['watch_meta']['handoff_at'])
+                    else:
+                        self.assertGreater(saved['handoff_at'], job['watch_meta']['handoff_at'])
+
+                self.run_team(lambda *_: ('中途答疑完成。', None), prompt=f'@{sticky} 说明进度。')
+                job = schedule_store.consume_watch_wakeup((earlier or child)['job_id'])
+                if explicit:
+                    schedule_store.consume_watch_wakeup(child['job_id'])
+                trigger = turn_triggers.build_async_watch_trigger(job, {}, prompt=wake_prompt, context={})
+                before = teams.list_ledger_entries(SID)[-1]['seq']
+                worker = Mock(side_effect=[
+                    ('<tower-delegate to="1-2" mode="research">核对返回结果</tower-delegate>', None),
+                    ('内部回执，返回了 42 条。', None),
+                    ('已完成核对，结果共 42 条。', None),
+                ])
+                run_flow = orchestrator._run_dynamic_flow
+
+                def check_entry(*args, **kwargs):
+                    checkpoint = teams.get_team_session(SID)['state']['inflight_checkpoint']
+                    self.assertEqual(checkpoint['dynamic_resume_role_id'], '3-1')
+                    for frame in (checkpoint, kwargs['resume_frame']):
+                        self.assertIs(frame['escalated_to_coordinator'], True)
+                        self.assertIs(frame['pending_escalation_takeover'], False)
+                    self.assertFalse(kwargs['direct_mention'])
+                    return run_flow(*args, **kwargs)
+
+                with patch.object(orchestrator, '_run_dynamic_flow', side_effect=check_entry):
+                    state = self.run_team(worker, prompt=wake_prompt, system_trigger=trigger)
+                self.assertEqual(state['last_turn_outcome'], 'completed', state.get('last_error'))
+                self.assertEqual(state['sticky_role_id'], None if sticky == '2-2' else sticky)
+                self.assertEqual([c.args[0]['id'] for c in worker.call_args_list], ['3-1', '1-2', '3-1'])
+                self.assertNotEqual(worker.call_args_list[0].args[0].get('action_mode'), 'escalate')
+                replies = [e for e in teams.list_ledger_entries(SID, after_seq=before) if e['entry_kind'] == 'role_reply']
+                self.assertEqual([(e['role_id'], e['meta']['is_intermediate']) for e in replies][-2:],
+                                 [('1-2', True), ('3-1', False)])
+
+    def test_unescalated_watch_restores_frontline_controller_after_manual_switch(self):
+        self.enable_tiered_watch_team()
+        wake = '请回收 @1-2 的查询结果。'
+        for sticky in ('3-1', '2-1'):
+            with self.subTest(sticky=sticky):
+                registered = []
+
+                def suspend(*_):
+                    registered.append(self.watch(external_ids=['frontline-job']))
+                    return '已登记查询守望。', None
+
+                state = self.run_team(suspend, prompt='@2-2 处理查询。')
+                self.assertEqual(state['last_turn_outcome'], 'awaiting_async', state.get('last_error'))
+                job = schedule_store.consume_watch_wakeup(registered[0]['job_id'])
+                meta = job['watch_meta']
+                self.assertEqual((meta['team_controller_role_id'], meta['team_escalated_to_coordinator']), ('2-2', False))
+                self.run_team(lambda *_: ('中途答疑完成。', None), prompt=f'@{sticky} 说明进度。')
+                # Older trigger payloads can still recover controller state using the stored watch ID.
+                trigger = {'kind': 'async_watch', 'job_id': job['job_id']}
+                worker = Mock(return_value=('查询结果已经核对。', None))
+                with patch.object(orchestrator, '_run_dynamic_flow', wraps=orchestrator._run_dynamic_flow) as flow:
+                    state = self.run_team(worker, prompt=wake, system_trigger=trigger)
+                self.assertEqual(state['last_turn_outcome'], 'completed', state.get('last_error'))
+                self.assertEqual(state['sticky_role_id'], sticky)
+                self.assertEqual(worker.call_args.args[0]['id'], '2-2')
+                self.assertIsNone(flow.call_args.kwargs['resume_frame'])
+                self.assertFalse(flow.call_args.kwargs['direct_mention'])
+
+    def test_watch_restore_falls_back_from_unavailable_or_legacy_controller(self):
+        self.enable_tiered_watch_team()
+        resolve = orchestrator._resolve_dynamic_turn_entry
+        state = {'sticky_role_id': '2-1'}
+        roles = [*self.cfg['roles'], {'id': 'alternate', 'can_delegate': True}]
+        for change, saved, escalated, expected in (
+            ('disable', 'alternate', True, ('3-1', True)),
+            ('remove', 'alternate', True, ('3-1', True)),
+            ('disable', '2-2', True, ('3-1', False)),
+            ('disable', '3-1', False, ('2-2', False)),
+            ('remove', '3-1', True, ('2-2', False)),
+            (None, '2-1', False, ('2-2', False)),
+            (None, None, False, ('2-2', False)),
+        ):
+            with self.subTest(change=change, saved=saved, escalated=escalated):
+                cfg = dict(self.cfg, roles=[dict(r, enabled=False) if change == 'disable' and r['id'] == saved else r
+                                           for r in roles if not (change == 'remove' and r['id'] == saved)])
+                trigger = {'kind': 'async_watch', 'team_controller_role_id': saved,
+                           'team_escalated_to_coordinator': escalated}
+                self.assertEqual(resolve(cfg, state, system_trigger=trigger, require_controller=True), expected)
+        with patch.object(schedule_store, 'get_job', side_effect=sqlite3.OperationalError('unavailable')) as read, \
+                patch.object(orchestrator._LOG, 'warning'):
+            for job_id in ('invalid-id', 'sched_0123456789ab'):
+                trigger = {'kind': 'async_watch', 'job_id': job_id}
+                self.assertEqual(resolve(self.cfg, state, system_trigger=trigger, require_controller=True), ('2-2', False))
+        read.assert_called_once_with('sched_0123456789ab')
+
     def test_completed_flow_checks_new_watch_outside_lock_before_preparing_deploy(self):
         self.enable_team()
         self.board._feishu_service = Mock()
 
+        registered = []
+
         def finish(*_args, **_kwargs):
-            self.watch(external_ids=['query-new'])
+            registered.append(self.watch(external_ids=['query-new']))
             return 'completed'
 
         def active(sid, *, armed_after):
@@ -451,6 +578,11 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertFalse(self.board.sessions[SID]['app_unread'])
         deploy.assert_not_called()
         notify.assert_not_called()
+        job, = registered
+        saved = schedule_store.get_job(job['job_id'])['watch_meta']
+        self.assertEqual(saved['team_controller_role_id'], teams.entry_role_id(self.cfg))
+        self.assertFalse(saved['team_escalated_to_coordinator'])
+        self.assertEqual(saved['handoff_at'], job['watch_meta']['handoff_at'])
 
     def test_single_session_watch_holds_worktree_until_consumed(self):
         job = self.watch(external_ids=['query'])
