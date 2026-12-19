@@ -8007,6 +8007,174 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/remote/copy.js
+  var COPY = Object.freeze({
+    product: "Tower",
+    // ----- status bar -------------------------------------------------------------------------------------
+    via: "经中继连接",
+    state: Object.freeze({
+      idle: "准备连接…",
+      connecting: "正在连接…",
+      recovering: "重连中…",
+      connected: "已连接",
+      waiting: "已断开，正在重试",
+      stopped: "已停止"
+    }),
+    reason: Object.freeze({
+      unreachable: "连不上中继服务器，请检查手机网络",
+      offline: "电脑不在线：请确认电脑已开机、Tower 正在运行并已联网",
+      rekey: "正在更新加密连接…",
+      busy: "连接太多，请稍后再试",
+      quota: "今日中继流量额度已用完，明天再试",
+      tampered: "连接异常，已断开（可能被篡改），正在重新建立加密连接",
+      outdated: "页面版本过旧，请刷新页面",
+      interrupted: "连接中断，正在重新连接",
+      revoked: "该设备已被电脑移除，请重新扫码配对",
+      keyLost: "这个浏览器里的配对密钥已丢失，请重新扫码配对",
+      unpaired: "这个浏览器还没有和电脑配对",
+      storage: "浏览器存储不可用，无法读取配对记录",
+      crypto: "当前浏览器不支持加密连接（需要 HTTPS 页面和 WebCrypto），请换用系统浏览器打开",
+      stopped: "连接已停止",
+      pairing: "正在配对"
+    }),
+    agentOnline: "电脑在线",
+    agentOffline: "电脑不在线",
+    agentUnknown: "电脑状态未知",
+    retryIn: (seconds) => `${seconds} 秒后重试`,
+    retryNow: "立即重试",
+    switchComputer: "切换电脑",
+    forgetComputer: "在本机移除这台电脑",
+    forgetConfirm: (name) => `在这个浏览器里移除与「${name}」的配对？电脑上的设备记录需要在电脑上另行移除。`,
+    computerFallback: "我的电脑",
+    // ----- explanation pages -----------------------------------------------------------------------------
+    needPairingTitle: "需要先在电脑上扫码配对",
+    needPairingBody: "在电脑上打开 Tower，进入「设置 → 远程访问与设备 → 生成手机配对二维码」，然后用这个浏览器扫码。配对按浏览器计：在哪个浏览器里扫码，就在哪个浏览器里使用（微信、飞书里的内置浏览器各算一个）。",
+    needPairingHint: "二维码只在 10 分钟内有效，并且只能用一次。",
+    removedTitle: "这台设备已被电脑移除",
+    keyLostTitle: "配对信息已丢失",
+    reconnectAdvice: "在电脑上重新生成二维码，用这个浏览器扫码即可恢复。",
+    otherComputers: "这个浏览器还配对了其他电脑：",
+    openComputer: (name) => `打开「${name}」`,
+    backToBoard: "进入看板",
+    privateModeHint: "隐私（无痕）模式下关闭页面后配对就会失效。",
+    // ----- pairing page ---------------------------------------------------------------------------------
+    pairTitle: "配对这个浏览器",
+    pairIntro: "配对后，就可以在这个浏览器里通过中继访问电脑上的 Tower。内容端到端加密，中继看不到。",
+    deviceNameLabel: "设备名称（电脑上会显示这个名字）",
+    deviceNameInvalid: "设备名称不能为空，最长 96 字节（约 32 个汉字），不能包含控制字符",
+    startPairing: "开始配对",
+    cancel: "取消",
+    connectingTitle: "正在连接电脑…",
+    confirmTitle: "请在电脑上确认",
+    confirmBody: "电脑上会弹出配对请求。请核对电脑上显示的校验码与下面的一致，再在电脑上点「允许」。",
+    confirmWarning: "只在两边校验码完全一致时才允许；不一致说明有别人在尝试配对，请在电脑上拒绝。",
+    codeLabel: "校验码",
+    remaining: (text) => `剩余 ${text}`,
+    waitingOverdue: "等待时间已到，正在等待电脑的答复…",
+    successTitle: "配对成功",
+    successBody: (name) => `这个浏览器已经可以访问「${name}」了，正在进入看板…`,
+    persistDenied: "提示：浏览器没有允许长期保存数据。iPhone 上超过约一周不打开，配对可能被系统清除；把本页「添加到主屏幕」可以避免。",
+    tryAgain: "重新开始",
+    refreshPage: "刷新页面",
+    // Fragment / environment problems.
+    linkMissingTitle: "没有找到配对信息",
+    linkMissingBody: "请用这个浏览器扫描电脑上的配对二维码。如果刚扫过码，二维码里的信息已经用过并从地址栏移除了，请在电脑上重新生成二维码。",
+    linkMalformedTitle: "配对链接不完整",
+    linkMalformedBody: "二维码链接缺少内容或已被改动。请直接用浏览器扫码，不要手动复制链接。",
+    linkVersionTitle: "配对链接的版本不受支持",
+    linkVersionBody: "这个页面比电脑上的 Tower 旧，请刷新页面后重新扫码。",
+    cryptoTitle: "这个浏览器不支持加密连接",
+    storageMissing: "这个浏览器不能长期保存配对（可能处于隐私模式），关闭页面后需要重新扫码。",
+    // Pairing outcomes: [title, body].
+    outcome: Object.freeze({
+      pairing_rejected: ["电脑端拒绝了这次配对", "如果这是你本人的操作，请在电脑上重新生成二维码，再扫一次。"],
+      pairing_unconfirmed: ["未在电脑上确认", "电脑在时限内没有点「允许」。请重新扫码，并在电脑上确认。"],
+      pairing_invalid: ["二维码已失效，请在电脑上刷新", "二维码 10 分钟内有效且只能用一次。请在电脑上生成新的二维码再扫。"],
+      pairing_superseded: ["这个二维码已被另一台设备使用，请在电脑上刷新", "如果那不是你，请在电脑上检查已配对设备并移除陌生设备。"],
+      device_limit: ["电脑上的已配对设备数已满", "请先在电脑上移除不再使用的设备，再重新扫码。"],
+      agent_offline: ["电脑不在线", "请确认电脑已开机、Tower 正在运行并已联网，然后重新扫码。"],
+      unreachable: ["连不上中继服务器", "请检查手机网络后重试。"],
+      busy: ["连接太多，请稍后再试", "稍等片刻后重新扫码。"],
+      quota: ["今日中继流量额度已用完", "明天再试，或在电脑上查看额度说明。"],
+      unsupported_version: ["版本不兼容", "请刷新页面；如果仍不行，请更新电脑上的 Tower。"],
+      tampered: ["连接异常，已断开（可能被篡改）", "配对没有完成。请换个网络后重新扫码。"],
+      timeout: ["连接超时", "网络太慢或中断了，请重新扫码。"],
+      cancelled: ["已取消配对", "需要时请重新扫码。"],
+      storage: ["无法保存配对", "浏览器拒绝了存储（可能处于隐私模式或空间不足）。请换用普通模式后重新扫码。"],
+      failed: ["配对没有完成", "请在电脑上重新生成二维码后再试。"]
+    }),
+    // ----- custom URL + 6-digit PIN unlock ---------------------------------------------------------------
+    pin: Object.freeze({
+      titleWithSlug: (slug) => `访问「${slug}」`,
+      titleNoSlug: "远程访问 Tower",
+      introWithSlug: "首次在这个浏览器打开，请输入电脑端设置的 6 位数字访问密码；验证通过后本浏览器会自动记住，下次直接进入。",
+      introNoSlug: "输入你在电脑端 Tower「设置 → 远程访问与设备」里配置的专属后缀（或完整链接）与 6 位访问密码；验证一次后本浏览器会自动记住。",
+      reauthLead: "电脑端已更换访问密码或移除了本浏览器缓存，请重新输入 6 位访问密码。",
+      slugLabel: "专属后缀（或完整专属链接）",
+      slugPlaceholder: "例如 xue 或 https://jofun.net/tower/xue",
+      pinLabel: "6 位访问密码",
+      pinPlaceholder: "输入 6 位数字密码",
+      deviceNameLabel: "本机备注名（在电脑端授权列表中显示）",
+      unlockButton: "验证并进入看板",
+      unlockingButton: "正在加密验证…",
+      slugInvalid: "请填写有效的专属后缀（2–32 位字母、数字、下划线或连字符）",
+      pinInvalidFormat: "请输入完整的 6 位纯数字密码",
+      errors: Object.freeze({
+        pin_invalid: "访问密码不正确，请核对电脑端设置的 6 位数字密码后重试。",
+        pin_locked: "密码连续输错次数过多，已进入 60 秒安全保护冷却，请稍后再试。",
+        slug_not_found: "未找到该专属后缀，请确认电脑端 Tower 已开启远程访问并保存了该专属后缀。",
+        agent_offline: "电脑当前不在线：请确认你的电脑已开机、Tower 正在运行并已连接网络。",
+        unreachable: "无法连接中继服务器，请检查当前网络后重试。",
+        busy: "当前连接繁忙，请稍等片刻后重试。",
+        timeout: "连接超时，请检查网络后重试。",
+        storage: "当前浏览器无法保存登录凭证（可能处于受限无痕模式），请换用普通浏览器窗口。",
+        failed: "验证未完成，请检查专属后缀与电脑在线状态后重试。"
+      })
+    }),
+    // ----- single-session sharing (guest view) -----------------------------------------------------------
+    share: Object.freeze({
+      barTitle: "共享会话",
+      fromHost: (name) => `来自「${name || "机主电脑"}」`,
+      guestFallback: "访客",
+      nicknamePrompt: "请输入你在对话中显示的昵称（最多 32 字）：",
+      modeView: "仅查看",
+      modeChat: "可对话",
+      policyReadonly: "只读问答",
+      policyApproval: "敏感操作需机主审批",
+      policyTrusted: "协作模式",
+      encryptedOnline: "端到端加密 · 实时同步",
+      connecting: "正在建立端到端加密连接…",
+      offlineBanner: "机主电脑当前不在线：请等待机主开机并运行 Tower，连接恢复后将自动同步最新对话。",
+      reconnectingBanner: "连接暂时中断，正在自动重连…",
+      readonlyFooter: "当前为仅查看分享链接，你可以实时浏览对话内容；如需参与讨论，请联系机主开启可对话权限。",
+      passcodeTitle: "输入访问口令查看共享会话",
+      passcodeIntro: "该共享会话已开启口令保护，验证通过后将直接端到端加密连接机主电脑（口令不会经过云端明文存储）。",
+      passcodeLabel: "访问口令",
+      passcodePlaceholder: "输入机主提供的访问口令",
+      nicknameLabel: "你的显示昵称（可选，发送消息时展示给机主）",
+      nicknamePlaceholder: "例如：产品小明（留空默认显示“访客”）",
+      enterButton: "验证并进入会话",
+      enteringButton: "正在加密验证…",
+      invalidTitle: "分享链接无效或已被撤销",
+      invalidBody: "该会话分享链接不存在、链接不完整或已被机主撤销。如需继续访问，请联系机主重新生成分享链接。",
+      expiredTitle: "分享链接已过期",
+      expiredBody: "该会话分享链接已超过有效期限，连接已自动关闭。如需继续查看或协作，请联系机主重新分享。",
+      revokedTitle: "机主已撤销此分享",
+      revokedBody: "机主已关闭该会话的共享权限，当前实时连接已立即断开。",
+      malformedTitle: "分享链接不完整",
+      malformedBody: "请完整复制机主发给你的分享链接（包含 # 后面的加密密钥片段）并在浏览器中打开。",
+      errors: Object.freeze({
+        passcodeInvalid: "访问口令不正确，请向机主核对后重试。",
+        passcodeLocked: "口令连续输错次数过多，已进入 60 秒安全冷却，请稍后再试。"
+      })
+    })
+  });
+
+  // web/src/remote/status.js
+  function isRecoveryBuffered(status, now = Date.now()) {
+    return !!status && status.recoveryUntil > now && !status.terminal && status.agentOnline !== false && status.reason !== "offline" && status.reason !== "quota";
+  }
+
   // web/src/computers/switcher.js
   var LAPTOP_SVG = '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.25" width="13" height="9" rx="1.75"/><path d="M1.25 14.5h15.5"/></svg>';
   var PLUS_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>';
@@ -8587,7 +8755,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function displayedComputer(comp) {
       if (comp && peerActions.get(comp.id) === "reconnect") {
-        return { ...comp, state: "connecting", reason: null, retryAt: 0 };
+        return { ...comp, state: "connecting", reason: null, retryAt: 0, recoveryUntil: 0 };
       }
       return comp;
     }
@@ -9281,6 +9449,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }, 20);
     }
     let bannerTickTimer = 0;
+    let bannerRecoveryTimer = 0;
     function syncBannerTick(needsTick) {
       if (!needsTick) {
         if (bannerTickTimer) {
@@ -9297,6 +9466,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     }
     function renderOfflineBanner() {
+      win.clearTimeout?.(bannerRecoveryTimer);
+      bannerRecoveryTimer = 0;
       const active = displayedComputer(manager.active());
       const items = manager.list();
       const detailSection = typeof doc2.querySelector === "function" ? doc2.querySelector("section.detail") : null;
@@ -9307,7 +9478,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const needsBanner = Boolean(
         active && active.kind === "remote" && ["offline", "waiting", "connecting", "revoked", "keyLost"].includes(active.state)
       );
-      if (!needsBanner) {
+      const isRevoked = active?.state === "revoked" || active?.state === "keyLost";
+      const now = Date.now();
+      const buffered = needsBanner && isRecoveryBuffered({
+        ...active,
+        terminal: isRevoked,
+        agentOnline: active.state !== "offline"
+      }, now);
+      if (buffered) {
+        bannerRecoveryTimer = win.setTimeout?.(renderOfflineBanner, active.recoveryUntil - now);
+        bannerRecoveryTimer?.unref?.();
+      }
+      if (!needsBanner || buffered) {
         syncBannerTick(false);
         if (bannerEl) {
           bannerEl.remove();
@@ -9317,7 +9499,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       const alternatives = items.filter((c) => c.id !== active.id && c.state !== "unpaired" && !c.needsUnlock);
       const otherOnline = alternatives.find((c) => c.state === "connected") || alternatives[0];
-      const isRevoked = active.state === "revoked" || active.state === "keyLost";
       const retrySec = !isRevoked && Number(active.retryAt) > 0 ? Math.max(0, Math.round((Number(active.retryAt) - Date.now()) / 1e3)) : 0;
       const retrySuffix = retrySec > 0 ? `（${retrySec} 秒后重试）` : "";
       syncBannerTick(!isRevoked && Number(active.retryAt) > Date.now());
@@ -9428,6 +9609,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         clearDragState({ commit: false, animateSettle: false });
         unsub?.();
         syncBannerTick(false);
+        win.clearTimeout?.(bannerRecoveryTimer);
         closePopover();
         closeBindModal();
         if (bannerEl) bannerEl.remove();
@@ -37561,7 +37743,8 @@ function kick(){
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
-  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},120)
+  const remote=typeof Tatai!=='undefined'&&(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},remote?350:120)
 }
 
 let lastEventAt=0,resumeQueued=null;
