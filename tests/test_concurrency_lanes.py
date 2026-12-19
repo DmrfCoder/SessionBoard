@@ -207,13 +207,19 @@ class ConcurrencyLaneLimiterTests(unittest.TestCase):
                 'TOWER_MAX_CONCURRENT_WORKERS',
             }
         }
-        with patch.dict(os.environ, env_clean, clear=True):
+        idle_sample = {
+            'cpu_count': 14, 'load_1m': 1.5, 'load_ratio': 0.11,
+            'mem_pressure': 'normal', 'mem_available_gb': 20.0, 'mem_total_gb': 48.0,
+        }
+        with patch.dict(os.environ, env_clean, clear=True), \
+             patch.object(concurrency._RESOURCE_CONTROLLER, '_sampler', return_value=idle_sample):
+            concurrency._RESOURCE_CONTROLLER.on_settings_changed(12)
             stats = concurrency.concurrency_runtime_stats()
             self.assertEqual(set(stats), {'codex_bridge', 'codex_exec', 'antigravity', 'global_worker'})
-            self.assertEqual((stats['codex_bridge']['limit_worker'], stats['codex_bridge']['limit_total']), (4, 6))
-            self.assertEqual((stats['codex_exec']['limit_worker'], stats['codex_exec']['limit_total']), (1, 2))
+            self.assertEqual((stats['codex_bridge']['limit_worker'], stats['codex_bridge']['limit_total']), (10, 12))
+            self.assertEqual((stats['codex_exec']['limit_worker'], stats['codex_exec']['limit_total']), (3, 4))
             self.assertEqual((stats['antigravity']['limit_worker'], stats['antigravity']['limit_total']), (2, 3))
-            self.assertEqual((stats['global_worker']['limit_worker'], stats['global_worker']['limit_total']), (5, 5))
+            self.assertEqual((stats['global_worker']['limit_worker'], stats['global_worker']['limit_total']), (12, 12))
             for pool_stats in stats.values():
                 for key in ('total_wait_ms', 'queued', 'active_worker', 'active_priority', 'limit_worker', 'limit_total'):
                     self.assertIn(key, pool_stats)

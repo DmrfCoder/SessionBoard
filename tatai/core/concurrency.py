@@ -12,6 +12,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 import math
 import os
+import re
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -20,15 +23,24 @@ LANE_WORKER = 'worker'
 LANE_PRIORITY = 'priority'
 VALID_LANES = frozenset({LANE_WORKER, LANE_PRIORITY})
 
-DEFAULT_MAX_CODEX_BRIDGES = 6
+DEFAULT_MAX_CODEX_BRIDGES = 12
+MIN_CODEX_BRIDGES_SETTING = 2
+MAX_CODEX_BRIDGES_SETTING = 24
 DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE = 2
 DEFAULT_MAX_CODEX_EXEC = 2
 DEFAULT_CODEX_EXEC_PRIORITY_RESERVE = 1
 DEFAULT_MAX_ANTIGRAVITY_TURNS = 3
 DEFAULT_ANTIGRAVITY_PRIORITY_RESERVE = 1
-DEFAULT_MAX_CONCURRENT_WORKERS = 5
+DEFAULT_MAX_CONCURRENT_WORKERS = 10
+
+CONCURRENCY_SETTINGS_KV_KEY = 'concurrency_settings'
 
 _CANCEL_POLL_SLICE_SECS = 0.05
+_PROGRESS_POLL_SLICE_SECS = 0.5
+_RESOURCE_SAMPLE_TTL_SECS = 3.0
+_RATE_LIMIT_COOLDOWN_SECS = 90.0
+_VM_STAT_PAGE_RE = re.compile(r'page size of (\d+) bytes')
+_VM_STAT_COUNT_RE = re.compile(r'^Pages\s+([^:]+):\s+(\d+)\.', re.MULTILINE)
 
 
 class SlotTimeoutError(TimeoutError):
@@ -143,6 +155,7 @@ class ConcurrencyLaneLimiter:
         self._total_timeouts = 0
         self._total_cancelled = 0
         self._owner_counts: dict[int, int] = {}
+        self._last_progress_at = time.monotonic()
 
     @property
     def condition(self) -> threading.Condition:
@@ -181,6 +194,7 @@ class ConcurrencyLaneLimiter:
             self._active_worker += 1
         self._total_acquired += 1
         self._owner_counts[owner_tid] = self._owner_counts.get(owner_tid, 0) + 1
+        self._last_progress_at = time.monotonic()
 
     def _record_wait_locked(self, wait_ms: float) -> None:
         if wait_ms <= 0.0:
@@ -199,6 +213,7 @@ class ConcurrencyLaneLimiter:
             self._owner_counts.pop(owner_tid, None)
         else:
             self._owner_counts[owner_tid] = prev - 1
+        self._last_progress_at = time.monotonic()
 
     def _release(self, lane: str, owner_tid: int) -> None:
         with self._cond:
@@ -223,14 +238,32 @@ class ConcurrencyLaneLimiter:
         cancel_event: threading.Event | None = None,
         stop_event: threading.Event | None = None,
         timeout: float | None = None,
+        progress_aware: bool = False,
+        activity_probe: Callable[[], float | None] | None = None,
+        max_total_wait: float | None = 3600.0,
     ) -> SlotLease:
         lane_name = normalize_lane(lane)
         cancel_ev = cancel_event if cancel_event is not None else stop_event
         if timeout is not None and (not isinstance(timeout, (int, float)) or not math.isfinite(timeout)):
             timeout = None
-        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        if max_total_wait is not None and (not isinstance(max_total_wait, (int, float)) or not math.isfinite(max_total_wait)):
+            max_total_wait = None
+        now_start = time.monotonic()
+        deadline = None if timeout is None else (now_start + float(timeout))
+        hard_deadline = None if (not progress_aware or max_total_wait is None) else (now_start + float(max_total_wait))
         owner_tid = threading.get_ident()
         parent = self._global_worker_limiter if lane_name == LANE_WORKER else None
+
+        def _probe_progress_locked() -> float:
+            ts = max(self._last_progress_at, parent._last_progress_at if parent is not None else 0.0)
+            if callable(activity_probe):
+                try:
+                    probed = activity_probe()
+                    if isinstance(probed, (int, float)) and math.isfinite(probed) and probed > ts:
+                        ts = float(probed)
+                except Exception:
+                    pass
+            return ts
 
         with self._cond:
             if cancel_ev is not None and cancel_ev.is_set():
@@ -251,6 +284,7 @@ class ConcurrencyLaneLimiter:
                 raise SlotTimeoutError(f'{self.name} 并发已满，未能获取槽位')
 
             started = time.monotonic()
+            last_seen_progress = _probe_progress_locked() if progress_aware else 0.0
             if lane_name == LANE_PRIORITY:
                 self._queued_priority += 1
             else:
@@ -280,21 +314,41 @@ class ConcurrencyLaneLimiter:
                             parent._claim_locked(LANE_WORKER, owner_tid)
                         return SlotLease(self, lane_name, wait_ms, owner_tid)
 
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
+                    now_m = time.monotonic()
+                    if progress_aware and deadline is not None:
+                        cur_progress = _probe_progress_locked()
+                        if cur_progress > last_seen_progress:
+                            last_seen_progress = cur_progress
+                            deadline = now_m + float(timeout)
+
+                    effective_deadline = deadline
+                    if hard_deadline is not None:
+                        effective_deadline = hard_deadline if effective_deadline is None else min(effective_deadline, hard_deadline)
+
+                    if effective_deadline is not None:
+                        remaining = effective_deadline - now_m
                         if remaining <= 0:
-                            wait_ms = (time.monotonic() - started) * 1000.0
+                            wait_ms = (now_m - started) * 1000.0
                             self._record_wait_locked(wait_ms)
                             self._total_timeouts += 1
                             if parent is not None:
                                 parent._record_wait_locked(wait_ms)
                                 parent._total_timeouts += 1
+                            if progress_aware:
+                                raise SlotTimeoutError(
+                                    f'{self.name} 并发已满，排队等待超过 {timeout:g} 秒且队列长时间无推进'
+                                )
                             raise SlotTimeoutError(
                                 f'{self.name} 并发已满，排队等待超过 {timeout:g} 秒'
                             )
-                        wait_slice = min(remaining, _CANCEL_POLL_SLICE_SECS) if cancel_ev is not None else remaining
+                        poll_cap = _CANCEL_POLL_SLICE_SECS if cancel_ev is not None else (
+                            _PROGRESS_POLL_SLICE_SECS if progress_aware else remaining
+                        )
+                        wait_slice = min(remaining, poll_cap)
                     else:
-                        wait_slice = _CANCEL_POLL_SLICE_SECS if cancel_ev is not None else None
+                        wait_slice = _CANCEL_POLL_SLICE_SECS if cancel_ev is not None else (
+                            _PROGRESS_POLL_SLICE_SECS if progress_aware else None
+                        )
 
                     self._cond.wait(timeout=wait_slice)
             finally:
@@ -358,13 +412,301 @@ class ConcurrencyLaneLimiter:
 # a per-pool limit and the global worker cap is strictly atomic and deadlock-free.
 _SHARED_POOL_CONDITION = threading.Condition()
 
+_SETTINGS_LOCK = threading.Lock()
+_SETTINGS_CACHE: dict[str, Any] = {
+    'loaded_dir': None,
+    'max_codex_bridges': DEFAULT_MAX_CODEX_BRIDGES,
+    'dynamic_enabled': True,
+}
 
-def _global_worker_limit() -> int:
-    return _positive_env_int('TOWER_MAX_CONCURRENT_WORKERS', DEFAULT_MAX_CONCURRENT_WORKERS)
+
+def _resolve_settings_data_dir(data_dir=None):
+    if data_dir is not None:
+        return data_dir
+    try:
+        from tatai.core import paths
+        return paths.DATA_DIR
+    except Exception:
+        return None
+
+
+def _clamp_codex_limit(value: Any, default: int = DEFAULT_MAX_CODEX_BRIDGES) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_CODEX_BRIDGES_SETTING, min(MAX_CODEX_BRIDGES_SETTING, parsed))
+
+
+def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
+    """Read persisted concurrency settings (`max_codex_bridges`, `dynamic_enabled`)."""
+    resolved = _resolve_settings_data_dir(data_dir)
+    resolved_key = str(resolved) if resolved is not None else None
+    with _SETTINGS_LOCK:
+        if _SETTINGS_CACHE['loaded_dir'] == resolved_key and resolved_key is not None:
+            return {
+                'max_codex_bridges': _SETTINGS_CACHE['max_codex_bridges'],
+                'dynamic_enabled': _SETTINGS_CACHE['dynamic_enabled'],
+            }
+    stored = None
+    if resolved is not None:
+        try:
+            from tatai.storage import stores
+            stored = stores.get_kv(resolved, CONCURRENCY_SETTINGS_KV_KEY, None)
+        except Exception:
+            stored = None
+    max_bridges = DEFAULT_MAX_CODEX_BRIDGES
+    dynamic_enabled = True
+    if isinstance(stored, dict):
+        if 'max_codex_bridges' in stored:
+            max_bridges = _clamp_codex_limit(stored.get('max_codex_bridges'), DEFAULT_MAX_CODEX_BRIDGES)
+        if isinstance(stored.get('dynamic_enabled'), bool):
+            dynamic_enabled = stored['dynamic_enabled']
+    with _SETTINGS_LOCK:
+        _SETTINGS_CACHE['loaded_dir'] = resolved_key
+        _SETTINGS_CACHE['max_codex_bridges'] = max_bridges
+        _SETTINGS_CACHE['dynamic_enabled'] = dynamic_enabled
+        return {
+            'max_codex_bridges': max_bridges,
+            'dynamic_enabled': dynamic_enabled,
+        }
+
+
+def set_concurrency_settings(
+    data_dir=None,
+    *,
+    max_codex_bridges: int | None = None,
+    dynamic_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Validate, persist, and immediately apply concurrency settings."""
+    current = get_concurrency_settings(data_dir)
+    next_max = current['max_codex_bridges']
+    next_dyn = current['dynamic_enabled']
+    if max_codex_bridges is not None:
+        if isinstance(max_codex_bridges, bool):
+            raise ValueError('max_codex_bridges must be an integer')
+        parsed = int(max_codex_bridges)
+        if parsed < MIN_CODEX_BRIDGES_SETTING or parsed > MAX_CODEX_BRIDGES_SETTING:
+            raise ValueError(
+                f'max_codex_bridges must be between {MIN_CODEX_BRIDGES_SETTING} and {MAX_CODEX_BRIDGES_SETTING}'
+            )
+        next_max = parsed
+    if dynamic_enabled is not None:
+        if not isinstance(dynamic_enabled, bool):
+            raise ValueError('dynamic_enabled must be a boolean')
+        next_dyn = dynamic_enabled
+
+    payload = {'max_codex_bridges': next_max, 'dynamic_enabled': next_dyn}
+    resolved = _resolve_settings_data_dir(data_dir)
+    resolved_key = str(resolved) if resolved is not None else None
+    if resolved is not None:
+        try:
+            from tatai.storage import stores
+            stores.set_kv(resolved, CONCURRENCY_SETTINGS_KV_KEY, payload)
+        except Exception:
+            pass
+    with _SETTINGS_LOCK:
+        _SETTINGS_CACHE['loaded_dir'] = resolved_key
+        _SETTINGS_CACHE['max_codex_bridges'] = next_max
+        _SETTINGS_CACHE['dynamic_enabled'] = next_dyn
+    _RESOURCE_CONTROLLER.on_settings_changed(next_max)
+    notify_all()
+    return dict(payload)
+
+
+def _sample_host_resources() -> dict[str, Any]:
+    """Lightweight, zero-dependency host CPU & memory pressure snapshot."""
+    cpu_count = max(1, int(os.cpu_count() or 4))
+    load_1m = 0.0
+    try:
+        load_1m = float(os.getloadavg()[0])
+    except (OSError, AttributeError):
+        load_1m = 0.0
+    load_ratio = round(load_1m / cpu_count, 3)
+
+    mem_pressure = 'normal'
+    mem_total_gb: float | None = None
+    mem_available_gb: float | None = None
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.run(
+                ['sysctl', '-n', 'kern.memorystatus_vm_pressure_level', 'hw.memsize'],
+                capture_output=True, text=True, timeout=0.25, check=False,
+            )
+            if out.returncode == 0:
+                lines = [ln.strip() for ln in (out.stdout or '').splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    level = int(lines[0])
+                    mem_pressure = 'critical' if level >= 4 else ('warn' if level >= 2 else 'normal')
+                    mem_total_gb = round(int(lines[1]) / (1024 ** 3), 2)
+        except Exception:
+            pass
+        try:
+            vm = subprocess.run(
+                ['vm_stat'], capture_output=True, text=True, timeout=0.25, check=False,
+            )
+            if vm.returncode == 0 and vm.stdout:
+                m_ps = _VM_STAT_PAGE_RE.search(vm.stdout)
+                page_size = int(m_ps.group(1)) if m_ps else 16384
+                counts = {k.strip().lower(): int(v) for k, v in _VM_STAT_COUNT_RE.findall(vm.stdout)}
+                avail_pages = (
+                    counts.get('free', 0)
+                    + counts.get('inactive', 0)
+                    + counts.get('speculative', 0)
+                    + counts.get('purgeable', 0)
+                )
+                if avail_pages > 0:
+                    mem_available_gb = round((avail_pages * page_size) / (1024 ** 3), 2)
+        except Exception:
+            pass
+    return {
+        'cpu_count': cpu_count,
+        'load_1m': round(load_1m, 2),
+        'load_ratio': load_ratio,
+        'mem_pressure': mem_pressure,
+        'mem_available_gb': mem_available_gb,
+        'mem_total_gb': mem_total_gb,
+    }
+
+
+class _SystemResourceController:
+    """AIMD-style adaptive ceiling controller with hysteresis and 429 negative feedback."""
+
+    def __init__(self, sampler: Callable[[], dict[str, Any]] | None = None):
+        self._lock = threading.Lock()
+        self._sampler = sampler or _sample_host_resources
+        self._last_sampled_at = 0.0
+        self._last_sample: dict[str, Any] = {
+            'cpu_count': max(1, int(os.cpu_count() or 4)),
+            'load_1m': 0.0,
+            'load_ratio': 0.0,
+            'mem_pressure': 'normal',
+            'mem_available_gb': None,
+            'mem_total_gb': None,
+        }
+        self._effective_limit: int | None = None
+        self._idle_streak = 0
+        self._rate_limit_until = 0.0
+        self._mode = 'expanded'
+
+    def on_settings_changed(self, new_ceiling: int) -> None:
+        with self._lock:
+            self._effective_limit = new_ceiling
+            self._idle_streak = 0
+            self._last_sampled_at = 0.0
+
+    def record_rate_limit(self, cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._rate_limit_until = max(self._rate_limit_until, now + max(5.0, float(cooldown_secs)))
+            self._idle_streak = 0
+            if self._effective_limit is not None:
+                self._effective_limit = max(4, self._effective_limit - 2)
+            self._mode = 'backoff_429'
+
+    def effective_codex_limit(self, configured_ceiling: int, *, dynamic_enabled: bool, force_sample: bool = False) -> int:
+        ceiling = _clamp_codex_limit(configured_ceiling)
+        if not dynamic_enabled:
+            with self._lock:
+                self._effective_limit = ceiling
+                self._mode = 'fixed'
+            return ceiling
+
+        floor = min(ceiling, 4)
+        now = time.monotonic()
+        need_sample = False
+        with self._lock:
+            if force_sample or self._effective_limit is None or (now - self._last_sampled_at) >= _RESOURCE_SAMPLE_TTL_SECS:
+                need_sample = True
+        if need_sample:
+            try:
+                sample = self._sampler()
+            except Exception:
+                sample = dict(self._last_sample)
+        else:
+            sample = None
+
+        increased = False
+        with self._lock:
+            if sample is not None:
+                self._last_sample = sample
+                self._last_sampled_at = now
+            cur_sample = self._last_sample
+            prev = self._effective_limit
+            current = ceiling if prev is None else max(floor, min(ceiling, prev))
+
+            load_ratio = float(cur_sample.get('load_ratio') or 0.0)
+            mem_pressure = str(cur_sample.get('mem_pressure') or 'normal')
+            avail_gb = cur_sample.get('mem_available_gb')
+            rate_limited = now < self._rate_limit_until
+
+            if mem_pressure == 'critical' or (avail_gb is not None and avail_gb < 1.5) or load_ratio >= 1.15:
+                next_lim = floor
+                self._idle_streak = 0
+                self._mode = 'throttled_critical'
+            elif mem_pressure == 'warn' or (avail_gb is not None and avail_gb < 3.0) or load_ratio >= 0.85:
+                next_lim = max(floor, ceiling // 2)
+                self._idle_streak = 0
+                self._mode = 'throttled_pressure'
+            elif rate_limited:
+                next_lim = max(floor, min(current, max(floor, ceiling - 2)))
+                self._idle_streak = 0
+                self._mode = 'backoff_429'
+            elif load_ratio >= 0.65 or (avail_gb is not None and avail_gb < 6.0):
+                next_lim = current
+                self._idle_streak = 0
+                self._mode = 'steady'
+            else:
+                if current < ceiling:
+                    self._idle_streak += 1
+                    if self._idle_streak >= 2:
+                        next_lim = min(ceiling, current + 2)
+                        self._idle_streak = 0
+                    else:
+                        next_lim = current
+                else:
+                    next_lim = ceiling
+                    self._idle_streak = 0
+                self._mode = 'expanded' if next_lim >= ceiling else 'recovering'
+
+            self._effective_limit = next_lim
+            increased = prev is not None and next_lim > prev
+
+        if increased:
+            notify_all()
+        return next_lim
+
+    def snapshot(self, configured_ceiling: int, *, dynamic_enabled: bool, force_sample: bool = False) -> dict[str, Any]:
+        effective = self.effective_codex_limit(
+            configured_ceiling, dynamic_enabled=dynamic_enabled, force_sample=force_sample,
+        )
+        now = time.monotonic()
+        with self._lock:
+            return {
+                **self._last_sample,
+                'effective_codex_total': effective,
+                'rate_limited': now < self._rate_limit_until,
+                'mode': self._mode,
+            }
+
+
+_RESOURCE_CONTROLLER = _SystemResourceController()
+
+
+def record_upstream_rate_limit(pool: str = 'codex_bridge', cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> None:
+    """Apply temporary dynamic backoff when upstream API returns 429 / rate limit."""
+    if pool in {'codex_bridge', 'codex_exec', 'global_worker'}:
+        _RESOURCE_CONTROLLER.record_rate_limit(cooldown_secs=cooldown_secs)
 
 
 def _codex_bridge_total_limit() -> int:
-    return _positive_env_int('TOWER_MAX_CODEX_BRIDGES', DEFAULT_MAX_CODEX_BRIDGES)
+    env_val = _optional_positive_env_int('TOWER_MAX_CODEX_BRIDGES')
+    if env_val is not None:
+        return env_val
+    cfg = get_concurrency_settings()
+    return _RESOURCE_CONTROLLER.effective_codex_limit(
+        cfg['max_codex_bridges'], dynamic_enabled=cfg['dynamic_enabled'],
+    )
 
 
 def _codex_bridge_worker_limit() -> int:
@@ -376,8 +718,20 @@ def _codex_bridge_worker_limit() -> int:
     )
 
 
+def _global_worker_limit() -> int:
+    env_val = _optional_positive_env_int('TOWER_MAX_CONCURRENT_WORKERS')
+    if env_val is not None:
+        return env_val
+    # Scale the global worker cap with the dynamic Codex worker ceiling so Codex is never
+    # artificially choked by a lower static global cap when the user raises the ceiling.
+    return max(DEFAULT_MAX_CONCURRENT_WORKERS, _codex_bridge_worker_limit() + 2)
+
+
 def _codex_exec_total_limit() -> int:
-    return _positive_env_int('TOWER_MAX_CODEX_EXEC', DEFAULT_MAX_CODEX_EXEC)
+    env_val = _optional_positive_env_int('TOWER_MAX_CODEX_EXEC')
+    if env_val is not None:
+        return env_val
+    return max(DEFAULT_MAX_CODEX_EXEC, min(4, _codex_bridge_total_limit() // 3))
 
 
 def _codex_exec_worker_limit() -> int:
@@ -400,6 +754,33 @@ def _antigravity_worker_limit() -> int:
         DEFAULT_ANTIGRAVITY_PRIORITY_RESERVE,
         env_override=_optional_positive_env_int('TOWER_MAX_ANTIGRAVITY_WORKERS'),
     )
+
+
+def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -> dict[str, Any]:
+    """Full settings + live dynamic resource snapshot for `/api/concurrency/settings`."""
+    cfg = get_concurrency_settings(data_dir)
+    env_override = _optional_positive_env_int('TOWER_MAX_CODEX_BRIDGES')
+    resource = _RESOURCE_CONTROLLER.snapshot(
+        cfg['max_codex_bridges'],
+        dynamic_enabled=cfg['dynamic_enabled'],
+        force_sample=force_sample,
+    )
+    bridge_stats = _CODEX_BRIDGE_LIMITER.stats()
+    global_stats = _GLOBAL_WORKER_LIMITER.stats()
+    return {
+        'ok': True,
+        'max_codex_bridges': cfg['max_codex_bridges'],
+        'min_limit': MIN_CODEX_BRIDGES_SETTING,
+        'max_limit': MAX_CODEX_BRIDGES_SETTING,
+        'dynamic_enabled': cfg['dynamic_enabled'],
+        'env_override': env_override,
+        'effective_codex_total': bridge_stats['limit_total'],
+        'effective_codex_worker': bridge_stats['limit_worker'],
+        'effective_global_worker': global_stats['limit_worker'],
+        'active_codex': bridge_stats['active_total'],
+        'queued_codex': bridge_stats['queued'],
+        'resource': resource,
+    }
 
 
 _GLOBAL_WORKER_LIMITER = ConcurrencyLaneLimiter(

@@ -4220,6 +4220,92 @@ def _reverify_empty_antigravity_reply(
     return '', baseline
 
 
+_TOWER_DEPLOY_WAIT_RE = re.compile(
+    r'部署|合回|主干|回调|第\s*\d+\s*批|批次|deploy|merge|callback',
+    re.IGNORECASE,
+)
+_TOWER_WATCH_WAIT_RE = re.compile(
+    r'守望|定时|schedule|watch|cron|异步唤醒',
+    re.IGNORECASE,
+)
+_EXTERNAL_CALLBACK_BREAK = object()
+_EXTERNAL_CALLBACK_CHECK_INTERVAL = 1.0
+
+
+def _pending_tower_external_callback(board, root_sid, *, brief=''):
+    """Detect a Tower-managed external callback that cannot deliver while `root_sid` is busy."""
+    if not root_sid:
+        return None
+    try:
+        from tatai.core import worktree_integrator
+        from tatai.web.handlers.worktree import bound_worktree
+
+        record = bound_worktree(board, root_sid, include_inactive=True)
+        if record:
+            meta = record.get('meta') or {}
+            pending = meta.get('pending_post_deploy_continuation') or {}
+            if pending.get('batch_id') and not pending.get('claimed'):
+                seq = pending.get('batch_seq')
+                label = f'第 {seq} 批主干部署回执' if seq is not None else '主干部署回执'
+                return {
+                    'kind': 'deploy_callback',
+                    'state': 'pending',
+                    'batch_id': pending.get('batch_id'),
+                    'batch_seq': seq,
+                    'summary': f'{label}已就绪，正在释放当前回合以接收自动回调',
+                }
+            callback = worktree_integrator.resolve_deploy_callback(record)
+            if callback and callback.get('state') == 'pending':
+                seq = callback.get('batch_seq')
+                label = f'第 {seq} 批主干部署回执' if seq is not None else '主干部署回执'
+                return {
+                    'kind': 'deploy_callback',
+                    'state': 'pending',
+                    'batch_id': callback.get('batch_id'),
+                    'batch_seq': seq,
+                    'summary': f'{label}已就绪，正在释放当前回合以接收自动回调',
+                }
+            if (callback and callback.get('state') == 'armed'
+                    and callback.get('batch_state') in {'merging', 'queued', 'started', 'deferred_waiting'}
+                    and brief and _TOWER_DEPLOY_WAIT_RE.search(brief)):
+                seq = callback.get('batch_seq')
+                label = f'第 {seq} 批主干部署' if seq is not None else '主干部署'
+                return {
+                    'kind': 'deploy_callback',
+                    'state': 'armed',
+                    'batch_id': callback.get('batch_id'),
+                    'batch_seq': seq,
+                    'summary': f'{label}自动回调已挂起，已释放当前回合等待回调送达',
+                }
+    except Exception:
+        pass
+
+    try:
+        from tatai.core import schedule_store
+
+        for run in schedule_store.list_running_runs() or ():
+            if run.get('target_session_id') == root_sid and not run.get('request_id'):
+                return {
+                    'kind': 'schedule_wakeup',
+                    'state': 'pending',
+                    'job_id': run.get('job_id'),
+                    'run_id': run.get('run_id'),
+                    'summary': '定时/异步守望唤醒已就绪，正在释放当前回合以接收唤醒',
+                }
+        if brief and _TOWER_WATCH_WAIT_RE.search(brief):
+            watches = schedule_store.list_active_watches(root_sid) or ()
+            if watches:
+                return {
+                    'kind': 'schedule_wakeup',
+                    'state': 'armed',
+                    'job_id': watches[0].get('job_id'),
+                    'summary': '异步守望已登记，已释放当前回合等待唤醒送达',
+                }
+    except Exception:
+        pass
+    return None
+
+
 def _await_worker_reply(
     board,
     root_sid,
@@ -4238,6 +4324,7 @@ def _await_worker_reply(
     on_worker_bound=None,
     preserve_active_roles=False,
     mid_turn_inject_guard=None,
+    wait_outcome=None,
 ):
     """Collect the reply for one role, including any explicit pauses before its final result."""
     deadline = deadline if deadline is not None else (time.monotonic() + WORKER_STEP_TIMEOUT)
@@ -4301,10 +4388,20 @@ def _await_worker_reply(
             cleaned = teams.strip_wait_tags(teams.strip_hallucinated_turn_tail(reply)).strip()
             note = f'（注：当前执行通道不支持回合结束后自动异步唤醒，已将阶段进度直接交回继续推进；未完等待项：{brief}）'
             return f'{cleaned}\n\n{note}' if cleaned else note
+        ext_cb = _pending_tower_external_callback(board, root_sid, brief=brief)
+        if ext_cb is not None:
+            if guard is not None:
+                with guard.lock:
+                    guard.closed = True
+            if isinstance(wait_outcome, dict):
+                wait_outcome['external_callback'] = ext_cb
+            cleaned = teams.strip_wait_tags(teams.strip_hallucinated_turn_tail(reply)).strip()
+            return cleaned or ext_cb['summary']
         waits += 1
         if waits > MAX_WORKER_WAITS:
             raise RuntimeError('当前角色等待后台回执次数已达上限')
         # Advance only through the wait reply we actually consumed. A later wakeup may already be on disk.
+        last_wait_reply = reply
         wait_brief = '等待后台 · ' + brief
         if (parallel_group or preserve_active_roles or cancel_event is not None) and (slot_id or role_id):
             _update_parallel_role_slot(
@@ -4319,16 +4416,35 @@ def _await_worker_reply(
             teams.update_team_state(root_sid, active_task_brief=wait_brief, active_worker_baseline=cursor)
         board.bump_event_seq()
 
+        last_cb_check = [0.0]
+
         def read_wakeup_reply():
             candidate = _extract_latest_assistant_reply(
                 board, worker_sid, cursor, flush_wait=0.0, final_only=True, with_cursor=True,
             )
-            return candidate if candidate[0] else None
+            if candidate[0]:
+                return candidate
+            now_m = time.monotonic()
+            if now_m - last_cb_check[0] >= _EXTERNAL_CALLBACK_CHECK_INTERVAL:
+                last_cb_check[0] = now_m
+                pending_cb = _pending_tower_external_callback(board, root_sid, brief='')
+                if pending_cb is not None:
+                    return (_EXTERNAL_CALLBACK_BREAK, pending_cb)
+            return None
 
         reply, cursor = _await_worker_completion(
             board, worker_sid, stop_event, is_root_worker=is_root_worker,
             after_settle=read_wakeup_reply, deadline=deadline, **completion_kw,
         )
+        if reply is _EXTERNAL_CALLBACK_BREAK:
+            ext_cb = cursor
+            if guard is not None:
+                with guard.lock:
+                    guard.closed = True
+            if isinstance(wait_outcome, dict):
+                wait_outcome['external_callback'] = ext_cb
+            cleaned = teams.strip_wait_tags(teams.strip_hallucinated_turn_tail(last_wait_reply)).strip()
+            return cleaned or ext_cb['summary']
 
 
 def _should_call_archive_bridge(worker_executor):
@@ -5939,6 +6055,7 @@ def _execute_role_attempt(
     attach_failover = {'failover': failover, 'worker_binding_role_id': binding_role_id} if failover else {}
     worker_sid = pre_worker_sid
     canceled = False
+    wait_outcome = {}
     try:
         _check_step_cancellation(stop_event, cancel_event)
         attached = False
@@ -6165,6 +6282,8 @@ def _execute_role_attempt(
                 wait_kw['cancel_event'] = cancel_event
             if mid_turn_inject_guard is not None and _accepts_kwarg(_await_worker_reply, 'mid_turn_inject_guard'):
                 wait_kw['mid_turn_inject_guard'] = mid_turn_inject_guard
+            if _accepts_kwarg(_await_worker_reply, 'wait_outcome'):
+                wait_kw['wait_outcome'] = wait_outcome
             if update_slot:
                 raw_reply = _await_worker_reply(
                     board,
@@ -6514,6 +6633,7 @@ def _execute_role_attempt(
         'probe_directive': probe_directive,
         'probe_error': probe_error,
         'async_handoff': async_handoff,
+        'external_callback_wait': wait_outcome.get('external_callback'),
         'cancel_tasks': cancel_tasks,
         'worker_sid': worker_sid,
         'actual_harness': actual_harness,
@@ -11333,6 +11453,26 @@ def _run_dynamic_flow(
             if not delegations and not auto_escalation_reason:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
                 handoff_directive = res.get('async_handoff')
+                external_callback_wait = res.get('external_callback_wait')
+                if (external_callback_wait and not (directive or probe_error)
+                        and (current_role['id'] in {coord_id, entry_id} or current_role.get('can_delegate'))
+                        and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'):
+                    _check_step_cancellation(stop_event)
+                    _, reason = final_gate.explain_gate_mode(team_cfg, {'async_handoff_verified': True})
+                    res['reply_meta'].update(
+                        is_intermediate=False,
+                        external_callback_wait=external_callback_wait,
+                        final_gate_skip_reason=reason,
+                    )
+                    res['raw_reply'] = res['clean_reply'] or external_callback_wait.get('summary') or (
+                        '正在等待外部回调送达，已释放当前回合。'
+                    )
+                    if res['seq'] is None:
+                        _commit_role_reply(
+                            board, root_sid, current_role, res,
+                            clear_active_worker=True, allow_mermaid=allow_mermaid,
+                        )
+                    return 'awaiting_async'
                 if (res['seq'] is None and (current_role['id'] in {coord_id, entry_id} or current_role.get('can_delegate'))
                         and not initial_state.get('turn_read_only')
                         and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
@@ -13953,8 +14093,11 @@ def start_team_turn(
                 from tatai.web.handlers import worktree as worktree_handlers
 
                 if is_post_deploy_report:
+                    stopped_by_user = outcome == 'stopped' or stop_event.is_set()
                     worktree_handlers.finish_post_deploy_report(
-                        board, root_session_id, req_id, completed=outcome == 'completed' and not stop_event.is_set(),
+                        board, root_session_id, req_id,
+                        completed=outcome == 'completed' and not stopped_by_user,
+                        canceled=stopped_by_user,
                     )
                 elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
                     if not (turn_read_only or (user_meta or {}).get('guest_tool_policy')):
@@ -14097,6 +14240,11 @@ def start_team_turn(
                 except Exception:
                     _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
             if outcome in {'completed', 'awaiting_async', 'stopped'}:
+                try:
+                    from tatai.core import worktree_integrator
+                    worktree_integrator.flush_pending_post_deploy_continuations(board)
+                except Exception:
+                    _LOG.exception('Unable to flush pending post-deploy continuations for %s', root_session_id)
                 _dispatch_next_team_followup(board, root_session_id)
 
     try:

@@ -306,7 +306,7 @@ class CodexBridgeLimitTests(unittest.TestCase):
         self.assertEqual(startup.test_events[-1]['status'], 'completed')
 
     def test_short_rpc_pool_is_isolated_from_full_worker_slots(self):
-        self.assertEqual(bridge_module.MAX_CONCURRENT_APP_SERVERS, 6)
+        self.assertEqual(bridge_module.MAX_CONCURRENT_APP_SERVERS, 12)
         self.assertEqual(bridge_module.MAX_CONCURRENT_SHORT_RPCS, 4)
         holder = self.new_bridge('hold')
         held = self.start(holder)

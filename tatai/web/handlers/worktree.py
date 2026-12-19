@@ -268,7 +268,7 @@ def is_post_deploy_report_followup(followup):
                 and '<tower-post-deploy-report' in (followup.get('original_prompt') or '')))
 
 
-def finish_post_deploy_report(board, sid, request_id, *, completed):
+def finish_post_deploy_report(board, sid, request_id, *, completed, canceled=False):
     """Close a claimed report even when the host finishes before dispatch returns."""
     record = bound_worktree(board, sid, include_inactive=True)
     if not record or _record_sid(record) != sid:
@@ -278,14 +278,15 @@ def finish_post_deploy_report(board, sid, request_id, *, completed):
     handoff = meta.get('deploy_handoff') or {}
     if handoff.get('integrator_session_id') or pending.get('batch_id') in (meta.get('deploy_callbacks') or {}):
         worktree_integrator.finish_deploy_callback_report(board, record['session_id'], sid, request_id,
-                                                        completed=completed)
+                                                        completed=completed, canceled=canceled)
         return
     if (pending.get('mode') != 'report' or pending.get('request_id') != request_id
             or pending.get('batch_id') != handoff.get('batch_id')):
         return
+    next_state = 'reported' if completed else ('canceled' if canceled else 'failed')
     _update_worktree_meta_if_current(worktree_store(board), record, {
         'pending_post_deploy_continuation': None,
-        'deploy_handoff': {**handoff, 'continuation_state': 'reported' if completed else 'failed'},
+        'deploy_handoff': {**handoff, 'continuation_state': next_state},
     }, check=('pending_post_deploy_continuation',))
 
 
@@ -1174,7 +1175,11 @@ def project_deploy_activity(board, task, record, *, children=None, child_tasks=N
         with board.lock:
             seen = (getattr(board, 'read_markers', {}) or {}).get(task['session_id'], 0)
         notice_state = notice.get('callback_state')
-        if (notice.get('at', 0) > seen and (notice_state in {'canceled', 'failed'}
+        stale_failed_notice = (
+            notice_state == 'failed'
+            and (meta.get('last_human_turn_at') or 0) > (notice.get('at') or 0)
+        )
+        if (not stale_failed_notice and notice.get('at', 0) > seen and (notice_state in {'canceled', 'failed'}
                 or notice_state == 'superseded' and notice.get('batch_state') == 'blocked')):
             task['last_activity_at'] = max(task.get('last_activity_at') or task.get('updated_at') or 0, notice['at'])
             task['app_unread'] = True
@@ -1580,6 +1585,7 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
     updates = {}
     if new_human_turn:
         updates.update(last_human_turn_at=now, post_deploy_continue_count=0, deploy_handoff_warning=None)
+        updates.update(worktree_integrator.supersede_failed_callback_on_human_turn(meta, at=now))
     if not internal and meta.get('conflict_activity_guard'):
         updates['conflict_activity_guard'] = None
     if current['status'] not in worktree.AUTO_MERGE_STATUSES:

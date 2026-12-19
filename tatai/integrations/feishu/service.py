@@ -106,6 +106,7 @@ _DEPLOY_CALLBACK_REASON_TEXT = {
     'model_canceled': '已按用户要求取消自动回调。',
     'dispatch_error': '自动回调派发失败。',
     'newer_deploy_batch': '自动回调已由更新的部署批次接替。',
+    'human_takeover': '用户已发送新消息接管会话，旧回调已作废。',
 }
 
 

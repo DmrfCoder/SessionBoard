@@ -2913,6 +2913,49 @@ def get_runtime_metrics(self, path, match):
                     antigravity=stats(antigravity_sessions, 'cache_stats')),
         sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
         aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
-        concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats')))
+        concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats'),
+        concurrency_settings=stats(concurrency, 'concurrency_settings_payload', getattr(self.server, 'data_dir', None))))
+
+
+def get_concurrency_settings_route(self, path, match):
+    from tatai.core import concurrency
+    data_dir = getattr(self.server, 'data_dir', None)
+    self.send_json(200, concurrency.concurrency_settings_payload(data_dir, force_sample=True))
+
+
+def post_concurrency_settings_route(self, path, match):
+    from tatai.core import concurrency
+    try:
+        payload = self.read_browser_json(2048)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)[:200]})
+        return
+    if not isinstance(payload, dict):
+        self.send_json(400, {'error': '请求体必须是 JSON 对象'})
+        return
+    perms = getattr(self.server, 'board_permissions', None)
+    allow_remote = bool(getattr(perms, 'allow_remote_settings', False)) or bool(
+        getattr(self.server, 'allow_remote_settings', False)
+    )
+    if not self.from_local_browser() and not allow_remote:
+        self.send_json(403, {'error': 'forbidden', 'message': '远程设备默认不能修改全局并发设置'})
+        return
+    data_dir = getattr(self.server, 'data_dir', None)
+    try:
+        concurrency.set_concurrency_settings(
+            data_dir,
+            max_codex_bridges=payload.get('max_codex_bridges') if 'max_codex_bridges' in payload else None,
+            dynamic_enabled=payload.get('dynamic_enabled') if 'dynamic_enabled' in payload else None,
+        )
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)[:200]})
+        return
+    self.send_json(200, concurrency.concurrency_settings_payload(data_dir, force_sample=True))
+
 
 GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))
+GET_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', get_concurrency_settings_route))
+POST_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', post_concurrency_settings_route))

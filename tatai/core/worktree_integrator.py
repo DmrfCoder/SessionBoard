@@ -327,7 +327,37 @@ def _selected_callback(record, *, batch_id=None):
     if (not handoff.get('integrator_session_id') or _is_implicit_source(handoff)
             or batch_id is not None and handoff.get('batch_id') != batch_id):
         return None
-    return callbacks.get(handoff.get('batch_id')) or _legacy_callback(meta, handoff)
+    selected = callbacks.get(handoff.get('batch_id')) or _legacy_callback(meta, handoff)
+    if (batch_id is None and selected and selected.get('state') == 'failed'
+            and (meta.get('last_human_turn_at') or 0) > (selected.get('updated_at') or 0)):
+        return {**selected, 'state': 'superseded', 'reason': 'human_takeover'}
+    return selected
+
+
+def supersede_failed_callback_on_human_turn(meta, *, at):
+    """Mark a stale failed deploy callback superseded once the user takes over the session."""
+    if not isinstance(meta, dict):
+        return {}
+    handoff = meta.get('deploy_handoff') or {}
+    batch_id = handoff.get('batch_id')
+    callbacks = dict(meta.get('deploy_callbacks') or {})
+    cb = callbacks.get(batch_id) if batch_id else None
+    updates = {}
+    failed_batch = None
+    if cb and cb.get('state') == 'failed' and at >= (cb.get('updated_at') or 0):
+        callbacks[batch_id] = {**cb, 'state': 'superseded', 'reason': 'human_takeover', 'updated_at': at}
+        updates['deploy_callbacks'] = callbacks
+        updates['deploy_handoff'] = {**handoff, 'continuation_state': 'superseded'}
+        failed_batch = batch_id
+    elif handoff.get('continuation_state') == 'failed' and at >= (handoff.get('at') or 0):
+        updates['deploy_handoff'] = {**handoff, 'continuation_state': 'superseded'}
+        failed_batch = batch_id
+    notice = meta.get('deploy_terminal_notice') or {}
+    if (notice.get('callback_state') == 'failed'
+            and (failed_batch is None or notice.get('batch_id') == failed_batch)
+            and at >= (notice.get('at') or 0)):
+        updates['deploy_terminal_notice'] = None
+    return updates
 
 
 def _callback_view(callback):
@@ -1880,11 +1910,12 @@ def _claim_post_deploy_continuation(store, record_id, pending):
         return True
 
 
-def _finish_callback_delivery(store, conn, record, pending, state, *, error=None):
+def _finish_callback_delivery(store, conn, record, pending, state, *, error=None, reason=None):
     meta = record['meta']
     batch_id = pending['batch_id']
     callback = _delivery_callback(record, pending)
-    reason = 'dispatch_error' if state == 'failed' else None
+    if reason is None:
+        reason = 'dispatch_error' if state == 'failed' else ('user_canceled' if state == 'canceled' else None)
     superseded_by_batch = callback.get('superseded_by_batch')
     if state == 'pending':
         if not pending.get('replay'):
@@ -1926,7 +1957,7 @@ def _finish_post_deploy_continuation(store, record_id, pending, state, *, error=
     return False
 
 
-def finish_deploy_callback_report(board, record_id, sid, request_id, *, completed):
+def finish_deploy_callback_report(board, record_id, sid, request_id, *, completed, canceled=False):
     """Record report completion even if the host finished before dispatch returned."""
     from tatai.web.handlers.worktree import _record_sid
 
@@ -1938,7 +1969,8 @@ def finish_deploy_callback_report(board, record_id, sid, request_id, *, complete
         pending = record['meta'].get('pending_post_deploy_continuation') or {}
         if pending.get('mode') != 'report' or pending.get('request_id') != request_id or not pending.get('claimed'):
             return
-        notice_written = _finish_callback_delivery(store, conn, record, pending, 'reported' if completed else 'failed')
+        next_state = 'reported' if completed else ('canceled' if canceled else 'failed')
+        notice_written = _finish_callback_delivery(store, conn, record, pending, next_state)
     _publish_callback_change(board, notice_written=notice_written)
 
 

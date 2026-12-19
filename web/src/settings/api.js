@@ -151,6 +151,14 @@ export function updateTeamAidenGemini(net, enabled) {
   return requestJson(net, '/api/teams/aiden-gemini', {method: 'POST', body: {enabled: Boolean(enabled)}});
 }
 
+export function fetchConcurrencySettings(net, options = {}) {
+  return requestJson(net, '/api/concurrency/settings', {...options, method: 'GET'});
+}
+
+export function updateConcurrencySettings(net, payload) {
+  return requestJson(net, '/api/concurrency/settings', {method: 'POST', body: payload});
+}
+
 export function getWorktrees(net, options = {}) {
   return requestJson(net, '/api/worktrees', {...options, method: 'GET'});
 }

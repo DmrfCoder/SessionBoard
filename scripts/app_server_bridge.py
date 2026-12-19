@@ -108,7 +108,12 @@ def _positive_env(name, default, parse):
 
 
 def _bridge_limit():
-    return _positive_env("TOWER_MAX_CODEX_BRIDGES", MAX_CONCURRENT_APP_SERVERS, int)
+    return concurrency.codex_bridge_limiter().stats()["limit_total"]
+
+
+def _latest_active_bridge_activity():
+    # Called while _bridge_slots (shared pool condition) is already locked.
+    return max((getattr(b, "last_activity_at", 0.0) or 0.0 for b in list(_active_bridges)), default=0.0)
 
 
 def _short_rpc_limit():
@@ -151,12 +156,14 @@ def _acquire_bridge_slot(bridge, *, pool="worker"):
             lane=lane,
             cancel_event=interrupt_ev,
             timeout=timeout_secs,
+            progress_aware=True,
+            activity_probe=_latest_active_bridge_activity,
         )
     except concurrency.SlotCancelledError as exc:
         bridge._stopped_by_user = True
         raise BridgeError(STOPPED_ERROR) from exc
     except concurrency.SlotTimeoutError as exc:
-        raise BridgeError(f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒") from exc
+        raise BridgeError(str(exc) or f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒") from exc
     with _bridge_slots:
         bridge._slot_lease = lease
         _active_bridges[bridge] = None
@@ -1596,11 +1603,17 @@ class AppServerBridge:
 
     def wait_for_thread_ready(self, startup_timeout=40.0, slot_wait_timeout=None):
         """Wait for a concurrency slot first, then give thread startup the full `startup_timeout`."""
-        if slot_wait_timeout is None:
-            slot_wait_timeout = BRIDGE_SLOT_WAIT_TIMEOUT + 5.0
-        if not self.slot_acquired.wait(timeout=slot_wait_timeout):
-            self.interrupt_requested.set()
-            return False
+        if slot_wait_timeout is not None:
+            if not self.slot_acquired.wait(timeout=slot_wait_timeout):
+                self.interrupt_requested.set()
+                return False
+        else:
+            # Progress-aware queueing is bounded inside `_acquire_bridge_slot`; wait until the slot
+            # is acquired, the bridge finishes/fails, or the user cancels.
+            done_ev = getattr(self, "done", None)
+            while not self.slot_acquired.wait(timeout=0.25):
+                if self.interrupt_requested.is_set() or (done_ev is not None and done_ev.is_set()):
+                    return False
         if self.thread_ready.is_set():
             return True
         return self.thread_ready.wait(timeout=startup_timeout)

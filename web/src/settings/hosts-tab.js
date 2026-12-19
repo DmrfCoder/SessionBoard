@@ -3,6 +3,7 @@
 // App Translocation warning, and Antigravity App vs Turbo CLI transport switcher.
 
 import {createTeamAidenGeminiSection} from './aiden-gemini-card.js';
+import {createConcurrencySection} from './concurrency-card.js';
 import {
   createLatestSettingsLoad,
   fetchAdminHealth,
@@ -69,6 +70,7 @@ const WORKTREE_SETTINGS = [
 
 export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   const aidenGemini = createTeamAidenGeminiSection({net, doc, onNotify});
+  const concurrencySection = createConcurrencySection({net, doc, onNotify});
   let root = null;
   let health = null;
   let agyTransport = null;
@@ -491,19 +493,20 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     for (const hostId of HOST_ORDER) {
       root.append(renderHostCard(hostId));
     }
-    root.append(renderAntigravityCard(), aidenGemini.element, ...worktreeCards);
+    root.append(renderAntigravityCard(), aidenGemini.element, concurrencySection.element, ...worktreeCards);
   }
 
   return {
     mount(container) {
       root = container;
-      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), aidenGemini.mount()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), aidenGemini.mount(), concurrencySection.mount()]);
     },
     refresh({background = false} = {}) {
-      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), aidenGemini.refresh()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), aidenGemini.refresh(), concurrencySection.refresh()]);
     },
     destroy() {
       aidenGemini.destroy();
+      concurrencySection.destroy();
       latestLoad.cancel();
       latestWorktrees.cancel();
       root = null;

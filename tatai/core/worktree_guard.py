@@ -399,6 +399,7 @@ def build_deploy_callback_guidance(callback):
     attribute = f' batch_seq="{seq}"' if seq is not None else ''
     return [
         f'{batch}部署后的自动回调仍有效，普通追问不会取消回调。',
+        f'等待{batch}部署回执时直接结束本轮释放会话即可，严禁输出 <tower-wait> 占位（占位会阻塞自动回调投递）。',
         f'仅当用户本轮明确要求取消或放弃{batch}部署后的自动回调时，'
         f'才在回复末尾单独一行输出 <{CANCEL_DEPLOY_CALLBACK_TAG}{attribute} />。',
     ]
