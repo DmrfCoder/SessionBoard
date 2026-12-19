@@ -1416,7 +1416,8 @@ class WorktreeAPITests(GitWorktreeFixture):
 
     def test_auto_merge_dispatch_is_nonblocking_and_does_not_reenter(self):
         sid = self.session(status='completed')
-        row, _ = self.create(sid)
+        row, checkout = self.create(sid)
+        (checkout / 'edited.txt').touch()
         worktree_handlers.arm_worktree_auto_merge(self.board, sid, record=row)
         started, release = threading.Event(), threading.Event()
         worker = []
@@ -1441,7 +1442,7 @@ class WorktreeAPITests(GitWorktreeFixture):
                 release.set()
                 if worker:
                     worker[0].join(5)
-            self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'skipped')
+            self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'merged')
 
     def test_auto_merge_observes_team_running_and_requires_clean_team_outcome(self):
         self.mock_codex()
@@ -1606,6 +1607,63 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertFalse(meta['auto_merge_armed'])
         self.assertEqual((self.repo / 'queued-edit.txt').read_text(), 'will be merged\n')
 
+    def test_empty_turns_skip_merge_while_main_is_busy_or_dirty_and_do_not_delay_other_deployments(self):
+        def completed_turn(prompt=None):
+            sid = self.session(status='completed')
+            row, checkout = self.create(sid)
+            self.board.sessions[sid]['cwd'] = str(checkout)
+            return worktree_handlers.arm_worktree_auto_merge(self.board, sid, record=row, prompt=prompt)
+
+        def assert_skipped(row, job_id=None):
+            record_id = row['session_id']
+            job, = self.store.list_integration_jobs(worktree_session_id=record_id)
+            self.assertEqual((job['state'], job['meta']['reason'], job['blocker']), ('skipped', 'no_changes', None))
+            self.assertEqual((job['head_commit'], job['merged_commit']), (row['base_commit'], row['base_commit']))
+            self.assertGreater(job['completed_at'], 0)
+            if job_id:
+                self.assertEqual(job['job_id'], job_id)
+                self.assertTrue(job['meta']['retained'])
+            meta = self.store.get_worktree(record_id)['meta']
+            self.assertFalse(meta['auto_merge_armed'])
+            self.assertEqual((meta['merged_target'], meta['merged_head'], meta['merged_commit']),
+                             ('main', row['base_commit'], row['base_commit']))
+            return job
+
+        peer = self.session()
+        busy = completed_turn()
+        deploy = completed_turn('请再次部署到生产')
+        deploy_sid = self.session(status='completed')
+        with patch.object(worktree_handlers.WorktreeLaunch, 'run', return_value=(201, {'threadId': deploy_sid})) as launch, \
+                patch.object(worktree, 'auto_merge_worktree', wraps=worktree.auto_merge_worktree) as merge:
+            self.dispatch_auto_merges()
+            assert_skipped(busy)
+            deploy_job = assert_skipped(deploy)
+            self.assertTrue(deploy_job['deploy_requested'])
+            self.assertEqual(self.store.get_worktree(deploy['session_id'])['meta']['deploy_handoff']['state'], 'queued')
+            launch.assert_not_called()
+
+            self.board.sessions[peer]['status'] = 'completed'
+            main_dirt = self.repo / 'main-edit.txt'
+            main_dirt.write_text('keep this\n')
+            dirty = completed_turn()
+            sid = dirty['session_id']
+            pending = self.store.create_integration_job(
+                'pending-empty-turn', repo_root=self.repo, worktree_session_id=sid, bound_session_id=sid,
+                turn_key=worktree_handlers._integration_turn_key(dirty), branch_name=dirty['branch_name'],
+                target_branch='main', state='pending', meta={'retained': True},
+            )
+            self.dispatch_auto_merges()
+            assert_skipped(dirty, pending['job_id'])
+            self.assertEqual(self.store.count_integration_jobs(repo_root=self.repo, state='queued'), 0)
+            self.assertEqual(main_dirt.read_text(), 'keep this\n')
+            launch.assert_not_called()
+            merge.assert_not_called()
+
+            main_dirt.unlink()
+            self.dispatch_auto_merges()
+            launch.assert_called_once()
+            self.assertEqual(self.integrator_batch()['job_ids'], [deploy_job['job_id']])
+
     def test_first_prompt_deploys_after_merge_and_fresh_followup_redeploys_same_head(self):
         launched, _ = self.mock_codex()
         self.store.set_settings({'auto_commit_main_after_deploy': False})
@@ -1648,7 +1706,6 @@ class WorktreeAPITests(GitWorktreeFixture):
                 launch_cli_followup_spec(self.board, sid, {
                     'provider': 'codex', 'request_id': 'redeploy', 'prompt': '请再次部署到生产',
                 })
-            self.dispatch_auto_merges()
             self.dispatch_auto_merges()
             meta = self.store.get_worktree(record['session_id'])['meta']
             self.assertEqual(meta['auto_merge']['reason'], 'no_changes')
@@ -1693,6 +1750,10 @@ class WorktreeAPITests(GitWorktreeFixture):
                 if mode == 'current':
                     self.assertEqual(meta['deferred_deploy']['source'], 'agent_handoff')
                     self.assertEqual(meta['deploy_handoff']['merged_commit'], main_head)
+                    job = self.store.get_latest_integration_job(sid)
+                    self.assertTrue(job['deploy_requested'])
+                    self.assertEqual((job['state'], job['meta']['reason']), ('skipped', 'no_changes'))
+                    self.assertEqual(self.integrator_batch()['job_ids'], [job['job_id']])
                     launch.assert_called_once()
                 else:
                     self.assertNotIn('deferred_deploy', meta)

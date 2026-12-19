@@ -9,6 +9,7 @@ from tatai.core.worktree_guard import (
     DEPLOY_HANDOFF_TAG,
     MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
+    WORKTREE_DEPLOY_CONSTRAINT,
     build_deploy_callback_guidance,
     build_worktree_prompt_context,
     build_worktree_status_block,
@@ -152,6 +153,11 @@ class WorktreeGuardTests(unittest.TestCase):
         self.assertIn('取得真实回执后自动唤醒本会话，由你输出最终验收回复', context)
         self.assertIn('请勿宣称已上线', context)
         self.assertIn(f'<{DEPLOY_HANDOFF_TAG} continue="true">', context)
+        for rules in (context, WORKTREE_DEPLOY_CONSTRAINT, self.deploy('npm publish')['reason']):
+            self.assertIn('源码、配置或构建产物', rules)
+            self.assertIn('不依赖当前代码仓合回的独立外部平台操作', rules)
+            self.assertIn('经用户本轮明确授权', rules)
+            self.assertIn('无需合回主干，也不要添加部署交接标签', rules)
         injected = inject_worktree_prompt_context('修复登录', **scope)
         self.assertEqual(injected, context + '\n\n修复登录')
         self.assertEqual(inject_worktree_prompt_context(injected, **scope), injected)
@@ -169,11 +175,32 @@ class WorktreeGuardTests(unittest.TestCase):
             '请在本机安装 Tower', '覆盖安装最新版', '先合并再发布',
             'Please deploy to production.', 'Fix the bug and deploy to staging',
             'Could you reinstall the desktop app?', 'Publish the new version to npm',
+            '修复看板筛选并部署到生产', '优化会话看板并发布到线上',
+            '帮我部署会话看板', '请再次部署到生产', '验证通过后发包',
+            '在风神建表，然后发布会话看板', '在风神建表。请发布到线上',
+            'Create the dataset and release the new app to production',
+            'Deploy the data sync service to production', '请部署数据同步服务',
         ):
             with self.subTest(prompt=prompt):
                 intent = detect_worktree_deploy_intent(prompt)
                 self.assertTrue(intent['requested'])
                 self.assertTrue(intent['deploy_summary'])
+
+    def test_independent_platform_operations_do_not_trigger_deployment(self):
+        for prompt in (
+            '在风神建表并上线', '用风神建表，然后发布', '在风神建表。上线后继续验收',
+            '请发布这张用户画像数据表', '请上线当前的清洗任务', '上线新建的白名单',
+            '发布刚配置好的告警', '上线该数据源', '发布风神看板并上线',
+            '发布上述工单', '上线这批数据同步任务', '发布那份多维表格', '发布我们的群通知',
+            '上线最新的监控项', '创建实验，然后发布', '发布实验到生产',
+            'Publish the new sales dashboard', 'Release our updated sync job',
+            'Publish that dataset', 'Deploy a data pipeline', 'Publish the rule and go live',
+            'Create a table and publish', 'Configure the new feature flag, then go live',
+            'Deploy our updated whitelist', 'Publish the wiki', 'Release the new form',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
+                self.assertFalse(detect_worktree_post_deploy_continue(prompt))
 
     def test_discussion_source_edits_and_negated_deployments_are_not_requests(self):
         for prompt in (

@@ -1037,7 +1037,7 @@ class WorktreeStore:
     def create_integration_job(
         self, job_id, *, repo_root, worktree_session_id, bound_session_id, turn_key,
         branch_name, target_branch, state='queued', deploy_requested=False, deploy_summary=None,
-        head_commit=None, blocker=None, message=None, conflict_attempts=0, meta=None,
+        head_commit=None, merged_commit=None, blocker=None, message=None, conflict_attempts=0, meta=None,
         blocked_at=None, completed_at=None,
     ):
         """Create a job once per worktree turn and return the existing row on retry."""
@@ -1047,13 +1047,13 @@ class WorktreeStore:
                 """INSERT INTO worktree_integration_jobs (
                        job_id, repo_root, worktree_session_id, bound_session_id, turn_key,
                        branch_name, target_branch, state, deploy_requested, deploy_summary,
-                       head_commit, blocker, message, conflict_attempts, meta_json,
+                       head_commit, merged_commit, blocker, message, conflict_attempts, meta_json,
                        created_at, updated_at, blocked_at, completed_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(worktree_session_id, turn_key) DO NOTHING""",
                 (job_id, str(repo_root), worktree_session_id, bound_session_id, turn_key,
                  branch_name, target_branch, state, deploy_requested, deploy_summary,
-                 head_commit, blocker, message, conflict_attempts, _json_dumps({} if meta is None else meta),
+                 head_commit, merged_commit, blocker, message, conflict_attempts, _json_dumps({} if meta is None else meta),
                  now, now, blocked_at, completed_at),
             )
             return self._decode(conn.execute(
