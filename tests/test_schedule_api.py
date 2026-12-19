@@ -522,6 +522,98 @@ class ScheduleHTTPTests(unittest.TestCase):
             self.assertEqual(self.request('POST', endpoint, {})[0], 409)
         self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'paused')
 
+    def test_watch_controller_metadata_rejects_external_values(self):
+        watch = {'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 300}
+        job = self.create(**watch)
+        for key, value in (('team_controller_role_id', '3-1'), ('team_escalated_to_coordinator', True)):
+            with self.subTest(key=key):
+                meta = {'watch_meta': {key: value}}
+                for method, path, body in (
+                    ('POST', BASE, self.payload(**watch, **meta)),
+                    ('PUT', f'{BASE}/{job["job_id"]}', meta),
+                ):
+                    status, response = self.request(method, path, body)
+                    self.assertEqual(status, 400, response)
+                    self.assertIn('watch_meta', response['error'])
+        self.assertEqual(len(schedule_store.list_jobs()), 1)
+
+    def test_dynamic_watch_controller_is_captured_on_create_and_deduped_rearm(self):
+        teams.enable_team_session(SID, teams.tiered_dev_preset(), data_dir=self.data)
+        teams.update_team_state(SID, data_dir=self.data, status='running', inflight_checkpoint={
+            'dynamic_resume_role_id': '2-2',
+        })
+        watch = {'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 300,
+                 'dedupe_key': 'controller-watch'}
+        job = self.create(**watch)
+        job_id = job['job_id']
+        self.assertEqual(job['watch_meta']['team_controller_role_id'], '2-2')
+        self.assertIs(job['watch_meta']['team_escalated_to_coordinator'], False)
+
+        teams.update_team_state(SID, data_dir=self.data, active_role_id='1-2', inflight_checkpoint={
+            'dynamic_coordinator_role_id': '3-1', 'dynamic_resume_role_id': '2-2',
+            'escalated_to_coordinator': True,
+        })
+        rearmed = self.create(**watch)
+        self.assertEqual(rearmed['job_id'], job_id)
+        meta = rearmed['watch_meta']
+        self.assertEqual(meta['team_controller_role_id'], '3-1')
+        self.assertIs(meta['team_escalated_to_coordinator'], True)
+
+        teams.update_team_state(SID, data_dir=self.data, status='idle', sticky_role_id='2-1')
+        status, response = self.request('PUT', f'{BASE}/{job_id}', {'watch_meta': {'summary': '状态更新'}})
+        self.assertEqual(status, 200, response)
+        updated = response['job']['watch_meta']
+        self.assertEqual(updated['team_controller_role_id'], '3-1')
+        self.assertIs(updated['team_escalated_to_coordinator'], True)
+
+        reused = schedule_store.create_job(self.payload(**watch))
+        self.assertEqual(reused['job_id'], job_id)
+        self.assertEqual(reused['watch_meta']['team_controller_role_id'], '3-1')
+        self.assertIs(reused['watch_meta']['team_escalated_to_coordinator'], True)
+
+        handoff_at = reused['watch_meta']['handoff_at']
+        stamped = schedule_store.mark_watch_handoff(
+            job_id, at=handoff_at + 1, update_handoff_at=False, team_controller_role_id='2-2',
+        )
+        self.assertEqual(stamped['watch_meta']['handoff_at'], handoff_at)
+        woke = schedule_store.consume_watch_wakeup(job_id, now=handoff_at + 2)
+        self.assertEqual(woke['watch_meta']['team_controller_role_id'], '2-2')
+        self.assertIs(woke['watch_meta']['team_escalated_to_coordinator'], False)
+
+        idle = self.create(**dict(watch, dedupe_key='idle-controller-watch'))
+        self.assertEqual(idle['watch_meta']['team_controller_role_id'], '2-2')
+        self.assertIs(idle['watch_meta']['team_escalated_to_coordinator'], False)
+
+    def test_script_watch_uses_the_target_teams_enabled_controller(self):
+        config = teams.tiered_dev_preset()
+        teams.enable_team_session(SID, config, data_dir=self.data)
+        teams.update_team_state(SID, data_dir=self.data, status='running', sticky_role_id='2-1',
+                                inflight_checkpoint={'dynamic_coordinator_role_id': '1-2',
+                                                     'escalated_to_coordinator': True})
+        watch = self.create(job_kind='async_watch', target_kind='script_check',
+                            script_content='print("检查")', target_config={
+                                'script_type': 'py', 'condition': 'exit_zero', 'escalate_target': {
+                                    'target_kind': 'session_followup',
+                                    'target_config': {'session_id': SID, 'prompt': '读取结果'},
+                                },
+                            })
+        self.assertEqual(watch['watch_meta']['team_controller_role_id'], '3-1')
+        self.assertIs(watch['watch_meta']['team_escalated_to_coordinator'], True)
+
+    def test_watch_omits_controller_for_single_model_and_pipeline_sessions(self):
+        watch = {'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 300}
+        for mode in ('single_model', 'pipeline', 'disabled'):
+            with self.subTest(mode=mode):
+                if mode != 'single_model':
+                    config = teams.tiered_dev_preset()
+                    config['mode'] = 'pipeline' if mode == 'pipeline' else 'dynamic'
+                    teams.enable_team_session(SID, config, data_dir=self.data)
+                    if mode == 'disabled':
+                        teams.update_team_state(SID, data_dir=self.data, enabled=False)
+                job = self.create(**watch, dedupe_key=mode)
+                self.assertNotIn('team_controller_role_id', job['watch_meta'])
+                self.assertNotIn('team_escalated_to_coordinator', job['watch_meta'])
+
     def test_remote_watch_filters_match_local_validation_and_stay_owner_only(self):
         url = f'{BASE}?job_kind=async_watch&root_run_id=watch_sched_0123456789ab'
         self.assertTrue(check_request('GET', url, [], 0, {}).allowed)

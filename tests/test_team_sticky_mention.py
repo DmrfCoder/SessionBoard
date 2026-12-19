@@ -227,6 +227,42 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         )
         self.check_public_default('2-1', '2-1')
 
+    def test_system_and_internal_turns_do_not_parse_manual_mentions(self):
+        preset = teams.tiered_dev_preset()
+        junior = next(dict(r, enabled=True) for r in preset['roles'] if r['id'] == '1-2')
+        teams.update_team_session_config(self.sid, dict(self.cfg, roles=[*self.cfg['roles'], junior]))
+        teams.update_team_state(self.sid, sticky_role_id='2-1')
+        cases = [
+            *[(kind, {'system_trigger': {'kind': kind}}) for kind in ('async_watch', 'schedule', 'schedule_new')],
+            *[(kind, {'user_meta': {'internal_worktree_task': kind}}) for kind in ('post_deploy_continue', 'resolve_conflict')],
+            *[(kind, {'user_meta': {kind: True}}) for kind in ('gate_rework', 'async_review_fix')],
+        ]
+        run_flow = orchestrator._run_dynamic_flow
+        for index, (kind, options) in enumerate(cases):
+            mention = '1-2' if index % 2 == 0 else '2-1'
+
+            def check_routing(*args, **kwargs):
+                parse.assert_not_called()
+                return run_flow(*args, **kwargs)
+
+            with (self.subTest(kind=kind),
+                  patch.object(teams, 'parse_user_mention', wraps=teams.parse_user_mention) as parse,
+                  patch.object(teams, 'parse_prompt_role_assignments', wraps=teams.parse_prompt_role_assignments) as assignments,
+                  patch.object(orchestrator, '_run_dynamic_flow', side_effect=check_routing) as flow):
+                replies = self.run_turn(f'处理回执后让 @{mention} 继续核查。', ['2-2'], initial_role='2-2', **options)
+                self.assertEqual(assignments.call_count, int(kind == 'schedule_new'))
+                self.assertFalse(flow.call_args.kwargs['direct_mention'])
+                self.assertFalse(replies[-1]['meta']['is_intermediate'])
+                self.check_public_default('2-1', '2-1')
+
+    def test_manual_retry_routes_the_mention_without_changing_the_sticky_role(self):
+        self.run_turn('@3-1 请解释接口。', ['3-1'])
+        with patch.object(orchestrator, '_run_dynamic_flow', wraps=orchestrator._run_dynamic_flow) as flow:
+            replies = self.run_turn('@2-1 重试答复。', ['2-1'], initial_role='2-1', record_user_entry=False)
+        self.assertTrue(flow.call_args.kwargs['direct_mention'])
+        self.assertFalse(replies[-1]['meta']['is_intermediate'])
+        self.check_public_default('3-1', '3-1')
+
     def test_config_edits_clear_only_invalid_or_superseded_sticky_roles(self):
         self.run_turn('@2-1 请解释接口。', ['2-1'])
         cfg = deepcopy(self.cfg)

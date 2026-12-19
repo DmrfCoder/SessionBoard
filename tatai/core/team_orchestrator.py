@@ -5463,7 +5463,7 @@ def _execute_role_attempt(
     entry_id = teams.entry_role_id(team_cfg)
     is_coordinator = (
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
-        and role['id'] in {coord_id, entry_id}
+        and (role['id'] in {coord_id, entry_id} or (dynamic_controller and role.get('can_delegate')))
     )
     is_workflow_actor = coordinated_workflow and is_coordinator
     defer_terminal_commit = bool(
@@ -10089,7 +10089,18 @@ def _maybe_schedule_async_code_review(
         return prev_sig
 
 
-def _verified_async_handoff(root_sid, directive, turn_started_at):
+def _record_watch_controller(watches, role_id, escalated):
+    if not role_id:
+        return
+    for job in watches:
+        schedule_store.mark_watch_handoff(
+            job['job_id'], team_controller_role_id=role_id,
+            team_escalated_to_coordinator=escalated, update_handoff_at=False,
+        )
+
+
+def _verified_async_handoff(root_sid, directive, turn_started_at, *,
+                            controller_role_id=None, escalated_to_coordinator=None):
     if directive is not None:
         watch_id = directive.get('watch_id', '')
         if not re.fullmatch(r'sched_[0-9a-f]{12}', watch_id):
@@ -10098,16 +10109,29 @@ def _verified_async_handoff(root_sid, directive, turn_started_at):
     else:
         query = {'armed_after': turn_started_at}
     try:
-        for job in schedule_store.has_active_watch(root_sid, **query):
+        watches = schedule_store.has_active_watch(root_sid, **query)
+        for job in watches:
             meta = job['watch_meta']
             summary = ((directive or {}).get('summary') or '').strip()
             stored_summary = (meta.get('summary') or '').strip()
             if not (meta.get('external_ids') or stored_summary or summary):
                 continue
             if directive is not None:
-                job = schedule_store.mark_watch_handoff(job['job_id'], summary=summary)
+                job = schedule_store.mark_watch_handoff(
+                    job['job_id'], summary=summary, team_controller_role_id=controller_role_id,
+                    team_escalated_to_coordinator=escalated_to_coordinator, update_handoff_at=True,
+                )
                 if job is None:
                     continue
+            if controller_role_id:
+                try:
+                    related = watches if directive is None else (
+                        item for item in schedule_store.has_active_watch(root_sid, armed_after=turn_started_at)
+                        if item['job_id'] != job['job_id']
+                    )
+                    _record_watch_controller(related, controller_role_id, escalated_to_coordinator)
+                except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+                    _LOG.warning('Unable to save async watch controller for %s', root_sid, exc_info=True)
             return {'watch_id': job['job_id'], 'summary': summary or stored_summary}
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
         _LOG.warning('Unable to verify an async watch for %s', root_sid, exc_info=True)
@@ -10134,6 +10158,7 @@ def _run_dynamic_flow(
     worker_executor=None,
     direct_mention=False,
     design_gate_state=None,
+    preserve_sticky_role=False,
 ):
     stop_event = stop_event if stop_event is not None else threading.Event()
     ctx = _active_run(root_sid) or _TeamRunContext(stop_event, 'dynamic')
@@ -10549,7 +10574,7 @@ def _run_dynamic_flow(
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
         guard = _MidTurnInjectionGuard()
-        is_controller = role['id'] in {coord_id, entry_id}
+        is_controller = role['id'] in {coord_id, entry_id} or bool(role.get('can_delegate'))
 
         def on_bound(worker_sid):
             with ctx.lock:
@@ -11058,11 +11083,16 @@ def _run_dynamic_flow(
             if not delegations and not auto_escalation_reason:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
                 handoff_directive = res.get('async_handoff')
-                if (res['seq'] is None and current_role['id'] in {coord_id, entry_id}
+                if (res['seq'] is None and (current_role['id'] in {coord_id, entry_id} or current_role.get('can_delegate'))
                         and not initial_state.get('turn_read_only')
                         and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
                         and (handoff_directive is not None or not (directive or probe_error))):
-                    handoff = _verified_async_handoff(root_sid, handoff_directive, turn_started_at)
+                    handoff = _verified_async_handoff(
+                        root_sid, handoff_directive, turn_started_at, controller_role_id=current_role['id'],
+                        escalated_to_coordinator=bool(
+                            escalated_to_coordinator or (current_role['id'] == coord_id and coord_id != entry_id)
+                        ),
+                    )
                     if handoff:
                         archive_retry_prompt = _maybe_archive_entry_preflight(res, closing=True)
                         if archive_retry_prompt:
@@ -11272,7 +11302,7 @@ def _run_dynamic_flow(
                         last_design_coordinator_role_id=current_role['id'],
                         **({'sticky_role_id': current_role['id']}
                            if current_role['id'] != entry_id and team_cfg.get('mode') != 'pipeline'
-                           and not coordinated_workflow else {}),
+                           and not (coordinated_workflow or preserve_sticky_role) else {}),
                     )
                     return 'completed'
                 async_review_launched_sig = _maybe_schedule_async_code_review(
@@ -11394,7 +11424,8 @@ def _run_dynamic_flow(
                         if auto_escalation_reason else {}
                     )),
                 )
-                if not coordinated_workflow and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id:
+                if (not (coordinated_workflow or preserve_sticky_role)
+                        and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id):
                     teams.update_team_state(root_sid, sticky_role_id=target['id'])
                 escalation_prompt = (
                     f"一线角色 @{current_role['mention']} 已将本轮升级给你。请接管本轮统筹、执行和验收直至交付。\n"
@@ -12694,13 +12725,44 @@ def _workflow_entry_role_id(info, actor_sid):
     return coordinator_id
 
 
-def _dynamic_turn_default_role_id(cfg, state, *, internal_repair):
+def _dynamic_turn_default_role_id(cfg, state, *, internal_repair=False, require_controller=False):
     role_id = teams.resolve_default_role_id(cfg, state)
-    if internal_repair and role_id != teams.coordinator_role_id(cfg):
+    if (internal_repair or require_controller) and role_id != teams.coordinator_role_id(cfg):
         role = next((r for r in teams.active_roles(cfg) if r['id'] == role_id), None)
         if not (role and role.get('can_delegate')):
             return teams.entry_role_id(cfg)
     return role_id
+
+
+def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=None,
+                                internal_repair=False, require_controller=False) -> tuple[str, bool]:
+    coord_id, entry_id = teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)
+    roles = teams.active_roles(cfg) if cur_roles is None else cur_roles
+    controllers = [r['id'] for r in roles if r.get('enabled', True)
+                   and (r['id'] in {coord_id, entry_id} or r.get('can_delegate'))]
+    if isinstance(system_trigger, dict) and system_trigger.get('kind') == 'async_watch':
+        saved = system_trigger
+        job_id = saved.get('job_id')
+        if not saved.get('team_controller_role_id') and isinstance(job_id, str) and re.fullmatch(r'sched_[0-9a-f]{12}', job_id):
+            try:
+                job = schedule_store.get_job(job_id)
+                saved = (job or {}).get('watch_meta') or {}
+            except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+                _LOG.warning('Unable to read controller state for async watch %s', job_id, exc_info=True)
+        saved_id = saved.get('team_controller_role_id')
+        saved_escalated = saved.get('team_escalated_to_coordinator') is True
+        if saved_id in controllers:
+            return saved_id, saved_escalated or (saved_id == coord_id and coord_id != entry_id)
+        if saved_escalated and coord_id in controllers:
+            return coord_id, coord_id != entry_id
+    role_id = _dynamic_turn_default_role_id(
+        cfg, state, internal_repair=internal_repair, require_controller=require_controller,
+    )
+    if (internal_repair or require_controller) and role_id not in controllers:
+        if not controllers:
+            raise RuntimeError('当前编队没有可用的主控角色')
+        role_id = coord_id if coord_id in controllers else controllers[0]
+    return role_id, role_id == coord_id and coord_id != entry_id
 
 
 def start_team_turn(
@@ -12786,16 +12848,23 @@ def start_team_turn(
         resume_checkpoint or not record_user_entry or is_system_trigger
         or internal_repair or worktree_task or req_id.startswith('workflow_')
     )
+    is_human_retry = bool(not record_user_entry and not (
+        resume_checkpoint or is_system_trigger or internal_repair or worktree_task or req_id.startswith('workflow_')
+    ))
+    allow_user_mention = bool(not is_internal_turn or is_human_retry)
+    require_controller = bool(internal_repair or is_system_trigger or worktree_task)
     now = turn_started_at = time.time()
     clean_text = (prompt or '').strip()
     user_text = teams.strip_async_watch_context(clean_text if display_text is None else display_text).strip()
     active_cfg_roles = teams.active_roles(team_cfg) or roles
-    pre_mentioned_role, _ = teams.parse_user_mention(clean_text, active_cfg_roles)
-    intent_role, _ = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
+    pre_mentioned_role = intent_role = None
+    if allow_user_mention:
+        pre_mentioned_role, _ = teams.parse_user_mention(clean_text, active_cfg_roles)
+        intent_role, _ = teams.parse_user_mention(editable_prompt(user_text), active_cfg_roles)
     explicit_mentioned_role = None if is_internal_turn else (pre_mentioned_role or intent_role)
     post_stop_human_turn = bool(
         _manual_stop_is_active(state)
-        and not (resume_checkpoint or is_worktree_conflict or is_post_deploy_report or is_system_trigger)
+        and allow_user_mention
     )
     cp_coord_id = checkpoint.get('design_coordinator_role_id') or checkpoint.get('dynamic_coordinator_role_id')
     design_mentioned_role = explicit_mentioned_role or pre_mentioned_role
@@ -12804,8 +12873,7 @@ def start_team_turn(
     if (
         not resume_checkpoint
         and paused
-        and not is_post_deploy_report
-        and not is_system_trigger
+        and allow_user_mention
         and checkpoint.get('kind') == 'design_confirm'
         and not has_other_mention
         and clean_text
@@ -12868,7 +12936,7 @@ def start_team_turn(
             criteria_text = (system_trigger.get('prompt') or user_text) if is_scheduled_launch else user_text
             if (record_user_entry and criteria_text and design_reply_intent != 'approve'
                     and (not is_system_trigger or is_scheduled_launch)):
-                _, criteria_prompt = teams.parse_user_mention(criteria_text, roles)
+                criteria_prompt = teams.parse_user_mention(criteria_text, roles)[1] if allow_user_mention else criteria_text
                 teams.upsert_acceptance_items(
                     root_session_id,
                     teams.extract_user_acceptance_items(criteria_prompt),
@@ -12952,6 +13020,16 @@ def start_team_turn(
                 'design_gate_reason': '',
             }
         initial_inflight = None
+        initial_cfg = current['config']
+        dynamic_entry = None
+        mentioned = pre_mentioned_role or explicit_mentioned_role or intent_role
+        if (initial_cfg.get('mode') != 'pipeline' and not (resume_checkpoint or is_design_cp_reply or is_post_deploy_report)
+                and not mentioned):
+            dynamic_entry = ((_workflow_entry_role_id(current, workflow_actor_sid), False)
+                             if req_id.startswith('workflow_') else _resolve_dynamic_turn_entry(
+                                 initial_cfg, state, system_trigger=system_trigger,
+                                 internal_repair=internal_repair, require_controller=require_controller,
+                             ))
         if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
             initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
         elif is_design_cp_reply and isinstance(checkpoint, dict):
@@ -12965,16 +13043,9 @@ def start_team_turn(
                 **fresh_design_state,
             }
         elif clean_text or state.get('last_user_prompt'):
-            cfg = current['config']
-            mentioned = pre_mentioned_role or explicit_mentioned_role
-            if cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_'):
-                entry_rid = _workflow_entry_role_id(current, workflow_actor_sid)
-            elif mentioned:
-                entry_rid = mentioned['id']
-            else:
-                entry_rid = _dynamic_turn_default_role_id(cfg, state, internal_repair=internal_repair)
+            entry_rid, entry_escalated = dynamic_entry or (mentioned['id'] if mentioned else None, False)
             initial_inflight = {
-                'dynamic_resume_role_id': entry_rid if cfg.get('mode') != 'pipeline' else None,
+                'dynamic_resume_role_id': entry_rid if initial_cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
                 'pending_instruction': clean_text or state.get('last_user_prompt') or '',
                 'user_goal': clean_text or state.get('last_user_prompt') or '',
@@ -12982,6 +13053,8 @@ def start_team_turn(
                 'updated_at': now,
                 **fresh_design_state,
             }
+            if entry_escalated:
+                initial_inflight.update(escalated_to_coordinator=True, pending_escalation_takeover=False)
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
                          'phase_label': None, 'active_probe': None,
@@ -13155,12 +13228,13 @@ def start_team_turn(
             st = fresh_info['state'] or {}
             coordinated_workflow = cfg.get('mode') == 'dynamic' and req_id.startswith('workflow_')
             actor_sid = st.get('workflow_actor_sid') if coordinated_workflow else None
-            mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)
-            if mentioned_role is None and not is_internal_turn and intent_role is not None:
+            mentioned_role, stripped_prompt = (teams.parse_user_mention(clean_text, cur_roles)
+                                               if allow_user_mention else (None, clean_text))
+            if mentioned_role is None and allow_user_mention and intent_role is not None:
                 mentioned_role = next((r for r in cur_roles if r['id'] == intent_role['id']), None)
                 stripped_prompt = clean_text
             prior_goals = [
-                dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1])
+                dict(entry, text=teams.parse_user_mention(entry['text'], cur_roles)[1] if allow_user_mention else entry['text'])
                 for entry in prior_entries if entry['entry_kind'] == 'user' and entry['seq'] != turn_entry_seq
                 and not is_worktree_conflict_trigger({'role': 'user', 'text': entry['text'],
                                                       'team_meta': entry.get('meta') or {}})
@@ -13169,7 +13243,7 @@ def start_team_turn(
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
             retry_upgrade = None
-            if not record_user_entry and not resume_checkpoint and not coordinated_workflow:
+            if is_human_retry:
                 retry_upgrade = next((
                     entry for entry in reversed(prior_entries)
                     if entry['seq'] > turn_start_seq and entry['entry_kind'] == 'handoff' and entry['meta'].get('escalated')
@@ -13184,13 +13258,21 @@ def start_team_turn(
                 record = bound_worktree(board, root_session_id, include_inactive=True) or {}
                 handoff = (record.get('meta') or {}).get('deploy_handoff') or {}
                 preferred = (handoff.get('request') or {}).get('role_id')
-                entry_id = teams.resolve_default_role_id(cfg, st)
                 by_role = {role['id']: role for role in cur_roles}
-                target_role = by_role.get(preferred) or by_role.get(entry_id) or cur_roles[0]
+                preferred_role = by_role.get(preferred)
+                dynamic = cfg.get('mode') != 'pipeline'
+                if dynamic:
+                    entry_id, _ = _resolve_dynamic_turn_entry(cfg, state, cur_roles=cur_roles, require_controller=True)
+                    if preferred_role and not (preferred in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
+                                               or preferred_role.get('can_delegate')):
+                        preferred_role = None
+                else:
+                    entry_id = teams.resolve_default_role_id(cfg, st)
+                target_role = preferred_role or by_role.get(entry_id) or cur_roles[0]
                 _execute_role_step(
                     board, root_session_id, cfg, target_role, clean_text,
                     allow_delegation=False, allow_probe=False, allow_escalation=False,
-                    direct_user_target=True, step_index=1, total_steps=1,
+                    dynamic_controller=dynamic, step_index=1, total_steps=1,
                     user_goal=state.get('last_user_prompt') or clean_text,
                     root_req_id=req_id, stop_event=stop_event, worker_executor=worker_executor,
                     turn_start_seq=turn_start_seq,
@@ -13291,8 +13373,9 @@ def start_team_turn(
                     stop_event=stop_event,
                     worker_executor=worker_executor,
                     resume_frame=retry_frame,
-                    direct_mention=mentioned_role is not None,
+                    direct_mention=bool(allow_user_mention and mentioned_role and not (retry_architect or require_controller)),
                     design_gate_state=fresh_design_state,
+                    preserve_sticky_role=is_human_retry,
                 )
             elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
@@ -13439,7 +13522,8 @@ def start_team_turn(
                         ),
                     )
             else:
-                parsed = teams.parse_prompt_role_assignments(clean_text, cur_roles)
+                parsed = (teams.parse_prompt_role_assignments(clean_text, cur_roles)
+                          if allow_user_mention or is_scheduled_launch else {'role_mandates': {}, 'custom_plan': False})
                 role_mandates = parsed.get('role_mandates') or {}
                 user_goal = turn_goal(parsed.get('user_goal') or clean_text)
                 if cfg.get('mode') == 'pipeline' and parsed.get('custom_plan') and parsed.get('stage_plan'):
@@ -13508,12 +13592,19 @@ def start_team_turn(
                         worker_executor=worker_executor,
                     )
                 else:
-                    entry_id = (
-                        _workflow_entry_role_id(fresh_info, actor_sid)
-                        if coordinated_workflow else _dynamic_turn_default_role_id(cfg, st, internal_repair=internal_repair)
-                    )
+                    if coordinated_workflow:
+                        entry_id, entry_escalated = _workflow_entry_role_id(fresh_info, actor_sid), False
+                    elif dynamic_entry is not None and cfg == initial_cfg:
+                        entry_id, entry_escalated = dynamic_entry
+                    else:
+                        entry_id, entry_escalated = _resolve_dynamic_turn_entry(
+                            cfg, state, cur_roles=cur_roles, system_trigger=system_trigger,
+                            internal_repair=internal_repair, require_controller=require_controller,
+                        )
                     pinned_id = teams.sticky_role_id(cfg, st)
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
+                    resume_frame = ({'escalated_to_coordinator': True, 'pending_escalation_takeover': False,
+                                     **fresh_design_state} if entry_escalated else None)
                     outcome = _run_dynamic_flow(
                         board,
                         root_session_id,
@@ -13530,8 +13621,11 @@ def start_team_turn(
                         image_paths=image_paths,
                         stop_event=stop_event,
                         worker_executor=worker_executor,
-                        direct_mention=bool(pinned_id and pinned_id == entry_id and not (coordinated_workflow or internal_repair)),
+                        resume_frame=resume_frame,
+                        direct_mention=bool(allow_user_mention and pinned_id and pinned_id == entry_id
+                                            and not (coordinated_workflow or require_controller)),
                         design_gate_state=fresh_design_state,
+                        preserve_sticky_role=is_internal_turn,
                     )
             if outcome == 'completed' and not stop_event.is_set():
                 _notify_completed_turn_archive(
@@ -13567,8 +13661,14 @@ def start_team_turn(
                     gate_warning = f'终验门禁熔断，待人工裁决。{detail}'[:400]
             if outcome == 'completed' and not (gate_warning or is_internal or turn_read_only or stop_event.is_set()):
                 try:
-                    if schedule_store.has_active_watch(root_session_id, armed_after=turn_started_at):
+                    watches = schedule_store.has_active_watch(root_session_id, armed_after=turn_started_at)
+                    if watches:
                         outcome = 'awaiting_async'
+                        controller, escalated = teams.resolve_active_controller_state(cfg, final_state)
+                        _record_watch_controller(
+                            (job for job in watches if not (job.get('watch_meta') or {}).get('team_controller_role_id')),
+                            controller, escalated,
+                        )
                 except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
                     _LOG.warning('Unable to check newly armed async watches for %s', root_session_id, exc_info=True)
             waiting_for_deploy = False

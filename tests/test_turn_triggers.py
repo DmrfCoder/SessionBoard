@@ -45,6 +45,22 @@ class TurnTriggerTests(unittest.TestCase):
     def project(self, *messages):
         return triggers.project_system_trigger_messages(None, 'session-a', list(messages), data_dir=self.data)
 
+    def test_async_watch_trigger_uses_only_saved_controller_state(self):
+        context = {'team_controller_role_id': 'untrusted', 'team_escalated_to_coordinator': True}
+        args = {'prompt': '继续原任务', 'context': context}
+        legacy = triggers.build_async_watch_trigger({}, {}, **args)
+        self.assertNotIn('team_controller_role_id', legacy)
+        self.assertNotIn('team_escalated_to_coordinator', legacy)
+        self.assertEqual(
+            triggers.build_async_watch_trigger({'watch_meta': {'team_controller_role_id': ' '}}, {}, **args),
+            legacy,
+        )
+        for role, escalated in (('2-2', False), ('3-1', True)):
+            with self.subTest(role=role):
+                state = {'team_controller_role_id': role, 'team_escalated_to_coordinator': escalated}
+                trigger = triggers.build_async_watch_trigger({'watch_meta': state}, {}, **args)
+                self.assertEqual(trigger, {**legacy, **state})
+
     def test_trigger_lookup_errors_preserve_transcript_and_legacy_projection(self):
         manual = {'role': 'user', 'request_id': 'manual-existing', 'text': '真实追问'}
         legacy = {'role': 'user', 'text': '继续原任务\n\n' + WATCH_MARKER}

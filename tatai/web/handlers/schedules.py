@@ -8,7 +8,7 @@ import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from tatai.core import schedule_cron, schedule_store, watch_observer
+from tatai.core import schedule_cron, schedule_store, teams, watch_observer
 
 _LOG = logging.getLogger(__name__)
 _MAX_JOB_BODY = 1024 * 1024
@@ -77,15 +77,20 @@ def _preview(payload):
     return {'next_runs': schedule_cron.preview_next_runs(spec, now_ts=now, count=count), 'timezone': spec['timezone']}
 
 
+def _watch_target_session_id(payload):
+    if payload.get('job_kind') != 'async_watch':
+        return None
+    config = payload.get('target_config')
+    if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
+        escalation = config.get('escalate_target')
+        config = escalation.get('target_config') if isinstance(escalation, dict) else None
+    return config.get('session_id') if isinstance(config, dict) else None
+
+
 def _inherit_spawn_depth(payload, board):
     sid = payload.get('created_by_session_id')
-    if sid is None and payload.get('job_kind') == 'async_watch':
-        config = payload.get('target_config')
-        if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
-            escalation = config.get('escalate_target')
-            config = escalation.get('target_config') if isinstance(escalation, dict) else None
-        if isinstance(config, dict):
-            sid = config.get('session_id')
+    if sid is None:
+        sid = _watch_target_session_id(payload)
     depth = payload.get('spawn_depth', 0)
     if not isinstance(sid, str) or not sid or type(depth) is not int or depth < 0:
         return {}
@@ -208,7 +213,15 @@ class ScheduleHandlers:
             accepted, result, excerpt, meta = self._schedule_preflight(payload) if preflight else (True, {}, '', None)
             if not accepted:
                 return
-            job = schedule_store.create_job(payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage)
+            controller, escalated = None, False
+            sid = _watch_target_session_id(payload)
+            if sid and (info := teams.get_team_session(sid, allow_migration=False)):
+                if info['state'].get('enabled', True) is True:
+                    controller, escalated = teams.resolve_active_controller_state(info['config'], info['state'])
+            job = schedule_store.create_job(
+                payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage,
+                team_controller_role_id=controller, team_escalated_to_coordinator=escalated,
+            )
             self._schedule_changed()
             self.send_json(201, {'job': job, 'next_runs': _job_preview(job), **result})
 

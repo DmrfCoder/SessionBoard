@@ -860,7 +860,13 @@ def _prepare_watch(conn, fields, job_id, now):
     _check_watch_capacity(conn, fields, job_id)
 
 
-def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt='', preflight_meta=None):
+def _apply_watch_controller(meta, role_id, escalated):
+    if isinstance(role_id, str) and role_id.strip():
+        meta.update(team_controller_role_id=role_id.strip(), team_escalated_to_coordinator=escalated is True)
+
+
+def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt='', preflight_meta=None,
+               team_controller_role_id=None, team_escalated_to_coordinator=None):
     now = _now(now)
     fields = _validate_payload(payload, is_update=False, existing=None, now=now)
     content = fields.pop('script_content', None)
@@ -894,6 +900,8 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                     if parent_job_id or parent_run_id:
                         meta.update(parent_job_id=parent_job_id, parent_run_id=parent_run_id)
                     fields['watch_meta'] = _watch_metadata(meta, existing['watch_meta'])
+                    _apply_watch_controller(fields['watch_meta'], team_controller_role_id,
+                                            team_escalated_to_coordinator)
                     _prepare_observe_metadata(fields, existing, content)
                     if _is_observe(fields):
                         _apply_observe_metadata(fields['watch_meta'], preflight_meta)
@@ -912,6 +920,7 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                     if content is not None:
                         write_managed_script(existing_id, fields['target_config']['script_type'], content)
                     return _find_job(conn, existing_id)
+                _apply_watch_controller(fields['watch_meta'], team_controller_role_id, team_escalated_to_coordinator)
                 if preflight_excerpt:
                     fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
                 if _is_observe(fields):
@@ -1226,14 +1235,18 @@ def _update_watch_metadata(conn, job, meta, **fields):
             dict(fields, watch_meta_json=json.dumps(meta, ensure_ascii=False)))
 
 
-def mark_watch_handoff(job_id, *, at=None, summary=None):
+def mark_watch_handoff(job_id, *, at=None, summary=None, team_controller_role_id=None,
+                       team_escalated_to_coordinator=None, update_handoff_at=True):
     _check_job_id(job_id)
     now = _now(at)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id, required=False)
         if job is None or job['job_kind'] != 'async_watch' or job['status'] != 'active':
             return None
-        meta = dict(job['watch_meta'] or {}, handoff_at=now)
+        meta = dict(job['watch_meta'] or {})
+        if update_handoff_at:
+            meta['handoff_at'] = now
+        _apply_watch_controller(meta, team_controller_role_id, team_escalated_to_coordinator)
         summary = (summary or '').strip()
         if summary and not (meta.get('summary') or '').strip():
             meta['summary'] = summary

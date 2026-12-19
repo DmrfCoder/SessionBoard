@@ -291,5 +291,30 @@ class SelectionTest(unittest.TestCase):
             isolate.js_files(['tests/no_such_test.cjs'])
 
 
+@unittest.skipUnless(os.environ.get('TATAI_TEST_GUARD_LOG'), 'entry-point checks need an isolated parent')
+class IsolationEntryPointTest(unittest.TestCase):
+    def test_bare_unittest_refuses_module_and_file_selectors(self):
+        env = dict(os.environ)
+        env.pop('TATAI_TEST_GUARD_LOG')
+        for selector in ('tests.test_isolated_test_runner', 'tests/test_isolated_test_runner.py'):
+            with self.subTest(selector=selector):
+                result = subprocess.run([sys.executable, '-m', 'unittest', selector],
+                                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('RuntimeError: Do not run unittest or pytest outside Tower test isolation',
+                              result.stderr)
+                self.assertIn('make test-py T="tests.<module>"', result.stderr)
+                self.assertIn('tests/harness/isolate.py py <selector>', result.stderr)
+
+    def test_isolated_runner_accepts_a_selection_without_guard_violations(self):
+        result = subprocess.run([
+            sys.executable, str(ROOT / 'tests' / 'harness' / 'isolate.py'),
+            'py', 'tests.test_isolated_test_runner.SelectionTest',
+        ], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Ran 2 tests', result.stderr)
+        self.assertIn('Guard log: empty', result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

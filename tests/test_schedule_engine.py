@@ -949,11 +949,14 @@ class ScheduleEngineTests(unittest.TestCase):
         sid = 's-1'
         self.session(sid, is_team_root=True)
         engine_mod.teams.is_team_session.return_value = True
-        engine_mod.teams.enable_team_session(sid, {
-            'id': 'watch-team', 'mode': 'dynamic',
-            'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}],
-        }, virtual_root=True)
-        job = self.job(job_kind='async_watch', watch_meta={'external_ids': ['external-31']})
+        cfg = engine_mod.teams.tiered_dev_preset()
+        cfg['roles'] = [dict(role, enabled=True) for role in cfg['roles'] if role['id'] in {'2-2', '3-1', '1-2'}]
+        engine_mod.teams.enable_team_session(sid, cfg, virtual_root=True)
+        engine_mod.teams.update_team_state(sid, sticky_role_id='1-2')
+        prompt = '分析本轮数据，再让 @1-2 核对。'
+        job = self.job(job_kind='async_watch', watch_meta={'external_ids': ['external-31']},
+                       target_config={'session_id': sid, 'prompt': prompt})
+        store.mark_watch_handoff(job['job_id'], team_controller_role_id='3-1', team_escalated_to_coordinator=True)
         run = store.create_manual_run(job['job_id'], now=self.wall)
         job = store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
         entry = engine_mod._Execution(job, store.get_run(run['run_id']))
@@ -962,16 +965,30 @@ class ScheduleEngineTests(unittest.TestCase):
         self.addCleanup(orch._active_stop_events.pop, sid, None)
         with (
             patch.object(orch, 'start_team_turn', wraps=orch.start_team_turn) as start,
-            patch.object(orch.threading, 'Thread'),
+            patch.object(orch.threading, 'Thread') as thread,
             patch.object(self.engine, '_await_turn', return_value={'status': 'succeeded'}),
+            patch.object(orch, '_run_dynamic_flow', return_value='awaiting_async') as flow,
+            patch.object(orch, '_dispatch_next_team_followup'),
         ):
             self.engine._watch_callback(entry)
+            initial = engine_mod.teams.get_team_session(sid)['state']['inflight_checkpoint']
+            self.assertEqual(initial['dynamic_resume_role_id'], '3-1')
+            thread.call_args.kwargs['target']()
         options = start.call_args.kwargs
         self.assertIn('<tower-async-watch>', options['prompt'])
         self.assertIn('"external_ids": ["external-31"]', options['prompt'])
         self.assertIn('严禁重复提交已有外部作业', options['prompt'])
         self.assertIn('<tower-schedule-run ', options['prompt'])
-        self.assertEqual(options['display_text'], '分析本轮数据')
+        self.assertEqual(options['display_text'], prompt)
+        trigger = options['system_trigger']
+        self.assertEqual((trigger['team_controller_role_id'], trigger['team_escalated_to_coordinator']), ('3-1', True))
+        self.assertEqual(flow.call_args.args[3]['id'], '3-1')
+        self.assertFalse(flow.call_args.kwargs['direct_mention'])
+        frame = flow.call_args.kwargs['resume_frame']
+        for snapshot in (initial, frame):
+            self.assertIs(snapshot['escalated_to_coordinator'], True)
+            self.assertIs(snapshot['pending_escalation_takeover'], False)
+        self.assertEqual(engine_mod.teams.get_team_session(sid)['state']['sticky_role_id'], '1-2')
         ledger, = engine_mod.teams.list_ledger_entries(sid)
         self.assertEqual(ledger['entry_kind'], 'system_trigger')
         self.assertEqual(ledger['meta']['trigger'], options['system_trigger'])

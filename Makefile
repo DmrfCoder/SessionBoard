@@ -41,9 +41,22 @@ VENV = .venv
 T =
 FILES =
 
-# Suites run on the project virtual environment when it exists.
-TEST_PYTHON = `if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo $(PYTHON3); fi`
-ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
+# Worktrees may lack a virtual environment and resolve python3 to macOS Python 3.9.
+TEST_PYTHON = $$( \
+	if [ -x "$(VENV)/bin/python" ]; then \
+		printf '%s\n' "$(VENV)/bin/python"; \
+	else \
+		for candidate in "$(PYTHON3)" python3.13 python3.12 python3.11 python3.10 \
+			/opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 \
+			/opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3; do \
+			if "$$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then \
+				printf '%s\n' "$$candidate"; \
+				exit 0; \
+			fi; \
+		done; \
+		printf '%s\n' "$(PYTHON3)"; \
+	fi )
+ISOLATE = "$(TEST_PYTHON)" tests/harness/isolate.py
 
 SHELL_OUT = build/shell
 
@@ -59,10 +72,10 @@ test-js:
 	@$(ISOLATE) js $(T)
 
 test-changed:
-	@$(TEST_PYTHON) tests/harness/select_tests.py $(FILES)
+	@"$(TEST_PYTHON)" tests/harness/select_tests.py $(FILES)
 
 test-changed-list:
-	@$(TEST_PYTHON) tests/harness/select_tests.py --list $(FILES)
+	@"$(TEST_PYTHON)" tests/harness/select_tests.py --list $(FILES)
 
 venv:
 	@if [ -f requirements-dev.txt ]; then \
