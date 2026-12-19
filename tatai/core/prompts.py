@@ -47,14 +47,14 @@ _SESSION_REFS_TAGS = re.compile(f'{SESSION_REFS_START}|{SESSION_REFS_END}')
 _SESSION_REF_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.IGNORECASE | re.ASCII)
 WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 _LINE_END = r'(?=[ \t]*(?:\r?\n|\Z))'
+_WORKTREE_NOTICE_PATTERN = '|'.join(map(re.escape, worktree_guard.WORKTREE_DEPLOY_NOTICES))
+_WORKTREE_GUIDANCE_PATTERN = '|'.join(map(re.escape, worktree_guard.DEPLOY_HANDOFF_GUIDANCES))
+_WORKTREE_DEPLOY_PREFIX = rf'(?:{_WORKTREE_NOTICE_PATTERN})(?:{_WORKTREE_GUIDANCE_PATTERN})?'
 _WORKTREE_PREFIX_RE = re.compile(
     rf'{re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER)}[ \t]*\r?\n.*?^</tower-worktree-context>{_LINE_END}'
     rf'|{re.escape(worktree_guard.WORKTREE_STATUS_MARKER)}[ \t]*\r?\n'
     rf'.*?^{re.escape(worktree_guard.WORKTREE_STATUS_END)}{_LINE_END}'
-    rf'|{re.escape(worktree_guard.WORKTREE_DEPLOY_NOTICE)}'
-    rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)}'
-    rf'|{re.escape(worktree_guard.AUTO_DEPLOY_HANDOFF_GUIDANCE)}'
-    rf'|{re.escape(worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
+    rf'|{_WORKTREE_DEPLOY_PREFIX}{_LINE_END}'
     rf'|{re.escape(worktree_guard.MAIN_READONLY_REASON)}(?:。{_LINE_END}|(?=[ \t]*\r?\n))',
     re.DOTALL | re.MULTILINE,
 )
@@ -226,9 +226,7 @@ def clean_automatic_title(title):
             or (probe.startswith(worktree_guard.WORKTREE_STATUS_MARKER)
                 and ('\n' in probe or len(cleaned) >= 80 or probe != cleaned))
             or (probe.startswith(worktree_guard.WORKTREE_DEPLOY_INTRO)
-                and any(constraint.startswith(probe) for constraint in (
-                    worktree_guard.WORKTREE_DEPLOY_CONSTRAINT, worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT,
-                )))):
+                and any(constraint.startswith(probe) for constraint in worktree_guard.WORKTREE_DEPLOY_CONSTRAINTS))):
         return ''
     return cleaned
 

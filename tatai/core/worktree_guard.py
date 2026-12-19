@@ -18,22 +18,43 @@ LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
     '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
 )
-DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
+_PREVIOUS_DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
     '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
     '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
-_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = LEGACY_DEPLOY_HANDOFF_GUIDANCE + (
+_REPO_DEPLOY_RESTRICTION = (
+    '严禁在隔离区内直接覆盖安装本机应用、发包或部署线上服务，'
+    '适用范围为使用当前隔离副本中的源码、配置或构建产物的操作。'
+)
+_EXTERNAL_PLATFORM_GUIDANCE = (
+    '不依赖当前代码仓合回的独立外部平台操作（如数据平台建表、同步、看板、配置、实验、工单、文档），'
+    '经用户本轮明确授权后可在当前会话直接执行，无需合回主干，也不要添加部署交接标签。'
+)
+_REPO_DEPLOY_HANDOFF = (
+    '若用户本轮明确要求基于当前代码仓部署、发包或覆盖安装，在完成隔离区修改与验证后，'
+    f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+    '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
+)
+DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
+    '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
+    '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+)
+_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
     '交接时只需简述隔离区验证，标签摘要仅写主干部署与基础健康核验。部署提交后仍在等待结果，请勿宣称已上线。'
     'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
     '若部署后还需继续评测或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
 WORKTREE_DEPLOY_INTRO = '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
-WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
+_PREVIOUS_WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
     '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
     '部署由 Tower 在合回后基于主仓目录接力。'
 )
+WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + _REPO_DEPLOY_RESTRICTION + (
+    '请先完成本轮并合回主干，部署由 Tower 在合回后基于主仓目录接力。'
+) + _EXTERNAL_PLATFORM_GUIDANCE
 WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + DEPLOY_HANDOFF_GUIDANCE
 AUTO_DEPLOY_HANDOFF_GUIDANCE = (
     '本会话已开启「合回后自动部署」。本轮产生实际代码改动且用户未明确要求暂不部署时，'
@@ -48,6 +69,14 @@ _CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE = AUTO_DEPLOY_HANDOFF_GUIDANCE + (
     'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
 )
 WORKTREE_AUTO_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + AUTO_DEPLOY_HANDOFF_GUIDANCE
+WORKTREE_DEPLOY_NOTICES = (WORKTREE_DEPLOY_NOTICE, _PREVIOUS_WORKTREE_DEPLOY_NOTICE)
+DEPLOY_HANDOFF_GUIDANCES = (
+    DEPLOY_HANDOFF_GUIDANCE, AUTO_DEPLOY_HANDOFF_GUIDANCE,
+    _PREVIOUS_DEPLOY_HANDOFF_GUIDANCE, LEGACY_DEPLOY_HANDOFF_GUIDANCE,
+)
+WORKTREE_DEPLOY_CONSTRAINTS = tuple(
+    notice + guidance for notice in WORKTREE_DEPLOY_NOTICES for guidance in DEPLOY_HANDOFF_GUIDANCES
+)
 
 _HANDOFF_OPEN = re.compile(rf'<{DEPLOY_HANDOFF_TAG}(?=$|[^\w:-])', re.IGNORECASE)
 _HANDOFF_ATTRIBUTE = re.compile(
@@ -77,7 +106,7 @@ _HANDOFF_EXAMPLE = re.compile(
     r'|(?:格式|\bformat\b)\s*[:：]\s*$',
     re.IGNORECASE,
 )
-_DEPLOY_ACTION = r'(?:部署|发布|上线|(?:覆盖|重新)?安装|\b(?:re-?deploy|deploy|publish|release|reinstall|install|go live)\b)'
+_DEPLOY_ACTION = r'(?:部署|发布|发包|上线|(?:覆盖|重新)?安装|\b(?:re-?deploy|deploy|publish|release|reinstall|install|go live)\b)'
 _DEPLOY_NEGATION = re.compile(
     rf'(?:不要|暂不|先不|不必|无需|不需要|不允许|拒绝|取消|禁止|别|仅讨论|只讨论)\s*'
     rf'(?:(?:实际|直接|自动|立即|先|再|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
@@ -89,11 +118,36 @@ _DEPLOY_NEGATION = re.compile(
 )
 _DEPLOY_DISCUSSION = re.compile(
     r'怎么|如何|为何|为什么|能否|能不能|可否|是否|假如|假设|如果|比如|例如|讨论|设计|[吗嘛](?:\s|$)|'
-    r'部署时|发布时|上线时|安装时|部署会|部署要|部署的|发布的'
+    r'部署时|发布时|上线时|安装时|部署会(?!话)|部署要|部署的|发布的'
     r'|\b(?:how|why|whether|what if|should (?:we|i)|if|when deploying|design|discuss|simulate|automate)\b',
     re.IGNORECASE,
 )
+_ZH_EXTERNAL_TARGET = (
+    r'(?:数据(?:表|集|源|同步|看板)|宽表|底表|(?:同步|采集|清洗|离线|调度)任务|风神(?:看板)?|'
+    r'(?:监控|指标)看板|仪表盘|大盘|报表|图表|指标|实验|白名单|开关|规则|告警|监控项|'
+    r'工单|审批|表单|多维表格|知识库|wiki\b|群通知|卡片|日程|消息|文档)'
+    r'(?!\s*(?:代码|源码|服务|应用|客户端|系统|后端|前端|组件|镜像|插件))'
+)
+_ZH_EXTERNAL_QUALIFIER = (
+    r'(?:(?:这|那)(?:个|张|份|条|项|套|批|些)|该|本次|当前|新的?|最新的?|已有的?|现有的?|上述|'
+    r'刚(?:建|配|创建|配置|更新)(?:好|完)?的|(?:我们|你们)的|[一两](?:个|张|份|条|项|套|批))'
+)
+_ZH_EXTERNAL_OBJECT = (
+    rf'(?:{_ZH_EXTERNAL_QUALIFIER}\s*(?:(?!代码|源码|版本|应用|服务|并|然后)[\w-]){{0,24}}?)?'
+    rf'{_ZH_EXTERNAL_TARGET}'
+)
+_EN_EXTERNAL_TARGET = (
+    r'(?:dashboards?|tables?|datasets?|metrics?|charts?|sync(?: jobs?| tasks?)?|data pipelines?|'
+    r'experiments?|whitelists?|flags?|alerts?|rules?|tickets?|forms?|wikis?|cards?|schedules?)\b'
+    r'(?!\s+(?:code|services?|apps?|applications?|clients?|systems?|backends?|frontends?|plugins?)\b)'
+)
+_EN_EXTERNAL_OBJECT = (
+    rf'(?:(?:the|an?|our|this|that|these|those|new|updated|existing)\s+)*'
+    rf'(?:(?:data|sales|monitoring|metrics|analytics|reporting|feature)\s+)?{_EN_EXTERNAL_TARGET}'
+)
 _NON_DEPLOY_TARGET = re.compile(
+    rf'^(?:{_ZH_EXTERNAL_OBJECT}|{_EN_EXTERNAL_OBJECT})'
+    r'|'
     r'^(?:(?:部署|发布|上线|安装)\s*)?(?:脚本|流程|功能|方案|机制|策略|配置|能力|问题|并发|失败|故障|'
     r'按钮|权限|逻辑|命令|守卫|状态|窗口|文档|步骤|规范|说明|计划|包|记录|日志|测试|效果|验证|'
     r'后|前|成功|完成|是否|结果|由|需要|应由|将在|报告|通知|公告|文章|纪要)'
@@ -103,12 +157,26 @@ _NON_DEPLOY_TARGET = re.compile(
     r'reports?|messages?|articles?|announcements?|documents?|nothing)\b',
     re.IGNORECASE,
 )
+_EXTERNAL_PLATFORM_OPERATION = re.compile(
+    rf'(?:在|到|用|通过)\s*风神|建表|(?:创建|新建|配置|更新|修改|同步|提交|发布|上线)\s*'
+    rf'{_ZH_EXTERNAL_OBJECT}'
+    rf'|\b(?:create|add|update|configure|submit|schedule|run|publish|release)\s+{_EN_EXTERNAL_OBJECT}',
+    re.IGNORECASE,
+)
+_REPO_DEPLOY_ANCHOR = re.compile(
+    r'源码|代码|应用|客户端|服务|后端|前端|镜像|构建产物|安装包|版本|会话看板|'
+    r'(?:到|至|在)\s*(?:生产|线上|预发|正式环境|测试环境|本机)|'
+    r'\b(?:code|source|apps?|applications?|clients?|services?|builds?|binar(?:y|ies)|artifacts?|versions?)\b|'
+    r'\b(?:to|in|on)\s+(?:the\s+)?(?:prod(?:uction)?|staging|live|test environment)\b',
+    re.IGNORECASE,
+)
+_GENERIC_PUBLICATION_ACTIONS = {'发布', '上线', 'publish', 'release', 'go live'}
 _ZH_DEPLOY_REQUEST = re.compile(
     r'^(?:(?:请|麻烦|帮我|给我|希望你|我希望你|直接|立即|现在|正式|顺便|继续|再次|再|也|先|执行|可以|开始|'
     r'(?:把|将)(?:它|(?:这个|当前|最新)(?:版本|应用|客户端|改动|代码))|'
     r'(?:改完|修好|验证通过|测试通过|合并|合回(?:主干|主分支)?|完成)(?:以后|之后|后)|'
     r'(?:在|基于)主(?:干|分支)|(?:在)?本机)\s*)*'
-    r'(?P<action>重新部署|部署|发布|上线|覆盖安装|重新安装|安装)(?P<tail>.*)$',
+    r'(?P<action>重新部署|部署|发布|发包|上线|覆盖安装|重新安装|安装)(?P<tail>.*)$',
 )
 _EN_DEPLOY_REQUEST = re.compile(
     r'^(?:(?:please|kindly|help me|can you|could you|go ahead(?: and)?|now|then|also|actually|'
@@ -176,13 +244,24 @@ def _worktree_deploy_prose(prompt):
     return prose
 
 
-def _post_deploy_continue_sentence(prose):
+def _deploy_sentences(prose):
     parts = _DEPLOY_SENTENCE_BOUNDARY.split(prose)
+    previous_external = False
     for sentence, ending in zip(parts[::2], [*parts[1::2], '']):
         sentence = re.sub(r'^\s*(?:[-*]\s+|\d+[.)、]\s*)?', '', sentence).strip()
+        if sentence:
+            external = bool(_EXTERNAL_PLATFORM_OPERATION.search(sentence))
+            yield sentence, ending, external or previous_external
+            previous_external = external
+
+
+def _post_deploy_continue_sentence(prose):
+    for sentence, ending, external in _deploy_sentences(prose):
         if _DEPLOY_DISCUSSION.search(sentence):
             continue
         if ending in ('?', '？') and not re.match(r'^(?:can|could|would) you\b', sentence, re.IGNORECASE):
+            continue
+        if external and not _REPO_DEPLOY_ANCHOR.search(sentence):
             continue
         if _ZH_POST_DEPLOY.match(sentence) or _EN_POST_DEPLOY.match(sentence):
             return sentence
@@ -198,11 +277,12 @@ def detect_worktree_deploy_intent(prompt):
     """Recognize explicit requests to execute deployment, publication, or app installation."""
     prose = _worktree_deploy_prose(prompt)
     continuation = _post_deploy_continue_sentence(prose)
-    for sentence in _DEPLOY_SENTENCE_BOUNDARY.split(prose)[::2]:
+    for sentence, _, external in _deploy_sentences(prose):
         if _DEPLOY_DISCUSSION.search(sentence):
             continue
         clauses = re.split(
-            r'[,，]|然后|并且|(?:并|后再|再)(?=部署|发布|上线|安装)|\b(?:and then|then|and)\b',
+            r'[,，]|然后|并且|(?:并|后再|再)(?=\s*(?:重新部署|部署|发布|发包|上线|覆盖安装|安装))'
+            r'|\b(?:and then|then|and)\b',
             sentence,
         )
         for clause in [sentence, *clauses]:
@@ -212,6 +292,8 @@ def detect_worktree_deploy_intent(prompt):
                 continue
             action, tail = match['action'].lower(), match['tail'].strip()
             if _NON_DEPLOY_TARGET.match(tail):
+                continue
+            if external and action in _GENERIC_PUBLICATION_ACTIONS and not _REPO_DEPLOY_ANCHOR.search(tail):
                 continue
             if action in {'安装', 'install', 'reinstall'} and not _APP_INSTALL_TARGET.search(tail):
                 continue
@@ -421,8 +503,9 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name='', *, a
         f'禁止直接读取、写入、检索或修改主仓目录 {repo_root}。\n'
         f'所有文件读写、编辑和检索均须使用 {worktree_path} 内的绝对路径。'
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
-        '严禁在隔离区内直接覆盖安装本机应用或同步发布线上生产环境。'
-        '如需部署，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
+        f'{_REPO_DEPLOY_RESTRICTION}'
+        '如需交接此类操作，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
+        f'{_EXTERNAL_PLATFORM_GUIDANCE}\n'
         f'{guidance}\n'
         '</tower-worktree-context>'
     )
@@ -1160,9 +1243,11 @@ def evaluate_worktree_deploy_command(tool_name, tool_input, *, repo_root, worktr
         if blocked := _blocked_deployment(command, cwd):
             return {
                 'allow': False, 'blocked_command': blocked, 'category': 'deploy',
-                'reason': '当前处于 Git Worktree 隔离副本，禁止直接从隔离区覆盖安装或部署上线（避免冲掉主干并行改动）。'
+                'reason': '当前处于 Git Worktree 隔离副本。'
+                          f'{_REPO_DEPLOY_RESTRICTION}'
                           '请先完成隔离区修改、测试与提交并收口，系统将自动合回主干分支 '
-                          f'`{target_branch or "原分支"}`，再基于合并后的主干目录 `{repo_root}` 执行部署。',
+                          f'`{target_branch or "原分支"}`，再基于合并后的主干目录 `{repo_root}` 执行部署。'
+                          f'{_EXTERNAL_PLATFORM_GUIDANCE}',
             }
     return result
 

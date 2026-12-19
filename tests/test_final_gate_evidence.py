@@ -534,6 +534,10 @@ class RulePackTests(unittest.TestCase):
                     '可自动化执行的操作尚未落地，必须返回 REJECT', '即使条目标记 requires_human=true',
                     '本机客户端排队安装例外', 'codesign --verify --deep --strict', '--wait-idle --detach',
                     '严禁仅因本轮未在隔离区完成部署', '关键测试、构建和独立审查证据',
+                    '使用当前隔离副本中的源码、配置或构建产物',
+                    '经用户本轮明确授权可在隔离会话直接执行',
+                    '按常规规则核验这类操作的真实执行回执',
+                    '不得以等待主仓接力为由豁免，也不得因其在隔离会话直接执行而判违规',
                     '严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论',
                 ):
                     self.assertIn(phrase, rules)

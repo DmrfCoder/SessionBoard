@@ -11,9 +11,7 @@ class WorktreePromptCleaningTests(unittest.TestCase):
     def test_deploy_guidance_is_hidden_from_messages_and_titles(self):
         user_text = '整理会话列表'
         for prefix in (
-            worktree_guard.WORKTREE_DEPLOY_NOTICE + worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE,
-            worktree_guard.WORKTREE_DEPLOY_CONSTRAINT,
-            worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT,
+            *worktree_guard.WORKTREE_DEPLOY_CONSTRAINTS,
             worktree_guard.build_worktree_prompt_context('/isolated', '/main'),
             worktree_guard.build_worktree_prompt_context('/isolated', '/main', auto_deploy=True),
         ):

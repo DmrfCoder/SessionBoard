@@ -24,6 +24,22 @@ RECORD = {
 }
 WORKSPACE = f"请在工作目录 {RECORD['worktree_path']} 下处理以下任务：\n\n"
 USER_TEXT = '修改筛选交互\n\n保留历史选择'
+HISTORICAL_NOTICE = (
+    '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+    '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
+    '部署由 Tower 在合回后基于主仓目录接力。'
+)
+HISTORICAL_LEGACY_GUIDANCE = (
+    '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
+    '请在最终回复末尾单独一行附上 <tower-deploy-after-merge>部署要求摘要</tower-deploy-after-merge>。'
+    '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
+)
+HISTORICAL_GUIDANCE = HISTORICAL_LEGACY_GUIDANCE + (
+    '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
+    '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    '<tower-deploy-after-merge continue="true">部署要求摘要</tower-deploy-after-merge>。'
+)
+HISTORICAL_CONSTRAINT = HISTORICAL_NOTICE + HISTORICAL_GUIDANCE
 
 
 class WorktreePromptDisplayTest(unittest.TestCase):
@@ -129,6 +145,25 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         self.assertEqual(clean_automatic_title(flat[:48] + '…'), '')
         self.assertEqual(session_search._index_message({'role': 'assistant', 'text': status + '\n已复核'}).text,
                          '已复核')
+
+    def test_historical_worktree_injections_stay_hidden(self):
+        for injected in (HISTORICAL_NOTICE, HISTORICAL_NOTICE + HISTORICAL_LEGACY_GUIDANCE, HISTORICAL_CONSTRAINT):
+            with self.subTest(injected=injected):
+                raw = WORKSPACE + injected + '\r\n\r\n' + USER_TEXT
+                self.assertEqual(strip_prompt_prefixes(raw), USER_TEXT)
+                self.assertEqual(presented_prompt(raw), (USER_TEXT, None, None, []))
+                self.assertEqual(editable_prompt(raw), USER_TEXT)
+                self.assertEqual(clean_automatic_title(raw), USER_TEXT)
+                flat = ' '.join(USER_TEXT.split())
+                self.assertEqual(session_search._index_message({'role': 'user', 'text': raw}, raw_prompt=True).text,
+                                 flat)
+                for end in range(80, len(injected)):
+                    self.assertEqual(clean_automatic_title(injected[:end] + '…'), '')
+
+        for body in ('请解释下面的规则\n\n' + HISTORICAL_CONSTRAINT,
+                     HISTORICAL_NOTICE + ' 这条规则还有效吗？'):
+            self.assertEqual(editable_prompt(HISTORICAL_CONSTRAINT + '\n\n' + body), body)
+            self.assertEqual(clean_automatic_title(body), body)
 
     def test_worktree_constraints_after_the_workspace_prefix_are_hidden(self):
         deployment = worktree_deploy_prompt(USER_TEXT, RECORD)
