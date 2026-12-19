@@ -1425,6 +1425,34 @@ def stash_and_merge_worktree(record, **kwargs):
     return merge_worktree(record, stash_main=True, **kwargs)
 
 
+def inspect_no_changes(record, *, target_branch=None, data_dir=None, store=None) -> dict | None:
+    """Check whether a managed checkout needs no merge, without locking or writing Git state."""
+    if record.get('managed_by_tower') is not True or record.get('status') not in AUTO_MERGE_STATUSES:
+        return None
+    try:
+        if not _valid_managed_checkout(record, _worktrees_root(data_dir, store)):
+            return None
+        checkout = record['worktree_path']
+        if dirty_files(checkout) or _operation_in_progress(checkout):
+            return None
+        root, meta = record['repo_root'], record.get('meta') or {}
+        branch = _local_branch(root, target_branch or meta.get('default_target_branch') or _branch(root))
+        if not branch or branch == record['branch_name']:
+            return None
+        head, target = _commit(checkout, 'HEAD'), _commit(root, _local_ref(branch))
+        if not _already_merged(root, branch, head, target, meta):
+            return None
+        return {
+            'no_changes': True, 'target_branch': branch, 'head_commit': head, 'merged_commit': target,
+            'merge_changes': _already_merged_changes(
+                meta, root=root, target_branch=branch, head_commit=head, target_commit=target,
+            ),
+        }
+    except (WorktreeError, OSError):
+        # The regular merge path reports the Git error or checkout blocker.
+        return None
+
+
 def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, store=None,
                         data_dir=None, ready_fn=None, finish_lock=None, busy_retry_limit=None) -> dict:
     """Save and merge a completed turn, retaining its branch and checkout for follow-ups."""
